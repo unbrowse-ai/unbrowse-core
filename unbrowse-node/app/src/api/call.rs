@@ -2,6 +2,114 @@
 
 use super::*;
 
+/// A route's values, for an agent to read before it calls or changes it: each step, each field's class and where the
+/// value comes from, whether a step needs a browser, the scripts it carries, and the graph's own description. Nothing
+/// is called and nothing is paid; no value is revealed, only its class and where it came from.
+pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
+    use unbrowse_learn::graph::Class;
+    let route = store::load_route(&route_id).ok_or((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()))?;
+    let class = |c: &Class| -> &'static str {
+        match c {
+            Class::Input { .. } => "input",
+            Class::Constant { .. } => "constant",
+            Class::Derived { .. } => "derived",
+            Class::Piece { .. } => "piece",
+            Class::Computed => "computed",
+            Class::Script { .. } => "script",
+            Class::Recipe { .. } => "recipe",
+            Class::Generated { .. } => "generated",
+            Class::Minted { .. } => "minted",
+            Class::Unconfirmed { .. } => "unconfirmed",
+            Class::Fresh { .. } => "fresh",
+            Class::File { .. } => "file",
+        }
+    };
+    let mut steps = Vec::new();
+    for (n, s) in route.graph.steps.iter().enumerate() {
+        let fields: Vec<Value> = s
+            .fields
+            .iter()
+            .map(|f| {
+                let mut v = json!({ "loc": f.loc, "at": learn::place_of(&f.loc), "class": class(&f.class) });
+                match &f.class {
+                    Class::Input { name, secret, optional, .. } => v["input"] = json!({ "name": name, "secret": secret, "optional": optional }),
+                    Class::Minted { name } => v["name"] = json!(name),
+                    Class::Derived { origin } => v["from_exchange"] = json!(origin.exchange),
+                    Class::Script { producer } => v["producer"] = json!({ "script": producer.script, "at": producer.at }),
+                    Class::Recipe { recipe } => v["recipe"] = json!({ "algo": recipe.algo, "parts": recipe.parts.len() }),
+                    Class::Generated { program, evidence } => {
+                        v["evidence"] = json!(evidence);
+                        v["program_bytes"] = json!(program.len());
+                    }
+                    Class::Unconfirmed { .. } => v["provisional"] = json!(true),
+                    _ => {}
+                }
+                v
+            })
+            .collect();
+        steps.push(json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "page_signed": s.is_page_signed(), "fields": fields, "page_producers": s.page_producers.iter().map(|p| json!({ "loc": p.loc, "at": learn::place_of(&p.loc), "producer": p.producer })).collect::<Vec<_>>() }));
+    }
+    Ok(json!({
+        "route": {
+            "id": route.id,
+            "site": route.site,
+            "what": route.what,
+            "method": route.method,
+            "path": route.path,
+            "steps": route.steps,
+            "inputs": route.inputs.iter().map(|i| json!({ "name": i.name, "kind": i.kind(), "secret": i.secret, "optional": i.optional })).collect::<Vec<_>>(),
+        },
+        "browser": route.graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed()),
+        "page_signed_steps": route.graph.steps.iter().filter(|s| s.is_page_signed()).count(),
+        "carried_page": unbrowse_learn::replay::page_is_carried(&route.graph),
+        "page_reads": unbrowse_learn::replay::page_reads(&route.graph),
+        "plain_trial": route.plain_trial,
+        "scripts": { "count": route.graph.scripts.len(), "bytes": route.graph.scripts.iter().map(|s| s.body.len()).sum::<usize>() },
+        "steps": steps,
+        "describe": route.graph.describe(),
+    }))
+}
+
+/// The longest a caller waits for the node's second look at a site before its own ask goes ahead.
+pub(crate) const VERDICT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a call of `route` may need the site's one browser, which a second look may be holding: the page signs
+/// it, or a step of it is the browser's to make.
+pub(super) fn waits_for_the_browser(route: &store::Route) -> bool {
+    route.browser_assisted || route.graph.steps.iter().any(|s| s.is_page_signed() || s.needs_browser)
+}
+
+/// A route called by an agent straight after it was learned: the node is still holding that route to a second walk,
+/// in the site's one browser. The call waits for the verdict, as a goal for the page does, so it runs the route
+/// that stood, and a repair it may need finds the browser free and not a page half loaded under another walk.
+pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
+    // Only a route that needs the site's browser waits for it, and not for long: one that answers over plain calls
+    // runs beside the second look, and an id the second look replaces is answered by the route that took its place
+    // (`standing_for`). A caller held five minutes for the node's own checking was held for nothing it needed.
+    if let Some(route) = store::load_route(&id).filter(waits_for_the_browser) {
+        let waited = std::time::Instant::now();
+        while crate::learn::verifying(&route.root) && waited.elapsed() < VERDICT_WAIT {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    let asked = inputs.clone();
+    let mut called = do_call_fields(node, a, id.clone(), inputs, fields).await;
+    // An answer that says the walked value and no word of the one this call gave answered the walk, whatever the
+    // site's status says: handed back as ok, the caller reads another search's results as its own. A read only.
+    if let (Ok(reply), Some(route)) = (called.as_mut(), store::load_route(&id).filter(|r| !r.write)) {
+        // A page that asks for a person, read back as the answer, is the site's check and not what was called for.
+        let a_check = reply["data"].get("title").is_some() && reply["data"].get("text").and_then(Value::as_str).is_some_and(|t| t.chars().count() < 4000 && crate::challenge::wants_a_person(t));
+        if reply["ok"].as_bool() == Some(true) && a_check {
+            reply["ok"] = json!(false);
+            reply["error"] = json!("the site answered with a page that asks for a person, not the page asked for");
+        } else if reply["ok"].as_bool() == Some(true) && goal::answers_the_walk(&route, &asked, &reply["data"]) {
+            reply["ok"] = json!(false);
+            reply["error"] = json!("it answered what the route was learned on, not what this call asked: the value did not reach the site");
+        }
+    }
+    called
+}
+
 /// Calls route `id`, or another contributor's entry by its id, at once: nothing waits for the owner. A network entry
 /// whose body this node fetched before runs from that copy, with no new payment (R3.12); else its body is fetched and
 /// its fee paid by the node, within the key's cap and the owner's per-fetch maximum (`call_entry`).
@@ -17,6 +125,18 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
     }
     // The record loaded here is the one the vault is checked against and the call runs.
     let route = store::load_route(&id).or_else(|| is_network_entry(&id).then(|| share::cached(&id)).flatten());
+    // An id the node handed out and then replaced (a second look found the better call) still does what it did:
+    // the route that took its place answers, and the reply names it.
+    let (route, now) = match route {
+        None => match standing_for(&id, &inputs) {
+            Some(r) => {
+                let now = r.id.clone();
+                (Some(r), Some(now))
+            }
+            None => (None, None),
+        },
+        some => (some, None),
+    };
     if route.is_none() && !is_network_entry(&id) {
         return Err((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()));
     }
@@ -33,7 +153,23 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
             node.share.demote(entry);
         }
     }
-    called
+    match (called, now) {
+        (Ok(mut answer), Some(now)) => {
+            if let Some(o) = answer.as_object_mut() {
+                o.insert("route_id".into(), json!(now));
+                o.insert("replaced".into(), json!(id));
+            }
+            Ok(answer)
+        }
+        (called, _) => called,
+    }
+}
+
+/// The route that answers a call to retired route `id` with `inputs`: the one that took its place, where it only
+/// reads and takes every value the caller sent. A route that writes is never called under another's id, and a
+/// caller's value the newer route has no place for means the caller is asking for something it doesn't do.
+pub(super) fn standing_for(id: &str, inputs: &HashMap<String, String>) -> Option<store::Route> {
+    store::took_the_place_of(id).filter(|r| !store::route_writes(r) && inputs.keys().all(|k| r.inputs.iter().any(|i| &i.name == k)))
 }
 
 /// Whether a use that came back ran and failed: neither passed, nor possibly committed.
@@ -419,7 +555,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     }
     node.events.tell("call", &started.end(&r, paid));
     node.events.emit("activity", ());
-    let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated, "fields": r.fields });
+    let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated, "fields": r.fields, "browser": r.browser });
     if let Some(more) = &r.more {
         out["more"] = json!(more);
     }
@@ -434,6 +570,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     if !sends.is_empty() {
         out["also_sends"] = json!(sends);
     }
+    // What the call fell back on, and why, beside the notes on its inputs: an answer that came through the browser, a
+    // skipped sandbox or a second walk is right and slow, and nothing else in the reply says which.
+    let notes: Vec<String> = notes.into_iter().chain(r.fell_back.iter().cloned()).collect();
     if !notes.is_empty() {
         out["notes"] = json!(notes);
     }
@@ -513,7 +652,7 @@ async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route
         .filter_map(|i| inputs.get(&i.name).or(i.default.as_ref()).map(|v| format!("{}: {}", i.name, listed_text(v, 80))))
         .collect();
     sent.sort();
-    let pay = crate::hands::Pay { card: shown.join(", "), merchant: route.site.clone(), route: Some(listed_text(&route.what, 160)), inputs: sent, over };
+    let pay = crate::hands::Pay { card: shown.join(", "), merchant: route.site.clone(), route: Some(listed_text(&route.what, 160)), inputs: sent, over, amount };
     super::browse::ask_to_pay(node, a, &route.site, None, pay).await
 }
 

@@ -29,6 +29,9 @@ and replaying it without a browser; no package carries it, so copy it by hand ([
   what the node did.
 - **Drive the browser only when the page needs hands.** `unbrowse_browse`, never another browser: the node learns from
   every step.
+- **Meet a check with your own eyes before the owner.** `unbrowse_challenge` shows the page as a picture (`image`)
+  with `asks`; `click`, `drag`, `type`, `press` or `wait`, and read `asks` after each step. Ask the owner only for what
+  a picture cannot settle (a password, a one-time code).
 - **Use the route once learned.** When a reply names a route, call it with new inputs and stop driving that flow.
 - **Sign in by reference.** Fill a password field with `vault:<site>:<account>`, a code with
   `vault:code:<site>:<account>`, a card field with `vault:card:<label>:<field>`; the node types the value and the

@@ -232,10 +232,11 @@ the "fresh" route's method and path are the same as a route scouting learned,
 label it `scouted_route_reused`, not fresh discovery.
 
 Public checks must remain read-only. A login wall, CAPTCHA, 403/429/503, or
-site denial is `blocked` or `requires_account`, never a passing route. Do not
-solve challenges, submit forms, or make purchases in the public batch. The node
-itself retries a refused walk in a clean browser inside one call, which a run can't
-turn off: report it as the node's behaviour, and the site as `blocked`.
+site denial the node does not get past is `blocked` or `requires_account`, never
+a passing route. A challenge the node does get past is a pass only when the
+site's own answer follows; record that it was challenged. Do not submit forms or
+make purchases in the public batch. The node itself retries a refused walk in a
+clean browser inside one call: report it as the node's behaviour.
 
 ## Authenticated route test
 

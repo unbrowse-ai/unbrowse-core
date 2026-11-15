@@ -295,9 +295,67 @@ export class UnbrowseNode {
    * with their fetch fee; `overMax` on one the owner's maximum rules out), ranked together. An empty query lists
    * every local route.
    */
+  /**
+   * A route's values before you call or change it: each step, each field's class and where it comes from, whether a
+   * step needs a browser, the scripts the route carries, and its own description. Nothing is called and nothing is
+   * paid; no value is shown, only its class and where it came from.
+   */
+  /**
+   * The page in the node's browser as actions, not text: each interactive element with its stable ref, role, name,
+   * state and the commands it takes (click, fill, type, select, check). Nothing is clicked and nothing is paid.
+   */
+  async observe(opts: { site?: string; session?: string; goal?: string } = {}) {
+    return this.primitive("unbrowse_observe", { site: opts.site ?? "", session: opts.session ?? "", goal: opts.goal ?? "" });
+  }
+
+  /**
+   * A page that asks for a person, met with your own eyes: `look` shows it as a picture (`image`, at `w` x `h` CSS
+   * pixels) with its text and `asks` (whether it still asks), and `click`, `drag`, `type`, `press`, `wait` or `done`
+   * take one step. Every reply is the page again, so you see what your step did; `asks` is the page's own answer.
+   */
+  async challenge(
+    action: "look" | "click" | "drag" | "type" | "press" | "wait" | "done",
+    opts: { url?: string; site?: string; session?: string; x?: number; y?: number; toX?: number; toY?: number; text?: string; key?: "Enter" | "Tab" | "Escape" | "Backspace"; ms?: number } = {},
+  ) {
+    return this.primitive("unbrowse_challenge", {
+      action,
+      url: opts.url ?? "",
+      site: opts.site ?? "",
+      session: opts.session ?? "",
+      x: opts.x,
+      y: opts.y,
+      to_x: opts.toX,
+      to_y: opts.toY,
+      text: opts.text,
+      key: opts.key,
+      ms: opts.ms,
+    });
+  }
+
+  async inspect(routeId: string) {
+    return this.primitive("unbrowse_inspect", { route_id: routeId });
+  }
+
   async search(query = ""): Promise<Route[]> {
     const r = await this.primitive("unbrowse_search", { query });
     return (r?.routes ?? []).map(toRoute);
+  }
+
+  /**
+   * The calls a page makes, so you can pick the one that does your goal instead of guessing. Walks `url` once in the
+   * node's browser (or reuses the walk this session already made) and returns its candidates: `index` (the candidate's
+   * own index to pick), method, host, path, status, bytes, the top-level keys of the answer, and `page` when it is the
+   * page itself. With `pick` the node keeps that candidate as a route, named `what` (or `goal`), and returns it in
+   * `route`, ready for `call`.
+   */
+  async walk(url: string, opts: { goal?: string; pick?: number; what?: string; session?: string } = {}) {
+    return this.primitive("unbrowse_walk", {
+      url,
+      goal: opts.goal ?? "",
+      pick: opts.pick,
+      what: opts.what ?? "",
+      session: opts.session ?? "",
+    });
   }
 
   /**

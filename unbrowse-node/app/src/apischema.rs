@@ -84,6 +84,7 @@ pub fn types() -> Map<String, Value> {
         ),
         ("CardLimit", all(json!({ "card": s(), "site": s(), "per_payment": num(), "per_day": num(), "day": int(), "spent": num() }))),
         ("CardCodes", all(json!({ "on": yes(), "forgotten": list(s()) }))),
+        ("PaymentApprover", obj(json!({ "approver": { "type": "string", "enum": ["dialog", "sdk"] }, "since": { "type": "integer" } }), &["approver"])),
         (
             "LinkPreview",
             obj(json!({ "link": s(), "site": s(), "entry": s(), "routes": list(r("Route")), "checked": yes(), "unavailable": s(), "next": s() }),
@@ -104,7 +105,7 @@ pub fn types() -> Map<String, Value> {
                     "paid_unb": { "type": ["number", "null"], "description": "@deprecated The same as paid_usdc, under its name from before fees were USDC." },
                     "possible_commit": yes(), "retry": or_null(r("Retry")), "truncated": or_null(r("Truncated")), "fields": or_null(r("Fields")),
                     "ignored_inputs": list(s()), "inputs": list(s()), "also_sends": list(r("RouteStep")), "notes": list(s()), "more": { "type": "object", "additionalProperties": s() }, "bounties": r("BountyAsks"),
-                    "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
+                    "browser": yes(), "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
                         "listed_as": s(), "ran_on": s() })) }),
                 &["ok", "ms", "data", "error", "paid_usdc", "paid_unb", "possible_commit", "retry", "truncated"],
             ),
@@ -149,6 +150,15 @@ pub fn types() -> Map<String, Value> {
                 json!({ "site": s(), "output": s(), "learned": list(r("LearnedRoute")), "route_for_goal": r("LearnedRoute"), "note": s(),
                     "owner": one_of(&["done", "declined", "no_answer"]), "url": s(), "waited_s": int(), "needs_owner": yes(), "next": list(s()) }),
                 &["site", "output"],
+            ),
+        ),
+        // A challenge the agent met with its own eyes (`unbrowse_challenge`): the picture it was shown, what the page
+        // says, and whether the page still asks. `asks` is the page's answer, never the node's.
+        (
+            "ChallengeReply",
+            obj(
+                json!({ "site": s(), "url": s(), "title": s(), "text": s(), "asks": yes(), "w": num(), "h": num(), "image": s(), "mime": s(), "said": list(s()) }),
+                &["site", "url", "title", "text", "asks", "w", "h", "image", "mime", "said"],
             ),
         ),
         // `browser` and `browser_fetch` are absent from a node older than the browser add-on.
@@ -444,8 +454,9 @@ pub fn types() -> Map<String, Value> {
             obj(
                 json!({ "id": s(), "site": s(), "why": s(), "agent": s(), "asked_at": int(), "expires_at": int(),
                     // A payment the owner is asked to approve: the card, where it goes, and for a route call what the
-                    // route does and the other values it sends.
-                    "pay": obj(json!({ "card": s(), "merchant": s(), "route": s(), "inputs": list(s()) }), &["card", "merchant"]) }),
+                    // route does and the other values it sends; the amount the agent says it costs, when it says, and
+                    // why it asks though a limit is set.
+                    "pay": obj(json!({ "card": s(), "merchant": s(), "route": s(), "inputs": list(s()), "amount": num(), "over": s() }), &["card", "merchant"]) }),
                 &["id", "site", "why", "agent", "asked_at", "expires_at"],
             ),
         ),
@@ -486,6 +497,8 @@ pub fn settings(taking: bool) -> Value {
     let props = json!({
         "map_while_browsing": yes, "hold_routes": yes, "signed_in_calls": yes, "paused": yes, "api_port": int, "storage_gb": num,
         "excluded": list(s.clone()),
+        "proxies": { "type": "object", "additionalProperties": { "type": "string" } },
+        "shared_mint": yes,
         "share_routes": if taking { json!({ "anyOf": [r("ShareMode"), yes] }) } else { r("ShareMode") },
         "share_notice_seen": yes,
         "share_previewed": yes,
