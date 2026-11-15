@@ -891,14 +891,29 @@ pub fn remove_card(keep: &Keep, label: &str) -> Result<(), String> {
 /// What a card's security code costs to keep, said wherever the owner can turn keeping them on.
 pub const KEEPING_CODES_COSTS: &str = "Card rules (PCI DSS) forbid keeping a card's security code after a payment is authorised, even encrypted. On, the vault keeps it beside the card so agents can pay where a checkout asks for it without you; off, you type it at each checkout.";
 
+/// Which cards a pass reads: only those sealed already, which asks the system nothing (as the node starts), or every
+/// card, moving any still in the system's keystore (the owner turning keeping codes off).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reach {
+    Sealed,
+    Everywhere,
+}
+
 /// Takes the security code out of every card kept with one, and answers the labels of the cards it took one from.
-/// Run when the owner turns keeping codes off, and as the node starts while it is off, so a code kept by an older node
-/// or before the owner turned it off goes too. A card that doesn't read or rewrite is left, and said in the log.
-pub fn forget_security_codes(keep: &Keep) -> Vec<String> {
+/// Run when the owner turns keeping codes off (`Reach::Everywhere`: a card still in the keystore is moved, and its item
+/// there, which holds the code, is removed, since forgetting the code is what the owner asked), and as the node starts
+/// while it is off (`Reach::Sealed`: nothing is asked of the system; a card still in the keystore loses its code when it
+/// is moved, [`card_value`]). A card that doesn't read or rewrite is left, and said in the log.
+pub fn forget_security_codes(keep: &Keep, reach: Reach) -> Vec<String> {
     let mut all = cards();
     let (mut forgot, mut changed) = (Vec::new(), false);
     for c in all.iter_mut() {
-        let Ok(json) = keep.get(Slot::Card, CARDS, &c.label).map(zeroize::Zeroizing::new) else { continue };
+        let was_sealed = matches!(keep.sealed_secret(Slot::Card, CARDS, &c.label), Ok(Some(_)));
+        let read = match reach {
+            Reach::Sealed => keep.sealed_secret(Slot::Card, CARDS, &c.label),
+            Reach::Everywhere => keep.find(Slot::Card, CARDS, &c.label),
+        };
+        let Ok(Some(json)) = read.map(|j| j.map(zeroize::Zeroizing::new)) else { continue };
         let Ok(mut card) = serde_json::from_str::<unbrowse_core::Card>(&json).map(zeroize::Zeroizing::new) else { continue };
         if card.has_code() {
             zeroize::Zeroize::zeroize(&mut card.cvv);
@@ -906,6 +921,9 @@ pub fn forget_security_codes(keep: &Keep) -> Vec<String> {
             if let Err(e) = rewritten {
                 eprintln!("vault: the card {} still holds its security code: {e}", c.label);
                 continue;
+            }
+            if !was_sealed {
+                keep.forget_before(Slot::Card, CARDS, &c.label);
             }
             forgot.push(c.label.clone());
         }
@@ -940,7 +958,7 @@ pub fn set_keep_codes(keep: &Keep, on: Option<bool>, who: &str) -> Result<CardCo
         }
         s.keep_card_codes
     };
-    let forgotten = if on == Some(false) { forget_security_codes(keep) } else { Vec::new() };
+    let forgotten = if on == Some(false) { forget_security_codes(keep, Reach::Everywhere) } else { Vec::new() };
     if let Some(on) = on {
         store::log_activity(&Activity {
             at: store::now(),
@@ -973,7 +991,7 @@ pub fn forget_unchosen_codes(keep: &Keep, codes: bool) {
     if codes {
         return;
     }
-    let forgotten = forget_security_codes(keep);
+    let forgotten = forget_security_codes(keep, Reach::Sealed);
     if forgotten.is_empty() {
         return;
     }
@@ -1048,7 +1066,16 @@ pub fn card_value(keep: &Keep, r: &CardRef, codes: bool) -> Result<zeroize::Zero
         return Err(NO_SECURITY_CODE.into());
     }
     let json = zeroize::Zeroizing::new(keep.get(Slot::Card, CARDS, &r.label).map_err(|e| format!("the card {} didn't read from the vault: {e}", r.label))?);
-    let card = zeroize::Zeroizing::new(serde_json::from_str::<unbrowse_core::Card>(&json).map_err(|_| format!("the vault's card {} is damaged", r.label))?);
+    let mut card = zeroize::Zeroizing::new(serde_json::from_str::<unbrowse_core::Card>(&json).map_err(|_| format!("the vault's card {} is damaged", r.label))?);
+    // A card just moved from the system's keystore may hold a code the owner doesn't keep: the sealed copy doesn't.
+    if !codes && card.has_code() {
+        zeroize::Zeroize::zeroize(&mut card.cvv);
+        if let Ok(plain) = serde_json::to_string(&*card).map(zeroize::Zeroizing::new) {
+            if let Err(e) = keep.put(Slot::Card, CARDS, &r.label, &plain) {
+                eprintln!("vault: the card {} still holds its security code: {e}", r.label);
+            }
+        }
+    }
     card.field(r.field).ok_or_else(|| format!("the card {} is kept without its security code: ask_owner, and the owner types it on the page themselves", r.label))
 }
 
@@ -2330,6 +2357,18 @@ mod one_item {
         assert_eq!(items.removes(), 0);
     }
 
+    /// Nothing is moved that no request needs: a login of another site, a card no call pays with, the limits.
+    #[test]
+    fn a_move_reads_only_what_the_request_needs() {
+        let (keys, items, keep) = moving();
+        index(&[stored("shop.example", "me", false), stored("other.example", "me", false)]);
+        items.keep(true, Slot::Password, "shop.example", "me", "made-up-password-5");
+        items.keep(true, Slot::Password, "other.example", "me", "made-up-password-6");
+        reveal(&keep, &keys, "shop.example", "me").unwrap();
+        assert_eq!(items.asks(), 1);
+        assert_eq!(sealed_count(), 1, "the other site's login is where it was");
+    }
+
     /// The owner's tidy lists from the index and the sealed file alone, then removes only the items whose sealed copy
     /// opens and holds the same secret; an item that differs, or wasn't moved, stays.
     #[test]
@@ -2356,6 +2395,64 @@ mod one_item {
         assert!(items.holds(true, Slot::Password, "shop.example", "changed"), "an item that differs stays");
         assert!(items.holds(true, Slot::Password, "shop.example", "unmoved"), "an item not moved stays");
         assert_eq!(reveal(&keep, &keys, "shop.example", "moved").unwrap(), "made-up-password-7", "the sealed copy still opens");
+    }
+
+    /// A card moved while the owner keeps no security codes is sealed without its code, and tidy still takes it as the
+    /// same card.
+    #[test]
+    fn a_card_moved_without_its_code_is_still_tidied() {
+        let (_keys, items, keep) = moving();
+        store::write_json(&cards_path(), &unbrowse_files::CARDS, &[CardInfo { label: "visa".into(), last4: "4242".into(), created: 1, code: true }]).unwrap();
+        let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", Some("123"), "Ada Lovelace").unwrap();
+        items.keep(true, Slot::Card, CARDS, "visa", &serde_json::to_string(&card).unwrap());
+        let r = CardRef::parse("vault:card:visa:number").unwrap();
+        assert_eq!(card_value(&keep, &r, false).unwrap().as_str(), "4242424242424242");
+        let sealed: unbrowse_core::Card = serde_json::from_str(&keep.sealed_secret(Slot::Card, CARDS, "visa").unwrap().unwrap()).unwrap();
+        assert!(!sealed.has_code(), "the sealed copy holds no code the owner doesn't keep");
+        let t = tidy(&keep);
+        assert_eq!(t.removed.len(), 1, "{t:?}");
+        assert!(!items.holds(true, Slot::Card, CARDS, "visa"));
+    }
+
+    /// As the node starts it reads no card from the keystore: the pass that forgets unchosen codes reads sealed cards
+    /// only. Turning keeping codes off, the owner's own act, reaches every card, and removes the item that held a code.
+    #[test]
+    fn startup_reads_no_secret_from_the_keystore() {
+        let (_keys, items, keep) = moving();
+        store::write_json(&cards_path(), &unbrowse_files::CARDS, &[CardInfo { label: "visa".into(), last4: "4242".into(), created: 1, code: true }]).unwrap();
+        let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", Some("123"), "Ada Lovelace").unwrap();
+        items.keep(true, Slot::Card, CARDS, "visa", &serde_json::to_string(&card).unwrap());
+        index(&[stored("shop.example", "me", true)]);
+        items.keep(true, Slot::Password, "shop.example", "me", "made-up-password-11");
+        forget_unchosen_codes(&keep, false);
+        assert_eq!(items.reads(), 0, "nothing at start reads the keystore");
+        assert_eq!(set_keep_codes(&keep, Some(false), "You").unwrap().forgotten, ["visa"]);
+        assert_eq!(items.asks(), 1, "the owner's switch reads the one card");
+        assert!(!items.holds(true, Slot::Card, CARDS, "visa"), "and the item that held its code is gone");
+        assert!(items.holds(true, Slot::Password, "shop.example", "me"), "nothing else is touched");
+    }
+
+    /// The path that caused it: a public read of a site with two logins still in the keystore asks for each once, then
+    /// for none, on the next call and on a fresh run. Only that site's logins are read.
+    #[test]
+    fn a_public_read_of_a_site_with_two_logins_asks_at_most_twice_then_never() {
+        let (keys, items, keep) = moving();
+        let site = "two-logins-public-read.example";
+        index(&[stored(site, "first", false), stored(site, "second", false), stored("another-site.example", "me", false)]);
+        items.keep(true, Slot::Password, site, "first", "made-up-password-12");
+        items.keep(true, Slot::Password, site, "second", "made-up-password-13");
+        items.keep(true, Slot::Password, "another-site.example", "me", "made-up-password-14");
+        let logins = crate::browse::unknown_logins(site);
+        assert_eq!(logins.len(), 2);
+        crate::browse::know_vault_in(site, &keep, &keys, logins.clone()).unwrap();
+        assert_eq!(items.asks(), 2, "two logins, two items, once each");
+        crate::browse::know_vault_in(site, &keep, &keys, crate::browse::unknown_logins(site)).unwrap();
+        assert_eq!(items.asks(), 2, "the next call reads nothing");
+        assert!(crate::browse::unknown_logins(site).is_empty(), "both are known for the run");
+        let fresh = Keep::with(true, &keys, &store::home(), Before::new(Box::new(items.clone()))).unwrap();
+        crate::browse::know_vault_in(site, &fresh, &keys, logins).unwrap();
+        assert_eq!(items.asks(), 2, "a fresh run reads them sealed");
+        assert!(items.holds(true, Slot::Password, "another-site.example", "me") && sealed_count() == 2, "the other site's login wasn't read");
     }
 
     /// `vault move` for a site reads only that site's secrets not yet sealed, and says each by name.

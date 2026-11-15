@@ -269,6 +269,20 @@ deletes nothing — a delete can prompt too and can't be undone. `unbrowse-node 
 secret is sealed now, and `vault tidy --yes` removes each one whose sealed copy opens and holds the same secret.
 `unbrowse-node vault move <site>` (or `move card <label>`, `move --all`) moves on purpose.
 
+*Who reads what.* Listings (`unbrowse_logins`, the window's vault screen, `vault list`) read the indexes only
+(`vault.json`, `cards.json`). Hiding a site's passwords reads that site's logins only, once a run. Filling reads the
+one login or card it fills. Starting the node reads
+no secret from the keystore: the pass that forgets card codes the owner didn't choose to keep reads sealed cards only,
+and a card moved later loses its code as it is sealed.
+
+> **Recovery phrase.** A new node's root key is made from 12 seed words at the standard Ethereum path
+> `m/44'/60'/0'/0/0` (`crates/core/src/seed.rs`), so the same 12 words open the same address in MetaMask, Rabby or any
+> EVM wallet. The words are kept beside the key (`root.key.seed`, or a second Keychain item `root-key.seed`) so the node
+> can show them again. A node made before seed words keeps its key, since its address is its identity on chain. Its 24
+> words are the key's raw bytes written as BIP-39 *entropy*: they restore the key into an Unbrowse node, but a wallet
+> app reading them derives a *different* address. To open such a node's wallet elsewhere, export its key
+> (`wallet export`, an Ethereum keystore file). Restore tells the two apart by word count.
+
 **Website passkeys** are on by default: when the **owner** signs in on a page by hand and the site offers a passkey,
 the node keeps it (sealed under the root key) and answers the prompt itself. A vault login an agent fills arms
 nothing — a passkey signs in as the owner with no password and no second factor, so one an agent could make would be
