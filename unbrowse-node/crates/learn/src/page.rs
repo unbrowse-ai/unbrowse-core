@@ -85,8 +85,7 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     // The page's chrome is not its answer: a search's results sit below a header's menu and a footer's links, and a
     // menu of a hundred labels would spend the text budget before the results are reached (Food Network's search
     // answered with its own navigation). Scripts and styles were already out; nav, header, footer and aside go too.
-    let skip = sel("script, style, noscript, template, svg, nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo]");
-    let skipped: std::collections::HashSet<_> = doc.select(&skip).flat_map(|e| e.descendants().map(|n| n.id())).collect();
+    let skipped = chrome(&doc, CHROME);
     let text_under = |root: scraper::ElementRef<'_>| {
         let mut text = String::new();
         for node in root.descendants() {
@@ -111,12 +110,7 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     // pages use for it, or an article; the body when a page names none. A region is the page's main one for what it
     // holds, not for its name: one that sits in the page's chrome or reads nothing (a "skip to main content" link,
     // a header called `navbar-main`) is passed over, or a page full of results would read as empty.
-    let (main, mut text) = doc
-        .select(&sel("main, [role=main], #main, #content, #main-content, [id*=main], article"))
-        .filter(|e| !skipped.contains(&e.id()))
-        .map(|e| (Some(e.id()), text_under(e)))
-        .find(|(_, text)| !text.is_empty())
-        .unwrap_or((None, String::new()));
+    let (main, mut text) = main_region(&doc, &skipped).map(|e| (Some(e.id()), text_under(e))).unwrap_or((None, String::new()));
     if main.is_none() {
         if let Some(body) = doc.select(&sel("body")).next() {
             text = text_under(body);
@@ -150,6 +144,80 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     let text = text.trim_end();
     let state = state.filter(|v| holds_the_page(v, text));
     json!({ "title": title, "state": state, "text": text, "links": links })
+}
+
+/// What frames a page rather than says it: its scripts and styles, and the navigation, header, footer and asides
+/// every page of the site repeats.
+const CHROME: &str = "script, style, noscript, template, svg, nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo]";
+
+/// The page's controls: what a reader works rather than reads (a form's fields, their labels, its buttons).
+const CONTROLS: &str = "label, option, select, button, textarea, input";
+
+/// The elements a page sets its text in blocks of: one block is one thing it says (a line of a result, a heading).
+const BLOCKS: [&str; 26] = ["p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th", "dd", "dt", "div", "section", "article", "tr", "ul", "ol", "table", "main", "figure", "figcaption", "blockquote", "pre", "dl", "form"];
+
+/// Every node under an element `selector` names.
+fn chrome(doc: &Html, selector: &str) -> std::collections::HashSet<ego_tree::NodeId> {
+    let sel = Selector::parse(selector).expect("static selector");
+    doc.select(&sel).flat_map(|e| e.descendants().map(|n| n.id())).collect()
+}
+
+/// The page's main region: `main`, its ARIA role, the ids pages use for it, or an article, the first that sits outside
+/// the page's chrome (`skipped`) and reads something. None when the page names none.
+fn main_region<'d>(doc: &'d Html, skipped: &std::collections::HashSet<ego_tree::NodeId>) -> Option<scraper::ElementRef<'d>> {
+    let sel = Selector::parse("main, [role=main], #main, #content, #main-content, [id*=main], article").expect("static selector");
+    doc.select(&sel).filter(|e| !skipped.contains(&e.id())).find(|e| e.descendants().any(|n| !skipped.contains(&n.id()) && n.value().as_text().is_some_and(|t| !t.trim().is_empty())))
+}
+
+/// Whether a page, as served, says nothing but the ask back: in its content (its main region where it marks one,
+/// else its body; never its chrome, nor its controls) every block of text is a heading or says back a value it was
+/// asked (`asked`, three characters or more), one or two blocks say it back (a value named at [`crate::shown::RECORDS`]
+/// places or more is listed), and no link stands as a thing of its own: each sits inside a heading's words (`Filter by
+/// <a>category</a>`). A results page sets each record in a block of its own, a line or a card, most often a link; a
+/// page that found nothing for the value says so, naming it, under its headings, and links only from its frame. So
+/// the page is judged by how it is built, never by the words it uses to say it found nothing.
+pub fn says_only_the_ask(body: &str, asked: &[&str]) -> bool {
+    let asked: Vec<String> = asked.iter().map(|a| squash(a).to_lowercase()).filter(|a| a.chars().count() >= 3).collect();
+    if asked.is_empty() || !is_html(body) {
+        return false;
+    }
+    let doc = Html::parse_document(body);
+    let skipped = chrome(&doc, CHROME);
+    let controls = chrome(&doc, CONTROLS);
+    let hidden = |id: ego_tree::NodeId| skipped.contains(&id) || controls.contains(&id);
+    let Some(region) = main_region(&doc, &skipped).or_else(|| doc.select(&Selector::parse("body").expect("static selector")).next()) else { return false };
+    let is = |n: &ego_tree::NodeRef<'_, scraper::Node>, names: &[&str]| n.value().as_element().is_some_and(|e| names.contains(&e.name()));
+    const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
+    // The block a node's text belongs to (the region itself at the top), and whether it sits in a heading.
+    let block_of = |n: ego_tree::NodeRef<'_, scraper::Node>| n.ancestors().take_while(|a| a.id() != region.id()).find(|a| is(a, &BLOCKS)).map_or(region.id(), |a| a.id());
+    let in_heading = |n: ego_tree::NodeRef<'_, scraper::Node>| n.ancestors().take_while(|a| a.id() != region.id()).any(|a| is(&a, &HEADINGS)) || is(&region, &HEADINGS);
+    let mut blocks: Vec<(ego_tree::NodeId, String, bool)> = Vec::new();
+    let mut at_block: std::collections::HashMap<ego_tree::NodeId, usize> = std::collections::HashMap::new();
+    for n in region.descendants().filter(|n| !hidden(n.id())) {
+        let Some(t) = n.value().as_text() else { continue };
+        let at = block_of(n);
+        match at_block.get(&at) {
+            Some(&i) => {
+                blocks[i].1.push(' ');
+                blocks[i].1.push_str(t);
+            }
+            None => {
+                at_block.insert(at, blocks.len());
+                blocks.push((at, t.to_string(), in_heading(n)));
+            }
+        }
+    }
+    let blocks_read: Vec<String> = blocks.iter().map(|(_, t, _)| squash(t).to_lowercase()).collect();
+    let blocks: Vec<(String, bool)> = blocks_read.iter().zip(&blocks).map(|(t, (_, _, h))| (t.clone(), *h)).filter(|(t, _)| t.chars().any(char::is_alphanumeric)).collect();
+    let says_back = |t: &str| asked.iter().any(|a| t.contains(a.as_str()));
+    let anchor = Selector::parse("a[href]").expect("static selector");
+    let a_record = region.select(&anchor).filter(|a| !hidden(a.id())).any(|a| {
+        let label = squash(&a.descendants().filter(|n| !hidden(n.id())).filter_map(|n| n.value().as_text().map(|t| t.to_string())).collect::<Vec<_>>().join(" ")).to_lowercase();
+        let whole = at_block.get(&block_of(*a)).map(|&i| blocks_read[i].as_str()).unwrap_or_default();
+        !label.is_empty() && (!in_heading(*a) || a.descendants().skip(1).any(|n| is(&n, &BLOCKS)) || label == whole)
+    });
+    let echoes = blocks.iter().filter(|(t, _)| says_back(t)).count();
+    !a_record && (1..crate::shown::RECORDS).contains(&echoes) && blocks.iter().all(|(t, heading)| *heading || says_back(t))
 }
 
 /// The fewest words a page's text must have for its state to be judged against it: an app shell's text ("Loading…")

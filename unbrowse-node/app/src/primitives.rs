@@ -276,6 +276,29 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
     let simple = |title: &str, script: &str| page(title, "", script).into_response();
     match id.as_str() {
         "plain" => simple("Search items", "fetch('/api/plain/search?q=' + enc(q)).then(json).then(show);"),
+        // A search the page asks its own API for, which tells the API the page's address for its logs: for a value the
+        // site holds nothing for, the API answers its envelope alone (the ask said back and its cache's bookkeeping,
+        // no results place at all). Asked first, on a fresh node.
+        "first-unknown-api" => simple("Search items", "fetch('/api/first-unknown-api/search?q=' + enc(q) + '&page_url=' + enc(location.href)).then(json).then(show);"),
+        // A search page the server renders: results in its main part, a heading's word linking to the site's
+        // categories, sponsors after its footer. For a value the site holds nothing for, it says so under its
+        // headings and links only from that frame. Asked first, on a fresh node.
+        "first-unknown-page" => {
+            let q = asked.get("q").cloned().unwrap_or_default();
+            let found: String = if nothing_for(&q) {
+                format!("<div class=\"callout\"><p>There was nothing for '{q}'</p></div>")
+            } else {
+                records(&q).iter().map(|r| format!("<a class=\"card\" href=\"/item/{t}\"><h3>{t}</h3><p>{p} for the kitchen, from the shop's own range</p></a>", t = r["title"].as_str().unwrap_or_default(), p = r["price"])).collect()
+            };
+            let n = if nothing_for(&q) { 0 } else { 3 };
+            Html(format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>Search items</title></head><body><a href=\"#content\">Skip to main content</a><nav><a href=\"/\">Home</a> <a href=\"/about\">About this shop</a></nav>\
+                 <main id=\"content\"><div><h2>Filter by <a href=\"/categories\">category</a></h2><form><input type=\"checkbox\" id=\"c1\"><label for=\"c1\">Kettles</label><input type=\"checkbox\" id=\"c2\"><label for=\"c2\">Teapots</label></form></div>\
+                 <div><h2>Search results</h2><form action=\"\" method=\"get\"><p><strong>{n}</strong> items for \"{q}\"</p><input type=\"search\" name=\"q\" id=\"q\"><button>Search</button></form>{found}</div></main>\
+                 <footer><a href=\"/help\">Help</a> <a href=\"/returns\">Returns</a></footer><div class=\"sponsors\"><a href=\"http://localhost/sponsor-one\"><span>Sponsor One</span> <span>Gold sponsor</span></a> <a href=\"http://localhost/sponsor-two\"><span>Sponsor Two</span> <span>Silver sponsor</span></a></div><a href=\"/sitemap\">Site map</a><script>window.started = true;</script></body></html>"
+            ))
+            .into_response()
+        }
         // A token the page's own HTML carries, good for this visitor only.
         "html-token" => {
             let visitor = cookie(&headers, "v").unwrap_or_else(|| new_id(&db, "v_"));
@@ -536,6 +559,10 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
     let mut site = db.lock().expect("the site's state");
     match id.as_str() {
         "plain" | "frame" | "worker" | "unknown-elsewhere" => Json(results(&id, &q)).into_response(),
+        "first-unknown-api" if nothing_for(&q) => Json(json!({ "request": { "client_request_parameters": { "client_url": get("page_url"), "user_query": q } },
+            "caching": { "search": { "name": "PX-1x7o:XX-T:sr-Q:9ad9ba12+CS:some", "acceptable_names": ["PX-1x7o:XX-T:std-Q:9ad9ba12+CS:some"], "statsd_bucket": "search.cache.metadata.search_results", "utilization": { "hit": true } } } }))
+        .into_response(),
+        "first-unknown-api" => Json(results(&id, &q)).into_response(),
         "lies" => Json(results(&id, "kettle")).into_response(),
         "html-token" => {
             let visitor = cookie(&headers, "v").unwrap_or_default();
@@ -939,7 +966,7 @@ pub fn learn_then_confirm_costed(base: &str, row: &Row, cost: &mut Cost) -> Resu
     // The site turned the called value away to another page: it has nothing for it, the route stands as it was, and
     // the verdict is that the browse could not tell (`api::goal` answers the agent `how: elsewhere`).
     let confirmation = match confirmation {
-        Err(learn::Unlearned::Elsewhere(why)) => {
+        Err(learn::Unlearned::Elsewhere(why) | learn::Unlearned::Nothing(why)) => {
             learn::confirm::Confirmation { verdict: learn::confirm::Confirmed::CannotTell { why }, standing: route.clone(), sent_beside: 0, answer: None }
         }
         other => other.map_err(|e| format!("the confirming browse learned nothing: {e}"))?,
@@ -954,7 +981,7 @@ pub fn learn_then_confirm_costed(base: &str, row: &Row, cost: &mut Cost) -> Resu
             let name = standing.inputs.iter().find(|i| i.default.as_deref() == Some(row.called())).or_else(|| standing.inputs.iter().find(|i| i.name == input)).map(|i| i.name.clone()).unwrap_or_else(|| input.clone());
             let asked = HashMap::from([(name, u.to_string())]);
             let seen = match learn::confirm::confirm_by_use(&walks, &page(u), goal, "You", &standing, &asked, None) {
-                Err(learn::Unlearned::Elsewhere(why)) => learn::confirm::Confirmation { verdict: learn::confirm::Confirmed::CannotTell { why }, standing: standing.clone(), sent_beside: 0, answer: None },
+                Err(learn::Unlearned::Elsewhere(why) | learn::Unlearned::Nothing(why)) => learn::confirm::Confirmation { verdict: learn::confirm::Confirmed::CannotTell { why }, standing: standing.clone(), sent_beside: 0, answer: None },
                 other => other.map_err(|e| format!("the confirming browse of {u}, a value the site holds nothing for, did not say the site has nothing for it: {e}"))?,
             };
             cost.harness_sent += seen.sent_beside;
@@ -997,6 +1024,23 @@ pub fn run_row(base: &str, row: &Row) -> Result<(), String> {
             Err(learn::Unlearned::Loading | learn::Unlearned::Hands(_)) => Ok(()),
             Err(other) => Err(format!("it was refused for another reason: {other}")),
             Ok((route, _)) => Err(format!("the node kept a route ({} {}) for a page only a person passes", route.method, route.path)),
+        };
+    }
+    if nothing_for(row.walked()) {
+        // A value the site holds nothing for, asked first on a fresh node: the learn keeps no route, and says the site
+        // has nothing for it.
+        let walks = learn::Walks::default();
+        let mut settings = store::load_settings();
+        settings.headless_only = true;
+        store::save_settings(&settings)?;
+        a_rows_browser();
+        let learned = learn::learn_goal_walked(&walks, &format!("{base}{}?q={}", row.page, row.walked()), "search items", "You", &|_| {}, None);
+        let kept = store::load_routes();
+        return match learned {
+            Err(learn::Unlearned::Nothing(_)) if kept.is_empty() => Ok(()),
+            Err(learn::Unlearned::Nothing(_)) => Err(format!("it said the site has nothing for the value, and kept {} route(s) all the same", kept.len())),
+            Err(other) => Err(format!("it kept no route, for another reason: {other}")),
+            Ok((route, _, _)) => Err(format!("the node kept a route ({} {}) from a walk that saw no record", route.method, route.path)),
         };
     }
     learn_then_call(base, row, row.walked(), row.called())?.passes(row, row.called())

@@ -404,14 +404,91 @@ pub fn lists_nothing(data: &Value, asked: &[&str]) -> bool {
 /// a page whose every link is frame links nowhere, where the other answer links somewhere of its own (two links or
 /// more). Two answers alike link alike, and say nothing of being empty: that is a call deaf to its caller.
 pub fn lists_nothing_beside(data: &Value, asked: &[&str], beside: Option<&Value>) -> bool {
+    lists_nothing_walked(data, asked, beside, None)
+}
+
+/// What a walk holds to judge one of its answers by alone, where no other answer stands beside it (a first learn):
+/// the values the answered request sent (`slots::slots`, its address, body and headers), what the walked page showed
+/// (`shown`), and the page's own document where the answer is the page read.
+#[derive(Clone, Debug, Default)]
+pub struct Walked<'a> {
+    pub sent: Vec<String>,
+    pub shown: Option<&'a crate::shown::Shown>,
+    pub document: Option<&'a str>,
+}
+
+impl<'a> Walked<'a> {
+    /// The walk's record `e` of the answered request, and what the walked page showed.
+    pub fn of(e: &'a Exchange, shown: Option<&'a crate::shown::Shown>) -> Walked<'a> {
+        let body = e.response_body.as_deref().unwrap_or_default();
+        let markup = crate::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), body) && serde_json::from_str::<Value>(body).is_err();
+        let mut sent: Vec<String> = crate::slots::slots(e).into_iter().map(|s| s.value).collect();
+        sent.push(e.url.as_str().to_string());
+        Walked { sent, shown, document: markup.then_some(body) }
+    }
+}
+
+/// [`lists_nothing_beside`], with what the walk holds (`walked`) to judge the answer by on its own, the site's page the
+/// judge. A page read lists nothing, too, when its document says nothing but the ask back (`page::says_only_the_ask`:
+/// headings and the value named, no link of a record's) and its state lists nothing. JSON lists nothing, too, when it
+/// holds a list and no list of records (none holds an object or a list), says back what the request sent, and holds
+/// nothing of its own besides: no phrase, no text naming a value asked beside more, and nothing the page showed
+/// (`Shown::says_of`, where the page shows enough to judge by). What is left is the request said back and the site's
+/// bookkeeping (cache names, buckets, flags), which an empty answer carries as readily as a full one.
+pub fn lists_nothing_walked(data: &Value, asked: &[&str], beside: Option<&Value>, walked: Option<&Walked>) -> bool {
     let read_page = |d: &Value| d.as_object().is_some_and(|o| o.contains_key("links") && o.contains_key("text") && o.keys().all(|k| matches!(k.as_str(), "title" | "state" | "text" | "links")));
     if read_page(data) {
         let urls = |d: &Value| d["links"].as_array().map(|l| l.iter().filter_map(|x| x["url"].as_str().map(str::to_string)).collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
         let own = urls(data);
         let frame = beside.filter(|b| read_page(b)).map(urls).filter(|theirs| theirs.difference(&own).count() >= 2).unwrap_or_default();
         let links_nowhere = data["links"].as_array().is_some_and(|l| l.iter().all(|x| x["url"].as_str().is_some_and(|u| frame.contains(u))));
-        return links_nowhere && (data["state"].is_null() || lists_nothing(&data["state"], asked));
+        let says_only_the_ask = || walked.and_then(|w| w.document).is_some_and(|d| crate::page::says_only_the_ask(d, asked));
+        return (links_nowhere || says_only_the_ask()) && (data["state"].is_null() || lists_nothing_walked(&data["state"], asked, None, walked.map(|w| Walked { document: None, ..w.clone() }).as_ref()));
     }
+    lists_nothing_json(data, asked) || walked.is_some_and(|w| holds_nothing_of_its_own(data, asked, w))
+}
+
+/// Whether JSON holds a list and no list of records, says back what its request sent (`walked.sent`, or a value
+/// asked), and holds nothing of its own besides ([`lists_nothing_walked`]).
+fn holds_nothing_of_its_own(data: &Value, asked: &[&str], walked: &Walked) -> bool {
+    let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    let sent = |s: &str| walked.sent.iter().any(|v| same(v, s)) || asked.iter().any(|v| same(v, s));
+    let asked: Vec<String> = asked.iter().map(|a| a.trim().to_lowercase()).filter(|a| a.chars().count() >= 3).collect();
+    let (mut lists, mut records, mut echoed) = (0usize, false, false);
+    let mut own: Vec<Value> = Vec::new();
+    fn walk(v: &Value, depth: usize, f: &mut dyn FnMut(&Value)) {
+        if depth > 32 {
+            return;
+        }
+        f(v);
+        match v {
+            Value::Array(items) => items.iter().for_each(|x| walk(x, depth + 1, f)),
+            Value::Object(o) => o.values().for_each(|x| walk(x, depth + 1, f)),
+            _ => {}
+        }
+    }
+    walk(data, 0, &mut |v| match v {
+        Value::Array(items) => {
+            lists += 1;
+            records |= items.iter().any(|x| x.is_object() || x.is_array());
+        }
+        Value::String(s) if sent(s) => echoed = true,
+        Value::String(s) if !crate::goal::link(s.trim()) => own.push(v.clone()),
+        Value::Number(_) => own.push(v.clone()),
+        _ => {}
+    });
+    if lists == 0 || records || !echoed {
+        return false;
+    }
+    let a_phrase = |t: &str| t.contains(' ') && t.chars().count() >= 4;
+    let names_the_ask = |t: &str| asked.iter().any(|a| t.contains(a.as_str()) && t.len() > a.len());
+    let telling = own.iter().filter_map(Value::as_str).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()).any(|t| a_phrase(&t) || names_the_ask(&t));
+    let shown = walked.shown.filter(|s| s.judges()).is_some_and(|s| s.says_of(&Value::Array(own.clone())));
+    !telling && !shown
+}
+
+/// [`lists_nothing`]'s JSON reading: a list, every list empty, nothing said besides the ask.
+fn lists_nothing_json(data: &Value, asked: &[&str]) -> bool {
     // (lists seen, something said besides the ask)
     fn walk(v: &Value, asked: &[&str], depth: usize, seen: &mut (usize, bool)) {
         if depth > 32 || seen.1 {
@@ -631,6 +708,70 @@ mod tests {
         assert!(said_failure(&failed).is_some_and(|m| m.contains("Internal Server Error")));
         let partly = json!({ "errors": [{ "message": "one field failed" }], "data": { "search": { "results": [{ "name": "Riverside" }] } } });
         assert!(said_failure(&partly).is_none());
+    }
+
+    /// The walk that exposed it, as a first learn: a library's search answered a value it has nothing for with its
+    /// envelope alone, the request said back (the value, the page's address) beside its cache's bookkeeping and a list
+    /// of the cache's names, and no records place at all. Alone, that read as something said; held to what its
+    /// request sent and what the page showed, it lists nothing. The same call with its records, a list of names that
+    /// name the value, a notice in words, or a record that holds no list, each says something.
+    #[test]
+    fn an_answer_holding_only_the_ask_said_back_and_its_bookkeeping_lists_nothing() {
+        let call = "https://lib.example/services/search/page?user_query=qzxv&hits_per_page=50&client_url=https%3A%2F%2Flib.example%2Fsearch%3Fquery%3Dqzxv";
+        let envelope = json!({ "request": { "client_request_parameters": { "client_url": "https://lib.example/search?query=qzxv", "user_query": "qzxv" } },
+            "caching": { "search": { "name": "PX-1x7o:XX-T:sr-Q:9ad9ba12+CS:some", "acceptable_names": ["PX-1x7o:XX-T:std-Q:9ad9ba12+CS:some"], "statsd_bucket": "search.cache.metadata.search_results", "utilization": { "hit": true, "miss": false } } } });
+        let e = ex("GET", call, 200, &envelope.to_string());
+        let walked = Walked::of(&e, None);
+        let asked = ["qzxv"];
+        assert!(!lists_nothing(&envelope, &asked), "alone, the cache's names are something said");
+        assert!(lists_nothing_walked(&envelope, &asked, None, Some(&walked)), "the ask said back and the site's bookkeeping list nothing");
+        let mut found = envelope.clone();
+        found["response"] = json!({ "hits": { "hits": [{ "title": "Qzxv and the sea", "identifier": "qzxv-1" }] } });
+        assert!(!lists_nothing_walked(&found, &asked, None, Some(&walked)), "a list of records");
+        let named = json!({ "query": "lamp", "suggestions": ["lamp-shade", "lamp-oil"] });
+        assert!(!lists_nothing_walked(&named, &["lamp"], None, Some(&Walked::of(&ex("GET", "https://shop.example/suggest?query=lamp", 200, &named.to_string()), None))), "names that name the value");
+        let notice = json!({ "user_query": "qzxv", "notices": ["the search is down for a moment"] });
+        assert!(!lists_nothing_walked(&notice, &asked, None, Some(&walked)), "words of the site's own");
+        let record = json!({ "user_query": "qzxv", "status": "SHIPPED" });
+        assert!(!lists_nothing_walked(&record, &asked, None, Some(&walked)), "no list: nothing said of one to fill");
+        let unasked = json!({ "names": ["PX-1x7o"], "bucket": "search.cache" });
+        assert!(!lists_nothing_walked(&unasked, &asked, None, Some(&walked)), "a call that says nothing of the ask answers something else");
+    }
+
+    /// The walk that exposed it, as a first learn: a search page rendered on the server for a value it has nothing for
+    /// says so under its headings, and links only from its frame: a heading's word (`Filter by category`), its
+    /// sponsors after the main part, its footer. Read alone, those links were the answer's records. Judged by how the
+    /// page is built, it lists nothing; the same page with results, even one, or with lines naming the value, or with
+    /// picks of its own, lists something.
+    #[test]
+    fn a_page_that_says_only_the_ask_back_under_its_headings_lists_nothing() {
+        let page = |q: &str, found: &str| {
+            format!(
+                "<!doctype html><html><head><title>Search</title></head><body><a href=\"#content\">Skip to main content</a><header><nav><a href=\"/\">Home</a></nav></header>\
+                 <main id=\"content\"><div class=\"panel\"><h2>Filter by <a href=\"/categories/\">category</a></h2><form><ul><li><input type=\"checkbox\" id=\"c1\"><label for=\"c1\">Lamps</label></li><li><input type=\"checkbox\" id=\"c2\"><label for=\"c2\">Rugs</label></li></ul><button>Apply</button></form></div>\
+                 <div><h2>Search results</h2><form action=\"/search/\"><p><strong>{n}</strong> items for \"{q}\"</p><label for=\"o\">Order by</label><select id=\"o\"><option>Relevance</option></select></form>{found}</div></main>\
+                 <footer><a href=\"/help/\">Help</a></footer><div class=\"sponsors\"><a href=\"https://sponsor-one.example/\"><span>Sponsor One</span><span>Gold sponsor</span></a><a href=\"https://sponsor-two.example/\"><span>Sponsor Two</span></a></div><a href=\"/sitemap/\">Site map</a></body></html>",
+                n = if found.is_empty() { 0 } else { 4 }
+            )
+        };
+        let read = |body: &str, q: &str| {
+            let url = format!("https://shop.example/search/?q={q}");
+            let e = Exchange { response_mime: "text/html".into(), ..ex("GET", &url, 200, body) };
+            let data = crate::page::read(body, &e.url);
+            let nothing = lists_nothing_walked(&data, &[q], None, Some(&Walked::of(&e, None)));
+            (lists_nothing(&data, &[q]), nothing)
+        };
+        let none = page("qzxv", "<div class=\"callout\"><p>We found nothing for 'qzxv'</p></div>");
+        assert_eq!(read(&none, "qzxv"), (false, true), "alone its frame's links were records; built as it is, it lists nothing");
+        let card = |name: &str| format!("<a class=\"card\" href=\"/item/{name}/\"><h3><span>{name}</span><span>Nov 2026</span></h3><p>A {name} for the reading corner.</p></a>");
+        let four: String = ["brass-lamp", "desk-lamp", "floor-lamp", "lamp-shade"].iter().map(|n| card(n)).collect();
+        assert!(!read(&page("lamp", &four), "lamp").1, "results");
+        assert!(!read(&page("lamp", &card("brass-lamp")), "lamp").1, "one result is a result");
+        let lines = "<ul><li>lamp oil, 1 l</li><li>lamp wick, cotton</li><li>lamp glass, clear</li></ul>";
+        assert!(!read(&page("lamp", lines), "lamp").1, "lines that name the value, at three places");
+        let picks = "<div class=\"callout\"><p>We found nothing for 'qzxv'</p></div><ul><li><a href=\"/item/rug/\">A wool rug</a></li></ul>";
+        assert!(!read(&page("qzxv", picks), "qzxv").1, "picks of its own are things it lists");
+        assert!(!read(&none, "").1, "a page asked no value says nothing back");
     }
 
     fn ex(method: &str, url: &str, status: u16, body: &str) -> Exchange {

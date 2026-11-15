@@ -132,6 +132,12 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
                     crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
                     return Ok(json!({ "how": "elsewhere", "why": why, "route": route_json(&route) }));
                 }
+                // The browser's walk for this value found nothing: the site answered and has nothing for it. The route
+                // stands as it was.
+                Ok(Err(Unlearned::Nothing(why))) => {
+                    crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
+                    return Ok(json!({ "how": "nothing", "why": why, "route": route_json(&route) }));
+                }
                 Ok(Err(why)) => {
                     let why = format!("the browser's walk for this value learned nothing: {why}");
                     crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
@@ -406,6 +412,9 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         Err(Unlearned::Gone(why)) => return Err((StatusCode::BAD_GATEWAY, why)),
         // The site turned the value away to another page: it has nothing for it, and no route is kept from that page.
         Err(Unlearned::Elsewhere(why)) => json!({ "how": "elsewhere", "why": why }),
+        // The site answered the page's ask and has nothing for the value: no route is kept from a walk that saw no
+        // record.
+        Err(Unlearned::Nothing(why)) => json!({ "how": "nothing", "why": why }),
         // The agent gave up on this ask (cancelled it, or hung up): nothing more is opened for it.
         Err(_) if super::mcp::ask_stop().load(std::sync::atomic::Ordering::Relaxed) => {
             return Err((StatusCode::REQUEST_TIMEOUT, agent_browser_core::session::STOPPED.to_string()))
