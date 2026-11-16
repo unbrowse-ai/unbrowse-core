@@ -75,10 +75,21 @@ pub struct Held {
     pub records: Option<usize>,
     /// How many of its own lines the answer said, as compared (`said_lines`).
     pub lines: usize,
-    /// Those lines by mark (`marks_of`), never their text: what a later call is held against to say whether it is
-    /// this answer again (`confirm::by_its_call`).
+    /// Its lines by mark (`marks_of`), and what it says, its values by mark (`said_of`), never their text: what a later
+    /// call is held against to say whether it is this answer again (`confirm::by_its_call`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<String>,
+    /// Whether the answer said back a value it was asked, on a line of its own (a warm call only; None elsewhere). A
+    /// route whose first answer never said its value (a company's statement, figures and no name) answers about a thing
+    /// without naming it, and its next answers are not held to saying theirs (`confirm::by_its_call`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<bool>,
+    /// Its records, each by one mark (`rows_of`): the records at its own records place, what a frame's per-load noise
+    /// (a token, a time, a rotating strip beside them) never reaches. Empty for an answer that holds no list of records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<String>,
 }
 
 /// What a confirming browse held the route's answer against.
@@ -168,32 +179,124 @@ pub fn asked(route: &crate::store::Route, given: &HashMap<String, String>) -> Ve
 pub fn held(route: &crate::store::Route, data: &serde_json::Value) -> Held {
     let place = route.heard.records_at.clone();
     let records = place.as_deref().and_then(|p| super::confirm::count_at(data, p));
-    Held { bytes: data.to_string().len(), records_at: place, records, lines: super::confirm::lines_of(data), marks: marks_of(data) }
+    Held { bytes: data.to_string().len(), records_at: place, records, lines: super::confirm::lines_of(data), marks: marks_of(data), said: said_of(data), named: None, rows: rows_of(data).unwrap_or_default() }
 }
 
-/// How many of an answer's lines a sighting keeps by mark: enough for a page of records, bounded.
-pub const MARKS: usize = 256;
-
-/// An answer's own lines (`confirm::lines_said`) by mark, sorted, the first [`MARKS`].
+/// An answer's own lines (`confirm::lines_said`) by mark, sorted, the lowest [`SAID`].
 pub fn marks_of(data: &serde_json::Value) -> Vec<String> {
     let mut out: Vec<String> = super::confirm::lines_said(data).iter().map(|l| mark(l)).collect();
     out.sort();
     out.dedup();
-    out.truncate(MARKS);
+    out.truncate(SAID);
     out
 }
 
-/// The marks of the answer the route's first sighting held: its latest call that answered for the values it was
+/// How many of an answer's values a sighting keeps by mark: the lowest marks, so two answers' kept marks are drawn from
+/// the same part of the marks' range and compare as their wholes do.
+pub const SAID: usize = 512;
+
+/// What an answer says, by mark: every text and number it holds (read as its records, `confirm::as_records`), a reading
+/// of the clock aside (a time it was made, which moves whatever was asked), sorted, the lowest [`SAID`]. Its values,
+/// not only its lines: a statement of figures says one line of words and hundreds of numbers, a package's downloads
+/// by day one name and a count a day, and two such answers for two values differ in their numbers.
+pub fn said_of(data: &serde_json::Value) -> Vec<String> {
+    fn walk(v: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
+        match v {
+            _ if depth > 32 => {}
+            serde_json::Value::String(s) if !s.trim().is_empty() && !a_clock_reading(s) => out.push(mark(s.trim())),
+            serde_json::Value::Number(n) if !n.as_f64().is_some_and(clock_number) => out.push(mark(&n.to_string())),
+            serde_json::Value::Array(items) => items.iter().for_each(|x| walk(x, depth + 1, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| walk(x, depth + 1, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&super::confirm::as_records(data), 0, &mut out);
+    out.sort();
+    out.dedup();
+    out.truncate(SAID);
+    out
+}
+
+/// An answer's records, each by one mark: the records at its own records place, the list of objects holding the most of
+/// them (two or more), read as its records (`confirm::as_records`). A record's mark is over its values, a field every
+/// record repeats left out (a list's own stamp, the same on each) and a reading of the clock left out (an id made of
+/// the time, a fetch's moment): what one record says that another does not. None where the answer holds no such list.
+pub fn rows_of(data: &serde_json::Value) -> Option<Vec<String>> {
+    fn lists<'a>(v: &'a serde_json::Value, depth: usize, best: &mut Option<&'a Vec<serde_json::Value>>) {
+        match v {
+            _ if depth > 32 => {}
+            serde_json::Value::Array(items) => {
+                let n = items.iter().filter(|x| x.is_object()).count();
+                if n >= 2 && best.is_none_or(|b| n > b.iter().filter(|x| x.is_object()).count()) {
+                    *best = Some(items);
+                }
+                items.iter().for_each(|x| lists(x, depth + 1, best));
+            }
+            serde_json::Value::Object(o) => o.values().for_each(|x| lists(x, depth + 1, best)),
+            _ => {}
+        }
+    }
+    let read = super::confirm::as_records(data);
+    let mut best = None;
+    lists(&read, 0, &mut best);
+    let records: Vec<&serde_json::Map<String, serde_json::Value>> = best?.iter().filter_map(serde_json::Value::as_object).collect();
+    let repeated = |k: &str, v: &serde_json::Value| records.iter().all(|r| r.get(k) == Some(v));
+    let mut out: Vec<String> = records
+        .iter()
+        .map(|r| {
+            let mut values: Vec<String> = Vec::new();
+            for (k, v) in r.iter().filter(|(k, v)| !repeated(k, v)) {
+                let mut leaves = Vec::new();
+                said_into(v, 0, &mut leaves);
+                values.extend(leaves.into_iter().map(|l| format!("{k}={l}")));
+            }
+            values.sort();
+            mark(&values.join("\u{1f}"))
+        })
+        .collect();
+    out.sort();
+    Some(out)
+}
+
+/// The texts and numbers `v` holds, trimmed, a reading of the clock aside.
+fn said_into(v: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
+    match v {
+        _ if depth > 32 => {}
+        serde_json::Value::String(s) if !s.trim().is_empty() && !a_clock_reading(s) => out.push(s.trim().to_string()),
+        serde_json::Value::Number(n) if !n.as_f64().is_some_and(clock_number) => out.push(n.to_string()),
+        serde_json::Value::Array(items) => items.iter().for_each(|x| said_into(x, depth + 1, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| said_into(x, depth + 1, out)),
+        _ => {}
+    }
+}
+
+/// A number that reads as the clock now, in seconds or milliseconds since 1970, within two years of it.
+fn clock_number(f: f64) -> bool {
+    let now = now_ms() as f64;
+    let year = 365.0 * 24.0 * 3600.0 * 1000.0;
+    (f - now).abs() < 2.0 * year || (f * 1000.0 - now).abs() < 2.0 * year
+}
+
+/// A text that reads as a moment, a date with a time of day (`2026-11-16T09:28:41Z`), or as the clock's number.
+fn a_clock_reading(s: &str) -> bool {
+    let t = s.trim();
+    let b = t.as_bytes();
+    let dated = b.len() >= 16 && b[4] == b'-' && b[7] == b'-' && (b[10] == b'T' || b[10] == b' ') && b[13] == b':' && b[..4].iter().all(u8::is_ascii_digit);
+    dated || t.parse::<f64>().is_ok_and(clock_number)
+}
+
+/// What the answer the route's first sighting held says (`said_of`): its latest call that answered for the values it was
 /// learned on. None where no such call was kept.
-pub fn first_answer(route: &crate::store::Route) -> Option<Vec<String>> {
+pub fn first_answer(route: &crate::store::Route) -> Option<Held> {
     first_answer_in(&folder(), route)
 }
 
-fn first_answer_in(dir: &std::path::Path, route: &crate::store::Route) -> Option<Vec<String>> {
+fn first_answer_in(dir: &std::path::Path, route: &crate::store::Route) -> Option<Held> {
     let own = asked(route, &HashMap::new());
     let path = dir.join(format!("{}.jsonl", route.id.replace(['/', '\\', '.'], "_")));
     let text = std::fs::read_to_string(path).ok()?;
-    text.lines().rev().filter_map(|l| serde_json::from_str::<Sighting>(l).ok()).find(|s| s.ok && s.asked == own && s.answer.as_ref().is_some_and(|a| !a.marks.is_empty())).and_then(|s| s.answer).map(|a| a.marks)
+    text.lines().rev().filter_map(|l| serde_json::from_str::<Sighting>(l).ok()).find(|s| s.ok && s.asked == own && s.answer.as_ref().is_some_and(|a| !a.said.is_empty())).and_then(|s| s.answer)
 }
 
 /// Each site's last page load in a browser of this node: when, and the marks of the values its address held.
@@ -258,7 +361,9 @@ fn of_route_in(dir: &std::path::Path, route: &str) -> Vec<Sighting> {
 pub fn called(route: &crate::store::Route, given: &HashMap<String, String>, data: Option<&serde_json::Value>, ok: bool, ms: u64, rung: u8) {
     let asked = asked(route, given);
     let since_load = since_load(&route.root, &asked);
-    let s = Sighting { at_ms: now_ms(), how: How::Call, asked, sent: Vec::new(), answer: data.map(|d| held(route, d)), walked: None, compared: None, ok, ms, rung, since_load };
+    let values: Vec<String> = route.inputs.iter().filter(|i| !i.secret).filter_map(|i| given.get(&i.name).or(i.default.as_ref())).map(|v| v.trim().to_lowercase()).filter(|v| v.chars().count() >= 2).collect();
+    let answer = data.map(|d| Held { named: Some(super::confirm::lines_said(d).iter().any(|l| values.iter().any(|v| l.contains(v.as_str())))), ..held(route, d) });
+    let s = Sighting { at_ms: now_ms(), how: How::Call, asked, sent: Vec::new(), answer, walked: None, compared: None, ok, ms, rung, since_load };
     keep(&route.id, &s);
 }
 
