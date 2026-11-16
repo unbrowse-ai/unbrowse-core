@@ -3819,6 +3819,9 @@ mod tests {
                 self.0.push(req.url.path().to_string());
                 ScriptDoor.fetch(req)
             }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
         }
         crate::sandbox::DOOR_PASS_IN_TEST.set(Some(crate::sandbox::door_pass_on(None)));
         let mut c = client_on_a_page();
@@ -5329,7 +5332,7 @@ mod strangers_tests {
             client.wire = Some(wire);
             match graph {
                 Some(g) => {
-                    let _ = client.run_with(&g, &HashMap::new());
+                    let _ = client.run_with(&g, None, &HashMap::new());
                 }
                 None => {
                     let _ = client.run(&HashMap::new());

@@ -177,7 +177,7 @@ pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inp
                     Err((code, e)) => Err((code, said(Value::String(e)).as_str().unwrap_or_default().to_string())),
                 }
             };
-            let Some((e, bounty)) = due else { return finish(node, entry, free(inputs, fields).await) };
+            let Some((e, bounty)) = due else { return named_now(finish(node, entry, free(inputs, fields).await), now.as_deref(), &id) };
             match call_entry(node, a, &format!("{e:#x}"), inputs.clone(), "", ForGoal::default(), fields.clone()).await {
                 // A paid try that couldn't start (the fee over the owner's maximum or the key's cap, no node serving the
                 // body, the chain unread) sent nothing: the call runs free, as it would have.
@@ -204,7 +204,7 @@ pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inp
         }
         None => call_entry(node, a, &id, inputs, "", ForGoal::default(), fields).await,
     };
-    finish(node, entry, called)
+    named_now(finish(node, entry, called), now.as_deref(), &id)
 }
 
 /// A call's answer, once a use that ran and failed has demoted the entry in this node only (R5.4), as one a goal picked
@@ -215,6 +215,11 @@ fn finish(node: &Node, entry: Option<alloy::primitives::FixedBytes<32>>, called:
             node.share.demote(entry);
         }
     }
+    called
+}
+
+/// A call's answer under the route that took the place of the one asked for (`now`, `id` the one asked for), saying so.
+fn named_now(called: Result<Value, Fail>, now: Option<&str>, id: &str) -> Result<Value, Fail> {
     match (called, now) {
         (Ok(mut answer), Some(now)) => {
             if let Some(o) = answer.as_object_mut() {

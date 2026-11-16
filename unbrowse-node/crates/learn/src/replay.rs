@@ -1935,6 +1935,9 @@ mod signing_tests {
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.0.fetch(req)
             }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
             fn browser_made(&self, exchange: usize) -> bool {
                 exchange == 1
             }
@@ -2775,6 +2778,9 @@ mod rekey_tests {
                 Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: self.0,
                     response_headers: vec![("set-cookie".into(), "_abck=x; Path=/; Max-Age=3600".into())], response_body: Some("{\"error\":\"Not Found\"}".into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
             }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
         }
         let asked = HashMap::from([("q".to_string(), "zzqxjvkw".to_string())]);
         let not_found = replay(&graph, &asked, &mut Answers(404)).expect_err("a 404 is no answer");
@@ -2840,6 +2846,9 @@ mod packed_tests {
                 main_frame: None,
             })
         }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
     }
 
     /// A page packed its search into JSON and sent that encoded. A call packs its own word the same way: into the
@@ -2894,6 +2903,9 @@ mod fill_tests {
                 resource_type: Some("XHR".into()),
                 main_frame: None,
             })
+        }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
         }
     }
 

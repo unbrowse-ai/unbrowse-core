@@ -183,7 +183,7 @@ fn what_the_records_offer_where_the_trial_finds_no_word() {
         let Some(trace) = capture.file_stem().and_then(|s| s.to_str()).and_then(|s| trace_from_walk(&dir, s)) else { continue };
         by_site.entry(said("site")).or_default().push((said("url"), said("goal"), trace));
     }
-    let asked_of = |url: &str, goal: &str, trace: &Trace| -> Vec<String> { walk_inputs(url, &path_inputs(url, goal, trace).0).into_iter().map(|i| i.value).collect() };
+    let asked_of = |url: &str, goal: &str, trace: &Trace| -> Vec<String> { walk_inputs(url, &path_inputs(url, goal, trace).0, &trace.exchanges).into_iter().map(|i| i.value).collect() };
     let (mut sites, mut none_today, mut now_one, mut said_back, mut not_said_back, mut cannot_tell) = (0usize, 0usize, 0usize, Vec::new(), Vec::new(), 0usize);
     for (site, walks) in &by_site {
         let [(url, goal, first), (other_url, other_goal, second), ..] = &walks[..] else { continue };
@@ -262,7 +262,7 @@ fn the_page_a_bodys_plan_writes_for_the_second_word() {
         // What the node asks the page, as `route_of_by` takes it: the address's own values and the path's.
         let asked_of = |case: &kept::Case| -> Vec<(String, String)> {
             let goal = goals.get(&case.url).cloned().unwrap_or_default();
-            walk_inputs(&case.url, &path_inputs(&case.url, &goal, &case.trace).0).into_iter().map(|i| (i.name, i.value)).collect()
+            walk_inputs(&case.url, &path_inputs(&case.url, &goal, &case.trace).0, &case.trace.exchanges).into_iter().map(|i| (i.name, i.value)).collect()
         };
         let asked = asked_of(first);
         let goal = goals.get(&first.url).cloned().unwrap_or_default();
