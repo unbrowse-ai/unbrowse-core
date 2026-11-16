@@ -60,10 +60,15 @@ claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:7788 -
 Or let `unb` do it without the token passing through a terminal: `unbrowse connect [agent index]` starts the node
 if it isn't running and waits for it, takes the agent's token from `unbrowse-node agent token` (which reads the root
 key wherever the node keeps it: the Keychain, or `~/.unbrowse/root.key` on a Linux machine with no keystore), checks
-the agent is live on the node, and registers `unb mcp` with Claude Code (`claude mcp add --scope user unbrowse … --
-<unb> mcp`, replacing an earlier `unbrowse` entry, such as one that sent the token as a bearer header;
-`app/src/bin/unb.rs` `connect`). With no index it connects the agent the node makes itself on its first run, so
-`npm i -g unbrowse && unbrowse connect` works on a fresh machine.
+the agent is live on the node, and registers `unb mcp --agent first` with Claude Code, which reads the token from the grant the owner's yes
+left each time Claude starts it and signs every message with it, so no command line or config holds it (`app/src/bin/unb.rs` `connect`). With no index it
+connects the agent the node makes itself on its first run, so `npm i -g unbrowse && unbrowse connect` works on a fresh
+machine.
+
+On a machine the hosted Unbrowse set up, connect first shows the old entries it found and what it will do with each,
+backs them up to `~/.unbrowse/migration/<time>/`, and replaces them only once the new entry has answered. An agent's
+shell gets the plan and no change: run it in a terminal, or add `--yes`. `unbrowse connect --dry-run` shows the plan
+alone; `unbrowse connect --undo` puts the old entries back, and `--undo --purge` also deletes the backup.
 
 Then give Claude Code the skill: a global npm install puts it in `~/.claude/skills/unbrowse`; otherwise
 `unbrowse skill` ([the-skill.md](../reference/the-skill.md)).
