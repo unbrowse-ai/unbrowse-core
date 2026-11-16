@@ -2349,3 +2349,26 @@ fn a_page_that_is_its_own_data_answers_with_itself() {
     let ranking = json!({ "ok": true, "data": [{ "name": "ether" }, { "name": "dogecoin" }, { "name": "solana" }] });
     assert!(unanswered(&ranking, &other, &Asked { url: coin, goal: "get the price", subject: &subject, reworded: false, sibling: false, given: &none }).is_some(), "another call's list of other things");
 }
+
+/// Calls first: a route learned on one value is called for the next, the agent's own ask, and its answer stands by the
+/// readers a confirming browse holds it to (the new value's own records, said back by them, not the first value's
+/// again): it is served warm, the call is the route's second sighting and the route stands confirmed, and no browser
+/// is opened (`browser: "never"` would fail a browse). Before, the browser served the first new value of every route
+/// of one sighting (3 to 45 s on the owner's real routes, where PR 542 called them warm).
+#[test]
+fn a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands() {
+    let body = |w: &str| -> &'static str { Box::leak(serde_json::json!({ "query": w, "results": (0..6).map(|n| json!({ "id": n, "title": format!("{w} item number {n}") })).collect::<Vec<_>>() }).to_string().into_boxed_str()) };
+    let (home, rt, node, a, port) = node_and_site("calls-first", vec![(200, body("kettle")), (200, body("teapot"))]);
+    let url = format!("http://127.0.0.1:{port}/api/items?q=kettle");
+    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
+    crate::learn::sighted::called(&route, &HashMap::new(), Some(&serde_json::from_str(body("kettle")).unwrap()), true, 40, 0);
+    let next = format!("http://127.0.0.1:{port}/api/items?q=teapot");
+    let ask = DoBody { goal: "search the items".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, ask)).await.expect("answered") }).unwrap();
+    assert_eq!(r["how"], "called", "{r}");
+    assert_eq!(r["route"]["verdict"], "agreed", "{r}");
+    assert!(r["result"]["data"].to_string().contains("teapot item number 2"), "{r}");
+    let stood = store::load_route(&route.id).expect("the route stands");
+    assert!(!stood.provisional && stood.heard.said_back.as_deref() == Some("teapot") && stood.heard.records_at.as_deref() == Some("results"), "{:?}", stood.heard);
+    let _ = std::fs::remove_dir_all(&home);
+}

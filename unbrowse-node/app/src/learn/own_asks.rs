@@ -31,7 +31,9 @@
 //!   request with the owner's own answer, so arm B keeps it.
 //!
 //! Beside them, `UNBROWSE_CONFIRM_BY_USE` is the serving path arm B is measured on: a route learned from one sighting
-//! answers its first ask for a new value through the browser, the route called once beside it (`confirm`).
+//! answers its first ask for a new value by its own call, the agent's ask, where that answer stands
+//! (`confirm::by_its_call`), and through the browser, the route called once beside it (`confirm`), only on doubt.
+//! `UNBROWSE_CONFIRM_BY_BROWSE=1` keeps the browser-first path of 15 November for one release (`calls_first`).
 //!
 //! A switch set to anything but empty or `0` holds its family. A held ask is skipped where it would be made, and one
 //! line says so (`   [own-ask] held: <family> at <function>`) on the node's log, so the x-ray and the A/B can count it.
@@ -111,6 +113,16 @@ pub const ARM_A: &str = "UNBROWSE_ARM_A";
 /// is `0` or the node runs as arm A.
 pub fn confirms_by_use() -> bool {
     !held_by(std::env::var(ARM_A).ok().as_deref()) && std::env::var(CONFIRM_BY_USE).ok().as_deref().map(str::trim) != Some("0") && !asked_here_off()
+}
+
+/// The old first new value of a route of one sighting, for one release: `UNBROWSE_CONFIRM_BY_BROWSE=1` has the browser
+/// serve it and the route called beside it, before the route's own call is ever served for it.
+pub const CONFIRM_BY_BROWSE: &str = "UNBROWSE_CONFIRM_BY_BROWSE";
+
+/// Whether a route of one sighting is called first for a new value, the browser serving it only on doubt
+/// (`confirm::by_its_call`): by default, unless `CONFIRM_BY_BROWSE` is `1`. The call is the agent's own ask.
+pub fn calls_first() -> bool {
+    std::env::var(CONFIRM_BY_BROWSE).ok().as_deref().map(str::trim) != Some("1")
 }
 
 impl Ask {
