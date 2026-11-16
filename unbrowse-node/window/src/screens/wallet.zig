@@ -283,7 +283,7 @@ fn routeCoins(a: *App, c: *ui.Context) void {
                 if (x.state.len > 0) look.chip(c, fmt.capital(fa, x.state), false);
             }
             if (x.held > 0) look.small(c, c.print("{s} coins not staked", .{fmt.unb(fa, x.held)}));
-            if (!x.checked or !x.latest_passed) look.small(c, "Not earning: its stake earns once you have checked the entry, while your latest paid call on it passed.");
+            if (!x.checked) look.small(c, "Not earning: its stake earns once you have checked the entry.");
         }
         {
             const cell = look.cellBox(c, coin_cols[1]);

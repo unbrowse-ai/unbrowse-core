@@ -52,7 +52,7 @@ pub(crate) mod abi {
     }
     pub mod stakes {
         alloy::sol!(
-            /// Staked coins in lots, checks, the latest-passed flag, and what stake earns (`CoinStakes.sol`).
+            /// Staked coins in lots, checks, and what stake earns (`CoinStakes.sol`).
             #[sol(rpc)]
             #[allow(clippy::too_many_arguments)]
             CoinStakes,
@@ -549,6 +549,75 @@ pub async fn request_unstake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry:
     Ok(CoinDone { tx, coin: format!("{:#x}", v.coin), entry: format!("{entry:#x}"), amount: Some(coins) })
 }
 
+/// `coin.unstake-on-fail` (14 Nov 2026, `decide.papers-issues-14nov`): after the owner's own paid call on `entry` failed,
+/// asks back every coin the owner holds staked in the entry's coin, each lot whole. They stop counting and earning at
+/// once and come back after each lot's own delay (`withdraw_ready` takes them then); nothing is sold. The chain records
+/// no failure, so this is how a failure moves rank. An entry with no coin, or no stake of the owner's in it, sends
+/// nothing. Returns the transactions sent.
+pub async fn unstake_on_fail(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256) -> Result<Vec<String>, String> {
+    let d = chain.deployed()?;
+    let Ok(c) = coins_of(&d) else { return Ok(Vec::new()) };
+    let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
+    let coin = coin_address(c.route_coins, c.route_coin_implementation, entry);
+    if p.get_code_at(coin).block_id(crate::rpc::SETTLED).await.map_err(|e| e.to_string())?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let v = verify_coin(&p, &d, entry).await?;
+    let head = crate::rpc::Head::follow(&p).await?;
+    let lots = read_at(&head, &p, c.coin_stakes, &CoinStakes::lotsOfCall { coin: v.coin, wallet: me }).await?;
+    let st = CoinStakes::new(c.coin_stakes, &p);
+    let mut sent = Vec::new();
+    for lot in lots.iter().filter(|l| !(l.earning + l.pending).is_zero()) {
+        let units = lot.earning + lot.pending;
+        let key = format!("{} {}", coin_key("unstake", v.coin), lot.delay);
+        clear_to_send(&p, &key).await?;
+        crate::rpc::once_allowed()?;
+        let call = st.requestUnstake(v.coin, lot.delay, units);
+        let watch = (c.coin_stakes, st.lotsOf(v.coin, me).calldata().clone());
+        let receipt = crate::rpc::once!(call, &key, unb_f(units), None, watch, "asking route coins back after a failed call");
+        inflight::done(&key)?;
+        if !receipt.status() {
+            return Err("asking the coins back after a failed call was reverted".into());
+        }
+        let tx = tx_hash(&receipt);
+        log(
+            "Asked route coins back after a failed call",
+            "coin",
+            None,
+            &tx,
+            Some(format!("{} coins of entry {entry:#x}, whose call failed: they stop counting now and come back after {} s, unsold", unb_f(units), lot.delay)),
+        );
+        sent.push(tx);
+    }
+    Ok(sent)
+}
+
+/// Takes back every lot of the owner's whose asked-back coins are ready, in every coin it ever staked in: the second
+/// half of `unstake_on_fail`, run by the claim pass. The coins return to the owner's wallet, unsold.
+pub async fn withdraw_ready(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec<String>, String> {
+    let d = chain.deployed()?;
+    let Ok(c) = coins_of(&d) else { return Ok(Vec::new()) };
+    let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
+    let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
+    let st = CoinStakes::new(c.coin_stakes, &p);
+    let mut sent = Vec::new();
+    for coin in coins_held(chain, me).await? {
+        let lots = st.lotsOf(coin, me).call().await.map_err(|e| e.to_string())?;
+        for lot in lots.iter().filter(|l| !l.unstaking.is_zero() && l.readyAt <= now) {
+            let call = st.withdraw(coin, lot.delay);
+            if call.call().await.is_err() {
+                continue;
+            }
+            let tx = send!(call, "taking back unstaked route coins");
+            log("Took back unstaked route coins", "coin", None, &tx, Some(format!("{} coins of {coin:#x}, ready after {} s", unb_f(lot.unstaking), lot.delay)));
+            sent.push(tx);
+        }
+    }
+    Ok(sent)
+}
+
 /// Takes back the owner's coins asked back from its lot of exit `delay`, once ready. A second asks for nothing.
 pub async fn withdraw_coins(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, delay: u64) -> Result<CoinDone, String> {
     let d = chain.deployed()?;
@@ -993,10 +1062,8 @@ pub struct Holding {
     pub owed_usdc: f64,
     /// USDC a fetch paid for this wallet whose buy is parked, waiting to be completed.
     pub parked_usdc: f64,
-    /// Whether the wallet checked the entry (`coin.check`), and whether its latest paid call on it passed: both must
-    /// hold for its stake to earn and count.
+    /// Whether the wallet checked the entry (`coin.check`): its stake earns and counts only once it has.
     pub checked: bool,
-    pub latest_passed: bool,
     /// The coin's price now, UNB a coin, and what its staked and unstaked coins are worth at it.
     pub price: f64,
     pub value_unb: f64,
@@ -1064,7 +1131,6 @@ pub async fn holdings_of(chain: &Chain, who: Address) -> Result<Holdings, String
         let held = RouteCoin::new(coin, &p).balanceOf(who).call().await.map_err(e)?;
         let lots = st.lotsOf(coin, who).call().await.map_err(e)?;
         let owed = st.owedOf(coin, who).call().await.map_err(e)?;
-        let latest = st.latestPassed(v.entry, who).call().await.map_err(e)?;
         let price = unb_f(rc.priceOf(coin).call().await.map_err(e)?);
         let staked: U256 = lots.iter().fold(U256::ZERO, |a, l| a + l.earning + l.pending + l.unstaking);
         out.coins.push(Holding {
@@ -1076,7 +1142,6 @@ pub async fn holdings_of(chain: &Chain, who: Address) -> Result<Holdings, String
             owed_usdc: d.usdc_f(owed),
             parked_usdc: d.usdc_f(f.parked(coin, who).call().await.map_err(e)?),
             checked: st.checked(v.entry, who).call().await.map_err(e)?,
-            latest_passed: latest.passed,
             price,
             value_unb: unb_f(held + staked) * price,
             value_usd: out.unb_usd.map(|usd| unb_f(held + staked) * price * usd),
@@ -1117,14 +1182,10 @@ pub fn stake_event(l: &alloy::rpc::types::Log) -> Option<StakeEvent> {
         let ev = CoinStakes::Checked::decode_log(&l.inner).ok()?;
         return Some(StakeEvent::Checked { entry: ev.entryId, wallet: ev.wallet });
     }
-    if t == CoinStakes::LineNoted::SIGNATURE_HASH {
-        let ev = CoinStakes::LineNoted::decode_log(&l.inner).ok()?;
-        return Some(StakeEvent::Noted { entry: ev.entryId, wallet: ev.wallet, epoch: ev.epoch, passed: ev.passed });
-    }
     None
 }
 
-/// The stake book up to the followed head: CoinStakes' `Staked`, `UnstakeRequested`, `Checked` and `LineNoted`, read on
+/// The stake book up to the followed head: CoinStakes' `Staked`, `UnstakeRequested` and `Checked`, read on
 /// from where the last read stopped and checked against the second RPC when one is named (`agreed_logs`).
 pub async fn stake_book(p: &impl Provider, d: &Deployment, head: &crate::rpc::Head) -> Result<StakeBook, String> {
     let c = coins_of(d)?;
@@ -1139,7 +1200,6 @@ pub async fn stake_book(p: &impl Provider, d: &Deployment, head: &crate::rpc::He
             CoinStakes::Staked::SIGNATURE_HASH,
             CoinStakes::UnstakeRequested::SIGNATURE_HASH,
             CoinStakes::Checked::SIGNATURE_HASH,
-            CoinStakes::LineNoted::SIGNATURE_HASH,
         ];
         let filter = alloy::rpc::types::Filter::new().address(c.coin_stakes).event_signature(topics);
         let mut got = super::gas::agreed_logs(p, filter, book.to + 1, to).await?;
@@ -1448,8 +1508,6 @@ mod tests {
         assert_eq!(stake_event(&as_log(asked.encode_log_data())), Some(StakeEvent::Unstaked { coin, wallet, delay: 3600, amount: U256::from(2u8) }));
         let checked = CoinStakes::Checked { entryId: entry, wallet };
         assert_eq!(stake_event(&as_log(checked.encode_log_data())), Some(StakeEvent::Checked { entry, wallet }));
-        let noted = CoinStakes::LineNoted { entryId: entry, wallet, epoch: 4, passed: false };
-        assert_eq!(stake_event(&as_log(noted.encode_log_data())), Some(StakeEvent::Noted { entry, wallet, epoch: 4, passed: false }));
         let other = CoinStakes::FetchDelaySet { wallet, delay: 60 };
         assert_eq!(stake_event(&as_log(other.encode_log_data())), None);
     }

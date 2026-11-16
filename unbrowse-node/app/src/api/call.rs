@@ -342,6 +342,19 @@ pub(super) struct Use {
 pub(super) async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<(chain::Receipt, Option<String>), Fail> {
     let held = u.held.take().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "the use's line was written already".into()))?;
     let line = held.network_line(u.entry, u.server, passed).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
+    if !passed {
+        // `coin.unstake-on-fail`: the owner's own stake in an entry whose call failed is asked back, off the reply's path.
+        let (n, entry) = (node.clone(), u.entry);
+        tokio::spawn(async move {
+            let asked = match n.key() {
+                Ok(k) => chain::coins::unstake_on_fail(&n.chain, k, entry).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = asked {
+                eprintln!("unstake after a failed call on entry {entry:#x}: {e}");
+            }
+        });
+    }
     let mut note = None;
     // To the node that served the body, which keeps and claims it (R3.22); the contributor's own when none is named.
     let to = u.server.unwrap_or(u.contributor);

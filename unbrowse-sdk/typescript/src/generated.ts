@@ -332,7 +332,6 @@ export type Holding = {
   owed_usdc: number;
   parked_usdc: number;
   checked: boolean;
-  latest_passed: boolean;
   price: number;
   value_unb: number;
   value_usd: number | null;

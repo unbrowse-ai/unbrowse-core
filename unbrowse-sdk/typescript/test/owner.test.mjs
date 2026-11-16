@@ -86,7 +86,7 @@ const COMMANDS = {
     coins: [
       {
         coin: "0xC", entry: ENTRY, state: "trading", held: 40, lots: [{ delay: 86400, earning: 60, pending: 0, unstaking: 0, ready_at: 0 }],
-        owed_usdc: 0.12, parked_usdc: 0, checked: true, latest_passed: true, price: 0.5, value_unb: 50,
+        owed_usdc: 0.12, parked_usdc: 0, checked: true, price: 0.5, value_unb: 50,
       },
     ],
   }),

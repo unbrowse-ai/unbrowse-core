@@ -319,7 +319,7 @@ pub fn types() -> Map<String, Value> {
         (
             "Holding",
             all(json!({ "coin": s(), "entry": s(), "state": one_of(&["trading", "not launched"]), "held": num(), "lots": list(r("CoinLot")),
-                "owed_usdc": num(), "parked_usdc": num(), "checked": yes(), "latest_passed": yes(), "price": num(), "value_unb": num(), "value_usd": num_null() })),
+                "owed_usdc": num(), "parked_usdc": num(), "checked": yes(), "price": num(), "value_unb": num(), "value_usd": num_null() })),
         ),
         ("Holdings", all(json!({ "wallet": s(), "coins": list(r("Holding")), "owed_as_contributor_usdc": num(), "fetch_delay": int(), "unb_usd": num_null() }))),
         (

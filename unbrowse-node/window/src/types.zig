@@ -309,7 +309,6 @@ pub const Holding = struct {
     owed_usdc: f64 = 0,
     parked_usdc: f64 = 0,
     checked: bool = false,
-    latest_passed: bool = false,
     price: f64 = 0,
     value_unb: f64 = 0,
     /// That value in dollars, estimated at the UNB pool's steady price (R1.30); none while the pool says nothing.

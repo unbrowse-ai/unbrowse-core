@@ -2032,9 +2032,6 @@
         "checked": {
           "type": "boolean"
         },
-        "latest_passed": {
-          "type": "boolean"
-        },
         "price": {
           "type": "number"
         },
@@ -2057,7 +2054,6 @@
         "owed_usdc",
         "parked_usdc",
         "checked",
-        "latest_passed",
         "price",
         "value_unb",
         "value_usd"
