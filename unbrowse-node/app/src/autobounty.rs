@@ -95,7 +95,9 @@ fn forget(m: &mut Memory, k: &str) {
 }
 
 /// Keeps the owner's yes to confirming bounty `id` for `entry`, with the most it may pay a coin, read now from the curve:
-/// before the poster's line on the entry is claimed, so before anyone can see a confirmation is coming.
+/// before the poster's line on the entry is claimed, so before anyone can see a confirmation is coming. The owner's
+/// window answers through `answer`; only the chain tests keep a yes this way.
+#[cfg(test)]
 pub async fn allow(chain_: &chain::Chain, me: Address, id: u64, entry: FixedBytes<32>) -> Result<(), String> {
     let cap = chain::bounty_confirm_cap(chain_, id, entry).await?;
     let k = key(id, &entry);
