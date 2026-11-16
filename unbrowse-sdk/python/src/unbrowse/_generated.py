@@ -603,6 +603,8 @@ class _HandsAskPayRequired(TypedDict):
 class HandsAskPay(_HandsAskPayRequired, total=False):
     route: str
     inputs: List[str]
+    amount: float
+    over: str
 
 
 class HandsBrowser(TypedDict):
@@ -723,12 +725,19 @@ class JudgeArgs(_JudgeArgsRequired, total=False):
     """What the route's answer really is, in plain words, when its name says something else."""
     fields: List[str]
     """The paths in the answer that are what you asked for (e.g. ["items[].title", "items[].price"]): kept as the route's default fields."""
+    links: List[JudgeArgsLinksItem]
+    """How the route's values are wired, as you read it from unbrowse_inspect and the answers: say of each value you would change what it is. fixed: send what the walk sent (a setting, a version, a name). drop: a header the site does not need (tracing, telemetry). session: a header whose value the page keeps in its storage. input:<name>: the value is the caller's, an input the route already takes. from:<step>:<json pointer>: it is read from that earlier step's JSON answer at that pointer (an id for a name, a region for a city), so it is read afresh on every call. keep: leave it. It is a proposal: the node applies it, checks it against the walk the route was learned from, and asks the site, as walked and for a second value (word). Kept only when both answer and the second answer is its own; otherwise nothing changes and the error says why. In a call of its own, with verdict right. Never for a route that writes."""
+    word: str
+    """With links: a second value for the route's searched input, of the kind the site takes there (a code where it takes codes), that the site certainly answers. Left out, the one the node already asked is used."""
     writes: bool
     """true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true."""
     bounty: int
     """Your owner's bounty, from result.bounties.confirm, with entry: verdict right says that entry's answer does it, wrong that it doesn't; the node confirms only on your owner's yes."""
     entry: str
     """The entry that bounty ask named, with bounty."""
+
+
+JudgeArgsLinksItem = TypedDict('JudgeArgsLinksItem', {'step': 'int', 'at': 'str', 'is': 'str'})
 
 
 class JudgeResult(TypedDict):
@@ -1059,6 +1068,14 @@ class Passkeys(TypedDict):
     on: bool
     never: List[str]
     passkeys: List[Passkey]
+
+
+class _PaymentApproverRequired(TypedDict):
+    approver: Literal["dialog", "sdk"]
+
+
+class PaymentApprover(_PaymentApproverRequired, total=False):
+    since: int
 
 
 class PaymentRefused(TypedDict):
@@ -1671,7 +1688,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
     "unbrowse_inspect": {"tool": "unbrowse_inspect", "method": "GET", "path": "/v1/routes/{id}/inspect", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["route_id"], "required": ["route_id"], "sdk": ["inspect"], "cli": "inspect"},
-    "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "entry", "fields", "route_id", "url", "verdict", "what", "why", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
+    "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_whoami": {"tool": "unbrowse_whoami", "method": "GET", "path": "/v1/whoami", "renamed": [], "args": [], "required": [], "sdk": ["whoami"], "cli": "whoami"},
     "unbrowse_report": {"tool": "unbrowse_report", "method": "POST", "path": "/v1/report", "renamed": [], "args": ["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], "required": ["kind", "summary", "expected", "got"], "sdk": ["report"], "cli": "report"},
 }
@@ -1935,9 +1952,9 @@ class OwnerCommands:
         """The sites' browsers the owner can take over, the agents' asks waiting on them, and the site being watched."""
         return self.command("hands")
 
-    def hands_give_back(self, site: str, done: Optional[bool] = None) -> HandsGiveBackResult:
-        """Gives a page back to the agents, telling the one that asked whether the owner did what it needed."""
-        return self.command("hands_give_back", _args({"site": site}, done=done))
+    def hands_give_back(self, site: str, done: Optional[bool] = None, ask: Optional[str] = None, via: Optional[str] = None) -> HandsGiveBackResult:
+        """Gives a page back to the agents, telling the one that asked whether the owner did what it needed. `ask` names the ask answered (`hands` lists them): refused when that ask no longer waits, and, with `payment_approver` set to sdk, what lets done approve that ask's card payment without the node's dialog. `via` says where the owner answered ("Telegram"), for the activity they read."""
+        return self.command("hands_give_back", _args({"site": site}, done=done, ask=ask, via=via))
 
     def hands_input(self, site: str, input: HandsInput) -> HandsPage:
         """A click, scroll, text or key on the watched page; the first click or key takes the page from the agents until it is given back."""
@@ -2026,6 +2043,10 @@ class OwnerCommands:
     def passkeys(self) -> Passkeys:
         """The passkeys the node keeps, whether it makes them, and the sites it never does."""
         return self.command("passkeys")
+
+    def payment_approver(self, approver: Optional[Literal["dialog", "sdk"]] = None) -> PaymentApprover:
+        """Who approves a card payment an agent waits on: `dialog` (the default: the owner's yes in the node's dialog, or by passphrase) or `sdk` (`hands_give_back` naming the ask approves it with no dialog, for an owner who answers on another device, such as the daemon hub's Telegram bot). Card payments only: the recovery phrase, vault passwords, spend caps and wallets still wait on the dialog. Turning `sdk` on asks the owner first, in the dialog; `dialog` asks nothing. `approver` sets it; null only reads it."""
+        return self.command("payment_approver", _args({}, approver=approver))
 
     def report_discard(self, fingerprint: str) -> None:
         """Drops an agent's waiting bug report unsent."""
