@@ -145,6 +145,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     let whole = r["truncated"]["whole"].as_str().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_else(|| r["data"].clone());
                     let reply = crate::run::as_a_reply(&route, &inputs, &body.fields, whole.clone());
                     let held = unanswered(&reply, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &inputs }).map(|w| w.as_str().unwrap_or("its answer is not this page's").to_string());
+                    // The walk's answer stands in for the route's first only until the route's own first call has
+                    // answered (`first_call_behind`): the walk's page of records need not be the call's, and a call held
+                    // against it can read the first value's records again as another's.
+                    let held = held.or_else(|| first_call_pending(&route.id).then(|| FIRST_CALL_PENDING.to_string()));
                     match held.map_or_else(|| learn::confirm::by_its_call(&route, &inputs, &whole), Err) {
                         Ok((place, said)) => {
                             let standing = store::update_route(&route.id, |r| {
@@ -1765,7 +1769,9 @@ pub(super) const BY_THE_WALK: &str = "the browser, for this value";
 fn first_call_behind(node: &Arc<Node>, a: &Agent, route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], url: &str, subject: &[String]) {
     let (n, a, route, inputs, fields, url, subject) = (node.clone(), a.clone(), route.clone(), inputs.clone(), fields.to_vec(), url.to_string(), subject.to_vec());
     let rt = tokio::runtime::Handle::current();
+    let pending = FirstCallPending::of(&route.id);
     super::asks::spawn_behind("first_call", move || {
+        let _pending = pending;
         if unbrowse_learn::mint::stop_flag().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
             return;
         }
@@ -1778,6 +1784,37 @@ fn first_call_behind(node: &Arc<Node>, a: &Agent, route: &store::Route, inputs: 
         eprintln!("   [confirm] {}: its first call, behind the reply: {}", route.id, why.as_deref().map_or("answered on its own".to_string(), |w| format!("didn't answer on its own: {w}")));
         first_call_judged(&route.id, &url, why.as_deref());
     });
+}
+
+/// The routes whose own first call runs behind a reply the walk answered (`first_call_behind`): until it has answered,
+/// the route's first answer is the walk's, not its call's.
+static FIRST_CALLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Why a new value's call is in doubt while the route's own first call has not answered yet.
+pub(super) const FIRST_CALL_PENDING: &str = "its own first call, behind the first reply, has not answered yet: the walk's answer is no answer of its call to hold this one against";
+
+/// Whether the route's own first call is still running behind the reply the walk answered.
+pub(super) fn first_call_pending(route_id: &str) -> bool {
+    FIRST_CALLS.locked().iter().any(|r| r == route_id)
+}
+
+/// A route's own first call in flight behind a reply: said so while it lives (`first_call_pending`).
+pub(super) struct FirstCallPending(String);
+
+impl FirstCallPending {
+    pub(super) fn of(route_id: &str) -> FirstCallPending {
+        FIRST_CALLS.locked().push(route_id.to_string());
+        FirstCallPending(route_id.to_string())
+    }
+}
+
+impl Drop for FirstCallPending {
+    fn drop(&mut self) {
+        let mut calls = FIRST_CALLS.locked();
+        if let Some(i) = calls.iter().position(|r| *r == self.0) {
+            calls.remove(i);
+        }
+    }
 }
 
 /// Writes what the route's first call behind the reply came to where the next ask of the page reads it: a call that
