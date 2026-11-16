@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import socket
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import warnings
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from . import _generated as wire
+from ._proof import answer_holds, node_proof, port_of, token_key
+from ._signed import STREAM, answer_is_the_nodes, body_hash, sign_request
 from ._generated import primitive_request
 from .browser import Browser
 from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, JudgeResult, LinkPreview, Login, PagesResult, ReportResult, Route, Whoami
@@ -286,17 +290,6 @@ class UnbrowseNode:
         w = self.whoami()
         return Capabilities(browser=w.browser or "unknown", fetches_browser=w.browser_fetch is True, browser_option=w.browser is not None)
 
-    def candidates(self) -> Dict[str, Any]:
-        """Routes this agent could verify to earn from their pools (spec §74), when the owner turned on Earn from routes I
-        use: ranked by what a UNB staked there can expect from the pool over the next window, less one check
-        (``net_per_unb``), each with the live entries to check through. The entry picked is the one the wallet answers
-        for."""
-        return self._primitive("unbrowse_verify_candidates", {})
-
-    def verify(self, route: str, entry: str, amount: float) -> Dict[str, Any]:
-        """Stakes ``amount`` UNB of the owner's bond on ``route`` and checks it through ``entry``; 0 takes it off."""
-        return self._primitive("unbrowse_verify", {"route": route, "entry": entry, "amount": amount})
-
     def observe(self, site: str = "", session: str = "", goal: str = "") -> Dict[str, Any]:
         """The page in the node's browser as actions, not text: each interactive element with its stable ref, role,
         name, state and the commands it takes (click, fill, type, select, check). Nothing is clicked and nothing is
@@ -538,24 +531,14 @@ class UnbrowseNode:
         r: wire.JudgeResult = self._primitive("unbrowse_judge", args)
         return JudgeResult.of(r or {})
 
-    def answer_bounty(
-        self,
-        route_id: str,
-        verdict: str,
-        *,
-        intent: Optional[str] = None,
-        bounty: Optional[int] = None,
-        report: Optional[int] = None,
-    ) -> wire.BountyAnswer:
-        """Answer what a call's ``bounties`` asked (spec §88), once each.
+    def answer_bounty(self, route_id: str, verdict: str, *, bounty: int, entry: str) -> wire.BountyAnswer:
+        """Answer what a call's ``bounties.confirm`` asked (spec ch. 8), once each, with its ``bounty`` and ``entry``.
 
-        ``intent`` (an ``intent_id`` from ``bounties.judge``) with ``verdict="right"``: this route does that bounty's
-        intent, and the node reports it for the bounty, free. ``bounty`` and ``report`` (from ``bounties.release`` or
-        ``bounties.owed``) with ``"right"``: the reported route's answer does your owner's bounty, and your next paid call to
-        the entry names it, so the bounty is released to the builder once that call is claimed (spec §84): call the entry
-        once more. ``"wrong"`` declines that report.
+        ``verdict="right"``: the answer you got from that entry does your owner's bounty, and the node asks your owner,
+        confirming the bounty (it buys that entry's coin) only on their yes. ``"wrong"``: it doesn't, and you won't be
+        asked about that entry again. Never call an entry only to answer: calls are paid.
         """
-        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "intent": intent, "bounty": bounty, "report": report}
+        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "bounty": bounty, "entry": entry}
         return self._primitive("unbrowse_judge", args)
 
     def browser(self, goal: str = "", site: str = "", session: Optional[str] = None) -> Browser:
@@ -579,33 +562,103 @@ class UnbrowseNode:
         return BrowseReply.of(self._primitive("unbrowse_browse", dict(browse), timeout=timeout))
 
     def mcp_server(self) -> Dict[str, Any]:
-        """The node as an MCP server (Streamable HTTP), for agent frameworks that take one.
+        """The node as an MCP server, for agent frameworks that take one: ``unbrowse mcp`` over stdio.
 
-        Tools ``unbrowse_do``, ``unbrowse_browse``, ``unbrowse_search``, ``unbrowse_call`` and ``unbrowse_report``.
-        Carries the token: keep it out of logs.
+        Tools ``unbrowse_do``, ``unbrowse_browse``, ``unbrowse_search``, ``unbrowse_call`` and ``unbrowse_report``. The
+        bridge signs each message with the token, so the framework never sends the token, and a process that took or
+        relays the node's address never sees it. The config carries the token in the bridge's environment: keep it out
+        of logs.
         """
-        if not self._token:
+        self._ensure_started()
+        token = self._token
+        if not token:
             raise error_for("no agent token: pass token= or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized")
-        return {"type": "http", "url": f"{self.base_url}/mcp", "headers": {"Authorization": f"Bearer {self._token}"}}
+        prove_node(self.base_url, token, self.timeout)
+        # ``unbrowse mcp`` signs each message with the token: the framework never sends it over a transport of its own.
+        return {"type": "stdio", "command": "unbrowse", "args": ["mcp"], "env": {"UNBROWSE_NODE": self.base_url, "UNBROWSE_AGENT_TOKEN": token}}
+
+
+def prove_node(base_url: str, token: str, timeout: Optional[float]) -> None:
+    """Asks what listens at ``base_url`` to answer a fresh challenge with ``token`` before the token goes there: only the
+    node the token is for can (``/v1/node/proof``). Raises ``AuthenticationError`` when it can't (the listener isn't the
+    node, or the node no longer holds the token), and the token is never sent."""
+    port = port_of(base_url)
+
+    def refused(why: str) -> UnbrowseError:
+        return error_for(f"{why}; the token wasn't sent", 401, "unauthorized")
+
+    if port is None:
+        raise refused(f"the node's address ({base_url}) names no port to prove")
+    challenge = os.urandom(32)
+    url = f"{base_url}/v1/node/proof?challenge={challenge.hex()}&key={token_key(token)}"
+    wait = min(timeout, 30.0) if timeout else 30.0
+    try:
+        with _NO_REDIRECT.open(urllib.request.Request(url, method="GET"), timeout=wait) as res:
+            answer = _json(res.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        answer = _json(e.read().decode("utf-8", "replace"))
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, (socket.timeout, TimeoutError)):
+            raise error_for(f"the node didn't answer within {wait} s", 0, "timeout") from None
+        raise error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({e.reason})", 0, "unreachable") from None
+    except (socket.timeout, TimeoutError):
+        raise error_for(f"the node didn't answer within {wait} s", 0, "timeout") from None
+    except ConnectionError as e:
+        raise error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({e})", 0, "unreachable") from None
+    if not answer_holds(answer, node_proof(token, port, challenge)):
+        raise refused(f"what answers at {base_url} couldn't prove it is the node this token is for (or the node no longer holds the token)")
+
+
+class _Unfollowed(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect: a request to the node goes to its address and nowhere else, and an answer that points
+    elsewhere ends it (as the ``HTTPError`` it is)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+#: Every request to the node, the proof included, goes through this opener.
+_NO_REDIRECT = urllib.request.build_opener(_Unfollowed)
 
 
 def _send(base_url: str, token: Optional[str], method: str, path: str, body: Optional[Dict[str, Any]], timeout: Optional[float], raw: bool = False) -> Any:
-    """One request to the node: the answer as JSON, or with ``raw`` the open response itself (a stream, a picture),
-    which the caller closes. Without a token it goes unsigned, for a proxy in front of the node that signs it."""
-    headers = {"authorization": f"Bearer {token}"} if token else {}
-    data = None
-    if body is not None:
+    """One request to the node: the answer as JSON, or with ``raw`` the open response itself (a stream) or its bytes (a
+    picture), which the caller closes. Without a token it goes as it is, for a proxy in front of the node that adds what
+    it needs. With one, the listener proves first that it is the node the token is for (``prove_node``), so nothing a
+    request says goes to one that can't reach the node; the request is signed with the token, which is never sent
+    (``_signed``), and an answer is used only when the node signed it for this request."""
+    if token:
+        prove_node(base_url, token, timeout)
+    url = f"{base_url}{path}"
+    data = json.dumps(body).encode() if body is not None else None
+    headers: Dict[str, str] = {}
+    nonce = ""
+    if token:
+        headers, nonce = sign_request(token, method, url, data or b"")
+    if data is not None:
         headers["content-type"] = "application/json"
-        data = json.dumps(body).encode()
-    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        res = urllib.request.urlopen(req, timeout=timeout)
-        if raw:
+        res = _NO_REDIRECT.open(req, timeout=timeout)
+        streams = (res.headers.get("content-type") or "").startswith("text/event-stream")
+        if raw and streams:
+            if token and not answer_is_the_nodes(token, res.status, res.headers, STREAM, nonce):
+                res.close()
+                raise _not_the_nodes(base_url, res.status)
+            res.unbrowse_nonce = nonce  # type: ignore[attr-defined]
             return res
         with res:
-            text = res.read().decode("utf-8", "replace")
+            got = res.read()
+            status, answer_headers = res.status, res.headers
     except urllib.error.HTTPError as e:
-        text = e.read().decode("utf-8", "replace")
+        if 300 <= e.code < 400:
+            raise error_for(f"what answered at {base_url} pointed elsewhere (status {e.code}): a request to the node is never sent on", 0, "unreachable") from None
+        # A refusal the node didn't sign (it couldn't tell whose the request was) may be anyone's words: only its status
+        # is read, and what is said is this client's own. One the node signed is said in its words.
+        got = e.read()
+        if token and not answer_is_the_nodes(token, e.code, e.headers, body_hash(got), nonce):
+            raise error_for(unsigned_refusal(e.code), e.code, CODES.get(e.code, f"http_{e.code}")) from None
+        text = got.decode("utf-8", "replace")
         parsed = _json(text)
         why = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), str) else (text or e.reason)
         # A code the node names (``browser_missing``) says more than the status; a node from before codes names none.
@@ -620,7 +673,33 @@ def _send(base_url: str, token: Optional[str], method: str, path: str, body: Opt
         raise error_for(f"the node didn't answer within {timeout} s", 0, "timeout") from None
     except ConnectionError as e:
         raise error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({e})", 0, "unreachable") from None
+    text = got.decode("utf-8", "replace")
+    if token and not answer_is_the_nodes(token, status, answer_headers, body_hash(got), nonce):
+        raise _not_the_nodes(base_url, status)
+    if raw:
+        return io.BytesIO(got)
     return _json(text)
+
+
+def _not_the_nodes(base_url: str, status: int) -> UnbrowseError:
+    return error_for(
+        f"what answered at {base_url} didn't sign its answer as the node this token is for does (status {status}): nothing it said is used or shown",
+        0,
+        "unreachable",
+    )
+
+
+def unsigned_refusal(status: int) -> str:
+    """What a client says of a refusal the node didn't sign, by its status alone: the node signs every answer once it
+    knows whose the request is, so an unsigned one is the node refusing before that (an unknown key, a bad signature, a
+    clock too far off, a node not ready) or something else holding its address. Its words are never shown."""
+    said = {
+        401: "the node refused this request before it could tell whose it was: the key may be unknown, revoked or expired, or this machine's clock too far off (get a fresh key: `unbrowse connect`, or `unbrowse agent token`)",
+        413: "the request was larger than the node takes",
+        421: "the node takes requests at 127.0.0.1 or localhost on its own port only",
+        503: "the node isn't ready for this (starting, paused, or waiting for its key, or it couldn't record the request): try again shortly",
+    }.get(status, "the node refused this request")
+    return f"{said} (status {status}; the answer wasn't signed, so nothing it said is shown)"
 
 
 def _json(text: str) -> Any:

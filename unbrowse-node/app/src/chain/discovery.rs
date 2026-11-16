@@ -23,6 +23,20 @@ pub struct ListedEntry {
 /// The entries `Listings` credited from `from` to `to`, each with the contributor its latest credit named, in the
 /// order credited (`Credited`). The chain learns of a listing only at its first claim (R2.18), so this is every entry
 /// some claim has shown, never every listing: listings no claim has shown yet are found between nodes (R2.15).
+/// `credited` over `from` to `to`, its logs checked against the second RPC when one is named (`agreed_logs`).
+pub(super) async fn credited_agreed(p: &impl Provider, d: &Deployment, from: u64, to: u64) -> Result<Vec<(FixedBytes<32>, Address, (u64, u64))>, String> {
+    use alloy::sol_types::SolEvent;
+    let at = listings_of(p, d).await?;
+    let filter = alloy::rpc::types::Filter::new().address(at).event_signature(ListingsDigest::Credited::SIGNATURE_HASH);
+    let mut out: Vec<(FixedBytes<32>, Address, (u64, u64))> = Vec::new();
+    for l in agreed_logs(p, filter, from, to).await? {
+        let Ok(ev) = ListingsDigest::Credited::decode_log(&l.inner) else { continue };
+        out.retain(|(e, _, _)| *e != ev.entryId);
+        out.push((ev.entryId, ev.contributor, (l.block_number.unwrap_or(from), l.log_index.unwrap_or(0))));
+    }
+    Ok(out)
+}
+
 pub(super) async fn credited(p: &impl Provider, d: &Deployment, from: u64, to: Option<u64>) -> Result<Vec<(FixedBytes<32>, Address, (u64, u64))>, String> {
     use alloy::sol_types::SolEvent;
     let at = listings_of(p, d).await?;
@@ -102,13 +116,17 @@ pub fn domain(d: &Deployment) -> alloy::sol_types::Eip712Domain {
 
 /// What `agent` may still be paid for in `epoch` under `payer`'s cap (R1.22): the key's cap for that epoch, less what
 /// claims have already paid of it. The contract pays no line past it.
-pub async fn agent_room(chain: &Chain, payer: Address, agent: Address, epoch: u64) -> Result<U256, String> {
+pub async fn agent_room(chain: &Chain, payer: Address, agent: Address, epoch: u64, head: &crate::rpc::Head) -> Result<U256, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
     let cap = s.termsFor(payer, agent, epoch).call().await.map_err(|e| format!("reading the agent's cap: {e}"))?.capPerEpoch;
     let paid = s.claimedOf(payer, agent, epoch).call().await.map_err(|e| format!("reading what the agent's epoch has paid: {e}"))?;
-    Ok(cap.saturating_sub(paid))
+    // And at the finalized head the node just followed, agreed by the second RPC when one is named (R9-CHAIN-1): the
+    // room is the less of the two, so the first RPC alone can only shrink it.
+    let cap_final = head.call_agreed(&p, d.settlement, &LeanSettlement::termsForCall { payer, agent, epoch_: epoch }).await?.capPerEpoch;
+    let paid_final = head.call_agreed(&p, d.settlement, &LeanSettlement::claimedOfCall { payer, agent, epoch_: epoch }).await?;
+    Ok(cap.min(cap_final).saturating_sub(paid.max(paid_final)))
 }
 
 /// Why the chain's claim refuses a voucher of `epoch` by this key, as `LeanSettlement._verify` judges it: it was never

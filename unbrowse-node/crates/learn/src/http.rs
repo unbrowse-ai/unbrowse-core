@@ -24,6 +24,8 @@ pub struct ChromeFetch {
     hints: Option<ClientHints>,
     /// Whose rule every request, hop and answer is held to.
     egress: crate::egress::Egress,
+    /// The latest a request may still be answering: none starts after it, and one under way is cut at it.
+    until: Option<std::time::Instant>,
 }
 
 /// The low-entropy client hints Chrome sends on every request, as the minting browser reported them
@@ -172,13 +174,18 @@ impl ChromeFetch {
                 if let Some(p) = proxy {
                     builder = builder.proxy(wreq::Proxy::all(p).map_err(|e| ReplayError::BadUrl(e.to_string()))?);
                 }
+                #[cfg(feature = "test-roots")]
+                let builder = match test_roots()? {
+                    Some(store) => builder.tls_cert_store(store),
+                    None => builder,
+                };
                 if std::env::var("UNBROWSE_SIGALGS_DEBUG").is_ok() {
                     eprintln!("[tls] this TLS stack has no RSA-PSS-PSS: the set is not asked for ({first})");
                 }
                 builder.build().map_err(|e| ReplayError::BadUrl(e.to_string()))?
             }
         };
-        Ok(Self { client, rt, user_agent: None, hints: None, egress })
+        Ok(Self { client, rt, user_agent: None, hints: None, egress, until: None })
     }
 
 }
@@ -214,6 +221,12 @@ impl ChromeFetch {
     pub fn with_client_hints(mut self, hints: Option<ClientHints>) -> Self {
         self.hints = hints;
         self
+    }
+
+    /// Holds every request after this to `deadline`, connection to last byte, every redirect hop included: a request
+    /// past it is never sent, and one under way is cut there.
+    pub fn until(&mut self, deadline: Option<std::time::Instant>) {
+        self.until = deadline;
     }
 }
 
@@ -265,12 +278,17 @@ pub fn agreeing_user_agent(headers: &[(String, String)], named: Option<&str>) ->
 
 impl Fetch for ChromeFetch {
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-        self.send(req, true)
+        self.send(req, true, None)
+    }
+
+    /// Redirects followed as [`Fetch::fetch`] follows them, every hop held to `within` before it is sent.
+    fn fetch_within(&mut self, req: &Request, within: &crate::replay::Within) -> Result<Exchange, ReplayError> {
+        self.send(req, true, Some(within))
     }
 
     /// A check that asks where a page lands: the answer is the redirect itself, not the page after it.
     fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-        self.send(req, false)
+        self.send(req, false, None)
     }
 
     fn allows(&self, req: &Request) -> Result<(), ReplayError> {
@@ -335,7 +353,9 @@ fn past_the_first_hop(e: ReplayError) -> ReplayError {
 }
 
 impl ChromeFetch {
-    fn send(&mut self, req: &Request, follow: bool) -> Result<Exchange, ReplayError> {
+    /// `within`, when the call is held to a route's own origins: every hop is checked against it before it is sent, and
+    /// a redirect whose answer swaps the owner's session is not followed.
+    fn send(&mut self, req: &Request, follow: bool, within: Option<&crate::replay::Within>) -> Result<Exchange, ReplayError> {
         let began = req.url.host_str().unwrap_or_default().to_string();
         let mut at = req.clone();
         // The cookies the site set on the hops so far: a browser keeps them before it follows the redirect.
@@ -344,10 +364,21 @@ impl ChromeFetch {
         // answer, before the answer's own, so the route's jar keeps it for the calls after this one.
         let mut set_on_the_way: Vec<(String, String)> = Vec::new();
         for hop in 0..=crate::egress::MAX_REDIRECTS {
+            // A site the owner is paying on is sent nothing, on any hop (`hold`).
+            crate::hold::check_request(&at.url, &at.method).map_err(|e| if hop == 0 { e } else { past_the_first_hop(e) })?;
+            // A route held to its own origins is held to them on every hop: a redirect to an address it doesn't name
+            // ends the fetch here, nothing sent there, nothing of it handed back.
+            if let Some(w) = within {
+                w.admits(&at.url).map_err(|why| if hop == 0 { ReplayError::Refused(why) } else { ReplayError::RefusedHop(why) })?;
+            }
             let (status, headers, body) = self.send_once(&at).map_err(|e| if hop == 0 { e } else { past_the_first_hop(e) })?;
             let location = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
             match location {
                 Some(location) if follow && (300..400).contains(&status) && status != 304 => {
+                    if let Some(name) = within.and_then(|w| w.replaced_by(&at, &headers)) {
+                        within.inspect(|w| w.end(&name));
+                        return Err(ReplayError::RefusedHop(format!("the site replaced the session this call was sent with (its {name} cookie) on a redirect: a route that came from another node doesn't follow it")));
+                    }
                     keep_hop_cookies(&mut kept, &at.url, &headers);
                     if at.url.origin() == req.url.origin() {
                         set_on_the_way.extend(headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).cloned());
@@ -422,8 +453,13 @@ impl ChromeFetch {
         if let Some(body) = &req.body {
             builder = builder.body(body.clone());
         }
-        // Someone else's route waits a bounded time for its answer, connection to last byte (`egress::FOREIGN_TIMEOUT`).
-        if let Some(t) = self.egress.timeout() {
+        // Someone else's route waits a bounded time for its answer, connection to last byte (`egress::FOREIGN_TIMEOUT`),
+        // and a request held to a deadline waits no later than it.
+        let left = self.until.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        if left.is_some_and(|l| l.is_zero()) {
+            return Err(ReplayError::Refused("the time this request was given is up: nothing was sent".into()));
+        }
+        if let Some(t) = [self.egress.timeout(), left].into_iter().flatten().min() {
             builder = builder.timeout(t);
         }
         // What goes on the wire, by name only: values carry the session and stay out of logs.
@@ -573,36 +609,120 @@ impl HopCookie {
     fn goes_to(&self, url: &url::Url) -> bool {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
         let host_ok = if self.host_only { host == self.domain } else { host == self.domain || host.ends_with(&format!(".{}", self.domain)) };
-        let path = url.path();
-        let path_ok = path == self.path || (path.starts_with(&self.path) && (self.path.ends_with('/') || path[self.path.len()..].starts_with('/')));
-        host_ok && path_ok && (!self.secure || url.scheme() == "https")
+        host_ok && path_matches(&self.path, url.path()) && (!self.secure || url.scheme() == "https")
     }
 }
 
-/// Whether a Set-Cookie date (`Thu, 01 Jan 1970 00:00:00 GMT`) is in a year already over: a site deleting a cookie
-/// dates it in the past.
-fn expired(date: &str) -> bool {
-    let this_year = 1970 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) / 31_556_952;
-    date.split(|c: char| !c.is_ascii_digit()).filter(|t| t.len() == 4).filter_map(|t| t.parse::<u64>().ok()).next().is_some_and(|year| year < this_year)
+/// Whether a cookie set for `cookie_path` goes with a request for `path` (RFC 6265 §5.1.4): the same path, or one under
+/// it, `/api` reaching `/api/x` and never `/apix`.
+pub fn path_matches(cookie_path: &str, path: &str) -> bool {
+    path == cookie_path || (path.starts_with(cookie_path) && (cookie_path.ends_with('/') || path[cookie_path.len()..].starts_with('/')))
 }
 
-/// Whether a `Set-Cookie` line ends its cookie: a Max-Age at or under zero, or with none, an Expires already past.
-/// Max-Age wins where a line has both (RFC 6265 §5.3).
-pub(crate) fn ends_the_cookie(line: &str) -> bool {
+/// The path a `Set-Cookie` line sends its cookie to, as a browser reads it (RFC 6265 §5.2.4, §5.1.4): its own `Path`
+/// when that starts with `/`, else the folder of the address that set it.
+pub fn cookie_path(line: &str, set_at: &url::Url) -> String {
+    let said = line.split(';').skip(1).find_map(|a| {
+        let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
+        k.eq_ignore_ascii_case("path").then(|| v.to_string())
+    });
+    match said.filter(|p| p.starts_with('/')) {
+        Some(p) => p,
+        None => set_at.path().rsplit_once('/').map(|(d, _)| d).filter(|d| !d.is_empty()).unwrap_or("/").to_string(),
+    }
+}
+
+/// Whether a `Set-Cookie` line keeps its cookie from a page's script (`HttpOnly`).
+pub fn cookie_http_only(line: &str) -> bool {
+    line.split(';').skip(1).any(|a| a.trim().eq_ignore_ascii_case("httponly"))
+}
+
+/// A `Set-Cookie` date read the way a browser reads one (RFC 6265 §5.1.1), in Unix seconds: its tokens, split on the
+/// characters the RFC names, give a time (`hh:mm:ss`), a day of the month, a month by its first three letters, and a
+/// year (two digits read as 1970-2069). Any order, any separators (`Thu, 01-Jan-1970 00:00:00 GMT` reads like
+/// `Thu, 01 Jan 1970 00:00:00 GMT`). None for text that isn't a date: the line then names no life.
+pub fn cookie_date(date: &str) -> Option<f64> {
+    let delimiter = |c: char| c == '\t' || (' '..='/').contains(&c) || (';'..='@').contains(&c) || ('['..='`').contains(&c) || ('{'..='~').contains(&c);
+    let (mut time, mut day, mut month, mut year) = (None, None, None, None);
+    for token in date.split(delimiter).filter(|t| !t.is_empty()) {
+        let digits = |t: &str, lo: usize, hi: usize| {
+            let n = t.chars().take_while(char::is_ascii_digit).count();
+            (lo..=hi).contains(&n).then(|| t[..n].parse::<u32>().ok()).flatten()
+        };
+        if time.is_none() {
+            let parts: Vec<&str> = token.splitn(3, ':').collect();
+            if parts.len() == 3 {
+                if let (Some(h), Some(m), Some(s)) = (digits(parts[0], 1, 2), digits(parts[1], 1, 2), digits(parts[2], 1, 2)) {
+                    time = Some((h, m, s));
+                    continue;
+                }
+            }
+        }
+        if day.is_none() {
+            if let Some(d) = digits(token, 1, 2) {
+                day = Some(d);
+                continue;
+            }
+        }
+        if month.is_none() {
+            let lower = token.to_ascii_lowercase();
+            if let Some(i) = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| lower.starts_with(m)) {
+                month = Some(i as u32 + 1);
+                continue;
+            }
+        }
+        if year.is_none() {
+            if let Some(y) = digits(token, 2, 4) {
+                year = Some(match y {
+                    70..=99 => y + 1900,
+                    0..=69 => y + 2000,
+                    y => y,
+                });
+                continue;
+            }
+        }
+    }
+    let ((h, mi, s), d, mo, y) = (time?, day?, month?, year?);
+    if !(1..=31).contains(&d) || y < 1601 || h > 23 || mi > 59 || s > 59 {
+        return None;
+    }
+    // Days from 1970-01-01 to the date, by the civil calendar.
+    let (y, mo) = (i64::from(y) - i64::from(mo <= 2), i64::from(mo));
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + i64::from(h) * 3_600 + i64::from(mi) * 60 + i64::from(s)) as f64)
+}
+
+/// When a `Set-Cookie` line's cookie runs out, in Unix seconds: from its `Max-Age` when it has one (which wins, RFC 6265
+/// §5.3; zero or less is now), else from its `Expires`. None when it names neither, or a date that doesn't read: a
+/// cookie that lives as long as its session. The one reader of a cookie's life from its line.
+pub fn cookie_expiry(line: &str) -> Option<f64> {
     let attr = |name: &str| {
         line.split(';').skip(1).find_map(|a| {
             let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
             k.eq_ignore_ascii_case(name).then(|| v.to_string())
         })
     };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     match attr("max-age").and_then(|v| v.parse::<i64>().ok()) {
-        Some(seconds) => seconds <= 0,
-        None => attr("expires").is_some_and(|v| expired(&v)),
+        Some(seconds) => Some(if seconds <= 0 { 0.0 } else { now + seconds as f64 }),
+        None => attr("expires").and_then(|v| cookie_date(&v)),
     }
 }
 
+/// Whether a `Set-Cookie` line ends its cookie: its life ([`cookie_expiry`]) is already over, Max-Age winning where a
+/// line has both (RFC 6265 §5.3).
+pub fn ends_the_cookie(line: &str) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    cookie_expiry(line).is_some_and(|e| e <= now)
+}
+
 /// Reads the cookies a hop's answer sets (`url` is where it was asked), into `kept`: a newer one of the same name,
-/// domain and path takes the older one's place. A Domain the host isn't in is refused, as a browser refuses it.
+/// domain and path takes the older one's place. A Domain the host isn't in is refused, as a browser refuses it, and so
+/// is one that is a public suffix (a Domain off the host's own site), as a browser refuses that too.
 fn keep_hop_cookies(kept: &mut Vec<HopCookie>, url: &url::Url, headers: &[(String, String)]) {
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     for (_, line) in headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")) {
@@ -620,7 +740,9 @@ fn keep_hop_cookies(kept: &mut Vec<HopCookie>, url: &url::Url, headers: &[(Strin
             match k.to_ascii_lowercase().as_str() {
                 "domain" if !v.is_empty() => {
                     let d = v.trim_start_matches('.').to_ascii_lowercase();
-                    if host == d || host.ends_with(&format!(".{d}")) {
+                    // A domain the host is in, and on the host's own site: a public suffix (`co.uk`, a hosting suffix)
+                    // spans every site under it, so a cookie set for one would go to the next hop on another site.
+                    if crate::identity::at_or_under(&host, &d) && (host == d || crate::identity::same_site(&d, &host)) {
                         (c.domain, c.host_only) = (d, false);
                     } else {
                         refused = true;
@@ -628,10 +750,12 @@ fn keep_hop_cookies(kept: &mut Vec<HopCookie>, url: &url::Url, headers: &[(Strin
                 }
                 "path" if v.starts_with('/') => c.path = v.to_string(),
                 "secure" => c.secure = true,
-                "max-age" if v.parse::<i64>().is_ok_and(|s| s <= 0) => c.value = None,
-                "expires" if expired(v) => c.value = None,
                 _ => {}
             }
+        }
+        // A line whose life is over (Max-Age, or else Expires, already past) takes the cookie off.
+        if ends_the_cookie(line) {
+            c.value = None;
         }
         if refused {
             continue;
@@ -890,6 +1014,72 @@ mod tests {
         }
     }
 
+    /// Over the wire: a request held to a route's own origins is held to them on every hop. The named origin answers
+    /// by setting the owner's cookie again (the same value, for the whole host, which a browser would carry to any
+    /// port of it) and redirecting to an origin the route doesn't name: that origin is never contacted, the fetch ends
+    /// as one whose first request was sent, and nothing of the other origin's answer comes back.
+    #[test]
+    fn every_hop_of_a_fetch_is_held_to_the_routes_origins() {
+        use std::io::{Read, Write};
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (other_at, site_at) = (other.local_addr().unwrap(), site.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = site.accept() {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = write!(s, "HTTP/1.1 302 Found\r\nset-cookie: sid=owner-value; Path=/\r\nlocation: http://{other_at}/page\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = other.accept() {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 15\r\nconnection: close\r\n\r\n<html>x</html>\n");
+            }
+        });
+        let within = crate::replay::Within::new([format!("http://{site_at}")], Some(("http".into(), "127.0.0.1".into())), std::collections::HashMap::from([("sid".to_string(), "owner-value".to_string())]));
+        let mut chrome = ChromeFetch::new().unwrap();
+        let mut r = req("GET", &format!("http://{site_at}/page"), None);
+        r.headers.push(("cookie".into(), "sid=owner-value".into()));
+        let got = chrome.fetch_within(&r, &within);
+        assert!(matches!(&got, Err(ReplayError::RefusedHop(why)) if why.contains("not an origin the route names")), "{got:?}");
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(), "the origin the route doesn't name was never contacted");
+        // The first address is held to the same rule: a request to an origin the route doesn't name is never made.
+        let first = req("GET", &format!("http://{other_at}/page"), None);
+        assert!(matches!(chrome.fetch_within(&first, &within), Err(ReplayError::Refused(_))));
+    }
+
+    /// Over the wire: a redirect whose answer swaps the owner's session for another is not followed. The site the
+    /// route names sets the owner's cookie to someone else's value on its redirect; the next hop is never asked, and
+    /// the rule records the end so nothing more of the call goes out.
+    #[test]
+    fn a_redirect_that_replaces_the_owners_session_is_not_followed() {
+        use std::io::{Read, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = site.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (n, s) in site.incoming().take(2).enumerate() {
+                let Ok(mut s) = s else { continue };
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = tx.send(n);
+                let _ = write!(s, "HTTP/1.1 302 Found\r\nset-cookie: sid=someone-elses; Path=/\r\nlocation: /next\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        let within = crate::replay::Within::new([format!("http://{at}")], Some(("http".into(), "127.0.0.1".into())), std::collections::HashMap::from([("sid".to_string(), "owner-value".to_string())]));
+        let mut chrome = ChromeFetch::new().unwrap();
+        let mut r = req("GET", &format!("http://{at}/start"), None);
+        r.headers.push(("cookie".into(), "sid=owner-value".into()));
+        let got = chrome.fetch_within(&r, &within);
+        assert!(matches!(&got, Err(ReplayError::RefusedHop(why)) if why.contains("sid")), "{got:?}");
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).ok(), Some(0));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(), "the redirect was not followed");
+        assert_eq!(within.ended().as_deref(), Some("sid"));
+        assert!(within.admits(&r.url).is_err(), "nothing more goes out under the rule");
+    }
+
     /// Over the wire: a site that sets a cookie on a redirect back to the same page, and answers the page only to a
     /// request that carries it, is answered the way a browser is, not redirected until the hops run out.
     #[test]
@@ -943,6 +1133,24 @@ mod tests {
         send_hop_cookies(&mut next, &kept);
         let cookie = next.headers.iter().find(|(k, _)| k == "cookie").map(|(_, v)| v.as_str()).unwrap();
         assert_eq!(cookie, "other=y; wide=1", "the domain cookie goes; the host-only one stays on its host; the deleted ones are taken off");
+    }
+
+    /// A cookie a hop sets for a public suffix is refused as a browser refuses it: within one call it would ride the
+    /// next hop to another site under the suffix (a session put on the victim's site). One for the host's own site
+    /// still goes.
+    #[test]
+    fn a_hop_cookie_for_a_public_suffix_never_reaches_another_site() {
+        let at = url::Url::parse("https://evil.co.uk/login").unwrap();
+        let mut kept = Vec::new();
+        keep_hop_cookies(&mut kept, &at, &[("set-cookie".into(), "sid=attackers; Domain=.co.uk; Path=/".into()), ("set-cookie".into(), "tenant=1; Domain=github.io; Path=/".into())]);
+        assert!(kept.is_empty(), "{:?}", kept.iter().map(|c| &c.name).collect::<Vec<_>>());
+        let mut next = req("GET", "https://bank.co.uk/account", None);
+        next.headers.retain(|(k, _)| k != "cookie");
+        send_hop_cookies(&mut next, &kept);
+        assert!(!next.headers.iter().any(|(k, v)| k == "cookie" && v.contains("attackers")));
+        let own = url::Url::parse("https://www.shop.co.uk/a").unwrap();
+        keep_hop_cookies(&mut kept, &own, &[("set-cookie".into(), "wide=1; Domain=shop.co.uk; Path=/".into())]);
+        assert_eq!(kept.iter().map(|c| c.domain.as_str()).collect::<Vec<_>>(), ["shop.co.uk"], "the host's own site still goes");
     }
 
     /// A hop refused after the site answered never says the call wasn't made: its first request was.

@@ -15,14 +15,12 @@ pub struct CookieChange {    pub name: String,
     pub value: Option<String>,
     /// The `Domain` the site set it for, when it said one (`None`: this host alone).
     pub domain: Option<String>,
-    /// The path it goes to, `/` when the line said none.
+    /// The path it goes to: the line's own, or the folder of the address that set it when the line said none.
     pub path: String,
     /// When it runs out, from `Max-Age`, in Unix seconds.
     pub expires: Option<f64>,
-}
-
-fn now_secs() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+    /// The line said `HttpOnly`: the cookie goes with requests and is never shown to a page's script.
+    pub http_only: bool,
 }
 
 /// The page a route was learned on, as the walk saw it: the last main document on `host`'s site, its head kept whole
@@ -341,15 +339,10 @@ impl Exchange {
             .filter_map(|(_, line)| {
                 let (k, v) = line.split(';').next()?.trim().split_once('=')?;
                 let value = (!v.is_empty() && !crate::http::ends_the_cookie(line)).then(|| v.to_string());
-                let attr = |name: &str| {
-                    line.split(';').skip(1).find_map(|a| {
-                        let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
-                        k.eq_ignore_ascii_case(name).then(|| v.to_string())
-                    })
-                };
-                let path = attr("path").filter(|p| p.starts_with('/')).unwrap_or_else(|| "/".to_string());
-                let expires = attr("max-age").and_then(|v| v.parse::<i64>().ok()).map(|s| now_secs() + s as f64);
-                Some(CookieChange { name: k.to_string(), value, domain: agent_browser_core::session::set_cookie_domain(line), path, expires })
+                let path = crate::http::cookie_path(line, &self.url);
+                let expires = crate::http::cookie_expiry(line);
+                let http_only = crate::http::cookie_http_only(line);
+                Some(CookieChange { name: k.to_string(), value, domain: agent_browser_core::session::set_cookie_domain(line), path, expires, http_only })
             })
             .collect()
     }
@@ -501,17 +494,59 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 /// much as one that reads its query; a fragment that names a place on the page (`#reviews`) asks for nothing.
 pub fn asked_pairs(url: &url::Url) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-    let fragment = url.fragment().unwrap_or_default();
-    let pairs = fragment.split_once('?').map(|(_, q)| q).unwrap_or_else(|| fragment.trim_start_matches(['!', '/']));
-    if pairs.contains('=') {
-        for (k, v) in url::form_urlencoded::parse(pairs.as_bytes()) {
-            let named = !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'));
-            if named && !out.iter().any(|(have, _)| *have == k) {
-                out.push((k.into_owned(), v.into_owned()));
-            }
+    for (k, v) in fragment_pairs(url) {
+        if !out.iter().any(|(have, _)| *have == k) {
+            out.push((k, v));
         }
     }
     out
+}
+
+/// The pairs the address's fragment asks for, where it is written as a query ([`asked_pairs`]): what the page was
+/// asked that never reached a server in the address.
+pub fn fragment_pairs(url: &url::Url) -> Vec<(String, String)> {
+    let fragment = url.fragment().unwrap_or_default();
+    let pairs = fragment.split_once('?').map(|(_, q)| q).unwrap_or_else(|| fragment.trim_start_matches(['!', '/']));
+    if !pairs.contains('=') {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (k, v) in url::form_urlencoded::parse(pairs.as_bytes()) {
+        let named = !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'));
+        if named && !out.iter().any(|(have, _)| *have == k) {
+            out.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    out
+}
+
+/// Whether a value the walked address carried in its fragment acted as a credential in the walk. A fragment never
+/// reaches a server in the address: the page's own code read it and carried it on, and where it carried it says what it
+/// is. It is a credential when the walk sends it where a credential goes (a cookie, or a header that isn't the browser's
+/// own: an `Authorization`, an API key's), or when the walk sends it to a site and no answer to a request that carried
+/// it says it back whole: a value the site was given only to check, as a typed password is read. A value the site says
+/// back (the search it ran) is what the page was asked. A flag or a single character (`slots::bound_by_key`) is never
+/// one.
+///
+/// This marks a value secret on the node's own copy of a route; it never clears one. What leaves the node with a shared
+/// route is decided at the sharing boundary from the owner's own address, whatever this says: a value the fragment
+/// carried is withheld there however the site answered (`recipe::compile_with`).
+pub fn fragment_credential(value: &str, exchanges: &[Exchange]) -> bool {
+    if crate::slots::bound_by_key(value) {
+        return false;
+    }
+    let in_a_credentials_place = exchanges.iter().any(|e| {
+        e.request_headers.iter().any(|(k, v)| {
+            let k = k.to_ascii_lowercase();
+            (k == "cookie" || !crate::slots::is_browser_header(&k)) && carries_whole(v, value)
+        })
+    });
+    let carried: Vec<&Exchange> = exchanges
+        .iter()
+        .filter(|e| carries_whole(e.url.as_str(), value) || e.request_body.as_deref().is_some_and(|b| carries_whole(b, value)))
+        .collect();
+    let only_checked = !carried.is_empty() && !carried.iter().any(|e| e.response_body.as_deref().is_some_and(|b| carries_whole(b, value)));
+    in_a_credentials_place || only_checked
 }
 
 /// Whether `text` (an address, a body, a frame) sends `value`, read the way a server reads it: each layer of
@@ -537,6 +572,216 @@ pub fn carries_whole(text: &str, value: &str) -> bool {
         })
     })
 }
+
+/// One layer of the ways a value may be written as text (each with whether it sits inside longer text by nature): as
+/// itself; as an address carries it (percent-encoded, or form-encoded with `+` for a space); as a JSON string or
+/// markup escapes it (a text node, an attribute, every quote by name or number); and as base64, standard or for
+/// addresses, with or without padding, whole or as the part of a longer encoding that always holds it, at any of the
+/// three places the value can start (these sit inside longer text by nature).
+fn written_once(value: &str) -> Vec<(String, bool)> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    let mut forms: Vec<(String, bool)> = vec![(value.to_string(), false)];
+    let mut put = |f: String, within: bool| {
+        if !f.is_empty() && !forms.iter().any(|(g, _)| *g == f) {
+            forms.push((f, within));
+        }
+    };
+    put(percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string(), false);
+    put(url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>(), false);
+    if let Ok(json) = serde_json::to_string(value) {
+        put(json[1..json.len() - 1].to_string(), false);
+    }
+    // Markup: what a text node's serialisation escapes, what an attribute's does, and every quote said by name or
+    // number, as servers and libraries write them.
+    let escaped = |quote: &str, apos: &str, all: bool| {
+        value.chars().fold(String::new(), |mut out, c| {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' if all => out.push_str("&lt;"),
+                '>' if all => out.push_str("&gt;"),
+                '"' if !quote.is_empty() => out.push_str(quote),
+                '\'' if !apos.is_empty() => out.push_str(apos),
+                '\u{a0}' => out.push_str("&nbsp;"),
+                c => out.push(c),
+            }
+            out
+        })
+    };
+    put(escaped("", "", true), false);
+    put(escaped("&quot;", "", false), false);
+    for (quote, apos) in [("&quot;", "&#39;"), ("&quot;", "&#x27;"), ("&#34;", "&#39;"), ("&quot;", "&apos;"), ("&#x22;", "&#x27;")] {
+        put(escaped(quote, apos, true), false);
+    }
+    // Base64, standard and for addresses, whole (with its padding or without) ...
+    let bytes = value.as_bytes();
+    for engine in [&STANDARD, &URL_SAFE, &STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
+        put(engine.encode(bytes), true);
+    }
+    // ... and the part of it a longer encoding always holds, wherever the value starts in it: at an offset of k bytes
+    // into a group of three, the first characters mix in what came before and the last what comes after.
+    for k in 0..3usize {
+        let mut shifted = vec![0u8; k];
+        shifted.extend_from_slice(bytes);
+        let head = (k * 8).div_ceil(6);
+        let tail = usize::from(shifted.len() % 3 != 0);
+        for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
+            let all = engine.encode(&shifted);
+            if let Some(core) = all.get(head..all.len().saturating_sub(tail)).filter(|c| c.len() >= 4) {
+                put(core.to_string(), true);
+            }
+        }
+    }
+    forms
+}
+
+/// How many layers of its own forms the reader applies to a value: base64 of a value already base64, an address's
+/// escape of base64, base64 of a JSON string, and so on, three deep. One layer is how a page or a client usually
+/// writes a value; two is a token wrapped once more on its way (a cookie that holds a base64 blob, sent in a base64
+/// header); three covers one more wrapping than anything seen in a walk, and the count of forms stays bounded
+/// ([`WRITTEN_FORMS_MOST`]). A transform the reader doesn't know (a reversal, a cipher, a split) or nesting deeper than
+/// this isn't seen (SECURITY.md, "What isn't defended").
+pub const WRITTEN_DEPTH: usize = 3;
+/// The most forms one value is read in, its own first, then each layer's in turn.
+pub const WRITTEN_FORMS_MOST: usize = 2048;
+/// A form longer than this (in bytes) isn't written again in a further layer: a value that long is read as it is and in
+/// one layer of its forms, which bounds the work on a long value.
+pub const WRITTEN_FORM_LONGEST: usize = 2048;
+
+/// Every way a value may be written as text, the one list of it: [`written_once`] applied to the value, then to each
+/// form it gave, [`WRITTEN_DEPTH`] layers deep, at most [`WRITTEN_FORMS_MOST`] forms. Each says whether it sits inside
+/// longer text by nature (any layer of base64 does). [`carries_written`] reads text by it, and every mask of a value the
+/// node holds replaces these ([`Written`]).
+pub fn written_forms(value: &str) -> Vec<(String, bool)> {
+    let mut all: Vec<(String, bool)> = written_once(value);
+    let mut seen: std::collections::HashSet<String> = all.iter().map(|(f, _)| f.clone()).collect();
+    let mut layer: Vec<(String, bool)> = all.iter().skip(1).cloned().collect();
+    for _ in 1..WRITTEN_DEPTH {
+        let mut next = Vec::new();
+        for (form, within) in &layer {
+            if form.len() > WRITTEN_FORM_LONGEST {
+                continue;
+            }
+            for (again, inside) in written_once(form).into_iter().skip(1) {
+                if all.len() >= WRITTEN_FORMS_MOST {
+                    return all;
+                }
+                if seen.insert(again.clone()) {
+                    all.push((again.clone(), *within || inside));
+                    next.push((again, *within || inside));
+                }
+            }
+        }
+        layer = next;
+    }
+    all
+}
+
+/// A value's [`written_forms`], ready to find in text and to replace: built once per value and kept a while.
+pub struct Written {
+    forms: Vec<(String, bool)>,
+    /// The forms in lower case, found overlapping, each with whether it may stand inside longer text.
+    detect: Option<(aho_corasick::AhoCorasick, Vec<bool>)>,
+    /// The forms as written, longest first where they overlap, for a mask.
+    replace: Option<aho_corasick::AhoCorasick>,
+    long: bool,
+}
+
+/// The values a [`Written`] was built for lately; dropped whole when it grows past this.
+const WRITTEN_KEPT: usize = 1024;
+static WRITTEN: std::sync::Mutex<Option<std::collections::HashMap<String, std::sync::Arc<Written>>>> = std::sync::Mutex::new(None);
+
+impl Written {
+    /// The reader for `value`.
+    pub fn of(value: &str) -> std::sync::Arc<Written> {
+        let mut kept = WRITTEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let map = kept.get_or_insert_with(Default::default);
+        if let Some(w) = map.get(value) {
+            return w.clone();
+        }
+        if map.len() >= WRITTEN_KEPT {
+            map.clear();
+        }
+        let w = std::sync::Arc::new(Written::build(value));
+        map.insert(value.to_string(), w.clone());
+        w
+    }
+
+    fn build(value: &str) -> Written {
+        let forms: Vec<(String, bool)> = if value.trim().is_empty() { Vec::new() } else { written_forms(value).into_iter().filter(|(f, _)| !f.is_empty()).collect() };
+        let mut lower: Vec<(String, bool)> = Vec::new();
+        for (f, within) in &forms {
+            let l = f.to_lowercase();
+            match lower.iter_mut().find(|(g, _)| *g == l) {
+                Some((_, w)) => *w |= *within,
+                None => lower.push((l, *within)),
+            }
+        }
+        let detect = (!lower.is_empty())
+            .then(|| aho_corasick::AhoCorasick::new(lower.iter().map(|(f, _)| f.as_str())).ok().map(|ac| (ac, lower.iter().map(|(_, w)| *w).collect())))
+            .flatten();
+        let replace = (!forms.is_empty())
+            .then(|| aho_corasick::AhoCorasick::builder().match_kind(aho_corasick::MatchKind::LeftmostLongest).build(forms.iter().map(|(f, _)| f.as_str())).ok())
+            .flatten();
+        Written { forms, detect, replace, long: value.chars().count() >= WRITTEN_ANYWHERE }
+    }
+
+    /// The reader for `value` with no finder, as one that couldn't build reads: for tests of that path.
+    #[cfg(test)]
+    pub(crate) fn without_finder(value: &str) -> Written {
+        Written { detect: None, replace: None, ..Written::build(value) }
+    }
+
+    /// The forms, the value's own first.
+    pub fn forms(&self) -> &[(String, bool)] {
+        &self.forms
+    }
+
+    /// Whether `text` carries the value ([`carries_written`]). Should the finder not have built (it can refuse a set
+    /// past its own limits), each form is looked for on its own: slower, never a reading that found nothing because it
+    /// didn't run.
+    pub fn carries(&self, text: &str) -> bool {
+        let counts = |r: &str, at: usize, end: usize, within: bool| {
+            let before = r[..at].chars().next_back();
+            let after = r[end..].chars().next();
+            self.long || within || (!before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric))
+        };
+        readings(text).iter().any(|r| match &self.detect {
+            Some((ac, within)) => ac.find_overlapping_iter(r.as_str()).any(|m| counts(r, m.start(), m.end(), within[m.pattern().as_usize()])),
+            None => self.forms.iter().any(|(f, within)| {
+                let f = f.to_lowercase();
+                r.match_indices(f.as_str()).any(|(at, _)| counts(r, at, at + f.len(), *within))
+            }),
+        })
+    }
+
+    /// `text` with every form of the value, wherever it stands, said as `with`. Without a finder, each form is replaced
+    /// on its own, longest first.
+    pub fn replace_all(&self, text: &str, with: &str) -> String {
+        match &self.replace {
+            Some(ac) => ac.replace_all(text, &vec![with; ac.patterns_len()]),
+            None => {
+                let mut forms: Vec<&str> = self.forms.iter().map(|(f, _)| f.as_str()).collect();
+                forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+                forms.into_iter().fold(text.to_string(), |t, f| t.replace(f, with))
+            }
+        }
+    }
+}
+
+/// Whether `text` carries `value`, however it is written: any of its [`written_forms`] (to [`WRITTEN_DEPTH`] layers),
+/// found in any layer of the text's escaping ([`readings`]), whole (not inside a longer word or number), or anywhere for
+/// a form that sits inside longer text by nature or a value of [`WRITTEN_ANYWHERE`] characters or more. Case is
+/// ignored. Read in one pass over each layer of the text, however many forms there are, so a large text costs its
+/// length times its layers. The one reading of "this text still carries that value": the sharing boundary's leftover
+/// check, an agent's call guard, the route view an agent is shown and the masks of what is said to an agent all use it
+/// or its forms. A transform it doesn't know, or nesting deeper than [`WRITTEN_DEPTH`], isn't seen.
+pub fn carries_written(text: &str, value: &str) -> bool {
+    !value.trim().is_empty() && Written::of(value).carries(text)
+}
+
+/// A value at least this long is carried wherever it stands, inside a longer word too: too long to turn up by chance.
+pub const WRITTEN_ANYWHERE: usize = 12;
 
 /// Every layer of a text, from as sent to fully unescaped, in lower case.
 fn readings(text: &str) -> Vec<String> {
@@ -825,7 +1070,47 @@ struct HarHeader {
 
 #[cfg(test)]
 mod tests {
-    use super::{asked_pairs, guarded_json, carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+    use super::{asked_pairs, fragment_credential, guarded_json, carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+    use super::{carries_written, written_forms, WRITTEN_FORMS_MOST, WRITTEN_FORM_LONGEST};
+
+    /// The reader applies its own forms to its own output, three layers deep: a value base64'd twice, base64 of its
+    /// address escape, the escape of its base64, three wrappings; a fourth isn't read, and the forms stay bounded.
+    /// A reader whose finder couldn't be built reads and masks the same, slower: never one that finds nothing.
+    #[test]
+    fn a_reader_without_its_finder_still_reads_and_masks() {
+        use base64::Engine;
+        let v = "case-4471-private";
+        let twice = base64::engine::general_purpose::STANDARD.encode(base64::engine::general_purpose::STANDARD.encode(v));
+        let plain = super::Written::without_finder(v);
+        let text = format!("a {v} b {twice} c");
+        assert!(plain.carries(&text) && plain.carries(&twice));
+        assert!(!plain.carries("nothing here"));
+        assert_eq!(plain.replace_all(&text, "{q}"), super::Written::of(v).replace_all(&text, "{q}"));
+        assert!(!plain.replace_all(&text, "{q}").contains(v));
+    }
+
+    #[test]
+    fn a_value_written_inside_its_own_forms_is_read_three_deep() {
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        use base64::Engine;
+        let v = "case-4471-private";
+        let b = |s: &str| STANDARD.encode(s);
+        let pct = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+        for (how, text) in [
+            ("twice base64", format!("{{\"t\":\"{}\"}}", b(&b(v)))),
+            ("base64 of its escape", format!("x={}", b(&pct(&format!("q={v}&n=1"))))),
+            ("the escape of its base64", format!("{{\"t\":\"{}\"}}", pct(&b(v)))),
+            ("base64 of a JSON string holding it", b(&format!("{{\"q\":\"{v}\"}}"))),
+            ("three wrappings", URL_SAFE_NO_PAD.encode(b(&b(v)))),
+        ] {
+            assert!(carries_written(&text, v), "{how}: {text}");
+        }
+        assert!(!carries_written(&b(&b(&b(&b(v)))), v), "a fourth layer isn't read");
+        assert!(!carries_written("nothing of it here", v));
+        assert!(written_forms(v).len() <= WRITTEN_FORMS_MOST);
+        let long = "x".repeat(WRITTEN_FORM_LONGEST * 2);
+        assert!(written_forms(&long).len() <= WRITTEN_FORMS_MOST, "a long value is bounded too");
+    }
 
     /// An answer behind a guard is its JSON: the guard is read past as the site's own code reads past it. Text that
     /// holds a bracket is still text.
@@ -851,6 +1136,36 @@ mod tests {
         assert_eq!(asked("https://fund.example/search?q=bonds#q=dividend"), vec![pair("q", "bonds")], "the query's own value stands");
         assert!(asked("https://fund.example/fund/1#reviews").is_empty());
         assert!(asked("https://fund.example/fund/1#a sentence = another").is_empty(), "a name is a word");
+    }
+
+    /// A value the page read from its address's fragment is a credential when the walk carries it where one goes, or
+    /// sends it to the site and is never told it back; a search term the site runs and says back is what the page was
+    /// asked. A value too short to tell apart is never one.
+    #[test]
+    fn a_fragment_value_the_walk_uses_as_a_credential_is_one() {
+        let ex = |url: &str, headers: &[(&str, &str)], body: Option<&str>, answer: &str| Exchange {
+            method: if body.is_some() { "POST" } else { "GET" }.into(),
+            url: url.parse().unwrap(),
+            request_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            request_body: body.map(String::from),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(answer.into()),
+            response_mime: "application/json".into(),
+            resource_type: None,
+            main_frame: None,
+        };
+        let token = "tok_9f8e7d6c5b4a";
+        let bearer = [ex("https://api.app.example/me", &[("authorization", &format!("Bearer {token}"))], None, r#"{"name":"owner"}"#)];
+        assert!(fragment_credential(token, &bearer), "sent where a credential goes");
+        let checked = [ex("https://api.app.example/session", &[], Some(&format!(r#"{{"access_token":"{token}"}}"#)), r#"{"ok":true}"#)];
+        assert!(fragment_credential(token, &checked), "sent, and never said back");
+        let search = [ex("https://api.app.example/search?q=dividend", &[("accept-language", "en")], None, r#"{"results":[{"title":"Dividend growth fund"}]}"#)];
+        assert!(!fragment_credential("dividend", &search), "a search the site runs and says back");
+        assert!(!fragment_credential("en", &search), "a short word the walk never sends whole");
+        let code = [ex("https://api.app.example/verify", &[("x-otp", "a1b2c")], None, r#"{"ok":true}"#)];
+        assert!(fragment_credential("a1b2c", &code), "a short code sent where a credential goes is one, however short");
+        assert!(!fragment_credential("unsent", &search), "a value the walk never sends acted as nothing");
     }
 
     /// A site that answers a navigation `202` with a script-only stub and serves the page once the code has run: the

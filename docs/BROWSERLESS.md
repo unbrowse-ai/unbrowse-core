@@ -130,7 +130,7 @@ A wall is often the transport and headers, not a token.
   *Still open*: the measured header order/casing against a TLS echo page.
 - Verify header order and casing against the browser with a TLS/HTTP echo page (`UNBROWSE_TLS_DEBUG`), the same way
   the JA4 is measured.
-- Cookies already go out longest-path-first, oldest-first, with expiry; keep the metadata in the jar.
+- Cookies already go out longest-path-first, oldest-first, with expiry, and only to a path their recorded `Path` covers; the jar keeps each cookie's path and HttpOnly beside it (`.json.meta`), from the walk's browser and the lines that set them.
 - **Exit:** every plain `403` in the test bank either disappears or is a recorded door; no `403` caused by a shape
   difference from the minting browser.
 
@@ -153,7 +153,8 @@ browserless `refresh_session` before any browser, and `shared_mint` (opt-in, sam
 
 - Account keys are the caller's inputs and are removed from the URL/body templates.
 - A shared route goes only to the site its listing names.
-- A shared route mints only with `shared_mint`, only on its own site, logged.
+- A shared route mints only with `shared_mint`, only on its own site, in an empty profile of its own, logged.
+- A shared route reads the owner's session and never writes it; an answer that replaces that session ends the call.
 
 - **Exit (already):** the gates in `docs/GENERALITY.md`; no route body carries a session, storage or sample.
 
@@ -196,9 +197,10 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
    `export`/`import` syntax error) and evaluated as a module with `vm.SourceTextModule`, its dependencies linked
    through the same line. A script the page's code creates is a **harness node**, not a DOM node: `append` runs it
    over the same line in the page's context, so a bundle's own loader (`createElement('script')`, `src`, `onload`)
-   works and the runtime registers the chunk in its own realm. happy-dom, when configured (`UNBROWSE_DOM_MODULE`),
-   is the DOM only and never a second loader; its own fetch would fire `error` on the node and webpack would reject
-   the chunk before the harness's load landed. Gate: `a_chunk_loaded_lazily_is_fetched_and_run`,
+   works and the runtime registers the chunk in its own realm. There is no real-DOM mode (`UNBROWSE_DOM_MODULE` is
+   gone): a DOM module such as happy-dom is the runtime's own code, its every object leads back to the process, and
+   the page's realm must hold none (`sandbox.rs::a_page_cannot_reach_the_host_process_through_a_constructor_chain`).
+   A framework page that needs a real DOM goes to the browser. Gate: `a_chunk_loaded_lazily_is_fetched_and_run`,
    `an_es_module_chunk_is_evaluated_as_a_module`.
 2. **A worker in the sandbox.** *Built*: `new Worker(url)` fetches the worker script over the same line, runs it in
    its own context (no DOM, its own messages, the page's `fetch`), and the calls it makes join the page's signed map;

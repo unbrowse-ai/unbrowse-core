@@ -111,11 +111,11 @@ token:
 
 ```bash
 # Claude Code
-claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
+claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:7788 -- unb mcp --agent first   # unb mcp signs each request with the token, which never goes over the wire
 
 # Any other MCP client, or the CLI
 export UNBROWSE_NODE=http://127.0.0.1:7788
-export UNBROWSE_AGENT_TOKEN=<token>
+export UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
 unbrowse connect                        # starts the node if needed, registers your first agent with Claude Code
 ```
 
@@ -172,11 +172,11 @@ UNBROWSE_TELEMETRY=0             # in the environment: off, whatever the file sa
 
 | Field | What it is |
 |---|---|
-| `event` | `node_start` (the node started) or `tool_call` (an agent called a tool) |
+| `event` | `node_start` (the node started), `tool_call` (an agent called a tool), `route_failed` (a route the node keeps ran and failed) or `fetch_failed` (a paid fetch of another node's route failed) |
 | `version`, `os` | the node's version, and `macos`, `linux` or `windows` |
 | `install_id` | a random id drawn once for this install, tied to nothing else: not your identity, account, machine or name |
 | `tool` | which agent tool or API route: `unbrowse_do`, `unbrowse_call`, `/v1/routes/{id}/call`, … (never which route) |
-| `outcome`, `error_class` | `ok`, `failed` (the site's call failed) or `error` (the node refused it), and a coarse class: `not_found`, `forbidden`, `site`, … |
+| `outcome`, `error_class` | `ok`, `failed` (the site's call failed) or `error` (the node refused it), and a coarse class: `not_found`, `forbidden`, `site`, …; for a failed route or fetch, the kind of failure from a fixed list (`http`, `door`, `shape_mismatch`, `no_body`, …) |
 | `duration_ms` | how long the call took |
 
 **Never sent:** URLs, sites or host names, page content, requests or answers, route ids, goals or inputs, cookies,
@@ -209,6 +209,12 @@ after its page was walked again.
 
 Reports are off until you turn them on (`unbrowse-node reports on`), since each becomes a public issue. Once on, they
 follow telemetry: off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever telemetry is.
+
+**An agent's report waits for you.** An agent writes its own words into a report, and a page it read can steer what it
+writes, so nothing an agent reports leaves until you have read it, scrubbed, in your window and sent it
+(`reports_waiting`, then `report_send`, which the node asks you about in its own dialog with the report's text shown,
+or `report_discard`). The agent is told its report waits (`waiting_for_owner`). Reports the node makes itself carry no
+words from a site, and are sent as before.
 
 ```bash
 unbrowse-node reports on         # opt in; `reports off` turns them off again

@@ -39,6 +39,18 @@ impl Act {
     }
 
     /// What the step is, for the reply's `said`.
+    /// The step as the browse command it amounts to (`click`, `type`…): what the rules an agent's commands cross read
+    /// it as. `done` and `wait` only read the page, as a picture does.
+    pub fn command(&self) -> &'static str {
+        match self {
+            Act::Click(..) => "click",
+            Act::Drag(..) => "drag",
+            Act::Type(_) => "type",
+            Act::Press(_) => "press",
+            Act::Wait(_) | Act::Done => "screenshot",
+        }
+    }
+
     pub fn said(&self) -> String {
         match self {
             Self::Click(x, y) => format!("clicked ({x:.0},{y:.0})"),

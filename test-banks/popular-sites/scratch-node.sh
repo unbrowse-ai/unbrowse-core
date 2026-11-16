@@ -7,6 +7,8 @@
 #
 # Leaves <folder>/token (an agent key), <folder>/node.pid and <folder>/node.log. NODE, BROWSER_PROGRAM, CHROME and PORT
 # say what to run, where the defaults aren't right. Keep <folder> short: the browser's socket path holds it.
+# The node takes a plain bearer token (`accept_bearer`), for the bank's scripts that send one (curl, run_bank.py); an
+# owner's node takes signed requests only. MCP clients get `unb mcp`, which signs.
 #
 # ALLOW_HEADED=1 lets the node ask again in a window, as an owner's node may: the guards stop refusing `--headed` and a
 # launch without `--headless`, and the node runs with windows allowed (`UNBROWSE_HEADLESS=0`). Use it to check a site
@@ -113,7 +115,7 @@ settings() {
   cat > "$home/settings.json" <<JSON
 {"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":$port,"storage_gb":1.0,
  "excluded":[],"share_routes":"off","share_notice_seen":true,"private_network":${PRIVATE_NETWORK:-false},"terms_accepted":"2026-10-29",
- "peer_network":false,"light":true,"auto_update":false,"fetch_browser":$1,"headless_only":$([ "$headed" = 1 ] && echo false || echo true),"passkeys":false,"passkeys_never":[],"max_fetch_usdc":0}
+ "peer_network":false,"light":true,"auto_update":false,"fetch_browser":$1,"headless_only":$([ "$headed" = 1 ] && echo false || echo true),"passkeys":false,"passkeys_never":[],"max_fetch_usdc":0,"accept_bearer":true}
 JSON
 }
 

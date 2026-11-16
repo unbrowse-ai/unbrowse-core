@@ -135,10 +135,10 @@ test("the caller's address and headers are never kept", async () => {
   assert.ok(!kept.includes("203.0.113.9"));
   assert.ok(!kept.includes("host-a"));
   assert.equal(db.rows[0].length, 9, "the hour and the eight fields, nothing more");
-  // The worker reads no header but the body's type and length.
+  // The worker reads no header but the body's type and length, and a report's key and signature.
   const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
   const read = [...src.matchAll(/headers\.get\("([^"]+)"\)/g)].map((m) => m[1]).sort();
-  assert.deepEqual(read, ["content-length", "content-type"]);
+  assert.deepEqual(read, ["content-length", "content-type", "x-unbrowse-key", "x-unbrowse-signature"]);
 });
 
 test("only POST /v1/events with JSON is answered", async () => {

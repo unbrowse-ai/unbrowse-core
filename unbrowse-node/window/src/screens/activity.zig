@@ -17,8 +17,9 @@ fn in(v: View, kind: []const u8) bool {
         .all => true,
         // "approval" lines are from before the node paid route fees by itself; they stay readable in the log.
         .calls => eq(u8, kind, "call") or eq(u8, kind, "approval"),
-        // "pledge" lines are from before the one entry bond; they stay readable in the log, as bond lines.
-        .money => for ([_][]const u8{ "deposit", "withdraw", "bond", "pledge", "claim", "list", "body", "network" }) |k| {
+        // "bond" and "pledge" lines are from before route coins (the node still files its second look at a write it
+        // sent as "bond"); they stay readable in the log.
+        .money => for ([_][]const u8{ "deposit", "withdraw", "coin", "bounty", "bond", "pledge", "claim", "list", "body", "network" }) |k| {
             if (eq(u8, kind, k)) break true;
         } else false,
         .node => for ([_][]const u8{ "learn", "key", "vault" }) |k| {
@@ -29,18 +30,21 @@ fn in(v: View, kind: []const u8) bool {
 
 fn kindWord(kind: []const u8) []const u8 {
     const words = [_][2][]const u8{
-        .{ "call", "Route call" },    .{ "approval", "Approval" },  .{ "deposit", "Balance" },         .{ "withdraw", "Withdrawal" },
-        .{ "bond", "Security hold" }, .{ "pledge", "Security hold" }, .{ "claim", "Usage collected" }, .{ "list", "Listing" },
-        .{ "learn", "Learning" },  .{ "key", "Agent key" },     .{ "vault", "Vault" },
+        .{ "call", "Route call" },  .{ "approval", "Approval" },  .{ "deposit", "Balance" },       .{ "withdraw", "Withdrawal" },
+        .{ "bond", "Chain write" }, .{ "pledge", "Chain write" }, .{ "claim", "Usage collected" }, .{ "list", "Listing" },
+        .{ "coin", "Route coin" },  .{ "bounty", "Bounty" },      .{ "learn", "Learning" },        .{ "key", "Agent key" },
+        .{ "vault", "Vault" },
     };
     for (words) |w| if (std.mem.eql(u8, w[0], kind)) return w[1];
     return kind;
 }
 
 /// The token a line's amount is in. The node calls the field `unb` from before fees were USDC: every amount in it is
-/// USDC (fees, deposits, claims), except a bond line's, which is UNB.
+/// USDC (fees, deposits, claims), except a route coin's and a bounty's, and a bond line's from before route coins, which
+/// are UNB (a coin claim's USDC is in its note).
 pub fn unitOf(kind: []const u8) []const u8 {
-    return if (std.mem.eql(u8, kind, "bond") or std.mem.eql(u8, kind, "pledge")) "UNB" else "USDC";
+    for ([_][]const u8{ "coin", "bounty", "bond", "pledge" }) |k| if (std.mem.eql(u8, kind, k)) return "UNB";
+    return "USDC";
 }
 
 fn resultStatus(r: []const u8) look.Status {

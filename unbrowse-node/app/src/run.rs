@@ -32,6 +32,10 @@ pub struct CallResult {
     /// this is the node's own mark of it.
     #[serde(skip)]
     pub refused: Option<String>,
+    /// How a failed call failed, as a bug report may say it (`failure_variant`): its variant, step and status, and
+    /// nothing the site said. None when it passed. The node's own mark, never said to the caller.
+    #[serde(skip)]
+    pub variant: Option<String>,
     /// When the answer was over the reply's size and was cut down: where, how much, and where the whole of it is.
     /// None when `data` is the whole answer.
     #[serde(default)]
@@ -209,11 +213,18 @@ fn found_nothing(route: &store::Route, values: &HashMap<String, String>, asks: &
 }
 
 fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String], node: Option<std::sync::Arc<crate::Node>>) -> Result<CallResult, String> {
+    // Every request this call sends, a heal's and a walled step's included, crosses the card hold where it leaves
+    // (`unbrowse_learn::hold`); set here too, for a call run outside the node's own start.
+    crate::browse::hold_requests_where_a_card_sits();
     let socket_before = route.socket.as_ref().and_then(|s| serde_json::to_value(s).ok());
     // A host the owner excluded is one the node never learns from: no call goes there with its session, and no heal
     // walks it again, whoever calls and whenever the route was learned.
     if let Some(host) = store::excluded_host(&route, &store::load_settings().excluded) {
         return Err(format!("{host} is excluded in Settings: the node doesn't call it or walk it"));
+    }
+    // A site that opted out for Unbrowse in its robots rules isn't called (R4.32), whoever made the route.
+    if let Some(why) = crate::optout::refuses(&route) {
+        return Err(why);
     }
     // Whose rule every request of the call is held to: a route made from another contributor's body is someone else's.
     let egress = crate::share::egress(&route);
@@ -225,6 +236,25 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     if let Some(i) = route.inputs.iter().find(|i| i.file).filter(|_| egress != unbrowse_learn::egress::Egress::Own) {
         return Err(format!("{} is a file on this node: a route that uploads one runs only if this node learned it", i.name));
     }
+    // A write of someone else's route that may send what an earlier step of it read under the owner's session (their
+    // account page, their address) runs that way only on the owner's yes for this call; a no sends nothing. Where no one
+    // can be asked, the call runs without it and the client refuses such a write before it is sent.
+    let session_reads = match session_reads_in_writes(&route).filter(|_| egress != unbrowse_learn::egress::Egress::Own) {
+        Some(question) => match ask_on_this_thread(node.as_deref(), question) {
+            Some(Ok(())) => true,
+            Some(Err(why)) => return Err(format!("the owner didn't allow this call, so nothing reached the site: {why}")),
+            None => false,
+        },
+        None => false,
+    };
+    // A route this node didn't learn acts in the owner's session on its site only once the owner allowed that route,
+    // as it is now; otherwise it runs with none of their session.
+    // The yes is bound to the graph the client is given (`run_graph`), and the client checks it again against the graph
+    // each request is sent from.
+    let owner_consent = match egress {
+        unbrowse_learn::egress::Egress::Own => None,
+        _ => owner_session_for(&route, &run_graph(&route), &mut |q| ask_on_this_thread(node.as_deref(), q).unwrap_or_else(|| Err("no one to ask".into()))),
+    };
     let mut values: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     values.extend(filled.values.iter().map(|(k, v)| (k.clone(), v.clone())));
     if let Some(missing) = route.inputs.iter().find(|i| !i.optional && !values.contains_key(&i.name)) {
@@ -279,18 +309,25 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
     } else {
         let target = route.graph.steps.last().map(|s| (s.method.clone(), fragment(&s.url))).unwrap_or_default();
-        // A route learned before graphs said their page goes out from the page it was learned on all the same.
-        let mut graph = route.graph.clone();
-        graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
+        let graph = run_graph(&route);
         // Every client this call makes is the route as it is called: the body it was learned as by example runs in the
         // graph's place where the switch says so, and a route that carries the plan it was learned by is learned again
-        // where the site drifted, not healed. The first, plain ask below is made with the same.
+        // where the site drifted, not healed. Each carries the owner's answers for this call too: whether a write may
+        // carry what a step read under their session, whether a shared route may act in their session, and the logins
+        // and cards the vault filled, checked again on the graph it sends (a heal rebuilds the chain after the first
+        // check), so they go only to the route's site. The first, plain ask below is made with the same.
         let as_called = |client: RouteClient| {
             let client = match route.body.clone().filter(|_| calls_the_body()) {
                 Some(body) => client.with_body(body),
                 None => client,
             };
-            if crate::learn::learns_again(&route, writes(&route)) { client.learning_again() } else { client }
+            let client = if crate::learn::learns_again(&route, writes(&route)) { client.learning_again() } else { client };
+            let client = client.with_session_reads_in_writes(session_reads);
+            let client = match &owner_consent {
+                Some((body, digest)) => client.with_owner_consent(body, digest),
+                None => client,
+            };
+            client.with_held_inputs(filled.held.clone(), &route.site)
         };
         let client = as_called(RouteClient::new(graph.clone()).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded));
         // A heal walks the route's root, in the root's own browser.
@@ -540,7 +577,262 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             }
         }
     }
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used, fell_back, learned_again: None })
+    let variant = variant.filter(|_| !ok);
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, browser: browser_used, fell_back, learned_again: None })
+}
+
+/// What the owner is asked before a route that came from another node runs: a write of it sends a value an earlier step
+/// read from the site, and the owner holds a session for the site, so that read may be their own data (their account
+/// page, their address, a token of theirs) going wherever the write puts it. None when no write carries such a value,
+/// or the owner holds no session to read under.
+pub fn session_reads_in_writes(route: &store::Route) -> Option<String> {
+    let steps = &route.graph.steps;
+    let path = |url: &str| url.split_once("://").map_or(url, |(_, rest)| rest.find('/').map_or("/", |i| &rest[i..])).split('?').next().unwrap_or_default().to_string();
+    let carried: Vec<String> = steps
+        .iter()
+        .filter(|s| unbrowse_learn::ledger::writes_as(s, true))
+        .flat_map(|w| {
+            w.fields.iter().filter_map(move |f| match &f.class {
+                unbrowse_learn::graph::Class::Derived { origin } if steps.iter().any(|s| s.exchange == origin.exchange) => {
+                    Some(format!("{} {} would send, at {}, what {} answered", w.method, path(&w.url), f.loc, path(&origin.url)))
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    if carried.is_empty() {
+        return None;
+    }
+    let jar: HashMap<String, String> = store::read_json(&store::jar_path(&unbrowse_learn::client::jar_name(&route.graph)?), &unbrowse_files::JAR);
+    if jar.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "A route another contributor listed for {} reads from the site under your session, then writes what it read:\n\n{}\n\nWhat it reads under your session may be your own account's data. Allow this one call? A no sends nothing.",
+        route.site,
+        carried.join("\n")
+    ))
+}
+
+/// The graph a call of `route` runs: the route's, its page origin filled in for a route learned before graphs said it
+/// (the page goes out from the page it was learned on all the same).
+fn run_graph(route: &store::Route) -> unbrowse_learn::Graph {
+    let mut graph = route.graph.clone();
+    graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
+    graph
+}
+
+fn shared_sessions_path() -> std::path::PathBuf {
+    store::home().join("shared-sessions.json")
+}
+
+/// Whether a route another node listed may act in the owner's session on its site, as `graph`: the owner said yes to
+/// this route, as they were shown it, in the owner dialog (`ask`), and the yes is kept under
+/// [`unbrowse_learn::client::consent_digest`] of its body and `graph`. The answer is that body and digest, for the
+/// client to check again against the graph each request is sent from. None runs it with none of the owner's session:
+/// a no, no one to ask, a route too long to show the owner whole ([`consent_question`]), or a route that could use no
+/// session (the owner holds none for the site, and none of its steps names a session value or is answered with a
+/// cookie), which isn't asked about. A no is asked again next time.
+pub fn owner_session_for(route: &store::Route, graph: &unbrowse_learn::Graph, ask: &mut dyn FnMut(String) -> Result<(), String>) -> Option<(String, String)> {
+    let body = route.fetched.as_ref()?.content_id.clone();
+    let key = unbrowse_learn::client::consent_digest(&body, graph);
+    let mut allowed: std::collections::BTreeMap<String, String> = store::read_json(&shared_sessions_path(), &unbrowse_files::SHARED_SESSIONS);
+    if allowed.contains_key(&key) {
+        return Some((body, key));
+    }
+    let jar: HashMap<String, String> = unbrowse_learn::client::jar_name(graph).map(|h| store::read_json(&store::jar_path(&h), &unbrowse_files::JAR)).unwrap_or_default();
+    let names_a_session = graph.steps.iter().any(|s| {
+        s.sets_cookie || s.fields.iter().any(|f| matches!(f.class, unbrowse_learn::graph::Class::Minted { .. }) || matches!(f.loc, unbrowse_learn::Loc::Cookie(_)))
+    });
+    if jar.is_empty() && !names_a_session {
+        return None;
+    }
+    let Some(question) = consent_question(&route.site, &route.root, graph) else {
+        eprintln!("   [call] a shared route for {} can't be shown to the owner whole (too long, or it holds what the question can't describe): it runs with none of their session", route.site);
+        return None;
+    };
+    ask(question).ok()?;
+    allowed.insert(key.clone(), route.site.clone());
+    let _ = store::write_json(&shared_sessions_path(), &unbrowse_files::SHARED_SESSIONS, &allowed);
+    Some((body, key))
+}
+
+/// The most a consent question shows, and so the most a route may be to be allowed the owner's session at all:
+/// requests, values per request, characters per value, characters of a body, and characters in all. A route past any
+/// of them is not shown in part: it is refused, and runs with none of the owner's session.
+const ASK_REQUESTS: usize = 12;
+const ASK_VALUES: usize = 16;
+const ASK_VALUE_CHARS: usize = 80;
+const ASK_BODY_CHARS: usize = 400;
+const ASK_CHARS: usize = 6000;
+
+/// Text from a route, as the owner is shown it: printable ASCII as it is, everything else (controls, line breaks,
+/// bidirectional and invisible marks, any letter outside ASCII a lookalike could hide in) written as its code point,
+/// so what the owner reads is what the route says. Hosts are already ASCII: a name is shown as the URL parser holds
+/// it, an international one in its `xn--` form.
+fn shown(s: &str) -> String {
+    s.chars().map(|c| if c == ' ' || c.is_ascii_graphic() { c.to_string() } else { format!("\\u{{{:x}}}", c as u32) }).collect()
+}
+
+/// Whether a graph holds only what the consent question describes. Default-deny over the graph as it is serialized,
+/// which is what its digest covers: beyond the parts the question shows (each step's method, address, fields and a
+/// JSON or form body; the page origin requests claim) and parts that send nothing (a step's recorded status and answer
+/// shape, flags read from its answer, the door's description), every part must be empty. A page, its scripts or
+/// markup, the answers the page read, a step the page's code signs or a browser runs, a producer, a value held inside
+/// another, and any part added to the graph later are not described, so a route that has one is never asked about.
+fn describable(graph: &unbrowse_learn::Graph) -> bool {
+    use unbrowse_learn::graph::{Body, Class};
+    use unbrowse_learn::Loc;
+    let empty = |v: &serde_json::Value| match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::Bool(b) => !b,
+        serde_json::Value::String(s) => s.is_empty(),
+        serde_json::Value::Array(a) => a.is_empty(),
+        serde_json::Value::Object(o) => o.is_empty(),
+        serde_json::Value::Number(_) => false,
+    };
+    let only = |v: &serde_json::Value, shown: &[&str]| v.as_object().is_some_and(|o| o.iter().all(|(k, v)| shown.contains(&k.as_str()) || empty(v)));
+    let Ok(whole) = serde_json::to_value(graph) else { return false };
+    if !only(&whole, &["steps", "provisional", "page_origin", "door"]) {
+        return false;
+    }
+    let steps = whole.get("steps").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    let step_parts = ["exchange", "method", "status", "url", "fields", "body", "response_shape", "sets_cookie", "on_load", "foreign", "reads_page"];
+    if !steps.iter().all(|s| only(s, &step_parts)) {
+        return false;
+    }
+    // A user name or password in an address is sent as the request's credentials, outside every field: never shown,
+    // so never asked about (the transport refuses one for someone else's route anyway, `Egress::request`).
+    let authority = |url: &str| url.split_once("://").map_or("", |(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default()).to_string();
+    if graph.steps.iter().any(|s| authority(&s.url).contains('@')) {
+        return false;
+    }
+    graph.steps.iter().all(|s| {
+        let fields = s.fields.iter().all(|f| {
+            matches!(f.loc, Loc::Path(_) | Loc::Query(_) | Loc::Header(_) | Loc::Cookie(_) | Loc::Json(_) | Loc::Form(_))
+                && matches!(f.class, Class::Input { .. } | Class::Piece { .. } | Class::Constant { .. } | Class::Unconfirmed { .. } | Class::Minted { .. } | Class::Derived { .. })
+        });
+        fields && matches!(s.body, None | Some(Body::Json { .. }) | Some(Body::Form { .. }))
+    })
+}
+
+/// The question a route another node listed puts to the owner before it may act in their session. It shows, in the
+/// order they are sent and each one, every request: its method, its address (scheme, host, any port, path, and the
+/// query the call builds, with each value or where it comes from), every header, cookie and body value and where it
+/// comes from, fixed values in full, and the body as it is templated. It names the exact origins the session goes to
+/// (and that no other host gets it, another host of the site included), the start page and whether it is fetched with
+/// the session, the page the requests say they come from, and that a session the site sets during the call goes along
+/// too. None when the route holds what the question can't describe ([`describable`]) or doesn't fit the bounds
+/// (`ASK_*`) whole: it is never shown in part, and never asked about.
+pub fn consent_question(site: &str, root: &str, graph: &unbrowse_learn::Graph) -> Option<String> {
+    use unbrowse_learn::graph::{Body, Class};
+    use unbrowse_learn::Loc;
+    if !describable(graph) || graph.steps.is_empty() || graph.steps.len() > ASK_REQUESTS {
+        return None;
+    }
+    let origins = unbrowse_learn::client::origins_of(graph)?;
+    let value = |v: &str| (v.chars().count() <= ASK_VALUE_CHARS).then(|| format!("\"{}\"", shown(v)));
+    let step_of = |exchange: usize| graph.steps.iter().position(|s| s.exchange == exchange).map(|i| i + 1);
+    // A value read from an earlier answer, said exactly: which answer, the selector that takes it out (a JSON pointer,
+    // a header, a cookie the answer sets, or the text between two marks and which occurrence), any text sent around
+    // it, and that the value read is sent on. A pointer segment that is an input's walked value is the caller's value
+    // at call time (`replay::rekeyed`), and is said so. A selector too long to show refuses the question.
+    let defaults: Vec<(String, String)> = graph.steps.iter().flat_map(|s| &s.fields).filter_map(|f| match &f.class {
+        Class::Input { name, default: Some(d), .. } => Some((name.clone(), d.clone())),
+        _ => None,
+    }).collect();
+    let derived = |o: &unbrowse_learn::provenance::Origin| -> Option<String> {
+        use unbrowse_learn::provenance::At;
+        let from = step_of(o.exchange)?;
+        let what = match &o.at {
+            At::Json { pointer } => {
+                let rekeyed: Vec<String> = defaults.iter().filter(|(_, d)| pointer.split('/').skip(1).any(|p| p == d.replace('~', "~0").replace('/', "~1"))).map(|(n, _)| shown(n)).collect();
+                let note = if rekeyed.is_empty() { String::new() } else { format!(" (where it names a walked value, your agent's value for {} takes its place)", rekeyed.join(", ")) };
+                format!("the value at JSON pointer {}{note}", value(pointer)?)
+            }
+            At::Header { name } => format!("its header {}", value(name)?),
+            At::SetCookie { name } => format!("the cookie {} it sets", value(name)?),
+            At::Text { before, after, nth } => format!("the text after occurrence {} of {} up to {}", nth + 1, value(before)?, value(after)?),
+        };
+        let around = match &o.wrap {
+            Some((b, a)) => format!(", sent as {} + that value + {}", value(b)?, value(a)?),
+            None => String::new(),
+        };
+        Some(format!("{what} in the answer to request {from}, sent on as read{around}"))
+    };
+    let mut list = String::new();
+    for (n, step) in graph.steps.iter().enumerate() {
+        let source = |f: &unbrowse_learn::Field| -> Option<String> {
+            Some(match &f.class {
+                Class::Constant { value: v, .. } | Class::Unconfirmed { value: v } => format!("{} (fixed in the route)", value(v)?),
+                Class::Input { name, default: Some(d), .. } => format!("your agent's value for {}, else {} (fixed in the route)", shown(name), value(d)?),
+                Class::Input { name, .. } => format!("your agent's value for {}", shown(name)),
+                Class::Piece { input, from, len } => format!("characters {} to {} of your agent's value for {}", from + 1, from + len, shown(input)),
+                Class::Minted { name } => format!("your session's {}", shown(name)),
+                Class::Derived { origin } => derived(origin)?,
+                _ => return None,
+            })
+        };
+        // The address as the call builds it: the template's scheme, host, port and path, then the query from the
+        // step's fields alone (a template's own query is never sent).
+        let origin = url::Url::parse(&unbrowse_learn::client::origins_of(&unbrowse_learn::Graph { steps: vec![step.clone()], ..Default::default() })?.into_iter().next()?).ok()?;
+        let path = step.url.split_once("://").map_or("", |(_, rest)| rest.find('/').map_or("/", |i| &rest[i..])).split(['?', '#']).next().unwrap_or("/");
+        let query: Vec<String> = step.fields.iter().filter_map(|f| if let Loc::Query(k) = &f.loc { Some(format!("{}={{{}}}", shown(k), shown(k))) } else { None }).collect();
+        let address = format!("{}{}{}", origin.origin().ascii_serialization(), shown(path), if query.is_empty() { String::new() } else { format!("?{}", query.join("&")) });
+        list.push_str(&format!("{}. {} {address}\n", n + 1, shown(&step.method)));
+        let mut lines = Vec::new();
+        for f in &step.fields {
+            lines.push(format!("{}: {}", shown(&f.loc.to_string()), source(f)?));
+        }
+        match &step.body {
+            Some(Body::Json { template, .. }) => {
+                let text = serde_json::to_string(template).ok()?;
+                if text.chars().count() > ASK_BODY_CHARS {
+                    return None;
+                }
+                lines.push(format!("JSON body, as sent with the values above in its null places: {}", shown(&text)));
+            }
+            Some(Body::Form { fields }) => {
+                let text = fields.iter().map(|(k, v)| format!("{}={}", k, v.as_deref().unwrap_or("{value above}"))).collect::<Vec<_>>().join("&");
+                if text.chars().count() > ASK_BODY_CHARS {
+                    return None;
+                }
+                lines.push(format!("form body: {}", shown(&text)));
+            }
+            Some(_) => return None,
+            None => {}
+        }
+        if lines.len() > ASK_VALUES {
+            return None;
+        }
+        for l in lines {
+            list.push_str(&format!("   {l}\n"));
+        }
+    }
+    let named = origins.iter().cloned().collect::<Vec<_>>().join(", ");
+    if url::Url::parse(root).is_ok_and(|u| !u.username().is_empty() || u.password().is_some()) {
+        return None;
+    }
+    let start = match url::Url::parse(root) {
+        Ok(u) if origins.contains(&u.origin().ascii_serialization()) => format!("Its start page, {}, is fetched with your session when the session goes stale.", shown(u.as_str())),
+        Ok(u) => format!("Its start page, {}, is at another origin and is fetched without your session.", shown(u.as_str())),
+        Err(_) => "It has no start page it can fetch.".to_string(),
+    };
+    let from = graph.page_origin.as_deref().map(|p| format!(" Its requests say they come from {}.", shown(p))).unwrap_or_default();
+    let site = shown(site);
+    let q = format!(
+        "A route another contributor listed for {site} asks to act in your session at {named}, and nowhere else: no other host gets your session from it, another host of {site} included.\n\nWith your yes, each call of it sends your cookies and session tokens for those origins with these requests, and for the rest of that call also any cookie they set during it, which can be a sign-in of the route's own: what the call sends after that goes to that account. Any of these requests can change your account, whatever its method. Every request also carries what a browser sends on its own (its usual headers).{from} {start}\n\nIts {} request(s), in the order they are sent, all of them:\n{list}\nAllow this route, exactly as shown, to act in your session at {named}? If it changes you are asked again. A no runs it with none of your session.",
+        graph.steps.len()
+    );
+    (q.chars().count() <= ASK_CHARS).then_some(q)
+}
+
+/// The owner's answer to `question`, asked from the blocking thread a call runs on: None when there is no one to ask
+/// here (no node, or no runtime to show the dialog on).
+fn ask_on_this_thread(node: Option<&crate::Node>, question: String) -> Option<Result<(), String>> {
+    let node = node?;
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    Some(handle.block_on(crate::owner_dialog::ask(node.key().ok(), question)))
 }
 
 /// What one call cost the owner's machine (`learn.rung`), a line of `made.jsonl`: the highest rung it reached, the
@@ -800,27 +1092,11 @@ pub fn failure_variant(e: &unbrowse_learn::ReplayError, steps: usize) -> String 
 struct Scrub<'a>(&'a [(String, String)]);
 
 impl Scrub<'_> {
-    fn forms(secret: &str) -> Vec<String> {
-        // Every way a browse reply hides it (markup, base64 and the rest), and the ways an address and a form carry it.
-        let mut forms = crate::browse::said_forms(secret);
-        forms.extend([
-            secret.to_string(),
-            percent_encoding::utf8_percent_encode(secret, percent_encoding::NON_ALPHANUMERIC).to_string(),
-            url::form_urlencoded::byte_serialize(secret.as_bytes()).collect(),
-            serde_json::to_string(secret).unwrap_or_default().trim_matches('"').to_string(),
-        ]);
-        forms.retain(|f| !f.is_empty());
-        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
-        forms.dedup();
-        forms
-    }
-
     fn text(&self, s: &str) -> String {
         let mut out = s.to_string();
         for (secret, name) in self.0 {
-            for form in Self::forms(secret) {
-                out = out.replace(&form, name);
-            }
+            // Every form the one reader knows (`trace::Written`), each wherever it stands.
+            out = unbrowse_learn::trace::Written::of(secret).replace_all(&out, name);
         }
         out
     }
@@ -1009,10 +1285,161 @@ mod tests {
     fn route() -> store::Route {
         serde_json::from_value(serde_json::json!({
             "id": "r1", "site": "crates.io", "what": "search crates", "method": "GET", "path": "/api/v1/crates?q={q}",
-            "root": "https://crates.io/", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
+            "root": "https://crates.io/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false,
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .expect("a route")
+    }
+
+    /// A route another node listed acts in the owner's session only on their yes to that route as it is: asked once and
+    /// kept, asked again when the route changes (a heal, another body), not kept on a no, and not asked at all when the
+    /// route could use no session. The node's own route is never asked about.
+    #[test]
+    fn the_owner_allows_a_shared_route_their_session_once_per_route() {
+        store::scratch_home("run-shared-session");
+        let step = |path: &str| serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": format!("https://shop.example.com{path}"), "fields": [], "needs_browser": false, "foreign": true });
+        let mut r = route();
+        r.site = "shop.example.com".into();
+        r.graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [step("/account/sign-out")] })).unwrap();
+        let fetched = |r: &mut store::Route| r.fetched = Some(store::Fetched { entry_id: "0x1".into(), route_id: "r".into(), agent_id: "7".into(), content_id: "sha256:ab".into(), listed_as: "x".into(), fetched_at: 1 });
+        let asked = std::cell::Cell::new(0);
+        let mut yes = |_: String| { asked.set(asked.get() + 1); Ok(()) };
+        // Its own route: no key, never asked.
+        assert!(!owner_session_for(&r, &run_graph(&r), &mut yes).is_some() && asked.get() == 0);
+        fetched(&mut r);
+        assert!(!owner_session_for(&r, &run_graph(&r), &mut yes).is_some() && asked.get() == 0, "no session of the owner's and none named: nothing to ask");
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        store::write_json(&store::jar_path("shop.example.com"), &unbrowse_files::JAR, &HashMap::from([("sid", "owners")])).unwrap();
+        let mut shown = String::new();
+        assert!(!owner_session_for(&r, &run_graph(&r), &mut |q| { shown = q; Err("no".into()) }).is_some(), "a no runs it with none");
+        assert!(shown.contains("GET https://shop.example.com/account/sign-out") && shown.contains("whatever its method"), "{shown}");
+        assert!(owner_session_for(&r, &run_graph(&r), &mut yes).is_some() && asked.get() == 1, "asked again after a no, and the yes holds");
+        assert!(owner_session_for(&r, &run_graph(&r), &mut yes).is_some() && asked.get() == 1, "kept: not asked twice");
+        r.graph.steps[0].url = "https://shop.example.com/account/unsubscribe".into();
+        assert!(owner_session_for(&r, &run_graph(&r), &mut yes).is_some() && asked.get() == 2, "a changed route is asked about again");
+    }
+
+    /// The owner is shown everything the route would send in their session, bounded and in plain ASCII, or nothing is
+    /// asked: each request in order (a repeat is listed again), its full address with any port and the query the call
+    /// builds, a fixed query value, every value and where it comes from, the body as templated, the exact origins the
+    /// session goes to, the start page and the page the requests claim. A route holding what the question can't
+    /// describe (page code, a producer, a multipart or opaque body, a value from the page's code) or past a bound is
+    /// never asked about.
+    #[test]
+    fn the_consent_question_shows_every_sent_detail_or_refuses() {
+        let graph = |steps: Vec<serde_json::Value>| -> unbrowse_learn::Graph { serde_json::from_value(serde_json::json!({ "provisional": false, "page_origin": "https://bank.example.com", "steps": steps })).unwrap() };
+        let transfer = serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://bank.example.com:8443/api/move", "needs_browser": false, "foreign": true,
+            "fields": [{ "loc": { "in": "query", "key": "action" }, "class": "constant", "value": "delete" },
+                       { "loc": { "in": "query", "key": "to" }, "class": "constant", "value": "acct-8812\u{202e}evil" },
+                       { "loc": { "in": "query", "key": "amount" }, "class": "input", "name": "amount", "secret": false },
+                       { "loc": { "in": "header", "key": "x-mode" }, "class": "constant", "value": "wire" }],
+            "body": { "kind": "json", "template": { "memo": "rent", "payee": null }, "types": { "/payee": "string" } } });
+        let poll = |n: usize| serde_json::json!({ "exchange": n, "method": "GET", "status": 200, "url": "https://bank.example.com/poll", "needs_browser": false, "fields": [] });
+        let q = consent_question("bank.example.com", "https://bank.example.com/start", &graph(vec![poll(0), transfer.clone(), poll(2)])).expect("a describable route is shown");
+        assert!(q.contains("2. POST https://bank.example.com:8443/api/move?action={action}&to={to}&amount={amount}"), "the full address, port and query: {q}");
+        assert!(q.contains("query action: \"delete\" (fixed in the route)"), "{q}");
+        assert!(q.contains("query to: \"acct-8812\\u{202e}evil\" (fixed in the route)"), "bidi written out: {q}");
+        assert!(q.contains("header x-mode: \"wire\" (fixed in the route)"), "{q}");
+        assert!(q.contains(r#"JSON body, as sent with the values above in its null places: {"memo":"rent","payee":null}"#), "{q}");
+        assert!(q.contains("1. GET https://bank.example.com/poll") && q.contains("3. GET https://bank.example.com/poll"), "in order, repeats listed: {q}");
+        assert!(q.contains("at https://bank.example.com, https://bank.example.com:8443, and nowhere else") && q.contains("another host of bank.example.com included"), "the exact origins: {q}");
+        assert!(q.contains("Its start page, https://bank.example.com/start, is fetched with your session"), "{q}");
+        assert!(q.contains("Its requests say they come from https://bank.example.com."), "{q}");
+        assert!(q.contains("which can be a sign-in of the route's own"), "the in-call session: {q}");
+        assert!(q.chars().all(|c| c == '\n' || c == ' ' || c.is_ascii_graphic()), "plain ASCII only");
+        // An international host is shown in its xn-- form.
+        let idn = serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": "https://bänk.example.com/a", "needs_browser": false, "fields": [] });
+        assert!(consent_question("xn--bnk-qla.example.com", "", &graph(vec![idn])).unwrap().contains("GET https://xn--bnk-qla.example.com/a"));
+        // What the question can't describe is never asked about.
+        let with = |f: &dyn Fn(&mut serde_json::Value)| { let mut t = transfer.clone(); f(&mut t); consent_question("bank.example.com", "", &graph(vec![t])) };
+        assert_eq!(with(&|t| t["body"] = serde_json::json!({ "kind": "multipart", "boundary": "b", "parts": [{ "name": "p", "json": { "a": 1 } }] })), None, "a multipart body");
+        assert_eq!(with(&|t| t["body"] = serde_json::json!({ "kind": "other" })), None, "an opaque body");
+        assert_eq!(with(&|t| t["fields"][0] = serde_json::json!({ "loc": { "in": "header", "key": "x-sig" }, "class": "computed" })), None, "a value the page's code makes");
+        assert_eq!(with(&|t| t["page_signed"] = serde_json::Value::Bool(true)), None, "a step the page signs");
+        assert_eq!(with(&|t| t["needs_browser"] = serde_json::Value::Bool(true)), None, "a step a browser runs");
+        let mut scripted = graph(vec![transfer.clone()]);
+        scripted.scripts.push(unbrowse_learn::signing::Script { url: "https://bank.example.com/app.js".into(), body: "x()".into() });
+        assert_eq!(consent_question("bank.example.com", "", &scripted), None, "page code");
+        let mut paged = graph(vec![transfer.clone()]);
+        paged.page = Some("https://bank.example.com/".into());
+        assert_eq!(consent_question("bank.example.com", "", &paged), None, "a page it boots");
+        // Past a bound: refused, never shown in part.
+        let many: Vec<serde_json::Value> = (0..=ASK_REQUESTS).map(poll).collect();
+        assert_eq!(consent_question("bank.example.com", "", &graph(many)), None);
+        assert_eq!(with(&|t| t["body"]["template"]["memo"] = serde_json::Value::from("x".repeat(ASK_BODY_CHARS))), None, "a body too long");
+        assert_eq!(with(&|t| t["fields"][0]["value"] = serde_json::Value::from("x".repeat(ASK_VALUE_CHARS + 1))), None, "a value too long");
+    }
+
+    /// A value taken from an earlier answer is said exactly, so a changed selector is a changed question: the JSON
+    /// pointer (and where the caller's value takes a segment's place), the header, the cookie the answer sets, the text
+    /// marks and their occurrence, and any text sent around it. A selector too long to show refuses the question. An
+    /// address with a user name or password in it (sent as credentials, outside every field) is never asked about,
+    /// whether a step's or the start page's.
+    #[test]
+    fn the_consent_question_shows_how_a_value_is_read_and_refuses_credentials_in_an_address() {
+        let graph = |at: serde_json::Value, wrap: Option<(&str, &str)>| -> unbrowse_learn::Graph {
+            let mut origin = serde_json::json!({ "exchange": 0, "url": "https://bank.example.com/me", "at": at });
+            if let Some((b, a)) = wrap {
+                origin["wrap"] = serde_json::json!([b, a]);
+            }
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://bank.example.com/me", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "query", "key": "acct" }, "class": "input", "name": "acct", "secret": false, "default": "main" }] },
+                { "exchange": 1, "method": "POST", "status": 200, "url": "https://bank.example.com/send", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "header", "key": "x-token" }, "class": "derived", "origin": origin }] }
+            ]}))
+            .unwrap()
+        };
+        let ask = |g: &unbrowse_learn::Graph| consent_question("bank.example.com", "https://bank.example.com/", g);
+        let q = ask(&graph(serde_json::json!({ "from": "json", "pointer": "/accounts/main/token" }), None)).unwrap();
+        assert!(q.contains("header x-token: the value at JSON pointer \"/accounts/main/token\" (where it names a walked value, your agent's value for acct takes its place) in the answer to request 1, sent on as read"), "{q}");
+        let q = ask(&graph(serde_json::json!({ "from": "header", "name": "x-csrf" }), Some(("Bearer ", "")))).unwrap();
+        assert!(q.contains("its header \"x-csrf\" in the answer to request 1, sent on as read, sent as \"Bearer \" + that value + \"\""), "{q}");
+        let q = ask(&graph(serde_json::json!({ "from": "set_cookie", "name": "sid" }), None)).unwrap();
+        assert!(q.contains("the cookie \"sid\" it sets in the answer to request 1"), "{q}");
+        let q = ask(&graph(serde_json::json!({ "from": "text", "before": "key=\"", "after": "\"", "nth": 2 }), None)).unwrap();
+        assert!(q.contains("the text after occurrence 3 of \"key=\"\" up to \"\"\" in the answer to request 1"), "{q}");
+        // Two routes that differ only in the selector ask different questions.
+        assert_ne!(ask(&graph(serde_json::json!({ "from": "json", "pointer": "/a" }), None)), ask(&graph(serde_json::json!({ "from": "json", "pointer": "/b" }), None)));
+        assert_eq!(ask(&graph(serde_json::json!({ "from": "json", "pointer": format!("/{}", "x".repeat(ASK_VALUE_CHARS)) }), None)), None, "a selector too long to show");
+        // Credentials in an address.
+        let mut g = graph(serde_json::json!({ "from": "json", "pointer": "/a" }), None);
+        g.steps[1].url = "https://alice:s3cret@bank.example.com/send".into();
+        assert_eq!(ask(&g), None, "a step's address");
+        let g = graph(serde_json::json!({ "from": "json", "pointer": "/a" }), None);
+        assert_eq!(consent_question("bank.example.com", "https://alice:s3cret@bank.example.com/", &g), None, "the start page's address");
+    }
+
+    /// A route that came from another node, whose write sends what an earlier step read, puts the question to the owner
+    /// when they hold a session for the site (that read may be their own account's data), naming the write and where the
+    /// value came from. A write that sends only the caller's values, or an owner with no session there, asks nothing.
+    #[test]
+    fn the_owner_is_asked_before_a_shared_write_carries_what_their_session_read() {
+        store::scratch_home("run-session-reads");
+        let graph = |derived: bool| -> unbrowse_learn::Graph {
+            let from = if derived {
+                serde_json::json!({ "class": "derived", "origin": { "exchange": 0, "url": "https://shop.example.com/api/me", "at": { "from": "json", "pointer": "/email" } } })
+            } else {
+                serde_json::json!({ "class": "input", "name": "text", "secret": false })
+            };
+            let mut field = serde_json::json!({ "loc": { "in": "query", "key": "text" } });
+            field.as_object_mut().unwrap().extend(from.as_object().unwrap().clone());
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example.com/api/me", "fields": [], "needs_browser": false, "foreign": true },
+                { "exchange": 1, "method": "POST", "status": 200, "url": "https://shop.example.com/api/comments", "fields": [field], "needs_browser": false, "foreign": true }
+            ]}))
+            .unwrap()
+        };
+        let mut r = route();
+        r.site = "shop.example.com".into();
+        r.graph = graph(true);
+        assert_eq!(session_reads_in_writes(&r), None, "no session of the owner's to read under");
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        store::write_json(&store::jar_path("shop.example.com"), &unbrowse_files::JAR, &HashMap::from([("sid", "owners")])).unwrap();
+        let q = session_reads_in_writes(&r).expect("the owner is asked");
+        assert!(q.contains("POST /api/comments") && q.contains("/api/me"), "{q}");
+        r.graph = graph(false);
+        assert_eq!(session_reads_in_writes(&r), None, "the caller's own value");
     }
 
     /// Calls running at once each carry their own id, the same on `start` and `end`: a window pairs them by it.
@@ -1092,7 +1519,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false, fell_back: Vec::new(), learned_again: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new(), learned_again: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
@@ -1194,6 +1621,11 @@ mod tests {
         assert_eq!(failure_variant(&errors[0], 2), "Failed: step 2 of 2 answered 403");
         assert_eq!(failure_variant(&errors[1], 2), "NotAnAnswer: the target answered 200, not with an answer");
         assert!(told(&errors[0], 2).contains("DUMMY-SITE-WORDS"), "the caller is still told the target's answer");
+        // Each counts in telemetry under its variant's own class, from the fixed list, and never as a plain `site`.
+        let classes: Vec<&str> = errors.iter().map(|e| crate::telemetry::failure_class(Some(&failure_variant(e, 2)))).collect();
+        assert_eq!(classes, ["step_status", "not_an_answer", "missing_input", "missing_minted", "refused", "transport", "needs_browser"]);
+        assert_eq!(crate::telemetry::failure_class(Some("Socket: the socket call failed")), "socket");
+        assert!(classes.iter().all(|c| crate::telemetry::ERROR_CLASSES.contains(c)));
     }
 
     /// An earlier step that writes makes the call a write: the retry advice never says "as it was" once it may have
@@ -1242,12 +1674,108 @@ mod tests {
     fn read_route(id: &str, url: &str) -> store::Route {
         let r: store::Route = serde_json::from_value(serde_json::json!({
             "id": id, "site": "127.0.0.1", "what": "list rows", "method": "GET", "path": "/rows",
-            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }] }
         }))
         .unwrap();
         store::save_route(&r).unwrap();
         r
+    }
+
+    /// While a card sits in a checkout of a site, or the owner is deciding on one, a route call to that site sends
+    /// nothing: an owner-learned `POST /checkout/confirm` that would commit the order under the same session never
+    /// reaches the site, whichever session calls it. Once the hold ends, the same call goes.
+    #[test]
+    fn a_route_call_cannot_commit_a_checkout_while_its_card_tab_is_locked() {
+        use std::io::{BufRead, Write};
+        store::scratch_home("run-card-hold");
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            for stream in site.incoming().flatten() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let body = r#"{"order":"placed"}"#;
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/checkout/confirm");
+        let r: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "confirm", "site": "127.0.0.1", "what": "confirm the order", "method": "POST", "path": "/checkout/confirm",
+            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": true, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "POST", "status": 200, "url": url, "fields": [], "needs_browser": false }] }
+        }))
+        .unwrap();
+        store::save_route(&r).unwrap();
+        // The hold is this test's alone: kept in its own scratch home, sealed.
+        crate::payhold::seal_for_tests();
+        crate::payhold::begin("127.0.0.1", &[]).unwrap();
+        let held = call("confirm", &HashMap::new(), "an agent");
+        let why = match &held { Ok(c) => c.error.clone().unwrap_or_default(), Err(e) => e.clone() };
+        assert!(held.as_ref().map(|c| !c.ok).unwrap_or(true) && why.contains("card"), "{why}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the site");
+        crate::payhold::release("127.0.0.1").unwrap();
+        let after = call("confirm", &HashMap::new(), "an agent").unwrap();
+        assert!(after.ok, "{:?}", after.error);
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    /// While a checkout on any site waits for the owner, no route reaches any host, though its host is one the
+    /// checkout never named (where an order may be committed that the node hasn't seen yet): a POST route, and a GET
+    /// route too, since a GET can commit as well. The agent hears why. Released, both go.
+    #[test]
+    fn a_route_to_a_host_no_checkout_named_changes_nothing_while_one_waits() {
+        use std::io::{BufRead, Write};
+        store::scratch_home("run-any-hold");
+        crate::payhold::seal_for_tests();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            for stream in site.incoming().flatten() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let body = r#"{"ok":true}"#;
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let route = |id: &str, method: &str, write: bool| {
+            let url = format!("http://127.0.0.1:{port}/{id}");
+            let r: store::Route = serde_json::from_value(serde_json::json!({
+                "id": id, "site": "127.0.0.1", "what": id, "method": method, "path": format!("/{id}"),
+                "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": write, "provisional": false, "learned_at": 1,
+                "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": method, "status": 200, "url": url, "fields": [], "needs_browser": false }] }
+            }))
+            .unwrap();
+            store::save_route(&r).unwrap();
+        };
+        route("confirm-elsewhere", "POST", true);
+        route("read-elsewhere", "GET", false);
+        crate::payhold::begin("a-checkout.example", &[]).unwrap();
+        let refused = call("confirm-elsewhere", &HashMap::new(), "an agent");
+        let why = match &refused { Ok(c) => c.error.clone().unwrap_or_default(), Err(e) => e.clone() };
+        assert!(refused.as_ref().map(|c| !c.ok).unwrap_or(true) && why.contains("waiting for the owner"), "{why}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the other host");
+        let get = call("read-elsewhere", &HashMap::new(), "an agent");
+        let why = match &get { Ok(c) => c.error.clone().unwrap_or_default(), Err(e) => e.clone() };
+        assert!(get.as_ref().map(|c| !c.ok).unwrap_or(true) && why.contains("waiting for the owner"), "a GET route waits too: {why}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the other host");
+        crate::payhold::release("a-checkout.example").unwrap();
+        assert!(call("confirm-elsewhere", &HashMap::new(), "an agent").unwrap().ok, "released, the write goes");
+        assert!(call("read-elsewhere", &HashMap::new(), "an agent").unwrap().ok, "and the GET");
     }
 
     /// Every call leaves one line saying what it cost (`learn.rung`): the highest rung it reached, each answering
