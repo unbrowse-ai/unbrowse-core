@@ -1,0 +1,17 @@
+UNB160-COUNT unb160-first-run-reading words=81 blocks=10 controls=4
+UNB160-COUNT unb160-first-run words=131 blocks=15 controls=4
+UNB160-COUNT unb160-first-run-dark words=131 blocks=15 controls=4
+UNB160-COUNT unb160-first-run-off words=133 blocks=16 controls=4
+UNB160-COUNT unb160-first-run-failed words=141 blocks=16 controls=4
+UNB160-COUNT unb160-money-empty words=164 blocks=48 controls=17
+UNB160-COUNT unb160-money words=148 blocks=46 controls=17
+UNB160-COUNT unb160-money-dark words=148 blocks=46 controls=17
+UNB160-COUNT unb160-money-chain-down words=77 blocks=25 controls=12
+UNB160-COUNT unb160-money-addresses words=270 blocks=42 controls=19
+UNB160-COUNT unb160-money-advanced-full words=653 blocks=121 controls=26
+UNB160-COUNT unb160-settings-link words=263 blocks=36 controls=14
+UNB160-COUNT unb160-settings-link-dark words=263 blocks=36 controls=14
+UNB160-COUNT unb160-settings-link-waiting words=257 blocks=36 controls=14
+UNB160-COUNT unb160-settings-link-failed words=255 blocks=35 controls=14
+UNB160-COUNT unb160-settings-linked words=239 blocks=37 controls=14
+Build Summary: 2/4 steps succeeded (1 failed); 85/86 tests passed (1 failed)
