@@ -1892,8 +1892,8 @@ mod tests {
         }))
         .unwrap();
         r.inputs = vec![
-            store::RouteInput { name: "q".into(), secret: false, default: Some("lewis@unbrowse.ai".into()), file: false, optional: false, options: Vec::new() },
-            store::RouteInput { name: "password".into(), secret: true, default: Some("vault:github.com:lewis".into()), file: false, optional: false, options: Vec::new() },
+            store::RouteInput { name: "q".into(), secret: false, default: Some("alice@example.com".into()), file: false, optional: false, options: Vec::new() },
+            store::RouteInput { name: "password".into(), secret: true, default: Some("vault:github.com:alice".into()), file: false, optional: false, options: Vec::new() },
         ];
         r
     }
@@ -1904,7 +1904,7 @@ mod tests {
         let shape = shape(&route(), &Known::none(), &mut c).unwrap();
         assert_eq!(shape, json!({ "method": "GET", "host": "*.github.com", "path": "/repos/firecrawl/firecrawl/issues/{number}", "inputs": ["q", "password"], "write": false, "steps": 0 }));
         let text = shape.to_string();
-        for leak in ["lewis", "ghp_", "per_page", "vault:"] {
+        for leak in ["alice", "ghp_", "per_page", "vault:"] {
             assert!(!text.contains(leak), "{leak} in {text}");
         }
         assert_eq!((c.get("query"), c.get("path"), c.get("subdomain")), (Some(&1), Some(&1), Some(&1)));
@@ -1928,20 +1928,20 @@ mod tests {
 
     #[test]
     fn a_route_or_page_names_no_tenant_machine_address_or_handle() {
-        let known = Known::of(&[("lewistham", "[user]")]);
+        let known = Known::of(&[("alicesmith", "[user]")]);
         let host_path = |p: &str| {
             let s = shape(&route_at(p), &known, &mut Counts::new()).unwrap();
             format!("{}{}", s["host"].as_str().unwrap(), s["path"].as_str().unwrap())
         };
         assert_eq!(host_path("https://acme-corp.atlassian.net/in/john-smith-1a2b3c/{id}"), "*.atlassian.net/in/{id}/{id}", "a tenant under a company's suffix");
-        assert_eq!(host_path("https://lewistham.github.io/blog"), "*.github.io/blog");
+        assert_eq!(host_path("https://alicesmith.github.io/blog"), "*.github.io/blog");
         assert_eq!(host_path("https://shop.acme-corp.co.uk/basket"), "*.acme-corp.co.uk/basket");
         assert_eq!(host_path("http://intranet.corp:8080/admin"), "[internal]/admin", "a name the public DNS doesn't answer");
         assert_eq!(host_path("http://localhost:3000/a"), "[internal]/a");
         assert_eq!(host_path("http://[2001:db8::1]:8080/a"), "[ip]/a");
         assert_eq!(host_path("http://192.168.1.20/a"), "[ip]/a");
-        assert_eq!(host_path("https://github.com/lewistham/settings"), "github.com/[user]/settings", "the owner's own name");
-        assert_eq!(host_path("https://LewisTham.com/a"), "[personal]/a");
+        assert_eq!(host_path("https://github.com/alicesmith/settings"), "github.com/[user]/settings", "the owner's own name");
+        assert_eq!(host_path("https://AliceSmith.com/a"), "[personal]/a");
         assert_eq!(host_path("https://github.com/repos/firecrawl/firecrawl"), "github.com/repos/firecrawl/firecrawl");
         assert_eq!(host_path("https://api.example.com/api/v2/users/u8f3/Report.pdf"), "*.example.com/api/v2/users/{id}/{id}");
         let mut c = Counts::new();
@@ -1961,12 +1961,12 @@ mod tests {
     fn an_agents_report_is_scrubbed_before_it_leaves() {
         let home = store::scratch_home("report-scrub");
         store::save_route(&route()).unwrap();
-        let known = Known::of(&[("/Users/lewistham", "~"), ("lewistham", "[user]"), ("lewis-mbp", "[node]"), ("lewis_gh", "[account]")]);
+        let known = Known::of(&[("/Users/alicesmith", "~"), ("alicesmith", "[user]"), ("host-a", "[node]"), ("alice_gh", "[account]")]);
         let asked = Asked {
             kind: "wrong_data".into(),
             summary: "unbrowse_do for superdesigndev/treg\nreturned firecrawl/firecrawl".into(),
-            expected: "treg's stars for lewistham".into(),
-            got: "firecrawl's, from https://api.github.com/repos/firecrawl/firecrawl?access_token=ghp_abcdefghijklmnopqrstuvwxyz0123456789 on lewis-mbp, file /Users/lewistham/out.json, login lewis_gh, mail lewis@unbrowse.ai".into(),
+            expected: "treg's stars for alicesmith".into(),
+            got: "firecrawl's, from https://api.github.com/repos/firecrawl/firecrawl?access_token=ghp_abcdefghijklmnopqrstuvwxyz0123456789 on host-a, file /Users/alicesmith/out.json, login alice_gh, mail alice@example.com".into(),
             url: "https://github.com/superdesigndev/treg?tab=readme&utm=x#top".into(),
             route_id: "r1".into(),
             tool: "do".into(),
@@ -1983,7 +1983,7 @@ mod tests {
         assert_eq!(r["expected"], "treg's stars for [user]");
         assert_eq!(r["goal"].as_str().unwrap().chars().count(), 200, "capped");
         let all = r.to_string();
-        for leak in ["lewistham", "lewis-mbp", "lewis_gh", "lewis@", "ghp_", "access_token", "utm", "#top"] {
+        for leak in ["alicesmith", "host-a", "alice_gh", "alice@", "ghp_", "access_token", "utm", "#top"] {
             assert!(!all.contains(leak), "{leak} in {all}");
         }
         assert!(c["query"] >= 2 && c["personal"] >= 4 && c["email"] == 1, "{c:?}");

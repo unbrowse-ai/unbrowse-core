@@ -127,13 +127,13 @@ test("a batch is bounded in events and in bytes", async () => {
 test("the caller's address and headers are never kept", async () => {
   const db = fakeDb();
   const r = await handle(
-    post({ events: [event()] }, { "cf-connecting-ip": "203.0.113.9", "x-forwarded-for": "203.0.113.9", "user-agent": "unbrowse-node/1.4.2 (lewis-mbp)" }),
+    post({ events: [event()] }, { "cf-connecting-ip": "203.0.113.9", "x-forwarded-for": "203.0.113.9", "user-agent": "unbrowse-node/1.4.2 (host-a)" }),
     { TELEMETRY_DB: db },
   );
   assert.equal(r.status, 204);
   const kept = JSON.stringify(db.rows);
   assert.ok(!kept.includes("203.0.113.9"));
-  assert.ok(!kept.includes("lewis-mbp"));
+  assert.ok(!kept.includes("host-a"));
   assert.equal(db.rows[0].length, 9, "the hour and the eight fields, nothing more");
   // The worker reads no header but the body's type and length, and a report's key and signature.
   const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
