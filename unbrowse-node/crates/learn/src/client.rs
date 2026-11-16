@@ -3751,6 +3751,9 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
+        // The door pass is off by default (#562); this test holds the pass to its rules, so it turns it on, as the
+        // test of a door computed in the sandbox does, instead of relying on one run before it on the same thread.
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
         type Asked = std::rc::Rc<std::cell::RefCell<Vec<(String, Option<String>, Option<String>)>>>;
         struct Door(Asked);
         impl Fetch for Door {
