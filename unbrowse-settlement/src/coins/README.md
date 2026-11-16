@@ -329,7 +329,7 @@ hostile fee recipients (`test_a_refusing_fee_recipient_blocks_no_trade`,
 9. **There is no latest-passed flag** (14 Nov 2026, `decide.papers-issues-14nov`, `coin.unstake-on-fail`): a failed
    line pays nobody, so nothing on the chain records a failure. A payer's node asks its own stake on the entry back
    (`requestUnstake`) when its call fails, which the model's `scFailAndUnstake` and `n_users_unstaking_lowers_a_broken_route`
-   follow. The model keeps its `latestPassed` standing for its earlier scenarios.
+   follow. The model keeps its latest-passed standing for its earlier scenarios.
 10. **A by-use release counts no line from the contributor's own party** (`controllerOf`). The spec says "from any
     wallet"; this is the self-dealing class the security audits asked to design out. It is one function,
     `CoinBounties._countsForUse`; to follow the spec's letter, make it return true.
