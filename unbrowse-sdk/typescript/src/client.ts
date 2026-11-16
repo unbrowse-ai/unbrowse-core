@@ -368,7 +368,7 @@ export class UnbrowseNode {
     }
     const r = await this.primitive(
       "unbrowse_do",
-      { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }) },
+      { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.budgetUsdc !== undefined && { budget_usdc: opts.budgetUsdc }), ...(opts.fields?.length && { fields: opts.fields }) },
       opts.signal,
     );
     // One url asked is never answered as several pages.
@@ -393,7 +393,7 @@ export class UnbrowseNode {
     const asked = pages.map((p) => (typeof p === "string" ? { url: p } : { url: p.url, ...(p.goal && { goal: p.goal }), ...(p.inputs && { inputs: inputStrings(p.inputs) }) }));
     const r = await this.primitive(
       "unbrowse_do",
-      { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }) },
+      { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.budgetUsdc !== undefined && { budget_usdc: opts.budgetUsdc }), ...(opts.fields?.length && { fields: opts.fields }) },
       opts.signal,
     );
     if (r.how !== "pages") throw errorFor("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported");

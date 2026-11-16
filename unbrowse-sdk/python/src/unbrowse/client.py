@@ -351,6 +351,7 @@ class UnbrowseNode:
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         browser: Optional[str] = None,
+        budget_usdc: Optional[float] = None,
         fields: Optional[Sequence[str]] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
@@ -375,6 +376,10 @@ class UnbrowseNode:
         or that the node lacks, raises ``BrowserMissingError``. A node from before this option can't honour
         ``"never"``, so the client refuses to send it there rather than let that node open its browser.
 
+        ``budget_usdc`` is the most this task pays to fetch one route another contributor lists, in USDC (e.g.
+        ``0.01``): a route whose fee is over it is passed over, as one over the owner's per-fetch maximum is, and
+        ``network_skipped`` says so. It only lowers the owner's maximum: leave it out to pay up to that.
+
         ``fields`` are the answer's fields to get besides the ones a call hands back by default (the goal's fields and
         each record's name), by the paths ``result.fields.more`` lists, or ``["*"]`` for the whole answer.
 
@@ -392,6 +397,8 @@ class UnbrowseNode:
         args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
         if browser in ("if_present", "never"):
             args["browser"] = browser  # type: ignore[typeddict-item]
+        if budget_usdc is not None:
+            args["budget_usdc"] = float(budget_usdc)
         if fields:
             args["fields"] = list(fields)  # type: ignore[typeddict-item]
         return DoResult.of(self._primitive("unbrowse_do", dict(args)))
@@ -403,6 +410,7 @@ class UnbrowseNode:
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         browser: Optional[str] = None,
+        budget_usdc: Optional[float] = None,
         fields: Optional[Sequence[str]] = None,
     ) -> PagesResult:
         """Several pages at once, each done as ``do`` does one url, side by side on the node.
@@ -411,7 +419,7 @@ class UnbrowseNode:
         own (they win over the call's). Within a site its first page goes first, so a route learned there answers the
         site's other pages (another coin's, item's or user's) in one call each. Each answer is cut to how it went, its
         time and its data; a page that needs clicks or typing says so (``how == "browse"``) and isn't opened: ask
-        ``do`` for it alone. At most 100 pages. ``browser`` and ``fields`` are as for ``do``.
+        ``do`` for it alone. At most 100 pages. ``browser``, ``budget_usdc`` and ``fields`` are as for ``do``.
         """
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
@@ -429,6 +437,8 @@ class UnbrowseNode:
         args: Dict[str, Any] = {"goal": goal, "pages": asked, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
         if browser in ("if_present", "never"):
             args["browser"] = browser
+        if budget_usdc is not None:
+            args["budget_usdc"] = float(budget_usdc)
         if fields:
             args["fields"] = list(fields)
         r = self._primitive("unbrowse_do", args)

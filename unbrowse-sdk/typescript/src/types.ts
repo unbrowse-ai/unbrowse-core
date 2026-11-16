@@ -164,6 +164,12 @@ export type DoOptions = CallOptions & {
    * refuses to send it there rather than let that node open its browser.
    */
   browser?: BrowserUse;
+  /**
+   * The most this task pays to fetch one route another contributor lists, in USDC (e.g. `0.01`). A route whose fee is
+   * over it is passed over, as one over the owner's per-fetch maximum is, and `networkSkipped` says so. It only lowers
+   * the owner's maximum: leave it out to pay up to that.
+   */
+  budgetUsdc?: number;
 };
 
 /** One page of several asked at once (`doPages`): a url, or a url with its own goal and inputs. */
@@ -174,6 +180,8 @@ export type DoPagesOptions = CallOptions & {
   inputs?: Record<string, string | number | boolean>;
   /** As `DoOptions.browser`. */
   browser?: BrowserUse;
+  /** As `DoOptions.budgetUsdc`. */
+  budgetUsdc?: number;
 };
 
 /** One page's answer among several: how it went, its time, and its data, or why it has none. */

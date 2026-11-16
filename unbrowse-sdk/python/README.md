@@ -153,6 +153,9 @@ elif r.network_skipped:
     print(r.network_skipped.why)
 ```
 
+`budget_usdc=` on `do` and `do_pages` lowers that maximum for one task (`node.do("search flights", url=..., budget_usdc=0.01)`):
+a route whose fee is over it is skipped like one over the owner's maximum. It never raises the maximum.
+
 A listed or network route charges its fee only when the call passes (`paid_usdc` on the result, in USDC; `paid_unb` is the same amount under its old name). `pays_usd=` and
 `pays=` from older code are still accepted, ignored and warned about (`DeprecationWarning`). The owner's per-fetch
 maximum is set on the node (`unbrowse max-fetch 0.1`, or the window's Settings); this package has no owner client.

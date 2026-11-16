@@ -161,6 +161,9 @@ if (r.how === "network") console.log(r.entry.fee, r.result.paidUsdc); // paid by
 if (r.how !== "network" && r.networkSkipped) console.log(r.networkSkipped.why);
 ```
 
+`budgetUsdc` on `do` and `doPages` lowers that maximum for one task (`node.do("search flights", { url, budgetUsdc: 0.01 })`):
+a route whose fee is over it is skipped like one over the owner's maximum. It never raises the maximum.
+
 A listed or network route charges its fee only when the call passes (`paidUsdc` on the result, in USDC; `paidUnb` is the same amount under its old, deprecated name). `paysUsd` and `pays`
 from older code are still accepted by the types and ignored.
 
