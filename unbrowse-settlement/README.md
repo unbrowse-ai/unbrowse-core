@@ -1034,7 +1034,7 @@ skill bonds and a 55 / 30 / 5 / 10 split) was never deployed by the node and not
 
 ### The 2026-11-02 audit fixes
 
-`/home/deck/work/audits/unbrowse-core-contracts-2026-11-02/REPORT.md` found 4 Highs and 11 Mediums; each fix has a
+The contracts audit of 2026-11-02 (its report is kept outside the repository) found 4 Highs and 11 Mediums; each fix has a
 regression test built from its PoC's walk, named for the property that stops it.
 
 | Finding | Fix | Test |

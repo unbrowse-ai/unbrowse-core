@@ -499,10 +499,9 @@ limit first, then dispatch CI by hand on the same commit to separate the workflo
 
 ## 7. Running a node as a service
 
-On a machine that should keep a node up (a Linux box, a Steam Deck), run it as a systemd **user** service. The repo
-ships no unit. This one is built from what the Steam Deck runs (its description, its binary and its restart policy;
-the Deck's own file isn't in the repo): a release unpacked under `~/.local/opt/unbrowse-core/<version>`, with a
-`current` symlink to the one in use.
+On a machine that should keep a node up (a Linux box or a home server), run it as a systemd **user** service. The
+repo ships no unit. This one runs a release unpacked under `~/.local/opt/unbrowse-core/<version>`, with a `current`
+symlink to the one in use.
 
 ```ini
 # ~/.config/systemd/user/unbrowse-node.service
@@ -541,8 +540,8 @@ systemctl --user status unbrowse-node
   `journalctl --user -u unbrowse-node -f`. There is no log file.
 - **Data and disk.** Everything is in `~/.unbrowse` (`UNBROWSE_HOME` moves it): settings, routes, the vault, the
   activity log, receipts, the devnet's chain, browser profiles, jars, kept bodies, and `versions/`
-  (updates). On the Deck it was 65 MB (browser profiles 34 MB, browse records 30 MB), and the releases under
-  `~/.local/opt` 2.0 GB. What fills a small disk is a source build's `target/` (26 GB there), not the node.
+  (updates). On one long-running Linux node it was 65 MB (browser profiles 34 MB, browse records 30 MB), and the
+  releases under `~/.local/opt` 2.0 GB. What fills a small disk is a source build's `target/` (26 GB there), not the node.
   `storage_gb` (default 4) bounds the route bodies the node keeps (`~/.unbrowse/bodies` and the routes made from
   fetched ones: the least recently used unpinned go first, its own and those used within a week never) and how many
   other nodes' routes it holds (one per 64 KB). It doesn't bound the rest of the data directory.
@@ -588,7 +587,7 @@ systemctl --user status unbrowse-node
 - **The port.** The node listens on 127.0.0.1:7788. If it is taken, the unit restarts in a loop; see
   [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
-### Building the source on a Steam Deck
+### Building the source on SteamOS
 
 SteamOS ships no C headers and no clang, and `cc` there is a wrapper around `zig cc`. The BoringSSL build
 (`btls-sys`, pulled by wreq for the Chrome-shaped transport) runs bindgen, which needs both a libclang and the C
@@ -609,7 +608,7 @@ export BINDGEN_EXTRA_CLANG_ARGS="-isystem $Z/include \
 - `unbrowse-learn`'s integration tests (`learn_shop`) need the browser program built beside the node
   (`unbrowse-browser/cli`, `target/debug/agent-browser`) or `UNBROWSE_BROWSER` pointing at one. The unit tests
   (`--lib`) and the app's tests do not.
-- A source build's `target/` is the disk eater (26 GB on the Deck); the node's own data is tens of MB.
+- A source build's `target/` is the disk eater (26 GB in one SteamOS build); the node's own data is tens of MB.
 
 ---
 
