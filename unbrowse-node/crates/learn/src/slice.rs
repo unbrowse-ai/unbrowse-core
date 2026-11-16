@@ -28,34 +28,12 @@ pub const LITERAL_MAX: usize = 64;
 /// no constant, and the search is as it was. A template literal is not a string here: a hashed constant is a plain
 /// string.
 pub fn literals(body: &str) -> Vec<String> {
-    let runtime = match crate::sandbox::runtime() {
-        Some(r) => r,
-        None => return Vec::new(),
-    };
-    // A folder of the node's own (0700, a name nobody can guess), as the parser helper's is (`parsed`).
-    let Ok(dir) = crate::sandbox::scratch_dir("literals") else { return Vec::new() };
-    let out = (|| -> Option<Vec<String>> {
-        std::fs::write(dir.join("acorn.js"), ACORN).ok()?;
-        std::fs::write(dir.join("slice_literals.js"), LITERALS_HELPER).ok()?;
-        let spec = serde_json::json!({ "body": body, "max": LITERAL_MAX });
-        std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
-        // The helper reads a site's script: it is held as the sandbox's children are, reading its own folder alone.
-        let out = crate::sandbox::contained(&runtime, std::slice::from_ref(&dir))?
-            .arg(dir.join("slice_literals.js"))
-            .arg(dir.join("spec.json"))
-            .current_dir(&dir)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let said: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-        Some(said.get("literals")?.as_array()?.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    out.unwrap_or_default()
+    // The script is a site's, so the helper runs where page code runs: confined, bounded, in a private run folder
+    // made fresh for it (`sandbox::run_helper`).
+    let spec = serde_json::json!({ "body": body, "max": LITERAL_MAX }).to_string();
+    let files: [(&str, &[u8]); 3] = [("acorn.js", ACORN.as_bytes()), ("slice_literals.js", LITERALS_HELPER.as_bytes()), ("spec.json", spec.as_bytes())];
+    let said = crate::sandbox::run_helper("literals", &files, "slice_literals.js", &["spec.json"], HELPER_WALL).and_then(|out| serde_json::from_slice::<serde_json::Value>(&out).ok());
+    said.and_then(|s| Some(s.get("literals")?.as_array()?.iter().filter_map(|v| v.as_str().map(String::from)).collect())).unwrap_or_default()
 }
 
 /// How much code a slice may carry. A producer is a few functions; a route's evidence stays an exchange, not a walk.
@@ -191,53 +169,40 @@ pub fn of(scripts: &[(&str, &str)], producer: &Producer) -> Slice {
 /// The slice from the parser helper: acorn parses the scripts, finds the write site, and reads its free names to their
 /// definitions. None when no runtime is on the machine or the helper can't answer, and the scanner below carries on.
 fn parsed(scripts: &[(&str, &str)], producer: &Producer) -> Option<Slice> {
-    let runtime = crate::sandbox::runtime()?;
-    let dir = crate::sandbox::scratch_dir("slice").ok()?;
-    let answer = (|| -> Option<Slice> {
-        std::fs::write(dir.join("acorn.js"), ACORN).ok()?;
-        std::fs::write(dir.join("helper.js"), AST_HELPER).ok()?;
-        let spec = serde_json::json!({
-            "scripts": scripts.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect::<Vec<_>>(),
-            "script": producer.script,
-            "at": producer.at,
-            "frame": producer.frame,
-        });
-        std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
-        // The helper reads a site's scripts: it is held as the sandbox's children are, reading its own folder alone.
-        let out = crate::sandbox::contained(&runtime, std::slice::from_ref(&dir))?
-            .arg(dir.join("helper.js"))
-            .arg(dir.join("spec.json"))
-            .current_dir(&dir)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+    // The scripts are the page's, so the parser runs where page code runs: confined, bounded, in a private run folder
+    // made fresh for it (`sandbox::run_helper`), never in a shared folder by a name someone could plant first.
+    let spec = serde_json::json!({
+        "scripts": scripts.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect::<Vec<_>>(),
+        "script": producer.script,
+        "at": producer.at,
+        "frame": producer.frame,
+    })
+    .to_string();
+    let files: [(&str, &[u8]); 3] = [("acorn.js", ACORN.as_bytes()), ("helper.js", AST_HELPER.as_bytes()), ("spec.json", spec.as_bytes())];
+    let out = crate::sandbox::run_helper("slice", &files, "helper.js", &["spec.json"], HELPER_WALL)?;
+    let said: serde_json::Value = serde_json::from_slice(&out).ok()?;
+    let mut slice = Slice::default();
+    for p in said.get("pieces")?.as_array()? {
+        let url = p.get("url")?.as_str()?;
+        let from = p.get("from")?.as_u64()? as usize;
+        let to = p.get("to")?.as_u64()? as usize;
+        let name = p.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+        let Some((_, body)) = scripts.iter().find(|(u, _)| *u == url) else { continue };
+        if from <= to && to <= body.len() && body.is_char_boundary(from) && body.is_char_boundary(to) {
+            slice.push(url, (from, to), body[from..to].to_string(), name);
         }
-        let said: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-        let mut slice = Slice::default();
-        for p in said.get("pieces")?.as_array()? {
-            let url = p.get("url")?.as_str()?;
-            let from = p.get("from")?.as_u64()? as usize;
-            let to = p.get("to")?.as_u64()? as usize;
-            let name = p.get("name").and_then(|n| n.as_str()).unwrap_or_default();
-            let Some((_, body)) = scripts.iter().find(|(u, _)| *u == url) else { continue };
-            if from <= to && to <= body.len() && body.is_char_boundary(from) && body.is_char_boundary(to) {
-                slice.push(url, (from, to), body[from..to].to_string(), name);
-            }
-        }
-        slice.call = said.get("call").and_then(|c| {
-            let request = c.get("request")?.as_str()?.to_string();
-            let source = c.get("source").and_then(|s| s.as_str()).unwrap_or(&request).to_string();
-            let params = c.get("params")?.as_array()?.iter().filter_map(|p| p.as_str().map(String::from)).collect();
-            Some(Call { request, source, params })
-        });
-        (!slice.pieces.is_empty()).then_some(slice)
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    answer
+    }
+    slice.call = said.get("call").and_then(|c| {
+        let request = c.get("request")?.as_str()?.to_string();
+        let source = c.get("source").and_then(|s| s.as_str()).unwrap_or(&request).to_string();
+        let params = c.get("params")?.as_array()?.iter().filter_map(|p| p.as_str().map(String::from)).collect();
+        Some(Call { request, source, params })
+    });
+    (!slice.pieces.is_empty()).then_some(slice)
 }
+
+/// How long the parser helper may take over one producer's scripts before it is killed and the scanner carries on.
+const HELPER_WALL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The function or statement `at` sits in, as (from, to, source). A function whose braces enclose `at` is the unit;
 /// without one, the statement between `;`/`,` at the same depth; failing that, the line.
@@ -730,7 +695,7 @@ mod tests {
     /// call it is made with is known.
     #[test]
     fn a_module_is_parsed_as_a_module() {
-        // The parser helper runs only in a runtime that can be held (`sandbox::contained`).
+        // The parser helper runs only in a runtime that can be held (`sandbox::run_helper`).
         if !crate::sandbox::available() {
             return;
         }
@@ -782,6 +747,36 @@ export const sign = (req, ctx) => { req.headers["x-sig"] = md5(req.body + ctx.sa
         assert!(text.contains("function md5"), "the hash the encoder calls: {text}");
         assert!(!text.contains("tracker"), "a function the value never touches is not carried: {text}");
         assert!(slice.bytes > 0 && slice.bytes <= CAP);
+    }
+
+    /// The parser helper reads the page's scripts, so it never works in a folder someone else could make first. A
+    /// local user who plants the names the helper once used (`<temp>/unbrowse-slice-<pid>-<n>`, a leaf linked to a file
+    /// of the owner's) finds nothing written through them: the victim's bytes stay, and the helper still answers from
+    /// its own private run folder when the machine can confine its runtime.
+    #[test]
+    fn slice_helper_never_follows_preplanted_paths() {
+        let victim = std::env::temp_dir().join(format!("slice-victim-{}", std::process::id()));
+        std::fs::write(&victim, b"the owner's own bytes").unwrap();
+        let planted: Vec<std::path::PathBuf> = (0..64).map(|n| std::env::temp_dir().join(format!("unbrowse-slice-{}-{n}", std::process::id()))).collect();
+        for dir in &planted {
+            let _ = std::fs::create_dir_all(dir);
+            #[cfg(unix)]
+            for leaf in ["spec.json", "helper.js", "acorn.js"] {
+                let _ = std::os::unix::fs::symlink(&victim, dir.join(leaf));
+            }
+        }
+        let site = r#"(function(){var t=this;t.headers["w-sig"]=sign(t.body)})();function sign(b){return b.length}"#;
+        let scripts = vec![("https://cdn.example/app.js", site)];
+        let answered = parsed(&scripts, &producer("https://cdn.example/app.js", site.find("w-sig").unwrap()));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"the owner's own bytes", "nothing was written through a planted path");
+        if crate::sandbox::available() {
+            let slice = answered.expect("the confined helper answers");
+            assert!(slice.text().contains("w-sig"), "{}", slice.text());
+        }
+        for dir in &planted {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = std::fs::remove_file(&victim);
     }
 
     /// Braces inside strings and comments are not the function's: the slice ends where the function does.
@@ -914,7 +909,7 @@ export const sign = (req, ctx) => { req.headers["x-sig"] = md5(req.body + ctx.sa
         assert!(slice.bytes <= CAP, "{}", slice.bytes);
     }
 
-    /// RED-4 (variant of the run-folder race the PR 542 fix closed in `sandbox::scratch_dir`). The parser helper's
+    /// RED-4 (variant of the run-folder race closed by `sandbox::run_helper`'s fresh private folder). The parser helper's
     /// folder is `$TMPDIR/unbrowse-slice-<pid>-<n>`: guessable, made with `create_dir_all` (an existing one is taken as
     /// is) and written into. On a machine whose temporary folder is shared (Linux `/tmp`), another user makes it first
     /// (here: a link to a folder they choose) and the node writes its helper there and then runs it, uncontained and
@@ -930,7 +925,9 @@ export const sign = (req, ctx) => { req.headers["x-sig"] = md5(req.body + ctx.sa
         let planted: Vec<_> = (0..256).map(|n| std::env::temp_dir().join(format!("unbrowse-slice-{}-{n}", std::process::id()))).filter(|p| std::os::unix::fs::symlink(&theirs, p).is_ok()).collect();
         let body = "var t=function(){return 1};fetch('/x',{headers:{'x-sig':t()}});";
         let _ = parsed(&[("https://cdn.example/app.js", body)], &producer("https://cdn.example/app.js", body.find("x-sig").unwrap()));
-        let wrote = theirs.join("helper.js").exists();
+        // A file the node wrote there, not a link: `slice_helper_never_follows_preplanted_paths`, run beside this test,
+        // plants a link named helper.js through the same names, and a link it left is not the node's write.
+        let wrote = std::fs::symlink_metadata(theirs.join("helper.js")).is_ok_and(|m| m.file_type().is_file());
         for p in &planted {
             let _ = std::fs::remove_file(p);
         }

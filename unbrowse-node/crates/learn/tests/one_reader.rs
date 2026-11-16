@@ -99,3 +99,12 @@ fn a_chrome_shaped_transport_is_built_in_known_places() {
     );
     assert!(found.is_empty(), "a Chrome-shaped transport built in a new place; give it the walk's sample (`ChromeFetch::as_sampled`) or add the place here with why it has none:\n{}", found.join("\n"));
 }
+
+/// A learn lands on the record already under its call, so a route the learner is about to drop may be one that
+/// stands: listed on the chain, the owner's own, or judged by an agent. The learner drops a route through the one
+/// reader that asks (`store::drop_learned`, `store::retire_route`, `store::drop_learned`), never by deleting it outright.
+#[test]
+fn the_learner_never_deletes_a_route_outright() {
+    let found: Vec<String> = copies(&["store::delete_route("], &[]).into_iter().filter(|l| l.starts_with("app/src/learn.rs") || l.starts_with("app/src/learn/")).collect();
+    assert!(found.is_empty(), "the learner deletes a route without asking whether it stands; drop it with `store::drop_learned`:\n{}", found.join("\n"));
+}

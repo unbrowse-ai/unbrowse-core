@@ -14,10 +14,11 @@
 //!                                           (`--session`, else `UNB_SESSION`) has its own tab of a site's browser;
 //!                                           commands naming none share the key's own
 //!   unb challenge look [--url <page>] [--site <site>] [--session <name>]
-//!              [click x y | drag x y to_x to_y | type --text <words> | press --key Enter | wait --ms 2000 | done]
+//!              [click x y | drag x y to_x to_y | type --text - | press --key Enter | wait --ms 2000 | done]
 //!                                           a page that asks for a person, shown as a picture: read it, take one
 //!                                           step, and the reply is the page again (image is a path; asks is the
-//!                                           page's answer)
+//!                                           page's answer). What `type` types comes on stdin (`--text -`), never
+//!                                           the command line, which other programs can read
 //!   unb open <unbrowse://link>              what a link names, from the network and the chain: calls nothing, pays nothing
 //!   unb logins                              the vault's logins, by reference (never a password)
 //!   unb whoami
@@ -26,7 +27,7 @@
 //!                                           report a problem with Unbrowse: scrubbed by the node, filed as a
 //!                                           public GitHub issue (kind: wrong_data, false_success, failed, slow,
 //!                                           confusing, other)
-//!   unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,path>] [--writes|--reads] [--intent <intent id> | --bounty <id> --report <id>]
+//!   unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,path>] [--writes|--reads] [--bounty <id> --entry <entry>]
 //!                                           say what a route's answer was: wrong for a page (the next `unb do` for it
 //!                                           learns it afresh), what it really is, or which fields are the answer
 //!   unb connect [agent index] [--dry-run] [--yes]
@@ -36,13 +37,21 @@
 //!                                           one answers (`migrate`); without a terminal it only shows them unless
 //!                                           `--yes`
 //!   unb connect --undo [<time>] [--purge]   put back what connect replaced; --purge then deletes the backup
-//!   unb mcp --agent <index|first>           the node's MCP server over stdio, for an agent host to start: the agent's
-//!                                           token is read from the node's keystore, never a command line or config
+//!   unb grant [<n> | first]                 let agent `n` (else the node's first key) be used by a client on this
+//!                                           machine: the owner is asked once, and the yes is kept as its grant
+//!   unb mcp [--agent <index|first>]         the node's MCP server over stdio, for an agent host to start: the agent's
+//!                                           token is read from its grant (`unb grant`), never a command line or
+//!                                           config, and each message goes to the node signed with it
+//!
+//! Every request is signed with the agent's token (`unbrowse_core::signed`): the token never goes over the wire, and an
+//! answer is used only when the node signed it.
 
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
 
+#[path = "../signed_client.rs"]
+mod signed_client;
 #[path = "unb/legacy.rs"]
 mod legacy;
 #[path = "unb/migrate.rs"]
@@ -54,10 +63,14 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("connect") {
         return connect(&base, &args[1..]);
     }
+    if args.first().map(String::as_str) == Some("grant") {
+        return grant(args.get(1).map(String::as_str));
+    }
     if args.first().map(String::as_str) == Some("mcp") {
         let token = match mcp_agent(&args[1..]) {
-            Ok(Some(index)) => agent_token(&node_program(), index, None),
-            Ok(None) => std::env::var("UNBROWSE_AGENT_TOKEN").map_err(|_| "name the agent: `unb mcp --agent <index>` (or `--agent first`), which reads its token from the node's keystore, or set UNBROWSE_AGENT_TOKEN where the MCP client starts".to_string()),
+            // The owner's grant for that agent, and nothing else: `unb mcp` never asks the keystore itself.
+            Ok(Some(index)) => granted_token(&unbrowse_files::private::home(), index),
+            Ok(None) => std::env::var("UNBROWSE_AGENT_TOKEN").map_err(|_| "name the agent: `unb mcp --agent <index>` (or `--agent first`), once the owner has let it in (`unbrowse grant <index>`), or set UNBROWSE_AGENT_TOKEN where the MCP client starts".to_string()),
             Err(usage) => Err(usage),
         };
         return match token {
@@ -72,10 +85,14 @@ fn main() -> ExitCode {
         eprintln!("set UNBROWSE_AGENT_TOKEN, or run `unbrowse connect`: add an agent in the Unbrowse app (Money, Agents) to get its setup");
         return ExitCode::from(2);
     };
+    if let Some(why) = text_on_command_line(&args) {
+        eprintln!("{why}");
+        return ExitCode::from(2);
+    }
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--intent <intent id> | --bounty <id> --report <id>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = client(WAIT);
@@ -83,20 +100,112 @@ fn main() -> ExitCode {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
-    let res = match req {
-        Req::Get(path, None) => http.get(format!("{base}{path}")).bearer_auth(&token).send(),
-        Req::Get(path, Some(q)) => http.get(format!("{base}{path}")).query(&[("q", q)]).bearer_auth(&token).send(),
-        Req::Post(path, body) => http.post(format!("{base}{path}")).bearer_auth(&token).json(&body).send(),
-    };
-    match answer(res, &base, WAIT) {
+    match ask(&base, &token, req) {
         Ok(v) => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             if v.get("error").is_some() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
-        Err(said) => {
-            eprintln!("{said}");
+        Err(e) => {
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// One request to the node, signed with `token`, and the node's signed answer as JSON.
+fn ask(base: &str, token: &str, req: Req) -> Result<Value, String> {
+    let (method, url, body) = match req {
+        Req::Get(path, None) => (reqwest::Method::GET, format!("{base}{path}"), None),
+        Req::Get(path, Some(q)) => {
+            let mut url = reqwest::Url::parse(&format!("{base}{path}")).map_err(|e| format!("UNBROWSE_NODE ({base}) isn't an address: {e}"))?;
+            url.query_pairs_mut().append_pair("q", &q);
+            (reqwest::Method::GET, url.to_string(), None)
+        }
+        Req::Post(path, body) => (reqwest::Method::POST, format!("{base}{path}"), Some(serde_json::to_vec(&body).map_err(|e| e.to_string())?)),
+    };
+    let answer = signed_client::send(method, &url, token, body.as_deref(), &[], Some(WAIT)).map_err(|e| match e {
+        signed_client::Failed::Send(e) => unanswered(&e, base, WAIT),
+        refused => refused.to_string(),
+    })?;
+    serde_json::from_slice(&answer.body).map_err(|_| not_json(base, answer.status, &String::from_utf8_lossy(&answer.body)))
+}
+
+/// `unb mcp`: the node's MCP server (`/mcp`) over stdio, one JSON-RPC message a line, for an agent that starts its MCP
+/// servers as programs. Each message goes to the node signed with the token, after the node has proved itself to this
+/// token, and an answer goes back to the agent only when the node signed it. A request runs beside the others (a tool
+/// call can walk a page for minutes); `initialize` is waited for, since the session the node opens there goes with every
+/// message after it.
+fn mcp(base: &str, token: &str) -> ExitCode {
+    use std::io::{BufRead, Write};
+    use std::sync::{Arc, Mutex};
+    let http = client(WAIT);
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let session: Arc<Mutex<Option<String>>> = Arc::default();
+    let mut running = Vec::new();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (http, base, token, out, session) = (http.clone(), base.to_string(), token.to_string(), out.clone(), session.clone());
+        let message: Value = match serde_json::from_str(&line) {
+            Ok(m) => m,
+            Err(_) => {
+                say(&out, &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "not JSON" } }));
+                continue;
+            }
+        };
+        let opens = message.get("method").and_then(Value::as_str) == Some("initialize");
+        let relay = move || {
+            if let Some(answer) = mcp_one(&http, &base, &token, &message, &session) {
+                say(&out, &answer);
+            }
+        };
+        if opens {
+            relay();
+        } else {
+            running.push(std::thread::spawn(relay));
+        }
+    }
+    for r in running {
+        let _ = r.join();
+    }
+    let _ = std::io::stdout().flush();
+    ExitCode::SUCCESS
+}
+
+fn say(out: &std::sync::Mutex<std::io::Stdout>, message: &Value) {
+    use std::io::Write;
+    let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = writeln!(out, "{message}");
+    let _ = out.flush();
+}
+
+/// One MCP message relayed: the node's answer, the agent told why when there is none to give, or nothing for a
+/// notification.
+fn mcp_one(http: &reqwest::blocking::Client, base: &str, token: &str, message: &Value, session: &std::sync::Mutex<Option<String>>) -> Option<Value> {
+    let id = message.get("id").cloned().filter(|i| !i.is_null());
+    let refuse = |why: String| id.clone().map(|id| json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32001, "message": why } }));
+    if let Err(e) = proven(http, base, token) {
+        return refuse(e);
+    }
+    let body = serde_json::to_vec(message).ok()?;
+    let held = session.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let extra: Vec<(&str, &str)> = held.as_deref().map(|s| vec![("mcp-session-id", s)]).unwrap_or_default();
+    let answer = match signed_client::send(reqwest::Method::POST, &format!("{base}/mcp"), token, Some(&body), &extra, Some(WAIT)) {
+        Ok(a) => a,
+        Err(signed_client::Failed::Send(e)) => return refuse(unanswered(&e, base, WAIT)),
+        Err(other) => return refuse(other.to_string()),
+    };
+    if message.get("method").and_then(Value::as_str) == Some("initialize") {
+        if let Some(s) = answer.headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+            *session.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.to_string());
+        }
+    }
+    id.as_ref()?;
+    match serde_json::from_slice::<Value>(&answer.body) {
+        Ok(v) if !v.is_null() => Some(v),
+        _ => refuse(format!("the node answered {} with nothing to read", answer.status)),
     }
 }
 
@@ -108,9 +217,16 @@ const WAIT: std::time::Duration = std::time::Duration::from_secs(330);
 /// this long is a node that isn't there, said as such, never a slow answer.
 const CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The client unb asks the node with, waiting `wait` for an answer.
+/// The client unb asks the node with for what isn't signed (the node's proof of itself, its health), waiting `wait` for
+/// an answer. Like the signed client (`signed_client::plain`), it follows no redirect: a request to the node goes only
+/// to the address it was made for.
 fn client(wait: std::time::Duration) -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder().connect_timeout(CONNECT_WAIT).timeout(wait).build().expect("a client with only timeouts set builds")
+    reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_WAIT)
+        .timeout(wait)
+        .build()
+        .expect("a client with only timeouts set builds")
 }
 
 /// The node's answer to a request sent, as JSON, or what went wrong, said so the caller knows what to do next: a node
@@ -121,10 +237,13 @@ fn answer(sent: reqwest::Result<reqwest::blocking::Response>, base: &str, wait: 
     let res = sent.map_err(|e| unanswered(&e, base, wait))?;
     let status = res.status();
     let text = res.text().map_err(|e| unanswered(&e, base, wait))?;
-    serde_json::from_str(&text).map_err(|_| {
-        let shown: String = text.trim().chars().take(200).collect();
-        format!("the node at {base} answered ({status}), but not with JSON, so unb can't read it: {shown:?}. Is UNBROWSE_NODE the node's address?")
-    })
+    serde_json::from_str(&text).map_err(|_| not_json(base, status, &text))
+}
+
+/// What unb says of an answer it can't read as JSON, with the start of what it sent.
+fn not_json(base: &str, status: impl std::fmt::Display, text: &str) -> String {
+    let shown: String = text.trim().chars().take(200).collect();
+    format!("the node at {base} answered ({status}), but not with JSON, so unb can't read it: {shown:?}. Is UNBROWSE_NODE the node's address?")
 }
 
 /// What a request that got no answer means. A failed connection is a node that isn't there; a timeout after it is a
@@ -148,16 +267,38 @@ enum Req {
     Post(String, Value),
 }
 
+/// Why a command is refused before anything is read or sent: `unb challenge --text <words>` puts what is typed (a
+/// code, a password) on the command line, where other programs read it while unb runs. The words come on stdin.
+fn text_on_command_line(args: &[String]) -> Option<String> {
+    if args.first().map(String::as_str) != Some("challenge") {
+        return None;
+    }
+    let at = args.iter().position(|a| a == "--text")?;
+    (args.get(at + 1).map(String::as_str) != Some("-")).then(|| {
+        "unb challenge: what is typed is read from stdin, never the command line, where other programs can read it: \
+         printf '%s' \"$WORDS\" | unb challenge type --text -"
+            .to_string()
+    })
+}
+
+/// All of stdin, without the one line end a shell's `echo` leaves.
+fn stdin_text() -> Option<String> {
+    use std::io::Read;
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s).ok()?;
+    Some(s.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(&s).to_string())
+}
+
 /// The request a command makes, or none for a command unb doesn't know. Each of the node's primitives
 /// (`agent-api.json`) has its command here: `every_primitive_has_its_command`.
 fn request(args: &[String]) -> Option<Req> {
+    request_with(args, &mut stdin_text)
+}
+
+/// [`request`], with what `--text -` reads from stdin given by `stdin`.
+fn request_with(args: &[String], stdin: &mut dyn FnMut() -> Option<String>) -> Option<Req> {
     Some(match args.first().map(String::as_str) {
         Some("whoami") => Req::Get("/v1/whoami".into(), None),
-        Some("verify-candidates") => Req::Get("/v1/verify".into(), None),
-        Some("verify") if args.len() >= 3 => {
-            let amount: f64 = args.get(3).and_then(|a| a.parse().ok()).unwrap_or(0.0);
-            Req::Post("/v1/verify".into(), json!({ "route": args[1], "entry": args[2], "amount": amount }))
-        }
         Some("logins") => Req::Get("/v1/logins".into(), None),
         Some("browse") if args.len() >= 2 => {
             let (mut steps, mut site, mut goal, mut session) = (Vec::new(), String::new(), String::new(), env_session());
@@ -183,7 +324,11 @@ fn request(args: &[String]) -> Option<Req> {
                     "--url" => url = rest.next().cloned().unwrap_or_default(),
                     "--site" => site = rest.next().cloned().unwrap_or_default(),
                     "--session" => session = rest.next().cloned().unwrap_or_default(),
-                    "--text" => text = rest.next().cloned(),
+                    // Only from stdin (`text_on_command_line`): words on the command line are refused.
+                    "--text" => match rest.next().map(String::as_str) {
+                        Some("-") => text = Some(stdin()?),
+                        _ => return None,
+                    },
                     "--key" => key = rest.next().cloned(),
                     "--ms" => ms = rest.next().and_then(|v| v.parse().ok()),
                     other if other.starts_with("--") => return None,
@@ -274,14 +419,15 @@ fn request(args: &[String]) -> Option<Req> {
                     "--url" => "url",
                     "--why" => "why",
                     "--what" => "what",
-                    "--intent" => "intent",
+                    // The entry a bounty answer is about (spec ch. 8, `result.bounties.confirm`).
+                    "--entry" => "entry",
                     "--writes" | "--reads" => {
                         body.insert("writes".into(), json!(a == "--writes"));
                         continue;
                     }
-                    // A bounty the node asked about (spec §88), with the report on it.
-                    "--bounty" | "--report" => {
-                        body.insert(a[2..].into(), json!(rest.next()?.parse::<u64>().ok()?));
+                    // A bounty the node asked about (spec ch. 8, `result.bounties.confirm`).
+                    "--bounty" => {
+                        body.insert("bounty".into(), json!(rest.next()?.parse::<u64>().ok()?));
                         continue;
                     }
                     "--fields" => {
@@ -311,7 +457,7 @@ fn proven(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(
     let port = url::Url::parse(base).ok().and_then(|u| u.port_or_known_default()).ok_or_else(|| format!("UNBROWSE_NODE ({base}) isn't an address"))?;
     let mut challenge = [0u8; 32];
     getrandom::fill(&mut challenge).map_err(|e| e.to_string())?;
-    let answer = answer(http.get(format!("{base}/v1/node/proof")).query(&[("challenge", hex::encode(challenge))]).send(), base, WAIT)?;
+    let answer = answer(http.get(format!("{base}/v1/node/proof")).query(&[("challenge", hex::encode(challenge)), ("key", hex::encode(unbrowse_core::token_key(token)))]).send(), base, WAIT)?;
     if let Some(e) = answer.get("error").and_then(Value::as_str) {
         return Err(format!("the node at {base} couldn't prove who it is: {e}"));
     }
@@ -404,7 +550,7 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
         }
     }
     let program = node_program();
-    let probe = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(2)).build().expect("client");
+    let probe = signed_client::plain(std::time::Duration::from_secs(2));
     let started = !answers(&probe, base);
     if started {
         eprintln!("starting the Unbrowse node ({})...", program.display());
@@ -434,21 +580,24 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let which = opts.index.map(|i| format!("agent {i}")).unwrap_or_else(|| "your first agent".into());
-    match answer(http.get(format!("{base}/v1/whoami")).bearer_auth(&token).send(), base, WAIT) {
+    match ask(base, &token, Req::Get("/v1/whoami".into(), None)) {
         Ok(v) if v.get("error").is_none() => eprintln!("{which} is live on the node: {}", v.get("agent").and_then(Value::as_str).unwrap_or("unnamed")),
         Ok(_) => {
             eprintln!("{which} isn't live on the node. The node makes your first agent itself; for another one, or one you removed, add an agent in the Unbrowse app (Money, Agents), then run this again.");
             return ExitCode::FAILURE;
         }
-        Err(said) => {
-            eprintln!("{said}");
+        Err(e) => {
+            eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     }
-    drop(token);
     if let Some(said) = http.get(format!("{base}/v1/health")).send().and_then(|r| r.json::<Value>()).ok().as_ref().and_then(waiting_on_owner) {
         eprintln!("{said}");
     }
+    // Claude Code starts `unb mcp --agent <index>`, which reads the agent's token from the grant the owner's yes left
+    // (`agent_token` above) and signs each message with it: the token is in no command line and no config, and Claude
+    // never sends it. An earlier Unbrowse's entries (a bearer header, or the token in their environment) are replaced.
+    drop(token);
     match migrate::apply(&plan, &mut hosts, &mut out) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -458,9 +607,51 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
     }
 }
 
+/// The token the owner granted agent `which` (`Some(n)`, or `None` for the node's first key): the grant file the node
+/// writes on the owner's yes (`unbrowse-node agent token`, `agents::write_grant`), owner-only. With none, nothing: the
+/// owner hasn't let that agent's client in, and `unb mcp` won't ask the keystore itself.
+fn granted_token(home: &std::path::Path, which: Option<u32>) -> Result<String, String> {
+    let dir = home.join("bridges");
+    let not_yet = |what: String| format!("the owner hasn't let {what} in on this machine yet: run `unbrowse grant {}` once (the owner is asked), or `unbrowse connect`", which.map(|i| i.to_string()).unwrap_or_else(|| "first".into()));
+    let index = match which {
+        Some(i) => i,
+        None => std::fs::read_to_string(dir.join("first")).ok().and_then(|f| f.trim().parse().ok()).ok_or_else(|| not_yet("the node's first agent key".into()))?,
+    };
+    std::fs::read_to_string(dir.join(format!("agent-{index}.token")))
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| not_yet(format!("agent {index}")))
+}
+
+/// `unb grant [<n> | first]`: asks the owner to let agent `n` (else the node's first key) be used by a client on this
+/// machine, and keeps the yes as its grant for `unb mcp --agent`. The token is never printed.
+fn grant(which: Option<&str>) -> ExitCode {
+    let index = match which {
+        None | Some("first") => None,
+        Some(n) => match n.parse() {
+            Ok(i) => Some(i),
+            Err(_) => {
+                eprintln!("usage: unb grant [<agent number> | first]");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    match agent_token(&node_program(), index, None) {
+        Ok(_) => {
+            eprintln!("granted: `unb mcp --agent {}` can act as that agent now", which.unwrap_or("first"));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// The agent `unb mcp` speaks for: `--agent <index>` or `--agent first` names it, and its token is read from the node's
-/// keystore; nothing named means UNBROWSE_AGENT_TOKEN. `Ok(Some(None))` is the node's first key. A token is never
-/// taken on the command line.
+/// keystore; nothing named means UNBROWSE_AGENT_TOKEN (an agent run as an OS user of its own has it there).
+/// `Ok(Some(None))` is the node's first key.
 #[allow(clippy::type_complexity)]
 fn mcp_agent(args: &[String]) -> Result<Option<Option<u32>>, String> {
     let usage = "usage: unb mcp [--agent <index> | --agent first]".to_string();
@@ -469,87 +660,6 @@ fn mcp_agent(args: &[String]) -> Result<Option<Option<u32>>, String> {
         [flag, which] if flag == "--agent" && which == "first" => Ok(Some(None)),
         [flag, which] if flag == "--agent" => which.parse().map(|i| Some(Some(i))).map_err(|_| usage),
         _ => Err(usage),
-    }
-}
-
-/// `unb mcp`: the node's MCP server (`/mcp`) over stdio, one JSON-RPC message a line, for an agent host that starts
-/// its MCP servers as programs. The node proves itself to this token before any message carries it there. A request
-/// runs beside the others (a tool call can walk a page for minutes); `initialize` is waited for, since the session the
-/// node opens there goes with every message after it.
-fn mcp(base: &str, token: &str) -> ExitCode {
-    use std::io::BufRead;
-    use std::sync::{Arc, Mutex};
-    let http = client(WAIT);
-    if let Err(e) = proven(&http, base, token) {
-        eprintln!("{e}");
-        return ExitCode::FAILURE;
-    }
-    let out = Arc::new(Mutex::new(std::io::stdout()));
-    let session: Arc<Mutex<Option<String>>> = Arc::default();
-    let mut running = Vec::new();
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let message: Value = match serde_json::from_str(&line) {
-            Ok(m) => m,
-            Err(_) => {
-                say(&out, &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "not JSON" } }));
-                continue;
-            }
-        };
-        let (http, base, token, out, session) = (http.clone(), base.to_string(), token.to_string(), out.clone(), session.clone());
-        let opens = message.get("method").and_then(Value::as_str) == Some("initialize");
-        let relay = move || {
-            if let Some(answer) = mcp_one(&http, &base, &token, &message, &session) {
-                say(&out, &answer);
-            }
-        };
-        if opens {
-            relay();
-        } else {
-            running.push(std::thread::spawn(relay));
-        }
-    }
-    for r in running {
-        let _ = r.join();
-    }
-    ExitCode::SUCCESS
-}
-
-fn say(out: &std::sync::Mutex<std::io::Stdout>, message: &Value) {
-    use std::io::Write;
-    let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = writeln!(out, "{message}");
-    let _ = out.flush();
-}
-
-/// One MCP message relayed: the node's answer, the agent told why when there is none to give, or nothing for a
-/// notification.
-fn mcp_one(http: &reqwest::blocking::Client, base: &str, token: &str, message: &Value, session: &std::sync::Mutex<Option<String>>) -> Option<Value> {
-    let id = message.get("id").cloned().filter(|i| !i.is_null());
-    let refuse = |why: String| id.clone().map(|id| json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32001, "message": why } }));
-    let held = session.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut req = http.post(format!("{base}/mcp")).bearer_auth(token).json(message);
-    if let Some(s) = held {
-        req = req.header("mcp-session-id", s);
-    }
-    let res = match req.send() {
-        Ok(r) => r,
-        Err(e) => return refuse(unanswered(&e, base, WAIT)),
-    };
-    if message.get("method").and_then(Value::as_str) == Some("initialize") {
-        if let Some(s) = res.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-            *session.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.to_string());
-        }
-    }
-    let status = res.status();
-    let body = res.text().unwrap_or_default();
-    id.as_ref()?;
-    match serde_json::from_str::<Value>(&body) {
-        Ok(v) if !v.is_null() => Some(v),
-        _ => refuse(format!("the node answered {status} with nothing to read")),
     }
 }
 
@@ -657,6 +767,22 @@ mod tests {
         }
     }
 
+    /// What a challenge types comes from stdin: `--text -` sends what stdin held, and words given on the command line
+    /// are refused before anything is read or sent.
+    #[test]
+    fn challenge_text_comes_from_stdin_never_the_command_line() {
+        let args: Vec<String> = ["challenge", "type", "--text", "-"].iter().map(|s| s.to_string()).collect();
+        assert!(text_on_command_line(&args).is_none());
+        let Some(Req::Post(path, body)) = request_with(&args, &mut || Some("4417 code".into())) else { panic!("a step is a POST") };
+        assert_eq!((path.as_str(), body["action"].as_str(), body["text"].as_str()), ("/v1/challenge", Some("type"), Some("4417 code")));
+        for words in [&["challenge", "type", "--text", "hunter2"][..], &["challenge", "type", "--text"][..]] {
+            let args: Vec<String> = words.iter().map(|s| s.to_string()).collect();
+            assert!(text_on_command_line(&args).is_some_and(|why| why.contains("stdin")), "{words:?}");
+            assert!(request_with(&args, &mut || panic!("stdin is never read for words on the command line")).is_none());
+        }
+        assert!(text_on_command_line(&["browse".into(), "--text".into(), "x".into()]).is_none(), "only the challenge's text");
+    }
+
     /// A browse names the session it runs in, so two scripts on one key each keep their own page.
     #[test]
     fn a_browse_names_its_session() {
@@ -684,23 +810,14 @@ mod tests {
         assert_eq!(body, json!({ "verdict": "wrong", "url": "https://shop.example/search/x", "why": "no listings", "fields": ["items[].title", "items[].price"] }));
         // A flag unb doesn't know sends nothing, so a typo never becomes a verdict.
         assert!(request(&["judge", "r1", "wrong", "--wat", "x"].map(String::from)).is_none());
-        // An answer to a bounty the node asked about (spec §88).
-        let Some(Req::Post(_, body)) = request(&["judge", "0xe", "right", "--bounty", "4", "--report", "2"].map(String::from)) else { panic!("a judgment is a POST") };
-        assert_eq!(body, json!({ "verdict": "right", "bounty": 4, "report": 2 }));
-        let Some(Req::Post(_, body)) = request(&["judge", "r1", "wrong", "--intent", "0xab"].map(String::from)) else { panic!("a judgment is a POST") };
-        assert_eq!(body, json!({ "verdict": "wrong", "intent": "0xab" }));
+        // An answer to a bounty the node asked about (spec ch. 8): the bounty and the entry it names.
+        let Some(Req::Post(_, body)) = request(&["judge", "0xe", "right", "--bounty", "4", "--entry", "0xe"].map(String::from)) else { panic!("a judgment is a POST") };
+        assert_eq!(body, json!({ "verdict": "right", "bounty": 4, "entry": "0xe" }));
         assert!(request(&["judge", "r1", "right", "--bounty", "four"].map(String::from)).is_none());
-    }
-
-    /// `unb mcp` names the agent by its number (or `first`) and reads its token from the node's keystore: a token is
-    /// never taken on its command line.
-    #[test]
-    fn mcp_names_the_agent_never_its_token() {
-        let a = |w: &[&str]| mcp_agent(&w.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert_eq!(a(&[]), Ok(None));
-        assert_eq!(a(&["--agent", "first"]), Ok(Some(None)));
-        assert_eq!(a(&["--agent", "2"]), Ok(Some(Some(2))));
-        assert!(a(&["--token", "unb_x"]).is_err() && a(&["--agent", "unb_x"]).is_err() && a(&["--agent"]).is_err());
+        // The old bounty flags and the verify commands are gone: unb sends nothing for them.
+        assert!(request(&["judge", "r1", "wrong", "--intent", "0xab"].map(String::from)).is_none());
+        assert!(request(&["judge", "r1", "right", "--bounty", "4", "--report", "2"].map(String::from)).is_none());
+        assert!(request(&["verify-candidates".to_string()]).is_none());
     }
 
     #[test]
@@ -709,6 +826,39 @@ mod tests {
         assert_eq!(waiting_on_owner(&health("waiting: this node stays off the peer network")), Some("this node stays off the peer network"));
         assert_eq!(waiting_on_owner(&health("joined")), None);
         assert_eq!(waiting_on_owner(&json!({})), None);
+    }
+
+    /// `unb mcp --agent` acts only as an agent the owner let in (its grant): any other, the node's first key included,
+    /// gets the way to ask the owner, and nothing reads the keystore for it.
+    #[test]
+    fn unb_mcp_cannot_select_undelegated_key() {
+        let home = std::env::temp_dir().join(format!("unb-grants-{}", std::process::id()));
+        let dir = home.join("bridges");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent-2.token"), "unb_granted\n").unwrap();
+        assert_eq!(granted_token(&home, Some(2)).as_deref(), Ok("unb_granted"), "the agent the owner let in");
+        let refused = granted_token(&home, Some(3)).unwrap_err();
+        assert!(refused.contains("unbrowse grant 3"), "another agent isn't, and nothing asks the keystore for it: {refused}");
+        assert!(granted_token(&home, None).is_err(), "nor the node's first key, with no grant of its own");
+        std::fs::write(dir.join("first"), "2").unwrap();
+        assert_eq!(granted_token(&home, None).as_deref(), Ok("unb_granted"), "the first key, once the owner let it in");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `connect` gives Claude Code `unb mcp` to start, naming the agent: no token is on its command line or in the config
+    /// it writes, and no HTTP server or bearer header is handed one.
+    #[test]
+    fn connect_puts_no_token_on_a_command_line_or_in_a_config() {
+        for (index, named) in [(None, "first"), (Some(3), "3")] {
+            let args = migrate::add_args("unbrowse", &migrate::entry("http://127.0.0.1:7788", index, std::path::Path::new("/opt/unb")));
+            let line = args.join(" ");
+            assert!(line.ends_with(&format!("-- /opt/unb mcp --agent {named}")), "{line}");
+            assert!(!line.contains("UNBROWSE_AGENT_TOKEN") && !line.contains("unb_") && !line.contains("Bearer") && !line.contains("--transport"), "{line}");
+        }
+        assert_eq!(mcp_agent(&[]), Ok(None));
+        assert_eq!(mcp_agent(&["--agent".into(), "first".into()]), Ok(Some(None)));
+        assert_eq!(mcp_agent(&["--agent".into(), "2".into()]), Ok(Some(Some(2))));
+        assert!(mcp_agent(&["--token".into(), "unb_x".into()]).is_err(), "a token is never taken on the command line");
     }
 
     /// What unb says when a GET to a listener at `base` goes unanswered or answers badly, waiting `wait`.

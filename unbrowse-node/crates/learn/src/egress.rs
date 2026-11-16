@@ -95,6 +95,15 @@ impl Egress {
         if self == Egress::Own {
             return Ok(());
         }
+        // A user name or password in the address is sent as the request's credentials (Basic authentication) by the
+        // transport, whatever the route's fields say: someone else's route never carries one, in any request or
+        // redirect hop. The reason never repeats the address, which holds them.
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(format!(
+                "an address on {} carries a user name or password: a route this node didn't learn itself never sends credentials in its address",
+                url.host_str().unwrap_or_default()
+            ));
+        }
         if url.scheme() != "https" {
             return Err(format!(
                 "{url} isn't HTTPS: a route this node didn't learn itself is someone else's, and it goes over HTTPS only"
@@ -205,6 +214,13 @@ pub fn allow_private(on: bool) {
     ALLOW_PRIVATE.store(on, Ordering::Relaxed);
 }
 
+/// Whether the owner has let public names resolve to private addresses (Settings, "Reach private networks"): then the
+/// node's own rule, which the browser's local proxy resolves under, is weaker than a route this node didn't learn may be
+/// held to.
+pub fn private_allowed() -> bool {
+    ALLOW_PRIVATE.load(Ordering::Relaxed)
+}
+
 /// Whether `host` is a name the public DNS answers for: under a public suffix the list knows, and not the suffix
 /// itself. An IP literal is not a name.
 pub fn public_name(host: &str) -> bool {
@@ -292,6 +308,12 @@ async fn resolve(host: String, egress: Egress) -> Result<Vec<SocketAddr>, Box<dy
 /// connects by itself (a socket) rather than through one of the guarded clients.
 pub async fn lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
+    #[cfg(test)]
+    if let Some(addrs) = tests::answer(bare) {
+        let addrs: Vec<SocketAddr> = addrs.into_iter().map(|a| SocketAddr::new(a.ip(), port)).collect();
+        check(host, &addrs)?;
+        return Ok(addrs);
+    }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare, port)).await.map_err(|e| format!("{host}: {e}"))?.collect();
     check(host, &addrs)?;
     Ok(addrs)
@@ -318,6 +340,22 @@ impl wreq::dns::Resolve for Resolver {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// An address's user name and password are sent as the request's credentials by the transport, so someone else's
+    /// route never carries one: its request, a redirect hop and its step templates are refused, and the reason doesn't
+    /// repeat them. The node's own route is as it was.
+    #[test]
+    fn someone_elses_route_never_sends_credentials_in_its_address() {
+        for with in ["https://alice:s3cret@bank.example.com/pay", "https://alice@bank.example.com/pay", "https://:s3cret@bank.example.com/pay"] {
+            let url = url::Url::parse(with).unwrap();
+            let e = Egress::Foreign.request(&url).unwrap_err();
+            assert!(e.contains("user name or password") && !e.contains("s3cret") && !e.contains("alice"), "{e}");
+            assert!(Egress::Foreign.hop("bank.example.com", &url).is_err(), "a redirect hop to it");
+            assert!(Egress::Foreign.template(with).is_err(), "a step template naming it");
+            assert!(Egress::Own.request(&url).is_ok());
+        }
+        assert!(Egress::Foreign.request(&url::Url::parse("https://bank.example.com/pay").unwrap()).is_ok());
+    }
 
     /// Someone else's route waits a bounded time and takes an answer of bounded size; the node's own route is
     /// unbounded as before. An answer past the bound is refused, whether it arrives whole or in chunks, and one at the

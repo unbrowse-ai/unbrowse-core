@@ -37,11 +37,14 @@ url = "2"
 # The public suffix list: which part of a host in a bug report names the site, and which a tenant (report.rs).
 psl = "2"
 percent-encoding = "2"
+aho-corasick = "1"
 alloy = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }
 # Updates: the release key's signature, the packages' sha512, and their tarballs.
 ed25519-dalek = "3"
 sha2 = "0.10"
+# Card fields compared as their digits whatever script wrote them (`checkout::norm`).
+unicode-normalization = "0.1"
 # Codex keeps its MCP servers in TOML: `unb connect` reads them (bin/unb/legacy.rs), never writes them.
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 base64 = "0.22"

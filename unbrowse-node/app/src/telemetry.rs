@@ -1,6 +1,11 @@
 //! Usage telemetry: which tools agents call, whether they worked, how long they took, and the node's version and OS,
 //! sent to Unbrowse's telemetry worker (`unbrowse-telemetry/`) so it can see the network is used and fix what breaks.
 //!
+//! Every route use that ran and failed is counted too (`decide.failures-reported-off-chain`: a failed call is never
+//! reported on the chain): `route_failed` for a route run from what this node keeps, `fetch_failed` for a paid fetch
+//! of another identity's entry, or one whose body no node served. Each says only how it failed, as a class from
+//! [`ERROR_CLASSES`] ([`failure_class`]), never which route, entry or site.
+//!
 //! On by default in a release build, off in a dev build. The owner turns it off with `unbrowse-node telemetry off`
 //! (kept in `telemetry.json`) or `UNBROWSE_TELEMETRY=0`, which wins over the file.
 //!
@@ -32,7 +37,7 @@ pub const ENDPOINT: &str = "https://telemetry.unbrowse.ai/v1/events";
 pub const FIELDS: &[&str] = &["event", "version", "os", "install_id", "tool", "outcome", "duration_ms", "error_class"];
 /// The fields every event carries.
 const REQUIRED: &[&str] = &["event", "version", "os", "install_id", "outcome"];
-pub const EVENTS: &[&str] = &["node_start", "tool_call"];
+pub const EVENTS: &[&str] = &["node_start", "tool_call", "route_failed", "fetch_failed"];
 /// The agent API's tools (MCP) and routes (HTTP, as templates: a route's id is never sent).
 pub const TOOLS: &[&str] = &[
     "unbrowse_search",
@@ -46,8 +51,38 @@ pub const TOOLS: &[&str] = &[
     "/v1/remote/call/{id}",
 ];
 pub const OUTCOMES: &[&str] = &["ok", "failed", "error"];
-pub const ERROR_CLASSES: &[&str] =
-    &["bad_request", "unauthorized", "payment_required", "forbidden", "not_found", "conflict", "unavailable", "internal", "site", "other"];
+pub const ERROR_CLASSES: &[&str] = &[
+    "bad_request",
+    "unauthorized",
+    "payment_required",
+    "forbidden",
+    "not_found",
+    "conflict",
+    "unavailable",
+    "internal",
+    "site",
+    "other",
+    // How a route use failed (`failure_class`), one for each of `run::failure_variant`'s variants.
+    "step_status",
+    "door",
+    "not_an_answer",
+    "needs_browser",
+    "source_missing",
+    "unsupported_body",
+    "breaks_body",
+    "missing_input",
+    "missing_minted",
+    "shape_mismatch",
+    "http",
+    "transport",
+    "bad_url",
+    "refused",
+    "refused_hop",
+    "file",
+    "socket",
+    // A paid fetch whose body no node served.
+    "no_body",
+];
 pub const OSES: &[&str] = &["macos", "linux", "windows", "other"];
 /// The longest duration sent: a day. Longer is a clock that jumped.
 const MAX_MS: u64 = 86_400_000;
@@ -176,6 +211,42 @@ pub fn error_class(status: StatusCode) -> &'static str {
     }
 }
 
+/// The class a failed route use is counted under, from its variant as `run::failure_variant` says it (`Failed: step 2
+/// of 3 answered 403`): the variant's name alone, never its step or status. One this list doesn't know is `site`.
+pub fn failure_class(variant: Option<&str>) -> &'static str {
+    let name = variant.unwrap_or_default().split(':').next().unwrap_or_default().trim();
+    match name {
+        "Failed" => "step_status",
+        "Door" => "door",
+        "NotAnAnswer" => "not_an_answer",
+        "NeedsBrowser" => "needs_browser",
+        "SourceMissing" => "source_missing",
+        "UnsupportedBody" => "unsupported_body",
+        "BreaksBody" => "breaks_body",
+        "MissingInput" => "missing_input",
+        "MissingMinted" => "missing_minted",
+        "ShapeMismatch" => "shape_mismatch",
+        "Http" => "http",
+        "Transport" => "transport",
+        "BadUrl" => "bad_url",
+        "Refused" => "refused",
+        "RefusedHop" => "refused_hop",
+        "File" => "file",
+        "Socket" => "socket",
+        _ => "site",
+    }
+}
+
+/// The event a failed route use is counted as: `fetch_failed` for a paid fetch of another identity's entry, else
+/// `route_failed`.
+pub fn failed_use_event(paid: bool) -> &'static str {
+    if paid {
+        "fetch_failed"
+    } else {
+        "route_failed"
+    }
+}
+
 /// How a tool call ended: answered (`ok`), answered with the site's call failing (`failed`, class `site`), or
 /// refused (`error`, with the status's class). Nothing from the answer itself is kept.
 pub fn outcome(r: &Result<Value, (StatusCode, String)>) -> (&'static str, Option<&'static str>) {
@@ -274,7 +345,8 @@ pub fn decide(env: Option<bool>, saved_on: bool, dev: bool) -> bool {
 }
 
 /// What's sent, in one line, for the first-run notice and `unbrowse-node telemetry`.
-pub const WHAT: &str = "which agent tool ran, whether it worked, how long it took, the node's version and OS, and a random install id. \
+pub const WHAT: &str = "which agent tool ran, whether it worked, how long it took, how a route call or a paid fetch failed (its kind of \
+failure alone), the node's version and OS, and a random install id. \
 Never a URL, site, page, request or answer, cookie, password, passkey, vault entry, name or IP address";
 pub const HOW_TO_STOP: &str = "turn it off with `unbrowse-node telemetry off` or UNBROWSE_TELEMETRY=0";
 
@@ -398,6 +470,11 @@ impl Telemetry {
         }
     }
 
+    /// A route use that ran and failed (`failed_use_event`, `failure_class`).
+    pub fn failed_use(&self, paid: bool, took: Option<Duration>, class: &'static str) {
+        self.record(failed_use_event(paid), None, "failed", took, Some(class));
+    }
+
     /// A tool call that just ended.
     pub fn tool_call(&self, tool: &'static str, took: Duration, r: &Result<Value, (StatusCode, String)>) {
         let (outcome, class) = outcome(r);
@@ -469,6 +546,13 @@ pub fn start(version: &str, dev: bool) {
 /// `telemetry off` stops at once whatever would have gone next, a link event naming the wallet included.
 pub fn on() -> bool {
     GLOBAL.get().is_some_and(Telemetry::on) && stands_now()
+}
+
+/// Records a route use that ran and failed on the node's telemetry, if it was started and is on.
+pub fn failed_use(paid: bool, took: Option<Duration>, class: &'static str) {
+    if let Some(t) = GLOBAL.get() {
+        t.failed_use(paid, took, class);
+    }
 }
 
 /// Records a tool call on the node's telemetry, if it was started and is on.
@@ -754,6 +838,55 @@ mod tests {
         assert!(!made && !saved.told, "the start after it still owes the notice");
         store::write_json(&file, &unbrowse_files::TELEMETRY, &Saved { told: true, ..saved }).unwrap();
         assert!(load_or_create(&file).0.told);
+    }
+
+    /// A failed route use is an event of its own, `route_failed` or `fetch_failed`, outcome `failed`, with its
+    /// variant's class: every class `failure_class` gives is on the list, and no variant's step or status goes with it.
+    #[test]
+    fn a_failed_route_use_is_counted_by_its_class_alone() {
+        let names = [
+            "Failed", "Door", "NotAnAnswer", "NeedsBrowser", "SourceMissing", "UnsupportedBody", "BreaksBody", "MissingInput", "MissingMinted",
+            "ShapeMismatch", "Http", "Transport", "BadUrl", "Refused", "RefusedHop", "File", "Socket",
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for n in names {
+            let class = failure_class(Some(&format!("{n}: step 2 of 3 answered 403")));
+            assert_ne!(class, "site", "{n} has a class of its own");
+            assert!(seen.insert(class), "{n}: one class each");
+            for paid in [false, true] {
+                let e = Event {
+                    event: failed_use_event(paid),
+                    version: "1.4.2".into(),
+                    os: "macos",
+                    install_id: ID.into(),
+                    tool: None,
+                    outcome: "failed",
+                    duration_ms: Some(40),
+                    error_class: Some(class),
+                };
+                let v = serde_json::to_value(&e).unwrap();
+                assert_eq!(check(&v), Ok(()), "{v}");
+                assert!(!v.to_string().contains("403"), "no status goes with it");
+            }
+        }
+        assert_eq!(failure_class(None), "site");
+        assert_eq!(failure_class(Some("Something new")), "site");
+        assert_eq!((failed_use_event(false), failed_use_event(true)), ("route_failed", "fetch_failed"));
+        let mut e = event();
+        e["event"] = json!("fetch_failed");
+        e["error_class"] = json!("no_body");
+        e.as_object_mut().unwrap().remove("tool");
+        assert_eq!(check(&e), Ok(()));
+
+        // Sent as it is counted.
+        let (url, got) = worker();
+        let on = Telemetry::new(true, ID, "1.4.2", fast(url));
+        on.failed_use(true, Some(Duration::from_millis(7)), failure_class(Some("Door: step 1 of 1 answered 403 (Challenge)")));
+        wait_for(&got, 1);
+        let got = got.locked();
+        let sent = &got[0]["events"][0];
+        assert_eq!((sent["event"].as_str(), sent["outcome"].as_str(), sent["error_class"].as_str()), (Some("fetch_failed"), Some("failed"), Some("door")));
+        assert!(sent.get("tool").is_none());
     }
 
     #[test]

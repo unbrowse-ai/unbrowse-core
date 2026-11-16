@@ -5,6 +5,7 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const kit = nanoui.kit;
 const look = @import("../look.zig");
+const fmt = @import("../fmt.zig");
 const App = @import("../app.zig").App;
 const wallet = @import("wallet.zig");
 
@@ -23,9 +24,9 @@ pub fn view(a: *App, c: *ui.Context) void {
         const sec = section(c, "Agents and the network", "What your agents may do through this node, and what it does for other nodes and earns from them.");
         defer sec.end();
         toggle(a, c, "Paused", "Agents get a clear refusal while paused", s.paused, "paused");
-        toggle(a, c, "Join the peer network", "On: the node joins as soon as it sees this. Off: your routes stay on this computer, from the node's next start; claims, staking and witness duties on the chain go on.", s.peer_network, "peer_network");
-        toggle(a, c, "Serve routes for others", c.print("Keeps up to {d} GB of other nodes' routes and serves them; you earn the 5% serving share on each fetch your node serves. Your security hold backs it, and holding locks none of it.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
-        toggle(a, c, "Answer bounties for me", "The node takes the bounty steps, with your agent as the judge: it reports your routes that do an open bounty, releases a bounty of yours once your agent says a reported route works and you allow it, and declines unanswered reports before a stake can burn.", s.bounty_auto, "bounty_auto");
+        toggle(a, c, "Join the peer network", "On: the node joins as soon as it sees this. Off: your routes stay on this computer, from the node's next start; claims and staking on the chain go on.", s.peer_network, "peer_network");
+        toggle(a, c, "Serve routes for others", c.print("Keeps up to {d} GB of other nodes' routes and serves them to the agents that ask for them. Serving pays no share of the fee.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
+        toggle(a, c, "Answer bounties for me", "The node takes the bounty steps, with your agent as the judge: it confirms your open bounty once your agent says an entry answers it and you agree, settles your bounties past their deadline, takes back what is yours, and releases by use the shares of entries you list.", s.bounty_auto, "bounty_auto");
     }
     look.rule(c);
     {
@@ -58,21 +59,21 @@ pub fn view(a: *App, c: *ui.Context) void {
     browser(a, c);
     look.rule(c);
     mapping(a, c, s);
-    // Advanced: verifying routes, which puts part of the security hold at risk.
+    // Advanced: launching the owner's entries' coins, which spends their UNB by itself.
     look.rule(c);
     {
         const r = ui.div(c).row().wFull().gap(8).itemsCenter();
         defer r.end();
         if (look.ghost(c, if (a.settings_advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.settings_advanced = !a.settings_advanced;
-        look.small(c, "Verifying routes, which puts part of your security hold at risk");
+        look.small(c, "Launching your entries' coins, which spends your UNB by itself");
     }
-    if (a.settings_advanced) earning(a, c, s.auto_stake_unb, s.check_budget_usdc);
+    if (a.settings_advanced) devBuy(a, c, s.coin_dev_buy_bps);
 }
 
 /// A linked wallet, which is optional: signed in with email or Google in the browser, linked to this node by one
 /// signature. The node needs none: it is on the network with its own wallet (spec §86).
 fn account(a: *App, c: *ui.Context) void {
-    const sec = section(c, "Linked wallet", "Your node has its own Arc wallet and needs no account. Link a wallet with email or Google in your browser and earnings cash out to it. This node keeps only the signature that links them.");
+    const sec = section(c, "Linked wallet", "Your node has its own Arc wallet and needs no account. Link a wallet with email or Google in your browser and withdrawals go to it. This node keeps only the signature that links them.");
     defer sec.end();
     const l = a.store.get(.link_status) orelse return look.body(c, "Reading…");
     if (l.owner) |owner| {
@@ -190,43 +191,37 @@ fn cardCodes(a: *App, c: *ui.Context, on: bool) void {
 /// What keeping card security codes costs (the node's `vault::KEEPING_CODES_COSTS`).
 pub const codesCost = "Card rules (PCI DSS) forbid keeping a card's security code after a payment is authorised, even encrypted. On, the vault keeps it beside the card so agents can pay where a checkout asks for it without you; off, you type it at each checkout.";
 
-/// Earn from routes I use (spec §74, §76.1 item 3): the most UNB of the bond the node stakes on the routes its agents pay
-/// for, rebalanced by use at each epoch close. The budget starts at 0 (off) and the node never picks one: it goes on
-/// only with a budget above 0 the owner types (`earn_from_use`), and 0 turns it off. The risk is said before it is on.
-fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
-    const sec = section(c, "Earn from routes I use", "Verify routes, earn their fees. Your own shared routes earn without this switch; this is the one that puts part of your security hold on the line.");
+/// The listing's first buy (`coin_dev_buy`): the share of the owner's UNB the node launches the route coin of each entry
+/// newly credited to the wallet with, and stakes for the owner. On at 1% by default (the owner's decision,
+/// `decide.dev-buy-default-on`); typed and shown as a percent, kept by the node in basis points. Raising it past the
+/// default is asked in the node's own dialog, so it goes through its own command, never a settings save.
+fn devBuy(a: *App, c: *ui.Context, bps: u32) void {
+    const sec = section(c, "Launch my entries' coins", "Each entry you list can have its own route coin. Once it is launched, the entry's share of each paid fetch pays whoever stakes the coin; until then that share is yours. A first buy launches the coin and makes you its first holder.");
     defer sec.end();
-    App.seed(&a.auto_stake_field, &a.auto_stake_seen, c.print("{d}", .{budget}));
-    {
-        const col = ui.div(c).column().wFull().gap(4);
-        defer col.end();
-        for (verifying_said) |l| look.small(c, c.print("•  {s}", .{l}));
-        look.small(c, c.print("•  Your agent may also check routes it doesn't use, spending at most ${d:.2} a day on checks.", .{check_budget}));
-    }
-    look.status(c, .warn, autoStakeRisk);
-    const f = kit.field(c, "Your budget: most of the security hold to stake, in UNB", .{ .hint = if (budget > 0) "On. 0 turns it off." else "Off until you give a budget above 0. It starts at 0, and the node never picks one." });
+    const pct = @as(f64, @floatFromInt(bps)) / 100;
+    App.seed(&a.dev_buy_field, &a.dev_buy_seen, c.print("{d}", .{pct}));
+    look.status(c, if (bps > 0) .ok else .idle, if (bps > 0) c.print("On: for each entry newly credited to you, the node launches its coin with a first buy of {d}% of the UNB your wallet holds then, and stakes the coins for you, by itself.", .{pct}) else "Off: the node launches no coin by itself.");
+    look.small(c, devBuySaid);
+    const f = kit.field(c, "First buy when launching my entries' coins, % of your UNB", .{ .hint = "1, the default; 0 launches none." });
     defer f.end();
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
-    const res = ui.textField(c, &a.auto_stake_field, .{ .width = .{ .px = 120 } });
-    const n = maxFetch(a.auto_stake_field.text());
-    const ok = if (n) |v| v != budget else false;
-    const label = if (budget > 0 and n != null and n.? == 0) "Turn off" else if (budget > 0) "Save budget" else "Turn on";
-    if ((look.secondary(c, label, .{ .disabled = !ok }) or (res.submitted and ok))) {
-        const v = n.?;
-        a.store.actWith(.generic, "earn", "earn_from_use", .{ .on = v > 0, .budget_unb = if (v > 0) @as(?f64, v) else null });
-    }
+    const res = ui.textField(c, &a.dev_buy_field, .{ .width = .{ .px = 120 } });
+    const n = sharePct(a.dev_buy_field.text());
+    const ok = if (n) |v| v != bps else false;
+    if ((look.secondary(c, "Save first buy", .{ .disabled = !ok, .loading = a.store.isBusy("coin_dev_buy") }) or (res.submitted and ok)))
+        a.store.actWith(.generic, "coin_dev_buy", "coin_dev_buy", .{ .bps = n.? });
 }
 
-/// What verifying does, said plainly (spec §74.3: stake is bond put on a route; verify is the product's word).
-pub const verifying_said = [_][]const u8{
-    "Your node stakes part of your security hold on the routes your agents pay for, more on the ones they use most. Stake is hold put on a route.",
-    "Every paid use is a check of that exact recipe. A route's verifiers share 30% of what its learner earns, by stake, checked as a side effect of use as frequent and recent users stake on routes that work.",
-    "A route your agents stop using drops out; its stake cools for 30 days before it is free again.",
-};
+/// What the first buy does, said beside it.
+pub const devBuySaid = "The node spends that share of your UNB by itself, once for each entry newly credited to you, and stakes the coins it buys for you. With no UNB in the wallet it launches nothing, and the route still lists. Raising it past 1% asks you first.";
 
-/// What verifying risks, said before it is turned on (the node's `autostake::RISK`).
-pub const autoStakeRisk = "You answer for recipes you checked. If one is proven fraud, your stake on that route can be taken, and all its backers together lose at most 10 times the fraudster's own bond. Your account is marked for 90 days, and its pool earnings meanwhile are burned. A broken or slow route never costs stake; only fraud does.";
+/// A share the owner typed as a percent, 0 to 100, in basis points; anything else is none.
+pub fn sharePct(text: []const u8) ?u32 {
+    const v = std.fmt.parseFloat(f64, std.mem.trim(u8, text, " \t%")) catch return null;
+    if (!std.math.isFinite(v) or v < 0 or v > 100) return null;
+    return @intFromFloat(@round(v * 100));
+}
 
 /// A per-fetch maximum the owner typed: a sum of USDC, zero or more; anything else is none.
 pub fn maxFetch(text: []const u8) ?f64 {

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Days pass on the chain while calls and claims are in flight: the custom fault that moves Settlement's clock. An
 epoch is a count of blocks (R1.28), so mining blocks rolls epochs over between a call's cap read and its line, between
-a line and its claim, and past claim windows, withdrawal delays, unbonding and vesting. Each step first jumps the
+a line and its claim, and past claim windows, withdrawal delays and delistings' release. Each step first jumps the
 block timestamp by as much, in one block: what a proposer skewing the clock can do, which must move no epoch.
 A live network never lets the node move its clock (`advance_day` is refused there); Anvil's `anvil_mine` and
 `evm_increaseTime` are the chain doing it by itself.
 
-Menu axis: steps of one epoch, two (a claim window closing, a withdrawal maturing) and fifteen (a vesting epoch
-count of 14 passed), at most sixty days in all, so the agents' year-long keys never expire.
+Menu axis: steps of one epoch, two (a claim window closing, a withdrawal maturing) and fifteen (half a free-failure
+window), at most sixty days in all, so the agents' year-long keys never expire.
 """
 
 import time

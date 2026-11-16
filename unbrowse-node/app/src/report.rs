@@ -1,7 +1,9 @@
 //! Bug reports: an agent says what went wrong (`unbrowse_report`), or the node notices it itself (a panic, an internal
-//! error, a route that still failed after its page was walked again), and the node sends a scrubbed report to the
-//! report relay (`unbrowse-telemetry/`, `POST /v1/reports`). The relay files it as a public issue on
-//! unbrowse-ai/unbrowse, or counts it on the issue its problem already has.
+//! error, a route that still failed after its page was walked again, a route made from another identity's body that
+//! ran and failed), and the node sends a scrubbed report to the report relay (`unbrowse-telemetry/`,
+//! `POST /v1/reports`). The relay files it as a public issue on unbrowse-ai/unbrowse, or counts it on the issue its
+//! problem already has. A failed fetch is reported here and in telemetry, never on the chain
+//! (`decide.failures-reported-off-chain`): see [`failed_use`].
 //!
 //! What a report holds is fixed ([`FIELDS`], the relay's `schema.json` `reports`), and every value is scrubbed here
 //! before it leaves, then again by the relay: text is decoded first; a URL keeps its scheme, site and path (ids in the
@@ -17,6 +19,11 @@
 //! `unbrowse-node reports off` (kept in `reports.json`, and read before each send, so a running node stops at once) or
 //! `UNBROWSE_REPORTS=0`. A report the relay can't take now is
 //! kept in `reports-queue.json` and sent later. One problem (one [`fingerprint`]) is sent at most once a day.
+//!
+//! An agent's report carries the agent's own words, and an agent can be steered by a page it read: so what it writes
+//! leaves only as the owner saw it. It waits in `reports-waiting.json` until the owner reads it, scrubbed, in their
+//! window and sends it (`report_send`, asked in the node's own dialog with the report's text shown) or drops it
+//! (`report_discard`). A report the node makes itself carries no words from a site, and goes as before.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -920,6 +927,9 @@ fn page(u: &str, known: &Known, c: &mut Counts) -> Option<String> {
 /// A route's shape: its method, host ([`public_host`]), path template ([`public_path`]), input names, write flag and
 /// step count. Never an input's value or default, a cookie, a header or a body.
 pub fn shape(r: &store::Route, known: &Known, c: &mut Counts) -> Option<Value> {
+    // As an agent is shown the route: nothing the owner's own session gave its page, in its address or elsewhere.
+    let shown = r.shown_to_an_agent();
+    let r = &shown;
     let method = if r.socket.is_some() { "WS".to_string() } else { r.method.to_uppercase() };
     if !METHODS.contains(&method.as_str()) {
         return None;
@@ -1102,8 +1112,9 @@ fn still_on(cfg: &Config) -> bool {
 /// What a report holds, in one line, for `unbrowse-node reports` and the first-run notice.
 pub const WHAT: &str = "what the agent says went wrong (scrubbed: no query strings, emails, numbers, tokens, secrets, vault references \
 or your names), the route's shape (method, site, plain path words, input names: never input values, cookies, headers or bodies), \
-the status or kind of the agent's last error (never what the site said), the node's version and OS. It becomes a public GitHub \
-issue on unbrowse-ai/unbrowse";
+the status or kind of the agent's last error (never what the site said), the node's version and OS; and, made by the node itself, \
+a route call or paid fetch of another contributor's route that failed, by its kind of failure, step and status and the route's shape. \
+It becomes a public GitHub issue on unbrowse-ai/unbrowse";
 pub const HOW_TO_STOP: &str = "turn them off with `unbrowse-node reports off` or UNBROWSE_REPORTS=0 (telemetry off turns them off too)";
 
 /// `unbrowse-node reports [on|off]`.
@@ -1192,6 +1203,98 @@ fn load_state(now: u64) -> State {
     s
 }
 
+fn waiting_path() -> std::path::PathBuf {
+    store::home().join("reports-waiting.json")
+}
+
+/// An agent's report, scrubbed and checked, waiting for the owner.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Waiting {
+    at: u64,
+    report: Value,
+    #[serde(default)]
+    scrubbed: Counts,
+}
+
+/// The agents' reports that wait for the owner, fewer than a week old, the newest last.
+fn load_waiting(now: u64) -> Vec<Waiting> {
+    let mut w: Vec<Waiting> = store::read_json(&waiting_path(), &unbrowse_files::REPORTS_WAITING);
+    w.retain(|e| now.saturating_sub(e.at) <= QUEUE_DAYS * 86_400);
+    w
+}
+
+/// Keeps an agent's report for the owner: one per problem, at most `QUEUE_MAX`, the oldest let go first.
+fn hold_for_owner(report: &Value, scrubbed: &Counts, now: u64) {
+    let _g = FILES.locked();
+    let mut w = load_waiting(now);
+    w.retain(|e| fingerprint(&e.report) != fingerprint(report));
+    w.push(Waiting { at: now, report: report.clone(), scrubbed: scrubbed.clone() });
+    if w.len() > QUEUE_MAX {
+        let drop = w.len() - QUEUE_MAX;
+        w.drain(..drop);
+    }
+    let _ = store::write_json(&waiting_path(), &unbrowse_files::REPORTS_WAITING, &w);
+}
+
+/// Takes the report `fp` out of what waits, if it is there.
+fn take_waiting(fp: &str, now: u64) -> Option<Waiting> {
+    let _g = FILES.locked();
+    let mut w = load_waiting(now);
+    let at = w.iter().position(|e| fingerprint(&e.report) == fp)?;
+    let taken = w.remove(at);
+    let _ = store::write_json(&waiting_path(), &unbrowse_files::REPORTS_WAITING, &w);
+    Some(taken)
+}
+
+/// A report as the owner is shown it: what it would be filed with, the install id left out.
+fn as_shown(report: &Value) -> Value {
+    let mut shown = report.clone();
+    if let Some(o) = shown.as_object_mut() {
+        o.remove("install_id");
+    }
+    shown
+}
+
+/// The agents' reports waiting for the owner (`reports_waiting`): each with its fingerprint, when it was written and
+/// what it would be filed with.
+pub fn waiting() -> Vec<Value> {
+    load_waiting(store::now())
+        .into_iter()
+        .map(|e| json!({ "fingerprint": fingerprint(&e.report), "at": e.at, "contents": as_shown(&e.report), "scrubbed": e.scrubbed }))
+        .collect()
+}
+
+/// The text of the waiting report `fp`, as the owner's dialog shows it before it is sent: every field it would be
+/// filed with, on its own line.
+pub fn waiting_text(fp: &str) -> Option<String> {
+    let w = load_waiting(store::now()).into_iter().find(|e| fingerprint(&e.report) == fp)?;
+    let shown = as_shown(&w.report);
+    let lines: Vec<String> = shown
+        .as_object()?
+        .iter()
+        .map(|(k, v)| format!("{k}: {}", v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
+        .collect();
+    Some(lines.join("\n"))
+}
+
+/// Sends the waiting report `fp`, as it waits, once the owner said to (`report_send`): from then it goes as any
+/// report goes, within the day's limits.
+pub async fn send_waiting(fp: &str) -> Result<Value, String> {
+    let off = Config::off();
+    let cfg = filed_under(GLOBAL.get().map(|g| &g.cfg), &off, crate::link::on_network_now().is_some());
+    send_waiting_under(cfg, fp, store::now()).await
+}
+
+async fn send_waiting_under(cfg: &Config, fp: &str, now: u64) -> Result<Value, String> {
+    let w = take_waiting(fp, now).ok_or("no report waits under that fingerprint: it was sent, dropped, or is over a week old")?;
+    Ok(file(cfg, w.report, w.scrubbed, "agent", now).await)
+}
+
+/// Drops the waiting report `fp` unsent (`report_discard`).
+pub fn discard_waiting(fp: &str) -> Result<(), String> {
+    take_waiting(fp, store::now()).map(|_| ()).ok_or_else(|| "no report waits under that fingerprint".to_string())
+}
+
 fn enqueue(report: &Value, now: u64) {
     let mut q: Vec<Queued> = store::read_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE);
     q.retain(|e| fingerprint(&e.report) != fingerprint(report));
@@ -1246,12 +1349,50 @@ fn refused_for_good(status: u16) -> bool {
     (400..500).contains(&status) && !matches!(status, 408 | 425 | 429)
 }
 
-/// Sends one report to the relay.
+/// The node's report key: Ed25519, made once, kept owner-only in the node's folder. The relay files only what a node
+/// signed and limits each key's reports a day. It is its own key, never the wallet's, so a report names no one.
+fn report_key(home: &std::path::Path) -> Option<ed25519_dalek::SigningKey> {
+    let path = home.join("report.key");
+    let read = || std::fs::read(&path).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+    if let Some(seed) = read() {
+        return Some(ed25519_dalek::SigningKey::from_bytes(&seed));
+    }
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).ok()?;
+    let _ = unbrowse_files::private::dir_at(home);
+    // Another process may have made it first: whichever file is there is the key.
+    let _ = unbrowse_files::private::create_new(&path, &seed);
+    read().map(|seed| ed25519_dalek::SigningKey::from_bytes(&seed))
+}
+
+/// The headers that sign `body` with `key`, as the relay checks them: the key, and the signature over
+/// "unbrowse/report\n" and the body's exact bytes, both in hex.
+pub fn signature_headers(key: &ed25519_dalek::SigningKey, body: &[u8]) -> [(&'static str, String); 2] {
+    use ed25519_dalek::Signer;
+    let mut message = b"unbrowse/report\n".to_vec();
+    message.extend_from_slice(body);
+    [
+        ("x-unbrowse-key", hex::encode(key.verifying_key().to_bytes())),
+        ("x-unbrowse-signature", hex::encode(key.sign(&message).to_bytes())),
+    ]
+}
+
+/// Sends one report to the relay, signed with the node's report key.
 pub async fn send(cfg: &Config, report: &Value) -> Outcome {
     let Ok(client) = reqwest::Client::builder().timeout(cfg.timeout).connect_timeout(cfg.timeout).build() else {
         return Outcome::Later("couldn't make an HTTP client".into());
     };
-    let res = match client.post(&cfg.endpoint).json(report).send().await {
+    let Some(key) = report_key(&store::home()) else {
+        return Outcome::Later("the node's report key couldn't be made".into());
+    };
+    let Ok(body) = serde_json::to_vec(report) else {
+        return Outcome::Refused("the report isn't JSON".into());
+    };
+    let mut req = client.post(&cfg.endpoint).header("content-type", "application/json");
+    for (name, value) in signature_headers(&key, &body) {
+        req = req.header(name, value);
+    }
+    let res = match req.body(body).send().await {
         Ok(r) => r,
         Err(_) => return Outcome::Later("the relay didn't answer (offline?)".into()),
     };
@@ -1433,6 +1574,51 @@ pub fn by_node(kind: &str, summary: &str, tool: Option<&'static str>, route: Opt
     }
 }
 
+/// Whether a route use that ran and failed becomes a report of the node's own: a route made from another identity's
+/// body (`fetched`), which this node can't walk again as its own, so the rule for its own routes (still failing after
+/// a walk) never reaches it; and failed as `api::call::use_failed` judges a use, the judgment that demotes the entry
+/// (R5.4). Not when its variant is `Transport`: the node's own connection failed, which says nothing of the route.
+pub fn reports_failed_use(fetched: bool, variant: Option<&str>) -> bool {
+    fetched && variant.is_some_and(|v| telemetry::failure_class(Some(v)) != "transport")
+}
+
+#[cfg(test)]
+mod failed_use_tests {
+    use super::*;
+
+    /// A failed use of a route made from another identity's body is reported by the node; one of its own route, or a
+    /// connection of the node's own that failed, isn't (its own route is reported once a walk of its page still fails).
+    #[test]
+    fn a_failed_network_route_is_reported_and_a_connection_of_the_nodes_own_is_not() {
+        assert!(reports_failed_use(true, Some("Failed: step 1 of 2 answered 500")));
+        assert!(reports_failed_use(true, Some("NotAnAnswer: the target answered 200, not with an answer")));
+        assert!(!reports_failed_use(false, Some("Failed: step 1 of 2 answered 500")), "a route of its own");
+        assert!(!reports_failed_use(true, Some("Transport")), "the node's own connection");
+        assert!(!reports_failed_use(true, None), "nothing to say of it");
+    }
+}
+
+/// What a failed route use told each channel, for a test: the route's id, the telemetry event and class, and whether
+/// a report was asked for.
+#[cfg(test)]
+pub static FAILED_USES: Mutex<Vec<(String, &'static str, &'static str, bool)>> = Mutex::new(Vec::new());
+
+/// A route use an agent made that ran and failed (`api::call::use_failed`): counted in telemetry, by its event
+/// (`fetch_failed` when `paid`, a fetch of another identity's entry; else `route_failed`) and its failure's class alone,
+/// and, for a route made from another identity's body (`reports_failed_use`), reported as the node's own: its variant
+/// and status and the route's shape, never what the site said. Each goes only as its own switch allows, and one
+/// problem is reported at most once a day (`by_node`). Nothing is said of the entry, its contributor or the payment.
+pub fn failed_use(route: &store::Route, paid: bool, ms: u64, variant: Option<&str>) {
+    let class = telemetry::failure_class(variant);
+    telemetry::failed_use(paid, Some(Duration::from_millis(ms)), class);
+    let report = reports_failed_use(route.fetched.is_some(), variant);
+    #[cfg(test)]
+    FAILED_USES.locked().push((route.id.clone(), telemetry::failed_use_event(paid), class, report));
+    if let (true, Some(v)) = (report, variant) {
+        by_node("failed", "a route made from another contributor's body ran and failed", None, Some(route), v);
+    }
+}
+
 /// A primitive the node answered with its own error (500), other than a panic, which the panic hook reports. The
 /// report says the status, never the message, which can carry what a site said.
 pub fn internal_error(tool: &'static str, route_id: Option<&str>, error: &str) {
@@ -1503,6 +1689,24 @@ fn filed_under<'a>(global: Option<&'a Config>, off: &'a Config, on_network: bool
     global.filter(|_| on_network).unwrap_or(off)
 }
 
+/// An agent's report that would go, kept for the owner to read, scrubbed, and send or not; what the agent hears is that
+/// it waits. `None` for one that would not go (refused, or reports off): that is answered as before, and nothing waits.
+fn for_the_owner(cfg: &Config, report: &Value, counts: &Counts, now: u64) -> Option<Value> {
+    if check(report).is_err() || !still_on(cfg) {
+        return None;
+    }
+    hold_for_owner(report, counts, now);
+    Some(json!({
+        "fingerprint": fingerprint(report),
+        "scrubbed": counts,
+        "contents": as_shown(report),
+        "report": "waiting_for_owner",
+        "why": "an agent's report is sent only once the owner has read it in their window and sent it",
+        "public": format!("A report the owner sends becomes a public issue on github.com/{REPO}: what it holds is above, as it would be filed."),
+        "next": "Carry on with your task. Report each distinct problem once.",
+    }))
+}
+
 pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<Value, (StatusCode, String)> {
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let asked = Asked {
@@ -1530,6 +1734,9 @@ pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<V
     let version = if telemetry::is_version(&node.info.version) { node.info.version.as_str() } else { "0.0.0" };
     let cx = Context { source: "agent", version, install_id: &install_id, known: &known, last: last_of(agent), now };
     let (report, counts) = build(&asked, &cx);
+    if let Some(waits) = for_the_owner(cfg, &report, &counts, now) {
+        return Ok(waits);
+    }
     let mut out = file(cfg, report, counts, "agent", now).await;
     if !on_network && out["report"] == "off" {
         out["why"] = json!("this node is off the network, so nothing leaves it: nothing was sent");
@@ -1590,6 +1797,33 @@ pub fn start(version: &str, dev: bool, node_name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The relay files only what a node signed: the headers verify over exactly the body sent, with the key they name,
+    /// and the key is the same one each time, kept for the owner alone.
+    #[test]
+    fn a_report_is_signed_by_the_nodes_own_report_key() {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let dir = std::env::temp_dir().join(format!("report-key-{}-{}", std::process::id(), store::now()));
+        let key = report_key(&dir).unwrap();
+        assert_eq!(report_key(&dir).unwrap().to_bytes(), key.to_bytes(), "made once, then kept");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join("report.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let body = br#"{"kind":"failed","summary":"x"}"#;
+        let [(kname, k), (sname, sig)] = signature_headers(&key, body);
+        assert_eq!((kname, sname), ("x-unbrowse-key", "x-unbrowse-signature"));
+        let k = VerifyingKey::from_bytes(&hex::decode(k).unwrap().try_into().unwrap()).unwrap();
+        let sig = Signature::from_slice(&hex::decode(sig).unwrap()).unwrap();
+        let mut signed = b"unbrowse/report\n".to_vec();
+        signed.extend_from_slice(body);
+        assert!(k.verify(&signed, &sig).is_ok());
+        let mut changed = b"unbrowse/report\n".to_vec();
+        changed.extend_from_slice(br#"{"kind":"failed","summary":"y"}"#);
+        assert!(k.verify(&changed, &sig).is_err(), "a changed body fails");
+    }
 
     /// An agent's report is a public issue, so a node off the network files none, whatever its owner chose for reports.
     #[test]
@@ -1653,7 +1887,7 @@ mod tests {
         let mut r: store::Route = serde_json::from_value(json!({
             "id": "r1", "site": "api.github.com", "what": "repo stars", "method": "get",
             "path": "https://api.github.com/repos/firecrawl/firecrawl/issues/123456?per_page={limit}&q={q}&token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
-            "root": "https://github.com/firecrawl/firecrawl", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
+            "root": "https://github.com/firecrawl/firecrawl", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false,
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .unwrap();
@@ -1917,6 +2151,38 @@ mod tests {
     fn wrong_data() -> (Value, Counts) {
         let asked = Asked { kind: "wrong_data".into(), summary: "returned another repo".into(), expected: "treg".into(), got: "firecrawl from https://x.com/a?q=secret".into(), ..Asked::default() };
         build(&asked, &cx(&Known::none(), None))
+    }
+
+    /// An agent's report leaves only as the owner saw it: it waits, scrubbed, and the relay hears nothing until the
+    /// owner sends it; then exactly what waited is sent. One the owner drops is never sent.
+    #[test]
+    fn an_agent_report_waits_for_the_owner_before_it_is_sent() {
+        let _home = store::scratch_home("report-waits");
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (url, got) = relay(201, json!({ "issue": "https://github.com/unbrowse-ai/unbrowse/issues/8", "number": 8, "new": true, "reports": 1 }));
+        let (report, counts) = wrong_data();
+        let now = store::now();
+        let reply = for_the_owner(&cfg(&url), &report, &counts, now).expect("a report that would go waits");
+        typed(&reply);
+        assert_eq!(reply["report"], "waiting_for_owner");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(got.locked().is_empty(), "nothing reached the relay");
+        let fp = reply["fingerprint"].as_str().unwrap().to_string();
+        let shown = waiting_text(&fp).expect("the owner's dialog shows it");
+        assert!(shown.contains("returned another repo") && !shown.contains("secret") && !shown.contains(ID), "{shown}");
+        let question = crate::commands::asks_the_owner("report_send", &json!({ "fingerprint": fp })).expect("sending is asked");
+        assert!(question.contains("returned another repo") && question.contains("public issue"), "{question}");
+        let sent = rt.block_on(send_waiting_under(&cfg(&url), &fp, now)).unwrap();
+        assert_eq!(sent["report"], "sent", "{sent}");
+        assert_eq!(got.locked().as_slice(), std::slice::from_ref(&report), "exactly what waited");
+        assert!(waiting_text(&fp).is_none(), "and it no longer waits");
+        // One the owner drops never goes.
+        let other = build(&Asked { kind: "slow".into(), summary: "took a minute".into(), ..Asked::default() }, &cx(&Known::none(), None)).0;
+        let reply = for_the_owner(&cfg(&url), &other, &Counts::new(), now).unwrap();
+        discard_waiting(reply["fingerprint"].as_str().unwrap()).unwrap();
+        assert!(rt.block_on(send_waiting_under(&cfg(&url), reply["fingerprint"].as_str().unwrap(), now)).is_err());
+        assert_eq!(got.locked().len(), 1);
     }
 
     #[test]

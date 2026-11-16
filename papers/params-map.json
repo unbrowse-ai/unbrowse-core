@@ -43,9 +43,9 @@
       "sites": [
         {
           "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant CONTRIB_PCT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant ROUTE_PCT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 100,
-          "note": "percent"
+          "note": "percent: the route's share, paid to the coin contracts"
         },
         {
           "file": "unbrowse-node/app/src/chain/wallet.rs",
@@ -76,12 +76,6 @@
       "key": "fees.server",
       "sites": [
         {
-          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant HOLDERS_PCT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 100,
-          "note": "percent; 'the holders that served'"
-        },
-        {
           "file": "unbrowse-node/app/src/chain/wallet.rs",
           "pattern": "pub const SPLIT: Split = Split \\{[^}]*serving: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
           "scale": 100,
@@ -104,38 +98,10 @@
       "key": "fees.platform",
       "sites": [
         {
-          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant PLATFORM_PCT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 100,
-          "note": "percent; shared with fees.skill_platform"
-        },
-        {
           "file": "unbrowse-node/app/src/chain/wallet.rs",
           "pattern": "pub const SPLIT: Split = Split \\{[^}]*platform: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
           "scale": 100,
           "note": "percent"
-        }
-      ]
-    },
-    {
-      "key": "fees.skill_author",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant SKILL_AUTHOR_PCT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 100,
-          "note": "percent"
-        }
-      ]
-    },
-    {
-      "key": "fees.skill_platform",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant PLATFORM_PCT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 100,
-          "note": "percent; the same constant as fees.platform"
         }
       ]
     },
@@ -158,49 +124,6 @@
           "pattern": "uint(?:64|256) (?:public|private|internal) constant BATCH_MARGIN_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 10000,
           "note": "bps"
-        }
-      ]
-    },
-    {
-      "key": "refund.min_lines",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/FailureCap.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant FAIL_MIN_LINES = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        },
-        {
-          "file": "unbrowse-node/app/src/rank/reputation.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const RECORD_LINES: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "'a payer with a record'; its comment cites refund.min_lines"
-        }
-      ]
-    },
-    {
-      "key": "refund.max_fail_rate",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/FailureCap.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant FAIL_RATE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps"
-        }
-      ]
-    },
-    {
-      "key": "refund.window",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/FailureCap.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant FAIL_WINDOW = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        },
-        {
-          "file": "unbrowse-node/app/src/rank/reputation.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const RECORD_WINDOW: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "epochs a payer's record counts lines over ('a payer with a record', §5 terms)"
         }
       ]
     },
@@ -291,88 +214,6 @@
         {
           "file": "unbrowse-node/app/src/rank/reputation.rs",
           "pattern": "(?:pub(?:\\([a-z]+\\))? )?const LINK_HOPS: usize = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "bond.withheld_share",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Bond.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant WITHHOLD_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps; withheld from every claim of a listing wallet and staked on its routes (spec §85)"
-        }
-      ]
-    },
-    {
-      "key": "route_pool.entry_share",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Bond.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant ENTRY_SHARE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps"
-        }
-      ]
-    },
-    {
-      "key": "route_pool.early_multiplier",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/RouteStakes.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant EARLY_MULTIPLIER_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps per UNB of earned stake on a route with no paid use yet (R6.38, spec §93)"
-        }
-      ]
-    },
-    {
-      "key": "route_pool.early_halflife",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/RouteStakes.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant EARLY_HALFLIFE_USDC = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "whole USDC; scaled to Settlement's USDC decimals at first use (R6.38, spec §93)"
-        }
-      ]
-    },
-    {
-      "key": "claims.vest",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant VEST_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        },
-        {
-          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant VEST_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "a fraud commitment not revealed within it is void (R6.16)"
-        },
-        {
-          "file": "unbrowse-node/app/src/chain.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const VEST_EPOCHS: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "when the node closes a case's reporter share"
-        }
-      ]
-    },
-    {
-      "key": "claims.unbond",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/script/DeployLean.s.sol",
-          "pattern": "uint64 constant UNBOND_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "constructor arg unbondEpochs"
-        },
-        {
-          "file": "unbrowse-node/app/src/chain.rs",
-          "pattern": "const UNBOND: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 1
         }
       ]
@@ -598,170 +439,6 @@
       ]
     },
     {
-      "key": "bounty.builder_share",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Bounties.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant BUILDER_SHARE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps"
-        }
-      ]
-    },
-    {
-      "key": "bounty.burn",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Bounties.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant BURN_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps"
-        }
-      ]
-    },
-    {
-      "key": "bounty.platform",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Bounties.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant PLATFORM_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps"
-        }
-      ]
-    },
-    {
-      "key": "bounty.minimum",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Bounties.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant UNIT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1000000000000000000,
-          "note": "wei of UNB (18 decimals)"
-        },
-        {
-          "file": "unbrowse-node/app/src/chain/bounty.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const BOUNTY_UNIT: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "whole UNB"
-        }
-      ]
-    },
-    {
-      "key": "bounty.respond_window",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Bounties.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant RESPOND_WINDOW = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        },
-        {
-          "file": "unbrowse-node/app/src/chain/bounty.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const RESPOND_WINDOW: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "fraud.reporter_share",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant REPORTER_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps"
-        },
-        {
-          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant REPORTER_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps"
-        },
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant REPORTER_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps; the challenger's share of an overturned binding's witness stakes"
-        }
-      ]
-    },
-    {
-      "key": "fraud.mark_epochs",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/RouteStakes.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant MARK_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "fraud.backing_cap",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/RouteStakes.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant BACKING_CAP = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "fraud.reveal_delay",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant REVEAL_DELAY = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "fraud.vote_epochs",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant VOTE_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "fraud.juror_epochs",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant JUROR_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "fraud.juror_payers",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant JUROR_PAYERS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        },
-        {
-          "file": "unbrowse-settlement/src/lean/RouteStakes.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant PAYERS_COUNTED = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "distinct payers counted per contributor, as the juror rule needs"
-        }
-      ]
-    },
-    {
-      "key": "fraud.quorum",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant QUORUM = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
       "key": "pool.fee",
       "sites": [
         {
@@ -778,27 +455,6 @@
         {
           "file": "unbrowse-node/app/src/store.rs",
           "pattern": "(?:pub(?:\\([a-z]+\\))? )?const MAX_FETCH_USDC: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "agent.auto_stake",
-      "sites": [
-        {
-          "file": "unbrowse-node/app/src/store.rs",
-          "pattern": "\\n\\s+auto_stake_unb: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
-          "scale": 1,
-          "note": "Settings::default"
-        }
-      ]
-    },
-    {
-      "key": "agent.check_budget",
-      "sites": [
-        {
-          "file": "unbrowse-node/app/src/store.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const CHECK_BUDGET_USDC: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 1
         }
       ]
@@ -893,141 +549,112 @@
       ]
     },
     {
-      "key": "domain.witnesses",
+      "key": "route_coin.supply",
       "sites": [
         {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant WITNESSES = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
+          "file": "unbrowse-settlement/script/DeployCoins.s.sol",
+          "pattern": "uint(?:64|256) internal constant ROUTE_COIN_SUPPLY = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?) ether;",
+          "scale": 1,
+          "note": "whole coins"
         }
       ]
     },
     {
-      "key": "domain.majority",
+      "key": "route_coin.virtual_unb",
       "sites": [
         {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant MAJORITY = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
+          "file": "unbrowse-settlement/script/DeployCoins.s.sol",
+          "pattern": "uint(?:64|256) internal constant ROUTE_COIN_VIRTUAL_UNB = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?) ether;",
+          "scale": 1,
+          "note": "whole UNB"
         }
       ]
     },
     {
-      "key": "domain.stake",
+      "key": "route_coin.trade_fee",
       "sites": [
         {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant STAKE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "file": "unbrowse-settlement/script/DeployCoins.s.sol",
+          "pattern": "uint(?:64|256) internal constant ROUTE_COIN_TRADE_FEE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 10000,
-          "note": "bps of the witness's pledge, its own counted stake at the request (answerDeposit)"
+          "note": "basis points"
         }
       ]
     },
     {
-      "key": "domain.recheck",
+      "key": "route_coin.snipe_start",
       "sites": [
         {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant RECHECK = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "file": "unbrowse-settlement/script/DeployCoins.s.sol",
+          "pattern": "uint(?:64|256) internal constant ROUTE_COIN_SNIPE_START_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "basis points"
+        }
+      ]
+    },
+    {
+      "key": "route_coin.snipe_window",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/script/DeployCoins.s.sol",
+          "pattern": "uint(?:64|256) internal constant ROUTE_COIN_SNIPE_WINDOW = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?) minutes;",
           "scale": 1,
-          "note": "times the largest answer deposit the first witnesses still hold (_largestHeld)"
+          "note": "minutes"
         }
       ]
     },
     {
-      "key": "domain.commit_window",
+      "key": "route_coin.unstake_delay",
       "sites": [
         {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "r\\.commitEnd = uint64\\(block\\.number\\) \\+ epochBlocks;",
+          "file": "unbrowse-settlement/script/DeployCoins.s.sol",
+          "pattern": "uint(?:64|256) internal constant ROUTE_COIN_UNSTAKE_DELAY = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?) hours;",
           "scale": 1,
-          "note": "no literal: the window is one epochBlocks",
-          "implied": 1
+          "note": "hours"
         }
       ]
     },
     {
-      "key": "domain.reveal_window",
+      "key": "route_coin.bounty_lister_share",
       "sites": [
         {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "r\\.revealEnd = r\\.commitEnd \\+ epochBlocks;",
+          "file": "unbrowse-settlement/script/DeployCoins.s.sol",
+          "pattern": "uint(?:64|256) internal constant ROUTE_COIN_BOUNTY_LISTER_SHARE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "basis points"
+        }
+      ]
+    },
+    {
+      "key": "route_coin.bounty_use_cap",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/script/DeployCoins.s.sol",
+          "pattern": "uint(?:64|256) internal constant ROUTE_COIN_BOUNTY_USE_CAP_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "basis points"
+        }
+      ]
+    },
+    {
+      "key": "rank.price_window",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/rank/coin.rs",
+          "pattern": "pub const RANK_PRICE_WINDOW: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?) \\* 3600;",
           "scale": 1,
-          "note": "no literal: the window is one epochBlocks",
-          "implied": 1
+          "note": "hours: the client's rank window"
         }
       ]
     },
     {
-      "key": "domain.seasoning",
+      "key": "route_coin.dev_buy_share",
       "sites": [
         {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant SEASONING = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "domain.seed_delay",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant SEED_DELAY = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "domain.max_probes",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant MAX_PROBES = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "domain.draw_history",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant HISTORY_BLOCKS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "bounty.skip_min_declines",
-      "sites": [
-        {
-          "file": "unbrowse-node/app/src/chain/bounty.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const SKIP_MIN_DECLINES: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "count; R8.32, client default"
-        }
-      ]
-    },
-    {
-      "key": "bounty.skip_decline_share",
-      "sites": [
-        {
-          "file": "unbrowse-node/app/src/chain/bounty.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const SKIP_DECLINE_SHARE: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "share; R8.32, client default"
-        }
-      ]
-    },
-    {
-      "key": "bounty.answer_lead",
-      "sites": [
-        {
-          "file": "unbrowse-node/app/src/chain/bounty.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const ANSWER_LEAD: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "epochs; R8.34, client default"
+          "file": "unbrowse-node/app/src/store.rs",
+          "pattern": "pub const COIN_DEV_BUY_BPS: u32 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "basis points: the node's default first buy"
         }
       ]
     }
@@ -1080,12 +707,6 @@
     ],
     "fraud.detector": [
       {
-        "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
-        "pattern": "uint32 (?:public|private|internal) constant DETECTOR = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-        "scale": 1,
-        "note": "pins unbrowse-detector/1"
-      },
-      {
         "file": "unbrowse-node/crates/detector/src/lib.rs",
         "pattern": "pub const VERSION_NUMBER: u32 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
         "scale": 1
@@ -1108,16 +729,12 @@
     "allocation.team_launch_buy_max": "launch intent, not an allocation: not in core code",
     "allocation.treasury_1": "launch allocation: not in core code",
     "allocation.treasury_2": "launch allocation: not in core code",
-    "bond.per_wallet": "structural: one bond per wallet by mapping key, no number in code",
     "capacity.base": "Bond.capacity(k0, gamma, clean) takes it as an argument; no caller and no value in code",
     "capacity.clean_share": "Bond.capacity(k0, gamma, clean) takes it as an argument; no caller and no value in code",
     "escrow.unclaimed": "open: no value in code",
-    "fees.skill_burn": "no own constant: LeanSettlement burns the remainder (100 - SKILL_AUTHOR_PCT - PLATFORM_PCT)",
     "fees.smallest_unit": "USDC's own decimals, read from the token at runtime",
     "fees.suggested_detail": "open (text): core still uses 0.01, see open_in_code",
     "fraud.detector": "open (text): code pins detector version 1, see open_in_code",
-    "fraud.juror_stake": "open (owner): RouteStakes takes it as a constructor argument (jurorStake_, passed to FraudCourt, which refuses zero); no default: chain deploy --juror-stake, DeployLean JUROR_STAKE env (required)",
-    "fraud.proof_system": "open (text): code pins SP1 Groth16 (ISP1Verifier); not a number",
     "launch.pilot_agents": "pilot size: not in code",
     "launch.pilot_length": "open: not in code",
     "liveness.detection_lag": "client: model assumption, not in code",
@@ -1145,10 +762,13 @@
     "supply.total": "live token on Arc mainnet; core's UNB.sol is a faucet test token with no supply constant",
     "vesting.lock_long": "launch lock: not in core code",
     "vesting.lock_short": "launch lock: not in core code",
-    "domain.deposit": "open (owner): Domains takes it as a constructor argument (deposit_, USDC, at least five fees); no default: chain deploy --domain-deposit, DeployLean DOMAIN_DEPOSIT env (required)",
-    "domain.witness_fee": "open (owner): Domains takes it as a constructor argument (witnessFee_, USDC, above zero; WITNESSES of them may not exceed the deposit); no default: chain deploy --witness-fee, DeployLean DOMAIN_WITNESS_FEE env (required)",
-    "domain.minority_loss": "open (owner): Domains takes it as a constructor argument (minorityLossBps_, basis points 1 to 10,000); no default: chain deploy --minority-loss (a share), DeployLean DOMAIN_MINORITY_LOSS_BPS env (required)",
-    "listing.credit_final": "OPEN in the papers (spec §84 item E, candidate 14 = claims.vest); the contract fixes 7"
+    "listing.credit_final": "OPEN in the papers (spec §84 item E, candidate 14 = claims.vest); the contract fixes 7",
+    "route_coin.curve_share": "the whole supply is on the curve: RouteCoins holds nothing back, so no constant states a share",
+    "rank.identity_window": "the client's rank has no identity weight (decide.users-stake-no-weight): not in core code",
+    "refund.min_lines": "removed by decide.failed-fetch-always-free (Lewis, 12 Nov 2026): a failed line is never charged and no failure is counted, so core states no value (FailureCap.sol is deleted; papers PR 111 retires the parameter)",
+    "refund.max_fail_rate": "removed by decide.failed-fetch-always-free (Lewis, 12 Nov 2026): a failed line is never charged and no failure is counted, so core states no value (FailureCap.sol is deleted; papers PR 111 retires the parameter)",
+    "refund.window": "removed by decide.failed-fetch-always-free (Lewis, 12 Nov 2026): a failed line is never charged and no failure is counted, so core states no value (FailureCap.sol is deleted; papers PR 111 retires the parameter)",
+    "refund.fail_value": "removed by decide.failed-fetch-always-free (Lewis, 12 Nov 2026): a failed line is never charged and no failure is counted, so core states no value (FailureCap.sol is deleted; papers PR 111 retires the parameter)"
   },
   "stale_in_code": []
 }
