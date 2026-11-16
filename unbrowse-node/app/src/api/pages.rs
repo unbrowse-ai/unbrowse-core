@@ -161,7 +161,106 @@ pub(super) async fn do_pages(node: &Arc<Node>, a: &Agent, body: DoBody, pages: V
         reply["pending"] = json!(pending);
         reply["next"] = json!("The pages in pending are still being learned, and go on after this reply: ask again with them (or all the pages) in a few seconds, and each one learned by then comes back at once.");
     }
+    fit_pages(&mut reply);
     Ok(reply)
+}
+
+/// How much a reply of several pages carries, as an agent's client is shown it (indented JSON): what one answer may
+/// carry, for all the pages together. Each page's answer is cut to `run::REPLY_BUDGET` on its own, so fourteen pages
+/// were up to fourteen times that (209,051 characters), and a client refused the reply whole (Claude Code read 74 KB
+/// in one go, and refused 87 KB).
+pub(super) const PAGES_BUDGET: usize = 60 * 1024;
+
+/// Room kept in `PAGES_BUDGET` for the note a cut page carries.
+const NOTE_ROOM: usize = 900;
+
+/// Cuts the pages' data so the whole reply fits `PAGES_BUDGET`: a page smaller than its share is left whole, and the
+/// room it leaves goes to the bigger ones, each cut to the same size (its lists to their first records, its texts to
+/// their start). A page cut here says so in its `truncated`, with what was kept of how much and how to get the rest:
+/// asked for alone, a page carries up to `run::REPLY_BUDGET`.
+pub(super) fn fit_pages(reply: &mut Value) {
+    let pretty = |v: &Value| serde_json::to_string_pretty(v).map(|s| s.len()).unwrap_or(0);
+    if pretty(reply) <= PAGES_BUDGET {
+        return;
+    }
+    let Some(pages) = reply["pages"].as_array() else { return };
+    let n = pages.len();
+    let datas: Vec<Value> = pages.iter().map(|p| p["data"].clone()).collect();
+    // A page's data as indented JSON, and as the plain JSON `fit_reply` measures.
+    let sizes: Vec<(usize, usize)> = datas.iter().map(|d| if d.is_null() { (0, 0) } else { (pretty(d), serde_json::to_vec(d).map(|b| b.len()).unwrap_or(0)) }).collect();
+    let rest = pretty(reply).saturating_sub(sizes.iter().map(|s| s.0).sum::<usize>());
+    let room = PAGES_BUDGET.saturating_sub(rest + n * NOTE_ROOM);
+    let original = reply.clone();
+    // The room the pages' data is given, found by halving: the most whose reply, notes and all, still fits.
+    let (mut lo, mut hi) = (0, room * 3);
+    let mut best = None;
+    for _ in 0..12 {
+        let mid = (lo + hi) / 2;
+        let mut tried = original.clone();
+        cut_pages(&mut tried, &datas, &sizes, share_of(&sizes.iter().map(|s| s.0).collect::<Vec<_>>(), mid));
+        if pretty(&tried) <= PAGES_BUDGET {
+            best = Some(tried);
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+        if hi <= lo {
+            break;
+        }
+    }
+    if let Some(fitted) = best {
+        *reply = fitted;
+    }
+}
+
+/// How many of a page's cuts a reply of several pages lists: the first, outermost ones say where its records were cut.
+const CUTS_PER_PAGE: usize = 3;
+
+/// Cuts each page's data that is over `share` (as indented JSON) to it, and says so in the page's `truncated`.
+fn cut_pages(reply: &mut Value, datas: &[Value], sizes: &[(usize, usize)], share: usize) {
+    let n = datas.len();
+    let Some(pages) = reply["pages"].as_array_mut() else { return };
+    for (i, page) in pages.iter_mut().enumerate() {
+        let (shown, plain) = sizes[i];
+        if shown <= share {
+            continue;
+        }
+        // `fit_reply` counts plain JSON: the share in plain bytes, as this data's own indenting stretches it.
+        let budget = share * plain / shown.max(1);
+        let (kept, cut) = crate::run::fit_reply(datas[i].clone(), budget);
+        let Some((kept_bytes, _, mut cuts, _)) = cut else { continue };
+        cuts.truncate(CUTS_PER_PAGE);
+        let url = page["url"].as_str().unwrap_or_default().to_string();
+        let before = page.get("truncated").cloned().filter(|t| !t.is_null());
+        let total = before.as_ref().and_then(|t| t["total_bytes"].as_u64()).map(|b| b as usize).unwrap_or(plain);
+        let whole = before.as_ref().and_then(|t| t["whole"].as_str()).map(String::from);
+        let note = format!(
+            "This page's answer is {} KB; a reply of {n} pages carries {} KB of it, for room for the others: each list and text in cuts keeps only its first kept items or characters. Ask for this page alone (unbrowse_do with url {url}) for up to {} KB of it, or with fields for just the ones you need.{}",
+            total.div_ceil(1024),
+            kept_bytes.div_ceil(1024),
+            crate::run::REPLY_BUDGET / 1024,
+            whole.as_ref().map(|p| format!(" The whole answer is in {p} on the node's machine.")).unwrap_or_default()
+        );
+        page["data"] = kept;
+        page["truncated"] = json!({ "kept_bytes": kept_bytes, "total_bytes": total, "cuts": cuts, "whole": whole, "note": note });
+    }
+}
+
+/// The size each item may keep so all fit `room`: those under it keep all they have, and what they leave is shared
+/// evenly by the rest.
+fn share_of(sizes: &[usize], room: usize) -> usize {
+    let mut sorted = sizes.to_vec();
+    sorted.sort_unstable();
+    let (mut left, mut n) = (room, sorted.len());
+    for s in sorted {
+        if s * n <= left {
+            left -= s;
+            n -= 1;
+        } else {
+            return left / n;
+        }
+    }
+    usize::MAX
 }
 
 /// How long a call for several pages waits before it answers with the pages done so far: under the minute an MCP
@@ -359,4 +458,74 @@ pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value,
         }
     }
     out
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    /// A page of `records` records of about `each` bytes, answered by a route.
+    fn page(url: &str, records: usize, each: usize, cut_before: bool) -> Value {
+        let data: Vec<Value> = (0..records).map(|n| json!({ "title": format!("{url} item {n}"), "text": "x".repeat(each) })).collect();
+        let mut p = json!({ "url": url, "how": "called", "ms": 300, "route_id": "r", "ok": true, "data": { "results": data } });
+        if cut_before {
+            p["truncated"] = json!({ "kept_bytes": 65000, "total_bytes": 400_000, "cuts": [], "whole": "/home/u/.unbrowse/answers/1-r.json", "note": "cut at 64 KB" });
+        }
+        p
+    }
+
+    /// Fourteen pages as the search cases answered them (two at a page's 64 KB, one at 56 KB, the rest 1 to 18 KB) come
+    /// back in one reply under the budget. The small pages are whole; each big one keeps its first records, says it was
+    /// cut, of how much, and how to get the rest, and one already cut keeps where its whole answer is.
+    #[test]
+    fn many_pages_fit_one_reply_and_each_cut_page_says_how_to_get_the_rest() {
+        let sizes = [(14, 1000, false), (66, 1000, true), (56, 1000, false), (1, 200, false), (11, 1000, false), (4, 900, false), (17, 1000, false), (5, 900, false), (3, 800, false), (14, 1000, false), (17, 1000, false), (3, 800, false), (1, 800, false), (66, 1000, true)];
+        let pages: Vec<Value> = sizes.iter().enumerate().map(|(i, (k, each, cut))| page(&format!("https://site{i}.example/search?q=lamp"), k * 1024 / each, *each, *cut)).collect();
+        let small: Vec<Value> = pages.iter().map(|p| p["data"].clone()).collect();
+        let mut reply = json!({ "how": "pages", "ms": 34000, "count": { "called": 14 }, "pages": pages, "fields": {} });
+        assert!(serde_json::to_string_pretty(&reply).unwrap().len() > 3 * PAGES_BUDGET, "the case is over the budget");
+        fit_pages(&mut reply);
+        let shown = serde_json::to_string_pretty(&reply).unwrap().len();
+        assert!(shown <= PAGES_BUDGET, "{shown} over {PAGES_BUDGET}");
+        assert!(shown >= PAGES_BUDGET * 3 / 4, "the pages are given the room there is: {shown} of {PAGES_BUDGET}");
+        let pages = reply["pages"].as_array().unwrap();
+        assert_eq!(pages.len(), 14);
+        for (i, p) in pages.iter().enumerate() {
+            assert!(p["data"]["results"].as_array().is_some_and(|r| !r.is_empty()), "page {i} keeps records: {}", p["data"]);
+        }
+        assert_eq!(pages[3]["data"], small[3], "a small page is whole");
+        assert!(pages[3]["truncated"].is_null());
+        let big = &pages[2]["truncated"];
+        assert_eq!(big["total_bytes"].as_u64().unwrap() as usize, serde_json::to_vec(&small[2]).unwrap().len());
+        let note = big["note"].as_str().unwrap();
+        assert!(note.contains("https://site2.example/search?q=lamp") && note.contains("alone"), "{note}");
+        let before = &pages[1]["truncated"];
+        assert_eq!(before["total_bytes"], 400_000);
+        assert!(before["note"].as_str().unwrap().contains("/home/u/.unbrowse/answers/1-r.json"), "{before}");
+    }
+
+    /// A reply that fits is left as it is.
+    #[test]
+    fn a_reply_that_fits_is_untouched() {
+        let mut reply = json!({ "how": "pages", "pages": [page("https://a.example/s?q=x", 5, 100, false)], "fields": {} });
+        let before = reply.clone();
+        fit_pages(&mut reply);
+        assert_eq!(reply, before);
+    }
+
+    /// The pages reply saved from a real call, cut as a node would cut it, when UNB_PAGES_REPLY names one.
+    #[test]
+    fn a_saved_pages_reply_fits_when_named() {
+        let Ok(path) = std::env::var("UNB_PAGES_REPLY") else { return };
+        let mut reply: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let before = serde_json::to_string_pretty(&reply).unwrap().len();
+        fit_pages(&mut reply);
+        let after = serde_json::to_string_pretty(&reply).unwrap();
+        println!("{path}: {before} characters before, {} after", after.len());
+        for p in reply["pages"].as_array().unwrap() {
+            println!("  {} kept {} of {} bytes", p["url"], p["truncated"]["kept_bytes"], p["truncated"]["total_bytes"]);
+        }
+        assert!(after.len() <= PAGES_BUDGET);
+        std::fs::write(format!("{path}.fitted.json"), after).unwrap();
+    }
 }
