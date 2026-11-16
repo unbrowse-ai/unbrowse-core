@@ -229,7 +229,7 @@ contract StackModelTest is StackBase {
         assertEq(c, 497_266);
         uint256 coinsP = _coinsOf(b1n, P);
         vm.prank(P);
-        try bounties.confirm(id, B1N, _now()) {
+        try bounties.confirm(id, B1N, _now(), type(uint256).max) {
             back = bounties.refundableOf(id);
         } catch (bytes memory reason) {
             assertEq(bytes4(reason), CoinBounties.NothingFills.selector);
@@ -256,7 +256,7 @@ contract StackModelTest is StackBase {
         uint256 coinsA1 = _coinsOf(b1, A1);
         assertEq(coinsA1, 17_060);
         vm.prank(A1);
-        bounties.confirm(id, B1, _now());
+        bounties.confirm(id, B1, _now(), type(uint256).max);
         ICoinStakes.Lot memory hourLot = _lot(b1, L, 1 hours);
         ICoinStakes.Lot memory dayLot = _lot(b1, L, DAY_DELAY);
         assertEq(hourLot.pending, 90_081); // untouched

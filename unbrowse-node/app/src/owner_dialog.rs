@@ -15,6 +15,17 @@
 //!   guesses decline the question after [`TRIES_PER_QUESTION`] and lock every question for [`LOCK_SECS`] after
 //!   [`TRIES_BEFORE_LOCK`] in a row. With no passphrase set, the node refuses and says how to set one.
 //!
+//! **One exception, card payments, and only when the owner chose it.** A card payment an agent waits on
+//! (`hands::payment_waiting`) is normally approved here too. The owner may let the owner SDK approve it instead
+//! (`payment_approver` set to `sdk`, by `unbrowse-node vault card approver sdk` or the owner command of that name): then
+//! `hands_give_back` with done, naming the payment's ask, approves that one payment with no dialog, for an owner who
+//! answers on another device through a program of their own (the daemon hub's Telegram bot). Turning that on waits on
+//! the owner's yes here, every time; the choice is kept sealed with the node's key (`owner.payment-approver`), not in the
+//! settings file, so editing that file or saving a stale copy of it never turns it on. Its limit is this module's own:
+//! with it on, any program running as this user that reads the owner token can approve a payment an agent waits on,
+//! one at a time and each logged in the owner's activity. Nothing else here changes: the recovery phrase, vault
+//! passwords, spending caps and wallets still wait on the dialog.
+//!
 //! Why a passphrase and not a second device: the node has no channel to an owner device it trusts. The sign-in relay
 //! is the site's (whoever serves it answers for it), and a linked wallet is optional and confirmed through this same
 //! yes. A passphrase in the owner's head needs nothing paired and works on any node with a terminal.
@@ -226,6 +237,102 @@ fn declined() -> String {
 
 fn unshown(why: &str, then: &str) -> String {
     format!("this needs the owner's yes in a dialog on this machine's screen, and the node couldn't show one ({why}), {then}: nothing was done")
+}
+
+// ---- who approves a card payment ----
+
+/// The label the payment approver's seal is made under, so a seal for any other record never passes for it.
+const APPROVER_SEAL: &str = "payment-approver";
+
+/// Who approves a card payment an agent waits on (`hands::payment_waiting`). `dialog`, the default: the owner's yes in
+/// this module's dialog, or by passphrase. `sdk`: the owner command that gives the page back with done, naming the ask
+/// (`hands_give_back` with `ask`), approves it with no dialog: what an owner who is away from the machine answers
+/// through, in a program of their own that holds the owner token and asks them on another device (the daemon hub's
+/// Telegram bot, behind its own flag). It covers card payments only; everything else here still waits on the dialog.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct PaymentApprover {
+    /// `dialog` or `sdk`.
+    pub approver: &'static str,
+    /// When the owner turned `sdk` on, for `sdk`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
+#[derive(serde::Deserialize, Serialize)]
+struct ApproverRecord {
+    approver: String,
+    since: u64,
+    mac: String,
+}
+
+/// Where the payment approver is kept: beside the owner passphrase, sealed with the node's key, not in `settings.json`,
+/// so a save of the settings from a window's stale read, or a hand edit of that file, never turns it on.
+pub fn approver_file() -> std::path::PathBuf {
+    store::home().join("owner.payment-approver")
+}
+
+fn approver_text(since: u64) -> String {
+    format!("sdk {since}")
+}
+
+/// Who approves a card payment now. Anything but a record this node's key sealed for `sdk` (none, unreadable, edited,
+/// sealed by another key, or no key to check it with) is the dialog.
+pub fn payment_approver(keys: Option<&dyn KeyStore>) -> PaymentApprover {
+    let dialog = PaymentApprover { approver: "dialog", since: None };
+    let Some(keys) = keys else { return dialog };
+    let Ok(text) = std::fs::read_to_string(approver_file()) else { return dialog };
+    let Ok(r) = serde_json::from_str::<ApproverRecord>(&text) else { return dialog };
+    let Ok(root) = RootKey::load(keys) else { return dialog };
+    if r.approver == "sdk" && unbrowse_core::owner_pass::sealed_text(&root, APPROVER_SEAL, &approver_text(r.since), &r.mac) {
+        PaymentApprover { approver: "sdk", since: Some(r.since) }
+    } else {
+        dialog
+    }
+}
+
+/// Whether the owner command naming the ask approves a waiting card payment without the dialog.
+pub fn sdk_approves_payments(keys: Option<&dyn KeyStore>) -> bool {
+    payment_approver(keys).approver == "sdk"
+}
+
+/// Sets who approves a card payment: `sdk` or `dialog`. Only the owner reaches this, on their yes for `sdk`
+/// (`commands::asks_the_owner`, and the shell's `vault card approver sdk`, which asks the same); going back to the dialog
+/// asks nothing, since it only makes the node ask more.
+pub fn set_payment_approver(keys: &dyn KeyStore, approver: &str, who: &str) -> Result<PaymentApprover, String> {
+    match approver {
+        "sdk" => {
+            let since = store::now();
+            let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+            let mac = unbrowse_core::owner_pass::seal_text(&root, APPROVER_SEAL, &approver_text(since));
+            let text = serde_json::to_string(&ApproverRecord { approver: "sdk".into(), since, mac }).map_err(|e| e.to_string())?;
+            let path = approver_file();
+            unbrowse_files::private::write(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        "dialog" => match std::fs::remove_file(approver_file()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", approver_file().display())),
+        },
+        other => return Err(format!("{}: who approves a card payment is sdk or dialog", plain(other).chars().take(40).collect::<String>())),
+    }
+    let now = payment_approver(Some(keys));
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: who.into(),
+        site: String::new(),
+        what: if now.approver == "sdk" {
+            "Let the owner SDK approve card payments without the dialog (an answer from Telegram, say)".into()
+        } else {
+            "Card payments are approved in the dialog again".into()
+        },
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(now)
 }
 
 // ---- the owner passphrase ----

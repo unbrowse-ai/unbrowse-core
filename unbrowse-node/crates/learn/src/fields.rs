@@ -622,6 +622,81 @@ fn steps(path: &str) -> Vec<Step> {
     out
 }
 
+/// The shortest markup carried in a field that is read as a page: a snippet of formatting is a value.
+const MARKUP_FIELD: usize = 2000;
+
+/// `answer` with the markup its fields carry read as a page is read: a call may answer with its results drawn
+/// already, a block of the page's own markup in one field (`{"output": {"html": "<div class=listing>…"}}`), and what
+/// it lists is in that markup's text and links, not in the fields around it. Such a field becomes `{text, links}`,
+/// as `page::read` gives them. Only markup long enough to be content that links somewhere: a formatted label, or a
+/// block with no links in it, stays the text it is.
+pub fn with_markup_read(answer: Value, base: &url::Url) -> Value {
+    with_markup_read_at(answer, base).0
+}
+
+/// [`with_markup_read`], and the path of each field that was read, as a call's fields are written
+/// (`output.results`): what the call drew is what it answers with, and a reply's defaults are its links.
+pub fn with_markup_read_at(answer: Value, base: &url::Url) -> (Value, Vec<String>) {
+    fn read_in(answer: Value, base: &url::Url, at: String, read_at: &mut Vec<String>) -> Value {
+        match answer {
+            Value::String(text) if text.len() >= MARKUP_FIELD && crate::page::is_markup("text/html", &text) => {
+                let read = crate::page::read(&text, base);
+                let links = read.get("links").and_then(Value::as_array).cloned().unwrap_or_default();
+                if links.len() < 3 {
+                    return Value::String(text);
+                }
+                let mut out = Map::new();
+                out.insert("text".into(), read.get("text").cloned().unwrap_or(Value::Null));
+                out.insert("links".into(), Value::Array(links));
+                read_at.push(at);
+                Value::Object(out)
+            }
+            Value::Array(items) => Value::Array(items.into_iter().map(|v| read_in(v, base, format!("{at}[]"), read_at)).collect()),
+            Value::Object(members) => Value::Object(
+                members
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let under = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
+                        (k, read_in(v, base, under, read_at))
+                    })
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+    let mut read_at = Vec::new();
+    let read = read_in(answer, base, String::new(), &mut read_at);
+    read_at.dedup();
+    (read, read_at)
+}
+
+/// Whether `answer` is the frame of an answer with none of the records `fields` name: for every field that sits under
+/// a list, the list it sits under is not there at all. A search that found nothing still answers with its list,
+/// empty (`"results": []`); a page served without the data its script would fetch answers with the request's key
+/// and nothing beneath it. A list that is there and empty, or reached through an empty list, is there. False where
+/// no field sits under a list.
+pub fn frame_without_records(answer: &Value, fields: &[String]) -> bool {
+    fn there(v: &Value, path: &[Step]) -> bool {
+        match path.split_first() {
+            None => true,
+            Some((Step::Key(k), rest)) => v.get(k).is_some_and(|x| there(x, rest)),
+            Some((Step::Each, rest)) => match v {
+                Value::Array(items) => items.is_empty() || items.iter().any(|x| there(x, rest)),
+                Value::Object(members) => members.is_empty() || members.values().any(|x| there(x, rest)),
+                _ => false,
+            },
+        }
+    }
+    // Each field's path as far as the last list it sits under, the list itself and not its records.
+    let lists: Vec<Vec<Step>> = fields
+        .iter()
+        .map(|f| steps(f))
+        .filter_map(|s| s.iter().rposition(|x| *x == Step::Each).map(|last| s[..last].to_vec()))
+        .filter(|s| s.iter().any(|x| matches!(x, Step::Key(_))))
+        .collect();
+    !lists.is_empty() && !lists.iter().any(|list| there(answer, list))
+}
+
 #[derive(Default, Debug)]
 struct Tree {
     whole: bool,
@@ -1188,4 +1263,41 @@ mod tests {
         assert!(!names("markets[].close_time", "markets"), "a list's name is not its records' field");
         assert!(!names("data.pageProps.budget", "get"));
     }
+    /// The walk that exposed it: a stays search read from the page's own state. After a few plain asks the site
+    /// served the page without that state, the request's key and nothing beneath it, and the call handed the frame
+    /// back as an answer. Its records' list is not there at all; a search that found nothing has its list, empty.
+    #[test]
+    fn a_frame_with_none_of_the_routes_records_is_told_from_a_search_that_found_nothing() {
+        let fields = vec!["client[][].data.search.results[].title".to_string(), "client[][].data.search.results[].price".to_string()];
+        let answered: Value = serde_json::from_str(r#"{"client":[["key",{"data":{"search":{"results":[{"title":"Flat","price":"$9"}]}}}]]}"#).unwrap();
+        let nothing_found: Value = serde_json::from_str(r#"{"client":[["key",{"data":{"search":{"results":[]}}}]]}"#).unwrap();
+        let frame: Value = serde_json::from_str(r#"{"client":[["key"]]}"#).unwrap();
+        assert!(!frame_without_records(&answered, &fields));
+        assert!(!frame_without_records(&nothing_found, &fields), "the list is there, empty");
+        assert!(frame_without_records(&frame, &fields));
+        assert!(!frame_without_records(&frame, &["title".to_string(), "text".to_string()]), "no field under a list says nothing");
+        assert!(!frame_without_records(&serde_json::json!({ "results": [] }), &["results[].title".to_string()]));
+        assert!(frame_without_records(&serde_json::json!({ "error": "x" }), &["results[].title".to_string()]));
+    }
+
+    /// The walk that exposed it: a marketplace whose search call answers with its listings drawn already, markup in
+    /// one field, beside flags and ranking notes. The default answer was the notes; the fifty-nine listings were in
+    /// a long text nobody was shown. Markup a field carries is read as a page is: its text and its links.
+    #[test]
+    fn markup_carried_in_a_field_is_read_as_a_page() {
+        let base: url::Url = "https://www.market.example/search?q=scarf".parse().unwrap();
+        let cards: String = (0..20).map(|i| format!(r#"<li class="card"><a href="/listing/{i}/wool-scarf-number-{i}"><h3>Wool scarf number {i}, hand knitted in the hills</h3></a><span>${i}.00</span></li>"#)).collect();
+        let answer = serde_json::json!({ "jsData": { "organic_count": 20 }, "output": { "results": format!("<ul>{cards}</ul>") }, "label": "<b>New</b>" });
+        let read = with_markup_read(answer, &base);
+        let links = read["output"]["results"]["links"].as_array().expect("the markup's links");
+        assert_eq!(links.len(), 20);
+        assert_eq!(links[0]["url"], "https://www.market.example/listing/0/wool-scarf-number-0");
+        assert!(read["output"]["results"]["text"].as_str().is_some_and(|t| t.contains("Wool scarf number 7")));
+        assert_eq!(with_markup_read_at(serde_json::json!({ "output": { "results": format!("<ul>{cards}</ul>") } }), &base).1, vec!["output.results".to_string()]);
+        assert_eq!(read["label"], "<b>New</b>", "a formatted label is a value");
+        assert_eq!(read["jsData"]["organic_count"], 20);
+        let prose = format!("<p>{}</p>", "a long note with no link in it. ".repeat(100));
+        assert_eq!(with_markup_read(Value::String(prose.clone()), &base), Value::String(prose), "markup that links nowhere stays text");
+    }
+
 }

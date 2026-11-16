@@ -44,25 +44,28 @@ abstract contract QuintTrace is QuintCoinsReplay {
     }
 }
 
-/// @notice `bounty_buys_trading` (30 steps, replayed to the end): feedback, tick, pick, transfer, post, pay, swap,
-///         falseFail, list, launch, buy, approve.
+/// @notice `bounty_buys_trading` (30 steps, replayed to step 29): feedback, tick, pick, transfer, post, pay, swap,
+///         falseFail, list, launch, buy, approve. It stops at the model's approve, which buys inside the coin's snipe
+///         window; the contracts' confirm waits it out.
 contract QuintTraceBountyBuysTradingTest is QuintTrace {
     function test_replay_bounty_buys_trading() public {
-        string[] memory d = new string[](2);
+        string[] memory d = new string[](3);
         d[0] = D_LATEST_PASSED;
         d[1] = D_PULL;
-        _check(QuintFixtures.bounty_buys_trading(), 30, "", d);
+        d[2] = D_CONFIRM_SNIPE;
+        _check(QuintFixtures.bounty_buys_trading(), 29, string.concat(D_CONFIRM_SNIPE, " at step 29"), d);
     }
 }
 
-/// @notice `bounty_launch` (18 steps, replayed to the end): pick, tick, list, post, pay, feedback, qualify, swap,
-///         approve.
+/// @notice `bounty_launch` (18 steps, replayed to step 17): pick, tick, list, post, pay, feedback, qualify, swap,
+///         approve. The model's approve launches the coin; the contracts' confirm refuses an entry with no coin.
 contract QuintTraceBountyLaunchTest is QuintTrace {
     function test_replay_bounty_launch() public {
-        string[] memory d = new string[](2);
+        string[] memory d = new string[](3);
         d[0] = D_LATEST_PASSED;
         d[1] = D_PULL;
-        _check(QuintFixtures.bounty_launch(), 18, "", d);
+        d[2] = D_NO_COIN;
+        _check(QuintFixtures.bounty_launch(), 17, string.concat(D_NO_COIN, " at step 17"), d);
     }
 }
 
@@ -77,14 +80,16 @@ contract QuintTraceBountyRefundedTest is QuintTrace {
     }
 }
 
-/// @notice `bounty_released_by_use` (27 steps, replayed to the end): pick, feedback, post, pay, tick, list, transfer,
-///         seed, equivocate, swap, falseFail, scheduleBreak, settle.
+/// @notice `bounty_released_by_use` (27 steps, replayed to step 26): pick, feedback, post, pay, tick, list, transfer,
+///         seed, equivocate, swap, falseFail, scheduleBreak, settle. It stops at the model's settle, whose release
+///         launches an entry's coin; the contracts give that entry's share to the poster.
 contract QuintTraceBountyReleasedByUseTest is QuintTrace {
     function test_replay_bounty_released_by_use() public {
-        string[] memory d = new string[](2);
+        string[] memory d = new string[](3);
         d[0] = D_LATEST_PASSED;
         d[1] = D_PULL;
-        _check(QuintFixtures.bounty_released_by_use(), 27, "", d);
+        d[2] = D_NO_COIN;
+        _check(QuintFixtures.bounty_released_by_use(), 26, string.concat(D_NO_COIN, " at step 26"), d);
     }
 }
 
@@ -166,15 +171,16 @@ contract QuintTraceHolderClaimsTest is QuintTrace {
     }
 }
 
-/// @notice `limit_not_filled` (26 steps, replayed to the end): seed, tick, scheduleBreak, swap, post, pick, list, pay,
-///         equivocate, transfer, approve, settle. The last settle fills nothing at the bounty's limit: the model and the
-///         contracts both keep the 2 UNB for the entry and give the poster the rest (audit round 3 H-2).
+/// @notice `limit_not_filled` (26 steps, replayed to step 22): seed, tick, scheduleBreak, swap, post, pick, list, pay,
+///         equivocate, transfer, approve, settle. It stops at the model's approve, which launches the coin; the
+///         contracts' confirm refuses an entry with no coin, so the last settle (audit round 3 H-2) is not reached.
 contract QuintTraceLimitNotFilledTest is QuintTrace {
     function test_replay_limit_not_filled() public {
-        string[] memory d = new string[](2);
+        string[] memory d = new string[](3);
         d[0] = D_LATEST_PASSED;
         d[1] = D_PULL;
-        _check(QuintFixtures.limit_not_filled(), 26, "", d);
+        d[2] = D_NO_COIN;
+        _check(QuintFixtures.limit_not_filled(), 22, string.concat(D_NO_COIN, " at step 22"), d);
     }
 }
 
@@ -189,14 +195,16 @@ contract QuintTraceRandom1Test is QuintTrace {
     }
 }
 
-/// @notice `random_2` (31 steps, replayed to the end): scheduleBreak, feedback, pick, tick, seed, pay, post, transfer,
-///         approve, swap, list, buy, stake, unstake, equivocate.
+/// @notice `random_2` (31 steps, replayed to step 17): scheduleBreak, feedback, pick, tick, seed, pay, post, transfer,
+///         approve, swap, list, buy, stake, unstake, equivocate. It stops at the model's approve, which launches the
+///         coin; the contracts' confirm refuses an entry with no coin.
 contract QuintTraceRandom2Test is QuintTrace {
     function test_replay_random_2() public {
-        string[] memory d = new string[](2);
+        string[] memory d = new string[](3);
         d[0] = D_LATEST_PASSED;
         d[1] = D_PULL;
-        _check(QuintFixtures.random_2(), 31, "", d);
+        d[2] = D_NO_COIN;
+        _check(QuintFixtures.random_2(), 17, string.concat(D_NO_COIN, " at step 17"), d);
     }
 }
 

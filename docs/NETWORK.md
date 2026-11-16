@@ -453,7 +453,7 @@ it paid under, kept on disk with its proof (`listing::held_listing`), and announ
 owner serves kept routes (`serve_kept`). So a route stays findable while its contributor is offline. It is off by
 default: a provider record for a site says to anyone who asks that this node, and the identity behind it, uses that
 site. A seeker checks every listing itself, so a
-keeper can't change one or make one up, and the serving share pays it for the bodies it serves. It serves a listing only
+keeper can't change one or make one up. Serving earns it no share of the fee (`coin.split`). It serves a listing only
 while the body is on disk and the chain shows the listing standing, read at most once a minute (`KEPT_LISTINGS_FOR`), and
 stops when the route is delisted or let go. A light node serves none.
 
@@ -464,11 +464,9 @@ within the hour; a caller sent here meanwhile is refused, not served. The rules 
 [SHARING.md §3](SHARING.md#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body).
 
 **Holding** (`hold_routes`, off by default) is the serving role of spec §6: each minute the node finds other
-contributors' routes for the sites it already touches (its own routes, the hosts it walked, what it holds), records a
-hold on chain (`holdRoute`), and serves their signed listings beside its own, up to `storage_gb ÷ 64 KB` routes
-(`peers::hold_tick`, `max_held`). `held.json` follows the chain: a hold is kept on record until its release shows on
-chain, and the first tick after a start reconciles the two. Holding on chain isn't needed to be paid the serving share:
-a line pays the server it names.
+contributors' routes for the sites it already touches (its own routes, the hosts it walked, what it holds) and serves
+their signed listings beside its own, up to `storage_gb ÷ 64 KB` routes (`peers::hold_tick`, `max_held`). Holding writes
+nothing to the chain: `held.json` is the whole record. A serving node is paid no share of a fee (`coin.split`).
 
 **Light mode** (`network light`, Settings `light`, R7.18, R7.23) only asks. The node:
 

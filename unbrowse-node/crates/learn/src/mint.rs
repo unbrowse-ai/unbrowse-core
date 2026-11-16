@@ -567,10 +567,54 @@ impl BrowserMint {
                         body: r.get("postData").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
                         modules: Vec::new(),
                         values: Vec::new(),
+                        by: crate::rung::Rung::Page,
                     },
                 ))
             })
             .collect()
+    }
+
+    /// The answer the page itself got, in the node's browser, to one of its own calls: the last request the open page
+    /// made that `wanted` names (by method and address) and that the site answered 2xx, with the body the browser
+    /// holds for it. A site that refuses a copy of the page's request sent from anywhere else has still answered
+    /// the page, and that answer is the call's. None when the page made no such call, or its answer is not text.
+    pub fn answered_on_page(&self, wanted: &dyn Fn(&str, &str) -> bool) -> Option<crate::trace::Exchange> {
+        let ab = |args: &[&str]| -> Option<serde_json::Value> {
+            let mut cmd = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref()).ok()?;
+            cmd.args(args);
+            let out = bounded(cmd, CLI_WAIT)?;
+            serde_json::from_str(out.get(out.find('{')?..=out.rfind('}')?)?.trim()).ok()
+        };
+        let listed = ab(&["--json", "network", "requests"])?;
+        let made = listed.pointer("/data/requests")?.as_array()?;
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            let named: Vec<&serde_json::Value> = made.iter().filter(|r| r.get("method").and_then(|m| m.as_str()).zip(r.get("url").and_then(|u| u.as_str())).is_some_and(|(m, u)| wanted(m, u))).collect();
+            eprintln!("   [mint] the open page lists {} requests, {} of them the call asked for, with statuses {:?}", made.len(), named.len(), named.iter().map(|r| r.get("status").cloned().unwrap_or_default()).collect::<Vec<_>>());
+        }
+        let (id, entry) = made.iter().rev().find_map(|r| {
+            let (method, url, status) = (r.get("method")?.as_str()?, r.get("url")?.as_str()?, r.get("status")?.as_i64()?);
+            ((200..300).contains(&status) && wanted(method, url)).then(|| Some((r.get("requestId")?.as_str()?.to_string(), r.clone())))?
+        })?;
+        let detail = ab(&["--json", "network", "request", &id])?;
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [mint] its answer as the browser holds it: {}", detail.pointer("/data/responseBody").and_then(|b| b.as_str()).map_or("none".to_string(), |b| format!("{} characters", b.len())));
+        }
+        let body = detail.pointer("/data/responseBody")?.as_str()?.to_string();
+        if body.is_empty() || body.starts_with("[base64, ") {
+            return None;
+        }
+        Some(crate::trace::Exchange {
+            method: entry.get("method")?.as_str()?.to_string(),
+            url: entry.get("url")?.as_str()?.parse().ok()?,
+            request_headers: vec![],
+            request_body: None,
+            status: entry.get("status")?.as_i64()? as u16,
+            response_headers: vec![],
+            response_body: Some(body),
+            response_mime: entry.get("mimeType").and_then(|m| m.as_str()).unwrap_or("application/json").to_string(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        })
     }
 
     pub fn execute(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, MintError> {
@@ -1367,7 +1411,7 @@ impl BrowserMint {
         self.door_clearance_with(&page.url, &html, &bundle, &at, &fingerprint, &site, &seed, |req, until| {
             use crate::replay::Fetch;
             fetch.until(Some(until));
-            fetch.fetch(req).map_err(|e| e.to_string())
+            fetch.fetch_unredirected(req).map_err(|e| e.to_string())
         })
     }
 
@@ -1431,6 +1475,10 @@ pub(crate) fn earned_at_the_door(
     seed: &[agent_browser_core::session::SeedCookie],
     mut fetch: impl FnMut(&crate::replay::Request, std::time::Instant) -> Result<crate::trace::Exchange, String>,
 ) -> Option<(Vec<(String, String, Option<String>)>, std::collections::HashMap<String, agent_browser_core::session::CookieFacts>)> {
+    if !crate::sandbox::door_pass_enabled() {
+        eprintln!("   [door] {page_url}: its page's scripts are not run (UNBROWSE_DOOR_PASS=1 turns the door pass on)");
+        return None;
+    }
     // The seed's cookies that go with a request to `url`, as a browser sends them: its host, or a host its domain
     // reaches, on a path it covers.
     let goes = |c: &agent_browser_core::session::SeedCookie, url: &url::Url| {
@@ -1766,6 +1814,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
         let page = |url: &str, mime: &str, body: &str, kind: &str| crate::trace::Exchange {
             method: "GET".into(),
             url: url.parse().unwrap(),
@@ -1882,6 +1931,32 @@ mod tests {
             .door_clearance_with(&document.url, &html, &bundle, document.url.as_str(), &fingerprint, "shop.example.com", &[], &mut net);
         assert!(clearance.as_ref().is_none_or(|c| !c.cookies.contains_key("planted")), "another site's cookie is never the door's: {:?}", clearance.map(|c| c.cookies));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A door's page is a site's code, and nobody asked for it to run here: unless the owner turned the door pass on,
+    /// the page is not booted and nothing of it is sent. Turned on, the same page earns its cookie.
+    #[test]
+    fn a_doors_page_is_not_run_unless_the_door_pass_is_turned_on() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let url = url::Url::parse("https://shop.example/search").unwrap();
+        let html = "<html><body><script>document.cookie = 'pass=42; path=/'; fetch('/verify', { method: 'POST', body: '{}' });</script></body></html>";
+        let pass = |asked: &mut usize| {
+            earned_at_the_door(&url, html, &Vec::new(), url.as_str(), &serde_json::Value::Null, "shop.example", &[], |_, _| {
+                *asked += 1;
+                Err("not answered".to_string())
+            })
+        };
+        // What a node with no `UNBROWSE_DOOR_PASS` set decides.
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(crate::sandbox::door_pass_on(None)));
+        let mut asked = 0;
+        assert_eq!(pass(&mut asked), None, "the page ran with the door pass off");
+        assert_eq!(asked, 0, "the page's own call was sent with the door pass off");
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
+        let earned = pass(&mut asked).expect("turned on, the page earns its cookie");
+        assert!(earned.0.iter().any(|(k, v, _)| k == "pass" && v == "42"), "{earned:?}");
     }
 
     /// A response's `Set-Cookie` is a clearance by its name and value, with the domain it was set for; a cleared

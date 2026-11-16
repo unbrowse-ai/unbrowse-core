@@ -150,7 +150,7 @@ contract StackHardeningTest is StackBase {
         uint256 id = bounties.post(SITE, 1 ether, max, uint64(_now() + 1 days));
         _pay(E, poster, lister, 1);
         vm.prank(poster);
-        bounties.confirm(id, E, max);
+        bounties.confirm(id, E, max, type(uint256).max);
         assertEq(bounties.refundableOf(id), 0);
     }
 
@@ -175,7 +175,7 @@ contract StackHardeningTest is StackBase {
         _pay(E, poster, lister, 1);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NothingFills.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
     }
 
     // ─────────────────────────────────────────────────────────────── constructors: bounds and wiring

@@ -10,7 +10,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | build.oz-erc20 | Clone of OpenZeppelin ERC20, whole supply minted to curve, no admin | built | `RouteCoin` extends OZ `ERC20`, `initialize` mints once to the factory, no owner, burn, pause or hook |
 | build.clank | Curve math adapts Clank with CL-02 and CL-03 fixed, no owners | built | `CoinMath` calls vendored `lib/clank` `ClankCurveMath` (MIT), deadlines and minimum outputs in `RouteCoins.buy` and `sell`, no owner. Only the math is taken from Clank |
 | arc.unb | UNB reached through V4UnbPool adapter, coins price against UNB | built | `V4UnbPool.sol` over the v4 PoolManager, deployed by `chain/deploy.rs` when the network names a v4 pool. Curves price in UNB (`RouteCoins.UNB`) |
-| coin.launch | Atomic launch: clone, curve, opening buy by bounty or credited lister | built | `RouteCoins.launch` deploys, opens the curve and buys untaxed in one call, `_checkLauncher` allows only the contributor or `BOUNTIES` |
+| coin.launch | Atomic launch: clone, curve, opening buy by bounty or credited lister | differs | `RouteCoins.launch` deploys, opens the curve and buys untaxed in one call. `_checkLauncher` allows only the contributor: a bounty never launches a coin (PR #549 review item 2, contracts README departure 16) |
 | decide.dev-buy-default-on | Lister node launches with first buy of 1% wallet UNB by default | differs | `chain/coins.rs` `launch_listed`, `COIN_DEV_BUY_BPS = 100`. Launches once the entry is credited at its first paid claim, not at listing. The module comment still says OFF |
 | coin.snipe-tax | Buys within 5 minutes pay tax decaying from 50%, to burn buffer | differs | `CoinMath.snipeTaxBps`, launch exempt. The tax is burned at once as UNB in `RouteCoins._burnUnb`, not routed to the USDC burn buffer |
 | coin.curve | Constant-product curve, virtual 30M UNB, deadline, min out, 1% fee | built | `RouteCoins.buy` and `sell`, `VIRTUAL_UNB`, `TRADE_FEE_BPS = 100`. Fee accrues to `FEE_RECIPIENT` set at deploy (`COINS_FEE_RECIPIENT`), pulled by `withdrawFees` |
@@ -67,10 +67,10 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 
 | Rule | What it asks (under 15 words) | Status | Where |
 |---|---|---|---|
-| coin.bounty-launch | Lock UNB, sponsor's passed fetch confirms, 50% coins to lister | differs | `CoinBounties.post`, `confirm`, `_buy` with `LISTER_SHARE_BPS = 5000`. Coins are staked by `stakeFor` but not marked checked, so the lister's half earns only after its own check |
+| coin.bounty-launch | Lock UNB, sponsor's passed fetch confirms, 50% coins to lister | differs | `CoinBounties.post`, `confirm`, `_buy` with `LISTER_SHARE_BPS = 5000`. A bounty never launches a coin: `confirm` on an entry with no coin reverts `NoCoin` and leaves the bounty open, and reverts `Unsteady` while the coin's snipe tax is above zero. Coins are staked by `stakeFor` but not marked checked, so the lister's half earns only after its own check |
 | coin.bounty-confirm | Release by sponsor confirm or by organic use, no judges | differs | `CoinBounties.confirm` and `releaseByUse`. Use releases only after the deadline and only from an unconfirmed bounty, so the two paths exclude each other |
-| coin.bounty-by-use | Each counting line releases up to 5% of its USDC from bounty | differs | `onCountingLine`, `_settle`, `releaseByUse`. One reserve fixed after the deadline, split by entry use, released by a call at a steady price only. Excludes the contributor's party. Unfilled share stays the entry's in `shareLeftOf`, not the sponsor's. Only an entry that left the site or lost its contributor gives its share to the poster |
-| coin.bounty-limit | Sponsor sets max price, unfilled UNB stays with sponsor | differs | `CoinBounties._fill` and `_mostWithin`, fee and tax included, limit 0 buys at market. On confirm the unfilled rest is refundable. On release by use it stays the entry's (`shareLeftOf`) |
+| coin.bounty-by-use | Each counting line releases up to 5% of its USDC from bounty | differs | `onCountingLine`, `_settle`, `releaseByUse`. One reserve fixed after the deadline, split by entry use, released by a call at a steady price only. Excludes the contributor's party. Unfilled share stays the entry's in `shareLeftOf`, not the sponsor's. Only an entry that left the site, lost its contributor or had no coin when the bounty was settled (`coinAtSettle`) gives its share to the poster |
+| coin.bounty-limit | Sponsor sets max price, unfilled UNB stays with sponsor | differs | `CoinBounties._fill` and `_mostWithin`, fee and tax included, limit 0 buys at market. `confirm` also takes the poster's `maxCost` and reverts `CostAboveMax` above it; the node sends the quote kept from the owner's yes, never raised for a retry. On confirm the unfilled rest is refundable. On release by use it stays the entry's (`shareLeftOf`) |
 | coin.bounty-no-slicing | Release is one market buy up to limit, no twap slicing | partly | `confirm` makes one buy. `releaseByUse` buys once per call but a share's unfilled rest is bought by later calls |
 | R8.12 | Founder posts bounties as ordinary holder, no privileged path | n/a | Governance. `CoinBounties.post` is open to any wallet with no privileged path |
 
@@ -244,12 +244,12 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | 3. Discovery, calling and settlement claims | 17 | 4 | 6 | 3 | 1 | 0 | 0 | 31 |
 | 4. Fee splits, website escrow and free-failure bounds | 16 | 1 | 2 | 2 | 2 | 0 | 6 | 29 |
 | 5. Ranking, selection and diagnostic reports | 12 | 4 | 0 | 5 | 0 | 0 | 0 | 21 |
-| 6. Route coins, curves and pay-then-buy settlement | 17 | 0 | 5 | 0 | 0 | 0 | 0 | 22 |
+| 6. Route coins, curves and pay-then-buy settlement | 16 | 0 | 6 | 0 | 0 | 0 | 0 | 22 |
 | 7. Peer-to-peer serving, liveness and the hash table | 19 | 3 | 4 | 1 | 2 | 0 | 0 | 29 |
 | 8. Bounties as judge-free limit orders | 0 | 1 | 4 | 0 | 1 | 0 | 0 | 6 |
 | 9. Token supply, genesis allocation and burns | 4 | 0 | 0 | 2 | 6 | 2 | 0 | 14 |
 | 10. Constitutional commitments and voluntary upgrades | 7 | 1 | 0 | 1 | 3 | 1 | 0 | 13 |
 | 11. Staged launch, safety gates and handover | 0 | 0 | 0 | 0 | 13 | 0 | 0 | 13 |
-| Total | 135 | 28 | 30 | 18 | 35 | 4 | 6 | 256 |
+| Total | 134 | 28 | 31 | 18 | 35 | 4 | 6 | 256 |
 
 Annex A has 101 parameters: 58 match the code, 6 differ, 33 have nothing in code, and 4 were removed by `decide.failed-fetch-always-free`.

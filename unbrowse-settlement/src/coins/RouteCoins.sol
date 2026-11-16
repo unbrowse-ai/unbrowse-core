@@ -66,6 +66,7 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         uint64 launchedAt;
         uint64 observedAt;
         CoinState state;
+        uint64 number;
         CoinMarks.Marks marks;
     }
 
@@ -104,6 +105,8 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
     mapping(address coin => Curve) private _curves;
     mapping(bytes32 entryId => address coin) public coinOf;
     mapping(address recipient => uint256) public feesOf;
+    /// @notice How many coins have launched so far; each curve keeps its launch's number.
+    uint64 public launches;
 
     error ZeroAddress();
     error ZeroAmount();
@@ -195,6 +198,7 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         c.launchedAt = uint64(block.timestamp);
         c.observedAt = uint64(block.timestamp);
         c.state = CoinState.Trading;
+        c.number = ++launches;
         RouteCoin(coin).initialize(SUPPLY);
         emit Launched(entryId, coin, payer.buyer);
         coinsOut = _buy(coin, c, unbIn, minCoins, to, 0, payer, sig);
@@ -282,6 +286,11 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
     /// @inheritdoc IRouteCoins
     function entryOf(address coin) external view returns (bytes32) {
         return _curves[coin].state == CoinState.None ? bytes32(0) : RouteCoin(coin).entryId();
+    }
+
+    /// @inheritdoc IRouteCoins
+    function launchNumberOf(address coin) external view returns (uint64) {
+        return _curves[coin].number;
     }
 
     function stateOf(address coin) external view returns (CoinState) {
@@ -453,11 +462,13 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         }
     }
 
-    /// @dev `who` may launch `entryId`'s coin: its credited contributor, or the bounty contract, while it is live.
+    /// @dev `who` may launch `entryId`'s coin: its credited contributor, while it is live.
     function _checkLauncher(bytes32 entryId, address who) private view {
         (address contributor,,, bool live) = SETTLEMENT.entry(entryId);
         if (contributor == address(0) || !live) revert NotLive(entryId);
-        if (who != contributor && who != BOUNTIES) revert NotLauncher();
+        // Only the contributor, paying itself or by its Permit2 signature: a bounty never launches a coin (PR #549 review
+        // item 2).
+        if (who != contributor) revert NotLauncher();
     }
 
     function _checkDeadline(uint256 deadline) private view {

@@ -14,7 +14,7 @@ the summary by chapter; the parts check every rule against the code path that do
 | [Part 1](spec-status/part-1.md) | Chapters 0 to 5: conventions, accounts and identity, routes and listings, calling and claims, fees and escrow, ranking |
 | [Part 2](spec-status/part-2.md) | Chapters 6 to 11: route coins, serving, bounties, supply, the constitution, launch. Then Annex A's parameters and the counts |
 
-Of the 256 rules, 135 are built, 28 partly, 30 differ, 18 are not built, 35 are not this repository's to build
+Of the 256 rules, 134 are built, 28 partly, 31 differ, 18 are not built, 35 are not this repository's to build
 (launch, governance, definitions), 4 could not be settled from the code and 6 were removed by the owner's decision that
 a failed fetch is always free (`decide.failed-fetch-always-free`, 12 November 2026). Of Annex A's 101 parameters, 58
 match the code, 6 differ, 33 have nothing in the code yet and 4 were removed by that decision. The spec
@@ -31,6 +31,9 @@ text in `papers/` carries that decision (§4.4). The gaps that matter most:
   `decide.optout-client-side`): a client rule, read by each node; the learner's walks don't check it yet.
 - **Bounties release by use once, after the deadline**, at a steady price, and what a limit doesn't fill stays the
   entry's; the spec releases a slice per line and returns the rest to the sponsor (`coin.bounty-by-use`).
+- **A bounty never launches a coin** (`coin.launch`, `coin.bounty-launch`; PR #549 review item 2): only the credited
+  lister launches. `confirm` on an entry with no coin reverts `NoCoin`, and a release by use gives the share of an entry
+  that had no coin at settle to the poster. The spec still lets a bounty launch; the papers have not been changed yet.
 - **Coins a bounty buys for a lister are staked but not checked** (`coin.bounty-launch`), so they earn only after the
   lister's own counting call.
 - **No rewards reserve contract** (R9.14, R9.15): the root poster pays its own gas.

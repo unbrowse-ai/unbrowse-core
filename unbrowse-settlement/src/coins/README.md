@@ -96,11 +96,11 @@ rises without bound towards it, every buy takes all the UNB it offers, and there
 
 | Function | Who | What |
 |---|---|---|
-| `launch(bytes32 entryId, uint256 unbIn, uint256 minCoins, uint256 deadline, address to) → (coin, coinsOut)` | the live entry's credited contributor, or `BOUNTIES` | `coin.launch`: deploys the coin at `predict(entryId)`, mints the supply to the curve, and makes the first buy for `to`, free of the snipe tax. A launch that buys nothing reverts: no coin without a buy. |
+| `launch(bytes32 entryId, uint256 unbIn, uint256 minCoins, uint256 deadline, address to) → (coin, coinsOut)` | the live entry's credited contributor only (a bounty never launches a coin) | `coin.launch`: deploys the coin at `predict(entryId)`, mints the supply to the curve, and makes the first buy for `to`, free of the snipe tax. A launch that buys nothing reverts: no coin without a buy. |
 | `buy(address coin, uint256 unbIn, uint256 minCoins, uint256 deadline, address to) → coinsOut` | anyone, with its own UNB | a curve buy of all of `unbIn`, paying the 1% fee (to `FEE_RECIPIENT`) and within the snipe window the snipe tax (burned) |
 | `sell(address coin, uint256 coinsIn, uint256 minUnbOut, uint256 deadline, address to) → unbOut` | anyone, with its own coins | a curve sale after the fee, never more than the curve's real UNB |
 | `withdrawFees() → amount` | anyone, for itself | pays the caller the trade fees accrued to it (pull) |
-| `predict(entryId)`, `coinOf(entryId)`, `entryOf(coin)`, `stateOf(coin)`, `curveOf(coin)` | anyone | where a coin is or will be; its entry, state, launch time and real reserves |
+| `predict(entryId)`, `coinOf(entryId)`, `entryOf(coin)`, `stateOf(coin)`, `curveOf(coin)`, `launches()`, `launchNumberOf(coin)` | anyone | where a coin is or will be; its entry, state, launch time and real reserves; how many coins have launched, and a coin's place among them (what a bounty's settle is judged against) |
 | `quoteBuy(coin, unbIn)`, `quoteUnbForCoins(coin, coinsOut)`, `quoteSell(coin, coinsIn)` | anyone | what a trade would do now; `quoteUnbForCoins` is the least UNB that buys at least `coinsOut` (`type(uint256).max` for the curve's last coin or more). Amounts above 2^128 quote zero. |
 | `snipeTaxBps(coin)`, `priceOf(coin)`, `observe(coin)`, `lastTradeAt(coin)`, `settledPriceOf(coin)`, `feesOf(recipient)` | anyone | the tax now; the price; `rank.score`'s time-weighted price record: ∫ price dt in seconds since launch, each price weighed from the first trade at a later timestamp; when the record last moved; the price at the end of the block two before this one, which no trade in this block or the last can move (`CoinMarks`, the fetch's settled price); fees accrued |
 
@@ -188,12 +188,12 @@ park, so a fetch never pays the snipe tax. Events: `LinePaid`, `BuyParked`, `Buy
 | Function | Who | What |
 |---|---|---|
 | `post(bytes32 site, uint256 amount, uint256 limitPrice, uint64 deadline) → id` | anyone, its own UNB | `coin.bounty-launch`, `coin.bounty-limit`: a limit per coin (fees and tax included; zero for market) |
-| `confirm(uint256 id, bytes32 entryId, uint256 deadline)` | the poster, before the bounty's deadline | `coin.bounty-confirm`: once its own counting line on the live entry was claimed after the post (ordered within the second), buys at once (`coin.bounty-no-slicing`): launches the coin with the bounty as its untaxed first buy, or buys on the curve the most coins whose average is within the limit. `LISTER_SHARE_BPS` of the coins to the contributor, the rest to the poster, both through `stakeFor`. A confirmation that would buy nothing reverts and leaves the bounty open. |
+| `confirm(uint256 id, bytes32 entryId, uint256 deadline, uint256 maxCost)` | the poster, before the bounty's deadline | `coin.bounty-confirm`: once its own counting line on the live entry was claimed after the post (ordered within the second), buys at once (`coin.bounty-no-slicing`) on the curve of the entry's coin the most coins whose average is within the limit. It never launches a coin: an entry with no coin yet reverts `NoCoin`, moves nothing and leaves the bounty open. Inside the coin's snipe window it reverts `Unsteady` the same way, so a launch sent just ahead of a confirmation can't burn the bounty as snipe tax. `LISTER_SHARE_BPS` of the coins to the contributor, the rest to the poster, both through `stakeFor`. A confirmation that would buy nothing reverts and leaves the bounty open, and so does one whose average price per coin, fees and tax included, is above `maxCost` (`CostAboveMax`): the most the poster sends it to pay, so a price pushed ahead of it in its block can't fill it (red L-2). The node sends the curve's quote with its trade slippage, read when the owner allowed the confirmation and never raised for a retry, so a push made a block or more before its pass can't fill it either (red L-4); with no cap kept from the owner's yes, because the coin wasn't trading then, the node doesn't confirm on its own. |
 | `onCountingLine(bytes32 entryId, address payer, uint256 usdc)` | `SETTLEMENT` | `coin.bounty-by-use`: counts the line's USDC per (site, entry) and per site while a bounty for the site is open, unless the payer is the contributor's own party (one function, `_countsForUse`) |
 | `settle(uint256 id)` | anyone, after the deadline | fixes the release by use: at most `USE_CAP_BPS` of the USDC the site's counting lines paid while it was open, in UNB at the lower of the pool's steady quote and its mean (`IUnbPoolMean`), never more than the bounty; the rest becomes the poster's. A pool pushed against UNB buyers, or with no mean yet, defers it (`Unsteady`) Each pool quote gets `QUOTE_GAS` or the call reverts `LowGas`; a pool that can't answer one leaves the cap valued at its mean |
-| `releaseByUse(uint256 id, bytes32 entryId) → coins` | anyone, after `settle`, at any later time | the entry's share, in proportion to the USDC its lines paid on the bounty's site (shares add up exactly to the reserve). It buys only at a steady price (`CoinFetch.steadyPrice`: within the drift of the coin's mean over the window and of its settled price), else `Unsteady`, to be sent again later; a coin with no mean yet waits, so no release runs in a snipe window. What the limit doesn't fill stays the entry's (`shareLeftOf`) for a later call, and a call that fills nothing reverts `NothingFills`. A share is the poster's only when its entry left the site, lost its contributor or can no longer launch (audit round 3) |
+| `releaseByUse(uint256 id, bytes32 entryId) → coins` | anyone, after `settle`, at any later time | the entry's share, in proportion to the USDC its lines paid on the bounty's site (shares add up exactly to the reserve). It buys only at a steady price (`CoinFetch.steadyPrice`: within the drift of the coin's mean over the window and of its settled price), else `Unsteady`, to be sent again later; a coin with no mean yet waits, so no release runs in a snipe window. What the limit doesn't fill stays the entry's (`shareLeftOf`) for a later call, and a call that fills nothing reverts `NothingFills`. A share is the poster's only when its entry left the site, lost its contributor (audit round 3) or had no coin when the bounty was settled, even if its coin launched since (`coinAtSettle`, by `RouteCoins.launchNumberOf` against the launches counted at settle, so a launch in the settle's own block counts as it was ordered): a release never launches one. A lister has to launch by the bounty's deadline to get the share. |
 | `refund(uint256 id) → amount` | the poster | takes back what is its own (settling first if due); never a share use earned |
-| `bountyOf`, `refundableOf`, `bountyCount`, `useOf`, `openUntil`, `lastCounted`, `releasedFor` | anyone | |
+| `bountyOf`, `refundableOf`, `bountyCount`, `useOf`, `openUntil`, `lastCounted`, `releasedFor`, `coinAtSettle` | anyone | |
 
 Use is counted in OpenZeppelin `Checkpoints`, keyed by a line's place in time: its second, then how many bounties were
 posted earlier in that second, so a line claimed before a post in the same second is before it. A line costs the same
@@ -317,7 +317,8 @@ hostile fee recipients (`test_a_refusing_fee_recipient_blocks_no_trade`,
 4. **The price record is on chain**: one running sum per coin, no ring, and the price that held before each of the last
    two blocks that traded (`CoinMarks`), from which `settledPriceOf` reads the price at the end of the block two
    before this one.
-5. **A launch needs a live entry for the bounty contract too.**
+5. *Retired:* a bounty never launches a coin (departure 16), and the bounty contract has no launch right
+   (`_checkLauncher`).
 6. **The fetch's buy has a drift bound the model doesn't** (audit round 2 H-2): within 1%, up or down, of both its
    15-minute mean and its settled price (the end of the block two before this one); a third party completes a parked
    buy only at a price no higher than the settled one. A coin younger than the window parks its fetches, so a fetch
@@ -342,10 +343,19 @@ hostile fee recipients (`test_a_refusing_fee_recipient_blocks_no_trade`,
     again later when the price isn't. The model has no price window for a release: it buys at the price of the moment.
     Replay: `D_RELEASE_WAITS`. The other half of that fix is no longer a departure: what a release doesn't fill at the
     bounty's limit stays the entry's on both sides (audit round 3 H-2). The model keeps it in the bounty (`kept`) and a
-    later `settle` fills it, as a later `releaseByUse` does here; the `limit_not_filled` trace replays that to its end.
+    later `settle` fills it, as a later `releaseByUse` does here; the `limit_not_filled` trace replayed that to its end
+    until departure 16, and now stops at its approve.
 14. **A line its contributor's own party paid counts for nothing** (Settlement's counting rule, R6.38): it checks nobody,
     moves no flag, adds no bounty use and opens no credit window. The model's `payLines` counts a line whenever its
     server isn't its payer.
+16. **A bounty never launches a coin** (PR #549 review item 2: Lewis for `confirm`, Amit on 14 Nov for release by use).
+    `confirm` on an entry with no coin reverts `NoCoin` and leaves the bounty open; a release by use gives the share
+    of an entry that had no coin when the bounty was settled to the poster, as refundable. A lister has to launch by the bounty's deadline to get the share. So only the contributor takes its coin's untaxed first buy and, until
+    it launches, the route share in USDC (`coin.split`). The spec's `coin.bounty-launch` and the model's `approve` and
+    `settle` launch it. Replay: `D_NO_COIN`.
+17. **A confirmation waits out its coin's snipe window** (Amit, 14 Nov): `confirm` reverts `Unsteady` while the coin's
+    snipe tax is above zero, so a launch sent just ahead of a confirmation can't burn the bounty as tax. The model's
+    `approve` buys inside the window. Replay: `D_CONFIRM_SNIPE`.
 
 ## Open points
 

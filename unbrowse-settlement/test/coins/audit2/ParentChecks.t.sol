@@ -44,11 +44,11 @@ contract ParentChecksTest is StackBase {
         assertEq(bounties.bountyOf(id).postedAt, _now());
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NotUsedByPoster.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
 
         _pay(E, poster, lister, 1); // after the post, in the same second
         vm.prank(poster);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         assertTrue(bounties.bountyOf(id).confirmed);
     }
 
