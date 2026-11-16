@@ -443,7 +443,7 @@ unbrowse-node chain arc-testnet       # or run the next line with UNBROWSE_CHAIN
 unbrowse-node chain deploy --pool 1000 1000
 ```
 
-The deployer needs the gas (0.80 USDC at 25 gwei) plus the pool's USDC seed. The test UNB is minted for the seed, and
+The deployer needs the gas (0.80 USDC at 25 gwei; 0.62 USDC measured on 16 November 2026) plus the pool's USDC seed. The test UNB is minted for the seed, and
 the deployer owns its faucet.
 
 ### Arc mainnet
@@ -469,9 +469,21 @@ export UNBROWSE_ARC_MAINNET_V4_FEE=0x800000          # the key's fee: 0x800000 w
 export UNBROWSE_ARC_MAINNET_V4_TICK_SPACING=<the key's tick spacing>
 export UNBROWSE_ARC_MAINNET_V4_BUY_FEE_BPS=<what the hook takes of a buy's USDC, rounded up, in basis points>
 export UNBROWSE_ARC_MAINNET_V4_LP_FEE=<the LP fee a buy swaps at, in pips>
+export UNBROWSE_ARC_MAINNET_FEE_RECIPIENT=<who the curves' 1% trade fee goes to, fixed for good>
 unbrowse-node chain arc-mainnet
 unbrowse-node chain deploy
 ```
+
+UNB's pool on 16 November 2026, read from its hook (`0x05e8…20CC`) and proven by buys on a fork: the hook takes
+`totalFeeBps` 500 of a buy's USDC (its 400 `buyTaxBps` plus its 100 `BASE_FEE_BPS`) and the swap runs at no LP fee, so
+`_V4_BUY_FEE_BPS=500` and `_V4_LP_FEE=0`, with `_V4_FEE=0x800000` and `_V4_TICK_SPACING=200`. Read 400 and 1%, the
+adapter quotes more than a buy pays and every swap reverts `BelowMinimum`; 0 and 5% pays the same on a 1 USDC buy but
+fails six of the adapter's fork tests (the hook's share, and quotes across ticks). The fee recipient the owner chose is UNB's payout wallet. `arc-mainnet.json`'s
+`epoch_blocks` is 170,361, measured over the week to 16 November 2026. The default RPC once refused one deploy step
+on testnet ("method not supported"): a deploy that stops keeps its progress (`<net>.deploying.json`), and running it
+again with `UNBROWSE_RPC` naming another RPC (`https://rpc.testnet.arc.network` on testnet) picks up where it
+stopped. A deploy refuses while anything answers on the node's API port; a deploy from a second home beside a running
+node names another port with `UNBROWSE_PORT`.
 
 The adapter's quotes step v4's swap math over the pool's ticks as a view, and are checked to the unit against real
 buys on a fork of Arc mainnet (`V4UnbPool.t.sol`, and `a_mainnet_deploy_builds_settlement_on_unbs_v4_pool`, both

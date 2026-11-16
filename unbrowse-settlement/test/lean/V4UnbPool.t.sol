@@ -258,8 +258,15 @@ contract V4UnbPoolForkTest is V4Fork {
     }
 
     /// The UNB a USDC amount buys at the pool's window mean, with no fee and no impact (what the route-coin bounties
-    /// value their use cap at): at least what a swap pays, and linear in the amount.
-    function test_theMeanQuoteIsTheWindowsRateWithNoFeeOrImpact() public view {
+    /// value their use cap at): at least what a swap pays, and linear in the amount. A fresh adapter has no mean until a
+    /// window of samples has passed since it was made (`meanPrice`), so on a fork the window is sampled first, as nodes
+    /// poke it (`sampleDue`); on mainnet bounties' release by use reads zero for the first window after the deploy.
+    function test_theMeanQuoteIsTheWindowsRateWithNoFeeOrImpact() public {
+        assertEq(adapter.meanQuoteUnbOut(1_000e6), 0, "no mean before a window has passed");
+        for (uint256 i; i <= adapter.WINDOW_BLOCKS() / adapter.SAMPLE_BLOCKS(); ++i) {
+            vm.roll(block.number + adapter.SAMPLE_BLOCKS());
+            adapter.poke();
+        }
         uint256 q = adapter.meanQuoteUnbOut(1_000e6);
         assertGt(q, 0, "a fork's pool has a mean");
         assertGe(q, adapter.quoteUnbOut(1_000e6) * 99 / 100, "no fee or impact taken off");
