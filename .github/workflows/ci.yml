@@ -258,6 +258,11 @@ jobs:
       # program with its own token, and is removed (scripts/agent-user-e2e.sh).
       - name: Agents' OS user, end to end
         run: cargo build --locked -p unbrowse-node-app --bin unbrowse-node && sh scripts/agent-user-e2e.sh target/debug/unbrowse-node
+      # `unb connect` on a machine the hosted Unbrowse set up, for real: a fresh node leaves the v1 key's
+      # ~/.unbrowse/config.json byte-identical, and connect shows, checks against the node, replaces and undoes, with no
+      # token on a command line (scripts/connect-e2e.sh).
+      - name: Connect, end to end
+        run: cargo build --locked -p unbrowse-node-app --bins && sh scripts/connect-e2e.sh target/debug/unbrowse-node target/debug/unb
 
   # The node, the browser and the window build on Linux and Windows as they are released there, and the node finds
   # the machine's browsers the way that system keeps them.
