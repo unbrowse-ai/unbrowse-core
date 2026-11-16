@@ -142,7 +142,9 @@ impl RouteClient {
     pub fn with_body(mut self, stored: unbrowse_route::Route) -> Self {
         let laid = crate::body::overlay(&self.graph, Some(&stored));
         let body = laid.body;
-        let unrun = if laid.laid.is_empty() {
+        // The site's own code unpacks the reply: the body holds the decoder a graph cannot, so it runs even when its
+        // request holes are all the graph can say (`body::overlay` carried the decoder onto it).
+        let unrun = if laid.laid.is_empty() && body.answer.decode.is_none() {
             Some("nothing is left of it that the graph cannot say".to_string())
         } else {
             body.refused().or_else(|| (body.steps.last().map(|s| s.id.as_str()) != Some(body.answer.step.as_str())).then(|| format!("its answer {} is not its last step", body.answer.step)))
@@ -998,6 +1000,8 @@ impl RouteClient {
             Err(e) => return (Err(e), ledger),
         };
         self.made.answered(run.rungs.clone());
+        // A reply the site's own code unpacks was turned into its answer by the replay (`replay::run`), which counts the
+        // decoder's rung on the answer's step: the target here is already what the page read.
         let body = run.target.response_body.as_deref().unwrap_or_default();
         let content_type = run.target.response_header("content-type").unwrap_or(&run.target.response_mime).to_string();
         // The route's target is the site's page, or a piece of one (its results are rendered into the HTML): answer
@@ -1527,6 +1531,14 @@ impl Fetch for Runner {
         self.jar.get(name).cloned()
     }
 
+    fn stored(&self, area: unbrowse_route::expr::Area, key: &str) -> Option<String> {
+        let kept = match area {
+            unbrowse_route::expr::Area::Local => &self.storage.local,
+            unbrowse_route::expr::Area::Session => &self.storage.session,
+        };
+        kept.get(key).cloned()
+    }
+
     /// A cookie from the jar goes to the jar's own host, and down its site wherever the cookie's recorded `Domain`
     /// reaches, as [`Runner::with_session_cookies`] sends them: a step that names the clearance finds it on the
     /// subdomain it sits on, so it never has to be walked. A step to any other host — another site, or a host
@@ -1731,16 +1743,30 @@ pub fn jar_name(graph: &Graph) -> Option<String> {
 /// tokens it keeps beside them. One reading of the session store for both.
 pub fn as_its_client(graph: &Graph, store: &std::path::Path, egress: crate::egress::Egress, walked: Option<&str>) -> Result<(crate::http::ChromeFetch, HashMap<String, String>), ReplayError> {
     let host = jar_name(graph);
-    let proxy = host.as_deref().and_then(crate::proxy::pinned).and(crate::proxy::local_url());
-    let fingerprint: serde_json::Value = host.as_deref().and_then(|h| unbrowse_files::JAR.read_at(&fingerprint_path(store, h)).ok().flatten()).unwrap_or(serde_json::Value::Null);
-    let jar: HashMap<String, String> = host.as_deref().and_then(|h| unbrowse_files::JAR.read_at(&store.join(format!("{h}.json"))).ok().flatten()).unwrap_or_default();
+    let transport = presenting(host.as_deref(), store, egress, walked)?;
+    let mut jar: HashMap<String, String> = host.as_deref().and_then(|h| unbrowse_files::JAR.read_at(&store.join(format!("{h}.json"))).ok().flatten()).unwrap_or_default();
+    // What the page kept in its storage is the session's too: the lab's caller reads it from the same map, each value
+    // under its store's name for it (`Area::held_as`), which no cookie's or header's name can be.
+    let storage: crate::sandbox::Storage = host.as_deref().and_then(|h| unbrowse_files::JAR.read_at(&storage_path(store, h)).ok().flatten()).unwrap_or_default();
+    jar.extend(storage.local.into_iter().map(|(k, v)| (unbrowse_route::expr::Area::Local.held_as(&k), v)));
+    jar.extend(storage.session.into_iter().map(|(k, v)| (unbrowse_route::expr::Area::Session.held_as(&k), v)));
+    Ok((transport, jar))
+}
+
+/// The transport a request to `host` goes out over, built as a route's own client builds it: Chrome-shaped, held to
+/// `egress` and to the node's local proxy where `host` is pinned to it, presenting the browser the session store's
+/// fingerprint sample names, or `walked` (the walk's own user agent) where the store keeps no sample that names one.
+/// A request the node makes of a site a walk has seen (a probe of the site's own pages, a check of a route) asks
+/// with the browser that walk presented, never with the transport's default, which matches it only by chance.
+pub fn presenting(host: Option<&str>, store: &std::path::Path, egress: crate::egress::Egress, walked: Option<&str>) -> Result<crate::http::ChromeFetch, ReplayError> {
+    let proxy = host.and_then(crate::proxy::pinned).and(crate::proxy::local_url());
+    let fingerprint: serde_json::Value = host.and_then(|h| unbrowse_files::JAR.read_at(&fingerprint_path(store, h)).ok().flatten()).unwrap_or(serde_json::Value::Null);
     let named = fingerprint.get("ua").and_then(|u| u.as_str()).is_some_and(|u| !u.trim().is_empty());
     let transport = crate::http::ChromeFetch::held_to_proxy(egress, proxy.as_deref())?;
-    let transport = match walked.filter(|_| !named) {
+    Ok(match walked.filter(|_| !named) {
         Some(agent) => transport.as_sampled(&fingerprint).with_identity(agent),
         None => transport.as_sampled(&fingerprint),
-    };
-    Ok((transport, jar))
+    })
 }
 
 /// The origin (scheme, host and port) of a URL or a step's URL template, as text.

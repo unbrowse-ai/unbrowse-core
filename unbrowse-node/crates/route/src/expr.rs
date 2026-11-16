@@ -105,6 +105,107 @@ pub enum Expr {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<serde_json::Value>,
     },
+
+    // Operations added after the first list. An older node does not read a body that holds one, and the route stands
+    // as its graph there (`store::Route::body`).
+    /// The value read as a date, a time or a number written one way (`read`), and written another (`write`): the
+    /// caller's value in the site's format (`format`). A value that does not read so stops the call: the site would
+    /// be sent another date than the caller's.
+    Format { of: Box<Expr>, read: crate::format::Pattern, write: crate::format::Pattern },
+    /// A place in the record of a table the site's own script ships that fits, as [`Expr::Pick`] takes an item of a
+    /// reply's list: the caller says a city, and the request sends its code. `rows` is the table as the script holds
+    /// it, kept as fixed data (the site ships it to everyone, as a digest's constant), and the script's hash is on the
+    /// step's test, so a deploy that changes it is seen. The first record that fits, in the table's order; none that
+    /// fits stops the call, as a word the site does not list.
+    Lookup { rows: Vec<serde_json::Value>, fits: Fits, take: String },
+    /// A program of the site's own whose reads of the page's world are holes of their own: each thing it read when it
+    /// ran in the page (a cookie, a stored key, the browser's name) is made by its own expression at call time from a
+    /// source the node holds, and handed to the program as the page would have had it. So the program reads what the
+    /// node's session holds, and a read the node cannot answer is known before the program runs. Private, as
+    /// [`Expr::Program`] is.
+    ProgramReading {
+        source: String,
+        reads: Vec<Feed>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<serde_json::Value>,
+    },
+
+    // Searches.
+    /// A value the page searched for rather than made (a proof of work): the least count from zero, in decimal, such
+    /// that the `algo` digest of `before`, the count and `after` starts with `zeros` zero hexadecimal digits. Any such
+    /// count is one the condition accepts, so the evaluator finds its own; the work is bounded ([`most_tries`]), and a
+    /// search past the bound needs the page's own code (rung 2).
+    Solve {
+        algo: Algo,
+        before: Box<Expr>,
+        #[serde(default = "nothing_text", skip_serializing_if = "is_nothing_text")]
+        after: Box<Expr>,
+        zeros: u32,
+    },
+}
+
+fn nothing_text() -> Box<Expr> {
+    Box::new(Expr::text(""))
+}
+
+fn is_nothing_text(e: &Expr) -> bool {
+    matches!(e, Expr::Text { is } if is.is_empty())
+}
+
+/// The most zeros a search is held to: past six hexadecimal digits the work is more than a call waits for.
+pub const MOST_ZEROS: u32 = 6;
+
+/// How many counts a search for `zeros` leading zeros tries before it stops: 64 times the number it takes on average,
+/// so a search fails by chance once in e^64.
+pub fn most_tries(zeros: u32) -> u64 {
+    16u64.saturating_pow(zeros.min(MOST_ZEROS)).saturating_mul(64)
+}
+
+/// How many zero hexadecimal digits `digest` opens with.
+pub fn leading_zeros(digest: &str) -> u32 {
+    digest.chars().take_while(|c| *c == '0').count() as u32
+}
+
+/// The least count from zero whose digest, between `before` and `after`, opens with `zeros` zeros, within
+/// [`most_tries`]. None past the bound, or for more zeros than [`MOST_ZEROS`].
+pub fn solve(algo: Algo, before: &str, after: &str, zeros: u32) -> Option<u64> {
+    if zeros > MOST_ZEROS {
+        return None;
+    }
+    (0..most_tries(zeros)).find(|n| leading_zeros(&algo.hash(&format!("{before}{n}{after}"))) >= zeros)
+}
+
+/// One read a program makes of the page's world, and the expression that answers it at call time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Feed {
+    pub read: Reach,
+    pub from: Expr,
+}
+
+/// What of the page's world a program reads. The list is closed: a read the evaluator does not know refuses the body.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "of", content = "key", rename_all = "snake_case")]
+pub enum Reach {
+    /// A cookie of the page's, by name, as `document.cookie` lists it.
+    Cookie(String),
+    /// A key of the page's local storage.
+    Local(String),
+    /// A key of the page's session storage.
+    Session(String),
+    /// A property of the browser's `navigator`, by name.
+    Navigator(String),
+}
+
+impl std::fmt::Display for Reach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Reach::Cookie(name) => write!(f, "the cookie {name}"),
+            Reach::Local(key) => write!(f, "localStorage {key}"),
+            Reach::Session(key) => write!(f, "sessionStorage {key}"),
+            Reach::Navigator(name) => write!(f, "navigator.{name}"),
+        }
+    }
 }
 
 /// What an item of a list must hold to be picked. The list is closed: a condition this evaluator does not know
@@ -156,6 +257,18 @@ fn text_of(v: &serde_json::Value) -> Option<String> {
 pub enum Area {
     Local,
     Session,
+}
+
+impl Area {
+    /// The name a session's map of held values keeps `key` of this store under, beside the cookies and the headers
+    /// the session keeps by their own names: `localStorage:<key>` or `sessionStorage:<key>`. A cookie's name and a
+    /// header's name are tokens, which hold no `:`, so no cookie or header is ever read for a stored value.
+    pub fn held_as(self, key: &str) -> String {
+        match self {
+            Area::Local => format!("localStorage:{key}"),
+            Area::Session => format!("sessionStorage:{key}"),
+        }
+    }
 }
 
 /// Where in a reply a value is found.
@@ -433,6 +546,11 @@ pub trait World {
     fn program(&mut self, _source: &str, _sent: &Built) -> Option<String> {
         None
     }
+    /// The value a program makes for the request as it stands, given what each of its reads came to (None: the page
+    /// would have found nothing there). None from a world that runs no programs.
+    fn program_reading(&mut self, _source: &str, _sent: &Built, _fed: &[(Reach, Option<String>)]) -> Option<String> {
+        None
+    }
 }
 
 /// What an expression came to.
@@ -475,6 +593,10 @@ pub enum Why {
     OtherOrigin { own: String, to: String },
     /// A value the request holds in a list could not be made: a list with a gap is another request.
     Gap,
+    /// The value does not read as the date, the time or the number its way reads.
+    Unread(String),
+    /// No record of the table the site ships fits the value.
+    NotListed(String),
 }
 
 /// A hole that could not be filled, and why.
@@ -504,6 +626,8 @@ impl std::fmt::Display for Stuck {
             Why::BadUrl(why) => write!(f, "the address does not read: {why}"),
             Why::OtherOrigin { own, to } => write!(f, "an earlier reply handed {own} over to {to}, another origin: the node does not send it there"),
             Why::Gap => write!(f, "a value in a list could not be made, and a list with a gap is another request"),
+            Why::NotListed(value) => write!(f, "the site's own table lists nothing that fits {value:?}"),
+            Why::Unread(value) => write!(f, "{value:?} does not read as the date, the time or the number the way reads"),
         }
     }
 }
@@ -521,6 +645,23 @@ pub struct Cx<'a> {
 
 impl Expr {
     /// A fixed text.
+    /// The least rung a value made this way is counted at (`learn.rung`), whatever rung its way was written with:
+    /// the site's format of the caller's value is the walk's (0); a table the site ships and a count it searched for
+    /// are standard operations (1); a program of the site's own, fed or not, runs in the sandbox (2). The filler
+    /// counts each place at its way's rung or this, whichever is higher (`Built::rung`), so the one counter of rungs
+    /// says what a new operation cost however the learner wrote its way.
+    pub fn least_rung(&self) -> u8 {
+        self.all()
+            .into_iter()
+            .map(|e| match e {
+                Expr::Lookup { .. } | Expr::Solve { .. } => 1,
+                Expr::Program { .. } | Expr::ProgramReading { .. } => 2,
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn text(is: impl Into<String>) -> Expr {
         Expr::Text { is: is.into() }
     }
@@ -545,18 +686,24 @@ impl Expr {
         out.push(self);
         match self {
             Expr::Join { parts, .. } => parts.iter().for_each(|p| p.gather(into_digests, out)),
-            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } => of.gather(into_digests, out),
+            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Format { of, .. } => of.gather(into_digests, out),
             Expr::Swap { within, now, .. } => {
                 within.gather(into_digests, out);
                 now.gather(into_digests, out);
             }
             Expr::Hash { of, .. } if into_digests => of.gather(into_digests, out),
             // What an item is held to is no part of what is sent.
-            Expr::Pick { fits, .. } if into_digests => fits.is().gather(into_digests, out),
+            Expr::Pick { fits, .. } | Expr::Lookup { fits, .. } if into_digests => fits.is().gather(into_digests, out),
             Expr::Hmac { key, of, .. } if into_digests => {
                 key.gather(into_digests, out);
                 of.gather(into_digests, out);
             }
+            Expr::Solve { before, after, .. } if into_digests => {
+                before.gather(into_digests, out);
+                after.gather(into_digests, out);
+            }
+            // What a program reads is handed to it, not sent.
+            Expr::ProgramReading { reads, .. } if into_digests => reads.iter().for_each(|f| f.from.gather(into_digests, out)),
             _ => {}
         }
     }
@@ -578,8 +725,9 @@ impl Expr {
                     Fits::Equals { is, .. } | Fits::Holds { is, .. } => is.rename_steps(rename),
                 }
             }
+            Expr::Lookup { fits: Fits::Equals { is, .. } | Fits::Holds { is, .. }, .. } => is.rename_steps(rename),
             Expr::Join { parts, .. } => parts.iter_mut().for_each(|p| p.rename_steps(rename)),
-            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } => of.rename_steps(rename),
+            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } | Expr::Format { of, .. } => of.rename_steps(rename),
             Expr::Swap { within, now, .. } => {
                 within.rename_steps(rename);
                 now.rename_steps(rename);
@@ -587,6 +735,11 @@ impl Expr {
             Expr::Hmac { key, of, .. } => {
                 key.rename_steps(rename);
                 of.rename_steps(rename);
+            }
+            Expr::ProgramReading { reads, .. } => reads.iter_mut().for_each(|f| f.from.rename_steps(rename)),
+            Expr::Solve { before, after, .. } => {
+                before.rename_steps(rename);
+                after.rename_steps(rename);
             }
             _ => {}
         }
@@ -617,12 +770,12 @@ impl Expr {
 
     /// Whether the expression reads the request it is part of, so it can only be worked out once the rest is built.
     pub fn reads_the_request(&self) -> bool {
-        self.all().into_iter().any(|e| matches!(e, Expr::Sent { .. } | Expr::Program { .. }))
+        self.all().into_iter().any(|e| matches!(e, Expr::Sent { .. } | Expr::Program { .. } | Expr::ProgramReading { .. }))
     }
 
     /// Whether the expression holds a program.
     pub fn holds_code(&self) -> bool {
-        self.all().into_iter().any(|e| matches!(e, Expr::Program { .. }))
+        self.all().into_iter().any(|e| matches!(e, Expr::Program { .. } | Expr::ProgramReading { .. }))
     }
 
     /// Works the expression out.
@@ -749,6 +902,35 @@ impl Expr {
                 let sent = cx.sent.ok_or(Why::Unbuilt)?;
                 Is(cx.world.program(source, sent).ok_or(Why::Needs(2))?)
             }
+            Expr::Lookup { rows, fits, take } => {
+                let wanted = match fits.is().eval(cx)? {
+                    Is(v) => v,
+                    other => return Ok(other),
+                };
+                let row = rows.iter().find(|row| fits.fits(row, &wanted)).ok_or_else(|| Why::NotListed(wanted.chars().take(40).collect()))?;
+                let taken = if take.is_empty() { Some(row) } else { row.pointer(take) };
+                Is(taken.and_then(text_of).ok_or(Why::Short)?)
+            }
+            Expr::Format { of, read, write } => match of.eval(cx)? {
+                Is(v) => Is(crate::format::reformat(&v, read, write).ok_or_else(|| Why::Unread(v.chars().take(40).collect()))?),
+                other => other,
+            },
+            Expr::ProgramReading { source, reads, .. } => {
+                let sent = cx.sent.ok_or(Why::Unbuilt)?;
+                let mut fed = Vec::with_capacity(reads.len());
+                for feed in reads {
+                    let mut inner = Cx { world: &mut *cx.world, host: cx.host, sent: Some(sent) };
+                    fed.push((feed.read.clone(), match feed.from.eval(&mut inner)? {
+                        Is(v) => Some(v),
+                        Unset | Absent => None,
+                    }));
+                }
+                Is(cx.world.program_reading(source, sent, &fed).ok_or(Why::Needs(2))?)
+            }
+            Expr::Solve { algo, before, after, zeros } => match (before.eval(cx)?, after.eval(cx)?) {
+                (Is(b), Is(a)) => Is(solve(*algo, &b, &a, *zeros).ok_or(Why::Needs(2))?.to_string()),
+                (Is(_), other) | (other, _) => other,
+            },
         })
     }
 }

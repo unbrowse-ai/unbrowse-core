@@ -650,6 +650,60 @@ function sign(ctx) {{
     )))
 }
 
+/// A program that unpacks a reply as the page's own code does: the slice's script runs (its IIFE defines the page's
+/// own decoder and exposes a search function), then that function is called with `fetch` stubbed to hand back the
+/// reply and a capture in place of the callback it feeds the decoded answer to. What the callback receives is the
+/// answer, read back as JSON text. The page's private decoder need not be named: it is reached through the function
+/// the script exposes, exactly as the page reaches it. None when the slice carries no script. The primitives a
+/// bundler hands out as module exports are aliased, as a sender's are.
+pub fn assemble_decoder(scripts: &[(&str, &str)]) -> Option<String> {
+    if scripts.is_empty() {
+        return None;
+    }
+    // Each script the page loaded, run whole in load order: a bundle's IIFE exposes the search function and keeps its
+    // own decoder in its closure, exactly as the page runs it. A fragment does not re-run on its own; the whole script
+    // does.
+    let defs: String = scripts.iter().map(|(_, body)| format!("{body}\n")).collect();
+    if defs.trim().is_empty() {
+        return None;
+    }
+    Some(alias_primitives(&format!(
+        r#"var __unbrowse_before = (typeof window !== 'undefined') ? Object.keys(window).slice() : [];
+{defs}
+function sign(ctx) {{
+  var __unbrowse_reply = String((ctx && ctx.body) || '');
+  var __unbrowse_resolved = function (v) {{ return {{ then: function (f) {{ var r = f(v); return (r && typeof r.then === 'function') ? r : __unbrowse_resolved(r); }}, catch: function () {{ return this; }}, finally: function (f) {{ try {{ f(); }} catch (e) {{}} return this; }} }}; }};
+  var __unbrowse_resp = {{ ok: true, status: 200, headers: {{ get: function () {{ return null; }} }}, text: function () {{ return __unbrowse_resolved(__unbrowse_reply); }}, json: function () {{ return __unbrowse_resolved(JSON.parse(__unbrowse_reply)); }}, arrayBuffer: function () {{ return __unbrowse_resolved(__unbrowse_reply); }} }};
+  var __unbrowse_fetch = function () {{ return __unbrowse_resolved(__unbrowse_resp); }};
+  fetch = __unbrowse_fetch;
+  if (typeof globalThis !== 'undefined') globalThis.fetch = __unbrowse_fetch;
+  var __unbrowse_got;
+  var __unbrowse_have = false;
+  var __unbrowse_capture = function (v) {{ if (!__unbrowse_have) {{ __unbrowse_got = v; __unbrowse_have = true; }} }};
+  // The functions the script newly set on `window` (its search entry, keeping its own decoder in scope), each called
+  // with the capture in each argument slot: the page hands the decoded answer to the callback it was given.
+  var __unbrowse_fns = [];
+  if (typeof window !== 'undefined') {{
+    var __unbrowse_now = Object.keys(window);
+    for (var __j = 0; __j < __unbrowse_now.length; __j++) {{
+      var __k = __unbrowse_now[__j];
+      if (__unbrowse_before.indexOf(__k) < 0 && typeof window[__k] === 'function') __unbrowse_fns.push(window[__k]);
+    }}
+  }}
+  for (var __f = 0; __f < __unbrowse_fns.length && !__unbrowse_have; __f++) {{
+    for (var __slot = 0; __slot < 4 && !__unbrowse_have; __slot++) {{
+      var __args = [];
+      for (var __a = 0; __a < 4; __a++) __args[__a] = (__a === __slot) ? __unbrowse_capture : 'x';
+      try {{ __unbrowse_fns[__f].apply(null, __args); }} catch (e) {{}}
+    }}
+  }}
+  if (!__unbrowse_have || __unbrowse_got === undefined || __unbrowse_got === null) throw new Error('the page unpacked nothing');
+  return (typeof __unbrowse_got === 'string') ? __unbrowse_got : JSON.stringify(__unbrowse_got);
+}}
+"#,
+    )))
+}
+
 /// A bundler hands the hash primitives out as module exports — `(0, n.md5)(body)`, `o.sha256(x)` — where the program's
 /// runtime has them by name. The call is the same function; the module graph is not what the producer needs. Rewrite
 /// the call and let the verifier decide: a name that was not the primitive fails to reproduce the walk's value.
@@ -961,5 +1015,108 @@ export const sign = (req, ctx) => { req.headers["x-sig"] = md5(req.body + ctx.sa
         if crate::sandbox::available() {
             assert_eq!(found, vec!["k-7f3a".to_string()], "the script's literals are still read");
         }
+    }
+}
+
+/// The helper that lists the tables a script ships (`tables`).
+const TABLES_HELPER: &str = include_str!("slice_tables.js");
+
+/// The most records a table a script ships is read with. A table a page turns a word into a code by (its cities, its
+/// languages, its categories) is short next to this; anything longer is bulk data, not a lookup.
+pub const TABLE_ROWS: usize = 5000;
+
+/// The tables one script ships, read with the engine's own parser (the vendored acorn, through the node runtime, as
+/// [`literals`] reads its strings): each array of two records or more whose fields are all fixed values, and each map
+/// of fixed values, as records of `key` and `value`. The site's data, shipped to everyone: a page may turn the caller's
+/// word into the site's code by one of them with no call made. Nothing of the script runs. Empty when no runtime is on
+/// the machine, or the script does not parse.
+pub fn tables(body: &str) -> Vec<Vec<serde_json::Value>> {
+    let Some(runtime) = crate::sandbox::runtime() else { return Vec::new() };
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("unbrowse-tables-{}-{n}", std::process::id()));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Vec::new();
+    }
+    let out = (|| -> Option<Vec<Vec<serde_json::Value>>> {
+        std::fs::write(dir.join("acorn.js"), ACORN).ok()?;
+        std::fs::write(dir.join("slice_tables.js"), TABLES_HELPER).ok()?;
+        std::fs::write(dir.join("spec.json"), serde_json::json!({ "body": body, "rows": TABLE_ROWS }).to_string()).ok()?;
+        let out = std::process::Command::new(&runtime).arg(dir.join("slice_tables.js")).arg(dir.join("spec.json")).current_dir(&dir).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let said: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        Some(said.get("tables")?.as_array()?.iter().filter_map(|t| t.as_array().cloned()).collect())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    out.unwrap_or_default()
+}
+
+/// The code of each script a walk's pages ran: each script it fetched, and each inline script of its documents.
+fn scripts_of(trace: &crate::trace::Trace) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in &trace.exchanges {
+        let Some(body) = e.response_body.as_deref() else { continue };
+        if e.is_static_code() {
+            out.push(body.to_string());
+        } else if e.is_main_document() {
+            for piece in body.split("<script").skip(1) {
+                let Some(open) = piece.find('>') else { continue };
+                // A script with a source of its own, or that holds data (`application/json`), is no inline code.
+                if piece[..open].contains("src=") || piece[..open].contains("json") {
+                    continue;
+                }
+                if let Some(end) = piece[open + 1..].find("</script>") {
+                    out.push(piece[open + 1..open + 1 + end].to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the call `e` of `trace` sends the code that a table the walk's own scripts ship gives the asked `value`:
+/// a record of the table says the value in one field (case aside) and, in another, what one place of the call sends
+/// whole. What a call's pick counts as sending the value: the page turned the caller's word into the site's code with
+/// no call made. Only scripts that hold both the value and a value the call sends are parsed.
+pub fn sent_by_a_shipped_table(trace: &crate::trace::Trace, e: &crate::trace::Exchange, value: &str) -> bool {
+    let value = value.trim();
+    if value.chars().count() < 2 {
+        return false;
+    }
+    let sent: Vec<String> = crate::slots::slots(e).into_iter().map(|s| s.value).filter(|v| v.chars().count() >= 2 && v != value).collect();
+    if sent.is_empty() {
+        return false;
+    }
+    let lower = value.to_lowercase();
+    scripts_of(trace).into_iter().filter(|code| code.to_lowercase().contains(&lower) && sent.iter().any(|v| code.contains(v.as_str()))).any(|code| {
+        tables(&code).iter().flatten().any(|row| {
+            let leaves = crate::slots::json_leaves(row);
+            leaves.iter().any(|(at, f)| f.to_lowercase() == lower && leaves.iter().any(|(other, g)| other != at && sent.contains(g)))
+        })
+    })
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+
+    /// A table the script ships is read as the script holds it, by parsing it: an array of fixed records, and a map
+    /// read as records of `key` and `value`. A list that holds anything worked out (a call, a variable) is no table.
+    #[test]
+    fn the_tables_a_script_ships_are_read_by_parsing_it() {
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        let script = "const PLACES = [{ name: 'Lisbon', code: 'LIS', n: 1 }, { name: 'Oslo', code: 'OSL', n: 2 }];\n\
+                      var units = { metre: 'm', litre: 'l' };\n\
+                      var live = [{ name: here(), code: 'X' }, { name: 'b', code: 'Y' }];\n\
+                      function go(q) { var p = PLACES.find(function (r) { return r.name === q; }); fetch('/s?c=' + p.code); }";
+        let tables = tables(script);
+        assert_eq!(tables[0][1], serde_json::json!({ "name": "Oslo", "code": "OSL", "n": 2 }), "{tables:?}");
+        assert!(tables.contains(&vec![serde_json::json!({ "key": "metre", "value": "m" }), serde_json::json!({ "key": "litre", "value": "l" })]));
+        assert!(!tables.iter().flatten().any(|r| r.get("code") == Some(&serde_json::json!("X"))), "a record with a value worked out is in no table");
+        assert!(super::tables("this is { not a script").is_empty());
     }
 }

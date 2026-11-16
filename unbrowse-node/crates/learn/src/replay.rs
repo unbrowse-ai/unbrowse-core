@@ -144,6 +144,13 @@ pub trait Fetch {
         None
     }
 
+    /// A value the page kept in its storage under `key`, as the session this runner keeps holds it (what the walk
+    /// that minted the session left there). A runner that keeps no session holds none, and the place is not sent, as
+    /// a cookie the jar does not hold is not.
+    fn stored(&self, _area: unbrowse_route::expr::Area, _key: &str) -> Option<String> {
+        None
+    }
+
     /// The browser the page's own code saw (its fingerprint and storage), for a generated producer that reads it. A
     /// runner that keeps the session answers it; one that doesn't gives the program an empty environment.
     fn environment(&self) -> crate::generated::Environment {
@@ -249,7 +256,12 @@ impl Fetch for HttpFetch {
             String::from_utf8_lossy(&crate::http::read_event_stream_blocking(res)).into_owned()
         } else {
             match self.egress.answer_max() {
-                Some(max) => String::from_utf8_lossy(&crate::egress::read_capped(res, max).map_err(ReplayError::Transport)?).into_owned(),
+                Some(max) => unbrowse_route::wire::reply_read(&response_mime, &crate::egress::read_capped(res, max).map_err(ReplayError::Transport)?),
+                // A binary answer of a codec the engine reads is read as the JSON it holds, as a walk records it.
+                None if unbrowse_route::wire::named(&response_mime).is_some() => {
+                    let bytes = res.bytes()?;
+                    unbrowse_route::wire::reply_read(&response_mime, &bytes)
+                }
                 None => res.text()?,
             }
         };
@@ -668,7 +680,7 @@ fn run(
         let sent = |filled: Result<unbrowse_route::Built, (unbrowse_route::Stuck, Option<unbrowse_route::Built>)>| match filled {
             Ok(built) => {
                 let rung = crate::body::rung_of(&built);
-                let req = Request { method: built.method, url: built.url, exchange: step.exchange, headers: built.headers, body: built.body.map(String::into_bytes) };
+                let req = Request { method: built.method, url: built.url, exchange: step.exchange, headers: built.headers, body: built.body.map(|b| unbrowse_route::wire::bytes_of(&b)) };
                 Ok(if uploads { Made::Upload(req) } else { Made::Sent(req, rung) })
             }
             Err((stuck, built)) => Err(crate::body::refusal_of(&stuck, n, step, built.as_ref())),
@@ -779,7 +791,7 @@ fn run(
                 method: req.method.clone(),
                 url: req.url.clone(),
                 request_headers: req.headers.clone(),
-                request_body: req.body.as_deref().filter(|b| !b.is_empty()).map(|b| String::from_utf8_lossy(b).into_owned()),
+                request_body: req.body.as_deref().filter(|b| !b.is_empty()).map(unbrowse_route::wire::carried),
                 status: step.status,
                 response_headers: Vec::new(),
                 response_body: Some(html),
@@ -839,7 +851,24 @@ fn run(
     }
 
     let last = graph.steps.last().expect("a graph has its target");
-    let target = responses.remove(&last.exchange).expect("the target ran");
+    let mut target = responses.remove(&last.exchange).expect("the target ran");
+    // A reply no standard reader reads, that the body says the site's own code unpacks (`Answer::decode`): the decoder
+    // cut at learn time runs over it in the sandbox, and from here on the target is what it was turned into, so every
+    // judge below and the call's answer read it as the page did. The decoder made the answer, so the answer's step is
+    // counted at its rung (a function of the site's, `Rung::Function`), as any hole a program made is.
+    if let Requests::Body(body) = &requests {
+        if let Some(d) = body.answer.decode.as_ref() {
+            let raw = target.response_body.clone().unwrap_or_default();
+            if let Some(text) = crate::trace::decoded_answer(&d.source, &raw, &fetch.environment()) {
+                target.response_body = Some(text);
+                target.response_mime = "application/json".into();
+                target.response_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+                if let Some(r) = rungs.last_mut() {
+                    *r = (*r).max(Rung::Function);
+                }
+            }
+        }
+    }
     // A read's target that came back with no answer (a refusal, an error in the site's words, a challenge, nothing,
     // a detour) fails the call, saying what the site said, before its shape is weighed.
     // A search the site answers with a page saying it found nothing (a 404 that says back what was asked) is answered:
@@ -851,7 +880,8 @@ fn run(
         }
     }
     if let Some(expected) = last.response_shape.as_ref().filter(|_| !found_nothing) {
-        // Read as the recording was: a page's answer is the data embedded in its HTML.
+        // Read as the recording was: a page's answer is the data embedded in its HTML (and a reply the site's own code
+        // unpacks was turned into its answer above: the shape was recorded of that).
         let got = target.json_body_like(Some(expected)).map(|v| shape(&v));
         if !got.as_ref().is_some_and(|g| answers_like(expected, g)) {
             return Err(ReplayError::ShapeMismatch { expected: expected.clone(), got: got.unwrap_or(Value::Null) });
@@ -2087,6 +2117,46 @@ mod signing_tests {
         }
         let err = replay(&signed(), &HashMap::new(), &mut Plain).unwrap_err();
         assert!(matches!(err, ReplayError::NeedsBrowser { step: 1, .. }), "{err:?}");
+    }
+
+    /// A call whose answer the site's own decoder made is a rung-2 call: the reply no standard reader reads is run
+    /// through the decoder in the sandbox, the answer's step is counted at `Rung::Function` on the same counter every
+    /// hole uses (`HttpReplay::rungs`, which `made.jsonl` writes), and the answer is what the page read. The same body
+    /// answered with a reply a standard reader reads runs no decoder and stays at the walk's rung.
+    #[test]
+    fn a_call_whose_answer_a_decoder_made_is_a_rung_two_call() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the decoder's rung is skipped");
+            return;
+        }
+        use base64::Engine;
+        const SCRIPT: &str = "(function () {\n  function unpack(t) { var raw = atob(t), out = ''; for (var i = 0; i < raw.length; i++) out += String.fromCharCode(raw.charCodeAt(i) ^ 0x5a); return JSON.parse(out); }\n  window.searchCipher = function (q, done) {\n    fetch('/api/search?q=' + encodeURIComponent(q)).then(function (r) { return r.text(); }).then(function (t) { done(unpack(t)); });\n  };\n})();\n";
+        let records = r#"{"query":"lamp","results":[{"title":"lamp one"}]}"#;
+        let ciphered = base64::engine::general_purpose::STANDARD.encode(records.bytes().map(|b| b ^ 0x5a).collect::<Vec<u8>>());
+        struct Answers(String);
+        impl Fetch for Answers {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "text/plain".into())], response_body: Some(self.0.clone()), response_mime: "text/plain".into(),
+                    resource_type: None, main_frame: None,
+                })
+            }
+        }
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/search?q=lamp", "needs_browser": false, "fields": [] }],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut body = crate::body::from_graph(&graph, "shop.example");
+        let program = crate::slice::assemble_decoder(&[("https://shop.example/s/app.js", SCRIPT)]).expect("a decoder");
+        body.answer.decode = Some(unbrowse_route::Decode { source: program, evidence: None });
+        let run = replay_body(&body, &HashMap::new(), &mut Answers(ciphered)).expect("the call answers");
+        assert_eq!(run.rungs.last(), Some(&Rung::Function), "the decoder made the answer: its step is a function of the site's");
+        assert_eq!(run.target.own_json().map(|v| v["results"][0]["title"].clone()), Some(serde_json::json!("lamp one")), "the answer is what the page read");
+        // The same body, answered with a reply a standard reader reads: no decoder runs, and the step is the walk's.
+        let plain = replay_body(&body, &HashMap::new(), &mut Answers(records.into())).expect("the call answers");
+        assert_eq!(plain.rungs.last(), Some(&Rung::Walk), "a reply read as it stands is no decoder's work");
     }
 
     fn generated(program: &str) -> Graph {

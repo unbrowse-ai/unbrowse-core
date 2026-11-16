@@ -83,7 +83,15 @@ pub(super) fn checked_with(route: &Route, offered: &[String], jar: &HashMap<Stri
     // was asked. Where the second look heard none, the words the page offers, asked in turn by the trial's own reader
     // (`trial::says_back`) until one is said back, while the budget still holds the four tests after it.
     let asked: Vec<String> = walked.values().cloned().collect();
+    // A slot whose kind the body says (a date, a listed word) is the one a second value of that kind goes in, and the
+    // answer is read for it in any form the route writes it (`meaning::says_back`): the trial's reader holds words.
+    let kinded = unbrowse_learn::lab::meaning::kind_slots(&body).into_iter().map(|(name, _)| name).find(|name| walked.contains_key(name));
     let in_the_words = |word: &str| -> Option<HashMap<String, String>> {
+        if let Some(slot) = &kinded {
+            let mut second = walked.clone();
+            second.insert(slot.clone(), word.to_string());
+            return Some(second);
+        }
         let words = words_asked(route, &asked);
         (!words.is_empty()).then(|| {
             let mut second = walked.clone();
@@ -105,6 +113,14 @@ pub(super) fn checked_with(route: &Route, offered: &[String], jar: &HashMap<Stri
                     break;
                 }
                 asked_for.push(word.clone());
+                if let (Some(slot), Some(inputs)) = (&kinded, in_the_words(word)) {
+                    let answer = unbrowse_learn::lab::call::call(&body, &inputs, jar, now, &mut counting).ok().and_then(|c| unbrowse_learn::lab::answer::answer_of(&c.answer));
+                    if answer.is_some_and(|a| unbrowse_learn::lab::meaning::says_back(&body, slot, word, &a)) {
+                        found = Some(inputs);
+                        break;
+                    }
+                    continue;
+                }
                 let mut answers = |_: &unbrowse_learn::Graph, inputs: &HashMap<String, String>| {
                     unbrowse_learn::lab::call::call(&body, inputs, jar, now, &mut counting).ok().and_then(|c| unbrowse_learn::lab::answer::answer_of(&c.answer))
                 };
