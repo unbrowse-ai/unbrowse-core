@@ -570,8 +570,7 @@ contract LeanSettlementTest is LeanStack {
     }
 
     /// A failed line is never a check (`coin.check`) and emits no `Claimed`: it checks neither its payer nor the
-    /// server it names. It is noted as failed, so after a passed line it clears the payer's latest-passed flag; the
-    /// check the passed line made stands.
+    /// server it names. After a passed line, the check that line made stands.
     function test_failedLine_isNotedAndChecksNothing() public {
         Signed memory x = _stream(agentPk, e0, 6, 1);
         vm.recordLogs();
@@ -584,12 +583,8 @@ contract LeanSettlementTest is LeanStack {
         assertFalse(coinStakes.checked(ENTRY_A, holder1), "nor the server it names");
         _claim(x, 0);
         assertTrue(coinStakes.checked(ENTRY_A, payer), "the passed line checks its payer");
-        (bool passed,) = coinStakes.latestPassed(ENTRY_A, payer);
-        assertTrue(passed);
         _claim(x, 4);
-        (passed,) = coinStakes.latestPassed(ENTRY_A, payer);
-        assertFalse(passed, "the payer's latest paid call on the entry no longer passed");
-        assertTrue(coinStakes.checked(ENTRY_A, payer), "the check stands");
+        assertTrue(coinStakes.checked(ENTRY_A, payer), "a later failed line leaves the check standing");
         assertEq(earned(contributor), usd(6.5 ether), "only the passed line paid the route");
     }
 
@@ -612,7 +607,7 @@ contract LeanSettlementTest is LeanStack {
     }
 
     /// One batch that mixes failed and passed lines, a failed one first on each entry: only the passed ones pay, and
-    /// each passed line is noted as its own, so both entries' flags and checks are set.
+    /// each passed line is noted as its own, so both entries' checks are set.
     function test_failedLine_besidePassedLinesInOneBatch() public {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](4);
         ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), false, _holders(holder1, holder2), 0);
@@ -631,10 +626,7 @@ contract LeanSettlementTest is LeanStack {
         vm.prank(submitter);
         s.claimBatch(vs, sigs, ls, ps);
         assertEq(s.claimedOf(payer, agent, e0), usd(20 ether), "the two passed lines");
-        (bool a,) = coinStakes.latestPassed(ENTRY_A, payer);
-        (bool b,) = coinStakes.latestPassed(ENTRY_B, payer);
-        assertTrue(a && b, "a passed line after a failed one in the batch sets the flag");
-        assertTrue(coinStakes.checked(ENTRY_A, payer) && coinStakes.checked(ENTRY_B, payer));
+        assertTrue(coinStakes.checked(ENTRY_A, payer) && coinStakes.checked(ENTRY_B, payer), "a passed line after a failed one in the batch checks");
     }
 
     /// A claim of failed lines only still shows the key acting for its payer: the two join one controller.

@@ -55,11 +55,6 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
         Slot[] lots;
     }
 
-    struct Latest {
-        uint64 epoch;
-        bool passed;
-    }
-
     uint256 private constant ACC = 1e36;
     uint256 private constant NONE = type(uint256).max;
     /// @notice The most lots a wallet holds in one coin: the most distinct exit delays it can choose at once.
@@ -87,7 +82,6 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     mapping(address coin => mapping(uint64 epoch => uint256)) private _accAt;
     mapping(address coin => mapping(address wallet => Position)) private _positions;
     mapping(bytes32 entryId => mapping(address wallet => bool)) public checked;
-    mapping(bytes32 entryId => mapping(address wallet => Latest)) private _latest;
     /// @dev A wallet's fetch delay plus one; zero when it named none.
     mapping(address wallet => uint64) private _fetchDelay;
     /// @dev The highest epoch Settlement has reported: the clock never runs back here, whatever Settlement says.
@@ -228,23 +222,15 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     // ─────────────────────────────────────────────────────────────── Settlement's call and reports
 
     /// @inheritdoc ICoinStakes
-    function noteLine(bytes32 entryId, address payer, address server, uint64 epoch, bool passed, bool counting)
+    function noteLine(bytes32 entryId, address payer, address server, uint64, bool passed, bool counting)
         external
         nonReentrant
     {
         if (msg.sender != address(SETTLEMENT)) revert NotAllowed();
-        // A passed line that doesn't count (R4.33) keeps no stake counting, so it leaves the flag as it was.
-        if (!passed || counting) _note(entryId, payer, epoch, passed);
         if (!passed || !counting || SETTLEMENT.controllerOf(payer) == SETTLEMENT.controllerOf(server)) return;
         _check(entryId, payer);
         (address contributor,,,) = SETTLEMENT.entry(entryId);
         if (server == contributor) _check(entryId, server);
-    }
-
-    /// @inheritdoc ICoinStakes
-    function reportFailed(bytes32 entryId) external {
-        Latest storage l = _latest[entryId][msg.sender];
-        _note(entryId, msg.sender, uint64(Math.max(l.epoch, _epoch())), false);
     }
 
     // ─────────────────────────────────────────────────────────────── income
@@ -287,12 +273,6 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
             (uint256 earning, uint256 pending) = due ? (s.earning + s.pending, 0) : (s.earning, s.pending);
             lots[i] = Lot(s.delay, earning, pending, pending == 0 ? 0 : p.pendingFrom, s.unstaking, s.readyAt);
         }
-    }
-
-    /// @inheritdoc ICoinStakes
-    function latestPassed(bytes32 entryId, address wallet) external view returns (bool passed, uint64 epoch) {
-        Latest storage l = _latest[entryId][wallet];
-        return (l.passed, l.epoch);
     }
 
     /// @inheritdoc ICoinStakes
@@ -395,13 +375,6 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
         _settle(coin, b, p, false, ep);
         b.earning += p.earning;
         b.pending += p.pending;
-    }
-
-    function _note(bytes32 entryId, address wallet, uint64 epoch, bool passed) private {
-        Latest storage l = _latest[entryId][wallet];
-        if (epoch < l.epoch) return; // a late claim of an earlier line never overwrites a later result
-        (l.epoch, l.passed) = (epoch, passed);
-        emit LineNoted(entryId, wallet, epoch, passed);
     }
 
     /// @dev The epoch now: Settlement's, never below one this contract has already acted in. A Settlement that reported

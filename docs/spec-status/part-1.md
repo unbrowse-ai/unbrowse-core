@@ -172,7 +172,7 @@ The spec text in `papers/` carries the same change (unbrowse-papers PR 111): §4
 | Rule | What it asks (under 15 words) | Status | Where |
 |---|---|---|---|
 | rank.score | Rank each entry by S = √(Q·M), nothing else entering. | built | `rank/coin.rs` `score`, fed by `chain/coins.rs` `rank_of` |
-| rank.counted-stake | Count stake only from checked wallets whose latest paid call passed. | built | `rank/coin.rs` `StakeBook.counts`, `counted_stake` over `Checked` and `LineNoted` events |
+| rank.counted-stake | Count stake only from checked wallets (no latest-call clause since 14 Nov 2026). | built | `rank/coin.rs` `StakeBook.counts`, `counted_stake` over `Checked` and the stake events; a failure moves it by the payer's own unstake (`chain::coins::unstake_on_fail`, `coin.unstake-on-fail`) |
 | rank.exit-delay | Holder picks an exit delay, stake earns nothing during it, Q weights by delay. | built | `CoinStakes.requestUnstake` and `DEFAULT_DELAY`, `rank/coin.rs` `exit_delay_weight` (delay over delay plus a one-day median, the model's curve) |
 | rank.collateral | Value counted stake in UNB at min of TWAP and last-out value. | built | `rank/coin.rs` `collateral` |
 | rank.twap-cap | Value each stake at min(24-hour TWAP, last-out sale value). | built | `rank/coin.rs` `collateral`, `RANK_PRICE_WINDOW`, `chain/coins.rs` `twap` over `RouteCoins.observe` |

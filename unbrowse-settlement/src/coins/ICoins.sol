@@ -209,7 +209,6 @@ interface ICoinStakes {
     event Withdrawn(address indexed coin, address indexed wallet, uint64 delay, uint256 amount);
     event FetchDelaySet(address indexed wallet, uint64 delay);
     event Checked(bytes32 indexed entryId, address indexed wallet);
-    event LineNoted(bytes32 indexed entryId, address indexed wallet, uint64 epoch, bool passed);
     event HoldersPaid(address indexed coin, uint256 usdc);
     event Claimed(address indexed coin, address indexed wallet, uint256 usdc);
 
@@ -234,16 +233,13 @@ interface ICoinStakes {
     function withdraw(address coin, uint64 delay) external returns (uint256 amount);
 
     /// @notice Settlement's call for every claimed line on `entryId` paid by `payer` and served by `server`, of the
-    ///         voucher's `epoch`. Only Settlement.
-    ///         - `rank.counted-stake`: a counting passed line sets the payer's latest-passed flag, a failed line clears
-    ///           it; a line of an earlier epoch than the one recorded changes nothing.
+    ///         voucher's `epoch`. Only Settlement. A failed line, and the epoch, change nothing here since 14 Nov 2026
+    ///         (`coin.unstake-on-fail`): a payer whose call fails asks its own stake back (`requestUnstake`) instead of
+    ///         a latest-passed flag the chain keeps.
     ///         - `coin.check`, R4.33: a counting passed line served by another identity (`controllerOf`) checks the
     ///           payer, and checks the server when the server is the entry's credited contributor. Once per wallet and
     ///           entry, never lapsing.
     function noteLine(bytes32 entryId, address payer, address server, uint64 epoch, bool passed, bool counting) external;
-
-    /// @notice A wallet marks its own latest call on `entryId` failed. It changes only the caller's own flag.
-    function reportFailed(bytes32 entryId) external;
 
     /// @notice `coin.fetch-pays`: of `routeShare` USDC, takes from the caller the part of the staked, checked coins that
     ///         earn this epoch (`⌊routeShare · earning / SUPPLY⌋`) and adds it to the coin's running sum. The caller
@@ -256,7 +252,6 @@ interface ICoinStakes {
     // Views a client ranks with (`rank.counted-stake`, `rank.exit-delay`, `rank.last-out`).
     function lotsOf(address coin, address wallet) external view returns (Lot[] memory);
     function checked(bytes32 entryId, address wallet) external view returns (bool);
-    function latestPassed(bytes32 entryId, address wallet) external view returns (bool passed, uint64 epoch);
     /// @notice Coins staked in `coin` and not asked back, by anyone, checked or not.
     function totalStaked(address coin) external view returns (uint256);
     /// @notice Staked, checked coins of `coin` that earn this epoch: what `payHolders` pays over.

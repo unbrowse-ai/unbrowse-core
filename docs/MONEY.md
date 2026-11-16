@@ -702,10 +702,14 @@ Found while measuring.
 - **A claim's batch is one agent's lines for one epoch.** Lines of several agents, or of two epochs, are claimed in
   separate transactions, each paying the call's part. `claimBatch` takes different vouchers, so they could share one.
 - **A failed call shows nothing on chain** (`decide.failures-reported-off-chain`, the owner's decision of 12 Nov
-  2026). The node claims no failed line and sends no `CoinStakes.reportFailed`. It reports a failed fetch to the
-  telemetry worker and, when the owner has reports on, as a public issue through the report relay. So stake behind a
-  route that broke keeps counting toward its rank until its holder sells or reports the failure itself, and the chain
-  carries no record of a route's failures; each node still demotes a route that failed it in its own picks.
+  2026). The node claims no failed line, and the contracts keep no failure record (`CoinStakes.reportFailed` and the
+  latest-passed flag were removed on 14 Nov 2026, `decide.papers-issues-14nov`). It reports a failed fetch to the
+  telemetry worker and, when the owner has reports on, as a public issue through the report relay. A failure moves
+  rank by the payer's own unstake instead (`coin.unstake-on-fail`): when the owner's own paid call on an entry fails,
+  its node asks back every coin it holds staked in that entry's coin (`chain::coins::unstake_on_fail`). They stop
+  counting at once and come back to the wallet after their delay (`withdraw_ready`, in the claim pass), unsold. Stake
+  of holders who never called the route keeps counting until they sell or unstake; each node still demotes a route that
+  failed it in its own picks.
 - **A payer that marks good calls failed pays for nothing** (`decide.failed-fetch-always-free`, accepted by the owner
   on 12 Nov 2026). The contract charges no failed line and keeps no count of failures, so a payer can sign "failed",
   keep the body and pay nobody, as often as it likes. Nothing on chain bounds it. A voucher still carries the payer's

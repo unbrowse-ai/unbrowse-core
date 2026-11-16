@@ -120,8 +120,5 @@ contract GrantedKeysTest is ListingsBase {
         assertTrue(coinStakes.checked(id, payer), "the wallet's check");
         assertFalse(coinStakes.checked(id, agent), "not the key's");
         assertFalse(coinStakes.checked(id, someNode), "nor the sender's");
-        (bool passed, uint64 at) = coinStakes.latestPassed(id, payer);
-        assertTrue(passed);
-        assertEq(at, s.epoch());
     }
 }

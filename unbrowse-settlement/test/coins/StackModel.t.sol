@@ -114,8 +114,6 @@ contract StackModelTest is StackBase {
         _fail(B1, A3, L);
         assertEq(usdc.balanceOf(address(stakes)), before); // paidAfterBreak 0
         assertEq(paidBy[A3], 0); // failedCost 0
-        (bool passed,) = stakes.latestPassed(B1, A3);
-        assertFalse(passed);
 
         // Holders pull exactly what they are owed; the dust stays.
         vm.prank(L);
@@ -352,8 +350,8 @@ contract StackModelTest is StackBase {
     }
 
     /// `g_false_failures_move_nothing_without_report_slashing`: a rival that keeps working bodies and marks its own
-    /// fetches failed moves nothing but its own flag: nobody's stake, check, flag or earnings change, and it costs the
-    /// rival nothing beyond its lines.
+    /// fetches failed moves nothing: nobody's stake, check or earnings change, and it costs the rival nothing beyond its
+    /// lines. The chain records no failure (`coin.unstake-on-fail`), so there is no flag to mark.
     function test_model_false_failures_move_nothing() public {
         _nBase();
         _tickMinutes(EPOCH_MIN);
@@ -363,16 +361,10 @@ contract StackModelTest is StackBase {
         uint256 owedL = _owedUsdc(b1, L);
         _fail(B1, A1, L);
         _fail(B1, A1, L);
-        vm.prank(A1);
-        stakes.reportFailed(B1);
         assertEq(stakes.totalStaked(b1), staked);
         assertEq(stakes.earningOf(b1), earning);
         assertEq(_owedUsdc(b1, L), owedL);
-        (bool uPassed,) = stakes.latestPassed(B1, U);
-        assertTrue(uPassed);
         assertTrue(stakes.checked(B1, L));
-        (bool aPassed,) = stakes.latestPassed(B1, A1);
-        assertFalse(aPassed);
         assertTrue(stakes.checked(B1, A1)); // a check never lapses (`coin.check`)
     }
 }

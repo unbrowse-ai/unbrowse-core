@@ -668,7 +668,6 @@ class Holding(TypedDict):
     owed_usdc: float
     parked_usdc: float
     checked: bool
-    latest_passed: bool
     price: float
     value_unb: float
     value_usd: Optional[float]

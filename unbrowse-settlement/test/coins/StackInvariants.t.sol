@@ -285,11 +285,6 @@ contract StackHandler is Test {
         _check(s, payer, "fail");
     }
 
-    function reportFailed(uint256 a, uint256 e) external {
-        vm.prank(_actor(a));
-        stakes.reportFailed(entries[e % entries.length]);
-    }
-
     function post(uint256 a, uint256 amount, uint256 lim) external {
         address who = _actor(a);
         amount = bound(amount, 1, 3000);

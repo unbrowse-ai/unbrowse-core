@@ -104,8 +104,6 @@ contract ListedPriceAuditTest is LeanClaims {
         assertEq(s.priceAt(id, s.epoch() - 1), FEE, "and so is the last");
         assertEq(s.priceAt(id, s.epoch() + 1), FEE, "the builder's alone from the next");
         assertTrue(coinStakes.checked(id, payer), "the builder's first user is checked");
-        (bool passed,) = coinStakes.latestPassed(id, payer);
-        assertTrue(passed, "and its latest call passed");
 
         // A line signed later this epoch at the builder's price, claimed in the next, counts too: a use for bounties.
         Batch memory b2 = _batch(payer, agentPk, _one(_line(1, id, FEE, true, server)));

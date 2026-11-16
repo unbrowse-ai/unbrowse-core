@@ -7,7 +7,7 @@ import {ICoinBounties} from "../../src/coins/ICoins.sol";
 /// @notice R6.38, spec §93: a route's paid use is what other identities paid for it. A line its contributor's own
 ///         party paid (`LeanSettlement.controllerOf`: the contributor, or a wallet a key links to it) moves money
 ///         between one party's pockets. It is paid like any line (the 65 / 30 / 5 split), but it counts for nothing:
-///         it checks nobody, moves no latest-passed flag, adds no bounty use and nothing towards the content's credit
+///         it checks nobody, adds no bounty use and nothing towards the content's credit
 ///         window. A line another identity paid counts.
 contract SelfPaidUseTest is LeanClaims {
     uint256 internal constant FEE = 1e6; // one USDC, Arc's 6 decimals
@@ -56,9 +56,6 @@ contract SelfPaidUseTest is LeanClaims {
         assertEq(coinFetch.owedOf(lister), PRICE * 65 / 100, "the route share is sent on, here back to its contributor");
 
         assertFalse(coinStakes.checked(entryA, lister), "no check earned from one's own party");
-        (bool passed, uint64 at) = coinStakes.latestPassed(entryA, lister);
-        assertFalse(passed, "no latest-passed flag");
-        assertEq(at, 0);
         assertEq(s.listings().paidUse(entryA), 0, "nothing towards the credit window");
     }
 
@@ -74,8 +71,6 @@ contract SelfPaidUseTest is LeanClaims {
         assertEq(s.controllerOf(second), s.controllerOf(lister), "one party");
         assertEq(_escrow(), 2 * (PRICE * 30 / 100), "paid");
         assertFalse(coinStakes.checked(entryA, second), "no check");
-        (bool passed,) = coinStakes.latestPassed(entryA, second);
-        assertFalse(passed, "no flag");
         assertEq(s.listings().paidUse(entryA), 0, "nothing towards the credit window");
     }
 
@@ -85,8 +80,6 @@ contract SelfPaidUseTest is LeanClaims {
 
         assertTrue(s.controllerOf(payer) != s.controllerOf(lister));
         assertTrue(coinStakes.checked(entryA, payer), "served by another identity: checked");
-        (bool passed,) = coinStakes.latestPassed(entryA, payer);
-        assertTrue(passed, "its flag");
         assertEq(s.listings().paidUse(entryA), PRICE, "towards the credit window");
     }
 }

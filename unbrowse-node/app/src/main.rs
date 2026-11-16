@@ -1631,8 +1631,8 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 /// nodes' agents sent for calls this node served, and those it holds as a watchtower: now, when the owner asks, or once
 /// they are worth their gas, as the claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due
 /// (`chain::burn_batch`); and for the owner's own payers, the coin buys a fetch parked (`coins::complete_own_buys`),
-/// route shares Settlement held (`coins::send_own_held`) and a sample of a held coin's price when one is due
-/// (`coins::poke_due`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
+/// route shares Settlement held (`coins::send_own_held`), a sample of a held coin's price when one is due
+/// (`coins::poke_due`) and coins asked back that are ready to come home (`coins::withdraw_ready`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
 /// reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
@@ -1671,6 +1671,10 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
         failed.get_or_insert(e);
     }
     if let Err(e) = chain::coins::poke_due(&node.chain, node.key()?).await {
+        failed.get_or_insert(e);
+    }
+    // Coins asked back (after a failed call, `coin.unstake-on-fail`, or by the owner) come home once ready, unsold.
+    if let Err(e) = chain::coins::withdraw_ready(&node.chain, node.key()?).await {
         failed.get_or_insert(e);
     }
     if n > 0 {

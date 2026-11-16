@@ -18,7 +18,7 @@ every payout is pulled; every external entry point that moves tokens is behind `
 | `CoinMarks.sol` | The price a coin had at the end of the block two before this one (the fetch's settled price). |
 | `RouteCoin.sol` | One entry's coin: OpenZeppelin 5.7 `ERC20`, cloned per entry. |
 | `RouteCoins.sol` | The factory and every coin's curve, its permanent market. |
-| `CoinStakes.sol` | Staked coins in lots, checks, the latest-passed flag, and what stake earns. |
+| `CoinStakes.sol` | Staked coins in lots, checks, and what stake earns. |
 | `CoinFetch.sol` | What a claimed line's route share does: pays earlier stake, then buys the coin for the payer. |
 | `CoinBounties.sol` | Bounties as limit orders, released by the poster's confirmation or by use. |
 
@@ -134,18 +134,17 @@ runs back here, whatever epoch Settlement reports.
 | `setFetchDelay(uint64 delay)` | anyone, for itself | the delay a fetch's or grant's stake for it uses (`coin.fetch-stakes`) |
 | `requestUnstake(address coin, uint64 delay, uint256 amount)` | anyone, its own lot | newest coins first; they stop earning at once; that lot's clock restarts at `delay` |
 | `withdraw(address coin, uint64 delay) → amount` | anyone, its own lot | returns what it asked back, once ready |
-| `noteLine(bytes32 entryId, address payer, address server, uint64 epoch, bool passed, bool counting)` | `SETTLEMENT` | `rank.counted-stake`: a counting passed line sets the payer's latest-passed flag, a failed line clears it, an earlier epoch never overwrites a later. `coin.check`: a counting passed line served by another party (`controllerOf`) checks the payer, and the server when it is the entry's credited contributor; once, never lapsing |
-| `reportFailed(bytes32 entryId)` | anyone | clears its own latest-passed flag, and nothing else |
+| `noteLine(bytes32 entryId, address payer, address server, uint64 epoch, bool passed, bool counting)` | `SETTLEMENT` | `coin.check`: a counting passed line served by another party (`controllerOf`) checks the payer, and the server when it is the entry's credited contributor; once, never lapsing |
 | `payHolders(address coin, uint256 routeShare) → toHolders` | anyone, its own USDC | `coin.fetch-pays`: takes `⌊routeShare · e / SUPPLY⌋` (`e` the staked, checked coins earning now) and adds it to the coin's sum |
 | `claim(address coin) → usdc` | anyone, for itself | `coin.claims`: pays the USDC its stake earned |
-| `lotsOf`, `checked`, `latestPassed`, `totalStaked`, `earningOf`, `owedOf` (USDC), `fetchDelayOf` | anyone | what a client ranks with |
+| `lotsOf`, `checked`, `totalStaked`, `earningOf`, `owedOf` (USDC), `fetchDelayOf` | anyone | what a client ranks with |
 
 Immutables: `COINS`, `USDC`, `SETTLEMENT`, `FETCH`, `BOUNTIES`, `SUPPLY`, `DEFAULT_DELAY`; constants `MAX_LOTS` (8)
 and `MAX_DELAY` (2^32 − 1 s). Events: `Staked`, `UnstakeRequested`, `Withdrawn`, `FetchDelaySet`, `Checked`,
-`LineNoted`, `HoldersPaid`, `Claimed(coin, wallet, usdc)`.
+`HoldersPaid`, `Claimed(coin, wallet, usdc)`.
 
 Settlement counts no line its contributor's own party paid (`controllerOf`, R6.38), so `noteLine` gets such a line with
-`counting` false: it checks nobody and leaves every flag as it was. With the server rule above, no wallet is ever
+`counting` false: it checks nobody. With the server rule above, no wallet is ever
 checked by a line of its own party.
 
 **Solvency.** A payout raises the sum by `⌊paid · 1e36 / e⌋`, so what all holders can ever claim is at most what was
@@ -327,7 +326,10 @@ hostile fee recipients (`test_a_refusing_fee_recipient_blocks_no_trade`,
 7. **A claim that can't give the buy its gas reverts `LowGas`; it does not park.** Parking on the caller's gas would
    make `eth_estimateGas` pick the parking path every time. Gas a pool burns inside the allowance parks.
 8. **The lister is checked when it served the line** (`coin.check`'s wording), not on any counted line (the model).
-9. **A passed line that doesn't count leaves the latest-passed flag alone** (R4.33); the model sets it.
+9. **There is no latest-passed flag** (14 Nov 2026, `decide.papers-issues-14nov`, `coin.unstake-on-fail`): a failed
+   line pays nobody, so nothing on the chain records a failure. A payer's node asks its own stake on the entry back
+   (`requestUnstake`) when its call fails, which the model's `scFailAndUnstake` and `n_users_unstaking_lowers_a_broken_route`
+   follow. The model keeps its `latestPassed` standing for its earlier scenarios.
 10. **A by-use release counts no line from the contributor's own party** (`controllerOf`). The spec says "from any
     wallet"; this is the self-dealing class the security audits asked to design out. It is one function,
     `CoinBounties._countsForUse`; to follow the spec's letter, make it return true.

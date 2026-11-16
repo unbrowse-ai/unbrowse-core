@@ -9,7 +9,7 @@
 #   4. the scenario tests: fixed sequences for a broken route, one big holder, a stayer, a price pump, a paid record
 #      against the median, the concentration bonus, a lister launching ahead of a bounty opted in or out, an open
 #      bounty holding the launch, and the fixes of 10 Nov 2026: a keeper's bounty on a mature route, wash calls against
-#      a rival and against a bounty, dust records, locked launch coins and a weightless stake. The 21 `n_` scenarios run
+#      a rival and against a bounty, dust records, locked launch coins and a weightless stake. The 22 `n_` scenarios run
 #      on six modules, coins_dev_buy among them: the node lists with a first buy by default (11 Nov 2026,
 #      `decide.dev-buy-default-on`), a client default that coins_dev_buy models;
 #   5. bond, slashing and griefing (11 Nov 2026): A (coins_current) against a lister's bond (B), a stake slash (C), and
@@ -147,7 +147,7 @@ tests() { # main match count
   printf '%-20s %-56s %-16s %4ss%s\n' "$1" "quint test ($3 scenarios)" "${passing:-0} passing" "$(( $(date +%s) - t0 ))" "$mark"
 }
 for m in coins_before coins_before_small; do tests "$m" "$TESTS" 21; done
-for m in coins_current coins_small_net coins_weighted coins_bounty_dev_buy coins_all_buy coins_dev_buy; do tests "$m" '^n_' 21; done
+for m in coins_current coins_small_net coins_weighted coins_bounty_dev_buy coins_all_buy coins_dev_buy; do tests "$m" '^n_' 22; done
 # A by-use share kept inside a pump and filled once the price is back (audit round 3 H-2, 11 Nov 2026).
 tests coins_current '^k_' 1
 

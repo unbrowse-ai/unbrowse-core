@@ -2399,6 +2399,36 @@ module coins {
       and unb_price_report.coinsDear < unb_price_report.coins and unb_price_report.coinsDear > 0
       and unb_price_report.rankDear < unb_price_report.rank))
 
+  /// Papers #112 (14 Nov 2026): a failed line pays nobody, so no failure reaches the chain and the latest-call clause
+  /// never fires. Instead each user's node, on its own failed call, asks to unstake every coin it holds staked on the
+  /// entry (`coin.unstake-on-fail`). The coins stop counting and stop being staked at once (`requestUnstake`); nobody sells.
+  def scRequestUnstakeAll(w: World, x: str, k: str): World = {
+    val p = posOf(w, k, x)
+    val n = staked(p)
+    if (n == 0) w else { ...w, pos: w.pos.setBy(k, m => m.set(x, { ...p, lots: [], unstaking: p.unstaking + n,
+      readyAt: w.time + p.lots.foldl(0, (a, l) => max(a, l.delay)) })) }
+  }
+  def scFailAndUnstake(w: World, x: str, e: str, server: str): World = scRequestUnstakeAll(scPay(w, x, e, server), x, coinKey(e))
+  val selExitW: World = {
+    val w3 = scPay(scTick(scPay(scTick(scPay(scTick(nBase, 10), "P", "b1", "L"), 10), "S", "b1", "L"), 10), "A3", "b1", "L")
+    val wb = scBreak(scTick(w3, RANK_WINDOW), "b1")
+    scFailAndUnstake(scFailAndUnstake(scFailAndUnstake(scFailAndUnstake(wb, "U", "b1", "L"), "P", "b1", "L"), "S", "b1", "L"), "A3", "b1", "L")
+  }
+  def fixFetchedAfterUnstakes(n: int): World = {
+    val w0 = nStakeAll(scLaunch(scList(scTick(selExitW, 10), "b1n", "A1"), "b1n", "A1", 30), "A1", "b1n", route_coin_unstake_delay)
+    range(0, n).foldl(w0, (x, i) => scPay(scTick(x, 10), List("U", "P", "S", "A3")[i % 4], "b1n", "A1"))
+  }
+  val unstake_report = {
+    val wb = scBreak(scTick(scPay(scTick(scPay(scTick(scPay(scTick(nBase, 10), "P", "b1", "L"), 10), "S", "b1", "L"), 10), "A3", "b1", "L"), RANK_WINDOW), "b1")
+    { stayerOnly: nRank(wb, "b1"), usersUnstaked: nRank(selExitW, "b1"), countedAfter: countedTotal(selExitW, "b1"),
+      stakedAfter: totalStaked(selExitW, "b1"),
+      fix: range(0, 9).foldl([], (a, n) => a.append(nRank(fixFetchedAfterUnstakes(n), "b1n"))),
+      broken: range(0, 9).foldl([], (a, n) => a.append(nRank(fixFetchedAfterUnstakes(n), "b1"))) }
+  }
+  /// The users' unstaking takes their stake out of the broken route's rank with nobody selling, and without the latest-call clause.
+  run n_users_unstaking_lowers_a_broken_route = init.expect(
+    FETCH_STAKES implies (unstake_report.usersUnstaked < unstake_report.stayerOnly))
+
   // ───────── bond, slashing and griefing (11 Nov 2026; README "Bond, slashing and griefing"). The `g_` scenarios are
   // stated for every module through implications on BOND, SLASH and SLASH_ON_REPORTS; `check.sh` runs them on A
   // (`coins_current`), B and C and the two report variants.

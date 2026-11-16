@@ -7,7 +7,7 @@ import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {Listings} from "../../src/lean/Listings.sol";
 import {ICoinBounties} from "../../src/coins/ICoins.sol";
 
-/// @notice R4.33: a passed line counts (a check, a bounty use, the latest-passed flag, the credit window) only when it
+/// @notice R4.33: a passed line counts (a check, a bounty use, the credit window) only when it
 ///         pays at least the price its entry's signed listing lists, and at least one unit, and is paid by another
 ///         party. The price is read from the listing's terms as the entry is credited, and changes only when its
 ///         contributor lists it anew (`Listings.relist`), from the next epoch: a line already signed is judged by the
@@ -65,8 +65,7 @@ contract ListedPriceTest is LeanClaims {
     }
 
     function _counted() internal view returns (bool) {
-        (bool passed,) = coinStakes.latestPassed(entryA, payer);
-        return coinStakes.checked(entryA, payer) && passed;
+        return coinStakes.checked(entryA, payer);
     }
 
     // ─────────────────────────────────────────── a price listed after the line was signed
@@ -135,8 +134,6 @@ contract ListedPriceTest is LeanClaims {
         (uint256 left,,) = s.account(payer);
         assertEq(before - left, 1, "paid");
         assertFalse(coinStakes.checked(entryA, payer), "no check");
-        (bool passed,) = coinStakes.latestPassed(entryA, payer);
-        assertFalse(passed, "no flag");
         assertEq(s.listings().paidUse(entryA), 0, "nothing towards the window");
     }
 

@@ -66,10 +66,9 @@ abstract contract QuintCoinsReplay is Test {
     ///      accrued plus withdrawn); a bounty's unfilled UNB and the fetch's contributor fallback are pulled by the
     ///      replay in the same step. Exact.
     string internal constant D_PULL = "pull, completed in the step";
-    /// @dev The model's latest-passed flag starts true; the contracts' is unset until a counting line notes it, and a
-    ///      passed line that doesn't count leaves it alone (README departure 10). Compared once a counting line has
-    ///      noted it, and not across a non-counting passed line.
-    string internal constant D_LATEST_PASSED = "latest-passed: unset, and non-counting lines";
+    /// @dev The model keeps a latest-passed standing; the contracts keep no such flag since 14 Nov 2026
+    ///      (`coin.unstake-on-fail`, README departure 9): a failure moves rank by the payer's own unstake. Not compared.
+    string internal constant D_LATEST_PASSED = "latest-passed: the contracts keep no flag";
     /// @dev Unstaking: the contracts keep one clock per lot, the model one per wallet at its longest delay. At the
     ///      model's withdrawal every lot it came from is ready; exact.
     string internal constant D_LOT_CLOCKS = "per-lot exit clocks";
@@ -139,8 +138,6 @@ abstract contract QuintCoinsReplay is Test {
     uint256[5] internal price;
     mapping(bytes32 field => uint256) internal slack;
     mapping(bytes32 field => string) internal slackWhy;
-    mapping(bytes32 pair => bool) internal noted;
-    mapping(bytes32 pair => bool) internal uncountedPass;
     mapping(uint256 bounty => bool) internal released;
     string[] internal departures;
     mapping(bytes32 => bool) internal departureSeen;
@@ -380,7 +377,7 @@ abstract contract QuintCoinsReplay is Test {
 
     /// @dev One batch of `lines` lines on entry `e` by the step's payer, served by account `server`, as Settlement
     ///      claims it: a counting line is reported to the bounties, the route's 65% goes to the fetch, the site's 30%
-    ///      and the burn's 5% leave, and the line is noted for the check and the latest-passed flag.
+    ///      and the burn's 5% leave, and the line is noted for the check.
     function _lines(
         uint256 i,
         Step memory s,
@@ -453,12 +450,6 @@ abstract contract QuintCoinsReplay is Test {
                 fetch.withdraw();
                 _departure(D_PULL);
             }
-        }
-        if (counting || !passed) {
-            noted[_pair(e, _walletIndex(s.who))] = true;
-            uncountedPass[_pair(e, _walletIndex(s.who))] = false;
-        } else {
-            uncountedPass[_pair(e, _walletIndex(s.who))] = true;
         }
         uint64 ep = settlement.epoch();
         vm.prank(address(settlement));
@@ -699,7 +690,7 @@ abstract contract QuintCoinsReplay is Test {
             uint256 b = uint256(x[r + 2]);
             uint256 c = uint256(x[r + 3]);
             uint256 want = uint256(x[r + 4]);
-            (bool skip, uint256 have) = _actual(code, a, b, c, want);
+            (bool skip, uint256 have) = _actual(code, a, b, c);
             if (skip) continue;
             ++compared;
             if (have == want) continue;
@@ -734,7 +725,7 @@ abstract contract QuintCoinsReplay is Test {
     }
 
     /// @dev What the contracts hold for one row; `skip` where a named departure says the row is not comparable now.
-    function _actual(uint256 code, uint256 a, uint256 b, uint256 c, uint256 want)
+    function _actual(uint256 code, uint256 a, uint256 b, uint256 c)
         private
         returns (bool skip, uint256 have)
     {
@@ -752,13 +743,7 @@ abstract contract QuintCoinsReplay is Test {
             return (false, code == 10 ? u : k);
         }
         if (code == 18) return (false, stakes.checked(_entryId(a), accounts[b]) ? 1 : 0);
-        if (code == 19) {
-            bytes32 pair = _pair(a, b);
-            if (!noted[pair]) return (_skip(D_LATEST_PASSED), 0);
-            (bool passed,) = stakes.latestPassed(_entryId(a), accounts[b]);
-            if (uncountedPass[pair] && !passed && want == 1) return (_skip(D_LATEST_PASSED), 0);
-            return (false, passed ? 1 : 0);
-        }
+        if (code == 19) return (_skip(D_LATEST_PASSED), 0);
         if (code == 21) {
             ICoinBounties.Bounty memory bo = bounties.bountyOf(a);
             if (bo.confirmed) return (false, 1);

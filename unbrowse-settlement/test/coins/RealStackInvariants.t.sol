@@ -325,7 +325,7 @@ contract RealStackHandler is Test {
     }
 
     function _strangerTarget(uint256 t, uint256 sel) private view returns (address, bytes4) {
-        bytes4[17] memory sels = [
+        bytes4[16] memory sels = [
             RouteCoins.launch.selector,
             RouteCoins.buy.selector,
             RouteCoins.sell.selector,
@@ -335,7 +335,6 @@ contract RealStackHandler is Test {
             CoinStakes.requestUnstake.selector,
             CoinStakes.withdraw.selector,
             CoinStakes.noteLine.selector,
-            CoinStakes.reportFailed.selector,
             CoinStakes.payHolders.selector,
             CoinStakes.claim.selector,
             CoinFetch.onLine.selector,

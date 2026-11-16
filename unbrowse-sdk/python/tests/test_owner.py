@@ -64,7 +64,7 @@ COMMANDS = {
     "coin_holdings": lambda a: {
         "wallet": "0xW", "owed_as_contributor_usdc": 0.25, "fetch_delay": 86400,
         "coins": [{"coin": "0xC", "entry": ENTRY, "state": "trading", "held": 40.0, "lots": [{"delay": 86400, "earning": 60.0, "pending": 0.0, "unstaking": 0.0, "ready_at": 0}],
-                   "owed_usdc": 0.12, "parked_usdc": 0.0, "checked": True, "latest_passed": True, "price": 0.5, "value_unb": 50.0}],
+                   "owed_usdc": 0.12, "parked_usdc": 0.0, "checked": True, "price": 0.5, "value_unb": 50.0}],
     },
     "coin_launch": _coin_done,
     "coin_buy": _coin_done,

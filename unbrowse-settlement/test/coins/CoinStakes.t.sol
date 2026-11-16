@@ -283,7 +283,7 @@ contract CoinStakesTest is StackBase {
         assertEq(_lot(coin, alice, 2 hours).readyAt, twoReady);
     }
 
-    // ─────────────────────────────────────────────────────────────── noteLine and reportFailed
+    // ─────────────────────────────────────────────────────────────── noteLine
 
     function test_only_settlement_notes_lines() public {
         vm.prank(stranger);
@@ -299,9 +299,7 @@ contract CoinStakesTest is StackBase {
         assertTrue(stakes.checked(E, lister));
         _note(bob, alice); // a seeder that is not the contributor serves bob
         assertTrue(stakes.checked(E, bob));
-        (bool passed, uint64 ep) = stakes.latestPassed(E, bob);
-        assertTrue(passed);
-        assertEq(ep, settlement.epoch());
+        assertFalse(stakes.checked(E, stranger));
     }
 
     /// `controllerOf`: a line between two wallets of one party checks nobody.
@@ -310,43 +308,29 @@ contract CoinStakesTest is StackBase {
         _note(alice, lister);
         assertFalse(stakes.checked(E, alice));
         assertFalse(stakes.checked(E, lister));
-        (bool passed,) = stakes.latestPassed(E, alice);
-        assertTrue(passed); // its own latest call still passed
     }
 
-    function test_a_line_that_does_not_count_changes_neither_flag_nor_check() public {
+    function test_a_line_that_does_not_count_checks_nobody() public {
         vm.startPrank(address(settlement));
         stakes.noteLine(E, alice, lister, 5, false, true);
         stakes.noteLine(E, alice, lister, 6, true, false); // passed but under the route fee (R4.33)
         vm.stopPrank();
-        (bool passed, uint64 ep) = stakes.latestPassed(E, alice);
-        assertFalse(passed);
-        assertEq(ep, 5);
         assertFalse(stakes.checked(E, alice));
+        assertFalse(stakes.checked(E, lister));
     }
 
-    function test_a_late_claim_of_an_earlier_line_never_overwrites_a_later_one() public {
-        vm.startPrank(address(settlement));
-        stakes.noteLine(E, alice, lister, 9, false, true);
-        stakes.noteLine(E, alice, lister, 8, true, true);
-        vm.stopPrank();
-        (bool passed, uint64 ep) = stakes.latestPassed(E, alice);
-        assertFalse(passed);
-        assertEq(ep, 9);
-        assertTrue(stakes.checked(E, alice)); // the counting line still checked it: a check never lapses
-    }
-
-    /// A failure report changes only the reporter's own flag.
-    function test_a_report_of_failure_changes_only_the_reporters_flag() public {
+    /// `coin.unstake-on-fail` (14 Nov 2026): a failed line records nothing on the chain. It neither undoes a check (a check
+    /// never lapses) nor writes or emits anything; a payer whose call failed asks its own stake back instead.
+    function test_a_failed_line_records_nothing() public {
         _note(alice, lister);
-        _note(bob, lister);
-        vm.prank(bob);
-        stakes.reportFailed(E);
-        (bool a,) = stakes.latestPassed(E, alice);
-        (bool b,) = stakes.latestPassed(E, bob);
-        assertTrue(a);
-        assertFalse(b);
-        assertTrue(stakes.checked(E, bob));
+        vm.recordLogs();
+        vm.prank(address(settlement));
+        stakes.noteLine(E, alice, lister, 9, false, true);
+        assertEq(vm.getRecordedLogs().length, 0, "a failed line emits nothing");
+        assertTrue(stakes.checked(E, alice), "and leaves the check it had");
+        vm.prank(address(settlement));
+        stakes.noteLine(E, bob, lister, 9, false, true);
+        assertFalse(stakes.checked(E, bob), "and checks nobody");
     }
 
     // ─────────────────────────────────────────────────────────────── income

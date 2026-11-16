@@ -5,9 +5,9 @@
 //! over them, so two nodes reading one chain rank alike.
 //!
 //! - **Counted stake** (`counted_stake`): a wallet's staked coins in an entry's coin count only when the wallet has
-//!   checked the entry (`coin.check`, the contract's `Checked` record) and its own latest paid call on the entry passed
-//!   (the contract's latest-passed flag, `LineNoted`; `open.latest-call-rule`). Coins asked back are no longer staked
-//!   and count for nothing from the moment they are asked. Each lot counts by its exit delay (`exit_delay_weight`).
+//!   checked the entry (`coin.check`, the contract's `Checked` record). A failure moves it by the payer's own unstake
+//!   (`coin.unstake-on-fail`, 14 Nov 2026: the chain records no failure, so there is no latest-call clause). Coins asked
+//!   back are no longer staked and count for nothing from the moment they are asked. Each lot counts by its exit delay (`exit_delay_weight`).
 //! - **Collateral** `Q`: the counted coins valued at the lower of the coin's time-weighted price over
 //!   `RANK_PRICE_WINDOW` and what selling them would return as the last out, after every unstaked coin outside the
 //!   curve was sold first (`collateral`).
@@ -67,12 +67,9 @@ pub enum StakeEvent {
     Unstaked { coin: Address, wallet: Address, delay: u64, amount: U256 },
     /// `Checked(entryId, wallet)`: the wallet checked the entry, once and for good (`coin.check`).
     Checked { entry: B256, wallet: Address },
-    /// `LineNoted(entryId, wallet, epoch, passed)`: the wallet's latest paid call on the entry, as the contract kept it.
-    /// The contract emits it only when it records it (an earlier epoch never overwrites a later one).
-    Noted { entry: B256, wallet: Address, epoch: u64, passed: bool },
 }
 
-/// Every wallet's staked lots, checks and latest-passed flags, as CoinStakes' events built them up to block `to`.
+/// Every wallet's staked lots and checks, as CoinStakes' events built them up to block `to`.
 #[derive(Clone, Debug, Default)]
 pub struct StakeBook {
     /// The last block read into it.
@@ -82,8 +79,6 @@ pub struct StakeBook {
     /// coin → every wallet that ever staked in it.
     pub stakers: HashMap<Address, BTreeSet<Address>>,
     pub checked: HashSet<(B256, Address)>,
-    /// (entry, wallet) → (epoch, passed) of its latest paid call.
-    pub latest: HashMap<(B256, Address), (u64, bool)>,
 }
 
 impl StakeBook {
@@ -102,19 +97,12 @@ impl StakeBook {
             StakeEvent::Checked { entry, wallet } => {
                 self.checked.insert((entry, wallet));
             }
-            StakeEvent::Noted { entry, wallet, epoch, passed } => {
-                let kept = self.latest.entry((entry, wallet)).or_insert((epoch, passed));
-                if epoch >= kept.0 {
-                    *kept = (epoch, passed);
-                }
-            }
         }
     }
 
-    /// Whether `wallet`'s stake in `entry`'s coin counts (`rank.counted-stake`): it checked the entry and its own latest
-    /// paid call on it passed.
+    /// Whether `wallet`'s stake in `entry`'s coin counts (`rank.counted-stake`): it checked the entry.
     pub fn counts(&self, entry: B256, wallet: Address) -> bool {
-        self.checked.contains(&(entry, wallet)) && self.latest.get(&(entry, wallet)).is_some_and(|(_, passed)| *passed)
+        self.checked.contains(&(entry, wallet))
     }
 
     /// Coins staked in `coin` by anyone and not asked back, in base units.
@@ -274,27 +262,19 @@ mod tests {
     }
 
     #[test]
-    fn a_stake_counts_only_once_checked_and_while_its_latest_call_passed() {
+    fn a_stake_counts_once_checked_and_stops_when_asked_back() {
         let (w, other) = (Address::repeat_byte(1), Address::repeat_byte(2));
         let mut b = StakeBook::default();
         b.apply(&StakeEvent::Staked { coin: coin(), wallet: w, delay: RANK_MEDIAN_DELAY, amount: coins(100) });
         b.apply(&StakeEvent::Staked { coin: coin(), wallet: other, delay: RANK_MEDIAN_DELAY, amount: coins(1000) });
         assert_eq!(counted_stake(&b, entry(), coin()), 0.0, "nobody checked");
         b.apply(&StakeEvent::Checked { entry: entry(), wallet: w });
-        assert_eq!(counted_stake(&b, entry(), coin()), 0.0, "checked, but no paid call on record");
-        b.apply(&StakeEvent::Noted { entry: entry(), wallet: w, epoch: 5, passed: true });
         assert_eq!(counted_stake(&b, entry(), coin()), 50.0, "100 coins at the median delay count half");
-        // Its own latest call fails: its stake stops counting, whatever else holds.
-        b.apply(&StakeEvent::Noted { entry: entry(), wallet: w, epoch: 6, passed: false });
-        assert_eq!(counted_stake(&b, entry(), coin()), 0.0, "the latest call failed");
-        // A late claim of an earlier passed line never overwrites the later failure.
-        b.apply(&StakeEvent::Noted { entry: entry(), wallet: w, epoch: 5, passed: true });
-        assert_eq!(counted_stake(&b, entry(), coin()), 0.0, "an earlier epoch doesn't overwrite a later one");
-        b.apply(&StakeEvent::Noted { entry: entry(), wallet: w, epoch: 7, passed: true });
-        assert_eq!(counted_stake(&b, entry(), coin()), 50.0, "a later passed call counts it again");
-        // The other wallet's latest call passed but it never checked: its stake never counts.
-        b.apply(&StakeEvent::Noted { entry: entry(), wallet: other, epoch: 7, passed: true });
-        assert_eq!(counted_stake(&b, entry(), coin()), 50.0);
+        // `coin.unstake-on-fail`: its own call fails, so its node asks the stake back; it stops counting at once.
+        b.apply(&StakeEvent::Unstaked { coin: coin(), wallet: w, delay: RANK_MEDIAN_DELAY, amount: coins(100) });
+        assert_eq!(counted_stake(&b, entry(), coin()), 0.0, "asked back after its failed call");
+        b.apply(&StakeEvent::Staked { coin: coin(), wallet: w, delay: RANK_MEDIAN_DELAY, amount: coins(100) });
+        assert_eq!(counted_stake(&b, entry(), coin()), 50.0, "staked again, its check still stands");
         // A check of another entry is no check of this one.
         b.apply(&StakeEvent::Checked { entry: B256::repeat_byte(0xee), wallet: other });
         assert_eq!(counted_stake(&b, entry(), coin()), 50.0);
@@ -305,7 +285,6 @@ mod tests {
         let w = Address::repeat_byte(1);
         let mut b = StakeBook::default();
         b.apply(&StakeEvent::Checked { entry: entry(), wallet: w });
-        b.apply(&StakeEvent::Noted { entry: entry(), wallet: w, epoch: 1, passed: true });
         b.apply(&StakeEvent::Staked { coin: coin(), wallet: w, delay: 3600, amount: coins(150) });
         b.apply(&StakeEvent::Staked { coin: coin(), wallet: w, delay: 7 * 86_400, amount: coins(80) });
         let want = 150.0 * exit_delay_weight(3600) + 80.0 * exit_delay_weight(7 * 86_400);
@@ -318,7 +297,6 @@ mod tests {
         for i in 0..10u8 {
             let x = Address::repeat_byte(10 + i);
             split.apply(&StakeEvent::Checked { entry: entry(), wallet: x });
-            split.apply(&StakeEvent::Noted { entry: entry(), wallet: x, epoch: 1, passed: true });
             split.apply(&StakeEvent::Staked { coin: coin(), wallet: x, delay: 3600, amount: coins(15) });
         }
         assert!((counted_stake(&split, entry(), coin()) - 150.0 * exit_delay_weight(3600)).abs() < 1e-9);

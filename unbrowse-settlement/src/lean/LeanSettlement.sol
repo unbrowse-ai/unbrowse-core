@@ -243,7 +243,7 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     Listings public immutable listings;
     /// @notice Where each line's route share goes (`coin.fetch-pays`, `coin.fetch-buys`, `coin.split`).
     ICoinFetch public immutable fetch;
-    /// @notice Where each line is noted for checks and the latest-passed flag (`coin.check`, `rank.counted-stake`).
+    /// @notice Where each line is noted for checks (`coin.check`).
     ICoinStakes public immutable coinStakes;
     /// @notice Where each counting line's price is counted for bounties released by use (`coin.bounty-by-use`).
     ICoinBounties public immutable coinBounties;
@@ -945,13 +945,13 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         // nothing, counts for no bounty and sets no flag (R4.33). The price is the one in force for the voucher's epoch
         // (`priceAt`), so a price listed anew after the line was signed never changes whether it counts.
         // A line its contributor's own party paid (`controllerOf`) moves money between one party's pockets: it is paid,
-        // but counts for nothing either: no check, no flag, no bounty use, no credit window (R6.38).
+        // but counts for nothing either: no check, no bounty use, no credit window (R6.38).
         uint256 least = _priceAt(e, v.epoch);
         bool counts = line.passed && amount >= (least == 0 ? 1 : least)
             && controllerOf(v.payer) != controllerOf(contributor);
         // A failed line is free, whatever share of its payer's lines fail (`decide.failed-fetch-always-free`): it pays
-        // nobody and takes nothing from the deposit or the key's cap. It is still noted (a failed line clears its
-        // payer's latest-passed flag).
+        // nobody and takes nothing from the deposit or the key's cap. It is still noted, which records nothing since 14 Nov
+        // 2026 (`coin.unstake-on-fail`: a payer whose call failed asks its own stake back).
         if (!line.passed) return;
 
         uint256 claimed = _claimed[v.payer][v.agent][v.epoch] + amount;

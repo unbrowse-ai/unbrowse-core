@@ -90,7 +90,7 @@ contract ClaimsTest is LeanClaims {
     }
 
     /// @notice The bounties' count and the fetch are called once per entry and payer, with the sums of the call's lines;
-    ///         every line is noted.
+    ///         every counting line checks its payer.
     function test_the_coin_calls_are_summed_per_entry_and_payer() public {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](4);
         ls[0] = _line(0, entryA, PRICE, true, server);
@@ -102,18 +102,16 @@ contract ClaimsTest is LeanClaims {
         Vm.Log[] memory logs = vm.getRecordedLogs();
         uint256 paidA;
         uint256 paidB;
-        uint256 lines;
         for (uint256 i; i < logs.length; ++i) {
             if (logs[i].emitter == address(coinFetch) && logs[i].topics[0] == ICoinFetch.LinePaid.selector) {
                 (uint256 u,,) = abi.decode(logs[i].data, (uint256, uint256, uint256));
                 if (logs[i].topics[1] == entryA) paidA += u == 0 ? 0 : 1;
                 if (logs[i].topics[1] == entryB) paidB += u == 0 ? 0 : 1;
             }
-            if (logs[i].emitter == address(coinStakes) && logs[i].topics[0] == ICoinStakes.LineNoted.selector) ++lines;
         }
         assertEq(paidA, 1, "one fetch call for entry A");
         assertEq(paidB, 1, "one for entry B");
-        assertEq(lines, 3, "every counting line noted (the one under the fee notes no flag)");
+        assertTrue(coinStakes.checked(entryA, payer) && coinStakes.checked(entryB, payer), "each entry's counting lines check the payer");
         uint256 routeA = PRICE * 65 / 100 + 2 * PRICE * 65 / 100 + (FEE - 1) * 65 / 100;
         assertEq(coinFetch.owedOf(lister), routeA, "each line split on its own, then summed");
         assertEq(coinFetch.owedOf(lister2), PRICE * 65 / 100);
@@ -168,11 +166,11 @@ contract ClaimsTest is LeanClaims {
     // ─────────────────────────────────────────────────────────────── failed lines
 
     /// @notice A failed line pays nobody: no deposit, no site, no burn, no route share, no
-    ///         bounty count; it clears its payer's latest-passed flag.
-    function test_a_failed_line_pays_nobody_and_clears_the_flag() public {
+    ///         bounty count, and it leaves the payer's check as it was (`coin.unstake-on-fail`: the chain records no
+    ///         failure).
+    function test_a_failed_line_pays_nobody_and_records_nothing() public {
         _claimLines(payer, _one(_line(0, entryA, PRICE, true, server)));
-        (bool passed,) = coinStakes.latestPassed(entryA, payer);
-        assertTrue(passed);
+        assertTrue(coinStakes.checked(entryA, payer));
         uint256 held = usdc.balanceOf(address(s));
         uint256 owed = coinFetch.owedOf(lister);
         uint256 burn = s.burnBuffer();
@@ -182,8 +180,7 @@ contract ClaimsTest is LeanClaims {
         assertEq(usdc.balanceOf(address(s)), held);
         assertEq(coinFetch.owedOf(lister), owed, "no route share");
         assertEq(s.burnBuffer(), burn);
-        (passed,) = coinStakes.latestPassed(entryA, payer);
-        assertFalse(passed, "the failed line is noted");
+        assertTrue(coinStakes.checked(entryA, payer), "a check never lapses, a failed line least of all");
     }
 
     /// @notice A failed line is free however many fail (`decide.failed-fetch-always-free`): six of six failed lines
@@ -201,8 +198,6 @@ contract ClaimsTest is LeanClaims {
         assertEq(s.burnBuffer(), 0, "no burn");
         assertEq(coinBounties.lastCounted(entryA, payer), 0, "no bounty counts it");
         assertFalse(coinStakes.checked(entryA, payer), "it checks nobody");
-        (bool passed,) = coinStakes.latestPassed(entryA, payer);
-        assertFalse(passed);
     }
 
     // ─────────────────────────────────────────────────────────────── gas
@@ -472,8 +467,6 @@ contract ClaimsModelTest is LeanStack {
         assertEq(usdc.balanceOf(address(coinStakes)), before, "paidAfterBreak");
         (uint256 after_,,) = s.account(A3);
         assertEq(after_, bal, "failedCost");
-        (bool passed,) = coinStakes.latestPassed(B1, A3);
-        assertFalse(passed);
 
         // Settlement kept the site's and the burn's parts of the 21 paid lines: 30 and 5 of each.
         (, bytes32 d,,) = s.entry(B1);

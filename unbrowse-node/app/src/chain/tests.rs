@@ -677,7 +677,7 @@ async fn a_mainnet_deploy_builds_settlement_on_unbs_v4_pool() {
     let minter = ProviderBuilder::new().wallet(usdc_owner.clone()).connect_http(anvil.url().parse().unwrap());
     assert!(USDC::new(net.usdc, &minter).faucet(v4.manager, held).send().await.unwrap().get_receipt().await.unwrap().status());
     let multisig = Address::repeat_byte(0x5a);
-    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-mainnet".into()), ("UNBROWSE_RPC", anvil.url()), ("UNBROWSE_ARC_MAINNET_PLATFORM", format!("{multisig:#x}"))]);
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-mainnet".into()), ("UNBROWSE_RPC", anvil.url()), ("UNBROWSE_ARC_MAINNET_FEE_RECIPIENT", format!("{multisig:#x}"))]);
 
     let operator = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&operator).unwrap();
@@ -686,6 +686,7 @@ async fn a_mainnet_deploy_builds_settlement_on_unbs_v4_pool() {
     let (_, file) = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.expect("deployed on UNB's v4 pool");
     let d = file.deployment.unwrap();
     assert_eq!((d.usdc, d.usdc_decimals, d.unb), (net.usdc, 6, unb), "Arc's USDC and the live UNB");
+    assert_eq!(RouteCoins::new(d.coins.route_coins, &p).FEE_RECIPIENT().call().await.unwrap(), multisig, "the curves' fee goes to the address named, never the deploying key");
     let s = LeanSettlement::new(d.settlement, &p);
     assert_eq!(s.pool().call().await.unwrap(), d.pool, "Settlement swaps through the adapter");
     let a = V4UnbPool::new(d.pool, &p);
@@ -745,10 +746,16 @@ async fn a_top_up_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest()
     let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
     let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (me, gas_units(0.75))).await.unwrap();
     mint_stand_in(&anvil.url(), &circle, net.usdc, me, 0.75).await;
-    assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), Some(0.5), "0.5 deposited");
+    // What stays for gas is the larger of the 0.25 asked and a full claim's gas at twice today's price (`claim_reserve`),
+    // rounded up to the token's unit; the rest goes into the deposit.
+    let claims = gas_f(claim_reserve(crate::chain::gas_price(&p).await.unwrap()));
+    let kept = units(0.25f64.max(claims), 6, Round::Up);
+    let moved = U256::from(750_000u64) - kept;
+    println!("a claim's gas reserve here is {claims} USDC; {} kept for gas", d.usdc_f(kept));
+    assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), Some(d.usdc_f(moved.min(U256::from(500_000u64)))), "up to 0.5 deposited, the gas kept");
     let s = LeanSettlement::new(d.settlement, &p);
-    assert_eq!(s.account(me).call().await.unwrap().balance, U256::from(500_000u64), "0.5 USDC, in 6 decimals");
-    assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), U256::from(250_000u64), "0.25 kept for gas");
+    assert_eq!(s.account(me).call().await.unwrap().balance, moved.min(U256::from(500_000u64)), "in 6 decimals");
+    assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), U256::from(750_000u64) - moved.min(U256::from(500_000u64)), "the rest kept for gas");
     let gas = gas_f(p.get_balance(me).await.unwrap());
     assert!(gas > 0.74 && gas < 0.75, "the approve and the deposit paid their gas from it: {gas}");
     println!("after the top-up: deposit 0.5, wallet 0.25 USDC; the two writes took {} of gas", 0.75 - gas);
@@ -1403,7 +1410,8 @@ fn a_network_with_no_measured_epoch_cant_be_deployed_on() {
     assert!(epoch_blocks(net, None).unwrap_err().contains("epoch_blocks"));
     assert!(epoch_blocks(net, Some(0)).is_err(), "zero is none");
     let shipped: NetworkFile = serde_json::from_str(net.file).unwrap();
-    assert_eq!(shipped.epoch_blocks, None, "mainnet's is the owner's to measure");
+    // Measured by the owner before the deploy (`arc::tests::a_networks_epoch_blocks_are_a_day_of_its_blocks`).
+    assert!(epoch_blocks(net, shipped.epoch_blocks).is_ok(), "mainnet's is measured and set before its deploy");
 }
 
 /// What the wallet says is left of the day is the blocks left, at a day's pace; never a rule, and never negative.
@@ -2933,9 +2941,10 @@ async fn the_listings_first_buy_that_may_still_land_is_not_sent_again() {
 
 /// A route coin end to end on a devnet: its contributor launches it, a paid fetch buys and stakes it for the payer by
 /// itself, the payer and the serving contributor are checked, the entry ranks by the payer's stake (counted by its exit
-/// delay), the payer's own failed call takes its stake out of the rank and a passed one puts it back, a stake whose
-/// owner never paid a call on the entry never counts, an unstake request stops a stake at once, and a stake the owner
-/// asks for goes on once. `cargo test -p unbrowse-node-app a_coin_is_launched -- --ignored --nocapture`
+/// delay), the payer's own failed call asks its stake back (`coin.unstake-on-fail`), which takes it out of the rank at
+/// once and sells nothing, the claim pass takes the coins home once their delay is out, a passed call's fetch stakes
+/// again and counts, the serving contributor's stake counts once it is checked, an unstake request stops a stake at
+/// once, and a stake the owner asks for goes on once. `cargo test -p unbrowse-node-app a_coin_is_launched -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]
 async fn a_coin_is_launched_bought_by_a_fetch_staked_and_ranked_on_a_local_chain() {
@@ -2972,7 +2981,7 @@ async fn a_coin_is_launched_bought_by_a_fetch_staked_and_ranked_on_a_local_chain
     coins::complete_own_buys(&chain, &payer).await.unwrap();
     let h = coins::holdings(&chain, &payer).await.unwrap();
     let held = h.coins.iter().find(|x| x.coin.parse::<Address>().ok() == Some(coin)).expect("the payer holds the coin");
-    assert!(held.checked && held.latest_passed, "checked by its counting call, which passed: {held:?}");
+    assert!(held.checked, "checked by its counting call: {held:?}");
     assert_eq!(held.parked_usdc, 0.0, "nothing left parked");
     let staked: f64 = held.lots.iter().map(|l| l.earning + l.pending).sum();
     assert!(staked > 0.0, "the fetch staked what it bought: {held:?}");
@@ -2996,25 +3005,48 @@ async fn a_coin_is_launched_bought_by_a_fetch_staked_and_ranked_on_a_local_chain
     assert!(r.score > 0.0 && r.market_cap > 0.0 && r.collateral > 0.0, "{r:?}");
     assert!((r.counted - staked * exit_delay_weight(DEFAULT_EXIT_DELAY)).abs() <= staked * 1e-9, "{} for {staked} staked", r.counted);
 
-    // The payer marks its own latest call failed: its stake stops counting (`rank.counted-stake`).
-    {
-        let s = as_signer(owner_signer(&payer).unwrap()).await.unwrap();
-        async { Ok::<_, String>(crate::rpc::mined!(CoinStakes::new(d.coins.coin_stakes, &s).reportFailed(entry), "reporting a failure")) }.await.unwrap();
-    }
-    assert_eq!(rank(&chain, entry).await.score, 0.0, "a stake whose latest call failed counts for nothing");
+    // `coin.unstake-on-fail`: the payer's own call on the entry fails, so its node asks back its whole stake there. Its
+    // stake stops counting at once, and none of it is sold. A second ask finds nothing left to ask back.
+    let holding = |who: &'static str| {
+        let (chain, payer, lister) = (&chain, &payer, &lister);
+        async move {
+            let keys: &unbrowse_core::MemoryStore = if who == "payer" { payer } else { lister };
+            coins::holdings(chain, keys).await.unwrap().coins.into_iter().find(|x| x.coin.parse::<Address>().ok() == Some(coin)).unwrap()
+        }
+    };
+    let asked = coins::unstake_on_fail(&chain, &payer, entry).await.expect("asked back after the failed call");
+    assert_eq!(asked.len(), 1, "its one lot, asked back whole");
+    assert_eq!(rank(&chain, entry).await.score, 0.0, "a stake asked back after a failed call counts for nothing");
+    let h = holding("payer").await;
+    assert!(h.lots.iter().all(|l| l.earning + l.pending == 0.0) && h.lots.iter().any(|l| (l.unstaking - staked).abs() <= staked * 1e-9), "all of it waiting out its delay: {h:?}");
+    assert_eq!(h.held, held.held, "nothing sold");
+    assert!(coins::unstake_on_fail(&chain, &payer, entry).await.unwrap().is_empty(), "nothing left to ask back");
+    // The claim pass takes the coins home once the lot's delay is out, and not before.
+    assert!(coins::withdraw_ready(&chain, &payer).await.unwrap().is_empty(), "not ready yet");
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (DEFAULT_EXIT_DELAY + 1,)).await.unwrap();
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    assert_eq!(coins::withdraw_ready(&chain, &payer).await.unwrap().len(), 1, "home once ready");
+    let h = holding("payer").await;
+    assert!((h.held - held.held - staked).abs() <= staked * 1e-9, "back in the wallet, unsold: {h:?}");
+    // A later passed call: its fetch buys and stakes for the payer again, and that stake counts.
     pay(true).await.expect("claimed");
-    assert!(rank(&chain, entry).await.score > 0.0, "a later passed call counts it again");
+    coins::complete_own_buys(&chain, &payer).await.unwrap();
+    let r = rank(&chain, entry).await;
+    assert!(r.score > 0.0, "a later passed call's stake counts: {r:?}");
+    let staked: f64 = holding("payer").await.lots.iter().map(|l| l.earning + l.pending).sum();
 
-    // The lister stakes its launch coins for a week: checked, but it never paid a call on its own entry, so its stake
-    // never counts (`rank.counted-stake`: its own latest paid call must have passed).
-    let before = rank(&chain, entry).await.counted;
-    let lister_coins = coins::holdings(&chain, &lister).await.unwrap().coins.iter().find(|x| x.coin.parse::<Address>().ok() == Some(coin)).unwrap().held;
+    // The lister stakes its launch coins for a week. It served a counting line, so it is checked (`coin.check`), and
+    // with no latest-call clause its stake counts, by its week-long delay (`rank.counted-stake`).
+    let before = r.counted;
+    let lister_coins = holding("lister").await.held;
     coins::stake(&chain, &lister, entry, lister_coins / 2.0, 7 * 86_400).await.expect("the lister stakes");
-    assert!((rank(&chain, entry).await.counted - before).abs() <= before * 1e-9, "the lister's stake adds nothing it hasn't earned by a call of its own");
+    let want = before + lister_coins / 2.0 * exit_delay_weight(7 * 86_400);
+    assert!((rank(&chain, entry).await.counted - want).abs() <= want * 1e-9, "the checked lister's stake counts by its delay");
 
     // An unstake request stops the payer's stake at once.
+    let lister_counted = lister_coins / 2.0 * exit_delay_weight(7 * 86_400);
     coins::request_unstake(&chain, &payer, entry, DEFAULT_EXIT_DELAY, staked).await.expect("asked back");
-    assert_eq!(rank(&chain, entry).await.score, 0.0, "coins asked back count for nothing");
+    assert!((rank(&chain, entry).await.counted - lister_counted).abs() <= lister_counted * 1e-9, "the payer's coins asked back count for nothing");
     let lots = coins::holdings(&chain, &payer).await.unwrap().coins.into_iter().find(|x| x.coin.parse::<Address>().ok() == Some(coin)).unwrap().lots;
     assert!(lots.iter().any(|l| l.unstaking > 0.0 && l.ready_at > 0), "waiting out its delay: {lots:?}");
 
@@ -3178,7 +3210,7 @@ async fn a_confirm_keeps_its_cap_when_the_price_is_pushed_on_a_local_chain() {
     unbrowse_core::load_or_create(&lister).unwrap();
     let b_addr = owner_address(&lister).unwrap();
     faucet(&chain, &lister, 1_000.0).await.unwrap();
-    set_fee(&chain, &lister, 0.01, None).await.unwrap();
+    set_test_fee(0.01);
     list_entry(&chain, &lister, "route-b", "news.example", "Search news").await.unwrap();
     let entry = test_entry("route-b");
     // The poster's first call credits the entry; the lister launches its coin and the snipe window passes.
@@ -3256,7 +3288,7 @@ async fn a_bounty_allowed_before_its_coin_waits_for_a_hand_confirm_on_a_local_ch
     unbrowse_core::load_or_create(&lister).unwrap();
     let b_addr = owner_address(&lister).unwrap();
     faucet(&chain, &lister, 1_000.0).await.unwrap();
-    set_fee(&chain, &lister, 0.01, None).await.unwrap();
+    set_test_fee(0.01);
     list_entry(&chain, &lister, "route-b", "news.example", "Search news").await.unwrap();
     let entry = test_entry("route-b");
     let epoch = current_epoch(&chain).await.unwrap();
