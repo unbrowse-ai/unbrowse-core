@@ -1009,7 +1009,10 @@ pub fn with_other_pages(url: &str, found: Vec<(String, String)>, others: &[Strin
 fn clef() -> Option<unbrowse_learn::judge::TypesafeJudge> {
     let key = std::env::var("TYPESAFE_API_KEY")
         .ok()
-        .or_else(|| keyring::Entry::new("network.unbrowse.clef", "api-key").ok()?.get_password().ok())?;
+        .or_else(|| {
+            let item = keyring::Entry::new("network.unbrowse.clef", "api-key").ok()?;
+            unbrowse_core::keystore::retrying(|| item.get_password()).ok()
+        })?;
     Some(unbrowse_learn::judge::TypesafeJudge::new(key.trim()))
 }
 
