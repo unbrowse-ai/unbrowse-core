@@ -332,7 +332,7 @@ mod tests {
                 method: req.method.clone(),
                 url: req.url.clone(),
                 request_headers: req.headers.clone(),
-                request_body: req.text().map(String::from),
+                request_body: req.body.as_deref().map(unbrowse_route::wire::carried),
                 status,
                 response_headers,
                 response_body: Some(body),

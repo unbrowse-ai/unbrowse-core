@@ -362,7 +362,8 @@ impl ChromeFetch {
                         // instead is told apart by its address (`answer::detour`).
                         url: at.url.clone(),
                         request_headers: req.headers.clone(),
-                        request_body: req.text().map(String::from),
+                        // The bytes sent, carried as text where they are one and marked where not (`wire::carried`).
+                        request_body: req.body.as_deref().map(unbrowse_route::wire::carried),
                         status,
                         response_headers: set_on_the_way.into_iter().chain(headers).collect(),
                         response_body: (!body.is_empty()).then_some(body),
@@ -448,6 +449,7 @@ impl ChromeFetch {
             .get(wreq::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|m| m.to_ascii_lowercase().contains("text/event-stream"));
+        let binary = resp.headers().get(wreq::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).filter(|m| unbrowse_route::wire::named(m).is_some()).map(String::from);
         let response_body = if event_stream {
             // The events it has sent are the answer: the stream is the site's to keep open, not the call's to wait on.
             let body = self.rt.block_on(read_event_stream(resp.bytes_stream()));
@@ -460,9 +462,16 @@ impl ChromeFetch {
                     return Err(ReplayError::Transport(format!("the answer is larger than {max} bytes: someone else's route gets no more than that")));
                 }
                 let read = crate::egress::read_stream_capped(Box::pin(resp.bytes_stream()), max);
-                String::from_utf8_lossy(&self.rt.block_on(read).map_err(ReplayError::Transport)?).into_owned()
+                unbrowse_route::wire::reply_read(binary.as_deref().unwrap_or_default(), &self.rt.block_on(read).map_err(ReplayError::Transport)?)
             }
-            None => self.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
+            None => match binary {
+                // A binary answer of a codec the engine reads is read as the JSON it holds, as a walk records it.
+                Some(mime) => {
+                    let bytes = self.rt.block_on(resp.bytes()).map_err(|e| ReplayError::Transport(format!("{e}")))?;
+                    unbrowse_route::wire::reply_read(&mime, &bytes)
+                }
+                None => self.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
+            },
             }
         };
         Ok((status, response_headers, response_body))
