@@ -567,7 +567,9 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
     // site's status says: some value of the walk's rode along where no input reaches it.
     // A route a confirming browse saw answer with records at a place answers without that place: no records for the
     // value asked (the page's title, its chrome, the session's earlier searches), whatever else it says.
-    if ok && page && learn::confirm::lacks_its_records(route, data) {
+    // Read by the call on its answer whole (`run::records_where_seen`), never on `data`: the reply's fields and its cut
+    // may leave the place out of a right answer.
+    if ok && page && r.get("records").is_some_and(Value::is_null) {
         return Some(json!("its answer holds no records where the browser saw this route's records"));
     }
     if ok && page && answers_the_walk(route, ask.given, data) {

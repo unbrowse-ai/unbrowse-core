@@ -2292,3 +2292,34 @@ fn an_answer_without_a_price_for_another_value_is_a_search_that_found_nothing() 
     assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut never));
 }
 
+
+/// Whether a called route's answer holds its records is read on the answer whole, where a confirming browse saw them
+/// (`Heard::records_at`), never on the reply's view of it: the fields a reply shows (here the ones an agent named, as a
+/// feed's view keeps only its text) leave the place out of a right answer, and read there a confirmed route was served
+/// by the browser for every value (a news feed's confirmed route, live). The reply says how many records it holds there.
+#[test]
+fn a_routes_records_are_read_on_its_answer_whole_not_on_the_replys_view() {
+    let rows: Vec<String> = (0..60).map(|n| format!(r#"{{"id":{n},"title":"teapot number {n}, glazed stoneware from the shop's own kilns","price":{n}}}"#)).collect();
+    let body: &'static str = Box::leak(format!(r#"{{"query":"teapot","results":[{}]}}"#, rows.join(",")).into_boxed_str());
+    let (home, rt, node, a, port) = node_and_site("records-on-the-whole", vec![(200, body)]);
+    let url = format!("http://127.0.0.1:{port}/api/items?q=teapot");
+    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
+    store::update_route(&route.id, |r| {
+        r.provisional = false;
+        r.heard.said_back = Some("teapot".into());
+        r.heard.records_at = Some("results".into());
+        r.fields = vec!["query".into()];
+        r.judged.fields = true;
+    })
+    .unwrap();
+    let body = DoBody { goal: "search the items".into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
+    assert_eq!(r["how"], "called", "{r}");
+    assert!(r["result"]["data"].get("results").is_none(), "the reply's view holds only the named field: {r}");
+    assert_eq!(r["result"]["records"], json!(60), "{r}");
+    // An answer without the place holds no records there, whatever its view shows.
+    let stored = store::load_route(&route.id).unwrap();
+    assert_eq!(crate::run::records_where_seen(&stored, &json!({ "query": "teapot", "earlier": [{ "title": "teapot" }] })), Some(None));
+    assert_eq!(crate::run::records_where_seen(&stored, &json!({ "query": "qzxv", "results": [] })), Some(Some(0)), "an empty list there is the site finding nothing");
+    let _ = std::fs::remove_dir_all(&home);
+}

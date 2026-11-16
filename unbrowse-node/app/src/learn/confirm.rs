@@ -209,7 +209,8 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     // names the old value answers another value, and one alike on both walks naming neither answers something else:
     // each is judged as such below.
     let first_had_records = old_read.as_ref().is_some_and(|v| records_place(v, &was).is_some());
-    let for_the_value = |read: &serde_json::Value| route.heard.records_at.is_none() && first_had_records && records_place(read, &now).is_none() && records_place(read, &was).is_none();
+    let telling = telling_words(&now, &was);
+    let for_the_value = |read: &serde_json::Value| route.heard.records_at.is_none() && first_had_records && records_place(read, &telling).is_none() && records_place(read, &was).is_none();
     let nothing = |read: &serde_json::Value| found_nothing(&second.exchanges[j], read, &now, old_read.as_ref()) || nothing_at_its_records(route, read) || for_the_value(read);
     if ours.is_empty() {
         // Nothing found on both sides (empty lists, no line of its own) is no difference: it confirms nothing.
@@ -233,9 +234,10 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
             return Confirmed::CannotTell { why };
         }
     }
-    // Said back: the lines of the route's answer that name a new value, for the value said most.
+    // Said back: the lines of the route's answer that name a new value, for the value said most; or, for a value a
+    // search reads word by word, its records saying the words that tell it from the old one (`says_back_by_records`).
     let said_back = now.iter().map(|v| v.to_lowercase()).map(|v| ours.iter().filter(|l| l.contains(&v)).count()).max().unwrap_or(0);
-    if said_back < 2 {
+    if said_back < 2 && !says_back_by_records(answer, &walked, &telling) {
         return differed("the route's answer never says the new value back");
     }
     if let Some((a, i)) = there {
@@ -258,6 +260,53 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
         }
     }
     Confirmed::Agreed
+}
+
+/// The words that tell the new values (`now`) from the ones a route was learned on (`was`): each new value whole, and
+/// each word of it (three letters or more) that no old value says. A search that reads a value word by word answers
+/// with records saying some of its words, seldom the whole of it ("zig" for "zig compiler"); a word both values share
+/// ("hotels" in "osaka hotels" and "tokyo hotels") tells nothing, and a page's frame says it whatever was asked.
+pub(crate) fn telling_words(now: &[String], was: &[String]) -> Vec<String> {
+    let words = |v: &str| v.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3).map(String::from).collect::<Vec<_>>();
+    let old: Vec<String> = was.iter().flat_map(|v| words(v)).collect();
+    let mut out: Vec<String> = now.iter().map(|v| v.to_lowercase()).collect();
+    for w in now.iter().flat_map(|v| words(v)) {
+        if !old.contains(&w) && !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// Whether `answer`, the route's, says the new value back by its records: the list of records that names a telling
+/// word (`telling_words`) most is at the same place in the browser's answer (`walked`), and half its records or more,
+/// two at least, name one. Held to the records, never to the page's lines: a frame's title or menu naming a word once
+/// or twice is no list of records naming it.
+fn says_back_by_records(answer: &serde_json::Value, walked: &serde_json::Value, telling: &[String]) -> bool {
+    let Some(place) = records_place(answer, telling).filter(|p| p != WHOLE) else { return false };
+    if records_place(walked, telling).as_deref() != Some(place.as_str()) {
+        return false;
+    }
+    let (naming, all) = naming_at(answer, &place, telling);
+    naming >= 2 && naming * 2 >= all
+}
+
+/// How many records `data` holds at `place` (`records_place`'s) that name one of `words`, and how many it holds.
+fn naming_at(data: &serde_json::Value, place: &str, words: &[String]) -> (usize, usize) {
+    fn there<'a>(v: &'a serde_json::Value, path: &[&str], out: &mut Vec<&'a serde_json::Value>) {
+        match (path.split_first(), v) {
+            (None, serde_json::Value::Array(a)) => out.extend(a.iter()),
+            (Some((&"[]", rest)), serde_json::Value::Array(a)) => a.iter().for_each(|x| there(x, rest, out)),
+            (Some((name, rest)), serde_json::Value::Object(o)) => o.iter().filter(|(k, _)| key_name(k) == *name).for_each(|(_, x)| there(x, rest, out)),
+            _ => {}
+        }
+    }
+    let data = &as_records(data);
+    let mut items = Vec::new();
+    let path: Vec<&str> = if place.is_empty() { Vec::new() } else { place.split('/').collect() };
+    there(data, &path, &mut items);
+    let naming = items.iter().filter(|x| x.is_object() && words.iter().any(|w| x.to_string().to_lowercase().contains(w.as_str()))).count();
+    (naming, items.len())
 }
 
 /// An answer as its records, for comparing: text a site serves as markup data (a feed, an XML list, often one line) is
@@ -520,7 +569,10 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
     let nothing = sighting_found_nothing(earlier.as_ref(), &first, &second, given);
     let browsers = the_browsers_answer(earlier.as_ref(), &first, &standing, &second, given);
     let word = moved(&first, given).first().map(|(_, _, now)| now.to_string());
-    let place = (!nothing).then(|| browsers.as_ref().and_then(|v| records_place(v, &word.iter().cloned().collect::<Vec<_>>()))).flatten();
+    // Where the records are is read by the words that tell the value from the one the route was learned on: a search
+    // that reads it word by word lists records saying some of its words.
+    let telling = telling_words(&word.iter().cloned().collect::<Vec<_>>(), &moved(&first, given).iter().map(|(_, was, _)| was.to_string()).collect::<Vec<_>>());
+    let place = (!nothing).then(|| browsers.as_ref().and_then(|v| records_place(v, &telling))).flatten();
     let saw_records = place.is_some();
     let standing = if may_stand_in(&verdict, saw_records, &first, &standing) || (standing.id == first.id && verdict == Confirmed::Agreed && saw_records) {
         match &verdict {
@@ -1407,5 +1459,60 @@ mod tests {
         let asked = HashMap::from([("q".to_string(), word.to_string())]);
         assert_eq!(compared(Some(&walk("brass", true)), &route(), Ok(&empty), &second, &asked), Confirmed::CannotTell { why: NO_RECORDS.into() });
         assert!(matches!(compared(Some(&walk("brass", true)), &route(), Ok(&empty), &walk("glass", true), &glass()), Confirmed::Differed { .. }));
+    }
+
+    /// A route learned on a two-word value, and the browser's walk and the route's call for another two-word value: the
+    /// feed's items say `word` (its first word) and never the value whole, as a news search reads a value word by word.
+    fn word_feed(word: &str, kinds: [&str; 4]) -> Trace {
+        let items: String = (0..8).map(|n| format!("<item><title>{word} {} {n}</title><link>https://news.example/{word}/{n}</link></item>", kinds[n % 4])).collect();
+        let mut e = call(&format!("https://shop.example/api/search?q={word}"), &format!("<?xml version=\"1.0\"?><rss><channel><title>News</title>{items}</channel></rss>"));
+        e.response_mime = "application/rss+xml".into();
+        Trace { exchanges: vec![e], inputs: Vec::new() }
+    }
+
+    fn two_words(was: &str) -> Route {
+        let mut r = route();
+        r.graph.steps[0].exchange = 0;
+        r.inputs[0].default = Some(was.into());
+        r
+    }
+
+    /// A search that reads its value word by word answers with records saying the words that tell the value from the
+    /// one the route was learned on ("zig" for "zig compiler"), seldom the value whole: those records, at the place the
+    /// browser's walk holds them, say it back, and the route that answers what the browser got is confirmed. Before, only
+    /// a line holding the value whole counted, and a news feed's confirmed route was browsed for such a value. The
+    /// place the confirm keeps is read by the same words.
+    #[test]
+    fn a_search_read_word_by_word_says_the_value_back_by_its_records() {
+        let first = word_feed("rust", ["release notes", "safety story", "compiler report", "crate review"]);
+        let second = word_feed("zig", ["release notes", "build story", "allocator report", "linker review"]);
+        let route = two_words("rust language");
+        let asked = HashMap::from([("q".to_string(), "zig compiler".to_string())]);
+        let answer = unbrowse_learn::answer::data_of(&second.exchanges[0], None).unwrap();
+        assert_eq!(compared(Some(&first), &route, Ok(&answer), &second, &asked), Confirmed::Agreed);
+        assert_eq!(compared(None, &route, Ok(&answer), &second, &asked), Confirmed::Agreed, "where the first walk is gone");
+        let telling = telling_words(&["zig compiler".into()], &["rust language".into()]);
+        assert_eq!(telling, vec!["zig compiler", "zig", "compiler"]);
+        assert_eq!(records_place(&answer, &telling).as_deref(), Some("records"));
+    }
+
+    /// A word the asked value shares with the one the route was learned on tells nothing, and a list that names it is no
+    /// list of the value's records: the route and the browser both answer with a strip of the site's own offers, each
+    /// naming "hotels", for "tokyo hotels" after "osaka hotels". It is not confirmed, and says so as before; nor is a
+    /// list where only one record of many names the new word.
+    #[test]
+    fn a_wrong_answer_sharing_one_word_with_the_asked_value_still_differs() {
+        let offers = serde_json::json!({ "offers": (0..8).map(|n| serde_json::json!({ "id": n, "title": format!("Hotels near you, deal {n}") })).collect::<Vec<_>>() });
+        let mut second = walk("tokyo hotels", false);
+        second.exchanges.push(call("https://shop.example/api/search?q=tokyo+hotels", &offers.to_string()));
+        let route = two_words("osaka hotels");
+        let asked = HashMap::from([("q".to_string(), "tokyo hotels".to_string())]);
+        let never = Confirmed::Differed { why: "the route's answer never says the new value back".into() };
+        assert_eq!(compared(None, &route, Ok(&offers), &second, &asked), never);
+        let once = serde_json::json!({ "offers": (0..8).map(|n| serde_json::json!({ "id": n, "title": if n == 3 { "Tokyo hotels deal".to_string() } else { format!("Hotels near you, deal {n}") } })).collect::<Vec<_>>() });
+        let mut third = walk("tokyo hotels", false);
+        third.exchanges.push(call("https://shop.example/api/search?q=tokyo+hotels", &once.to_string()));
+        assert_eq!(compared(None, &route, Ok(&once), &third, &asked), never, "one record of eight");
+        assert!(!telling_words(&["tokyo hotels".into()], &["osaka hotels".into()]).contains(&"hotels".to_string()));
     }
 }
