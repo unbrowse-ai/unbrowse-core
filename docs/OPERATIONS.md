@@ -128,6 +128,14 @@ nothing is published.
 | `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>`, then `unbrowse`, under the ref's dist-tag, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has with the same bytes is skipped, so a rerun finishes the job, and one it has with other bytes fails the run |
 | `release` | `blacksmith-2vcpu-ubuntu-2404` | a tag's alone, last, once npm has everything: `gh release create v$VERSION --verify-tag --latest`, with `SHA256SUMS` and stable-named dmgs (`releases/latest/download/Unbrowse-macos-<arch>.dmg`) |
 
+**Every published file is the one its job made.** The job that makes a file records its SHA-256 as a job output, which
+no later job can change (`artifact-hashes.py record-files`): `platforms` records each program archive, disk image and
+browser program before `sdks` runs any third-party build code, `sdks` records every file it hands on (the sdist and the
+manifest too), and `pack-updates` records `@unbrowse/updates`. `npm` and `release` publish a folder only when its files
+are exactly those, byte for byte (`verify-files`); an artifact replaced in between, or a file nobody recorded, stops the
+run. Packages are also checked against the release-signed inventory (`verify-artifact-manifest.mjs`), and the Python
+build tools are installed from hashes (`.github/scripts/requirements-release.txt`, `pip --require-hashes`).
+
 **When a run stops part way.** The GitHub release is the last thing a run makes, so it never names a release npm
 doesn't have, and the run is red.
 
@@ -205,24 +213,129 @@ at that moment, each signed the same metadata version and npm takes one. When th
 with `other bytes`: rerun its `Sign the update metadata` job, and it signs on top of the halt. When the halt loses, its
 run goes red with the same message: run it again straight away.
 
-**Rotating the root.** Root keys never touch CI. On an offline machine, with `openssl genpkey -algorithm ed25519 -out
-<name>.pem` for each new key (its public half is what `openssl pkey -in <name>.pem -pubout -outform DER | tail -c 32 |
-xxd -p -c 64` prints):
+**Rotating the root.** Root keys never touch CI. The node checks each successor root itself: threshold at least two,
+finite expiry, and root keys disjoint from targets/timestamp and the online release key. Until the owner ceremony is
+complete, the built-in root is still the single online release key for every role. A thief can sign targets and
+timestamp directly, or mint a conforming root 2 using two attacker root keys, separate target/timestamp keys and a
+finite expiry. Nodes that install that root accept the attack. A later binary with offline keys discards that old
+root because it replays the chain from its built-in root. After transition, only the offline root threshold can
+rotate roles, and targets require a separate 2-of-N threshold; the timestamp role is separate. Compromise of the
+release key alone can no longer publish targets or rotate trust. The empty-key exception expires at 2026-12-15 UTC:
+release builds warn before then and fail on or after that date (or when the exception is `None`). Node status reports
+`update root is a single online key` while that exception is active. After root 2 is built in or held, browser binaries
+and minimum-version policy must come from targets-signed metadata; an online-key legacy manifest cannot restore
+browser download authority or raise the minimum when metadata is missing, expired, rolled back or unavailable.
+
+**Owner ceremony before the transition release.** Generate root, targets and timestamp Ed25519 keys on separate
+offline devices or key stores. Root and targets need at least two distinct public keys; timestamp needs one. Keep all
+private keys and backups offline and outside the repository. Do not invent keys.
+
+**Order matters:** first merge and ship the release tooling that contains `co-sign` to `main`. The `targets-cosign`
+workflow checks out `main`, so switching the targets role to 2-of-N before that code is on `main` makes co-signed
+changes fail closed. `root-check` rejects a targets threshold of 2 or more unless the trusted `main` checkout contains
+the co-sign command.
 
 ```sh
-node .github/scripts/updates.mjs root-new unbrowse-node/updates/root/2.root.json \
-  --root <hex1>,<hex2>,<hex3>:2 --targets <targets hex>:1 --timestamp <timestamp hex>:1 --days 365
-node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json release.pem   # root 1's key
-node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json root1.pem     # and enough new ones
-node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json root2.pem
+umask 077
+checkout=$PWD
+keydir="$HOME/unbrowse-release-keys"
+mkdir -p "$keydir"
+cd "$keydir"
+for key in root-a root-b root-c targets-a targets-b timestamp; do
+  openssl genpkey -algorithm ed25519 -out "$key.pem"
+  openssl pkey -in "$key.pem" -pubout -outform DER > "$key.pub.der"
+  tail -c 32 "$key.pub.der" | od -An -vtx1 | tr -d ' \n' > "$key.hex"
+done
+cd "$checkout"
 ```
 
-Commit the file, set `UNBROWSE_TARGETS_KEY` and `UNBROWSE_TIMESTAMP_KEY` (PEM) in the `release` environment, and the
-next release or refresh publishes root 2 with metadata its new keys sign. Root 3 and after are signed by root N-1's
-root keys and their own, the same way. Before a root expires, sign the next: an expired root fails every node's check
-until the next is published. From 30 days before, the `root` job of the daily Updates run goes red and says which to
-sign (`updates.mjs root-check`), without stopping the timestamps. The root built in never expires.
+Read the `.hex` ids. First, while the checkout still has empty offline key constants, create root 2 using these role
+thresholds and sign it with the current release private key plus two root keys. `release.pem` is the current root-1 private key, held
+offline by its owner; GitHub cannot reveal a stored secret. If the owner does not have that key offline, recover it from
+its original key holder before starting the ceremony. The new root file needs root 1's signature and signatures from two
+of its new root keys:
 
+```sh
+node .github/scripts/updates.mjs root-rotate unbrowse-node/updates/root/2.root.json \
+  --root "$(cat "$keydir/root-a.hex"),$(cat "$keydir/root-b.hex"),$(cat "$keydir/root-c.hex"):2" \
+  --targets "$(cat "$keydir/targets-a.hex"),$(cat "$keydir/targets-b.hex"):2" \
+  --timestamp "$(cat "$keydir/timestamp.hex"):1" --days 365
+node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json "$keydir/release.pem"
+node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json "$keydir/root-a.pem"
+node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json "$keydir/root-b.pem"
+```
+
+Review the root JSON and signatures offline. Then fill the three `OFFLINE_*_KEYS` constants with the matching public
+ids and run the release build/tests: its built-in root is now version 2, so it discards any online-signed root 2 from
+trust.json and skips that stale entry when replaying a later offline-signed root 3. It rewrites `trust.json` to the
+verified chain as metadata is kept, without stale entries or duplicates. Commit root 2 and the public constants
+together; old binaries can follow root 2, while new binaries start at that root directly. Do not commit private keys,
+public DER intermediates or temporary files. Put `UNBROWSE_TARGETS_KEY` and `UNBROWSE_TIMESTAMP_KEY` (PEM values) in
+the protected `release` environment. **Do not put `UNBROWSE_TARGETS_KEY_2` in that same environment.** Keep that
+second targets key offline for a human co-signature, or put it in the separately protected `targets-cosign` environment
+with a different reviewer set. Both the daily update workflow and release workflow now upload the first signature as
+data; when targets change, the co-sign job independently fetches the currently published signed update metadata,
+recomputes the requested change, verifies the target payload and role signatures, then adds the second signature and
+re-signs the timestamp. For releases it also verifies the release-signed manifest, each platform package integrity, and
+the signed artifact inventory against the downloaded package hashes. It runs the verifier from protected `main`, not the
+first signing job's ref. Timestamp-only refreshes skip the co-sign job and need only the timestamp key. Put
+`UNBROWSE_TARGETS_KEY_2` and `UNBROWSE_TIMESTAMP_KEY` in `targets-cosign`; never put the second key in `release`.
+The repository cannot tell which environment supplied a GitHub secret; the tool rejects duplicate private key material
+but cannot detect two different keys stored under one environment. Before the transition, create `targets-cosign`,
+require a different reviewer set, add the two secrets there, and verify both workflows' co-sign jobs can publish a
+changed target package. The `targets-cosign` environment reviewer approves the target change shown in the run summary.
+Before signing, the job has checked that the current published package's timestamp and target hash are valid; that the
+first target signature is valid and distinct; and that the proposed target payload exactly matches a recomputation from
+the requested action. For a release, it has also checked the manifest signature and package integrity values against the
+signed artifact inventory and actual package bytes. Review the human-readable target diff before approving. The release
+workflow's co-signer uses the verifier on protected `main`, so merge this verifier to `main` before activating a 2-of-N
+targets role. Until that verifier is on `main`, any change needing a second targets signature fails closed. `root-check`
+also runs in PR CI and before update metadata signing.
+
+`UNBROWSE_RELEASE_KEY` has a lasting CI role: it is the build-attestation key. The `release` environment uses it to
+sign `manifest.sig` and `release-artifacts.json`, and the co-signer verifies those signatures and package hashes for
+each release. Keep it in the protected `release` environment after legacy nodes stop needing `manifest.sig`; do not put
+it in node trust after the offline-root transition, or use it for targets or timestamp signatures. The built-in offline
+root must name only the offline root, targets and timestamp keys. Removing the attestation key requires first changing
+the manifest and artifact-inventory signing and verification to a replacement key, then migrating the release
+environment and verifier together. Remove repository-level secret copies after the environment secrets are configured.
+The node cannot tell whether GitHub has environment reviewers or whether a secret is repository-scoped: those settings
+are outside the repository.
+
+**Co-signer independence depends on GitHub settings.** If the repository's plan does not provide branch protection and
+environment reviewers/secrets for private repositories, the co-signature's independence rests only on the security of
+every account and token with write access. In that case, keep `UNBROWSE_TARGETS_KEY_2` offline and run the co-signer by
+hand from a clean checkout of `main`. The command fetches current published metadata itself; keep the partial output
+and release inputs as data, and inspect the targets summary before signing:
+
+```sh
+cd /path/to/unbrowse-core
+git checkout main
+test -z "$(git status --porcelain)"
+UNBROWSE_TARGETS_KEY_2="$(cat "$KEYDIR/targets-b.pem")" \
+UNBROWSE_TIMESTAMP_KEY="$(cat "$KEYDIR/timestamp.pem")" \
+node .github/scripts/updates.mjs co-sign "$PARTIAL_DIR" --action "$ACTION" --value "$VALUE" --out "$OUTPUT_DIR"
+```
+
+For a release, use the release inputs instead of `--value`:
+
+```sh
+UNBROWSE_TARGETS_KEY_2="$(cat "$KEYDIR/targets-b.pem")" \
+UNBROWSE_TIMESTAMP_KEY="$(cat "$KEYDIR/timestamp.pem")" \
+node .github/scripts/updates.mjs co-sign "$PARTIAL_DIR" --action release --release-version "$VERSION" \
+  --manifest-dir "$DIST_DIR" --inventory-dir "$INVENTORY_DIR" --out "$OUTPUT_DIR"
+```
+
+**GitHub-side checklist (owner action).** In Settings → Environments → `release`, require named reviewers and restrict
+deployments to the intended branch and tag allowlist (`staging`, `release/*`, and reviewed `v*` tags). Move release,
+targets, timestamp and Apple signing/notarization secrets from repository secrets to `release` environment secrets, then
+delete the repository copies. Protect `main`, `staging` and `release/*` with pull-request-only changes, required CI and
+CODEOWNERS review for workflow/release files, no force pushes, and the repository's rule that only release branches merge
+to `main`. These GitHub settings cannot be enforced by checked-in workflow files.
+
+Before a root expires, sign and publish its successor; once the active root expires, nodes fail closed until a valid
+successor is published. From 30 days before expiry, the daily `root` job reports that a rotation is due. The built-in
+root never expires.
 ---
 
 ## 3. Deploying a network's contracts
@@ -241,7 +354,7 @@ read instead from `~/.unbrowse/networks/<name>.json` when that exists (`chain::n
 |---|---|---|
 | `chain_id` | 5042002 | 5042 |
 | `registry_from` (the block ERC-8004 registrations are read from) | 69,700,000 | 28,500,000 |
-| `deployment` | Settlement `0xdb93…272f` and Bounties `0xe28a…3f29`, deployed 6 November 2026 at block 71,006,209 by `0x8B4d…8C81`, which holds the test UNB's faucet and the platform share | `null` |
+| `deployment` | `null`: the deployment of the contracts before route coins (Settlement `0xdb93…272f`, 6 November 2026) is no longer read, and the route-coin contracts are not deployed yet | `null` |
 | `existing.usdc` | Arc's USDC, `0x3600…0000` | Arc's USDC, `0x3600…0000` |
 | `existing.unb` | `null`: the deploy makes a test UNB | `null`: named on the deploying machine with `UNBROWSE_ARC_MAINNET_UNB` |
 | `existing.pool` | `null`: the deploy makes a stand-in pool | `null`: the same |
@@ -255,14 +368,13 @@ they do.
 ### The command
 
 ```
-unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> [--pool <usdc> <unb>]
+unbrowse-node chain deploy [--pool <usdc> <unb>]
 ```
 
-The four values are the ones the papers leave OPEN (owner): `fraud.juror_stake` in whole UNB, `domain.deposit` and
-`domain.witness_fee` in whole USDC, and `domain.minority_loss` as a share (0.25 is a quarter of an answer deposit).
-Each is required and fixed for the deployment's life; none has a default, and zero is refused.
+Nothing is named on the command line but the pool's seed: every number the contracts hold is the spec's, fixed for the
+deployment's life.
 
-One more value is fixed by the deploy and read from the network's file: `epoch_blocks`, one epoch in the chain's blocks
+One value is read from the network's file: `epoch_blocks`, one epoch in the chain's blocks
 (R1.28). It is the chain's own pace, so it has no default either: measure it and set it in the network's file first,
 or the deploy refuses. Measure it over a week of the chain's blocks, as a day's share of them
 (`arc::tests::a_networks_epoch_blocks_are_a_day_of_its_blocks`, which reads the last week), and round it: a small drift
@@ -274,15 +386,15 @@ from a day is accepted, since nothing on chain corrects for it. The owner's numb
 | arc-mainnet | not set | measured for a week before its deploy, then set in `arc-mainnet.json` |
 
 Nothing can change it afterwards, and a node refuses a deployment whose `epochBlocks()` isn't the file's. If the chain's block time later moves, every epoch moves with it:
-blocks made faster shorten vesting, unbonding, withdrawal and claim windows in proportion, until a new deployment.
+blocks made faster shorten the escrow wait and the withdrawal and claim windows in proportion, until a new deployment.
 
 It runs on the live chain the node is set to (`UNBROWSE_CHAIN`, else the `chain` setting; the RPC from `arc.rs` unless
-`UNBROWSE_RPC` names another), signed by the node's own root key. Settlement's `platform` (the 5% share's recipient, with
-no other power: the pool, the DNSSEC trust anchors and the escrow wait are fixed by the deploy) is the address
-`UNBROWSE_<NETWORK>_PLATFORM` names, or `existing.platform` in the owner's network file, else that key. **It can never be
-changed**, and the key is a node's, online, so on mainnet it must be named: use a multisig. The platform is also the
-disclosed canary operator (R1.10, R5.9): a node counts canary sets only from that address, so a multisig has to send
-them too. It needs no running node. It refuses:
+`UNBROWSE_RPC` names another), signed by the node's own root key. The curves' fee recipient (who the 1% trade fee of every route coin accrues to,
+with no other power: the pool, the DNSSEC trust anchors, the escrow wait and every route-coin number are fixed by the
+deploy) is the address `UNBROWSE_<NETWORK>_FEE_RECIPIENT` names, or `existing.fee_recipient` in the owner's network
+file, else that key. **It can never be changed**, and the key is a node's, online, so on mainnet it must be named: use
+a multisig. No address takes a share of fees, and no canary operator is disclosed, so a node counts no canary sets. It
+needs no running node. It refuses:
 
 - on the devnet;
 - while the node is running on this machine, or while the key has a write still pending: anything else writing with
@@ -301,18 +413,18 @@ token comes from the deployer's balance. Arc testnet names Arc's USDC, so it nee
 deployer's wallet. On mainnet no pool is seeded: the deploy builds on UNB's existing pool (below).
 
 It deploys, in order: the test USDC and test UNB if the file names none, the stand-in `UnbPool` (minting, approving
-and seeding it), the leak proof's verifier, the route stakes, the domain proofs (`Domains`, which makes the DNSSEC
-verifier on the root's anchors and holds the escrow wait), and `LeanSettlement`. The route stakes and the domain proofs
-both name the address the key's contract after them will have, and Settlement's constructor refuses either if it names
-another. Just before Settlement is sent it checks the key's next contract is still that address, and stops if another
+and seeding it), the domain proofs (`Domains`, which makes the DNSSEC verifier on the root's anchors and holds the
+escrow wait), the four route-coin contracts (`RouteCoins`, `CoinStakes`, `CoinFetch`, `CoinBounties`) and
+`LeanSettlement`. Each of the first five names the address the key's contract after them will have, and each
+constructor refuses a neighbour that names another. Just before Settlement is sent it checks the key's next contract is still that address, and stops if another
 write took it (`chain::settlement_lands`). The escrow wait (`escrow_wait` in the network file, else
-`UNBROWSE_ESCROW_WAIT`, else 14 epochs) is also how long an HTTP binding's shares are held before they are paid.
+`UNBROWSE_ESCROW_WAIT`, else 14 epochs) is how long a DNSSEC-proven domain's shares are held before they are paid.
 
 A deploy that stops partway (the RPC gone, the gas run out) picks up where it stopped when run again with the same
 flags and variables. Each contract it makes is written to `~/.unbrowse/networks/<net>.deploying.json` as it goes, and a
-rerun uses each one still on the chain, the pool's seed included, so nothing is paid for twice. The route stakes, the
-domain proofs and the bounties are kept only while the key still makes the Settlement they name; otherwise they are made
-again (`chain::books_kept`). A rerun with other values is refused until that file is moved aside. The file is removed
+rerun uses each one still on the chain, the pool's seed included, so nothing is paid for twice. The domain proofs
+and the coin contracts are kept only while the key still makes the Settlement they name; otherwise they are made
+again. A rerun with other values is refused until that file is moved aside. The file is removed
 once the deployment is recorded. Then it prints:
 
 ```
@@ -328,7 +440,7 @@ for every node on <net>, put this in unbrowse-node/app/networks/<net>.json:
 ```sh
 unbrowse-node wallet address          # the deployer: fund it with testnet USDC from https://faucet.circle.com
 unbrowse-node chain arc-testnet       # or run the next line with UNBROWSE_CHAIN=arc-testnet
-unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> --pool 1000 1000
+unbrowse-node chain deploy --pool 1000 1000
 ```
 
 The deployer needs the gas (0.80 USDC at 25 gwei) plus the pool's USDC seed. The test UNB is minted for the seed, and
@@ -358,7 +470,7 @@ export UNBROWSE_ARC_MAINNET_V4_TICK_SPACING=<the key's tick spacing>
 export UNBROWSE_ARC_MAINNET_V4_BUY_FEE_BPS=<what the hook takes of a buy's USDC, rounded up, in basis points>
 export UNBROWSE_ARC_MAINNET_V4_LP_FEE=<the LP fee a buy swaps at, in pips>
 unbrowse-node chain arc-mainnet
-unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share>
+unbrowse-node chain deploy
 ```
 
 The adapter's quotes step v4's swap math over the pool's ticks as a view, and are checked to the unit against real
@@ -371,7 +483,7 @@ against a buy on a fork right before deploying. For a pool that already speaks `
 
 The deployer needs real USDC for the gas. Nothing is minted or seeded. Mainnet is not deployed yet.
 
-There is no account contract to deploy (spec §76). Settlement, its route stakes and its domain proofs name each other
+There is no account contract to deploy (spec §76). Settlement, the coin contracts and the domain proofs name each other
 in their constructors, so their addresses follow the deployer's nonce, not Arc's CREATE2 factory. The network file's
 deployment records the domain proofs' address (`domains`); a node reads it, and the escrow wait, from Settlement
 (`chain::usable`).
@@ -393,7 +505,7 @@ to a UNB address named in the deployer's network file), the deployer funded from
 ```sh
 anvil --port 8611 --chain-id 5042002 --base-fee 20000000000
 # … stand-in USDC at 0x3600…0000, minted to the deployer …
-UNBROWSE_HOME=<scratch> UNBROWSE_CHAIN=arc-testnet UNBROWSE_RPC=http://127.0.0.1:8611 unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> --pool 1000 1000
+UNBROWSE_HOME=<scratch> UNBROWSE_CHAIN=arc-testnet UNBROWSE_RPC=http://127.0.0.1:8611 unbrowse-node chain deploy --pool 1000 1000
 ```
 
 What it showed: with no `--pool` the deploy is refused before anything is sent; a seed above the deployer's balance is
@@ -403,22 +515,12 @@ test UNB is deployed; on mainnet none is, and the pool's UNB seed left the deplo
 root key at `<home>/devnet/root.key`, a release build in the system keystore (or `<home>/root.key` on headless
 Linux).
 
-### Domain witnesses
+### Domain proofs
 
-A node whose own stake counts (R6.27) can be a domain witness once its owner turns it on with `unbrowse-node domain witness on` (off by default since the external security review round 3, 2026-11-04, and switched off once on upgrade by settings version 2 since round 4, 2026-11-05, with `bounty_auto`; turning either on, or opening the private network or raising `auto_stake_unb` through settings, waits on the owner's yes; R4.15, [NETWORK.md §16](NETWORK.md#16-domain-witnesses)):
-it enlists on `Domains` pledging that stake, which weighs its draw, and for each request that draws it it fetches the
-domain's file, commits and reveals its answer, posting an answer deposit of 10% of its pledge from the wallet's own UNB
-with each, paid the deployment's witness fee in USDC per answer (`domain.witness_fee`, OPEN; 0 until the owner sets
-it). Its stake only makes it eligible and is never touched; keep 10% of the pledge a round outside the bond, or the
-draw passes the wallet over. Its gas is the node's own. It keeps its rounds in `<chain>/witness-<wallet>.json`.
-
-- **Opt out:** `unbrowse-node domain witness off` (the `witness` setting). From its next pass the node takes itself
-  off the list; answers it already gave keep their deposits until their rounds settle, or, for a bound domain it
-  named, until the binding seasons. `domain witness on` puts it back.
-- **A site owner** proving a domain without DNSSEC: `unbrowse-node domain prove-http <domain>` prints the file to serve
-  at `https://<domain>/.well-known/unbrowse-escrow`; once it is served, `--send` pays the deposit (USDC, `domain.deposit`) and sends the
-  request, and `domain status <domain>` follows it. Keep the file served until the binding seasons (90 epochs): a
-  re-check before then that doesn't find the wallet overturns it, though shares already paid stay paid.
+A domain is proven by DNSSEC only (R4.14, [NETWORK.md §16](NETWORK.md#16-domain-proofs)): a TXT record `wallet=0x…` at
+`_unbrowse.<domain>` in a signed zone, submitted with `Domains.claimEscrow`. A domain without DNSSEC can't be proven;
+its site share waits in escrow until it has DNSSEC and a proof is submitted. `unbrowse-node domain status <domain>`
+shows where a domain stands. A node has no domain duty to turn on.
 
 ---
 
@@ -476,7 +578,7 @@ jobs that can't.
 | `ci.yml` (CI) | push to `main`, `staging` or `release/**`, pull requests, by hand | `sdk-typescript`, `sdk-python` (3.9, 3.13), `ui`, `telemetry`, `settlement` on `blacksmith-2vcpu-ubuntu-2404`; `engine` on `blacksmith-4vcpu-ubuntu-2404`; `node` and `window` on `blacksmith-6vcpu-macos-latest`; `elsewhere` on `blacksmith-4vcpu-ubuntu-2204` and `blacksmith-4vcpu-windows-2025` |
 | `release.yml` (Release) | CI passing on a push to `staging` or `release/**`, a pushed `vX.Y.Z` tag, by hand | §2 |
 | `main-source-guard.yml` | pull requests into `main` or `release/**` | fails one into `main` from anything but `release/*`, and one into a release branch not titled `fix:` |
-| `qa.yml` | nightly on staging, by hand, a non-draft pull request given the `qa` label | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
+| `qa.yml` | nightly on staging, by hand | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
 | `claude.yml`, `claude-review.yml` | `@claude` mentions, pull requests | `blacksmith-2vcpu-ubuntu-2404` |
 
 What each CI job tests is in [TESTING.md](TESTING.md).
@@ -616,11 +718,11 @@ export BINDGEN_EXTRA_CLANG_ARGS="-isystem $Z/include \
 
 | Role | Key | Fund it with | Why |
 |---|---|---|---|
-| Deployer | the root key of the node that runs `chain deploy` | gas (0.80 USDC at 25 gwei), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It has no power afterwards: the pool, the DNSSEC trust anchors and the escrow wait are fixed at deployment, and no function is its alone (R10.3, R1.10) |
-| Settlement's `platform` | `UNBROWSE_<NETWORK>_PLATFORM`, else the deployer; must be named on mainnet (§3) | nothing | receives the 5% platform share, for good, and has no other power |
+| Deployer | the root key of the node that runs `chain deploy` | gas (the deploy checks for 2.25 USDC at 25 gwei before it starts, and uses less), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It has no power afterwards: the pool, the DNSSEC trust anchors, the escrow wait and every route-coin number are fixed at deployment, and no function is its alone (R10.3, R1.10) |
+| The curves' fee recipient | `UNBROWSE_<NETWORK>_FEE_RECIPIENT`, else the deployer; must be named on mainnet (§3) | nothing | the 1% trade fee of every route coin accrues to it, for good, and it has no other power. Nobody takes a share of fetch fees |
 | Each node's key | the node's root key | nothing while local. Signed in on a live chain: a few cents of USDC once for its identity, from its owner (the sign-in page offers the transfer), and its deposit when its agents pay others | its writes, deposits and fees |
 | Agent keys | derived from the root key | nothing | they sign vouchers, off chain |
-| Owner wallet | Privy's or the owner's own | nothing | it signs the link, and receives withdrawals and vested earnings |
+| Owner wallet | Privy's or the owner's own | nothing | it signs the link, and receives withdrawals |
 | Release key | `UNBROWSE_RELEASE_KEY` | not a wallet | signs the update manifest older nodes read, and is root 1 of the update metadata |
 | Update root keys | offline, never in CI | not a wallet | sign each new update root (§2) |
 | Targets and timestamp keys | `UNBROWSE_TARGETS_KEY`, `UNBROWSE_TIMESTAMP_KEY` | not a wallet | sign the update targets and timestamp, once root 2 names them |
@@ -634,7 +736,7 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 ### Arc testnet
 
 1. Fund the deployer's key with testnet USDC (gas and the pool's USDC seed).
-2. `unbrowse-node chain arc-testnet`, then `unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> --pool <usdc> <unb>` (§3).
+2. `unbrowse-node chain arc-testnet`, then `unbrowse-node chain deploy --pool <usdc> <unb>` (§3).
 3. Put the printed file in `unbrowse-node/app/networks/arc-testnet.json`; commit through a pull request.
 4. Landing: `npm run deploy`; nothing on it names the deployment.
 5. Repository variables: `UNBROWSE_SITE` the landing URL (§1); `UNBROWSE_DEFAULT_CHAIN` unset or `arc-testnet`.
@@ -647,8 +749,8 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 1. Fix npm publishing first (§10), so a mainnet node can be updated.
 2. Fund the deployer with real USDC for the gas.
 3. Set `UNBROWSE_ARC_MAINNET_UNB` and the `UNBROWSE_ARC_MAINNET_V4_*` variables to UNB's v4 pool on the deploying
-   machine (§3), and `UNBROWSE_ARC_MAINNET_PLATFORM` to the multisig that takes the platform share, set `epoch_blocks` in the network's file to a day of mainnet's blocks, measured over the week before (§3; a small drift is accepted), check them with the fork tests, then `unbrowse-node chain arc-mainnet` and `unbrowse-node chain deploy`. The deploy refuses to deploy its own UNB,
-   pool or USDC, to seed a pool, or to go without a named platform (`chain::mainnet_guard`, §3).
+   machine (§3), and `UNBROWSE_ARC_MAINNET_FEE_RECIPIENT` to the multisig the curves' trade fee accrues to, set `epoch_blocks` in the network's file to a day of mainnet's blocks, measured over the week before (§3; a small drift is accepted), check them with the fork tests, then `unbrowse-node chain arc-mainnet` and `unbrowse-node chain deploy`. The deploy refuses to deploy its own UNB,
+   pool or USDC, to seed a pool, or to go without a named fee recipient (`chain::mainnet_guard`, §3).
 4. Put the printed file in `unbrowse-node/app/networks/arc-mainnet.json`.
 5. Landing: nothing to change for the deploy.
 6. Repository variables: `UNBROWSE_DEFAULT_CHAIN=arc-mainnet`. Raise `MIN_VERSION` if testnet-era nodes must leave.
@@ -686,32 +788,31 @@ Read from the live services on 30 October 2026.
      one, the same with workflow `updates.yml`. A new one must publish within 2 days or it expires.
   3. Run the Release workflow by hand, or let the next release run. A trusted publisher can't be read from outside, so
      one left out shows only when `npm-publish.sh` is refused.
-- **The `release` environment protects nothing yet.** `release.yml` no longer runs for pull requests (their release
-  scripts are tested by `release-check.yml`, which reaches no secret), every job that reads a signing key runs in the
-  `release` environment, and the signing job refuses any branch but main. Since the external security review round 3,
-  2026-11-04, the keys sit in jobs of their own (`sign-manifest`, `sign-updates`, and `updates.yml`'s `sign`) on
-  GitHub's fresh runners, which install nothing and run only the signing scripts (Node's built-in crypto and the
-  system's tar); the jobs that install packages from npm and PyPI hold no key. `release-check.yml` checks every
-  workflow for it (`.github/scripts/test/check_signing_jobs.py`). The environment itself still has no
-  protection rules and `UNBROWSE_RELEASE_KEY` is still a repository secret, which any workflow on any branch can read.
-  What the owner does, once, in the repository's settings:
-  1. Environments → `release` → Deployment branches and tags: **Selected branches and tags**, `staging`, `release/*`
-     and the tags `v*` (GitHub's paid plans only, for a private repository).
-  2. The same environment → Required reviewers: the owner (and a second maintainer), so no release signs unseen.
-  3. Move `UNBROWSE_RELEASE_KEY`, `UNBROWSE_TARGETS_KEY`, `UNBROWSE_TIMESTAMP_KEY`, `MACOS_CERTIFICATE`,
-     `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` from Repository secrets to the
-     `release` environment's secrets, then delete the repository copies.
-  4. Branch protection on `main`, `staging` and `release/*`: pull requests only, squash merges only, CI required, no
-     force pushes; on `main` also `main-source-guard` required; CODEOWNERS review for `.github/**`. GitHub's free plan
-     has none of this for a private repository.
-- **No PyPI publish.** The wheels are attached to the GitHub release only, though the workflow's header says PyPI.
+- **GitHub settings are external to this repository.** The workflows place signing and publishing jobs in the `release`
+  environment and restrict release refs in code, but cannot require reviewers, constrain environment branches/tags,
+  move secrets, or configure branch protection. Confirm the live settings with the owner checklist above. The previous
+  audit observed `UNBROWSE_RELEASE_KEY` as a repository secret; checked-in code cannot confirm whether it has since
+  moved to the environment.
+- **Require the action-pin check in branch protection.** `.github/workflows/ci.yml` runs
+  `python3 .github/scripts/check-pinned-actions.py --verify-upstream`, checking composite actions, sub-paths, and that
+  each SHA is reachable from an upstream branch or tag. Configure the CI status check as required for protected
+  branches in GitHub settings; a workflow cannot make its own check required.
+- **Package provenance.** The release workflow publishes npm tarballs with `--provenance`. In npm package settings,
+  enable trusted publishing for `unbrowse-ai/unbrowse-core`, workflow `.github/workflows/release.yml`, environment
+  `release`, and keep `--provenance` enabled. Browser downloads by the node are authenticated through the signed
+  targets metadata and npm tarball integrity; npm postinstall no longer downloads a GitHub release binary. There is
+  no PyPI publication job: wheels are attached to the GitHub release only. Before adding one, create a PyPI Trusted
+  Publisher with owner `unbrowse-ai`, repository `unbrowse-core`, workflow `release.yml`, environment `release`, and
+  grant that job `id-token: write`; do not add a PyPI registry token.
 - **v13.4.2 was never published.** Its run built every platform, then `gh release create` got HTTP 500; the latest
   release is v13.4.1.
-- **No update root of the owner's yet.** Until root 2 (§2) is signed offline and committed, the release key, an online
-  repository secret, signs every role of the update metadata, as it alone signed the manifest before.
-  The design root 2 is to have (§2, "Rotating the root"): **root** 2-of-3 Ed25519 keys made and kept offline, never in
-  CI, held by different people or places, expiring in 365 days; **targets** one key, online in the `release`
-  environment only, expiring in 365 days and re-signed at every change; **timestamp** one key, online, 7 days, signed
-  daily by `updates.yml`. The release key stops signing any role once root 2 is published: it signs only the legacy
+- **Root 2 still needs the owner ceremony.** Until root 2 (§2) is signed offline, committed and published, metadata
+  tooling can use the release key for the initial root's online roles. After root 2 is active, it refuses that fallback.
+  Root and targets each use 2-of-N Ed25519 keys, with separate keys for every role; root keys stay offline and never
+  enter CI. Keep one targets key off CI or in a separately protected environment with independent reviewers; the
+  current workflow cannot tell whether two GitHub secrets share one environment, so the owner must add the co-signing
+  step before transition. The timestamp key is separate, valid for 7 days, and signed daily by `updates.yml`. The
+  release key stops signing metadata roles after root 2;
+  it remains for the legacy
   `manifest.sig` older nodes read. A stolen targets or timestamp key is revoked by signing root 3 offline; a stolen
   release key can then no longer move a node that has read root 2.

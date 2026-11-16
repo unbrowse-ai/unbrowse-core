@@ -3,26 +3,32 @@
 use super::*;
 use crate::inflight::{self, Settled};
 
-/// How the contract splits each fee, in percent: `CONTRIB_PCT`, `SITE_PCT`, `PLATFORM_PCT` and `HOLDERS_PCT` in
-/// `LeanSettlement.sol` (spec §47.2), and the burn, the rest. The node's one statement of it: what it reads earnings
-/// back with, and what the owner's windows show.
+/// How the contract splits each fee, in percent: `ROUTE_PCT` and `SITE_PCT` in `LeanSettlement.sol` (R4.1,
+/// `coin.split`), and the burn, the rest. No platform and no serving node take a share (`fees.platform` = 0,
+/// `fees.server` = 0). The node's one statement of it: what it reads earnings back with, and what the owner's windows
+/// show. `papers/params_check.py` pins each part to `protocol/params.toml [fees]`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Split {
+    /// `fees.contributor`: the route's share, which goes to the entry's coin (`coin.fetch-pays`).
     pub contributor: u8,
+    /// `fees.website`.
     pub site: u8,
+    /// `fees.platform`.
     pub platform: u8,
+    /// `fees.server`.
     pub serving: u8,
+    /// `fees.burn`.
     pub burn: u8,
 }
 
-pub const SPLIT: Split = Split { contributor: 55, site: 30, platform: 5, serving: 5, burn: 5 };
+pub const SPLIT: Split = Split { contributor: 65, site: 30, platform: 0, serving: 0, burn: 5 };
 
 impl Split {
     /// As the activity log says it.
     pub fn said(self) -> String {
         format!(
-            "{}% contributor (30% of it to the route's stakers while stake counts there), {}% the site escrow, {}% platform, {}% the serving node, {}% burned",
-            self.contributor, self.site, self.platform, self.serving, self.burn
+            "{}% to the entry's route coin (paying its staked, checked holders, then buying the coin for the payer), {}% the site escrow, {}% burned",
+            self.contributor, self.site, self.burn
         )
     }
 }
@@ -43,21 +49,10 @@ pub struct WalletView {
     pub deposit: f64,
     pub pending_withdrawal: f64,
     pub withdraw_epoch: u64,
-    /// The wallet's one entry bond, all in UNB (R6.3, spec §85): `bond` is its own stake on every route, stake cooling
-    /// off a route included, from zero, with no price or target; `bond_cooling` the part cooling off routes (R6.24); and
-    /// `bond_free` its UNB that has cooled out of the bond and is the wallet's to withdraw or stake again.
-    pub bond: f64,
-    pub bond_cooling: f64,
-    pub bond_free: f64,
-    /// Whether the wallet has left (R6.14) and not listed since: its entries are out of the live set.
-    pub bond_left: bool,
-    /// Its mark: the epoch it ends at (in the past once ended) and how many it has had (R6.33).
-    pub marked_until: u64,
-    pub marks: u64,
     pub earned: Earned,
-    /// Earnings still vesting (locked until §33's vesting window passes) and those vested and withdrawable now, in USDC.
-    pub vesting: f64,
-    pub vested: f64,
+    /// USDC waiting on the chain for the wallet to take: its coin stakes' earnings and what the fetch owes it as a
+    /// contributor (`collect_earnings`). Claims are paid whole: nothing vests.
+    pub to_claim: f64,
     /// The node's detail fee, for every route it lists, and how it moves.
     pub fee: f64,
     pub pricing: store::Pricing,
@@ -67,12 +62,11 @@ pub struct WalletView {
 
 #[derive(Default, Serialize)]
 pub struct Earned {
-    /// Paid to this identity by claims, by role, all time: as the entry that served (the contributor share less what
-    /// the route's pool took), as the node that served, and from route pools its stake earned and it collected.
+    /// The route share its entries' claimed lines sent to their coins, all time: the coins' money, which pays whoever
+    /// stakes them (`earnings::takes`).
     pub entries: f64,
-    /// The serving share of the lines that named this node as their server.
-    pub holding: f64,
-    pub pool: f64,
+    /// USDC its coin stakes earned, claimed and to claim.
+    pub staking: f64,
     /// Lines claimed for this identity's entries, all time.
     pub lines: u64,
     pub by_day: Vec<(u64, f64)>,
@@ -91,14 +85,10 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
     let s = LeanSettlement::new(d.settlement, &p);
     let epoch: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
     let acct = s.account(me).call().await.map_err(|e| e.to_string())?;
-    let bond = s.bondOf(me).call().await.map_err(|e| e.to_string())?;
     let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     let unb_held = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
-    let vesting = s.vestingOf(me).call().await.map_err(|e| e.to_string())?;
-    let vested = s.vestedOf(me).call().await.map_err(|e| e.to_string())?;
     let block = p.get_block_number().await.map_err(|e| e.to_string())?;
-    let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
-    let mark = st.markOf(me).call().await.map_err(|e| e.to_string())?;
+    let earnings = crate::earnings::of(chain, me).await.ok();
     Ok(WalletView {
         address: format!("{me:#x}"),
         chain_id: d.chain_id,
@@ -113,23 +103,15 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         deposit: d.usdc_f(acct.balance),
         pending_withdrawal: d.usdc_f(acct.pending),
         withdraw_epoch: acct.availableAt,
-        bond: unb_f(bond.bond),
-        bond_cooling: unb_f(bond.cooling),
-        bond_free: unb_f(bond.filled.saturating_sub(bond.bond)),
-        bond_left: bond.left,
-        marked_until: mark.until,
-        marks: mark.count as u64,
         earned: earned(&p, &d, me).await.unwrap_or_default(),
-        vesting: d.usdc_f(vesting),
-        vested: d.usdc_f(vested),
+        to_claim: earnings.as_ref().map_or(0.0, |e| e.to_claim),
         fee: d.usdc_f(s.feeOf(me).call().await.map_err(|e| e.to_string())?),
         pricing: store::load_pricing(),
         split: SPLIT,
     })
 }
 
-/// What the Money screen reads of the node's own wallet (`crate::money`), cheaply: no event logs. All USDC but the
-/// security hold, which is UNB.
+/// What the Money screen reads of the node's own wallet (`crate::money`), cheaply: no event logs. All USDC.
 #[derive(Clone, Debug, Default)]
 pub struct MoneyParts {
     /// Settlement's USDC at the node's address.
@@ -140,11 +122,9 @@ pub struct MoneyParts {
     /// Of what is held, what the node keeps for its own network fees: where USDC is the chain's gas, at least a claim
     /// batch's gas or the owner's gas reserve; none where gas is apart (`top_up`).
     pub keep: f64,
-    /// Earnings vesting, and vested and ready to cash out.
-    pub vesting: f64,
-    pub vested: f64,
-    /// UNB in the bond: the wallet's own stake on routes (spec §85).
-    pub bond: f64,
+    /// What the fetch owes the wallet as a contributor, ready to take (`collect_earnings`). A coin's stake earnings are
+    /// per coin (`coins::holdings`).
+    pub owed: f64,
 }
 
 pub async fn money_parts(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<MoneyParts, String> {
@@ -162,15 +142,8 @@ pub async fn money_parts(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<
         }
         _ => 0.0,
     };
-    Ok(MoneyParts {
-        held: d.usdc_f(held),
-        deposit: d.usdc_f(acct.balance),
-        spendable: d.usdc_f(spendable),
-        keep,
-        vesting: d.usdc_f(s.vestingOf(me).call().await.map_err(|e| e.to_string())?),
-        vested: d.usdc_f(s.vestedOf(me).call().await.map_err(|e| e.to_string())?),
-        bond: unb_f(s.bondOf(me).call().await.map_err(|e| e.to_string())?.bond),
-    })
+    let owed = if d.coins.named() { CoinFetch::new(d.coins.coin_fetch, &p).owedOf(me).call().await.map_err(|e| e.to_string())? } else { U256::ZERO };
+    Ok(MoneyParts { held: d.usdc_f(held), deposit: d.usdc_f(acct.balance), spendable: d.usdc_f(spendable), keep, owed: d.usdc_f(owed) })
 }
 
 /// What this node's agents signed for and not yet seen claimed, in every voucher epoch still claimable at `epoch`:
@@ -184,42 +157,27 @@ pub fn signed_unclaimed_on(epoch: u64, wallet: Option<Address>) -> f64 {
     unclaimed(&dir().join("receipts"), epoch, |a, e| crate::agents::payer_at(a, e) == wallet).unwrap_or(0.0)
 }
 
-/// What this identity earned, read back from the chain's events: its take of each claimed line of its entries
-/// ([`crate::earnings::takes`], the one reading Earnings and the leaderboard show too); what it collected from route pools (PoolCollected); and everything claims and collections credited it
-/// (Vesting, and BondWithheld while it lists, swapped or waiting), whose rest is the serving share of the lines that
-/// named it as their server, whatever it holds on chain.
+/// What this identity's entries and stake earned, read back from the chain's events: the route share of each claimed
+/// line of its entries ([`crate::earnings::takes`], the one reading Earnings and the leaderboard show too), by the
+/// day it was claimed, and what its coin stakes earned (`earnings::of`).
 pub(super) async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned, String> {
-    use alloy::sol_types::SolEvent;
     // A calendar day, for the owner to read: the block's date, not its epoch, which counts blocks (R1.28).
-    let day_of = |n: Option<u64>| async move {
-        match n {
-            Some(n) => p.get_block_by_number(n.into()).await.ok().flatten().map(|b| b.header.timestamp / EPOCH).unwrap_or(0),
-            None => 0,
-        }
-    };
+    let mut days: std::collections::BTreeMap<u64, f64> = Default::default();
+    let mut blocks: std::collections::HashMap<FixedBytes<32>, u64> = Default::default();
     let mut out = Earned::default();
     for t in crate::earnings::takes(p, d).await?.into_iter().filter(|t| t.contributor == me) {
         out.entries += d.usdc_f(t.take);
         out.lines += 1;
+        #[allow(clippy::map_entry)] // the value is read from the chain between the check and the insert
+        if !blocks.contains_key(&t.tx) {
+            let day = match p.get_transaction_receipt(t.tx).await.ok().flatten().and_then(|r| r.block_number) {
+                Some(n) => p.get_block_by_number(n.into()).await.ok().flatten().map(|b| b.header.timestamp / EPOCH).unwrap_or(0),
+                None => 0,
+            };
+            blocks.insert(t.tx, day);
+        }
+        *days.entry(blocks[&t.tx]).or_default() += d.usdc_f(t.take);
     }
-    let mine = |event: FixedBytes<32>| alloy::rpc::types::Filter::new().address(d.settlement).event_signature(event).topic1(me.into_word());
-    for l in logs(p, mine(LeanSettlement::PoolCollected::SIGNATURE_HASH), d.block, None).await? {
-        let Ok(ev) = LeanSettlement::PoolCollected::decode_log(&l.inner) else { continue };
-        out.pool += d.usdc_f(ev.amount);
-    }
-    let mut days: std::collections::BTreeMap<u64, f64> = Default::default();
-    let mut credited = 0.0;
-    for l in logs(p, mine(LeanSettlement::Vesting::SIGNATURE_HASH), d.block, None).await? {
-        let Ok(ev) = LeanSettlement::Vesting::decode_log(&l.inner) else { continue };
-        credited += d.usdc_f(ev.amount);
-        *days.entry(day_of(l.block_number).await).or_default() += d.usdc_f(ev.amount);
-    }
-    for l in logs(p, mine(LeanSettlement::BondWithheld::SIGNATURE_HASH), d.block, None).await? {
-        let Ok(ev) = LeanSettlement::BondWithheld::decode_log(&l.inner) else { continue };
-        credited += d.usdc_f(ev.usdcWithheld);
-        *days.entry(day_of(l.block_number).await).or_default() += d.usdc_f(ev.usdcWithheld);
-    }
-    out.holding = (credited - out.entries - out.pool).max(0.0);
     out.by_day = days.into_iter().collect();
     Ok(out)
 }
@@ -257,15 +215,164 @@ pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) ->
     }
 }
 
-/// Approves the Settlement to pull `amount` of `token` from the owner, if it can't already: UNB, for the bond. A USDC
-/// deposit needs no approval (`deposit`, EIP-3009). UNB has the ERC-20 allowance ABI USDC's binding names.
-pub(crate) async fn approve(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), settlement: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
-    let t = UNB::new(token, p);
-    let allowed = t.allowance(me, settlement).call().await.map_err(|e| e.to_string())?;
-    if allowed < amount {
-        let _ = send!(t.approve(settlement, U256::MAX), "approving the token");
+/// Whether `spender` may be given an allowance of `token`: one of the deployment's own contracts that pull tokens
+/// (Settlement, USDC and UNB; the route coins' curves and the coin bounties, UNB), each an address the deployment
+/// recorded when it was made or checked (`conform::check`), and one of its two tokens. Nothing else is ever approved,
+/// whatever an RPC names. A route coin itself goes only through `coin_spender_allowed`. The domain proofs pull no token.
+pub(crate) fn spender_allowed(d: &Deployment, spender: Address, token: Address) -> bool {
+    let pulls = [d.settlement, d.coins.route_coins, d.coins.coin_bounties].into_iter().filter(|a| *a != Address::ZERO);
+    let tokens = [d.unb, d.usdc].into_iter().filter(|a| *a != Address::ZERO);
+    spender != Address::ZERO && pulls.into_iter().any(|a| a == spender) && tokens.into_iter().any(|t| t == token)
+}
+
+/// Whether `spender` may be given an allowance of the route coin `coin`: only the deployment's verified curves (a sale)
+/// and stakes (a stake), and only for a coin proven its entry's clone of the verified implementation
+/// (`coins::verify_coin`, the only maker of a `VerifiedCoin`).
+pub(crate) fn coin_spender_allowed(d: &Deployment, spender: Address, coin: &super::coins::VerifiedCoin) -> bool {
+    let pulls = [d.coins.route_coins, d.coins.coin_stakes].into_iter().filter(|a| *a != Address::ZERO);
+    spender != Address::ZERO && coin.coin != Address::ZERO && pulls.into_iter().any(|a| a == spender)
+}
+
+/// The allowance to set so that `amount` is exactly what may be pulled: `None` when it already is.
+pub(crate) fn allowance_to_set(allowed: U256, amount: U256) -> Option<U256> {
+    (allowed != amount).then_some(amount)
+}
+
+/// An allowance the node set and couldn't confirm taken back: retried before any other approval (`approve`), and the
+/// owner told.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingReset {
+    pub spender: Address,
+    pub token: Address,
+    pub at: u64,
+}
+
+fn resets_path() -> PathBuf {
+    dir().join("allowance-resets.json")
+}
+
+/// The allowances still to take back.
+pub fn pending_resets() -> Result<Vec<PendingReset>, String> {
+    store::read_json_strict(&resets_path(), &unbrowse_files::ALLOWANCE_RESETS)
+}
+
+/// Keeps `spender`'s allowance of `token` as one to take back, once, and tells the owner. Under the file's lock across
+/// processes; a record that can't be kept is an error.
+pub(crate) fn note_pending_reset(spender: Address, token: Address, why: &str) -> Result<(), String> {
+    let _file = store::hold_money_file(&resets_path(), store::MONEY_LOCK_WAIT)?;
+    let mut all = pending_resets()?;
+    if !all.iter().any(|r| r.spender == spender && r.token == token) {
+        all.push(PendingReset { spender, token, at: store::now() });
+        store::write_json(&resets_path(), &unbrowse_files::ALLOWANCE_RESETS, &all)?;
+        store::tell_once(&resets_path(), &format!("{spender:#x} may still pull {token:#x} from this wallet: taking its allowance back didn't confirm ({why}). The node takes it back before it approves anything else"));
     }
     Ok(())
+}
+
+fn clear_pending_reset(spender: Address, token: Address) -> Result<(), String> {
+    let _file = store::hold_money_file(&resets_path(), store::MONEY_LOCK_WAIT)?;
+    let mut all = pending_resets()?;
+    let had = all.len();
+    all.retain(|r| !(r.spender == spender && r.token == token));
+    if all.len() != had {
+        store::write_json(&resets_path(), &unbrowse_files::ALLOWANCE_RESETS, &all)?;
+    }
+    Ok(())
+}
+
+/// Whether taking an allowance back is done: the write went (`sent`) and the allowance reads nothing at the chain's
+/// final block (`after`). Anything less is a reset still owed.
+pub fn reset_done(sent: bool, after: Option<U256>) -> bool {
+    sent && after == Some(U256::ZERO)
+}
+
+/// `spender`'s allowance of `token` from `me` at the chain's final block, checked against the owner's second RPC
+/// when there is one (`rpc::read_agreed`).
+async fn allowance_settled(p: &impl Provider, spender: Address, token: Address, me: Address) -> Result<U256, String> {
+    use alloy::sol_types::SolCall;
+    let data = UNB::allowanceCall { owner: me, spender }.abi_encode();
+    let got = crate::rpc::read_agreed(p, token, data.into()).await?;
+    UNB::allowanceCall::abi_decode_returns(&got).map_err(|e| e.to_string())
+}
+
+/// `spender`'s allowance of `token` from `me` at the chain's final block, by a reading a witness stood behind
+/// (`rpc::read_witnessed`): `None` when none did. A reset owed is cleared only on this value (R6-CHAIN-2).
+async fn allowance_witnessed(p: &impl Provider, spender: Address, token: Address, me: Address) -> Result<Option<U256>, String> {
+    use alloy::sol_types::SolCall;
+    let data = UNB::allowanceCall { owner: me, spender }.abi_encode();
+    let Some(got) = crate::rpc::read_witnessed(p, token, data.into()).await? else { return Ok(None) };
+    UNB::allowanceCall::abi_decode_returns(&got).map(Some).map_err(|e| e.to_string())
+}
+
+/// Lets `spender`, one of the deployment's contracts (`spender_allowed`), pull exactly `amount` of `token` from the
+/// owner, for the one write that needs it: an allowance above it, an unlimited one an older node left included, is
+/// brought down to it, and it reads as that at the chain's final block before the write goes. Every allowance still to
+/// take back (`pending_resets`) is taken back first; one that won't be refuses this one. The write that pulls it spends
+/// it; `take_back_allowance` takes back whatever that write didn't. A USDC deposit needs none (`deposit`, EIP-3009).
+/// UNB has the ERC-20 allowance ABI USDC's binding names.
+pub(crate) async fn approve(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), d: &Deployment, spender: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
+    if !spender_allowed(d, spender, token) {
+        return Err(format!("{spender:#x} isn't one of this deployment's contracts, so no allowance of {token:#x} goes to it"));
+    }
+    set_allowance(p, spender, token, me, amount).await
+}
+
+/// `approve` for a route coin: only to the verified curves or stakes (`coin_spender_allowed`), for exactly `amount`.
+pub(crate) async fn approve_coin(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), d: &Deployment, spender: Address, coin: &super::coins::VerifiedCoin, me: Address, amount: U256) -> Result<(), String> {
+    if !coin_spender_allowed(d, spender, coin) {
+        return Err(format!("{spender:#x} isn't the deployment's curves or stakes, so no allowance of the coin {:#x} goes to it", coin.coin));
+    }
+    set_allowance(p, spender, coin.coin, me, amount).await
+}
+
+/// Sets exactly `amount` of `token` for `spender`, once every allowance still owed back is taken back, and reads it back.
+async fn set_allowance(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), spender: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
+    for r in pending_resets()? {
+        take_back_allowance(p, r.spender, r.token, me).await.map_err(|e| format!("an allowance still to take back comes first: {e}"))?;
+    }
+    let t = UNB::new(token, p);
+    let allowed = t.allowance(me, spender).call().await.map_err(|e| e.to_string())?;
+    if let Some(to) = allowance_to_set(allowed, amount) {
+        let _ = send!(t.approve(spender, to), "approving the token");
+        let now = allowance_settled(p, spender, token, me).await?;
+        if now != to {
+            note_pending_reset(spender, token, "the approval didn't read back")?;
+            return Err(format!("the allowance of {token:#x} for {spender:#x} reads {now} after approving {to}, so nothing that needs it was sent"));
+        }
+    }
+    Ok(())
+}
+
+/// Takes back what is left of `spender`'s allowance of `token`, once the write it was for is over, landed or not: no
+/// allowance outlives the write it was given for. Done only when the allowance reads nothing at the chain's final
+/// block (`reset_done`); otherwise it is kept as owed (`note_pending_reset`), the owner told, and an error returned.
+pub(crate) async fn take_back_allowance(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), spender: Address, token: Address, me: Address) -> Result<(), String> {
+    let t = UNB::new(token, p);
+    let allowed = t.allowance(me, spender).call().await.map_err(|e| e.to_string())?;
+    let sent: Result<(), String> = async {
+        if !allowed.is_zero() {
+            let _ = send!(t.approve(spender, U256::ZERO), "taking back the token's allowance");
+        }
+        Ok(())
+    }
+    .await;
+    let after = allowance_settled(p, spender, token, me).await.ok();
+    if reset_done(sent.is_ok(), after) {
+        // Let go of only on a reading of the allowance a witness stood behind (R5-CHAIN-1, R6-CHAIN-2), never because one
+        // is named. Otherwise it is kept as still to take back, read again before every approval, and the owner told;
+        // nothing waits on it meanwhile.
+        if reset_done(true, allowance_witnessed(p, spender, token, me).await.ok().flatten()) {
+            return clear_pending_reset(spender, token);
+        }
+        return note_pending_reset(spender, token, "only the node's one RPC reads it as nothing; name a second RPC to have it confirmed");
+    }
+    let why = match (&sent, after) {
+        (Err(e), _) => e.clone(),
+        (Ok(()), Some(left)) => format!("it reads {left} at the final block"),
+        (Ok(()), None) => "its allowance couldn't be read back".into(),
+    };
+    note_pending_reset(spender, token, &why)?;
+    Err(format!("taking back the allowance of {token:#x} for {spender:#x}: {why}; it is taken back before anything else is approved"))
 }
 
 pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
@@ -318,11 +425,13 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     // machine's, where an authorisation timed by the machine's clock has already expired.
     let chain_now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.ok().flatten().map(|b| b.header.timestamp).unwrap_or(0);
     let valid_before = U256::from(store::now().max(chain_now) + DEPOSIT_AUTH_SECS);
-    let domain = Eip3009::new(d.usdc, &p).DOMAIN_SEPARATOR().call().await.map_err(|e| format!("reading USDC's EIP-712 domain: {e}"))?;
+    let domain = usdc_domain(&p, &d).await?;
     let sig = deposit_authorization(p.wallet().key(), domain, d.settlement, me, units, valid_before, salt)?;
     let call = LeanSettlement::depositWithAuthorizationCall { from: me, to: me, amount: units, validBefore: valid_before, salt, sig };
     let call = alloy::contract::CallBuilder::new_raw(&p, Bytes::from(call.abi_encode())).to(d.settlement);
-    let receipt = crate::rpc::once!(call, DEPOSIT, amount, None, "the deposit");
+    // What a deposit changes: the account's balance in Settlement.
+    let watch = (d.settlement, LeanSettlement::new(d.settlement, &p).account(me).calldata().clone());
+    let receipt = crate::rpc::once!(call, DEPOSIT, amount, None, watch, "the deposit");
     if !receipt.status() {
         return Err("the deposit was reverted".into());
     }
@@ -345,6 +454,24 @@ sol! {
         function DOMAIN_SEPARATOR() external view returns (bytes32);
         function authorizationState(address authorizer, bytes32 nonce) external view returns (bool);
     }
+}
+
+/// USDC's EIP-712 domain separator for the chain the node runs on: its signing domain (`USDC`, version `2`, as
+/// FiatTokenV2 and the devnet's stand-in name it) with this chain's ID and USDC's address, computed here. The token's
+/// own answer must agree, or nothing is signed: a separator read from the RPC alone could be another chain's, where
+/// the same signature would move the same USDC.
+pub(crate) fn usdc_domain_for(chain_id: u64, usdc: Address) -> FixedBytes<32> {
+    alloy::sol_types::eip712_domain! { name: "USDC", version: "2", chain_id: chain_id, verifying_contract: usdc, }.separator()
+}
+
+async fn usdc_domain(p: &impl Provider, d: &Deployment) -> Result<FixedBytes<32>, String> {
+    let chain_id = crate::rpc::signing_chain().ok_or("this node hasn't settled which chain it runs on, so nothing is signed")?;
+    let mine = usdc_domain_for(chain_id, d.usdc);
+    let said = Eip3009::new(d.usdc, p).DOMAIN_SEPARATOR().call().await.map_err(|e| format!("reading USDC's EIP-712 domain: {e}"))?;
+    if said != mine {
+        return Err(format!("USDC at {:#x} doesn't sign under chain {chain_id}'s domain, so no deposit authorisation is signed for it", d.usdc));
+    }
+    Ok(mine)
 }
 
 /// EIP-3009's `ReceiveWithAuthorization` typehash.
@@ -437,7 +564,7 @@ pub fn to_deposit(deposited: U256, floor: U256, held: U256, paid_out: U256) -> U
 }
 
 /// What was paid out to the node's own address with no wallet of the owner's to send it on to, in the deployment's
-/// USDC units: a withdrawal, or vested earnings (`withdraw_to`, `withdraw_vested_to`). `send_usdc` sends it on, and
+/// USDC units: a withdrawal (`withdraw_to`). `send_usdc` sends it on, and
 /// until then `top_up` leaves it where it is. Gas the node pays from its USDC may since have spent some of it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct PaidOut {
@@ -459,6 +586,7 @@ pub fn paid_out_here() -> Result<U256, String> {
 /// Adds `add` to what was paid out here and takes `sent` off it, never below nothing.
 pub(super) fn note_paid_out(add: U256, sent: U256) -> Result<(), String> {
     let _one = PAID_OUT.locked();
+    let _file = store::hold_money_file(&paid_out_path(), store::MONEY_LOCK_WAIT)?;
     let now = paid_out_here()?.saturating_add(add).saturating_sub(sent);
     store::write_json(&paid_out_path(), &unbrowse_files::PAID_OUT, &PaidOut { usdc: now })
 }
@@ -505,7 +633,9 @@ pub async fn send_usdc(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Address,
     }
     let usdc = USDC::new(d.usdc, &p);
     let call = usdc.transfer(to, units);
-    let receipt = crate::rpc::once!(call, SEND, amount, None, "sending the USDC");
+    // What a send changes: the USDC the receiver holds.
+    let watch = (d.usdc, usdc.balanceOf(to).calldata().clone());
+    let receipt = crate::rpc::once!(call, SEND, amount, None, watch, "sending the USDC");
     if !receipt.status() {
         return Err("sending the USDC was reverted".into());
     }
@@ -581,4 +711,86 @@ pub async fn withdraw_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Option
     let note = to.map(|w| format!("Sent on to your wallet {w:#x}"));
     log(if to.is_some() { "Withdrew from the deposit to your wallet" } else { "Withdrew from the deposit" }, "withdraw", None, &tx, note);
     Ok(tx)
+}
+
+#[cfg(test)]
+mod allowance_tests {
+    use super::*;
+
+    /// Taking an allowance back is done only when its write went and the allowance reads nothing at the final block;
+    /// any other ending is kept as owed, said to the owner, and retried before the next approval.
+    #[test]
+    fn failed_allowance_reset_is_reported_and_never_marked_complete() {
+        assert!(reset_done(true, Some(U256::ZERO)));
+        assert!(!reset_done(false, Some(U256::ZERO)), "a write that failed, whatever the reading");
+        assert!(!reset_done(true, Some(U256::from(5u8))), "an allowance still there");
+        assert!(!reset_done(true, None), "an allowance that couldn't be read back");
+        let _home = store::scratch_home("allowance-resets");
+        let (s, t) = (Address::repeat_byte(0x5e), Address::repeat_byte(0x0b));
+        note_pending_reset(s, t, "reverted").unwrap();
+        note_pending_reset(s, t, "reverted").unwrap();
+        assert_eq!(pending_resets().unwrap().iter().map(|r| (r.spender, r.token)).collect::<Vec<_>>(), [(s, t)], "kept once");
+        clear_pending_reset(s, t).unwrap();
+        assert!(pending_resets().unwrap().is_empty(), "and let go once done");
+    }
+
+    fn deployment() -> Deployment {
+        Deployment {
+            settlement: Address::repeat_byte(0x5e),
+            domains: Address::repeat_byte(0xd0),
+            coins: Coins {
+                route_coins: Address::repeat_byte(0xc1),
+                route_coin_implementation: Address::repeat_byte(0xc2),
+                coin_stakes: Address::repeat_byte(0xc3),
+                coin_fetch: Address::repeat_byte(0xc4),
+                coin_bounties: Address::repeat_byte(0xc5),
+                ..Coins::default()
+            },
+            unb: Address::repeat_byte(0x0b),
+            usdc: Address::repeat_byte(0x0c),
+            ..Default::default()
+        }
+    }
+
+    /// Only the deployment's own contracts, as it recorded them when it was made or checked, are ever given an
+    /// allowance, and only of its own tokens: an address an RPC names later is none of them.
+    #[test]
+    fn a_spender_is_only_an_address_the_check_verified() {
+        let d = deployment();
+        for spender in [d.settlement, d.coins.route_coins, d.coins.coin_bounties] {
+            assert!(spender_allowed(&d, spender, d.unb) && spender_allowed(&d, spender, d.usdc));
+        }
+        let stranger = Address::repeat_byte(0xee);
+        assert!(!spender_allowed(&d, stranger, d.unb), "an address the deployment doesn't name");
+        assert!(!spender_allowed(&d, d.domains, d.unb) && !spender_allowed(&d, d.domains, d.usdc), "the domain proofs pull no token");
+        assert!(!spender_allowed(&d, d.settlement, stranger), "a token the deployment doesn't name");
+        // The fetch pulls nothing from a wallet, and the stakes pull only coins: neither takes UNB or USDC.
+        assert!(!spender_allowed(&d, d.coins.coin_fetch, d.usdc), "the fetch is paid by Settlement, never by a wallet");
+        assert!(!spender_allowed(&d, d.coins.coin_stakes, d.unb), "the stakes take coins, never UNB");
+        let none = Deployment { coins: Coins::default(), domains: Address::ZERO, ..deployment() };
+        assert!(!spender_allowed(&none, Address::ZERO, none.unb), "a contract the deployment has none of");
+    }
+
+    /// A route coin goes only to the verified curves (to sell it) and stakes (to stake it), and only once proven its
+    /// entry's clone: an unverified address can't even be named, since only `coins::verify_coin` makes a `VerifiedCoin`.
+    #[test]
+    fn a_coin_is_approved_only_to_the_curves_and_the_stakes() {
+        let d = deployment();
+        let coin = crate::chain::coins::test_verified(Address::repeat_byte(0x77), FixedBytes::repeat_byte(0xe0));
+        assert!(coin_spender_allowed(&d, d.coins.route_coins, &coin));
+        assert!(coin_spender_allowed(&d, d.coins.coin_stakes, &coin));
+        for other in [d.settlement, d.domains, d.coins.coin_fetch, d.coins.coin_bounties, Address::repeat_byte(0xee), Address::ZERO] {
+            assert!(!coin_spender_allowed(&d, other, &coin), "{other:#x} pulls no coin");
+        }
+        assert!(!coin_spender_allowed(&Deployment { coins: Coins::default(), ..d.clone() }, d.coins.route_coins, &coin), "a deployment with no coin contracts");
+    }
+
+    /// An allowance is set to what the write needs, an unlimited one left from before brought down to it.
+    #[test]
+    fn an_approval_is_for_the_amount_and_no_more() {
+        let five = U256::from(5u8);
+        assert_eq!(allowance_to_set(U256::MAX, five), Some(five), "an unlimited allowance is brought down");
+        assert_eq!(allowance_to_set(U256::ZERO, five), Some(five));
+        assert_eq!(allowance_to_set(five, five), None, "already exactly it");
+    }
 }

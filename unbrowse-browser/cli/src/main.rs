@@ -9,6 +9,7 @@ mod install;
 mod mcp;
 mod native;
 mod output;
+mod owner_only;
 mod plugins;
 mod read;
 mod skills;
@@ -999,6 +1000,7 @@ fn read_dashboard_config() -> Option<DashboardConfig> {
 
 fn remove_dashboard_sidecars() {
     let _ = fs::remove_file(get_dashboard_pid_path());
+    let _ = fs::remove_file(get_socket_dir().join(format!("{}.started", connection::DASHBOARD_CLAIM)));
     let _ = fs::remove_file(get_dashboard_config_path());
 }
 
@@ -1223,6 +1225,8 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
             let pid = child.id();
             let write_result = write_dashboard_config(&requested_config)
                 .and_then(|()| fs::write(&pid_path, pid.to_string()));
+            // The child is ours and unreaped, so this number is still it: recorded, it proves the dashboard to a stop.
+            connection::record_process(pid, &get_socket_dir().join(format!("{}.started", connection::DASHBOARD_CLAIM)));
             if let Err(error) = write_result {
                 let _ = child.kill();
                 remove_dashboard_sidecars();

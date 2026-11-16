@@ -104,6 +104,9 @@ pub fn scratch_home(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("scratch home");
     use_home(&dir);
+    // A scratch home keeps checkout holds on disk, sealed: every test with one seals with the same key, whichever
+    // runs first or alone.
+    crate::payhold::seal_for_tests();
     dir
 }
 
@@ -309,6 +312,21 @@ pub struct Listing {
     pub live: bool,
 }
 
+/// The versions of the rules a route's walk was judged by: the address reader (`walk::ADDRESS_READER`) and the rule of
+/// what explains a constant (`learn::PAGE_MADE_RULE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadBy {
+    pub addresses: u32,
+    pub page_made: u32,
+}
+
+impl ReadBy {
+    /// The rules this build judges by.
+    pub fn current() -> Self {
+        Self { addresses: unbrowse_learn::walk::ADDRESS_READER, page_made: crate::learn::PAGE_MADE_RULE }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Route {
     pub id: String,
@@ -390,6 +408,36 @@ pub struct Route {
     /// (`learn::hears`): the pick is the learner's proposal, and this is the site's word on it.
     #[serde(default, skip_serializing_if = "Heard::is_unasked")]
     pub heard: Heard,
+    /// For a route whose walked address carried values only in its fragment: the constants it sends that the walk
+    /// shows no source for other than the page's own code (`learn::page_made`), by where each goes. None when no such
+    /// reading was made (a route with no fragment-only values, or one learned before it was). This node's own record:
+    /// a route with any, or one never read, isn't listed (`recipe::compile_with`), since the page may have made them
+    /// from what the fragment held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_made: Option<Vec<String>>,
+    /// The walk this route was learned from shows it was never at an address with a fragment (`learn::walk_without_fragment`):
+    /// its own address had none, its capture recorded every address its browser was at and none had one, and no
+    /// redirect named one. False for a walk that can't say (a browsing session's capture, a route learned before this was
+    /// read, one a heal rebuilt): such a route is listed only as one whose walk had a fragment is (`page_made`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub walk_without_fragment: bool,
+    /// Which rules judged `walk_without_fragment` and `page_made` when the route was learned. Evidence is only as good
+    /// as the reader that judged it: a route judged by another version of either, or by none (one kept before this was
+    /// recorded), is read as unjudged, its walk as one that may have been at an address with a fragment and its
+    /// `page_made` as never read (`recipe::compile_with`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_by: Option<ReadBy>,
+    /// The inputs whose walked value the owner's own session gave the page (typed, selected, or chosen by a click), by
+    /// name. This node's own record: a shared route carries none of those values, not even as an optional input's
+    /// default (`recipe::compile_with`), whatever the site said back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given: Vec<String>,
+    /// The owner's own browsing session gave the page at least one of the route's inputs (typed, selected, clicked),
+    /// as opposed to a value a caller named for a walk through the API, which is the caller's own word. Such a route is
+    /// listed only as one whose walk had a fragment is (`page_made`): what the page made from the owner's value (a code
+    /// wrapped in base64, sent under another name) can't be found by its text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_gave: bool,
     /// The body the route was learned as by example (`docs/REBUILD.md`), from the same walks as `graph`, kept beside
     /// it: the node calls it where the switch says so. None for a route learned otherwise, and once a heal or a learn
     /// puts a graph of other walks in its place. It never leaves the node: it holds the walk's own values. One this
@@ -597,6 +645,169 @@ impl Route {
         self.judged.wrong.iter().find(|w| self.same_page(&w.page, url))
     }
 
+    /// What the owner's own browsing session gave this route's page, by input name with its walked value: typed,
+    /// selected or chosen by a click (`given` with `session_gave`). None of it is said back to an agent as a value, and
+    /// no agent's call uses it in the agent's place ([`Route::usable_by_an_agent`], [`Route::shown_to_an_agent`]). A
+    /// value a caller named for a walk through the API (`given` without `session_gave`) is that caller's own word.
+    pub fn owners_own(&self) -> Vec<(String, String)> {
+        if !self.session_gave {
+            return Vec::new();
+        }
+        self.inputs.iter().filter(|i| self.given.contains(&i.name)).filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect()
+    }
+
+    /// The route as an agent's call runs it: what the owner's own session gave (`owners_own`) keeps no default, so an
+    /// agent's call that leaves such an input out is refused for want of it rather than sent with the owner's value.
+    /// The owner's own calls (the window, the owner's token) run the route as kept.
+    pub fn usable_by_an_agent(&self) -> Route {
+        let mut r = self.clone();
+        if !r.session_gave {
+            return r;
+        }
+        // The body it was learned as by example holds the walk's own values, the owner's among them: an agent's call
+        // runs the graph, made safe below, never that.
+        r.body = None;
+        let own: Vec<String> = r.given.clone();
+        for i in r.inputs.iter_mut().filter(|i| own.contains(&i.name)) {
+            i.default = None;
+        }
+        for f in r.graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+            if let unbrowse_learn::Class::Input { name, default, .. } = &mut f.class {
+                if own.contains(name) {
+                    *default = None;
+                }
+            }
+        }
+        r
+    }
+
+    /// The route as an agent's call runs it, or why an agent can't run it. On top of [`Route::usable_by_an_agent`]:
+    /// - a fixed value equal to what the owner's session gave for an input, at the very place (`Loc`) another step
+    ///   takes that input, is that input there too: the graph says which it is, so the agent's value goes there;
+    /// - the page the route was learned on (the root a heal walks again) keeps none of it: its query and fragment go,
+    ///   and its path too if that still carries it;
+    /// - and then, if what the call would send (each step's address, body and fixed values, with where each was seen,
+    ///   and everything else of the graph the call or the signing sandbox runs with: the page, its kept page, scripts and
+    ///   answers) still carries a value the owner's session gave, however written, read as the sharing boundary reads
+    ///   it (`recipe::still_carries`), the call is refused by the place it sits.
+    pub fn callable_by_an_agent(&self) -> Result<Route, String> {
+        let mut r = self.usable_by_an_agent();
+        let own = self.owners_own();
+        if own.is_empty() {
+            return Ok(r);
+        }
+        use unbrowse_learn::slots::Loc;
+        let taken: Vec<(Loc, String)> = r
+            .graph
+            .steps
+            .iter()
+            .flat_map(|s| &s.fields)
+            .filter_map(|f| match &f.class {
+                Class::Input { name, .. } if own.iter().any(|(n, _)| n == name) => Some((f.loc.clone(), name.clone())),
+                _ => None,
+            })
+            .collect();
+        for step in r.graph.steps.iter_mut() {
+            for f in step.fields.iter_mut() {
+                let fixed = match &f.class {
+                    Class::Constant { value, .. } | Class::Unconfirmed { value } => value.clone(),
+                    _ => continue,
+                };
+                let Some((_, name)) = taken.iter().find(|(loc, name)| *loc == f.loc && own.iter().any(|(n, v)| n == name && *v == fixed)) else { continue };
+                f.class = Class::Input { name: name.clone(), secret: false, default: None, optional: false };
+                // Out of the step's own address and body too, as the sharing boundary takes a value out (`promote`).
+                crate::recipe::promote(&mut step.url, &mut step.body, &f.loc, &fixed);
+            }
+        }
+        let carries = |text: &str| own.iter().find(|(_, v)| crate::recipe::still_carries(text, v)).map(|(n, _)| n.clone());
+        if carries(&r.root).is_some() {
+            let bare = r.root.split(['?', '#']).next().unwrap_or_default().to_string();
+            r.root = if carries(&bare).is_some() { url::Url::parse(&bare).map(|u| u.origin().ascii_serialization()).unwrap_or_default() } else { bare };
+        }
+        let refused = |at: String| format!("this route was taught by the owner's own browsing and still carries what they typed at {at}: walk the page again as the agent (unbrowse_do with the page's url, or unbrowse_browse)");
+        for (n, step) in r.graph.steps.iter().enumerate() {
+            for f in &step.fields {
+                let text = serde_json::to_string(&f.class).unwrap_or_default();
+                if carries(&text).is_some() {
+                    return Err(refused(format!("step {} {}", n + 1, f.loc)));
+                }
+            }
+            let mut sent = serde_json::to_value(step).unwrap_or_default();
+            if let Some(m) = sent.as_object_mut() {
+                m.remove("response_shape");
+            }
+            if carries(&sent.to_string()).is_some() {
+                return Err(refused(format!("step {}", n + 1)));
+            }
+        }
+        // And everything else of the graph a call sends or runs with, read from the graph as it is serialised, so a field
+        // added to it later is read too: the page a signing bridge boots, its kept page, scripts and the answers the
+        // sandbox replays (`page`, `page_html`, `scripts`, `api`), a door's record. Only an answer's shape is left out:
+        // it holds key names and types, and nothing in it is sent.
+        let mut whole = serde_json::to_value(&r.graph).unwrap_or_default();
+        for step in whole.get_mut("steps").and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+            if let Some(m) = step.as_object_mut() {
+                m.remove("response_shape");
+            }
+        }
+        if let Some(m) = whole.as_object() {
+            if let Some((key, _)) = m.iter().find(|(_, v)| carries(&v.to_string()).is_some()) {
+                return Err(refused(format!("the route's kept {key}")));
+            }
+        }
+        Ok(r)
+    }
+
+    /// The route as an agent is shown it ([`Route::usable_by_an_agent`], and more): on a route the owner's own session
+    /// gave a value to, what the page made from that value can't be found by its text, so no address of it is shown
+    /// whole. Each step's address keeps its scheme, host and path, with no query, and a fixed path piece only where the
+    /// site served it before any of the walk's page code ran (`page_made`, judged by this build's rules); every other
+    /// fixed piece reads `{fixed}`. An address an earlier answer was read at keeps only its scheme and host; the walked
+    /// address and the page keep nothing. The route's own path is its last step's, so shown.
+    pub fn shown_to_an_agent(&self) -> Route {
+        let mut r = self.usable_by_an_agent().shown();
+        // The second word a route answered came from the page as the owner's session saw it (a link, a suggestion):
+        // an agent is told that there was one, never which.
+        if r.heard.said_back.is_some() {
+            r.heard.said_back = Some("{word}".into());
+        }
+        if !r.session_gave {
+            return r;
+        }
+        let judged = r.read_by == Some(ReadBy::current());
+        let made = r.page_made.clone().unwrap_or_default();
+        let origin_only = |u: &str| url::Url::parse(u).ok().map(|u| u.origin().ascii_serialization()).unwrap_or_default();
+        for (n, step) in r.graph.steps.iter_mut().enumerate() {
+            let fixed: Vec<usize> = step
+                .fields
+                .iter()
+                .filter_map(|f| match (&f.loc, &f.class) {
+                    (unbrowse_learn::slots::Loc::Path(i), unbrowse_learn::Class::Constant { .. }) if !judged || made.contains(&format!("step {} path[{i}]", n + 1)) => Some(*i),
+                    _ => None,
+                })
+                .collect();
+            let bare = step.url.split('?').next().unwrap_or_default().to_string();
+            let (head, path) = match bare.splitn(4, '/').collect::<Vec<_>>()[..] {
+                [scheme, empty, authority, path] => (format!("{scheme}/{empty}/{authority}"), path.to_string()),
+                _ => (bare.clone(), String::new()),
+            };
+            let path: Vec<String> = path.split('/').enumerate().map(|(i, p)| if fixed.contains(&i) { "{fixed}".to_string() } else { p.to_string() }).collect();
+            step.url = format!("{head}/{}", path.join("/"));
+            for f in step.fields.iter_mut() {
+                match &mut f.class {
+                    unbrowse_learn::Class::Constant { origin: Some(o), .. } | unbrowse_learn::Class::Derived { origin: o } => o.url = origin_only(&o.url),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(last) = r.graph.steps.last() {
+            r.path = last.url.splitn(4, '/').nth(3).map(|p| format!("/{p}")).unwrap_or_else(|| "/".into());
+        }
+        r.root = origin_only(&r.root);
+        r.graph.page = None;
+        r
+    }
+
     /// The slots the route's body asks that its graph takes no input for, offered as the route's own: optional, with
     /// the walk's value as the default, so a caller's value for one reaches the body (`inputs_for` hands on only what
     /// a route takes). A secret keeps no value here, as a graph's secret input keeps none but a vault login's name.
@@ -687,6 +898,11 @@ impl Route {
             fields: Vec::new(),
             judged: Judged::default(),
             heard: Heard::default(),
+            page_made: None,
+            walk_without_fragment: false,
+            read_by: None,
+            given: Vec::new(),
+            session_gave: false,
             body: None,
             checked: None,
             graph,
@@ -1004,7 +1220,8 @@ pub fn over_bound(stored: &[Stored], bound: u64) -> Vec<String> {
 }
 
 /// One thing the node did. Amounts are what moved (negative out, positive in): USDC for fees, deposits and earnings,
-/// UNB for the bond. The field is still named `unb` for the files and replies that already carry it.
+/// UNB for a route coin, a bounty or a witness pledge. The field is still named `unb` for the files and replies that
+/// already carry it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Activity {
     pub at: u64,
@@ -1012,7 +1229,8 @@ pub struct Activity {
     pub who: String,
     pub site: String,
     pub what: String,
-    /// call, learn, list, deposit, withdraw, bond, key, claim, approval, vault
+    /// call, learn, list, deposit, withdraw, coin, bounty, witness, key, claim, approval, vault; "bond", from before
+    /// route coins, still names the node's second look at a write it kept (`inflight`)
     pub kind: String,
     /// passed, failed, waiting, declined, done
     pub result: String,
@@ -1113,6 +1331,12 @@ pub struct Settings {
     /// owner turns it on (`unbrowse-node network light`).
     #[serde(default)]
     pub light: bool,
+    /// Whether the node announces and serves the routes it fetched from other contributors and keeps (spec §103,
+    /// R7.18): a provider record for each kept route's site and body, and their listings answered to seekers. Off, the
+    /// default, and off for a node upgraded from one that served them without asking: using a route says nothing to the
+    /// network, and only the routes the owner chose to list are announced. On only by the owner's choice.
+    #[serde(default)]
+    pub serve_kept: bool,
     /// Whether the node fetches newer releases and restarts into them (`update.rs`).
     #[serde(default = "on")]
     pub auto_update: bool,
@@ -1153,38 +1377,49 @@ pub struct Settings {
     /// (`chain::top_up`). 0: the node never deposits by itself.
     #[serde(default = "deposit_floor")]
     pub deposit_floor_usdc: f64,
-    /// Earn from routes I use (`agent.auto_stake`, spec §74, R6.35): the most UNB of the wallet's bond the node assigns
-    /// across the routes its agents pay for, by paid use, rebalanced at each epoch close. 0, the default: off. The stake
-    /// is backing: a fraud proof on an entry the agents checked through can take it and mark the wallet
-    /// (`autostake::RISK`).
+    /// The listing's first buy (`decide.dev-buy-default-on`): once an entry of the wallet's is credited, the node launches
+    /// its route coin with a first buy of this share of the wallet's UNB at that moment, in basis points, and stakes the
+    /// coins it gets for the owner (`chain::coins::launch_listed`). `COIN_DEV_BUY_BPS`, 1%, by default; 0 turns it off.
+    /// Raising it past the default asks the owner (`Loosens::UpPast`), through `coin_dev_buy` or the settings.
+    #[serde(default = "coin_dev_buy_bps")]
+    pub coin_dev_buy_bps: u32,
+    /// Whether the claim pass also completes other wallets' parked coin buys (`CoinFetch.completeBuy`), paying their
+    /// gas. Off by default: the node completes only its owner's own payers' (`chain::coins::complete_own_buys`).
     #[serde(default)]
-    pub auto_stake_unb: f64,
-    /// `agent.check_budget`: the most USDC the node spends an epoch on check fetches for routes its agent picked to
-    /// verify but doesn't use (spec §74.1 item 5).
-    #[serde(default = "check_budget")]
-    pub check_budget_usdc: f64,
+    pub coin_complete_others: bool,
     /// Where the deposit's USDC is also the chain's gas (`chain::gas_is_usdc`), the USDC a top-up always leaves in the
     /// wallet so the node can still pay its writes.
     #[serde(default = "gas_reserve")]
     pub gas_reserve_usdc: f64,
+    /// The most the node pays a unit of gas, in gwei, on any write it signs (`rpc::price`): a chain whose base fee is
+    /// above it gets no write from this node until it falls, and no fee an RPC suggests is ever paid past it.
+    #[serde(default = "max_gas_price")]
+    pub max_gas_price_gwei: f64,
+    /// The most the node's own key spends on network fees in a day, in USDC, on a live network (`rpc::budget`): a write
+    /// that could take it past this waits for the next day. 0 sends no write at all.
+    #[serde(default = "gas_budget")]
+    pub gas_budget_usdc_per_day: f64,
+    /// A second RPC of the same chain the node checks the first against (`rpc::second`), named by the owner: every
+    /// receipt it acts on, the blocks they are in, the chain's ID, and the balances its writes are judged by are read
+    /// there too, and a different answer stops every write (`rpc::halt`); while it is behind or not answering, writes
+    /// wait. It must be run by another operator than the first: the node refuses one under the first's registrable
+    /// domain or resolving to any of its addresses (`rpc::independent`), but code can't prove two operators independent,
+    /// and that they are is the owner's judgement. None by default: with one RPC on a chain reached over the network the
+    /// node holds back every write that must not go twice and gives back no gas it set aside (`rpc::HELD_BACK`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_rpc: Option<String>,
     /// The most of what a batch of receipt lines pays that its gas may cost before the node claims it by itself
     /// (`chain::claim_due`): 0.1 sends a claim once its gas is a tenth of what it pays. Lines too small to be worth
     /// it still go once their epoch is over, a whole epoch before their window closes, so none is lost by waiting; the
     /// owner's claim sends them whatever they pay.
     #[serde(default = "claim_gas_share")]
     pub claim_gas_share: f64,
-    /// Whether the node is a domain witness (R4.15, `witness.rs`): with its bond filled it enlists, and it answers the
-    /// requests that draw its wallet, staking part of the bond on each answer and paid a fee for it. Off until the
-    /// owner turns it on (`unbrowse-node domain witness on`): it puts the wallet's counted stake behind its answers,
-    /// which a site that shows witnesses different files can make the losing ones (external security review round 3,
-    /// 2026-11-04). Off, it leaves the list.
-    #[serde(default)]
-    pub witness: bool,
-    /// Whether the node takes the bounty steps for its owner (spec §88, R8.32 to R8.35): it reports a listed route its
-    /// agent says does an open bounty's intent, releases the owner's bounty when its agent uses a reported route and says
-    /// it does, and declines unanswered reports at their window's end so the stake never burns by silence. Off until
-    /// the owner turns it on (`unbrowse-node bounty auto on`), and even on, a release or a decline waits on the owner's
-    /// yes (external security review round 3, 2026-11-04); the `bounty` commands stay either way.
+    /// Whether the node takes the bounty steps for the owner (`autobounty`, spec ch. 8): it asks the owner's agent, in the
+    /// reply of its passed call on an entry of an open bounty's site, whether the entry answers the bounty, and on the
+    /// agent's yes and then the owner's own it confirms the bounty once that call's line is claimed; it also releases by
+    /// use the shares of entries the owner lists. Off until the owner turns it on (`unbrowse-node bounty auto on`). On or
+    /// off, the owner's bounties past their deadline are settled and what is the owner's is taken back, and the `bounty`
+    /// commands work.
     #[serde(default)]
     pub bounty_auto: bool,
     /// Whether the vault keeps a card's security code beside the card, so a call that pays with it needs no one at the
@@ -1193,6 +1428,13 @@ pub struct Settings {
     /// owner to type it. Turning it off forgets every kept code at once (`vault::set_keep_codes`).
     #[serde(default)]
     pub keep_card_codes: bool,
+    /// Whether the node takes an agent's or the owner's token sent as a plain bearer token, from a client that doesn't
+    /// sign its requests (`api/signed.rs`). A bearer token goes to whatever answers at the node's address, so a process
+    /// that took the port, or relays it, keeps the token. Off for every node, new or upgraded (settings version 4 turns
+    /// off what a version-3 build turned on unasked), until the owner turns it on, asked first (`unbrowse agent bearer
+    /// on`). An agent still set up to send one is told how to sign instead (`BEARER_OFF`).
+    #[serde(default)]
+    pub accept_bearer: bool,
 }
 
 fn claim_gas_share() -> f64 {
@@ -1216,12 +1458,115 @@ impl Settings {
     }
 }
 
+/// Which change to a setting lets the node spend more, sooner, or somewhere else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loosens {
+    /// A larger number: a cap, a budget, a floor the node fills, a share of a claim gas may take, a count a day.
+    Up,
+    /// A larger number past the default the owner decided on: up to the default (turning it back on, say) isn't asked.
+    UpPast(u64),
+    /// A smaller number: what the node keeps back.
+    Down,
+    /// Turning it on.
+    On,
+    /// Any change at all: which chain the node pays on.
+    Any,
+}
+
+/// Every setting that bounds what the node spends, or where, by itself, with what loosens it and what the owner is told
+/// it does. A change that loosens any of these is the owner's to make, asked in their own dialog (`commands`); one that
+/// tightens it isn't asked. A setting added later that bounds spending goes here, and
+/// `every_money_setting_says_which_way_loosens_it` holds the list to the settings' own money fields.
+pub const SPENDING: &[(&str, Loosens, &str)] = &[
+    ("max_fetch_usdc", Loosens::Up, "raise the most one paid call costs"),
+    ("coin_dev_buy_bps", Loosens::UpPast(COIN_DEV_BUY_BPS as u64), "launch the coin of each entry it lists with a larger first buy of your UNB (in hundredths of a percent of what the wallet holds), by itself"),
+    ("coin_complete_others", Loosens::On, "pay the network fee to complete other wallets' parked coin buys"),
+    ("deposit_floor_usdc", Loosens::Up, "raise how much of your wallet's USDC it moves into the deposit agents spend from"),
+    ("claim_gas_share", Loosens::Up, "let a claim's network fee take more of what it pays"),
+    ("max_gas_price_gwei", Loosens::Up, "raise the most it pays a unit of gas"),
+    ("gas_budget_usdc_per_day", Loosens::Up, "raise what it spends on network fees a day"),
+    ("list_per_day", Loosens::Up, "list more routes a day, each paying gas"),
+    ("gas_reserve_usdc", Loosens::Down, "keep less USDC back for its own network fees"),
+    ("bounty_auto", Loosens::On, "take bounty steps for you"),
+    ("private_network", Loosens::On, "let routes reach addresses on this computer's own network"),
+    ("chain", Loosens::Any, "move it to another chain, where it pays with that chain's money"),
+    ("check_rpc", Loosens::Any, "change the second RPC it checks every receipt and balance against (it must be another operator's: endpoints of one provider, under one domain or on one address, are refused, and whether two are truly independent is your judgement)"),
+];
+
+/// What a settings change from `now` to `to` (both as the settings file holds them; `to` may name only some fields)
+/// loosens, said for the owner: each `SPENDING` setting it moves the loosening way. A value that isn't of the field's
+/// kind counts as loosening: the settings' own checks refuse it, after the owner's answer.
+pub fn loosened(now: &serde_json::Value, to: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, way, what) in SPENDING {
+        let Some(new) = to.get(*k) else { continue };
+        let old = now.get(*k).unwrap_or(&serde_json::Value::Null);
+        // A count with no number set (`list_per_day`: the mode's own) reads as none, so any number set is a change.
+        let num = |v: &serde_json::Value| v.as_f64();
+        let looser = match way {
+            Loosens::Up => match (num(old), num(new)) {
+                (_, None) => !new.is_null() || !old.is_null(),
+                (Some(o), Some(n)) => !n.is_finite() || n > o,
+                (None, Some(_)) => true,
+            },
+            Loosens::UpPast(d) => match (num(old), num(new)) {
+                (_, None) => !new.is_null() || !old.is_null(),
+                (o, Some(n)) => !n.is_finite() || n > o.unwrap_or(0.0).max(*d as f64),
+            },
+            Loosens::Down => match (num(old), num(new)) {
+                (Some(o), Some(n)) => !n.is_finite() || n < o,
+                _ => new != old,
+            },
+            Loosens::On => old.as_bool() != Some(true) && !new.is_null() && new.as_bool() != Some(false),
+            Loosens::Any => new != old,
+        };
+        if looser {
+            out.push(match way {
+                Loosens::Up | Loosens::UpPast(_) | Loosens::Down => format!("{what} from {old} to {new}"),
+                Loosens::On => what.to_string(),
+                Loosens::Any => format!("{what}: from {old} to {new}"),
+            });
+        }
+    }
+    out
+}
+
 /// The gas a top-up leaves in the wallet until the owner says otherwise. A top-up never leaves less than a full claim
-/// batch takes at the gas price then (`chain::claim_reserve`, about 0.15 USDC at 25 gwei), whatever this says.
+/// batch takes at the gas price then (`chain::claim_reserve`, about 0.31 USDC at 25 gwei), whatever this says.
 pub const GAS_RESERVE_USDC: f64 = 0.25;
 
 fn gas_reserve() -> f64 {
     GAS_RESERVE_USDC
+}
+
+/// The most a unit of gas costs the node until its owner says otherwise, in gwei: 25 times Arc's 20 gwei base-fee floor
+/// (`arc::BASE_FEE_FLOOR`), far above what the chain charges when it isn't under attack, and far below what drains a
+/// wallet.
+pub const MAX_GAS_PRICE_GWEI: f64 = 500.0;
+
+fn max_gas_price() -> f64 {
+    MAX_GAS_PRICE_GWEI
+}
+
+/// What the node's key spends on network fees in a day at most until its owner says otherwise, in USDC.
+pub const GAS_BUDGET_USDC_PER_DAY: f64 = 5.0;
+
+fn gas_budget() -> f64 {
+    GAS_BUDGET_USDC_PER_DAY
+}
+
+impl Settings {
+    /// The gas price cap the node holds to, in wei. One that isn't a number above zero (a file edited by hand) is the
+    /// default: a cap the node can't read is never one it pays past.
+    pub fn max_gas_price_wei(&self) -> u128 {
+        let g = if self.max_gas_price_gwei.is_finite() && self.max_gas_price_gwei > 0.0 { self.max_gas_price_gwei } else { MAX_GAS_PRICE_GWEI };
+        (g * 1e9) as u128
+    }
+
+    /// The daily gas budget the node holds to, in USDC; one it can't read is nothing, and nothing is sent.
+    pub fn gas_budget(&self) -> f64 {
+        if self.gas_budget_usdc_per_day.is_finite() && self.gas_budget_usdc_per_day >= 0.0 { self.gas_budget_usdc_per_day } else { 0.0 }
+    }
 }
 
 /// What a node keeps its deposit topped up to from its wallet until its owner says otherwise.
@@ -1229,6 +1574,14 @@ pub const DEPOSIT_FLOOR_USDC: f64 = 0.5;
 
 fn deposit_floor() -> f64 {
     DEPOSIT_FLOOR_USDC
+}
+
+/// The listing's first buy by default, in basis points of the wallet's UNB: 1% (`decide.dev-buy-default-on`, the size
+/// the owner named on 5 and 7 November 2026).
+pub const COIN_DEV_BUY_BPS: u32 = 100;
+
+fn coin_dev_buy_bps() -> u32 {
+    COIN_DEV_BUY_BPS
 }
 
 fn on() -> bool {
@@ -1251,33 +1604,7 @@ pub fn check_max_fetch(usdc: f64) -> Result<f64, String> {
     }
 }
 
-/// What the node spends at most an epoch on checks for picked routes until its owner says otherwise.
-pub const CHECK_BUDGET_USDC: f64 = 0.10;
-
-fn check_budget() -> f64 {
-    CHECK_BUDGET_USDC
-}
-
-/// A verifying-by-use budget the owner may set: UNB, zero (off) or more.
-pub fn check_auto_stake(unb: f64) -> Result<f64, String> {
-    if unb.is_finite() && unb >= 0.0 {
-        Ok(unb)
-    } else {
-        Err("the most the node stakes on routes its agents use is an amount of UNB, zero (off) or more".into())
-    }
-}
-
 impl Settings {
-    /// The verifying-by-use budget the node holds to; one it can't read is off.
-    pub fn auto_stake(&self) -> f64 {
-        check_auto_stake(self.auto_stake_unb).unwrap_or(0.0)
-    }
-
-    /// The check budget the node holds to; one it can't read spends nothing.
-    pub fn check_budget(&self) -> f64 {
-        check_max_fetch(self.check_budget_usdc).unwrap_or(0.0)
-    }
-
     /// The per-fetch maximum the node holds to. One that isn't a sum of money (a file edited by hand) pays nothing:
     /// a maximum the node can't read is never one it pays past.
     pub fn max_fetch(&self) -> f64 {
@@ -1361,6 +1688,7 @@ impl Default for Settings {
             terms_accepted: None,
             peer_network: true,
             light: false,
+            serve_kept: false,
             auto_update: true,
             fetch_browser: true,
             headless_only: false,
@@ -1370,13 +1698,16 @@ impl Default for Settings {
             chain: crate::build_config::default_chain().into(),
             max_fetch_usdc: MAX_FETCH_USDC,
             deposit_floor_usdc: DEPOSIT_FLOOR_USDC,
-            auto_stake_unb: 0.0,
-            check_budget_usdc: CHECK_BUDGET_USDC,
+            coin_dev_buy_bps: COIN_DEV_BUY_BPS,
+            coin_complete_others: false,
             gas_reserve_usdc: GAS_RESERVE_USDC,
+            max_gas_price_gwei: MAX_GAS_PRICE_GWEI,
+            gas_budget_usdc_per_day: GAS_BUDGET_USDC_PER_DAY,
+            check_rpc: None,
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
-            witness: false,
             bounty_auto: false,
             keep_card_codes: false,
+            accept_bearer: false,
         }
     }
 }
@@ -1445,25 +1776,6 @@ impl Pricing {
 /// price, 0 for one that lists none.
 pub fn moves_a_price(fee: f64, next: f64, listed: &[f64]) -> bool {
     listed.iter().any(|p| (p.max(fee) - p.max(next)).abs() > 1e-9)
-}
-
-/// The routes this node has staked on, by the id the owner named them with: the verifier checks each (R6.27).
-pub fn load_stakes() -> Vec<String> {
-    read_json(&home().join("stakes.json"), &unbrowse_files::STAKES)
-}
-
-/// Adds a route to the list, one writer at a time. A list that doesn't read is an error, never empty: writing over it
-/// would lose every route the verifier checks.
-pub fn remember_stake(route_id: &str) -> Result<(), String> {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE.locked();
-    let path = home().join("stakes.json");
-    let mut all: Vec<String> = read_json_strict(&path, &unbrowse_files::STAKES)?;
-    if all.iter().any(|r| r == route_id) {
-        return Ok(());
-    }
-    all.push(route_id.to_string());
-    write_json(&path, &unbrowse_files::STAKES, &all)
 }
 
 pub fn load_pricing() -> Pricing {
@@ -1548,7 +1860,41 @@ pub fn api_port() -> u16 {
     std::env::var("UNBROWSE_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok()).filter(|p| *p > 0).unwrap_or_else(|| load_settings().api_port)
 }
 
+/// The owner's yes a shell's command waits on before it writes settings (`ask_before_shell_writes`).
+pub type SettingsYes = fn(&Settings) -> Result<(), String>;
+
+static SHELL_YES: std::sync::OnceLock<SettingsYes> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static SHELL_YES_IN_TEST: std::cell::Cell<Option<SettingsYes>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set once in a process that runs one of the owner's shell commands, never in the node: every settings write that
+/// process makes goes through `yes` first, whichever command makes it. The rule is at the write, not in a list of
+/// commands, so a command added later that loosens a setting asks too.
+pub fn ask_before_shell_writes(yes: SettingsYes) {
+    let _ = SHELL_YES.set(yes);
+}
+
+/// The same for this thread of a test.
+#[cfg(test)]
+pub fn ask_before_shell_writes_in_test(yes: Option<SettingsYes>) {
+    SHELL_YES_IN_TEST.with(|y| y.set(yes));
+}
+
+fn shell_yes() -> Option<SettingsYes> {
+    #[cfg(test)]
+    if let Some(yes) = SHELL_YES_IN_TEST.with(std::cell::Cell::get) {
+        return Some(yes);
+    }
+    SHELL_YES.get().copied()
+}
+
 pub fn save_settings(s: &Settings) -> Result<(), String> {
+    if let Some(yes) = shell_yes() {
+        yes(s)?;
+    }
     let written = write_json(&settings_path(), &unbrowse_files::SETTINGS, s);
     apply_proxies();
     written
@@ -1600,6 +1946,95 @@ pub fn settings_held() -> Result<SettingsHeld, String> {
 impl Drop for SettingsHeld {
     fn drop(&mut self) {
         let _ = self.0.unlock();
+    }
+}
+
+/// How long a money file's lock is waited for. A holder reads and writes one small file, so a wait this long is a
+/// holder that stopped or hung, and the change is refused rather than made unlocked.
+pub const MONEY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Takes the lock beside `file` (as `hold_file` names it), waiting at most `wait`, across processes: whoever reads a file
+/// of money state, changes it and writes it back holds it throughout, so two node processes, or a node and a command
+/// in a shell, never both read the same state and each write back their own. Fails closed: a lock that can't be taken
+/// in that time, or opened at all, is an error, and the caller changes nothing. The node's own threads take their
+/// in-process lock first.
+pub fn hold_money_file(file: &Path, wait: std::time::Duration) -> Result<FileHeld, String> {
+    let at = file.with_extension("lock");
+    if let Some(dir) = at.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&at).map_err(|e| format!("{}: {e}", at.display()))?;
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(FileHeld(f)),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(fs::TryLockError::WouldBlock) => return Err(format!("{} is held by another process, so it wasn't changed", file.display())),
+            Err(e) => return Err(format!("{}: {e}", at.display())),
+        }
+    }
+}
+
+/// The folders this process holds for its life (`hold_for_process`), with their locks.
+static PROCESS_HOLDS: std::sync::Mutex<Vec<(PathBuf, FileHeld)>> = std::sync::Mutex::new(Vec::new());
+
+/// Holds `folder` for this process's whole life, so no second process signs from the same state: the node takes its
+/// chain's folder as its chain starts, and a command in a shell that would sign takes it too. Holding it again in the
+/// same process is a no-op; another process holding it is an error.
+pub fn hold_for_process(folder: &Path) -> Result<(), String> {
+    let mut held = PROCESS_HOLDS.lock().map_err(|e| e.to_string())?;
+    if held.iter().any(|(f, _)| f == folder) {
+        return Ok(());
+    }
+    let lock = hold_money_file(&folder.join("node"), std::time::Duration::ZERO)
+        .map_err(|_| format!("another Unbrowse process is running on {}: stop it, or ask the running node, which signs for this folder", folder.display()))?;
+    held.push((folder.to_path_buf(), lock));
+    Ok(())
+}
+
+#[cfg(test)]
+mod file_lock_tests {
+    use super::*;
+
+    /// One process signs from a chain's folder: while this one holds it, a second process asking for it is refused at
+    /// once with a reason, and this process asking again is let through.
+    #[test]
+    fn a_second_process_on_a_chain_folder_is_refused() {
+        if let Ok(folder) = std::env::var("UNBROWSE_TEST_HOLD_FOLDER") {
+            let r = hold_for_process(Path::new(&folder));
+            std::process::exit(match r {
+                Err(e) if e.contains("another Unbrowse process is running") => 0,
+                _ => 3,
+            });
+        }
+        let _home = scratch_home("process-hold");
+        let folder = home().join("arc-testnet");
+        fs::create_dir_all(&folder).unwrap();
+        hold_for_process(&folder).unwrap();
+        hold_for_process(&folder).expect("this process again");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "store::file_lock_tests::a_second_process_on_a_chain_folder_is_refused", "--test-threads=1"])
+            .env("UNBROWSE_TEST_HOLD_FOLDER", &folder)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(child.code(), Some(0), "the second process was refused, and said why");
+    }
+
+    /// A money file's lock is held across processes: a second open of it (as another process makes) waits, and gives
+    /// up within its bound with an error rather than going on unlocked; once the first lets go, it is taken.
+    #[test]
+    fn a_money_files_lock_is_held_across_openers_and_fails_closed() {
+        let _home = scratch_home("file-lock");
+        let file = home().join("gas-spent.json");
+        let first = hold_money_file(&file, MONEY_LOCK_WAIT).unwrap();
+        let t = std::time::Instant::now();
+        let second = hold_money_file(&file, std::time::Duration::from_millis(100));
+        assert!(second.is_err_and(|e| e.contains("held by another process")), "a second holder is refused");
+        assert!(t.elapsed() >= std::time::Duration::from_millis(100), "after its bound, not at once");
+        drop(first);
+        assert!(hold_money_file(&file, std::time::Duration::from_millis(100)).is_ok(), "free once let go");
     }
 }
 
@@ -1756,7 +2191,7 @@ mod private_tests {
             .collect();
         serde_json::from_value(serde_json::json!({
             "id": "r1", "site": site, "what": "x", "method": "GET", "path": "/", "root": root, "inputs": [], "steps": steps.len(),
-            "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "steps": steps, "provisional": false }
         }))
         .expect("a route")
@@ -1771,7 +2206,7 @@ mod private_tests {
             "id": "r1", "site": "foodnetwork.com", "what": "x", "method": "GET",
             "path": "/search/{path[1]}", "root": "https://www.foodnetwork.com/search/chicken-",
             "inputs": [{ "name": "search", "secret": false, "default": "chicken-" }],
-            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://www.foodnetwork.com/search/{path[1]}", "fields": [], "needs_browser": false }], "provisional": false }
         }))
         .expect("a route");
@@ -1890,6 +2325,26 @@ mod settings_tests {
 
     /// Sharing was a switch before it had modes: on reads as `used`, off as `off`, and a file from before either reads
     /// the build's default. A fresh install takes the build's defaults; a file the owner has keeps what it says.
+    /// Every setting that bounds what the node spends says which change loosens it, so a change that loosens it is the
+    /// owner's to make: each money field of the settings is in `SPENDING`, and a change that only tightens asks nothing.
+    #[test]
+    fn a_change_that_lets_the_node_spend_more_asks_the_owner() {
+        let now = serde_json::to_value(Settings::default()).unwrap();
+        let money = |k: &str| ["_usdc", "_unb", "_gwei", "_share", "per_day"].iter().any(|t| k.contains(t)) || k == "chain";
+        for k in now.as_object().unwrap().keys().filter(|k| money(k)) {
+            assert!(crate::store::SPENDING.iter().any(|(n, _, _)| n == k), "{k} bounds spending and says nothing of which way loosens it");
+        }
+        let with = |k: &str, v: serde_json::Value| serde_json::json!({ k: v });
+        assert_eq!(crate::store::loosened(&now, &with("deposit_floor_usdc", 1_000.into())).len(), 1);
+        assert_eq!(crate::store::loosened(&now, &with("gas_reserve_usdc", 0.into())).len(), 1, "keeping less back loosens");
+        assert_eq!(crate::store::loosened(&now, &with("chain", "arc-mainnet".into())).len(), 1);
+        assert_eq!(crate::store::loosened(&now, &with("list_per_day", 50.into())).len(), 1, "a count set where none was");
+        assert_eq!(crate::store::loosened(&now, &with("max_fetch_usdc", "lots".into())).len(), 1, "a value of the wrong kind counts as loosening");
+        assert!(crate::store::loosened(&now, &with("deposit_floor_usdc", 0.into())).is_empty(), "lowering a floor tightens");
+        assert!(crate::store::loosened(&now, &with("gas_reserve_usdc", 100.into())).is_empty(), "keeping more back tightens");
+        assert!(crate::store::loosened(&now, &now).is_empty(), "the same settings loosen nothing");
+    }
+
     #[test]
     fn old_share_switches_and_fresh_installs_read_as_they_should() {
         let with = |v: &str| -> Settings { serde_json::from_str(&format!(r#"{{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[],"share_routes":{v}}}"#)).unwrap() };
@@ -2014,7 +2469,7 @@ mod route_record_tests {
     fn route(id: &str) -> Route {
         serde_json::from_value(serde_json::json!({
             "id": id, "site": "shop.example", "what": "list items", "method": "GET", "path": "/api/items",
-            "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
+            "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false,
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .unwrap()

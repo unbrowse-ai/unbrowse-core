@@ -310,6 +310,31 @@ class KeptWalkTests(unittest.TestCase):
             self.assertFalse((walks / "learn_aa11.jsonl").exists(), "moved, not copied: a capture is large")
             self.assertEqual(corpus.stat().st_mode & 0o077, 0, "a capture holds a session: the corpus is its owner's alone")
 
+    def test_a_kept_case_is_its_owners_alone_whatever_was_there(self):
+        """A corpus or a case folder already there and open to others is narrowed to its owner, every file kept in it is
+        0600 (the case holds the page's whole address, fragment and all), and a corpus that is a link is refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            walks, corpus = Path(tmp) / "walks", Path(tmp) / "corpus"
+            walks.mkdir()
+            corpus.mkdir(mode=0o755)
+            os.chmod(corpus, 0o755)
+            case_dir = corpus / "shop.test--aa11"
+            case_dir.mkdir(mode=0o777)
+            os.chmod(case_dir, 0o777)
+            (case_dir / "case.json").write_text("{}")
+            os.chmod(case_dir / "case.json", 0o644)
+            (walks / "learn_aa11.jsonl").write_text('{"type":"request"}\n')
+            os.chmod(walks / "learn_aa11.jsonl", 0o644)
+            log = ['eye {"kind":"started","walk":"aa11","url":"https://www.shop.test/cb#code=7391","goal":"read it","agent":"bank"}']
+            self.assertEqual(run_bank.keep_walks(log, walks, corpus), ["shop.test--aa11"])
+            for path, mode in [(corpus, 0o700), (case_dir, 0o700), (case_dir / "case.json", 0o600), (case_dir / "learn_aa11.jsonl", 0o600)]:
+                self.assertEqual(path.stat().st_mode & 0o777, mode, path)
+            self.assertIn("#code=7391", (case_dir / "case.json").read_text())
+            link = Path(tmp) / "linked"
+            link.symlink_to(corpus, target_is_directory=True)
+            with self.assertRaises(PermissionError):
+                run_bank.keep_walks(log, walks, link)
+
 
 class RunTests(unittest.TestCase):
     def test_all_the_steps_of_a_right_answer_pass(self):

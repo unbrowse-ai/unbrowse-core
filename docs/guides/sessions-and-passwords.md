@@ -95,11 +95,10 @@ key. Read the risk before you rely on it, and turn it off for a site with
 ([README](../../README.md#website-passkeys-on-by-default)). On a site the vault has a login for and no passkey, a passkey
 prompt is refused at once, so the site offers its other ways in (Google's "Try another way") instead of waiting for good;
 the password and any second step are then the site's as usual. Cards are filled by reference
-(`vault:card:<label>:<field>`). Cards are the one payment the node asks about. With no limit set, every checkout asks. Set a
-limit in the app (Vault, Card limits) or with `unbrowse-node vault card limit <card> <site> <per payment> [per day]`, and only
-what costs more than that asks.
-The node can't see what a checkout really charges: it goes by the amount the agent states, which on a page must also be on
-the page, so give a limit only to agents and sites you trust. Every payment that goes without asking is in Activity.
+(`vault:card:<label>:<field>`). Cards are the one payment the node asks about, and it asks every time: each checkout page, each fill sequence on it, and
+each route call that pays by card. The node can't see what a checkout really charges, so you read the amount on the live
+page yourself. A limit saved in the app (Vault, Card limits) or with
+`unbrowse-node vault card limit <card> <site> <per payment> [per day]` is kept, but lets nothing through without asking.
 The vault keeps no card security code unless you choose to: a checkout that asks for one waits for you to type it on the
 page, and a route call that needs one is refused. Card rules (PCI DSS) forbid keeping a code after a payment is
 authorised, even encrypted. To keep them anyway, so agents pay without you, turn on Keep card security codes in Settings

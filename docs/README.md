@@ -28,11 +28,11 @@ code is what runs, and these docs describe the code.
 | | [Three parties, one node](concepts/the-node.md) | Agents, contributors and websites; what a node does; the fee split |
 | | [Routes and the registry](concepts/routes-and-registry.md) | What a route and its body are, signed listings and roots, and the map kept peer to peer |
 | | [Search and ranking](concepts/search-and-ranking.md) | How an entry is picked, what happens when it fails, and gaming |
-| | [Payments and UNB](concepts/payments-and-unb.md) | USDC for use, UNB for the bond and the burn, failed uses, bounties, the start, supply |
+| | [Payments and UNB](concepts/payments-and-unb.md) | USDC for use, route coins and UNB, staking, failed uses, bounties, the burn, supply |
 | | [Identity and the vault](concepts/identity-and-vault.md) | The wallet, the root key, agent keys, and sign-ins held by reference |
 | | [Decentralised from launch](concepts/decentralised.md) | Admission by identity, changing a network nobody runs, and the chain |
 | | [The papers](concepts/papers.md) | The papers, and where the code differs from each concept |
-| | [Spec status](SPEC-STATUS.md) | All 300 numbered rules of the protocol, and Annex A's parameters, against the code |
+| | [Spec status](SPEC-STATUS.md) | The protocol's chapters, and Annex A's parameters, against the code |
 | | [Roadmap](ROADMAP.md) | Ten designs borrowed from systems that work (watchtowers, TUF updates, choking, finality, gossip, GC, reputation, ACME, versioning, rollouts), in build order |
 | **Start** | [Install and run](start/install.md) | Installing on each platform, what the node needs, running and pausing it |
 | | [Your first call](start/your-first-call.md) | An agent key, then `unbrowse do`, from a shell, an agent or code |

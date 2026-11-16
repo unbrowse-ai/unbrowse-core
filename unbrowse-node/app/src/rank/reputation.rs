@@ -98,8 +98,8 @@ pub struct History {
     pub entries: Vec<Listed>,
     pub uses: Vec<Use>,
     pub links: Vec<Link>,
-    /// Failed uses the chain shows: failed lines claimed past their payer's free-failure cap (R4.22), which a claim
-    /// marks failed. A failed line within the cap is never claimed, so it never reaches the chain.
+    /// Failed uses the chain shows: claimed lines whose event marks them failed. A failed line pays nobody and
+    /// Settlement emits `Claimed` only for passed lines, so a failure of this Settlement never reaches the chain.
     pub failures: Vec<Failure>,
     /// The disclosed canary operator (R5.9): the platform.
     pub canary_operator: Option<Address>,

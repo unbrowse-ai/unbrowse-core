@@ -81,10 +81,9 @@ fn earned(a: *App, c: *ui.Context) void {
         const r = ui.div(c).row().wFull().gap(16).itemsEnd();
         defer r.end();
         // A new earning counts up to its figure, so the change reads as a change.
-        const total = ui.motion.number(c, "earned-total", @floatCast(e.entries + e.holding), look.change);
-        look.stat(c, "", c.print("${s}", .{fmt.usdcd(fa, total, 2)}), "", c.print("{s} paid uses, all time", .{fmt.count(fa, e.lines)}), true);
-        look.stat(c, "As contributor", c.print("${s}", .{fmt.usdcd(fa, e.entries, 2)}), "", "", false);
-        look.stat(c, "As the serving node", c.print("${s}", .{fmt.usdcd(fa, e.holding, 2)}), "", "", false);
+        const total = ui.motion.number(c, "earned-total", @floatCast(e.entries), look.change);
+        look.stat(c, "", c.print("${s}", .{fmt.usdcd(fa, total, 2)}), "", c.print("Your routes' share of {s} paid uses, all time", .{fmt.count(fa, e.lines)}), true);
+        look.stat(c, "From staking route coins", c.print("${s}", .{fmt.usdcd(fa, e.staking, 2)}), "", "", false);
     }
     if (a.store.err(.wallet)) |msg| if (w == null and !a.store.keychain) look.small(c, msg);
     if (e.by_day.len > 0) {
@@ -97,7 +96,7 @@ fn earned(a: *App, c: *ui.Context) void {
             labels[i] = fmt.day(fa, d[0] * 86400);
         }
         look.bars(c, vals, labels, 110);
-    } else look.body(c, c.print("Nothing earned yet. Routes your agents learn can be listed on My routes; each passed fetch another agent pays for earns you {d}% of the fee.", .{(if (w) |x| x.split else @import("../types.zig").Split{}).contributor}));
+    } else look.body(c, c.print("Nothing earned yet. Routes your agents learn can be listed on My routes; each passed fetch another agent pays for sends {d}% of the fee to the route's coin, or to you while it has none.", .{(if (w) |x| x.split else @import("../types.zig").Split{}).contributor}));
 }
 
 fn learned(a: *App, c: *ui.Context) void {
