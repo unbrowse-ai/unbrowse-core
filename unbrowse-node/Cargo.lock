@@ -7757,6 +7757,7 @@ dependencies = [
  "tar",
  "tokio",
  "tokio-tungstenite 0.24.0",
+ "toml_edit",
  "unbrowse-core",
  "unbrowse-detector",
  "unbrowse-files",
