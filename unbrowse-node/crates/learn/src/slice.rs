@@ -925,7 +925,9 @@ export const sign = (req, ctx) => { req.headers["x-sig"] = md5(req.body + ctx.sa
         let planted: Vec<_> = (0..256).map(|n| std::env::temp_dir().join(format!("unbrowse-slice-{}-{n}", std::process::id()))).filter(|p| std::os::unix::fs::symlink(&theirs, p).is_ok()).collect();
         let body = "var t=function(){return 1};fetch('/x',{headers:{'x-sig':t()}});";
         let _ = parsed(&[("https://cdn.example/app.js", body)], &producer("https://cdn.example/app.js", body.find("x-sig").unwrap()));
-        let wrote = theirs.join("helper.js").exists();
+        // A file the node wrote there, not a link: `slice_helper_never_follows_preplanted_paths`, run beside this test,
+        // plants a link named helper.js through the same names, and a link it left is not the node's write.
+        let wrote = std::fs::symlink_metadata(theirs.join("helper.js")).is_ok_and(|m| m.file_type().is_file());
         for p in &planted {
             let _ = std::fs::remove_file(p);
         }
