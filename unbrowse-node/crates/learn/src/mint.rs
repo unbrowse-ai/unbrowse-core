@@ -512,6 +512,14 @@ pub(crate) fn live_endpoint_of(profile: &str) -> Option<String> {
     path.starts_with('/').then(|| format!("ws://127.0.0.1:{port}{path}"))
 }
 
+/// The lock a session's page visits take, one per session name ([`BrowserMint::signed_page`]).
+fn one_visit_at_a_time(session: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static VISITS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+    let all = VISITS.get_or_init(Default::default);
+    let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
+    all.entry(session.to_string()).or_default().clone()
+}
+
 impl BrowserMint {
     /// Closes the browser this mint's session opened through the program, once nothing more will run in it.
     pub(crate) fn close(&self) {
@@ -536,6 +544,11 @@ impl BrowserMint {
         // that records nothing is tried once more in a browser of the bridge's own, whose profile nobody else holds.
         let first = (self.cdp_endpoint.as_deref(), self.profile.as_deref());
         let own = (None, None);
+        // One visit at a time in a session: a visit clears the session's request log, opens its page and reads every
+        // request logged, so two at once in one session read each other's pages, and one value's call takes another
+        // value's request (two calls of a page-signed route, a value's and the route's first, ran at once live).
+        let lock = one_visit_at_a_time(&self.session);
+        let _visiting = lock.lock().unwrap_or_else(|e| e.into_inner());
         for (cdp, profile) in [first, own] {
             let made = self.visit(page_url, cdp, profile);
             if !made.is_empty() {

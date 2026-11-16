@@ -3569,37 +3569,6 @@ fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// The live run that exposed it: a search's first reply came from the walk (50 records), the route's own first call
-/// (100 records, its page signed in the sandbox, 17 s) still ran behind it when the next value was asked, and that
-/// value's call, which answered the first value's records again, was held against the walk's smaller page: more than a
-/// tenth "not the first's", served warm, wrong. While the route's own first call has not answered, a new value's call
-/// is in doubt (the browser serves it); once it has, the call stands or not by the readers as before.
-#[test]
-fn a_new_value_waits_for_the_routes_own_first_answer_not_the_walks() {
-    let item = |id: &str, name: &str, price: u32| -> &'static str {
-        Box::leak(serde_json::json!({ "item": { "sku": id, "name": name, "price": price, "maker": format!("{name} works of the old town"), "about": format!("A {name}, made by hand and finished in the workshop"),
-            "material": format!("{name} timber and metal"), "care": format!("Wipe the {name} with a dry cloth"), "shipping": format!("The {name} ships in five days"), "stock": price % 7 } }).to_string().into_boxed_str())
-    };
-    let (home, rt, node, a, port) = node_and_site("first-call-pending", vec![(200, item("7731", "brass desk lamp", 40)), (200, item("8842", "oak writing desk", 310)), (200, item("8842", "oak writing desk", 310))]);
-    let url = format!("http://127.0.0.1:{port}/api/item?id=7731");
-    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "details of this item", "You") else { panic!("a JSON url is its own route") };
-    let inputs = goal::inputs_for(&route, &url, HashMap::new());
-    let subject = crate::learn::subject_of(&url, "details of this item");
-    let ask = Asked { url: &url, goal: "details of this item", subject: &subject, reworded: false, sibling: false, given: &inputs };
-    goal::take_the_walks_answer(&route, &inputs, &[], &serde_json::from_str(item("7731", "brass desk lamp", 40)).unwrap(), &ask).expect("the walk's answer answers");
-    let pending = goal::FirstCallPending::of(&route.id);
-    let next = format!("http://127.0.0.1:{port}/api/item?id=8842");
-    let again = |n: &Arc<Node>, a: &agents::Agent| {
-        let (n, a, body) = (n.clone(), a.clone(), DoBody { goal: "details of this item".into(), url: next.clone(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true });
-        rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&n, &a, body)).await.expect("answered") })
-    };
-    let f = again(&node, &a).expect_err("in doubt while the route's own first call runs: the browser, which never refuses");
-    assert!(f.0 == crate::api::BROWSER_DECLINED || f.1.contains("browser: never"), "{f:?}");
-    drop(pending);
-    let r = again(&node, &a).expect("its own first call has answered: served warm");
-    assert_eq!((r["how"].as_str(), r["route"]["verdict"].as_str()), (Some("called"), Some("agreed")), "{r}");
-    let _ = std::fs::remove_dir_all(&home);
-}
 
 /// Calls first: a route learned on one value is called for the next, the agent's own ask, and its answer stands by the
 /// readers a confirming browse holds it to (the new value's own records, said back by them, not the first value's
