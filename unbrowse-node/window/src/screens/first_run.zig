@@ -14,35 +14,47 @@ pub fn view(a: *App, c: *ui.Context) void {
         a.terms_asked = true;
         a.store.fetch(.terms_text);
     }
-    const page = ui.div(c).column().sizeFull().bg(c.theme.surface).px(48).pt(46).pb(24).gap(14);
+    const x = look.x(c);
+    // One column on the canvas, as wide as a page of terms reads, the terms on a sheet in it: /link's card, grown.
+    const page = ui.div(c).column().sizeFull().bg(x.canvas).px(32).pt(46).pb(28).itemsCenter();
     defer page.end();
+    const col = ui.div(c).column().wFull().maxW(680).grow().gap(16);
+    defer col.end();
     {
         const brand = ui.div(c).row().gap(8).itemsCenter();
         defer brand.end();
         art.mark(c, 24);
         ui.text(c, "Unbrowse", .{ .size = 17, .weight = .semibold });
     }
-    look.title(c, "Before your node joins the network");
-    look.body(c, "Your node stays off the network until you answer here. Routes go straight between nodes run by other people, and what your node shares, serves and calls is your responsibility, not Unbrowse's.");
+    {
+        const words = ui.div(c).column().wFull().gap(6);
+        defer words.end();
+        look.title(c, "Before your node joins the network");
+        look.body(c, "Routes go straight between nodes run by other people. What your node shares, serves and calls is your responsibility, not Unbrowse's.");
+    }
     const text = a.store.get(.terms_text);
     {
-        const tabs = ui.div(c).row().gap(4).itemsCenter();
-        defer tabs.end();
-        for ([_][]const u8{ "Terms of Service", "Privacy Policy" }, 0..) |label, i| {
-            ui.key(c, label);
-            const pressed = if (a.terms_tab == i) look.primary(c, label, .{}) else look.secondary(c, label, .{});
-            if (pressed) a.terms_tab = i;
+        const sheet = ui.div(c).column().grow().wFull().minW(0).bg(c.theme.surface).border(x.frame).rounded(16).shadowMd().clip();
+        defer sheet.end();
+        {
+            const head = ui.div(c).row().wFull().px(16).py(12).gap(12).itemsCenter();
+            defer head.end();
+            _ = ui.segmented(c, &.{ "Terms of Service", "Privacy Policy" }, &a.terms_tab);
+            ui.spacer(c);
+            if (text) |t| ui.text(c, c.print("Version {s}", .{t.version}), .{ .size = 12, .color = x.text3 });
         }
-        if (text) |t| ui.text(c, c.print("Version {s}", .{t.version}), .{ .size = 12, .color = look.x(c).text3 });
-    }
-    {
-        const box = ui.div(c).column().grow().wFull().minW(0).scrollY().p(16).gap(10).rounded(10).bg(look.x(c).well);
+        look.rule(c);
+        const box = ui.div(c).column().grow().wFull().minW(0).scrollY().px(20).py(16).gap(10);
         defer box.end();
-        if (text) |t| document(c, if (a.terms_tab == 0) t.terms else t.privacy) else look.body(c, a.store.err(.terms_text) orelse "Reading the terms…");
+        if (text) |t| document(c, if (a.terms_tab == 0) t.terms else t.privacy) else if (a.store.err(.terms_text)) |e| look.failText(c, e) else look.body(c, "Reading the terms…");
     }
     var off = a.keepOff();
-    if (ui.checkbox(c, "Keep my node off the network", &off)) a.keep_off = off;
-    look.small(c, if (off) "Routes stay on this computer and your agents keep working. You can join later in Settings." else "Your node joins the network when you open it. You can leave later in Settings.");
+    {
+        const r = ui.div(c).row().wFull().gap(12).itemsCenter();
+        defer r.end();
+        if (ui.checkbox(c, "Keep my node off the network", &off)) a.keep_off = off;
+        if (off) look.small(c, "Routes stay on this computer and your agents keep working.");
+    }
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
         const r = ui.div(c).row().wFull().gap(12).itemsCenter();
@@ -68,7 +80,9 @@ fn document(c: *ui.Context, text: []const u8) void {
             const end = if (std.mem.indexOfPos(u8, b, start + 1, "\n- ")) |i| i else b.len;
             const part = c.alloc().dupe(u8, b[start..end]) catch return;
             std.mem.replaceScalar(u8, part, '\n', ' ');
-            look.body(c, std.mem.trim(u8, part, " "));
+            const line = std.mem.trim(u8, part, " ");
+            // A list item keeps its mark, drawn as one.
+            if (std.mem.startsWith(u8, line, "- ")) look.body(c, c.print("\u{2022}  {s}", .{line[2..]})) else look.body(c, line);
             start = end + 1;
         }
     }

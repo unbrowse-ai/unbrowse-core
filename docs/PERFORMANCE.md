@@ -79,7 +79,7 @@ Read from a walk's own capture (each line's `t`) and the node's `call` lines, on
 
 | What | How measured | Today | Floor | Budget | Gap |
 |---|---|---|---|---|---|
-| Routes that run a page's code (rung 2, and a rung-1 digest over a script's constant) | the matrix on Node 22 and Node 26 (4efd3576), the same binary | Node 26: every row as before. Node 22 (below 25): `signed-standard`, `signed-own`, `signed-reads` fall to the browser and fail honestly there; `cipher-answer` is not learned, said as "the page's answer is read only by the page's own code: … needs Node 25 or later"; no sandbox child starts, no wrong answer | — | — | rung 2 needs Node 25 or later (`sandbox::permits`, `docs/CLI.md` §1) |
+| Routes that run a page's code (rung 2, and a rung-1 digest over a script's constant) | the matrix on Node 22 and Node 26 (4efd3576), the same binary | Node 26: every row as before. Node 22 (below 25): `signed-standard`, `signed-own`, `signed-reads` fall to the browser and fail honestly there; `cipher-answer` is not learned, said as "the page's answer is read only by the page's own code: … needs Node 25 or later"; no sandbox child starts, no wrong answer | — | — | rung 2 needs Node 25 or later (`sandbox::permits`, `docs/CLI.md` §1); on staging's sandbox (merged 17 November) `sandbox::confined` decides and Node 22.23.3 is confined too (`docs/CLI.md` §1) |
 
 ## Requests and tool calls
 

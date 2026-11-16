@@ -198,18 +198,20 @@ pub fn session_from(host: &str, text: &str) -> Result<Kept, String> {
 
 /// Keeps `host`'s cookies as its session for calls, and puts them in the node's browser profile for the site.
 fn keep(host: &str, mine: Vec<Cookie>, from: &str) -> Result<Kept, String> {
-    let jar = jar_of(&mine);
+    let before: std::collections::HashMap<String, String> = store::read_json::<BTreeMap<String, String>>(&store::jar_path(host), &unbrowse_files::JAR).into_iter().collect();
+    let lines = lines_of(&mine);
+    let jar: BTreeMap<String, String> = lines.iter().map(|(k, l)| (k.clone(), l.value.clone())).collect();
     store::write_json(&store::jar_path(host), &unbrowse_files::JAR, &jar)?;
     // The export says how far each cookie went (its domain, and whether it was the host's own): the reach of the
     // cookies the jar kept is rewritten beside the jar, whole, as the jar is, so calls send them where the browser
     // this came from would — down the site for a domain cookie, its host alone for a host-only one, which then has
     // no reach to keep. An import that brings no reach says so rather than leaving the last one standing.
-    let scope: BTreeMap<&String, String> = mine
-        .iter()
-        .filter(|c| !c.host_only && !c.domain.is_empty() && jar.get(&c.name).is_some_and(|v| *v == c.value))
-        .map(|c| (&c.name, format!(".{}", c.domain.trim_start_matches('.').to_ascii_lowercase())))
-        .collect();
+    // Each kept value with its own line's reach, path, HttpOnly and life (`lines_of`), never another cookie's.
+    let scope: BTreeMap<&String, String> = lines.iter().filter_map(|(k, l)| l.domain.clone().map(|d| (k, d))).collect();
     store::write_json(&store::jar_scope_path(host), &unbrowse_files::JAR, &scope)?;
+    let facts: std::collections::HashMap<String, unbrowse_learn::mint::CookieFacts> =
+        lines.iter().map(|(k, l)| (k.clone(), unbrowse_learn::mint::CookieFacts { path: l.path.clone(), http_only: l.http_only, expires: l.expires })).collect();
+    unbrowse_learn::client::note_cookie_facts(&store::jars_dir(), host, &facts, &before);
     let (profiles, profile_error) = match into_profiles(host, &mine) {
         Ok(n) => (n, None),
         Err(e) => (0, Some(e)),
@@ -285,6 +287,9 @@ fn read_cookies(exe: &str, work: &Path) -> Result<Vec<Cookie>, String> {
         headless: true,
         executable_path: Some(exe.to_string()),
         profile: Some(work.join("profile").display().to_string()),
+        // It loads no page, but it is a browser on the owner's profile all the same: it runs inside the egress rule
+        // like every browser the node launches, or not at all.
+        args: unbrowse_learn::proxy::switches()?,
         ..Default::default()
     };
     let mut chrome = agent_browser_core::cdp::chrome::launch_chrome(&options).map_err(|e| format!("the node's browser didn't open: {e}"))?;
@@ -418,12 +423,27 @@ fn for_host(host: &str, all: Vec<Cookie>, now: f64) -> Vec<Cookie> {
 }
 
 /// The session a call sends: a name→value jar, the most specific cookie of each name.
+#[cfg(test)]
 fn jar_of(mine: &[Cookie]) -> BTreeMap<String, String> {
-    let mut jar = BTreeMap::new();
+    lines_of(mine).into_iter().map(|(k, l)| (k, l.value)).collect()
+}
+
+/// The one cookie per name the jar keeps of an export, the jar's way (`mint::keep_line`): of two of one name with
+/// different reaches or paths, the narrower, its value with its own line's reach, path, HttpOnly and life.
+fn lines_of(mine: &[Cookie]) -> BTreeMap<String, unbrowse_learn::mint::CookieLine> {
+    let mut kept: BTreeMap<String, unbrowse_learn::mint::CookieLine> = BTreeMap::new();
     for c in mine {
-        jar.entry(c.name.clone()).or_insert_with(|| c.value.clone());
+        let line = unbrowse_learn::mint::CookieLine {
+            value: c.value.clone(),
+            domain: (!c.host_only && !c.domain.is_empty()).then(|| format!(".{}", c.domain.trim_start_matches('.').to_ascii_lowercase())),
+            path: Some(c.path.clone()).filter(|p| p.starts_with('/')).unwrap_or_else(|| "/".into()),
+            http_only: c.http_only,
+            expires: c.expires,
+        };
+        let held = kept.remove(&c.name);
+        kept.insert(c.name.clone(), unbrowse_learn::mint::keep_line(held, line));
     }
-    jar
+    kept
 }
 
 /// Whether a cookie set for `domain` is sent to `host`: the host is that domain, or a name under it.
@@ -508,6 +528,8 @@ fn into_closed_profile(rt: &tokio::runtime::Runtime, exe: &str, profile: &Path, 
         headless: true,
         executable_path: Some(exe.to_string()),
         profile: Some(profile.display().to_string()),
+        // Inside the egress rule like every browser the node launches, or not at all.
+        args: unbrowse_learn::proxy::switches()?,
         ..Default::default()
     };
     let mut chrome = agent_browser_core::cdp::chrome::launch_chrome(&options)
@@ -698,6 +720,20 @@ mod tests {
         let got = dedupe_sources(found, home);
         let names: Vec<&str> = got.iter().map(|(n, _, _)| n.as_str()).collect();
         assert_eq!(names, ["Chromium", "Brave"], "downloaded, unplaceable and same-store browsers are left out");
+    }
+
+    /// An export holding two cookies of one name keeps one, the jar's way: the narrower, its value with its own line's
+    /// reach, path, HttpOnly and life, never another cookie's.
+    #[test]
+    fn an_imported_value_travels_with_its_own_lines_reach() {
+        let mut admin = cookie("pair", "app.shop.com", true, "/barbaz");
+        admin.http_only = false;
+        let mut wide = cookie("pair", "shop.com", false, "/foo");
+        wide.http_only = true;
+        for order in [vec![wide.clone(), admin.clone()], vec![admin.clone(), wide.clone()]] {
+            let kept = &lines_of(&order)["pair"];
+            assert_eq!((kept.value.as_str(), kept.domain.as_deref(), kept.path.as_str(), kept.http_only), ("pair@app.shop.com/barbaz", None, "/barbaz", true));
+        }
     }
 
     /// The files owners export, each read into the same cookies: a cookie extension's JSON, Playwright's storage state,

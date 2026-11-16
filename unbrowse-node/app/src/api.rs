@@ -21,7 +21,8 @@
 //!          GET  /v1/whoami, GET /v1/logins
 //!          POST /v1/report               {"kind": "wrong_data", "summary": "…", "expected": "…", "got": "…"}
 //!          POST /v1/routes/{id}/judge    {"verdict": "wrong", "url": "…", "why": "no listings: the page opened on another tab"}
-//!          GET  /v1/node/proof?challenge=…  the node proving it is itself, before a client sends it a token
+//!          GET  /v1/node/proof?challenge=…&key=…  the node proving it is itself to the key a client names, before the
+//!                                       client sends it a token
 //!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_do, unbrowse_browse, unbrowse_challenge, unbrowse_search,
 //!          unbrowse_call, unbrowse_judge, unbrowse_report
 
@@ -49,7 +50,9 @@ mod judge;
 mod open;
 mod peers;
 mod mcp;
+mod signed;
 mod window;
+pub(crate) use signed::{event_id, SignedBy};
 pub(crate) use open::do_open;
 pub(crate) use search::*;
 use browse::*;
@@ -104,7 +107,7 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or((StatusCode::UNAUTHORIZED, "send your agent token as a Bearer token".into()))?;
+        .ok_or((StatusCode::UNAUTHORIZED, "sign the request with your agent token (the SDKs and `unb` do): the token itself is never sent".into()))?;
     if !node.unlocked() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, node.locked_because()));
     }
@@ -116,9 +119,14 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
 /// a key that works, not only that this one doesn't.
 pub(crate) const STALE_KEY: &str = "unknown, revoked or expired agent key: a key made before the node's root key changed, or revoked, no longer opens it. Get a fresh one: run `unbrowse connect` on the node's machine, or make a new key in the node's window under Agent access and give the agent its token.";
 
-/// An input as a route listing says it: what a caller needs to set it, and what the page offers for it.
-fn input_view(i: &store::RouteInput) -> Value {
-    let mut v = json!({ "name": i.name, "default": i.default, "secret": i.secret, "kind": i.kind() });
+/// An input as a route listing says it: what a caller needs to set it, and what the page offers for it. One whose walked
+/// value the owner's own session gave (`Route::owners_own`) says no default and that the caller supplies it (`supply`).
+fn input_view(i: &store::RouteInput, r: &store::Route) -> Value {
+    let owners = r.session_gave && r.given.contains(&i.name);
+    let mut v = json!({ "name": i.name, "default": if owners { None } else { i.default.clone() }, "secret": i.secret, "kind": i.kind() });
+    if owners {
+        v["supply"] = json!(true);
+    }
     if i.optional {
         v["optional"] = json!(true);
     }
@@ -146,10 +154,50 @@ pub(crate) fn also_sends(r: &store::Route) -> Vec<Value> {
         .collect()
 }
 
-fn route_json(r: &store::Route) -> Value {
+/// `v`, an answer to an agent about `r`, with every walked value the owner's own session gave the route
+/// (`Route::owners_own`) said as `{name}` wherever it still stands whole, however it is written in an address: a
+/// description made from the walk, an address, an error. The one place an answer about a kept route crosses on its way
+/// to an agent. A flag or a single character carries nothing of the owner's and is left alone.
+pub(crate) fn said_to_an_agent(r: &store::Route, v: Value) -> Value {
+    said_to_an_agent_who_sent(r, v, &[])
+}
+
+/// [`said_to_an_agent`] for the answer to an agent's own call: a value the agent sent itself (`theirs`) is its own
+/// word, and is said back as the site said it.
+pub(crate) fn said_to_an_agent_who_sent(r: &store::Route, mut v: Value, theirs: &[&str]) -> Value {
+    let own: Vec<(String, String)> = r
+        .owners_own()
+        .into_iter()
+        .filter(|(_, d)| !unbrowse_learn::slots::bound_by_key(d) && !theirs.contains(&d.as_str()))
+        .collect();
+    if own.is_empty() {
+        return v;
+    }
+    fn walk(v: &mut Value, own: &[(String, String)]) {
+        match v {
+            Value::String(t) => {
+                for (name, value) in own {
+                    // Every way a page or a site says a value back as text (`trace::Written`): as itself, as an address
+                    // carries it, as JSON or markup escapes it, as base64, and those again, three layers deep.
+                    *t = unbrowse_learn::trace::Written::of(value).replace_all(t, &format!("{{{name}}}"));
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|i| walk(i, own)),
+            Value::Object(m) => m.values_mut().for_each(|i| walk(i, own)),
+            _ => {}
+        }
+    }
+    walk(&mut v, &own);
+    v
+}
+
+/// A kept route as an agent is shown it: the route's agent view (`Route::shown_to_an_agent`), said through
+/// [`said_to_an_agent`].
+fn route_json(kept: &store::Route) -> Value {
+    let r = &kept.shown_to_an_agent();
     let mut route = json!({ "id": r.id, "site": r.site, "what": r.what, "method": r.method, "path": r.path, "write": r.write,
             "listed": r.listing.as_ref().is_some_and(|l| l.live), "yours": r.yours,
-            "inputs": r.inputs.iter().map(input_view).collect::<Vec<_>>() });
+            "inputs": r.inputs.iter().map(|i| input_view(i, kept)).collect::<Vec<_>>() });
     // A listed route has an address others can open; one only this node holds has none.
     if let Some(link) = r.listing.as_ref().filter(|l| l.live).and_then(|l| crate::routelink::Link::to_entry(&r.site, &l.entry_id)) {
         route["link"] = json!(link.to_string());
@@ -158,7 +206,7 @@ fn route_json(r: &store::Route) -> Value {
     if !sends.is_empty() {
         route["also_sends"] = json!(sends);
     }
-    route
+    said_to_an_agent(kept, route)
 }
 
 /// What the node tells whoever watches it: the window, over `GET /owner/events`. Nobody listening costs nothing.
@@ -238,7 +286,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/do",
         renamed: &[],
-        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so; one whose fee couldn't be paid (your daily limit, or the balance you pay from) is said in payment_refused, with what the owner can do. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). data holds the fields the goal names and each record's name; result.fields lists the rest of the answer's fields by path (fields.more), to add with fields on your next call, or [\"*\"] for the whole answer. An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs. A route's also_sends lists the steps a call runs before the one it answers from that aren't plain reads (a POST the page sent on the way): read them before you call a route again. A route's inputs may be optional (a filter, a sort, the next page) and list the values the page offers in options: set one in inputs to narrow or order the answer. A learned route tries its page's own controls in the background, so more of these may be there on your next call. When the answer is one page of a list, result.more holds the inputs that read on: call again with them added for the next page; no more means the list ended. Another page of the same kind (another coin's, item's or user's page) is asked the same way, with its own url: the route learned on the first page answers it with that page's values, in a fraction of a second. To ask for many pages, put them all in pages in one call, not one call each: they run side by side and come back together, small. Read data against your goal before you use it: you can tell what the node can't. When it isn't what you asked for on this page (an empty list, another thing, suggestions instead of results, a tab you didn't want), say so with unbrowse_judge (verdict wrong, the route's id, the url and why), then ask again: the node passes that route over for the page and learns it afresh, or opens it for your hands. When the route does something else than its name says, give what with your words for it. When you had to add fields to get the answer, unbrowse_judge verdict right with those fields keeps them as the route's defaults.",
+        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum, or over budget_usdc when you give the task one, is skipped, and network_skipped in the reply says so; one whose fee couldn't be paid (your daily limit, or the balance you pay from) is said in payment_refused, with what the owner can do. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). data holds the fields the goal names and each record's name; result.fields lists the rest of the answer's fields by path (fields.more), to add with fields on your next call, or [\"*\"] for the whole answer. An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs. A route's also_sends lists the steps a call runs before the one it answers from that aren't plain reads (a POST the page sent on the way): read them before you call a route again. A route's inputs may be optional (a filter, a sort, the next page) and list the values the page offers in options: set one in inputs to narrow or order the answer. A learned route tries its page's own controls in the background, so more of these may be there on your next call. When the answer is one page of a list, result.more holds the inputs that read on: call again with them added for the next page; no more means the list ended. Another page of the same kind (another coin's, item's or user's page) is asked the same way, with its own url: the route learned on the first page answers it with that page's values, in a fraction of a second. To ask for many pages, put them all in pages in one call, not one call each: they run side by side and come back together, small. Read data against your goal before you use it: you can tell what the node can't. When it isn't what you asked for on this page (an empty list, another thing, suggestions instead of results, a tab you didn't want), say so with unbrowse_judge (verdict wrong, the route's id, the url and why), then ask again: the node passes that route over for the page and learns it afresh, or opens it for your hands. When the route does something else than its name says, give what with your words for it. When you had to add fields to get the answer, unbrowse_judge verdict right with those fields keeps them as the route's defaults.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -248,7 +296,8 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "session": { "type": "string", "description": "The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session." },
                 "fields": { "type": "array", "items": { "type": "string" }, "description": "Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. [\"items[].rating\"]; a path ending in a list or an object brings all of it), or [\"*\"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need." },
                 "pages": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "goal": { "type": "string" }, "inputs": { "type": "object", "additionalProperties": { "type": "string" } } }, "required": ["url"] }, "description": "Several pages at once, in place of url, e.g. [{\"url\": \"https://example.com/prices/bitcoin\"}, {\"url\": \"https://example.com/prices/ether\"}] (a url alone, as a string, is fine too): the node does each as it does one url, all side by side, and answers how: pages, with each page's how, ms and data (or error), in the order given; fields lists the fields each route can add, once per route. A page's own goal and inputs win over the call's. Within a site its first page goes first, so a route learned there answers the site's other pages in one call each. A page that needs clicks or typing says so (how: browse) and isn't opened: ask for it alone. The reply comes within 40 seconds: pages still being learned then are listed in pending and go on learning, so ask again for them and they come back at once. At most 100." },
-                "browser": { "type": "string", "enum": ["auto", "if_present", "never"], "description": "Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it." }
+                "browser": { "type": "string", "enum": ["auto", "if_present", "never"], "description": "Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it." },
+                "budget_usdc": { "type": "number", "minimum": 0, "description": "The most this task pays to fetch one route another contributor lists, in USDC, e.g. 0.01. A route whose fee is over it is passed over, as one over the owner's per-fetch maximum is, and network_skipped says so. It only lowers the owner's maximum: leave it out to pay up to that." }
             },
             "required": ["goal"]
         }),
@@ -257,7 +306,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         cli: "do",
         run: |node, a, args| {
             Box::pin(async move {
-                let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")), session: text_arg(&args, "session"), browser: text_arg(&args, "browser"), fields: list_arg(&args, "fields"), many: false };
+                let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")), session: text_arg(&args, "session"), browser: text_arg(&args, "browser"), fields: list_arg(&args, "fields"), many: false, budget_usdc: args.get("budget_usdc").and_then(Value::as_f64) };
                 match pages_arg(&args) {
                     pages if !pages.is_empty() => do_pages(node, a, body, pages).await,
                     // Pages were asked for and none could be read: answering the goal's route instead would answer a
@@ -319,7 +368,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/browse",
         renamed: &[],
-        description: "The node's browser, by hand, for what unbrowse_do says needs hands (how: browse): open a page, read it, click, type, upload. Never for reading a page unbrowse_do already answered (how: called or learned), or another page of the same kind: unbrowse_do with that page's url calls the route instead, without the browser. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. A page your tab opens (a popup, a sign-in or 3-D Secure window) is yours: your next command acts in it, and in your tab again once it closes. A tab unused for 30 minutes closes. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. A step that needs the owner says so: a click that changed nothing (the same address, the same page) and a page that landed on a sign-in instead of the one asked for come back with needs_owner: true and next: [\"ask_owner\", …], never as done; ask the owner rather than click again. An eval's own requests (a fetch or XHR your script makes) are never learned: a call you wrote isn't the site's own, and only driving the page (click, fill, press) teaches the node a route. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :name, and :cvv only where unbrowse_logins lists it), and when the page asks for a security code the vault doesn't keep, ask_owner and the owner types it on the page: the first fill on a checkout waits for the owner to approve the payment unless you add --amount <what it costs>, that amount is on the page, and it fits the owner's limit for that card and site; you never see the card. A form inside a frame (a card form a payment provider hosts in its own frame) is in snapshot with refs you fill like any other; frame <ref|selector> points the selectors after it into a frame, frame main back to the page. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref>|main, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
+        description: "The node's browser, by hand, for what unbrowse_do says needs hands (how: browse): open a page, read it, click, type, upload. Never for reading a page unbrowse_do already answered (how: called or learned), or another page of the same kind: unbrowse_do with that page's url calls the route instead, without the browser. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. A page your tab opens (a popup, a sign-in or 3-D Secure window) is yours: your next command acts in it, and in your tab again once it closes. A tab unused for 30 minutes closes. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. A step that needs the owner says so: a click that changed nothing (the same address, the same page) and a page that landed on a sign-in instead of the one asked for come back with needs_owner: true and next: [\"ask_owner\", …], never as done; ask the owner rather than click again. An eval's own requests (a fetch or XHR your script makes) are never learned: a call you wrote isn't the site's own, and only driving the page (click, fill, press) teaches the node a route. To pay, fill every other field of the checkout first, then the card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :name, and :cvv only where unbrowse_logins lists it): the first card fill on a checkout page waits for the owner to approve paying with that card there, one yes covers that card's fields on that page, and you never see the card. From the moment the owner is asked about the card until they say the checkout is finished or dismissed, the site and every host its checkout names are theirs: only get url, get title and close go there (every other command, a snapshot, a scroll and a wait included, is refused, since each can set off the page's own code), no route call reaches them, and closing the tab doesn't end it. While any checkout waits for the owner, nothing else runs anywhere: on every site only get url, get title and close go (a read of a page runs the page's own code, which can send a request), no route of any method runs (a GET can commit an order too), and the other pages you have open are paused until the owner is done. So ask_owner \"submit the payment\": the owner checks the order on the live page and pays, typing a security code the vault doesn't keep, and their Done gives the site back. A form inside a frame (a card form a payment provider hosts in its own frame) is in snapshot with refs you fill like any other; frame <ref|selector> points the selectors after it into a frame, frame main back to the page. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref>|main, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -349,7 +398,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/challenge",
         renamed: &[],
-        description: "A page that asks for a person, met with your own eyes. The node shows the page as a picture (image, at w x h CSS pixels, also saved at the path in image) with its address, title, text and asks (whether it still asks for a person), and does one step you name: look, click x y, drag x y to_x to_y, type text, press Enter|Tab|Escape|Backspace, wait ms, or done. Every reply is the page again, so you see what your step did, and asks is the page's own answer. Read the picture, decide the next step, and carry on until asks is false; done says you think it is finished. Use it when unbrowse_browse says a page needs the owner and the check is one you can see (a checkbox, an image grid, a slider, a queued page). What the picture can't settle (a sign-in, a code only a person has) is still the owner's: ask_owner.",
+        description: "A page that asks for a person, met with your own eyes. The node shows the page as a picture (image, at w x h CSS pixels, also saved at the path in image) with its address, title, text and asks (whether it still asks for a person); the picture only of a page that asks, and never of a page that may hold a password, code or card the vault filled or the owner typed (the same rules unbrowse_browse's screenshot meets), and the text with every such secret said as its name. It does one step you name: look, click x y, drag x y to_x to_y, type text, press Enter|Tab|Escape|Backspace, wait ms, or done. Every reply is the page again, so you see what your step did, and asks is the page's own answer. Read the picture, decide the next step, and carry on until asks is false; done says you think it is finished. Use it when unbrowse_browse says a page needs the owner and the check is one you can see (a checkbox, an image grid, a slider, a queued page). What the picture can't settle (a sign-in, a code only a person has) is still the owner's: ask_owner.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -444,14 +493,15 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || r("LinkPreview"),
         sdk: &["open"],
         cli: "open",
-        run: |node, _, args| Box::pin(async move { open::do_open(node, &text_arg(&args, "link")).await }),
+        // An agent that asks for a link asked for it: the network is asked, as a search would.
+        run: |node, _, args| Box::pin(async move { open::do_open(node, &text_arg(&args, "link"), true).await }),
     },
     Primitive {
         tool: "unbrowse_call",
         method: "POST",
         path: "/v1/routes/{id}/call",
         renamed: &[("id", "route_id")],
-        description: "Call a route with its inputs and get the site's JSON answer back, at once: nothing waits for the owner, except a call that pays with a card from the vault, which, unless it states what it costs in the input card_amount and that fits the owner's limit, waits until the owner says yes in their window (up to 5 minutes; a no comes back as the call's error). A network route (remote: true from search) works the same: the node fetches its body from a node that holds it, pays its fee itself once, and runs it here under your owner's session, then reuses it free while it works; the reply's network says which entry, who served the body and whether it came from the cache. A network route whose fee is over the owner's per-fetch maximum is refused, naming both, and nothing is paid. Inputs go by the route's input names; an input of kind file (an upload) takes the path of the file to send, inside the node's file root (~/.agent-browser/files unless AGENT_BROWSER_FILE_ROOT says otherwise; a relative path is taken from there): the node reads it and uploads it, and a new upload id is made for every call. A name the route doesn't take, and none of its calls sends, isn't sent, and comes back in ignored_inputs beside the route's inputs. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again. data holds the fields the route's goal names and each record's name; fields.more lists the rest by path: add the ones you need with fields, or [\"*\"] for the whole answer.",
+        description: "Call a route with its inputs and get the site's JSON answer back, at once: nothing waits for the owner, except every call that carries a card from the vault, which waits for the owner to approve it because the route graph does not bind a charge amount and currency to the request sent (up to 5 minutes; a no comes back as the call's error). The owner sees the route and the non-secret inputs the call sends. A network route (remote: true from search) works the same: the node fetches its body from a node that holds it, pays its fee itself once, and runs it here under your owner's session, then reuses it free while it works; the reply's network says which entry, who served the body and whether it came from the cache. A network route whose fee is over the owner's per-fetch maximum is refused, naming both, and nothing is paid. A route whose site opted out of Unbrowse in its robots rules (a User-agent: Unbrowse group disallowing its path) isn't called: it is refused (403) naming the site, nothing is paid, and it doesn't count as a failure of the route. Inputs go by the route's input names; an input of kind file (an upload) takes the path of the file to send, inside the node's file root (~/.agent-browser/files unless AGENT_BROWSER_FILE_ROOT says otherwise; a relative path is taken from there): the node reads it and uploads it, and a new upload id is made for every call. A name the route doesn't take, and none of its calls sends, isn't sent, and comes back in ignored_inputs beside the route's inputs. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again. data holds the fields the route's goal names and each record's name; fields.more lists the rest by path: add the ones you need with fields, or [\"*\"] for the whole answer.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -494,7 +544,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/routes/{id}/judge",
         renamed: &[("id", "route_id")],
-        description: "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page: what you searched is yours, not the page, so a verdict on one search holds for every value the route takes there. Bounties (spec §88): when a call's result.bounties asks, answer in a call of its own: intent (an intent_id from bounties.judge) with verdict right when this route does that intent, and the node reports it for the bounty; or bounty and report (from bounties.release, in the reply to your own call to the reported entry) with verdict right when the answer you got from it does your owner's bounty, or wrong when it doesn't: the node asks your owner, and releases the bounty to the builder or declines the report only on their yes. Never call a reported entry only to answer: calls are paid. Each is asked once.",
+        description: "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page: what you searched is yours, not the page, so a verdict on one search holds for every value the route takes there. Bounties (spec ch. 8): when a call's result.bounties.confirm asks, answer in a call of its own with bounty and entry (as it names them): verdict right when the answer you got from that entry does your owner's bounty, and the node asks your owner, confirming the bounty (it buys that entry's coin) only on their yes; wrong when it doesn't, and you won't be asked about that entry again. Never call an entry only to answer: calls are paid. Each is asked once.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -511,9 +561,8 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 },
                 "word": { "type": "string", "description": "With links: a second value for the route's searched input, of the kind the site takes there (a code where it takes codes), that the site certainly answers. Left out, the one the node already asked is used." },
                 "writes": { "type": "boolean", "description": "true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true." },
-                "intent": { "type": "string", "description": "A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88)." },
-                "bounty": { "type": "integer", "description": "Your owner's bounty, from result.bounties.release, with report: verdict right says the reported route's answer does its intent, wrong that it doesn't; the node releases or declines only on your owner's yes." },
-                "report": { "type": "integer", "description": "The report on that bounty, with bounty." }
+                "bounty": { "type": "integer", "description": "Your owner's bounty, from result.bounties.confirm, with entry: verdict right says that entry's answer does it, wrong that it doesn't; the node confirms only on your owner's yes." },
+                "entry": { "type": "string", "description": "The entry that bounty ask named, with bounty." }
             },
             "required": ["route_id", "verdict"]
         }),
@@ -529,41 +578,6 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 }
             })
         },
-    },
-    Primitive {
-        tool: "unbrowse_verify_candidates",
-        method: "GET",
-        path: "/v1/verify",
-        renamed: &[],
-        description: "Routes you could verify to earn from their pools (spec §74), only when the owner turned on Earn from routes I use: every listed route of another identity's, ranked by what a UNB point staked there can expect from the route's pool over the next 4 days, less one check fetch at the cheapest entry's fee (net_per_unb). Each lists its live entries: you pick the one you check through, and you answer for it, since a fraud proof on that entry can take this stake and mark the owner's account (risk). Then call unbrowse_verify.",
-        schema: || json!({ "type": "object", "properties": {} }),
-        returns: || r("Candidates"),
-        sdk: &["candidates"],
-        cli: "verify-candidates",
-        run: |node, _, _| Box::pin(async move { crate::autostake::candidates(node).await.map(|c| json!(c)).map_err(|e| (StatusCode::BAD_GATEWAY, e)) }),
-    },
-    Primitive {
-        tool: "unbrowse_verify",
-        method: "POST",
-        path: "/v1/verify",
-        renamed: &[],
-        description: "Stake amount UNB of the owner's security hold on a route and check it through the entry you pick (one from unbrowse_verify_candidates): the node pays one fetch of that entry at its fee, within the owner's check budget a day, activating the stake to earn from the route's pool without repeated check timers. amount 0 takes the stake off (it cools 30 days). The stake shares the owner's Earn from routes I use budget with stake by use. You answer for the entry: a fraud proof on it can take this stake and mark the owner's account.",
-        schema: || json!({
-            "type": "object",
-            "properties": {
-                "route": { "type": "string", "description": "The route's key, from unbrowse_verify_candidates." },
-                "entry": { "type": "string", "description": "The entry to check through: one of the route's entries listed there." },
-                "amount": { "type": "number", "description": "UNB to have staked on the route; 0 takes it off." }
-            },
-            "required": ["route", "entry", "amount"]
-        }),
-        returns: || r("Verified"),
-        sdk: &["verify"],
-        cli: "verify",
-        run: |node, _, args| Box::pin(async move {
-            let amount = args.get("amount").and_then(Value::as_f64).unwrap_or(0.0);
-            crate::autostake::verify(node, &text_arg(&args, "route"), &text_arg(&args, "entry"), amount).await.map(|v| json!(v)).map_err(|e| (StatusCode::BAD_REQUEST, e))
-        }),
     },
     Primitive {
         tool: "unbrowse_whoami",
@@ -587,7 +601,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/report",
         renamed: &[],
-        description: "Report a problem with Unbrowse itself so it gets fixed. It becomes a public GitHub issue on unbrowse-ai/unbrowse; the node scrubs it first and the reply shows what it sent. Call it once per distinct problem, then carry on with your task, when: a result is for a different thing than you asked, such as another repo, item or page (kind wrong_data); ok: true came back with a block page, captcha, login wall, error message or no data (false_success); a call failed, or you needed a workaround to get what you wanted (failed); a call was far slower than it should be (slow); the node's answer or error was wrong or confusing (confusing). Never for a site that is simply down or a page that doesn't have what you want, and never with personal data: describe the problem, not the user's content. The node adds the route's shape (method, host, path, input names: never values) and your last error; give route_id when you have it. The reply's report says sent (with the issue), queued (offline; sent later), already_sent (counted once a day), limited, or off (the owner turned reports off).",
+        description: "Report a problem with Unbrowse itself so it gets fixed. Once the owner has read it in their window and sent it, it becomes a public GitHub issue on unbrowse-ai/unbrowse; the node scrubs it first and the reply shows what it would send. Call it once per distinct problem, then carry on with your task, when: a result is for a different thing than you asked, such as another repo, item or page (kind wrong_data); ok: true came back with a block page, captcha, login wall, error message or no data (false_success); a call failed, or you needed a workaround to get what you wanted (failed); a call was far slower than it should be (slow); the node's answer or error was wrong or confusing (confusing). Never for a site that is simply down or a page that doesn't have what you want, and never with personal data: describe the problem, not the user's content. The node adds the route's shape (method, host, path, input names: never values) and your last error; give route_id when you have it. The reply's report says waiting_for_owner (the owner reads it and sends it, or not), off (the owner turned reports off), or refused; a report the owner sends then goes as sent, queued, already_sent or limited.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -647,10 +661,16 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
     }
     let started = std::time::Instant::now();
     let mut r = (p.run)(node, a, args.clone()).await;
-    // What the node asks the agent about bounties, beside a passed call's answer (spec §88).
+    // What the node asks the agent about bounties, beside a passed call's answer (spec ch. 8). Added before the mask
+    // below: an ask names a site and an entry as a listing wrote them, so it crosses the mask like the rest.
     if let Ok(v) = &mut r {
-        crate::autobounty::attach(p.tool, &args, a.index, v);
+        let me = node.key().ok().and_then(|k| chain::owner_address(k).ok());
+        crate::autobounty::attach(p.tool, &args, a.index, me, v);
     }
+    // What the node holds as a site's session is never said to an agent, whatever the answer is made of: a page, a
+    // script's result, a walk's calls, a route's answer, an error (`session_held`). Read now, and the answer not given
+    // when it can't be read. Nothing touches the answer after this.
+    let r = unsaid_session(r).await;
     if let Some(t) = telemetry::tool(counted_as) {
         telemetry::tool_call(t, started.elapsed(), &r);
     }
@@ -662,6 +682,29 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
         }
     }
     r
+}
+
+/// `r` with every value the node holds as a site's session said as `{session}` ([`crate::session_held`]): the last
+/// pass every answer to an agent crosses, over HTTP or MCP. When what the node holds can't be read, no answer is given.
+async fn unsaid_session(r: Result<Value, Fail>) -> Result<Value, Fail> {
+    // A test's scratch home is the thread's own: the read runs on another thread, which is handed it, so a test never
+    // reads the owner's real jars or asks the owner's running browsers.
+    #[cfg(test)]
+    let home = crate::store::home();
+    let read = move || {
+        #[cfg(test)]
+        crate::store::use_home(&home);
+        crate::session_held::read()
+    };
+    let held = match tokio::task::spawn_blocking(read).await {
+        Ok(Ok(held)) => held,
+        Ok(Err(why)) => return Err((StatusCode::SERVICE_UNAVAILABLE, why)),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    };
+    match r {
+        Ok(v) => Ok(held.value(v)),
+        Err((code, e)) => Err((code, held.text(&e))),
+    }
 }
 
 /// The HTTP side of a primitive: the path's values, the query and the JSON body, merged under the tool's argument
@@ -701,7 +744,7 @@ pub(crate) const ERRORS: &[(&str, u16, &str, &str)] = &[
     ("unprocessable", 422, "UnprocessableEntityError", "the browser or the learner couldn't do it; the message says why"),
     ("browser_missing", 422, "BrowserMissingError", "the goal needs the node's browser and the node has none (or the call said browser=\"never\"); the error says what's missing and how to get it"),
     ("bad_gateway", 502, "", "the site, or the network a call went through, failed"),
-    ("unavailable", 503, "NodeUnavailableError", "the node is paused by its owner, or waiting for Keychain access"),
+    ("unavailable", 503, "NodeUnavailableError", "the node is paused by its owner, waiting for Keychain access, or unable to read the sessions it holds to keep them out of an answer"),
     ("unreachable", 0, "NodeConnectionError", "the node isn't running, or nothing answers at its address"),
     ("timeout", 0, "NodeTimeoutError", "the node didn't answer in time"),
 ];
@@ -723,7 +766,19 @@ pub(crate) fn manifest() -> Value {
     json!({
         "about": "The node's API, written from PRIMITIVES in app/src/api.rs (the agent API), OWNER_COMMANDS in app/src/commands.rs (the owner's) and the types in app/src/apischema.rs: rewrite it with UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current. The tests of unb and of both SDKs read it, so a primitive added there fails them until each has it.",
         "version": 2,
-        "local": { "default_port": crate::store::DEFAULT_API_PORT, "call_wait_secs": CALL_WAIT_SECS, "bounty_unit_unb": crate::chain::BOUNTY_UNIT },
+        "local": { "default_port": crate::store::DEFAULT_API_PORT, "call_wait_secs": CALL_WAIT_SECS,
+            // How a client checks the node is the node before it sends a token (`api::peers::node_proof`).
+            "node_proof": {
+                "method": "GET", "path": "/v1/node/proof", "auth": "none",
+                "query": { "challenge": "32 random bytes the client draws, hex", "key": "the key the client holds: an agent's or the owner's token's key, hex(keccak256(\"unbrowse/node-key\\n\" || token)); or the owner's address, for another node" },
+                "returns": { "type": "object", "properties": {
+                    "owner": { "type": "string", "description": "only when the owner token's key was named: hex(keccak256(\"unbrowse/node-proof\\n\" || owner token || \"\\n\" || port || challenge))" },
+                    "agents": { "type": "array", "items": { "type": "string" }, "description": "at most one: hex(keccak256(\"unbrowse/node-proof\\n\" || token || \"\\n\" || port, 2 bytes big-endian || challenge)) for the token whose key was named; empty for any other key" },
+                    "address": { "type": "string", "description": "only when the owner's address was the key named" },
+                    "signature": { "type": "string", "description": "only with address: the owner key's signature over keccak256(\"unbrowse/endpoint\\n\" || port || challenge)" } },
+                    "required": ["agents"] },
+                "check": "send the token only if agents holds the proof the client computes for its own token, the port it dialled and its challenge"
+            } },
         "errors": ERRORS.iter().map(|(code, status, class, means)| json!({ "code": code, "status": status, "class": class, "means": means })).collect::<Vec<_>>(),
         "types": crate::apischema::types(),
         "primitives": PRIMITIVES.iter().map(|p| {
@@ -760,6 +815,10 @@ pub(crate) struct DoBody {
     /// One of several pages asked at once (`do_pages`): a page that needs hands is said, not opened.
     #[serde(skip)]
     many: bool,
+    /// The most this task pays to fetch one other contributor's route, in USDC (R3.3): a listing over it is passed over
+    /// as one over the owner's per-fetch maximum is. It only lowers the owner's maximum, never raises it.
+    #[serde(default)]
+    budget_usdc: Option<f64>,
     // An older agent's `pays_usd` and `pays` are read past: the node pays a route's fee itself, up to the owner's
     // per-fetch maximum, whatever the agent says.
 }
@@ -801,7 +860,9 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .route("/owner/events", get(owner_events))
         .route("/owner/frame", get(owner_frame))
         .route("/owner/{cmd}", post(owner_command).layer(axum::middleware::from_fn(counted)))
-        .with_state(door);
+        // Needs no token, but answers for the owner's token too, so it is served beside the owner's routes.
+        .route("/v1/node/proof", get(node_proof))
+        .with_state(door.clone());
     // Every agent primitive's route, made from the one list the MCP tools are made from.
     let mut app = Router::new();
     for p in PRIMITIVES {
@@ -815,14 +876,17 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .route("/v1/remote/receipt", post(serve_remote_receipt))
         .route("/v1/remote/reserve/leaf", post(reserve_leaf))
         .route("/v1/remote/reserve/roots", get(reserve_roots))
-        .route("/v1/node/proof", get(node_proof))
         .route("/mcp", post(mcp))
         .layer(axum::middleware::from_fn(counted))
         // A probe, asked often: never a call a restart waits for.
         .route("/v1/health", get(health))
         .with_state(node)
         .merge(owner)
+        // Every route's token comes through one door: a signed request, checked and answered signed (`signed.rs`).
+        .layer(axum::middleware::from_fn_with_state(door.clone(), signed::signed_door))
         .layer(axum::middleware::from_fn_with_state(port, own_host_only));
+    // A request a node before this one took is never taken again, inside its window, by this one.
+    signed::restore_nonces();
     // A node an update just started may find the port still held by the one it replaced, for a moment.
     let mut tries = if update::handed_over() { 30 } else { 1 };
     let listener = loop {

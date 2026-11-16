@@ -66,6 +66,89 @@ fn seen_before(trace: &Trace, before: usize, value: &str) -> Vec<(usize, String)
     out
 }
 
+/// A page's address as a proposer is shown it: what the page was asked stays as it is; any other value of its query
+/// is named by its key alone, and a piece of its path the session holds is named, not shown. An address can carry
+/// what only its owner should hold (a token in its query), and a proposer needs the place, not that.
+fn address_shown(url: &str, asked: &[String], held: &[String]) -> String {
+    let Ok(mut u) = url::Url::parse(url) else { return String::new() };
+    let is_asked = |v: &str| asked.iter().any(|a| a.eq_ignore_ascii_case(v));
+    let of_the_session = |v: &str| of_the_session(v, held);
+    let query: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), if is_asked(&v) { v.into_owned() } else { "{value}".to_string() })).collect();
+    let path: Vec<String> = u
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let said = percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned();
+            if !is_asked(&said) && (of_the_session(&said) || reads_as_a_key(p)) { "{session}".to_string() } else { p.to_string() }
+        })
+        .collect();
+    u.set_path(&path.join("/"));
+    u.set_fragment(None);
+    if query.is_empty() {
+        u.set_query(None);
+    } else {
+        u.query_pairs_mut().clear().extend_pairs(query.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+    u.to_string()
+}
+
+/// Every way `text` reads: as written, then decoded until decoding changes nothing. None when it is still changing
+/// after [`DECODED_MOST`] readings: nothing a page wrote to be read, so it is never shown.
+fn readings(text: &str) -> Option<Vec<String>> {
+    let mut all = vec![text.to_string()];
+    for _ in 0..DECODED_MOST {
+        let last = &all[all.len() - 1];
+        let once = percent_encoding::percent_decode_str(last).decode_utf8_lossy().into_owned();
+        if once == *last {
+            return Some(all);
+        }
+        all.push(once);
+    }
+    None
+}
+
+/// Whether `text` carries something the session holds, however many times the address wrote it over.
+pub(super) fn of_the_session(text: &str, held: &[String]) -> bool {
+    readings(text).is_none_or(|all| all.iter().any(|said| held.iter().any(|h| !h.is_empty() && said.contains(h.as_str()))))
+}
+
+/// Whether a piece of an address is written as a key and not as a word, however many times it was written over: a
+/// long run of hex, or a long unbroken run mixing letters and digits. The walk's log does not always say what a page
+/// kept in its storage or computed, so a piece written this way is named to a proposer whoever holds it; a proposer
+/// reads a site by its words.
+pub(super) fn reads_as_a_key(piece: &str) -> bool {
+    readings(piece).is_none_or(|all| all.iter().any(|said| written_as_a_key(said)))
+}
+
+fn written_as_a_key(said: &str) -> bool {
+    let hex = said.chars().filter(char::is_ascii_hexdigit).count();
+    if hex >= KEY_HEX_LEAST && said.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && said.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    said.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
+        let (digits, letters) = (run.chars().filter(char::is_ascii_digit).count(), run.chars().filter(char::is_ascii_alphabetic).count());
+        run.len() >= KEY_RUN_LEAST && digits >= 2 && letters >= 2
+    })
+}
+
+/// The shortest run of hex, and the shortest unbroken run of letters and digits together, read as a key.
+const KEY_HEX_LEAST: usize = 16;
+const KEY_RUN_LEAST: usize = 12;
+
+/// How many times a piece of an address is decoded before it is taken as written to hide something.
+const DECODED_MOST: usize = 4;
+
+/// A path as a proposer reads it: each piece `hidden` says is the session's is named, never shown.
+pub(super) fn path_shown(path: &str, hidden: impl Fn(&str) -> bool) -> String {
+    path.split('/').map(|piece| if !piece.is_empty() && hidden(piece) { "{session}" } else { piece }).collect::<Vec<_>>().join("/")
+}
+
+/// A call's place as a proposer reads it.
+fn place_shown(e: &Exchange, held: &[String]) -> String {
+    format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), path_shown(e.url.path(), |p| of_the_session(p, held) || reads_as_a_key(p)))
+}
+
 fn place_of(e: &Exchange) -> String {
     format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), e.url.path())
 }
@@ -80,6 +163,9 @@ fn walk_layer(tag: &str, url: &str, trace: &Trace, asked: &[String], other: &Tra
     };
     let page = trace.exchanges.iter().rev().find(|e| e.is_main_document() && (200..300).contains(&e.status));
     let page_text = page.and_then(|e| e.response_body.as_deref().map(|b| unbrowse_learn::page::read(b, &e.url)));
+    // What the site gave the session to hold and hand back (a cookie's value, a token an answer delivered): a
+    // proposer is told that a call sent one and where, never the value.
+    let held = unbrowse_learn::provenance::session_values(trace);
     let calls: Vec<Value> = view
         .candidates
         .iter()
@@ -99,7 +185,10 @@ fn walk_layer(tag: &str, url: &str, trace: &Trace, asked: &[String], other: &Tra
                     } else {
                         ""
                     };
-                    let mut part = json!({ "at": at, "value": shown(&v) });
+                    // The asked value is the caller's and is shown. Anything else the session holds, or written as
+                    // a key, is named: beside the asked value in one part as much as alone.
+                    let of_the_session = relation != "the asked value" && (of_the_session(&v, &held) || reads_as_a_key(&v));
+                    let mut part = json!({ "at": at, "value": if of_the_session { "{session}".to_string() } else { shown(&v) } });
                     if !relation.is_empty() {
                         part["is"] = json!(relation);
                     }
@@ -108,7 +197,7 @@ fn walk_layer(tag: &str, url: &str, trace: &Trace, asked: &[String], other: &Tra
                 .collect();
             json!({
                 "id": format!("{tag}:{}", c.index),
-                "call": place_of(e),
+                "call": place_shown(e, &held),
                 "is_the_page": c.page,
                 "sends": sends,
                 "answer": { "status": e.status, "bytes": c.bytes, "shape": c.shape, "fields": fields, "lines_saying_the_asked_value": answer.as_ref().map(says).unwrap_or(0) },
@@ -124,14 +213,14 @@ fn walk_layer(tag: &str, url: &str, trace: &Trace, asked: &[String], other: &Tra
         .take(40)
         .map(|(name, value)| {
             let set_by = trace.exchanges.iter().find(|e| e.response_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("set-cookie") && v.starts_with(&format!("{name}="))));
-            json!({ "cookie": name, "set_by": set_by.map(place_of).unwrap_or_else(|| "before the walk, or by the page's code".into()), "differs_on_the_other_walk": theirs.get(name).is_some_and(|v| v != value) })
+            json!({ "cookie": name, "set_by": set_by.map(|e| place_shown(e, &held)).unwrap_or_else(|| "before the walk, or by the page's code".into()), "differs_on_the_other_walk": theirs.get(name).is_some_and(|v| v != value) })
         })
         .collect();
     json!({
         "walk": tag,
         "asked": asked,
         "page": {
-            "address": url,
+            "address": address_shown(url, asked, &held),
             "status": page.map(|e| e.status),
             "lines_saying_the_asked_value": page_text.as_ref().map(says).unwrap_or(0),
             "offers": trial::another_word(trace, url, asked),
@@ -148,6 +237,7 @@ pub(super) fn of_two_walks(goal: &str, first: (&str, &Trace), second: (&str, &Tr
     let (asked, other_asked) = experiment::asked_apart(first.0, second.0);
     let layers = [walk_layer("a", first.0, first.1, &asked, second.1, &other_asked), walk_layer("b", second.0, second.1, &other_asked, first.1, &asked)];
     let at = |t: &Trace| draft.and_then(|call| t.exchanges.iter().rposition(|e| place_of(e).eq_ignore_ascii_case(call)));
+    let held = (unbrowse_learn::provenance::session_values(first.1), unbrowse_learn::provenance::session_values(second.1));
     let mut settled = Vec::new();
     if let (Some(i), Some(j)) = (at(first.1), at(second.1)) {
         let (pa, pb) = (parts(&first.1.exchanges[i]), parts(&second.1.exchanges[j]));
@@ -160,9 +250,10 @@ pub(super) fn of_two_walks(goal: &str, first: (&str, &Trace), second: (&str, &Tr
             let from = seen_before(first.1, i, va).into_iter().find_map(|(n, pointer)| {
                 let there = place_of(&first.1.exchanges[n]);
                 let on_other = second.1.exchanges[..j].iter().rev().filter(|e| place_of(e) == there).filter_map(data_of).any(|v| v.pointer(&pointer).is_some_and(|leaf| is_value(leaf.to_string().trim_matches('"'), vb)));
-                on_other.then(|| json!({ "call": there, "pointer": pointer }))
+                on_other.then(|| json!({ "call": place_shown(&first.1.exchanges[n], &held.0), "pointer": pointer }))
             });
-            settled.push(json!({ "at": key, "on_a": shown(va), "on_b": shown(vb), "comes_from": from }));
+            let seen = |v: &str, held: &[String]| if of_the_session(v, held) || reads_as_a_key(v) { "{session}".to_string() } else { shown(v) };
+            settled.push(json!({ "at": key, "on_a": seen(va, &held.0), "on_b": seen(vb, &held.1), "comes_from": from }));
         }
     }
     json!({
@@ -283,7 +374,7 @@ fn the_graph_of_a_site_walked_twice() {
     }
     for (site, walks) in &by_site {
         let [(url, goal, first, log), (other_url, _, second, other_log)] = &walks[..] else { continue };
-        let draft = corpus::read(url, goal, first.clone(), &[]);
+        let draft = corpus::read(url, goal, first.clone(), &[], None);
         let mut graph = of_two_walks(goal, (url, first), (other_url, second), Some(&draft.call).filter(|c| !c.is_empty()).map(String::as_str));
         // The layers a trace does not hold, laid on each walk: what the walk did, and who sent each call.
         for (n, log) in [log, other_log].into_iter().enumerate() {
@@ -346,5 +437,69 @@ mod tests {
         assert!(!is_value("48.9", "48.864062012071955"));
         assert!(is_value("paris", "paris") && !is_value("Paris", "paris"));
         assert!(!is_value("2", "20"));
+    }
+
+    /// What the site gave the session to hand back (a token an earlier answer delivered) is named where a call sent
+    /// it and never shown to a proposer; what the page was asked is shown as it is.
+    #[test]
+    fn a_proposer_is_never_shown_what_the_session_holds() {
+        let seen = |method: &str, url: &str, body: &str, doc: bool| Exchange {
+            method: method.into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(body.into()),
+            response_mime: if doc { "text/html".into() } else { "application/json".into() },
+            resource_type: Some(if doc { "Document" } else { "XHR" }.into()),
+            main_frame: Some(true),
+        };
+        let walk = |word: &str, token: &str| {
+            let results = (0..12).map(|n| format!(r#"{{"title":"{word} number {n}","price":{n}}}"#)).collect::<Vec<_>>().join(",");
+            Trace {
+                exchanges: vec![
+                    seen("GET", &format!("https://shop.example/s?q={word}"), "<html><body>results</body></html>", true),
+                    seen("GET", "https://shop.example/api/session", &format!(r#"{{"account":{{"token":"{token}"}}}}"#), false),
+                    seen("GET", &format!("https://shop.example/api/search?q={word}&token={token}"), &format!(r#"{{"results":[{results}]}}"#), false),
+                ],
+                inputs: Vec::new(),
+            }
+        };
+        let (a, b) = (walk("brass", "tok9f3aQ77zLm21xP"), walk("glass", "tok5c8dR02yKn64wS"));
+        let graph = for_a_proposer(of_two_walks("search the shop", ("https://shop.example/s?q=brass", &a), ("https://shop.example/s?q=glass", &b), None)).to_string();
+        assert!(!graph.contains("tok9f3aQ77zLm21xP") && !graph.contains("tok5c8dR02yKn64wS"), "{graph}");
+        assert!(graph.contains("{session}") && graph.contains("brass") && graph.contains("glass"), "{graph}");
+        // A value a call sends that no answer of the walk delivered (the page made it, or kept it in its storage) is
+        // named when it is written as a key, alone or beside the asked value; a word it sends is shown.
+        let made = |word: &str| {
+            let mut t = walk(word, "tok9f3aQ77zLm21xP");
+            t.exchanges[2].url = url::Url::parse(&format!("https://shop.example/api/search?q={word}&device=k7Qm2xP9aL4tZ8&mix={word}.m3Rk8vT2pQ6xW9&sort=newest")).unwrap();
+            t
+        };
+        let graph = for_a_proposer(of_two_walks("search the shop", ("https://shop.example/s?q=brass", &made("brass")), ("https://shop.example/s?q=glass", &made("glass")), None)).to_string();
+        assert!(!graph.contains("k7Qm2xP9aL4tZ8") && !graph.contains("m3Rk8vT2pQ6xW9"), "{graph}");
+        assert!(graph.contains("newest") && graph.contains("brass"), "{graph}");
+        // The address itself: what was asked is shown, any other value of its query is named by its key alone.
+        // A call's own place is read by the same rule, however the address wrote the value over.
+        let held = vec!["Zx81kQ0pLm".to_string()];
+        let call = |path: &str| place_shown(&Exchange { url: url::Url::parse(&format!("https://shop.example{path}")).unwrap(), ..a.exchanges[0].clone() }, &held);
+        assert_eq!(call("/api/u/Zx81kQ0pLm/items"), "GET shop.example/api/u/{session}/items");
+        assert_eq!(call("/api/u/v2.Zx81kQ0pLm.sig/items"), "GET shop.example/api/u/{session}/items");
+        assert_eq!(call("/api/u/Zx81kQ%2530pLm/items"), "GET shop.example/api/u/{session}/items");
+        assert_eq!(call("/api/search"), "GET shop.example/api/search");
+        // What the page kept in its storage, or computed, the walk's log may not say: a piece written as a key is
+        // named all the same, and a piece written as words is shown.
+        assert_eq!(call("/api/u/k7Qm2xP9aL4tZ8/items"), "GET shop.example/api/u/{session}/items");
+        assert_eq!(call("/api/u/3f2a9c21-77e4-4b1a-9d0e-5a6b7c8d9e0f"), "GET shop.example/api/u/{session}");
+        assert_eq!(call("/api/u/%256B%2537%2551%256D%2532%2578%2550%2539%2561%254C%2534%2574%255A%2538/items"), "GET shop.example/api/u/{session}/items", "written over twice");
+        assert!(reads_as_a_key("%25252525256B") && !reads_as_a_key("lamp%2520shade"), "still changing after every reading is never shown; a word written over is a word");
+        assert_eq!(call("/p/brass-lamp-shade-2024/reviews"), "GET shop.example/p/brass-lamp-shade-2024/reviews");
+        assert_eq!(call("/v2/search/iphone%2015"), "GET shop.example/v2/search/iphone%2015");
+        let shown = address_shown("https://shop.example/s?q=brass&reset=Zx81kQ0pLm#frag", &["brass".to_string()], &[]);
+        assert!(shown.contains("q=brass") && shown.contains("reset=") && !shown.contains("Zx81kQ0pLm") && !shown.contains("frag"), "{shown}");
+        // And the drafted call's parts that differ between the walks: a token each walk was given is named.
+        let drafted = of_two_walks("search the shop", ("https://shop.example/s?q=brass", &a), ("https://shop.example/s?q=glass", &b), Some("GET shop.example/api/search")).to_string();
+        assert!(!drafted.contains("tok9f3aQ77zLm21xP") && !drafted.contains("tok5c8dR02yKn64wS"), "{drafted}");
     }
 }

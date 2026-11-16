@@ -272,8 +272,8 @@ pub const Store = struct {
         const net = s.net orelse return;
         const t = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, api.Net.events, .{ net, @as(*anyopaque, s), onEvent });
         t.detach();
-        // The same stack the other threads ask for: one below what the system allows a thread (its floor grows with what
-        // the libraries loaded keep per thread) is refused, and the window then never opens.
+        // 1 MiB as the others: 64 KiB is under Linux's floor once GTK is loaded, and the window aborted as it started
+        // (UNB-134, the fix of PR 560, which merged into a feature branch).
         const k = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, ticks, .{s});
         k.detach();
     }

@@ -220,10 +220,41 @@ fn make(keys: &dyn KeyStore, name: &str, cap_usdc: f64, days: u64, port: u16, au
         note: Some(format!("cap {cap_usdc} USDC a day")),
     });
     let token = token_of(&root, &agent);
-    let setup = format!(
-        "# Claude Code (MCP):\nclaude mcp add --transport http unbrowse http://127.0.0.1:{port}/mcp --header \"Authorization: Bearer {token}\"\n\n# Any other agent, or the unb CLI:\nexport UNBROWSE_NODE=http://127.0.0.1:{port}\nexport UNBROWSE_AGENT_TOKEN={token}"
-    );
-    Ok((agent, setup))
+    drop(token);
+    Ok((agent.clone(), setup_for(port, agent.index, &unb_program(), &node_program())))
+}
+
+/// `unb` beside this program (the app bundle and the npm platform package keep them together), else the name on PATH.
+fn unb_program() -> String {
+    let name = if cfg!(windows) { "unb.exe" } else { "unb" };
+    std::env::current_exe()
+        .ok()
+        .and_then(|me| me.parent().map(|d| d.join(name)))
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// `unbrowse-node`: this program when it is the node, else beside it, else the name on PATH.
+fn node_program() -> String {
+    let name = if cfg!(windows) { "unbrowse-node.exe" } else { "unbrowse-node" };
+    std::env::current_exe()
+        .ok()
+        .and_then(|me| if me.file_name().is_some_and(|f| f == name) { Some(me) } else { me.parent().map(|d| d.join(name)) })
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// The setup an agent key is shown. It names the agent, never its token: an MCP client is given `unb mcp --agent
+/// <index>`, which reads the owner's grant for that agent as it starts, and a shell reads it with `agent token` when
+/// the line runs. No setup text, command line or config holds the token.
+fn setup_for(port: u16, index: u32, unb: &str, node: &str) -> String {
+    let quote = |p: &str| if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() };
+    let (unb, node) = (quote(unb), quote(node));
+    format!(
+        "# Claude Code (MCP):\nclaude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:{port} -- {unb} mcp --agent {index}\n\n# Any other agent, or the unb CLI (the token is read when the line runs; the first time, the owner is asked):\nexport UNBROWSE_NODE=http://127.0.0.1:{port}\nexport UNBROWSE_AGENT_TOKEN=\"$({node} agent token {index})\""
+    )
 }
 
 /// After a new root key went in: each key's address is what the new key makes, and nothing it was granted under the old
@@ -237,6 +268,8 @@ pub fn rekey(keys: &dyn KeyStore) -> Result<(), String> {
         a.tx = None;
         a.payers.clear();
     }
+    // Every token follows the new root key: a grant of the old one opens nothing, and the owner is asked afresh.
+    let _ = std::fs::remove_dir_all(grants_dir());
     save(&all)
 }
 
@@ -400,16 +433,36 @@ pub async fn keep_granted(node: &std::sync::Arc<crate::Node>) {
         let due = to_revoke(&all, &chain, store::now());
         let owed = revokes_owed();
         for index in owed.iter().copied().chain(due.iter().copied().filter(|i| !owed.contains(i))) {
+            // A revoke owed is let go of only on a reading of the grant that a witness stood behind and that says the
+            // chain pays the key nothing (R5-CHAIN-1, R6-CHAIN-2): a second RPC merely named is no witness of a read
+            // made on the first. Otherwise it stays owed, isn't sent again while the first RPC reads the key paying
+            // nothing, and is sent again whenever it reads the key paid.
             if !due.contains(&index) && grants.contains_key(&index) {
-                revoke_paid(index);
-                continue;
+                match crate::chain::own_grant_pays_witnessed(&node.chain, keys, index).await {
+                    Ok(Some(false)) => {
+                        revoke_paid(index);
+                        continue;
+                    }
+                    // A witness reads the key still paid, whatever the first RPC said: the revoke goes again below.
+                    Ok(Some(true)) => {}
+                    // No witnessed reading now: kept owed, read again on the next pass.
+                    _ => continue,
+                }
             }
             match crate::chain::revoke(&node.chain, keys, index).await {
-                Ok(_) => revoke_paid(index),
+                Ok(_) if revoke_settled(crate::chain::own_grant_pays_witnessed(&node.chain, keys, index).await) => revoke_paid(index),
+                Ok(_) => owe_revoke(index),
                 Err(e) => eprintln!("agent keys: revoking key {index} on the chain: {e}"),
             }
         }
     }
+}
+
+/// Whether a revoke owed is done, from a witnessed reading of the grant (`chain::grant_pays_witnessed`): only when that
+/// reading was had and says the chain pays the key nothing. A reading no witness stood behind, or one that failed (a
+/// second RPC that disagreed included), leaves the revoke owed.
+pub(crate) fn revoke_settled(witnessed_pays: Result<Option<bool>, String>) -> bool {
+    matches!(witnessed_pays, Ok(Some(false)))
 }
 
 fn set_terms(index: u32, cap: f64, expires: u64) {
@@ -492,7 +545,52 @@ fn revoke_quietly(index: u32) -> Result<Agent, String> {
     }
     let out = out.ok_or("no such agent")?;
     save(&all)?;
+    forget_grant(index);
     Ok(out)
+}
+
+// ---- grants: an agent's token, handed out once on the owner's yes ----
+
+/// The folder of grants: for each agent the owner let a client have, an owner-only file holding its token, which
+/// `unb mcp --agent <n>` reads as it starts. Only the owner's yes writes one (`hand_out_token` in `main.rs`).
+pub fn grants_dir() -> std::path::PathBuf {
+    store::home().join("bridges")
+}
+
+/// Agent `index`'s grant: its token, once the owner let a client have it.
+pub fn grant_path(index: u32) -> std::path::PathBuf {
+    grants_dir().join(format!("agent-{index}.token"))
+}
+
+/// Which agent `--agent first` is: the number of the key the node made itself, written beside its grant (not a secret).
+pub fn first_path() -> std::path::PathBuf {
+    grants_dir().join("first")
+}
+
+/// Writes agent `index`'s grant, and, when it is the node's first key, which key that is. The folder and the file are
+/// the owner's alone.
+pub fn write_grant(index: u32, token: &str, first: bool) -> Result<(), String> {
+    let dir = grants_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    crate::agent_user::keep_folder_private(&dir)?;
+    unbrowse_files::private::write(&grant_path(index), token.as_bytes()).map_err(|e| e.to_string())?;
+    if first {
+        unbrowse_files::private::write(&first_path(), index.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Agent `index`'s grant, if the owner gave one.
+pub fn read_grant(index: u32) -> Option<String> {
+    std::fs::read_to_string(grant_path(index)).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// Forgets agent `index`'s grant: its key was revoked.
+pub fn forget_grant(index: u32) {
+    let _ = std::fs::remove_file(grant_path(index));
+    if std::fs::read_to_string(first_path()).ok().and_then(|f| f.trim().parse::<u32>().ok()) == Some(index) {
+        let _ = std::fs::remove_file(first_path());
+    }
 }
 
 /// Compares two strings without stopping at the first difference, so how long it takes says nothing about where two
@@ -753,8 +851,10 @@ mod tests {
         let home = store::scratch_home("agents-reuse");
         let keys = keys();
         let (a, setup) = create(&keys, "first", 1.0, 30, 7788).unwrap();
+        assert!(!setup.contains("--transport") && !setup.contains("Bearer"), "no setup hands an MCP client a bearer token: {setup}");
+        assert!(setup.contains(&format!(" mcp --agent {}\n", a.index)), "{setup}");
         let old = token(&keys, &a);
-        assert!(setup.contains(&old));
+        assert!(!setup.contains(&old), "no setup text holds the token: {setup}");
         assert_eq!(by_token(&keys, &old).map(|x| x.index), Some(a.index));
         revoke(a.index).unwrap();
         assert!(by_token(&keys, &old).is_none());
