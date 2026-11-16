@@ -3702,7 +3702,9 @@ fn shows_nothing(e: &Exchange, shown: &unbrowse_learn::shown::Shown, site: &str,
     // shell lists none, its records come from elsewhere, and a call that sends its value may be what fills it.
     let foreign = !own && !crate::sitepolicy::declares(site, &e.url);
     let answered_by_the_page = foreign && shown.lists(asked);
-    if (sends_asked && !answered_by_the_page) || shown.says(e) || (own && shown.asks_for(e)) {
+    // Where the page showed its answer, a call about its subject says something only beyond naming what was asked.
+    let says = if answered_by_the_page { shown.says_besides(e, asked) } else { shown.says(e) };
+    if (sends_asked && !answered_by_the_page) || says || (own && shown.asks_for(e)) {
         return None;
     }
     if shown.judges() {
@@ -8426,6 +8428,16 @@ mod tests {
         let listed: Vec<serde_json::Value> = (0..24).map(|n| serde_json::json!({ "version": format!("3.{n}.0"), "note": format!("widget 3.{n}.0 released on day {n} of the month") })).collect();
         let search = call("https://search-service.example/q?pkg=widget", false, &serde_json::json!({ "hits": listed }).to_string());
         assert_eq!(shows_nothing(&search, &shown, "pkgs.example", &asked, goal), None, "another site that says what the page showed");
+        // As the live record has it: the record names the subject, as the page's address does. Naming what was asked
+        // says nothing the page showed.
+        let named = call("https://api.code.example/repos/acme/widget", false, r#"{"id":41,"name":"widget","full_name":"acme/widget","topics":["widget","python"],"releases_url":"https://api.code.example/repos/acme/widget/releases{/id}","stargazers_count":5100}"#);
+        assert!(shows_nothing(&named, &shown, "pkgs.example", &asked, goal).is_some(), "another site's record naming the subject");
+        // And sharing the subject's one line of summary, which the page shows above its listing.
+        let summed = call("https://pkgs.example/project/widget/", true, &format!("<html><body><h1>widget</h1><p>A small, sturdy widget for every workshop.</p><h2>Release history</h2><ul>{rows}</ul></body></html>"));
+        let shown = page_shown([&summed], summed.url.as_str(), &[]);
+        let about = call("https://api.code.example/repos/acme/widget", false, r#"{"id":41,"name":"widget","full_name":"acme/widget","description":"A small, sturdy widget for every workshop.","releases_url":"https://api.code.example/repos/acme/widget/releases{/id}"}"#);
+        assert!(shows_nothing(&about, &shown, "pkgs.example", &asked, goal).is_some(), "the subject's summary is not the page's listing");
+        assert_eq!(shows_nothing(&search, &shown, "pkgs.example", &asked, goal), None, "another site that says what the page lists still answers");
     }
 
     /// The walk that exposed it: a company's site searched for "5G". The page's search call posts the word as one

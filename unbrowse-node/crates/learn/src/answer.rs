@@ -424,6 +424,9 @@ impl<'a> Walked<'a> {
         let markup = crate::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), body) && serde_json::from_str::<Value>(body).is_err();
         let mut sent: Vec<String> = crate::slots::slots(e).into_iter().map(|s| s.value).collect();
         sent.push(e.url.as_str().to_string());
+        // The request's headers as the browser sent them (its user agent among them): a site's account of the request
+        // says them back too.
+        sent.extend(e.request_headers.iter().map(|(_, v)| v.clone()));
         Walked { sent, shown, document: markup.then_some(body) }
     }
 }
@@ -434,7 +437,8 @@ impl<'a> Walked<'a> {
 /// holds a list and no list of records (none holds an object or a list), says back what the request sent, and holds
 /// nothing of its own besides: no phrase, no text naming a value asked beside more, and nothing the page showed
 /// (`Shown::says_of`, where the page shows enough to judge by). What is left is the request said back and the site's
-/// bookkeeping (cache names, buckets, flags), which an empty answer carries as readily as a full one.
+/// bookkeeping (cache names, buckets, flags, placeholders in brackets), which an empty answer carries as readily as a
+/// full one.
 pub fn lists_nothing_walked(data: &Value, asked: &[&str], beside: Option<&Value>, walked: Option<&Walked>) -> bool {
     let read_page = |d: &Value| d.as_object().is_some_and(|o| o.contains_key("links") && o.contains_key("text") && o.keys().all(|k| matches!(k.as_str(), "title" | "state" | "text" | "links")));
     if read_page(data) {
@@ -452,7 +456,15 @@ pub fn lists_nothing_walked(data: &Value, asked: &[&str], beside: Option<&Value>
 /// asked), and holds nothing of its own besides ([`lists_nothing_walked`]).
 fn holds_nothing_of_its_own(data: &Value, asked: &[&str], walked: &Walked) -> bool {
     let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
-    let sent = |s: &str| walked.sent.iter().any(|v| same(v, s)) || asked.iter().any(|v| same(v, s));
+    // Said back whole, or with a mark of the site's beside it (`<user agent>:ua`): a value it was sent, of a length
+    // no chance makes, inside a longer text.
+    let within = |v: &str, s: &str| v.trim().chars().count() >= 12 && s.to_lowercase().contains(&v.trim().to_lowercase());
+    let sent = |s: &str| walked.sent.iter().any(|v| same(v, s) || within(v, s)) || asked.iter().any(|v| same(v, s));
+    // A text wholly in brackets stands where a value would: `(redacted)`, `(none)`, a note in place of one.
+    let placeholder = |s: &str| {
+        let t = s.trim();
+        [('(', ')'), ('[', ']'), ('<', '>'), ('{', '}')].iter().any(|(o, c)| t.starts_with(*o) && t.ends_with(*c) && t[1..t.len() - 1].chars().all(|x| x != *o && x != *c))
+    };
     let asked: Vec<String> = asked.iter().map(|a| a.trim().to_lowercase()).filter(|a| a.chars().count() >= 3).collect();
     let (mut lists, mut records, mut echoed) = (0usize, false, false);
     let mut own: Vec<Value> = Vec::new();
@@ -473,7 +485,7 @@ fn holds_nothing_of_its_own(data: &Value, asked: &[&str], walked: &Walked) -> bo
             records |= items.iter().any(|x| x.is_object() || x.is_array());
         }
         Value::String(s) if sent(s) => echoed = true,
-        Value::String(s) if !crate::goal::link(s.trim()) => own.push(v.clone()),
+        Value::String(s) if !crate::goal::link(s.trim()) && !placeholder(s) => own.push(v.clone()),
         Value::Number(_) => own.push(v.clone()),
         _ => {}
     });
@@ -734,6 +746,19 @@ mod tests {
         assert!(!lists_nothing_walked(&notice, &asked, None, Some(&walked)), "words of the site's own");
         let record = json!({ "user_query": "qzxv", "status": "SHIPPED" });
         assert!(!lists_nothing_walked(&record, &asked, None, Some(&walked)), "no list: nothing said of one to fill");
+        // As the site sends it: its account of the request beside the empty records place, with the request's own
+        // user agent said back with a mark, and notes in brackets where values would be.
+        let agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
+        let mut sent = ex("GET", call, 200, "");
+        sent.request_headers = vec![("User-Agent".into(), agent.into())];
+        let mut whole = envelope.clone();
+        whole["session_context"] = json!({ "username": "(guest user)", "client_characterization": { "client_useragent": format!("{agent}:sua"), "client_ip": "203.0.113.7:sra" } });
+        whole["response"] = json!({ "header": { "succeeded": true, "query_time": 328, "forensics": { "routing": { "index_addressed": "(cannot determine without hits)" } } }, "body": { "hits": { "total": 0, "returned": 0, "hits": [] } }, "hit_schema": [] });
+        sent.response_body = Some(whole.to_string());
+        assert!(lists_nothing_walked(&whole, &asked, None, Some(&Walked::of(&sent, None))), "the request said back with a mark, and notes in brackets, are no answer");
+        let mut titled = whole.clone();
+        titled["response"]["body"]["note"] = json!("Try a shorter word, or browse our collections");
+        assert!(!lists_nothing_walked(&titled, &asked, None, Some(&Walked::of(&sent, None))), "words of the site's own beside the empty place");
         let unasked = json!({ "names": ["PX-1x7o"], "bucket": "search.cache" });
         assert!(!lists_nothing_walked(&unasked, &asked, None, Some(&walked)), "a call that says nothing of the ask answers something else");
     }
