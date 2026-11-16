@@ -113,6 +113,52 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             failed = failed.or(fail(json!(format!("its answer takes nothing from {}, so the page is learned", deaf.join(", ")))));
             continue;
         }
+        // Calls first (`own_asks::calls_first`): a route learned from one sighting, asked a value it was not learned on,
+        // is called for it, the agent's own ask. An answer that stands by the readers a confirming browse holds it to,
+        // read whole (`confirm::by_its_call`), is served, and that call is the route's second sighting: the route stands
+        // confirmed. One in doubt is served by the browser below. A route that is its own page's data (a JSON or a feed
+        // address, `calls_the_page_itself`) has no page a browser could confirm it by: its doubt is said, and the page is
+        // learned again as the goal goes on (a plain request), never walked to learn nothing.
+        if learn::own_asks::confirms_by_use() && learn::own_asks::calls_first() && !url.is_empty() && !browsed && learn::confirm::served_by_the_browser(&route, &inputs) {
+            let began = std::time::Instant::now();
+            let doubt = match do_call_fields(node, a, route.id.clone(), inputs.clone(), vec!["*".to_string()]).await {
+                Ok(r) if r["ok"].as_bool() == Some(true) => {
+                    let whole = r["truncated"]["whole"].as_str().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_else(|| r["data"].clone());
+                    let reply = crate::run::as_a_reply(&route, &inputs, &body.fields, whole.clone());
+                    let held = unanswered(&reply, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &inputs }).map(|w| w.as_str().unwrap_or("its answer is not this page's").to_string());
+                    match held.map_or_else(|| learn::confirm::by_its_call(&route, &inputs, &whole), Err) {
+                        Ok((place, said)) => {
+                            let standing = store::update_route(&route.id, |r| {
+                                r.provisional = false;
+                                r.heard.said_back = Some(said.clone());
+                                if place.is_some() {
+                                    r.heard.records_at = place.clone();
+                                }
+                            })
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| route.clone());
+                            eprintln!("   [confirm] {}: agreed by its own call for the value, {} ms", route.id, began.elapsed().as_millis());
+                            let reply = crate::run::as_a_reply(&standing, &inputs, &body.fields, whole);
+                            let mut out = json!({ "how": "called", "route": route_json(&standing), "result": own_records(reply, &subject, &body.fields) });
+                            out["result"]["answered_by"] = json!("the route's call");
+                            out["route"]["verdict"] = json!("agreed");
+                            return Ok(out);
+                        }
+                        Err(why) => why,
+                    }
+                }
+                Ok(r) => r["error"].as_str().unwrap_or("its call failed").to_string(),
+                Err((_, e)) => e,
+            };
+            eprintln!("   [confirm] {}: in doubt by its own call for the value: {doubt}", route.id);
+            if calls_the_page_itself(&route, &url) {
+                failed = failed.or(fail(json!(format!("its call for this value does not stand on its own: {doubt}"))));
+                continue;
+            }
+            queue.push_front((route.clone(), true));
+            continue;
+        }
         // A route learned from one sighting, asked a value it was not learned on, with the switch on: the browser
         // serves the ask, a walk of this page for the value, and the route is called once beside it and compared
         // (`learn::confirm`). The reply is what the walk's own call answered for the value, never the first route's

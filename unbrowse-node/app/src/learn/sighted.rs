@@ -75,6 +75,10 @@ pub struct Held {
     pub records: Option<usize>,
     /// How many of its own lines the answer said, as compared (`said_lines`).
     pub lines: usize,
+    /// Those lines by mark (`marks_of`), never their text: what a later call is held against to say whether it is
+    /// this answer again (`confirm::by_its_call`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<String>,
 }
 
 /// What a confirming browse held the route's answer against.
@@ -164,7 +168,32 @@ pub fn asked(route: &crate::store::Route, given: &HashMap<String, String>) -> Ve
 pub fn held(route: &crate::store::Route, data: &serde_json::Value) -> Held {
     let place = route.heard.records_at.clone();
     let records = place.as_deref().and_then(|p| super::confirm::count_at(data, p));
-    Held { bytes: data.to_string().len(), records_at: place, records, lines: super::confirm::lines_of(data) }
+    Held { bytes: data.to_string().len(), records_at: place, records, lines: super::confirm::lines_of(data), marks: marks_of(data) }
+}
+
+/// How many of an answer's lines a sighting keeps by mark: enough for a page of records, bounded.
+pub const MARKS: usize = 256;
+
+/// An answer's own lines (`confirm::lines_said`) by mark, sorted, the first [`MARKS`].
+pub fn marks_of(data: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = super::confirm::lines_said(data).iter().map(|l| mark(l)).collect();
+    out.sort();
+    out.dedup();
+    out.truncate(MARKS);
+    out
+}
+
+/// The marks of the answer the route's first sighting held: its latest call that answered for the values it was
+/// learned on. None where no such call was kept.
+pub fn first_answer(route: &crate::store::Route) -> Option<Vec<String>> {
+    first_answer_in(&folder(), route)
+}
+
+fn first_answer_in(dir: &std::path::Path, route: &crate::store::Route) -> Option<Vec<String>> {
+    let own = asked(route, &HashMap::new());
+    let path = dir.join(format!("{}.jsonl", route.id.replace(['/', '\\', '.'], "_")));
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().rev().filter_map(|l| serde_json::from_str::<Sighting>(l).ok()).find(|s| s.ok && s.asked == own && s.answer.as_ref().is_some_and(|a| !a.marks.is_empty())).and_then(|s| s.answer).map(|a| a.marks)
 }
 
 /// Each site's last page load in a browser of this node: when, and the marks of the values its address held.

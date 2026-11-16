@@ -262,6 +262,68 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     Confirmed::Agreed
 }
 
+/// Whether `route`'s own call for a new value (`given`), answered `answer` whole, stands as the value's answer by the
+/// readers a confirming browse holds it to, with no page loaded: the call the agent asked for is the route's second
+/// sighting (`api::goal`, calls first). Ok, with where its records are (`records_place`, None for no list of them) and
+/// the value it said back:
+/// - it lists something (`answer::lists_nothing_beside`, the one reader of an empty answer);
+/// - it is not the first sighting's answer again (`sighted::first_answer`, its lines by mark, held as two answers to
+///   one ask are, `the_same_records`): a call deaf to its caller answers every value with the first one's records;
+/// - it says the value back: on two lines or more, or by its records (`says_back_by_records`'s reading, held to the
+///   place the first sighting's records are where that is known). A value that names a thing (a piece of the
+///   route's address written as one token, an id or a date: any digit in it) is said back by an item's own record once; such an answer
+///   stands where its lines are not the first sighting's (it must differ where the value differs), and only then.
+///
+/// Err, why it is in doubt: the browser serves the value, and its walk is compared (`confirm_by_use`).
+pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serde_json::Value) -> Result<(Option<String>, String), String> {
+    let moved = moved(route, given);
+    let was: Vec<String> = moved.iter().map(|(_, was, _)| was.to_string()).collect();
+    let now: Vec<String> = moved.iter().map(|(_, _, now)| now.to_string()).collect();
+    if now.is_empty() {
+        return Err("the ask gives no value other than the one the route was learned on".into());
+    }
+    let read = as_records(answer);
+    let asked = asked_of(route, given);
+    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+    if unbrowse_learn::answer::lists_nothing_beside(&read, &asked, None) || nothing_at_its_records(route, &read) {
+        return Err("its answer lists nothing for the value".into());
+    }
+    let ours = said_lines(&read, &[]);
+    if ours.is_empty() {
+        return Err("its answer says nothing".into());
+    }
+    let marks: std::collections::BTreeSet<String> = super::sighted::marks_of(&read).into_iter().collect();
+    let first: Option<std::collections::BTreeSet<String>> = super::sighted::first_answer(route).map(|m| m.into_iter().collect());
+    if first.as_ref().is_some_and(|f| the_same_records(&marks, f)) {
+        return Err("its answer is the first value's records again".into());
+    }
+    let telling = telling_words(&now, &was);
+    let place = records_place(&read, &telling);
+    let said_whole = now.iter().map(|v| v.to_lowercase()).map(|v| ours.iter().filter(|l| l.contains(&v)).count()).max().unwrap_or(0) >= 2;
+    let by_records = place.as_deref().filter(|p| *p != WHOLE && route.heard.records_at.as_deref().is_none_or(|seen| seen == *p)).is_some_and(|p| {
+        let (naming, all) = naming_at(&read, p, &telling);
+        naming >= 2 && naming * 2 >= all
+    });
+    let said = now[0].clone();
+    if said_whole || by_records {
+        return Ok((place, said));
+    }
+    let names_a_thing = moved.iter().all(|(name, _, now)| now.chars().any(|c| c.is_ascii_digit()) || (in_the_address(route, name) && !now.trim().contains(char::is_whitespace)));
+    if names_a_thing && first.is_some() {
+        return Ok((place.or_else(|| records_place(&read, &now)), said));
+    }
+    Err(match (names_a_thing, first.is_some()) {
+        (true, false) => "its answer names the thing asked once, and no first sighting's answer is kept to tell it from".into(),
+        _ => "its answer never says the new value back".into(),
+    })
+}
+
+/// Whether `route` writes its input `name` into a piece of its address's path: such a value names a thing (a package, a
+/// repository, an invite), not a search's words.
+fn in_the_address(route: &Route, name: &str) -> bool {
+    route.graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!((&f.loc, &f.class), (unbrowse_learn::slots::Loc::Path(_), unbrowse_learn::graph::Class::Input { name: n, .. }) if n == name))
+}
+
 /// The words that tell the new values (`now`) from the ones a route was learned on (`was`): each new value whole, and
 /// each word of it (three letters or more) that no old value says. A search that reads a value word by word answers
 /// with records saying some of its words, seldom the whole of it ("zig" for "zig compiler"); a word both values share
@@ -386,7 +448,12 @@ pub(crate) fn count_at(data: &serde_json::Value, place: &str) -> Option<usize> {
 
 /// How many lines of its own an answer says, as two answers are compared (`said_lines`).
 pub(crate) fn lines_of(data: &serde_json::Value) -> usize {
-    said_lines(&as_records(data), &[]).len()
+    lines_said(data).len()
+}
+
+/// The lines of its own an answer says, read as its records ([`as_records`]), as two answers are compared.
+pub(crate) fn lines_said(data: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    said_lines(&as_records(data), &[])
 }
 
 /// What `compared` held: the walk's request it chose for the route's call, why (the keys it sends that the route leaves
@@ -1514,5 +1581,45 @@ mod tests {
         third.exchanges.push(call("https://shop.example/api/search?q=tokyo+hotels", &once.to_string()));
         assert_eq!(compared(None, &route, Ok(&once), &third, &asked), never, "one record of eight");
         assert!(!telling_words(&["tokyo hotels".into()], &["osaka hotels".into()]).contains(&"hotels".to_string()));
+    }
+
+    /// Calls first: the route of one sighting is called for the new value, and its answer is held to what a
+    /// confirming browse holds it to, with no page loaded. Its first sighting's answer is kept by its lines' marks
+    /// (`sighted`). A call answering the new value's records, saying it back by them, stands: it is the route's second
+    /// sighting. One answering the first value's records again (a call deaf to its caller) is in doubt, and so is a
+    /// strip of the site's own offers naming a word both values share, or an answer that lists nothing: the browser
+    /// serves those.
+    #[test]
+    fn a_call_for_the_new_value_stands_on_its_own_answer_or_goes_to_the_browser() {
+        store::scratch_home("calls-first");
+        let route = route();
+        super::super::sighted::called(&route, &HashMap::new(), Some(&records("brass")), true, 40, 0);
+        assert!(super::super::sighted::first_answer(&route).is_some(), "the first sighting's answer is kept by mark");
+        let (place, said) = by_its_call(&route, &glass(), &records("glass")).expect("the new value's own records stand");
+        assert_eq!((place.as_deref(), said.as_str()), (Some("results"), "glass"));
+        assert_eq!(by_its_call(&route, &glass(), &records("brass")), Err("its answer is the first value's records again".into()), "deaf: the first value's records");
+        let offers = serde_json::json!({ "offers": (0..8).map(|n| serde_json::json!({ "id": n, "title": format!("Hotels near you, deal {n}") })).collect::<Vec<_>>() });
+        let mut hotels = route.clone();
+        hotels.inputs[0].default = Some("osaka hotels".into());
+        let asked = HashMap::from([("q".to_string(), "tokyo hotels".to_string())]);
+        assert!(by_its_call(&hotels, &asked, &offers).is_err(), "a strip naming only the word both values share");
+        assert!(by_its_call(&route, &glass(), &serde_json::json!({ "query": "glass", "results": [] })).is_err(), "nothing found");
+    }
+
+    /// A value that names a thing (an id: a digit in it) is said back by the thing's own record once: such an answer
+    /// stands where its lines are not the first sighting's, and is in doubt where they are, or where no first answer is
+    /// kept to tell it from.
+    #[test]
+    fn a_call_for_another_thing_stands_where_its_record_is_not_the_first_ones() {
+        store::scratch_home("calls-first-thing");
+        let invite = |code: &str, name: &str, members: u32| serde_json::json!({ "code": code, "guild": { "id": format!("10{members}"), "name": name, "member_count": members }, "channel": { "name": format!("{name}-welcome") } });
+        let mut route = route();
+        route.id = "thing".into();
+        route.inputs[0].default = Some("Qx7Lm2Pa".into());
+        let asked = HashMap::from([("q".to_string(), "Rt5Wn8Kd".to_string())]);
+        assert!(by_its_call(&route, &asked, &invite("Rt5Wn8Kd", "Harbour", 4211)).is_err(), "no first answer kept");
+        super::super::sighted::called(&route, &HashMap::new(), Some(&invite("Qx7Lm2Pa", "Kilns", 912)), true, 40, 0);
+        assert!(by_its_call(&route, &asked, &invite("Rt5Wn8Kd", "Harbour", 4211)).is_ok(), "another thing's record");
+        assert!(by_its_call(&route, &asked, &invite("Qx7Lm2Pa", "Kilns", 912)).is_err(), "the first thing's record again");
     }
 }

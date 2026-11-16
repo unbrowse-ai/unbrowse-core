@@ -446,6 +446,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let mut learned_fields = None;
     let mut more = None;
     let mut records = None;
+    let mut whole_answer = None;
     // The frame of an answer with none of the records this route returns is not the answer: a page served without
     // the data its script would fetch says `200` and holds the request's key. A search that found nothing still has
     // its list, empty, and passes (`fields::frame_without_records`).
@@ -472,6 +473,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         Ok(v) => {
             let v = scrub.json(v);
             records = records_where_seen(&route, &v);
+            whole_answer = Some(v.clone());
             more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
             // Results a call hands back drawn already, markup in a field, are read as a page is before the fields a
             // reply shows are chosen: what it lists is in that markup. A caller who names fields gets them as sent.
@@ -528,7 +530,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     };
     record(&route, socket_before, ok, ms, whole.clone(), learned_fields, healed);
     log_made(&CallMade::of(&route, ok, ms, &made, unbrowse_learn::judge::requests_made() - model_before));
-    crate::learn::sighted::called(&route, &values, data.as_ref(), ok, ms, made.reached as u8);
+    // The sighting reads the answer whole, as the site sent it, as a later call for another value is read
+    // (`learn::confirm::by_its_call`), never the reply's view of it.
+    crate::learn::sighted::called(&route, &values, whole_answer.as_ref().or(data.as_ref()), ok, ms, made.reached as u8);
     if let Some(v) = variant.as_deref().filter(|_| !ok) {
         crate::report::note_failure(&route.id, v);
         if rewalked {
