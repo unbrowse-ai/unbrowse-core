@@ -1,15 +1,15 @@
 ---
-sut_path: /private/tmp/claude-501/-Users-lewistham-unbrowse/5b85a6cb-e9d4-4f8a-9232-a6da19ecd1b4/scratchpad/antithesis
+sut_path: <checkout>/antithesis
 commit: 9111520494c5399d61a6b044050a293219f19ff1
 updated: 2026-10-30
 external_references:
-  - path: /Users/lewistham/unbrowse/papers/protocol.md
+  - path: <checkout>/papers/protocol.md
     why: Numbered protocol requirements (R2, R3, R6, R7) read as claims to test.
-  - path: /Users/lewistham/unbrowse/papers/economy.md
+  - path: <checkout>/papers/economy.md
     why: Fee rail, split, bond, withholding, vesting, burn, read as claims to test.
   - path: AGENTS.md, CLAUDE.md (repo root)
     why: Network rules ("one owner is one source", standing from the registry); fixes stated as properties.
-  - path: /private/tmp/claude-501/-Users-lewistham-unbrowse/5b85a6cb-e9d4-4f8a-9232-a6da19ecd1b4/scratchpad/autofetch (branch autonomous-fetch, PR #53)
+  - path: <checkout>/autofetch (branch autonomous-fetch, PR #53)
     why: The no-approval spending path; read as a lead by the wildcard focus.
 ---
 
