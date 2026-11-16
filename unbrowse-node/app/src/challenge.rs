@@ -182,6 +182,7 @@ fn save_shot(session: &str, png: &[u8]) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let dir = shots_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    forget_old_shots(&dir, SystemTime::now());
     let _ = unbrowse_core::keystore::keep_private(&dir);
     let name = hex::encode(&Sha256::digest(session.as_bytes())[..12]);
     let path = dir.join(format!("challenge-{name}.png"));
@@ -234,6 +235,21 @@ fn prune_shots(dir: &std::path::Path, keep: Option<&std::path::Path>) {
 /// Clears what the last run of the node left of its pictures beyond the bound, at its start.
 pub fn tidy_shots() {
     prune_shots(&shots_dir(), None);
+}
+
+/// How long a picture of a page is kept: long enough for the agent that asked for it to read it.
+const SHOT_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Clears the pictures in `dir` older than `SHOT_KEPT`: each shows a signed-in page, and none has a use after the
+/// agent has looked. MCP removes its own as it hands it over (`api::mcp`); this is for one read by its path.
+// shortcut: runs when the next picture is taken, so the last ones stay until then; clear on a timer if that matters.
+fn forget_old_shots(dir: &std::path::Path, now: SystemTime) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok()).is_some_and(|age| age > SHOT_KEPT);
+        if old && entry.file_name().to_string_lossy().starts_with("challenge-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// What the page is before the first step: the tab's line, its size, and where it is.
@@ -374,7 +390,7 @@ impl Page for CdpPage {
         let said = self.send(
             "Runtime.evaluate",
             json!({
-                "expression": "JSON.stringify({url:location.href,title:document.title,text:(document.body&&document.body.innerText||'').slice(0,4000),html:(document.documentElement&&document.documentElement.outerHTML||'').slice(0,300000),answered:[...document.querySelectorAll('input,textarea')].some(e=>/-response$/i.test(e.name||'')&&String(e.value||'').length>0)})",
+                "expression": "JSON.stringify((()=>{const f=(document.documentElement&&document.documentElement.outerHTML)||'';const cut=f.length>300000;return {url:location.href,title:document.title,text:(document.body&&document.body.innerText||'').slice(0,4000),html:f.slice(0,300000),body:cut?((document.body&&document.body.outerHTML)||'').slice(0,300000):'',cut:cut,answered:[...document.querySelectorAll('input,textarea')].some(e=>/-response$/i.test(e.name||'')&&String(e.value||'').length>0)}})())",
                 "returnByValue": true
             }),
         )?;
@@ -382,7 +398,12 @@ impl Page for CdpPage {
         let v: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         self.url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
         self.title = v.get("title").and_then(|t| t.as_str()).unwrap_or_default().to_string();
-        let html = v.get("html").and_then(|h| h.as_str()).unwrap_or_default().to_string();
+        let html = {
+            let whole = v.get("html").and_then(|h| h.as_str()).unwrap_or_default().to_string();
+            let body = v.get("body").and_then(|h| h.as_str()).unwrap_or_default().to_string();
+            let cut = v.get("cut").and_then(|c| c.as_bool()).unwrap_or(false);
+            page_act::page_or_body(&whole, &body, cut).to_string()
+        };
         let text = v.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string();
         let at = url::Url::parse(&self.url).ok();
         // A widget that has answered (its `<widget>-response` field holds a token) is the site's own word that the check
@@ -427,6 +448,24 @@ mod wants_tests {
     fn a_page_that_says_it_wants_a_person_is_one_that_asks() {
         assert!(super::wants_a_person("We’re noticing unusual browser activity\nCheck the box to confirm you’re human."));
         assert!(!super::wants_a_person("1-48 of over 30,000 results for flask\nSort by: Featured"));
+    }
+
+    /// A picture of a page is of a signed-in session. It is kept long enough for the agent that asked to read it, and
+    /// the next one taken clears those older than that; nothing else in the folder is touched.
+    #[test]
+    fn a_picture_of_a_page_is_not_kept_past_its_use() {
+        let home = crate::store::scratch_home("shots");
+        let shot = std::path::PathBuf::from(super::save_shot("s", b"png").unwrap());
+        let shots = shot.parent().unwrap();
+        let other = shots.join("notes.txt");
+        std::fs::write(&other, "kept").unwrap();
+        let now = std::time::SystemTime::now();
+        super::forget_old_shots(shots, now + super::SHOT_KEPT / 2);
+        assert!(shot.exists(), "a picture still in use was cleared");
+        super::forget_old_shots(shots, now + super::SHOT_KEPT * 2);
+        assert!(!shot.exists(), "a picture past its use is still there");
+        assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
 

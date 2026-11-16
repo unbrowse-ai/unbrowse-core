@@ -2747,6 +2747,27 @@ pub(crate) fn run_helper(kind: &str, files: &[(&str, &[u8])], script: &str, args
     if ok { out } else { None }
 }
 
+/// Whether a door's own page may be run by the node on its own: a site's code, run on this machine with nobody
+/// asking. Off unless the owner turns it on (`UNBROWSE_DOOR_PASS=1`).
+pub(crate) fn door_pass_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = DOOR_PASS_IN_TEST.with(|t| t.get()) {
+        return on;
+    }
+    door_pass_on(std::env::var("UNBROWSE_DOOR_PASS").ok().as_deref())
+}
+
+/// The setting's rule: on at `1`, off at anything else and when unset.
+pub(crate) fn door_pass_on(flag: Option<&str>) -> bool {
+    flag.map(str::trim) == Some("1")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own answer to `door_pass_enabled`, so none has to change the process's environment under another.
+    pub(crate) static DOOR_PASS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Runs a generated program in the page-shaped runtime: the same harness the page's own scripts run in (document,
 /// window, storage, the recorded fingerprint and the answers the page read), with the program as the only script. A
 /// program that copies a page's module gets the environment that module read, so a lifted computation answers what the
@@ -2985,6 +3006,8 @@ pub struct Signed {
     pub modules: Vec<String>,
     /// The values a generated program answered, one per sample it was given. Empty for a page that signs.
     pub values: Vec<String>,
+    /// Which maker made it (`learn.rung`): the page's scripts booted here, or a page the browser kept open.
+    pub by: crate::rung::Rung,
 }
 
 /// Every request one boot of the page made, and the values a generated program answered (empty for a page that signs).
@@ -3113,6 +3136,7 @@ fn run_all_held(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url
             body: r.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
             modules: modules.clone(),
             values: values.clone(),
+            by: crate::rung::Rung::Bundle,
         });
     }
     let global = said.get("global").and_then(|g| g.as_str()).map(String::from);

@@ -113,8 +113,9 @@ replay has to keep — not a set of headers to copy.
    - **`crates/learn/src/sandbox.rs`** boots the captured scripts in a Node sandbox
      with shimmed `window`, `document`, storage, timers, `fetch` and `XHR`, and reads
      back the request the page's code made. `SIGNING_PROGRAM` names the runtime
-     (default: `node` on the path); a machine without one answers `None` and the step
-     goes to the browser as before. It answers the page's **whole request** (URL,
+     (default: `node` on the path); a machine without one, or with one whose permission
+     model can't deny a page's code child processes and the network (Node before 25),
+     answers `None` and the step goes to the browser as before. It answers the page's **whole request** (URL,
      headers, body), because a signature is bound to the body the page made it for.
      The page's code is the site's, and adversarial: it runs **confined**, each layer
      denying on its own. The child process runs under the runtime's permission model

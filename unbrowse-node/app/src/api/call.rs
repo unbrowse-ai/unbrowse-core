@@ -32,7 +32,7 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
             .fields
             .iter()
             .map(|f| {
-                let mut v = json!({ "loc": f.loc, "class": class(&f.class) });
+                let mut v = json!({ "loc": f.loc, "at": learn::place_of(&f.loc), "class": class(&f.class) });
                 match &f.class {
                     Class::Input { name, secret, optional, .. } => v["input"] = json!({ "name": name, "secret": secret, "optional": optional }),
                     Class::Minted { name } => v["name"] = json!(name),
@@ -49,7 +49,7 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
                 v
             })
             .collect();
-        steps.push(json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "page_signed": s.is_page_signed(), "fields": fields, "page_producers": s.page_producers.iter().map(|p| json!({ "loc": p.loc, "producer": p.producer })).collect::<Vec<_>>() }));
+        steps.push(json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "page_signed": s.is_page_signed(), "fields": fields, "page_producers": s.page_producers.iter().map(|p| json!({ "loc": p.loc, "at": learn::place_of(&p.loc), "producer": p.producer })).collect::<Vec<_>>() }));
     }
     Ok(said_to_an_agent(&kept, json!({
         "route": {
@@ -72,13 +72,25 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
     })))
 }
 
+/// The longest a caller waits for the node's second look at a site before its own ask goes ahead.
+pub(crate) const VERDICT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a call of `route` may need the site's one browser, which a second look may be holding: the page signs
+/// it, or a step of it is the browser's to make.
+pub(super) fn waits_for_the_browser(route: &store::Route) -> bool {
+    route.browser_assisted || route.graph.steps.iter().any(|s| s.is_page_signed() || s.needs_browser)
+}
+
 /// A route called by an agent straight after it was learned: the node is still holding that route to a second walk,
 /// in the site's one browser. The call waits for the verdict, as a goal for the page does, so it runs the route
 /// that stood, and a repair it may need finds the browser free and not a page half loaded under another walk.
 pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
-    if let Some(root) = store::load_route(&id).map(|r| r.root) {
+    // Only a route that needs the site's browser waits for it, and not for long: one that answers over plain calls
+    // runs beside the second look, and an id the second look replaces is answered by the route that took its place
+    // (`standing_for`). A caller held five minutes for the node's own checking was held for nothing it needed.
+    if let Some(route) = store::load_route(&id).filter(waits_for_the_browser) {
         let waited = std::time::Instant::now();
-        while crate::learn::verifying(&root) && waited.elapsed() < std::time::Duration::from_secs(300) {
+        while crate::learn::verifying(&route.root) && waited.elapsed() < VERDICT_WAIT {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }
@@ -123,6 +135,18 @@ pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inp
     }
     // The record loaded here is the one the vault is checked against and the call runs.
     let route = store::load_route(&id).or_else(|| is_network_entry(&id).then(|| share::cached(&id)).flatten());
+    // An id the node handed out and then replaced (a second look found the better call) still does what it did:
+    // the route that took its place answers, and the reply names it.
+    let (route, now) = match route {
+        None => match standing_for(&id, &inputs) {
+            Some(r) => {
+                let now = r.id.clone();
+                (Some(r), Some(now))
+            }
+            None => (None, None),
+        },
+        some => (some, None),
+    };
     if seen_write == Some(false) && route.as_ref().is_some_and(|r| r.write) {
         return Err((StatusCode::CONFLICT, "the route changed since it was chosen: it read then, and now it changes the site. Nothing was sent; ask again".into()));
     }
@@ -153,7 +177,7 @@ pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inp
                     Err((code, e)) => Err((code, said(Value::String(e)).as_str().unwrap_or_default().to_string())),
                 }
             };
-            let Some((e, bounty)) = due else { return finish(node, entry, free(inputs, fields).await) };
+            let Some((e, bounty)) = due else { return named_now(finish(node, entry, free(inputs, fields).await), now.as_deref(), &id) };
             match call_entry(node, a, &format!("{e:#x}"), inputs.clone(), "", ForGoal::default(), fields.clone()).await {
                 // A paid try that couldn't start (the fee over the owner's maximum or the key's cap, no node serving the
                 // body, the chain unread) sent nothing: the call runs free, as it would have.
@@ -180,7 +204,7 @@ pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inp
         }
         None => call_entry(node, a, &id, inputs, "", ForGoal::default(), fields).await,
     };
-    finish(node, entry, called)
+    named_now(finish(node, entry, called), now.as_deref(), &id)
 }
 
 /// A call's answer, once a use that ran and failed has demoted the entry in this node only (R5.4), as one a goal picked
@@ -192,6 +216,27 @@ fn finish(node: &Node, entry: Option<alloy::primitives::FixedBytes<32>>, called:
         }
     }
     called
+}
+
+/// A call's answer under the route that took the place of the one asked for (`now`, `id` the one asked for), saying so.
+fn named_now(called: Result<Value, Fail>, now: Option<&str>, id: &str) -> Result<Value, Fail> {
+    match (called, now) {
+        (Ok(mut answer), Some(now)) => {
+            if let Some(o) = answer.as_object_mut() {
+                o.insert("route_id".into(), json!(now));
+                o.insert("replaced".into(), json!(id));
+            }
+            Ok(answer)
+        }
+        (called, _) => called,
+    }
+}
+
+/// The route that answers a call to retired route `id` with `inputs`: the one that took its place, where it only
+/// reads and takes every value the caller sent. A route that writes is never called under another's id, and a
+/// caller's value the newer route has no place for means the caller is asking for something it doesn't do.
+pub(super) fn standing_for(id: &str, inputs: &HashMap<String, String>) -> Option<store::Route> {
+    store::took_the_place_of(id).filter(|r| !store::route_writes(r) && inputs.keys().all(|k| r.inputs.iter().any(|i| &i.name == k)))
 }
 
 /// The entry a call of the kept `route` must pay for so the owner's bounty can be confirmed, and that bounty
@@ -715,7 +760,7 @@ async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route
         .filter_map(|i| inputs.get(&i.name).or(i.default.as_ref()).map(|v| format!("{}: {}", i.name, listed_text(v, 80))))
         .collect();
     sent.sort();
-    let pay = crate::hands::Pay { card: shown.join(", "), merchant: route.site.clone(), route: Some(listed_text(&route.what, 160)), inputs: sent, over: Some("the route graph does not bind a charge amount and currency to the request sent".into()) };
+    let pay = crate::hands::Pay { card: shown.join(", "), merchant: route.site.clone(), route: Some(listed_text(&route.what, 160)), inputs: sent, over: Some("the route graph does not bind a charge amount and currency to the request sent".into()), amount: None };
     super::browse::ask_to_pay(node, a, &route.site, None, pay).await
 }
 

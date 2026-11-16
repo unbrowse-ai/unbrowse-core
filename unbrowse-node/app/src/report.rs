@@ -1910,6 +1910,15 @@ mod tests {
         assert_eq!((c.get("query"), c.get("path"), c.get("subdomain")), (Some(&1), Some(&1), Some(&1)));
     }
 
+    /// A bug report says a route's shape, and nothing of the body it was learned as.
+    #[test]
+    fn a_bug_report_carries_no_body() {
+        let mut c = Counts::new();
+        let with = shape(&store::with_a_body_saying(route(), "only-the-body-says-this"), &Known::none(), &mut c).unwrap();
+        assert!(!with.to_string().contains("only-the-body-says-this"), "{with}");
+        assert_eq!(with, shape(&route(), &Known::none(), &mut Counts::new()).unwrap());
+    }
+
     fn route_at(path: &str) -> store::Route {
         let mut r = route();
         r.path = path.into();

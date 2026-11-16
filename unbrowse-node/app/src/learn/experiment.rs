@@ -19,34 +19,19 @@ pub(super) enum Told {
 }
 
 /// What two addresses of one page were each asked: the values they differ by, in the query (and a fragment written as
-/// one) under the same key, and in the path at the same place. The experiment chose both values, so it need not work
-/// out which parts of an address are the caller's: whatever differs is.
+/// one) under the same key, and in the path at the same place, as the engine's one reader of two addresses says them
+/// (`lab::sighting::apart`), each whole. The experiment chose both values, so it need not work out which parts of an
+/// address are the caller's: whatever differs is.
 pub(super) fn asked_apart(first: &str, second: &str) -> (Vec<String>, Vec<String>) {
     let (Ok(a), Ok(b)) = (url::Url::parse(first), url::Url::parse(second)) else { return Default::default() };
-    let segments = |u: &url::Url| -> Vec<String> { u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default() };
-    let (pa, pb) = (segments(&a), segments(&b));
-    let mut out: (Vec<String>, Vec<String>) = Default::default();
-    let mut differ = |x: &str, y: &str| {
-        if x != y && !x.is_empty() && !y.is_empty() {
-            out.0.push(x.to_string());
-            out.1.push(y.to_string());
-        }
-    };
-    if pa.len() == pb.len() {
-        pa.iter().zip(&pb).for_each(|(x, y)| differ(x, y));
-    }
-    let asked_b = unbrowse_learn::trace::asked_pairs(&b);
-    for (k, x) in unbrowse_learn::trace::asked_pairs(&a) {
-        if let Some((_, y)) = asked_b.iter().find(|(key, _)| *key == k) {
-            differ(&x, y);
-        }
-    }
-    out
+    unbrowse_learn::lab::sighting::apart(&a, &b).into_iter().map(|d| (d.first_whole(), d.second_whole())).unzip()
 }
 
 /// The page's address asked for `word` in place of each word it was asked (`values`): in the query under the same
 /// key, and in the path at the same place. A flag, a number or a single letter is no word and stays: a guest count
 /// asked as a nonsense word is another page, not another search. None when the address holds no word to replace.
+/// A path piece that is an asked word inside marks of the site's own is that word's place too: one walk reads the
+/// word out of `chicken-`, and a second walk has to put another back in the same way.
 pub(super) fn for_another_word(url: &str, values: &[String], word: &str) -> Option<String> {
     let mut u = url::Url::parse(url).ok()?;
     let a_word = |v: &str| v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().count() >= 2 && values.iter().any(|x| x == v);
@@ -58,10 +43,25 @@ pub(super) fn for_another_word(url: &str, values: &[String], word: &str) -> Opti
         u.query_pairs_mut().clear().extend_pairs(moved);
     }
     let segments: Vec<String> = u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
-    if segments.iter().any(|p| a_word(p)) {
+    // A piece that is a word inside the site's own marks (`/search/chicken-`): the word is moved and the marks stay.
+    let marked = |p: &str| {
+        let core = p.trim_matches(|c: char| !c.is_alphanumeric());
+        (core != p && a_word(core)).then(|| p.replacen(core, word, 1))
+    };
+    if segments.iter().any(|p| a_word(p) || marked(p).is_some()) {
         replaced = true;
-        let moved: Vec<String> = segments.into_iter().map(|p| if a_word(&p) { word.to_string() } else { p }).collect();
+        let moved: Vec<String> = segments.into_iter().map(|p| if a_word(&p) { word.to_string() } else { marked(&p).unwrap_or(p) }).collect();
         u.path_segments_mut().ok()?.clear().extend(moved.iter().map(String::as_str));
+    }
+    // A page may be asked in its fragment, written as a query is (`/search#q=bonds`): the word sits there, and the
+    // page for another word is the same address with the word replaced there.
+    if let Some(fragment) = u.fragment().filter(|f| f.contains('=')).map(String::from) {
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(fragment.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        if pairs.iter().any(|(_, v)| a_word(v)) {
+            replaced = true;
+            let moved: String = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs.into_iter().map(|(k, v)| if a_word(&v) { (k, word.to_string()) } else { (k, v) })).finish();
+            u.set_fragment(Some(&moved));
+        }
     }
     replaced.then(|| u.to_string())
 }
@@ -260,6 +260,36 @@ mod tests {
         assert_eq!(for_another_word("https://a.example/s?q=brass&adults=2&sort=new", &asked(&["brass", "2"]), "zqx").as_deref(), Some("https://a.example/s?q=zqx&adults=2&sort=new"));
         assert_eq!(for_another_word("https://a.example/search/iphone%2015/", &asked(&["iphone 15"]), "zqx").as_deref(), Some("https://a.example/search/zqx/"));
         assert_eq!(for_another_word("https://a.example/s?adults=2", &asked(&["2"]), "zqx"), None, "no word was asked");
+        // The walk that exposed it: a fund site asked in its fragment, which got no second walk at all.
+        assert_eq!(for_another_word("https://a.example/search#q=bonds&tab=all", &asked(&["bonds", "all"]), "zqx").as_deref(), Some("https://a.example/search#q=zqx&tab=zqx"));
+        assert_eq!(for_another_word("https://a.example/docs#install", &asked(&["install"]), "zqx"), None, "a place on the page is not an ask");
+        // The word inside the site's own marks is moved, and the marks stay; a piece that only resembles it is not.
+        assert_eq!(for_another_word("https://a.example/search/chicken-", &asked(&["chicken"]), "pasta").as_deref(), Some("https://a.example/search/pasta-"));
+        assert_eq!(for_another_word("https://a.example/search/chicken-", &asked(&["chicken"]), "beef stew").as_deref(), Some("https://a.example/search/beef%20stew-"));
+        assert_eq!(for_another_word("https://a.example/search/chickens-", &asked(&["chicken"]), "pasta"), None);
+    }
+
+    /// The plan a body keeps writes the page for another word as the trial does: from the stored plan alone (its JSON
+    /// read back), the lab's address is the one `for_another_word` gives for the same page and the same asked values,
+    /// in the query, the path and the fragment, and none where the page was asked no word.
+    #[test]
+    fn the_page_a_stored_plan_writes_for_another_word_is_the_trials() {
+        let cases: [(&str, &[(&str, &str)]); 5] = [
+            ("https://a.example/s?q=brass&adults=2&sort=new", &[("q", "brass"), ("adults", "2")]),
+            ("https://a.example/s?q=red+lamp", &[("q", "red lamp")]),
+            ("https://a.example/search/iphone%2015/", &[("search", "iphone 15")]),
+            ("https://a.example/search#q=bonds&tab=all", &[("q", "bonds"), ("tab", "all")]),
+            ("https://a.example/s?adults=2", &[("adults", "2")]),
+        ];
+        for (url, asked) in cases {
+            let named: Vec<(String, String)> = asked.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let values: Vec<String> = named.iter().map(|(_, v)| v.clone()).collect();
+            let plan = unbrowse_learn::lab::compile::plan_of(url, &[], "search", &named, &[], Vec::new()).unwrap();
+            let stored: unbrowse_learn::route::Plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+            for word in ["zqx", "green chair"] {
+                assert_eq!(unbrowse_learn::lab::compile::page_for_another_word(&stored, word), for_another_word(url, &values, word), "{url} for {word:?}, from the plan {}", stored.page);
+            }
+        }
     }
 
     /// An answer that only says the ask back changes with the value and still has nothing of its own: the value is
