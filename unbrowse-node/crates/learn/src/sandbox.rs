@@ -1990,8 +1990,12 @@ enum Layers {
 /// platform has none, `Unknown` where the probe could not tell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mach {
+    // Built only by the macOS probe (`probe_mach`); elsewhere only `Absent` is.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Denied,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Allowed,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Unknown,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     Absent,
