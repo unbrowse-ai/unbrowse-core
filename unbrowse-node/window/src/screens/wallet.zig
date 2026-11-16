@@ -82,7 +82,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         card(c);
         // The balance counts to its new figure when funds arrive or go.
         const balance = ui.motion.number(c, "balance", @floatCast(num(m.balance)), look.change);
-        look.stat(c, if (test_mode) "Balance (test mode)" else "Balance", dollars(c, c.print("{d:.2}", .{balance})), "", c.print("{s} available to spend now", .{dollars(c, m.available_to_spend)}), true);
+        look.stat(c, "Balance", dollars(c, c.print("{d:.2}", .{balance})), "", c.print("{s} available to spend now", .{dollars(c, m.available_to_spend)}), true);
         c.end();
     }
     if (a.money_arrived > 0 and a.now - a.money_arrived_at < 60) look.status(c, .ok, c.print("Your balance rose by ${s}.", .{fmt.usdcd(fa, a.money_arrived, 2)}));
@@ -405,18 +405,21 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
         copyButton(a, c, "Copy", me, "Copied the node's address");
     }
     look.rule(c);
-    {
-        const owner = if (a.store.get(.link_status)) |l| l.owner orelse "" else "";
-        const it = look.item(c, "owner-wallet", "Linked wallet", if (owner.len > 0) "Withdrawals from the deposit go here" else "None, and none is needed: your node uses its own wallet");
+    // The linked wallet in one row: what it is, or that none is needed, with the one thing to do about it on the right.
+    if (a.store.get(.link_status)) |l| {
+        const owner = l.owner orelse "";
+        const it = look.item(c, "owner-wallet", "Linked wallet", if (owner.len > 0) "Withdrawals from the deposit go here" else if (l.waiting) "" else none_linked);
         defer it.end();
-        if (owner.len > 0) look.mono(c, owner, null);
-        it.right();
-        copyButton(a, c, "Copy", owner, "Copied the linked wallet's address");
-        if (owner.len > 0) {
-            if (look.ghost(c, "Unlink", .{ .disabled = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+        if (owner.len > 0) look.mono(c, owner, null) else {
+            if (l.waiting) look.status(c, .running, waiting_said);
+            if (l.@"error") |e| look.failText(c, e);
         }
+        it.right();
+        if (owner.len > 0) {
+            copyButton(a, c, "Copy", owner, "Copied the linked wallet's address");
+            if (look.ghost(c, "Unlink", .{ .disabled = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+        } else linkButton(a, c, l.waiting);
     }
-    signIn(a, c);
     if (settlement.len > 0) {
         look.rule(c);
         const it = look.item(c, "settlement", "Settlement contract", "");
@@ -426,29 +429,32 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
     }
 }
 
-/// Linking a wallet, which is optional: the node is on the network with its own wallet (spec §86). A button that opens
-/// the website's sign-in in the owner's browser (`link_start`), and, while the node waits for it, that it is waiting,
-/// with a way to start again. Why the last one failed shows under it. The node says when the link lands (its
-/// `identity` event), and the window reads `link_status` again then. Nothing once a wallet is linked.
+const none_linked = "None, and none is needed: your node uses its own wallet";
+const waiting_said = "Waiting for you to finish in your browser…";
+
+/// Linking a wallet, which is optional: the node is on the network with its own wallet (spec §86). One row: not linked,
+/// or waiting on the website's sign-in in the owner's browser (`link_start`), with the button that starts it or starts
+/// it again; why the last one failed under it. The node says when the link lands (its `identity` event), and the window
+/// reads `link_status` again then. Nothing once a wallet is linked.
 pub fn signIn(a: *App, c: *ui.Context) void {
     const l = a.store.get(.link_status) orelse return;
     if (l.owner != null) return;
     ui.key(c, "sign-in");
-    const b = look.pad(c);
-    defer b.end();
-    if (l.waiting) {
-        look.body(c, "Waiting for you to finish in your browser…");
-        look.small(c, "Sign in with email or Google on the page that opened. Closed it? Start again.");
-    } else {
-        look.body(c, "Your node is on the network with its own wallet already. Linking yours, with email or Google, is optional: withdrawals from the deposit then go to it.");
+    const col = ui.div(c).column().wFull().gap(8);
+    defer col.end();
+    {
+        const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+        defer r.end();
+        if (l.waiting) look.status(c, .running, waiting_said) else look.label(c, "Not linked");
+        ui.spacer(c);
+        linkButton(a, c, l.waiting);
     }
     if (l.@"error") |e| look.failText(c, e);
-    const r = ui.div(c).row().gap(8);
-    defer r.end();
-    const busy = a.store.isBusy("link_start");
-    if (l.waiting) {
-        if (look.secondary(c, "Start again", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
-    } else if (look.secondary(c, "Link a wallet", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
+}
+
+/// Link a wallet, or Start again while the browser's sign-in is open: both open it anew.
+fn linkButton(a: *App, c: *ui.Context, waiting: bool) void {
+    if (look.secondary(c, if (waiting) "Start again" else "Link a wallet", .{ .loading = a.store.isBusy("link_start") })) a.store.act(.generic, "link_start", "link_start", "{}");
 }
 
 /// A copy button labelled `label` for `value`, when there is one: it goes to the clipboard and a toast says so.
@@ -460,15 +466,21 @@ pub fn copyButton(a: *App, c: *ui.Context, label: []const u8, value: []const u8,
     }
 }
 
-/// The node's address, shortened, with its Copy button: for the sidebar, so it is a click away from any screen.
+/// The node's address, shortened, for the sidebar: a click away from any screen. The address is its own Copy button,
+/// so the sidebar's narrow card never cuts a label short.
 pub fn shortAddress(a: *App, c: *ui.Context) void {
     const me = if (a.store.get(.identity)) |i| i.address else "";
     if (me.len == 0) return;
     ui.key(c, "sidebar-address");
-    const r = ui.div(c).row().gap(4).itemsCenter();
-    defer r.end();
+    const b = ui.div(c).row().px(4).py(1).offset(-4, 0).gap(6).itemsCenter().rounded(5).control().hover(c.theme.surface_hover);
+    defer b.end();
     look.mono(c, fmt.short(c.alloc(), me), null);
-    copyButton(a, c, "Copy address", me, "Copied the node's address");
+    if (b.hovered()) ui.text(c, "Copy", .{ .size = 11.5, .weight = .medium, .color = look.x(c).text3 });
+    if (b.clicked()) {
+        c.clipboard.write(c.clipboard.ctx, me);
+        a.toaster.push(.{ .status = .success, .title = "Copied the node's address", .duration = 2 });
+        a.cheer();
+    }
 }
 
 /// The node's recovery phrase: 12 seed words for a node made from them, which open its wallet in any wallet app, or 24
