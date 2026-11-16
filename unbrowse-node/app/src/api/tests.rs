@@ -2323,3 +2323,29 @@ fn a_routes_records_are_read_on_its_answer_whole_not_on_the_replys_view() {
     assert_eq!(crate::run::records_where_seen(&stored, &json!({ "query": "qzxv", "results": [] })), Some(Some(0)), "an empty list there is the site finding nothing");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A page that is its own data (its address answers with JSON, and the route's call is that address) answers with
+/// itself, whatever its address's words name: a dashboard's data lists leases and transactions and never says
+/// "dashboard". Held to a subject read from its own address, the right answer read as "other things" and the page was
+/// walked, learning nothing (a live data address, and its relearn). A page about one thing answered by another call's
+/// list of other things is still not its answer.
+#[test]
+fn a_page_that_is_its_own_data_answers_with_itself() {
+    let graph = |url: &str| serde_json::from_value(json!({ "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }], "provisional": false })).unwrap();
+    let page = "https://console.example/v1/dashboard-data";
+    let route = store::Route::from_graph("r".into(), "get dashboard stats".into(), page.into(), graph(page)).unwrap();
+    let subject = crate::learn::subject_of(page, "get dashboard stats");
+    let none = HashMap::new();
+    let data = json!({ "ok": true, "data": { "latestTransactions": [{ "hash": "A1F0", "fee": 12 }, { "hash": "B7C2", "fee": 9 }, { "hash": "C3D9", "fee": 4 }], "now": { "activeLeaseCount": 811 } } });
+    let ask = Asked { url: page, goal: "get dashboard stats", subject: &subject, reworded: false, sibling: false, given: &none };
+    assert!(!subject.is_empty(), "the address names something: {subject:?}");
+    assert_eq!(unanswered(&data, &route, &ask), None, "the page's own data");
+    let templated = store::Route::from_graph("t".into(), "downloads".into(), page.into(), graph("https://api.example/downloads/range/{path[2]}/{path[3]}")).unwrap();
+    assert!(calls_the_page_itself(&templated, "https://api.example/downloads/range/2026-09-01:2026-09-30/mongodb"));
+    assert!(!calls_the_page_itself(&templated, "https://api.example/downloads/point/last-week/mongodb"));
+    let coin = "https://coins.example/coins/bitcoin";
+    let other = store::Route::from_graph("o".into(), "price".into(), coin.into(), graph("https://coins.example/api/rankings")).unwrap();
+    let subject = crate::learn::subject_of(coin, "get the price");
+    let ranking = json!({ "ok": true, "data": [{ "name": "ether" }, { "name": "dogecoin" }, { "name": "solana" }] });
+    assert!(unanswered(&ranking, &other, &Asked { url: coin, goal: "get the price", subject: &subject, reworded: false, sibling: false, given: &none }).is_some(), "another call's list of other things");
+}

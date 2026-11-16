@@ -540,6 +540,19 @@ pub(super) fn found_nothing_of_the_goal(
     asks(&route.graph, &walked).is_some_and(|own| holds_goal(&own, goal))
 }
 
+/// Whether `route`'s call is the page `url` itself: the same host and the same path, piece by piece, a piece the route
+/// fills from its caller standing for any. Such a page answers with data, and that data is the page.
+pub(super) fn calls_the_page_itself(route: &store::Route, url: &str) -> bool {
+    let (Some(step), Ok(page)) = (route.graph.steps.last(), url::Url::parse(url)) else { return false };
+    let address = step.url.split('?').next().unwrap_or_default();
+    let Some((host, path)) = address.split_once("://").and_then(|(_, rest)| rest.split_once('/').map(|(h, p)| (h.to_string(), p.to_string()))) else { return false };
+    let pieces: Vec<&str> = page.path_segments().map(|s| s.filter(|p| !p.is_empty()).collect()).unwrap_or_default();
+    let theirs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    page.host_str().is_some_and(|h| h.eq_ignore_ascii_case(&host))
+        && pieces.len() == theirs.len()
+        && pieces.iter().zip(&theirs).all(|(a, b)| b.contains('{') || a.eq_ignore_ascii_case(b))
+}
+
 /// What `unanswered` says of an answer without what the goal asks for.
 pub(super) const LACKS_THE_GOAL: &str = "its answer doesn't hold what this goal asks for";
 
@@ -559,8 +572,9 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
         return Some(json!(LACKS_THE_GOAL));
     }
     // A page for one thing answered with a list of others (a ranking that holds this coin on one page and not on the
-    // next) is not this page's answer.
-    if ok && !ask.subject.is_empty() && records(data) && !learn::data_names(data, ask.subject) {
+    // next) is not this page's answer. A page that is its own data is not a page for one thing: its address is the
+    // call's (`calls_the_page_itself`), and its answer is the page whatever its address's words name.
+    if ok && !ask.subject.is_empty() && records(data) && !learn::data_names(data, ask.subject) && !calls_the_page_itself(route, ask.url) {
         return Some(json!("its answer lists other things, never this page's"));
     }
     // An answer that says what the walk was asked and nothing of what this call asked answers the walk, whatever the
