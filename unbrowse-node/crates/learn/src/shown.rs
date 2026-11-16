@@ -118,8 +118,30 @@ impl Shown {
         e.json_body().is_some_and(|answer| self.says_of(&answer))
     }
 
+    /// Whether `e`'s answer says what a page that lists records showed: [`RECORDS`] of the things it showed or more,
+    /// besides the values the page was asked (`asked`) and their words, as the records the page lists do. A record
+    /// about the page's subject names it, as the page's address does, and may share its one line of summary; neither
+    /// is the page's listing.
+    pub fn says_besides(&self, e: &Exchange, asked: &[String]) -> bool {
+        let asked: Vec<String> = asked.iter().map(|a| squash(a)).collect();
+        let words: Vec<String> = asked.iter().flat_map(|a| a.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>()).collect();
+        let found = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let Some(answer) = e.json_body() else { return false };
+        self.says_where(&answer, &|t: &str| {
+            if !asked.iter().any(|a| a == t) && !words.iter().any(|w| w == t) {
+                found.borrow_mut().insert(t.replace(',', ""));
+            }
+            found.borrow().len() >= RECORDS
+        })
+    }
+
     /// [`Shown::says`], of an answer in hand: whether one of its values is one the page showed.
     pub fn says_of(&self, answer: &Value) -> bool {
+        self.says_where(answer, &|_| true)
+    }
+
+    /// [`Shown::says_of`], of the values `counts` keeps.
+    fn says_where(&self, answer: &Value, counts: &dyn Fn(&str) -> bool) -> bool {
         let mut values = Vec::new();
         said(answer, &mut values);
         values.into_iter().take(MOST_VALUES).any(|v| {
@@ -130,7 +152,7 @@ impl Shown {
             let t = match &v {
                 Said::Figure(t) | Said::Text(t) => t,
             };
-            telling && !self.names.contains(t) && whole_in(&self.text, t)
+            telling && !self.names.contains(t) && whole_in(&self.text, t) && counts(t)
         })
     }
 }

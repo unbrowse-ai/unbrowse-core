@@ -49,6 +49,13 @@ pub struct Row {
     /// stood after `called` agreed.
     #[serde(default)]
     pub unknown: Option<String>,
+    /// The row is about the first ask alone, as a fresh node serves it: the route one walk of the page keeps must be a
+    /// call of the page's own site, with no second sighting to set it right.
+    #[serde(default)]
+    pub first: bool,
+    /// What a `first` row asks for: `search items` otherwise.
+    #[serde(default)]
+    pub goal: Option<String>,
 }
 
 impl Row {
@@ -419,7 +426,9 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
         // The page lists its records in its own document, and its script asks another host about the asked value:
         // that host's answer is a record about the subject, naming the goal's words only in its keys (`items_url`,
         // an address template). The page is the answer; the other host's call did not make what the page showed.
-        "foreign-subject" => {
+        // The same, where the other host's record names the value back as a field of its own, as a record about a
+        // subject does.
+        "foreign-subject" | "foreign-named" => {
             let q = asked.get("q").cloned().unwrap_or_default();
             // Other things for another value, as a search finds: not the same names with the value swapped.
             let kinds: [&str; 6] = match q.chars().next() {
@@ -428,14 +437,24 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
                 _ => ["enamel stovetop model", "brushed steel classic", "glass electric with light", "copper camping edition", "matte black gooseneck", "cast iron heritage"],
             };
             let said = ["one", "two", "three", "four", "five", "six"];
-            let listed: String = kinds.iter().zip(said).enumerate().map(|(n, (k, s))| format!("<li>{q} {s} {k} {}</li>", 10 + n)).collect();
+            // A listing whose lines name the value (a search's), or, for `foreign-named`, lines that don't (a release
+            // history: a version and a day), with the value named around them, in the heading, the summary and how to
+            // get it.
+            let listed: String = if id == "foreign-named" {
+                (0..6).map(|n| format!("<li>version 3.{n}.0, released on day {} of the month</li>", 10 + n)).collect::<String>() + &format!("<p>Get {q} with the shop's own installer: install {q}</p>")
+            } else {
+                kinds.iter().zip(said).enumerate().map(|(n, (k, s))| format!("<li>{q} {s} {k} {}</li>", 10 + n)).collect()
+            };
             Html(format!(
                 "<!doctype html><html><head><meta charset=\"utf-8\"><title>Search items</title></head><body><nav><a href=\"/\">Home</a> <a href=\"/about\">About this shop</a></nav>\
                  <h1>Items for {q}</h1><form action=\"\" method=\"get\"><input type=\"search\" name=\"q\" id=\"q\"><button>Search</button></form><ul id=\"results\">{listed}</ul>\
-                 <p><a href=\"http://localhost:{port}/code/{q}\">The code for {q}, elsewhere</a></p>\
-                 <script>fetch('http://localhost:' + location.port + '/api/foreign-subject/about?name=' + encodeURIComponent({qj})).then(function (r) {{ return r.json(); }}).then(function (d) {{ window.about = d; }});</script></body></html>",
+                 <p><a href=\"http://localhost:{port}/code/{q}\">The code for {q}, elsewhere</a></p>{summary}\
+                 <script>fetch('http://localhost:' + location.port + '/api/{id}/about?name=' + encodeURIComponent({qj})).then(function (r) {{ return r.json(); }}).then(function (d) {{ window.about = d; }});</script></body></html>",
                 port = headers.get("host").and_then(|h| h.to_str().ok()).and_then(|h| h.rsplit(':').next()).unwrap_or_default(),
                 qj = serde_json::to_string(&q).unwrap_or_default(),
+                id = id,
+                // The subject's one line of summary, which the other host's record carries too.
+                summary = if id == "foreign-named" { "<p>Things for the kitchen, made to last a lifetime.</p><h2>Release history</h2>".to_string() } else { String::new() },
             ))
             .into_response()
         }
@@ -559,9 +578,17 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
     let mut site = db.lock().expect("the site's state");
     match id.as_str() {
         "plain" | "frame" | "worker" | "unknown-elsewhere" => Json(results(&id, &q)).into_response(),
-        "first-unknown-api" if nothing_for(&q) => Json(json!({ "request": { "client_request_parameters": { "client_url": get("page_url"), "user_query": q } },
-            "caching": { "search": { "name": "PX-1x7o:XX-T:sr-Q:9ad9ba12+CS:some", "acceptable_names": ["PX-1x7o:XX-T:std-Q:9ad9ba12+CS:some"], "statsd_bucket": "search.cache.metadata.search_results", "utilization": { "hit": true } } } }))
-        .into_response(),
+        // As the live API answers: its account of the request (the caller's own user agent said back with a mark, a
+        // note in brackets for who asked), its cache's bookkeeping, and the records place, empty, beside counts of
+        // nothing and a note in brackets where the routing would be.
+        "first-unknown-api" if nothing_for(&q) => {
+            let agent = head(&headers, "user-agent").unwrap_or_default();
+            Json(json!({ "session_context": { "username": "(guest user)", "client_characterization": { "client_useragent": format!("{agent}:sua"), "client_ip": "203.0.113.7:sra" } },
+                "request": { "client_request_parameters": { "client_url": get("page_url"), "user_query": q } },
+                "caching": { "search": { "name": "PX-1x7o:XX-T:sr-Q:9ad9ba12+CS:some", "acceptable_names": ["PX-1x7o:XX-T:std-Q:9ad9ba12+CS:some"], "statsd_bucket": "search.cache.metadata.search_results", "utilization": { "hit": true } } },
+                "response": { "header": { "succeeded": true, "query_time": 328, "forensics": { "routing": { "index_addressed": "(cannot determine without hits)" } } }, "body": { "hits": { "total": 0, "returned": 0, "hits": [] } }, "hit_schema": [] } }))
+            .into_response()
+        }
         "first-unknown-api" => Json(results(&id, &q)).into_response(),
         "lies" => Json(results(&id, "kettle")).into_response(),
         "html-token" => {
@@ -687,6 +714,15 @@ async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Qu
             (
                 [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
                 Json(json!({ "id": 41, "full_name": format!("acme/{name}"), "items_url": format!("{at}/{name}/items{{/id}}"), "results_url": format!("{at}/{name}/results{{/id}}"), "search_url": format!("{at}/{name}/search{{?q}}"), "watchers_count": 5100, "default_branch": "main" })),
+            )
+                .into_response()
+        }
+        ("foreign-named", "about") => {
+            let name = asked.get("name").cloned().unwrap_or_default();
+            let at = "http://localhost/api/foreign-named";
+            (
+                [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
+                Json(json!({ "id": 41, "name": name, "full_name": format!("acme/{name}"), "description": "Things for the kitchen, made to last a lifetime.", "topics": ["kitchen", "home"], "releases_url": format!("{at}/{name}/releases{{/id}}"), "items_url": format!("{at}/{name}/items{{/id}}"), "watchers_count": 5100, "default_branch": "main" })),
             )
                 .into_response()
         }
@@ -1026,6 +1062,17 @@ pub fn run_row(base: &str, row: &Row) -> Result<(), String> {
             Ok((route, _)) => Err(format!("the node kept a route ({} {}) for a page only a person passes", route.method, route.path)),
         };
     }
+    if row.first {
+        let walks = learn::Walks::default();
+        let mut settings = store::load_settings();
+        settings.headless_only = true;
+        store::save_settings(&settings)?;
+        a_rows_browser();
+        let page = format!("{base}{}?q={}", row.page, row.walked());
+        let (route, _, _) = learn::learn_goal_walked(&walks, &page, row.goal.as_deref().unwrap_or("search items"), "You", &|_| {}, None).map_err(|e| format!("not learned: {e}"))?;
+        let own = url::Url::parse(&page).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of)).unwrap_or_default();
+        return if unbrowse_learn::identity::site_of(&route.site) == own { Ok(()) } else { Err(format!("the first ask kept {} {}{}, a call to another site, over the page's own", route.method, route.site, route.path)) };
+    }
     if nothing_for(row.walked()) {
         // A value the site holds nothing for, asked first on a fresh node: the learn keeps no route, and says the site
         // has nothing for it.
@@ -1260,7 +1307,7 @@ mod tests {
     fn a_row_whose_page_lies_fails_the_matrix() {
         store::scratch_home("matrix-lies");
         let base = site();
-        let lies = Row { id: "lies".into(), family: "sources".into(), page: "/p/lies".into(), ceiling: 0, person: false, walked: None, called: None, third: None, unknown: None };
+        let lies = Row { id: "lies".into(), family: "sources".into(), page: "/p/lies".into(), ceiling: 0, person: false, walked: None, called: None, third: None, unknown: None, first: false, goal: None };
         let ran = learn_then_call(&base, &lies, WALKED, CALLED).unwrap_or_else(|e| panic!("the lying page is still learned and called: {e}"));
         assert!(ran.ok, "the lying page's call answers: {ran:?}");
         let verdict = ran.passes(&lies, CALLED);
@@ -1368,10 +1415,9 @@ mod one_row {
             eprintln!("== row {} (by example {}, second look {second_look})", r.id, learn::learns_by_example());
             let sent_before = lines_in(&sent_log);
             let mut cost = Cost::default();
-            // A row a person passes, and a row whose first walk is of a value the site has nothing for, are judged by
-            // what the learn keeps (`run_row`): no route, said as such. Their learn ends without a route by design, so
-            // the learn-then-call arms read it as not learned.
-            let mut line = if r.person || nothing_for(r.walked()) {
+            // A row only a person passes, or one walked with a value the site holds nothing for, is judged by what
+            // the learn keeps (`run_row`): no route.
+            let mut line = if r.person || r.first || nothing_for(r.walked()) {
                 json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": match run_row(&base, &r) { Ok(()) => "pass".to_string(), Err(why) => format!("fail: {why}") } })
             } else if arm_b {
                 store::scratch_home(&format!("matrix-{}", r.id));

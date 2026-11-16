@@ -687,6 +687,13 @@ fn a_first_call_behind_the_reply_that_didnt_answer_keeps_the_route_from_serving_
     assert!(wrong.why.contains("first call didn't answer on its own") && wrong.why.contains("403"), "{}", wrong.why);
     assert!(judged.wrong_for("https://shop.example/").is_none(), "another page is not judged by it");
     assert_eq!(super::goal::BY_THE_WALK, "the browser, for this value", "said as a confirming browse's reply says it");
+    // The walk's answer stands in for the call of a route that writes nothing, whatever the goal's words: the run that
+    // exposed it asked for "stories on the front page", no read word in it, and its reply waited for the call.
+    let mut front = route("front", "news.example", "stories on the front page", &[]);
+    assert!(!unbrowse_learn::goal::only_reads(&front.what), "the goal names no read word");
+    assert!(goal::takes_the_walks_answer(&front), "its call writes nothing");
+    front.write = true;
+    assert!(!goal::takes_the_walks_answer(&front), "a call that writes is made");
     let _ = std::fs::remove_dir_all(&home);
 }
 
