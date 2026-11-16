@@ -1723,6 +1723,40 @@ mod tests {
         Context { source: "agent", version: "1.4.2", install_id: ID, known, last, now: 1_000_000 }
     }
 
+    /// B7: a report built on a machine holding `unbrowse connect`'s backup (`<home>/migration/`, which keeps the old
+    /// hosted entries' keys) carries none of it: a report is made of what the agent said and a route's shape, never a
+    /// file, and a key an agent pastes into it is scrubbed. Neither the report's nor telemetry's fields can carry a
+    /// path or a file.
+    #[test]
+    fn a_report_built_beside_a_connect_backup_holds_no_ub_live_key() {
+        let home = store::scratch_home("report-migration");
+        let key = "ub_live_0123456789abcdef0123456789abcdefa1f3";
+        let backup = home.join("migration").join("2026-11-16T09-12-03Z");
+        std::fs::create_dir_all(&backup).unwrap();
+        let entries = json!({ "replaced": [{ "name": "unbrowse", "raw": { "type": "http", "url": "https://unbrowse.ai/mcp", "headers": { "Authorization": format!("Bearer {key}") } } }] });
+        std::fs::write(backup.join("entries.json"), entries.to_string()).unwrap();
+        store::save_route(&route()).unwrap();
+        let known = Known::of(&[]);
+        let asked = Asked {
+            kind: "failed".into(),
+            summary: format!("connect stopped; its backup is {}", backup.join("entries.json").display()),
+            expected: "the old entry put back".into(),
+            got: format!("Authorization: Bearer {key}"),
+            error: format!("401 for {key}"),
+            route_id: "r1".into(),
+            tool: "do".into(),
+            ..Asked::default()
+        };
+        let (r, _) = build(&asked, &cx(&known, None));
+        assert_eq!(check(&r), Ok(()));
+        let sent = r.to_string();
+        assert!(!sent.contains("ub_live") && !sent.contains("0123456789abcdefa1f3"), "{sent}");
+        for field in FIELDS.iter().chain(crate::telemetry::FIELDS) {
+            assert!(!["file", "path", "attachment", "log", "migration"].iter().any(|w| field.contains(w)), "{field}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn an_agents_report_is_scrubbed_before_it_leaves() {
         let home = store::scratch_home("report-scrub");
