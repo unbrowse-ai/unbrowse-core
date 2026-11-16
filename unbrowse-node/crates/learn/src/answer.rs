@@ -452,6 +452,10 @@ pub fn lists_nothing_walked(data: &Value, asked: &[&str], beside: Option<&Value>
     lists_nothing_json(data, asked) || walked.is_some_and(|w| holds_nothing_of_its_own(data, asked, w))
 }
 
+/// How many values of its own an object outside the request's account holds to be one record
+/// ([`holds_nothing_of_its_own`]): more than the one or two notes a server leaves beside its account of a request.
+const RECORD_FIELDS: usize = 3;
+
 /// Whether JSON holds a list and no list of records, says back what its request sent (`walked.sent`, or a value
 /// asked), and holds nothing of its own besides ([`lists_nothing_walked`]).
 fn holds_nothing_of_its_own(data: &Value, asked: &[&str], walked: &Walked) -> bool {
@@ -490,6 +494,40 @@ fn holds_nothing_of_its_own(data: &Value, asked: &[&str], walked: &Walked) -> bo
         _ => {}
     });
     if lists == 0 || records || !echoed {
+        return false;
+    }
+    // One record is an answer, list or none. An empty answer's bookkeeping, as its walk shows it, is the site's account
+    // of the request: each object of it says back something the request sent (the query, the page's address, the
+    // browser's own user agent), in it or below it, or holds a placeholder where a value would be (a parameter as
+    // received and as finalized, the client as characterized, the routing that found no index), and the server's notes
+    // beside it come one or two to an object (a cache's name and bucket, a query's time). A record says back nothing of
+    // the request: an object, no part of it the request's account, holding RECORD_FIELDS values of its own or more
+    // (texts and counts the request did not send, no link), as an item's own details are (an invite's inviter, its
+    // server, its channel, each with an id, a name, counts).
+    fn of_the_request(v: &Value, depth: usize, marks: &dyn Fn(&str) -> bool) -> bool {
+        match v {
+            _ if depth > 32 => false,
+            Value::String(s) => marks(s),
+            Value::Object(o) => o.values().any(|x| of_the_request(x, depth + 1, marks)),
+            Value::Array(items) => items.iter().any(|x| of_the_request(x, depth + 1, marks)),
+            _ => false,
+        }
+    }
+    fn a_record(v: &Value, depth: usize, own: &dyn Fn(&Value) -> bool, marks: &dyn Fn(&str) -> bool) -> bool {
+        match v {
+            _ if depth > 32 => false,
+            Value::Object(o) => (o.values().filter(|x| own(x)).count() >= RECORD_FIELDS && !of_the_request(v, depth, marks)) || o.values().any(|x| a_record(x, depth + 1, own, marks)),
+            Value::Array(items) => items.iter().any(|x| a_record(x, depth + 1, own, marks)),
+            _ => false,
+        }
+    }
+    let own_value = |x: &Value| match x {
+        Value::String(s) => !s.trim().is_empty() && !sent(s) && !crate::goal::link(s.trim()) && !placeholder(s),
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        _ => false,
+    };
+    let marks = |s: &str| sent(s) || placeholder(s);
+    if a_record(data, 0, &own_value, &marks) {
         return false;
     }
     let a_phrase = |t: &str| t.contains(' ') && t.chars().count() >= 4;
@@ -761,6 +799,43 @@ mod tests {
         assert!(!lists_nothing_walked(&titled, &asked, None, Some(&Walked::of(&sent, None))), "words of the site's own beside the empty place");
         let unasked = json!({ "names": ["PX-1x7o"], "bucket": "search.cache" });
         assert!(!lists_nothing_walked(&unasked, &asked, None, Some(&walked)), "a call that says nothing of the ask answers something else");
+    }
+
+    /// An answer that is one record, an object and no list of records, is an answer: an invite asked by its code says
+    /// the code back and holds its inviter, its server, its channel, each with an id, a name and counts of its own,
+    /// beside empty lists of the server's traits. Read as an empty answer's bookkeeping it was said `answered_empty`
+    /// (a live invite, read as nothing). The empty answer's bookkeeping stays nothing: a cache's name beside its bucket,
+    /// a query's time beside its flags, one or two values of their own to an object.
+    #[test]
+    fn an_answer_that_is_one_record_is_an_answer() {
+        let url = "https://chat.example/api/invites/Qx7Lm2Pa?with_counts=true";
+        let invite = json!({ "type": 0, "code": "Qx7Lm2Pa", "expires_at": null,
+            "inviter": { "id": "281937465019283746", "username": "harbour", "avatar": "9f8e7d6c5b4a39281706f5e4d3c2b1a0", "public_flags": 0 },
+            "guild": { "id": "1029384756102938475", "name": "Kilns", "icon": "0a1b2c3d4e5f60718293a4b5c6d7e8f9", "features": ["GUILD_ONBOARDING_EVER_ENABLED"], "verification_level": 1, "nsfw": false },
+            "channel": { "id": "1029384756102938476", "type": 0, "name": "welcome" },
+            "profile": { "id": "1029384756102938475", "name": "Kilns", "member_count": 4211, "online_count": 389, "traits": [], "features": [] },
+            "approximate_member_count": 4211, "approximate_presence_count": 389 });
+        let e = ex("GET", url, 200, &invite.to_string());
+        assert!(!lists_nothing_walked(&invite, &["Qx7Lm2Pa"], None, Some(&Walked::of(&e, None))), "one record, with values of its own");
+        // Its fields all sent back, or placeholders, or zero: no record of its own.
+        let bare = json!({ "code": "Qx7Lm2Pa", "guild": { "id": "Qx7Lm2Pa", "name": "(unknown)", "count": 0 }, "traits": [] });
+        assert!(lists_nothing_walked(&bare, &["Qx7Lm2Pa"], None, Some(&Walked::of(&ex("GET", url, 200, &bare.to_string()), None))), "nothing of its own");
+        // A search's empty envelope, as the live one is built: its account of the request holds many values of its own
+        // to an object (a session, the client characterized, the parameters as finalized), each object saying back
+        // what the request sent, in it or below it, or a placeholder. That is the request's account, never a record.
+        let call = "https://lib.example/services/search/page?user_query=qzxv&hits_per_page=100&page=1&uid=R:8f2a01c4be93d77e0a51-S:1c9e44b0a7d2f3e58b16-P:1-K:h-T:1794700000000";
+        let agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
+        let uid = "R:8f2a01c4be93d77e0a51-S:1c9e44b0a7d2f3e58b16-P:1-K:h-T:1794700000000";
+        let envelope = json!({ "uid": uid, "version": "beta", "elapsed_secs": 0.48,
+            "session_context": { "session_key": "anon1", "created": "2026-11-16T00:00:00Z", "username": "(guest user)", "authentication_method": "cookie",
+                "client_characterization": { "characterized_by": "via_forwarded_for_header_chain", "client_ip": "203.0.113.7:sra", "client_useragent": format!("{agent}:sua"), "client_id": "203.0.113.7:sra:cid" } },
+            "request": { "client_request_parameters": { "client": "lib_search_client_pilot_web", "user_query": "qzxv", "hits_per_page": 100, "page": 1, "uid": uid },
+                "backend_requests": { "search": { "finalized_parameters": { "client": "lib_search_client_pilot_web", "user_query": "(redacted)", "hits_per_page": 100, "page": 1, "uid": uid, "page_type": "search_results", "aggregations_size": 10, "service_backend": "fts_main", "scope": "metadata", "service": "search__fulltext__main_backend" } } } },
+            "response": { "header": { "succeeded": true, "query_time": 328, "forensics": { "routing": { "backend": "fts-main-clusterserving-metadata", "backend_server": "fts-main-node-7-14", "index_addressed": "(cannot determine without hits)" } } },
+                "body": { "hits": { "total": 0, "returned": 0, "hits": [] } }, "hit_schema": [] } });
+        let mut sent = ex("GET", call, 200, &envelope.to_string());
+        sent.request_headers = vec![("User-Agent".into(), agent.into())];
+        assert!(lists_nothing_walked(&envelope, &["qzxv"], None, Some(&Walked::of(&sent, None))), "the request's account lists nothing");
     }
 
     /// The walk that exposed it, as a first learn: a search page rendered on the server for a value it has nothing for
