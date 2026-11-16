@@ -4,7 +4,29 @@
   "chain_id": 5042002,
   "registry_from": 69700000,
   "epoch_blocks": 142789,
-  "deployment": null,
+  "deployment": {
+    "usdc": "0x3600000000000000000000000000000000000000",
+    "usdc_decimals": 6,
+    "unb": "0x74f0b3260c7b2685e8d2cc608bc4bf854fa0850e",
+    "pool": "0x2051e3138c2fc64884b4ad9a067a2f22f599c698",
+    "settlement": "0x69b30813853688af02dce788bf6ff7469c0b1567",
+    "dnssec": "0xd21a1ceaba8dd5041fa08d31b4944fd7395c4349",
+    "domains": "0xb7f3cf7cd73fc1391aaa4c92c429bc72d490fc7a",
+    "escrow_wait": 14,
+    "epoch_blocks": 142789,
+    "coins": {
+      "route_coins": "0x461326486cfc61c607f7f0b9a54a4e98093d6693",
+      "route_coin_implementation": "0xb574cd41d9cfe2c8d58eb507226a8c171ddb26b7",
+      "coin_stakes": "0xea740aa00fa533a47e017e4775b284ebf4d344d3",
+      "coin_fetch": "0x51445119ce8c3dbad0b6bc947239230f00a03454",
+      "coin_bounties": "0x84967224e2d90b1ff7a5df2d2521b9804e1c3d83",
+      "chain_id": 5042002,
+      "block": 72543263
+    },
+    "chain_id": 5042002,
+    "block": 72543263,
+    "code": "0x2f92d304ba84776296c2dc3258150db6f4dff426394bb54a2ed6ac37a23963fd"
+  },
   "existing": {
     "usdc": "0x3600000000000000000000000000000000000000",
     "unb": null,
