@@ -390,9 +390,11 @@ impl CdpClient {
                 // (e.g. Browserless) may send responses as Binary frames.
                 let msg = match msg {
                     Ok(Message::Text(text)) => text,
+                    // A frame that isn't UTF-8 is still handed on, its bad bytes replaced, never dropped unseen: a reader that
+                    // can't read it counts it as lost (a walk's `missed`), and one that can reads what survived.
                     Ok(Message::Binary(data)) => match String::from_utf8(data) {
                         Ok(text) => text,
-                        Err(_) => continue,
+                        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
                     },
                     Ok(Message::Close(frame)) => {
                         if std::env::var("AGENT_BROWSER_DEBUG").is_ok() {

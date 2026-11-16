@@ -29,7 +29,6 @@ This README is the node's entry point. The rest is in [`docs/`](../docs/README.m
 | [`crates/net/`](crates/net) | The peer network: a Kademlia table keyed by site, who may enter it, where each node sits in it |
 | [`crates/files/`](crates/files) | The format of every file the node writes: its version, and the steps that read an older one forward |
 | [`crates/detector/`](crates/detector) | The pinned credential detector (`unbrowse-detector/1`, R6.36): run before listing and on every fetched body; its patterns and measured false-positive rates are in its README |
-| [`prover/`](prover) | The leak prover, an optional add-on and its own workspace: an SP1 program that proves a body leaks a credential without revealing it, and `unbrowse-leak-prover`, which proves it |
 | [`window/`](window) | The native window, in Zig on [nanoui](https://github.com/justrach/nanoui) |
 | [`scripts/`](scripts) | The TLS patch and macOS dev signing |
 
@@ -67,29 +66,11 @@ unb connect                             # register agent 0 with Claude Code
 Installed from npm or PyPI, the same commands are `unbrowse vault …`, `unbrowse session …`, `unbrowse passkey …` and
 `unbrowse agent …`. Every command, and what it prints: [CLI.md](../docs/CLI.md).
 
-### The leak prover (release builders only)
+### Leaked credentials
 
-The node needs nothing to find leaked credentials: the detector is a plain crate, so a node refuses to list a body it
-flags, refuses to run or pay for a fetched one, and acts on takedowns with no extra install. Proving a leak, for the
-reporter's share (R6.15 (b)), takes the leak prover, an add-on the node runs as its own program. A node fetches it only
-when its owner chooses to prove a leak it found ("Prove and report"), and finds it at `UNBROWSE_LEAK_PROVER` or
-`~/.unbrowse/tools/unbrowse-leak-prover`. It never sends a body to a proving service: proving runs on the owner's machine.
-
-`prover/` is its own cargo workspace, outside the node's, so `cargo build` and CI here never need SP1. Only the
-machine that builds releases needs, besides Rust:
-
-- SP1's toolchain, v6.10.0 (`curl -L https://sp1up.succinct.xyz | bash && sp1up`), which builds the program for the zkVM;
-- Go 1.24 or later, which builds SP1's gnark wrapper so the Groth16 proof is made on the machine, without Docker;
-- `protoc`, which SP1's prover types need at build time.
-
-```bash
-cd prover && cargo build --release      # target/release/unbrowse-leak-prover
-target/release/unbrowse-leak-prover vkey # the program's key: must equal program.vkey, which the node pins
-```
-
-A change to the detector or the program changes the key: write the new one to `program.vkey`, which the node deploys
-the court with. SP1's Groth16 circuit artifacts are not shipped either: the prover fetches them into `~/.sp1/circuits`
-the first time it makes a real proof. Sizes, memory and proving time are in [`prover/README.md`](prover/README.md).
+The node needs nothing extra to find leaked credentials: the detector is a plain crate, so a node refuses to list a
+body it flags, refuses to run or pay for a fetched one, and acts on takedowns. There is no leak prover and no court any
+more: a leak is refused where it is found, not proven on chain.
 
 Three values are fixed when the node is built (`app/src/build_config.rs`): the chain a fresh install runs on
 (`UNBROWSE_DEFAULT_CHAIN`), the site it signs in through (`UNBROWSE_SITE`) and which routes it shares by itself
@@ -195,9 +176,11 @@ picture cannot settle — a password, a one-time code — is the owner's, below.
   system's keystore, or sealed in `vault.sealed.json` on a node whose root key is in a file. See
   [`SECURITY.md`](../SECURITY.md#how-the-node-keeps-secrets).
 - **Cards.** Agents fill a card's fields as `vault:card:<label>:<field>`; the node types them itself, into a page
-  that came over https and a field whose frame is on that page's site. Every checkout asks the owner first, in the window,
-  showing the card and the site it goes to; one approval covers that card on that page's site, in the asking
-  session's tab, for 10 minutes. Every route call that pays with a card asks again. The owner adds a card with
+  that came over https and a field whose frame is on that page's site. Every checkout page asks the owner first, in the window,
+  showing the card and the site it goes to; one approval covers that card's fields on that page, in the asking
+  session's tab. From the moment the owner is asked until they say the checkout is finished or
+  dismissed (`unbrowse-node checkout done|dismiss`), agents can't act on that site or any host the checkout names.
+  Every route call that pays with a card asks again. The owner adds a card with
   `unbrowse-node vault card add <label>` (from stdin). `cards.json` holds labels and last four digits only.
 - **Passkeys.** A website passkey's credential (its id, user handle, private key and counter) is sealed in
   `passkeys.json`; the list shows the site, the account, a short name and how it was enrolled only. It goes only to the browser's
@@ -334,6 +317,12 @@ choice, kept in `~/.unbrowse/telemetry.json` with the random install id; `UNBROW
 `UNBROWSE_TELEMETRY_URL` sends elsewhere. An event is which tool ran, how it ended, how long it took, the version, the
 OS and the install id: the full list, and what is never sent, is in the [README](../README.md#usage-telemetry). The
 code is `app/src/telemetry.rs`; the worker that takes the events is [`unbrowse-telemetry`](../unbrowse-telemetry).
+
+A failed call is never reported on the chain. A route call or paid fetch that ran and failed is counted here instead
+(`route_failed`, or `fetch_failed` for a paid fetch of another identity's entry), by its kind of failure alone. With
+bug reports on (`unbrowse-node reports on`), a failed call of a route made from another contributor's body is also
+filed by the node as an issue on unbrowse-ai/unbrowse: its kind of failure, step and status and the route's shape,
+never what the site said, at most once a day for one problem.
 
 A node whose owner has linked their wallet (signed in with Privy) also tells the site three events while telemetry is
 on: `node_started`, `owner_linked` and `owner_unlinked`. Each is signed by the node's key and carries the owner's link,

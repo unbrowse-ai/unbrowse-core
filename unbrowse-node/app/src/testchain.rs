@@ -15,6 +15,7 @@ use alloy::primitives::{Address, Bytes};
 use alloy::providers::Provider;
 
 use crate::rpc::ProviderBuilder;
+use alloy::transports::http::reqwest;
 use crate::{arc, chain, store, Node};
 use crate::sync::Locked;
 
@@ -244,3 +245,68 @@ pub fn on_arc_devnet(node: &Node, anvil_port: u16) {
     *node.chain.deployment.locked() = Some(chain::Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
 }
 
+/// A first RPC for a test, that lies in two ways and otherwise passes every request on to `real`: the chain's head
+/// tags (`latest`, `safe`, `finalized`, `pending`) and `eth_blockNumber` are answered as of `behind` blocks before the
+/// real finalized head, and every `eth_getLogs` answer has `forge` added to it, when given. Its blocks and state are the
+/// real ones, so a second RPC holds the same blocks it names.
+pub async fn lying_rpc(real: reqwest::Url, behind: Arc<std::sync::atomic::AtomicU64>, forge: Arc<std::sync::Mutex<Option<serde_json::Value>>>) -> reqwest::Url {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+    tokio::spawn(async move {
+        let client = reqwest::Client::new();
+        while let Ok((mut conn, _)) = listener.accept().await {
+            let (client, real, behind, forge) = (client.clone(), real.clone(), behind.clone(), forge.clone());
+            tokio::spawn(async move {
+                let mut got = Vec::new();
+                let mut buf = vec![0u8; 64 * 1024];
+                let body = loop {
+                    let n = conn.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        if got.len() >= end + 4 + len {
+                            break got[end + 4..end + 4 + len].to_vec();
+                        }
+                    }
+                };
+                let ask = |req: serde_json::Value| {
+                    let (client, real) = (client.clone(), real.clone());
+                    async move { client.post(real).json(&req).send().await.unwrap().json::<serde_json::Value>().await.unwrap() }
+                };
+                let fin = ask(serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "eth_getBlockByNumber", "params": ["finalized", false]})).await;
+                let fin = u64::from_str_radix(fin["result"]["number"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+                let stale = format!("{:#x}", fin.saturating_sub(behind.load(std::sync::atomic::Ordering::SeqCst)));
+                let mut req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let logs = req["method"] == "eth_getLogs";
+                let reply = if req["method"] == "eth_blockNumber" {
+                    serde_json::json!({"jsonrpc": "2.0", "id": req["id"].clone(), "result": stale})
+                } else {
+                    if let Some(params) = req["params"].as_array_mut() {
+                        for v in params.iter_mut() {
+                            if matches!(v.as_str(), Some("latest" | "safe" | "finalized" | "pending")) {
+                                *v = serde_json::Value::String(stale.clone());
+                            }
+                        }
+                    }
+                    ask(req).await
+                };
+                let mut reply = reply;
+                let forged = forge.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let (true, Some(f), Some(found)) = (logs, forged, reply["result"].as_array_mut()) {
+                    found.push(f);
+                }
+                let out = reply.to_string();
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", out.len());
+                let _ = conn.write_all(head.as_bytes()).await;
+                let _ = conn.write_all(out.as_bytes()).await;
+                let _ = conn.shutdown().await;
+            });
+        }
+    });
+    url
+}

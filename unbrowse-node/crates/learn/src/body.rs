@@ -1503,6 +1503,9 @@ pub(crate) mod tests {
                 main_frame: None,
             })
         }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
         fn minted(&self, name: &str) -> Option<String> {
             self.jar.then(|| format!("held-{name}"))
         }
@@ -1546,6 +1549,9 @@ pub(crate) mod tests {
             }
             Ok(reply)
         }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
         fn minted(&self, name: &str) -> Option<String> {
             self.jar.then(|| format!("held-{name}"))
         }
@@ -1560,6 +1566,9 @@ pub(crate) mod tests {
         impl Fetch for Stores {
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 Empty { jar: false }.fetch(req)
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
             }
             fn stored(&self, area: route::expr::Area, key: &str) -> Option<String> {
                 (area == route::expr::Area::Local && key == "seed").then(|| "sd-kept".to_string())
@@ -1824,6 +1833,9 @@ pub(crate) mod tests {
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             self.0.push(req.url.clone());
             Empty { jar: false }.fetch(req)
+        }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
         }
     }
 

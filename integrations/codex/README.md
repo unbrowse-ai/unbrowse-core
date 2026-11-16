@@ -19,7 +19,8 @@ first agent key itself on its first run, and `unbrowse agent token` prints that 
 `unbrowse agent new codex` (or the window's Money, Add agent) makes one and prints its setup once:
 
 ```sh
-export UNBROWSE_AGENT_TOKEN=<token>   # what `unbrowse agent token` prints, or the token `unbrowse agent new codex` shows
+# Nothing to set: the plugin starts `unbrowse mcp --agent first`, which reads the first key's token from the node's
+# keystore as it starts. For a key of Codex's own, `unbrowse agent new codex` shows its number: put it in place of first.
 ```
 
 Then add the repository as a marketplace and install the plugin:
@@ -54,8 +55,8 @@ and Codex says so. The Codex app started from the Dock doesn't read your shell p
 
 Use one route, not both: the plugin and `install.sh` each bring the skills, so Codex would list them twice.
 
-`codex mcp add unbrowse --url http://127.0.0.1:7788/mcp --bearer-token-env-var UNBROWSE_AGENT_TOKEN` adds the server
-alone, but leaves the tool timeout at Codex's 60 seconds. Add `tool_timeout_sec = 330` to the table it writes.
+`codex mcp add unbrowse -- unbrowse mcp` adds the server alone, but passes it no token and leaves the tool timeout at
+Codex's 60 seconds. Add `env_vars = ["UNBROWSE_AGENT_TOKEN"]` and `tool_timeout_sec = 330` to the table it writes.
 
 ## Configure
 
@@ -63,8 +64,9 @@ The server's settings:
 
 | Key | Value | Why |
 |---|---|---|
-| `url` | `http://127.0.0.1:7788/mcp` | Where the node listens |
-| `bearer_token_env_var` | `UNBROWSE_AGENT_TOKEN` | Sent as `Authorization: Bearer <token>` |
+| `command`, `args` | `unbrowse`, `["mcp"]` | `unbrowse mcp` (from `npm install -g unbrowse`) relays Codex's MCP messages to the node, each signed with the token: the token never goes over the wire, and Codex never sends it, so a process that took or relays the node's port keeps nothing it can use |
+| `env_vars` | `["UNBROWSE_AGENT_TOKEN"]` | The token, passed from Codex's environment to `unbrowse mcp` |
+| `env` | `{ UNBROWSE_NODE = "http://127.0.0.1:7788" }` | Where the node listens |
 | `startup_timeout_sec` | `20` | Codex's default is 10 |
 | `tool_timeout_sec` | `330` | `unbrowse_do` can walk a page in the node's browser, which takes minutes. The SDKs wait 330 s |
 

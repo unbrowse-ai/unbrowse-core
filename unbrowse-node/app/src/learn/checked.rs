@@ -231,11 +231,12 @@ mod tests {
             let root = format!("https://{host}/search?q={word}");
             let mut exchanges = vec![walked("GET", &root, &[], "<html><body>a shop</body></html>", true)];
             exchanges.extend(calls(word));
-            Trace { exchanges, inputs: super::super::walk_inputs(&root, &[]) }
+            let inputs = super::super::walk_inputs(&root, &[], &exchanges);
+            Trace { exchanges, inputs }
         };
         let (first, second) = (walk("lamp"), walk("sofa"));
         let at = first.exchanges.len() - 1;
-        let mut route = super::super::route_of_by(&first, at, "search the shop", &format!("https://{host}/search?q=lamp"), true, &[], &[(second, Vec::new())], true).unwrap();
+        let mut route = super::super::route_of_by(&first, at, "search the shop", &format!("https://{host}/search?q=lamp"), true, &[], &[(second, Vec::new())], None, true).unwrap();
         // The second look's trial said the route answers its second word back.
         route.heard.said_back = Some("sofa".into());
         (route, first)
