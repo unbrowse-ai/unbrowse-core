@@ -276,11 +276,14 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
 /// sighting (`api::goal`, calls first). Ok, with where its records are (`records_place`, None for no list of them) and
 /// the value it said back:
 /// - it lists something (`answer::lists_nothing_beside`, the one reader of an empty answer);
-/// - it is not the first sighting's answer again (`sighted::first_answer`, its lines by mark, held as two answers to
-///   one ask are, `the_same_records`): a call deaf to its caller answers every value with the first one's records;
-/// - it says the value back: on two lines or more, or by its records (`says_back_by_records`'s reading, held to the
-///   place the first sighting's records are where that is known). A value that names a thing (a piece of the
-///   route's address written as one token, an id or a date: any digit in it) is said back by an item's own record once; such an answer
+/// - it is not the first sighting's answer again (`sighted::first_answer`: what it says, its values by mark, of which
+///   no more than a tenth its own, `says_what_it_said`): a call deaf to its caller answers every value with the first
+///   one's records;
+/// - it says the value back by its records (`says_back_by_records`'s reading: at one place, half of them or more, held
+///   to the route's records place where it is known), never by the page's lines, which say the value back whatever
+///   was found; a value in a search syntax by its terms. A value that names a thing (a piece of the
+///   route's address written as one token, an id or a date: any digit in it; or any value of a route whose first answer
+///   never said its own) is said back by an item's own record once, or not at all; such an answer
 ///   stands where its lines are not the first sighting's (it must differ where the value differs), and only then.
 ///
 /// Err, why it is in doubt: the browser serves the value, and its walk is compared (`confirm_by_use`).
@@ -301,21 +304,48 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
     if ours.is_empty() {
         return Err("its answer says nothing".into());
     }
-    let marks: std::collections::BTreeSet<String> = super::sighted::marks_of(&read).into_iter().collect();
-    let first: Option<std::collections::BTreeSet<String>> = super::sighted::first_answer(route).map(|m| m.into_iter().collect());
-    if first.as_ref().is_some_and(|f| the_same_records(&marks, f)) {
+    let set = |v: &[String]| v.iter().cloned().collect::<std::collections::BTreeSet<String>>();
+    let (said, lines) = (set(&super::sighted::said_of(&read)), set(&super::sighted::marks_of(&read)));
+    let kept = super::sighted::first_answer(route);
+    let first = kept.as_ref().map(|h| (set(&h.said), set(&h.marks)));
+    // The first answer again says what it said in both: its values (a statement's figures differ for another company)
+    // and its lines (a narrower query's one item, beside the first's list), each no more than a tenth its own.
+    if first.as_ref().is_some_and(|(values, words)| !said.is_empty() && says_what_it_said(&said, values) && (words.is_empty() || says_what_it_said(&lines, words))) {
         return Err("its answer is the first value's records again".into());
     }
     let telling = telling_words(&now, &was);
     let place = records_place(&read, &telling);
-    let said_whole = now.iter().map(|v| v.to_lowercase()).map(|v| ours.iter().filter(|l| l.contains(&v)).count()).max().unwrap_or(0) >= 2;
+    // Said back by the records, never by the page's lines: a results page says the value back in its heading, its
+    // crumb, its box and its share link whatever it found, its records empty (the incident this was built against).
     let by_records = place.as_deref().filter(|p| *p != WHOLE && route.heard.records_at.as_deref().is_none_or(|seen| seen == *p)).is_some_and(|p| {
         let (naming, all) = naming_at(&read, p, &telling);
         naming >= 2 && naming * 2 >= all
     });
+    // A value written in the site's search syntax (`repo:owner/name`) is said back by its terms, as the answer writes
+    // them (`ethereum/go-ethereum` its full name, in its address): never the expression whole.
+    let by_terms = now.iter().all(|v| terms_of(v).is_some_and(|terms| terms.iter().all(|t| ours.iter().filter(|l| l.contains(t.as_str())).count() >= 2)));
     let said = now[0].clone();
-    if said_whole || by_records {
+    if by_records || by_terms {
         return Ok((place, said));
+    }
+    // A route whose first answer never said its own value answers about a thing without naming it (a company's
+    // statement: figures, no name), as one written into its address or holding a digit names one.
+    let unnamed = kept.as_ref().is_some_and(|h| h.named == Some(false));
+    if unnamed {
+        // Such a route stands only by its records: those at the answer's own records place (`sighted::rows_of`), each
+        // with a field every record repeats and the clock left out, more than a tenth of them not the first answer's.
+        // Whatever a frame changes on each load (a token, a time, a strip that rotates one promotion) lives outside
+        // the records or in fields they all repeat, and never counts. No records place, no standing.
+        let first_rows: std::collections::BTreeSet<String> = kept.as_ref().map(|h| h.rows.iter().cloned().collect()).unwrap_or_default();
+        let rows: Vec<String> = super::sighted::rows_of(&read).unwrap_or_default();
+        if first_rows.is_empty() || rows.is_empty() {
+            return Err("its answer names no value, and holds no records to tell it from the first one's by".into());
+        }
+        let own = rows.iter().filter(|r| !first_rows.contains(*r)).count();
+        if own * 10 <= rows.len() {
+            return Err("its records are the first value's again".into());
+        }
+        return Ok((place.or_else(|| records_place(&read, &now)), now[0].clone()));
     }
     let names_a_thing = moved.iter().all(|(name, _, now)| now.chars().any(|c| c.is_ascii_digit()) || (in_the_address(route, name) && !now.trim().contains(char::is_whitespace)));
     if names_a_thing && first.is_some() {
@@ -325,6 +355,25 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
         (true, false) => "its answer names the thing asked once, and no first sighting's answer is kept to tell it from".into(),
         _ => "its answer never says the new value back".into(),
     })
+}
+
+/// Whether `now`, what a call's answer says (`sighted::said_of`, its values by mark), is what the first sighting's
+/// answer said (`first`): no more than a tenth of what it says is its own. A share of what the answer says, never a
+/// count: an answer of a few values (a statement's figures, a package's counts by day) that differs in one is another
+/// answer; a page of records replayed as it was walked, sharing 255 of 256, is the same. Nothing said is no difference.
+fn says_what_it_said(now: &std::collections::BTreeSet<String>, first: &std::collections::BTreeSet<String>) -> bool {
+    now.difference(first).count() * 10 <= now.len()
+}
+
+/// The terms of a value written in a search syntax: each of its words that names a field (`repo:`, `user:`, a key of
+/// letters before a colon) by what follows the colon, the rest as they are, lowercased. None for a value with no such
+/// word: it is read by its words (`telling_words`).
+fn terms_of(value: &str) -> Option<Vec<String>> {
+    let words: Vec<&str> = value.split_whitespace().collect();
+    fn keyed(w: &str) -> Option<(&str, &str)> {
+        w.split_once(':').filter(|(k, v)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic()) && !v.is_empty())
+    }
+    words.iter().any(|w| keyed(w).is_some()).then(|| words.iter().map(|w| keyed(w).map_or(*w, |(_, v)| v).to_lowercase()).collect())
 }
 
 /// Whether `route` writes its input `name` into a piece of its address's path: such a value names a thing (a package, a
@@ -383,7 +432,7 @@ fn naming_at(data: &serde_json::Value, place: &str, words: &[String]) -> (usize,
 /// An answer as its records, for comparing: text a site serves as markup data (a feed, an XML list, often one line) is
 /// read as its repeated elements (`answer::markup_records`), so its items are lines that say the value back and records
 /// two answers share; any other answer as it is.
-fn as_records(v: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn as_records(v: &serde_json::Value) -> serde_json::Value {
     let text = v.as_object().filter(|o| o.len() == 2 && o.contains_key("content_type")).and_then(|o| o.get("text")).and_then(serde_json::Value::as_str);
     text.and_then(unbrowse_learn::answer::markup_records).unwrap_or_else(|| v.clone())
 }
@@ -1641,5 +1690,113 @@ mod tests {
         super::super::sighted::called(&route, &HashMap::new(), Some(&invite("Qx7Lm2Pa", "Kilns", 912)), true, 40, 0);
         assert!(by_its_call(&route, &asked, &invite("Rt5Wn8Kd", "Harbour", 4211)).is_ok(), "another thing's record");
         assert!(by_its_call(&route, &asked, &invite("Qx7Lm2Pa", "Kilns", 912)).is_err(), "the first thing's record again");
+    }
+
+    /// A route whose answers say little in words is held to what they say: its values. A package's downloads by day (a
+    /// name, then a day and a count a day) and a company's statement (figures, and no name) said one line of words or
+    /// none, and read by their lines two such answers for two values were "the same", though both were right (live).
+    /// By what they say they differ. The downloads stand by their records; the statement names no value and holds no
+    /// list of records to be told by, and stays in doubt. A page of records replayed as it was walked (a call whose page-signed
+    /// step made no call and answered the first value's page) says what the first said, a clock reading aside: in doubt.
+    #[test]
+    fn a_short_answer_for_another_value_is_another_answer() {
+        store::scratch_home("calls-first-short");
+        let downloads = |package: &str, from: u32, base: u32| serde_json::json!({ "start": format!("2026-09-{from:02}"), "end": "2026-09-30", "package": package,
+            "downloads": (0..10).map(|d| serde_json::json!({ "day": format!("2026-09-{:02}", from + d), "downloads": base + d * 37 })).collect::<Vec<_>>() });
+        let mut counts = route();
+        counts.id = "counts".into();
+        counts.inputs[0].default = Some("2025-05-01:2026-10-29".into());
+        super::super::sighted::called(&counts, &HashMap::new(), Some(&downloads("kettlejs", 1, 1200)), true, 40, 0);
+        let next = HashMap::from([("q".to_string(), "2026-09-01:2026-09-30".to_string())]);
+        assert!(by_its_call(&counts, &next, &downloads("teapotdb", 11, 98_000)).is_ok(), "another package's days");
+        assert_eq!(by_its_call(&counts, &next, &downloads("kettlejs", 1, 1200)), Err("its answer is the first value's records again".into()));
+        let statement = |base: f64| serde_json::json!({ "period": "Annual statement", "Operating Income": (0..11).map(|y| format!("{:.2}", base - y as f64 * 4_311.0)).collect::<Vec<_>>(), "Net Income": (0..11).map(|y| format!("{:.2}", base * 0.8 - y as f64 * 3_907.0)).collect::<Vec<_>>() });
+        let mut figures = route();
+        figures.id = "figures".into();
+        figures.inputs[0].default = Some("KTTL".into());
+        super::super::sighted::called(&figures, &HashMap::new(), Some(&statement(158_063.0)), true, 40, 0);
+        let other = HashMap::from([("q".to_string(), "TPOT".to_string())]);
+        // Named by neither, and no records to tell them by (lists of figures, no list of records): in doubt, the
+        // browser serves it. A right answer browsed is a cost; a wrong one served warm is not shipped.
+        assert!(by_its_call(&figures, &other, &statement(163_191.0)).is_err(), "figures and no records: in doubt");
+        assert!(by_its_call(&figures, &other, &statement(158_063.0)).is_err(), "the first company's figures again");
+        let page = |moved: &str| {
+            let mut v = records("brass");
+            v["results"][3]["title"] = serde_json::json!(moved);
+            v["elapsed_ms"] = serde_json::json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64);
+            v
+        };
+        let mut replayed = route();
+        replayed.id = "replayed".into();
+        let mut first = records("brass");
+        first["results"] = serde_json::Value::Array((0..40).map(|n| serde_json::json!({ "id": n, "title": format!("brass record number {n}") })).collect());
+        super::super::sighted::called(&replayed, &HashMap::new(), Some(&first), true, 40, 0);
+        let mut again = page("brass record moved");
+        again["results"] = first["results"].clone();
+        again["results"][3]["title"] = serde_json::json!("brass record moved");
+        assert_eq!(by_its_call(&replayed, &glass(), &again), Err("its answer is the first value's records again".into()), "39 of 40 records, a clock reading aside");
+    }
+
+    /// A value written in the site's search syntax (`repo:owner/name`) is said back by its terms as the answer writes
+    /// them (its full name, its address), never by the expression whole: a narrower query's one record stood unsaid
+    /// (live). A value of plain words has no terms, and is read by its words as before.
+    #[test]
+    fn a_value_in_a_search_syntax_is_said_back_by_its_terms() {
+        store::scratch_home("calls-first-terms");
+        let repo = |full: &str, stars: u32| serde_json::json!({ "full_name": full, "name": full.rsplit('/').next().unwrap(), "html_url": format!("https://code.example/{full}"), "description": format!("the {full} project"), "stargazers_count": stars });
+        let mut search = route();
+        search.id = "terms".into();
+        search.inputs[0].default = Some("repo:kilnworks/glaze repo:harbour/rigging".into());
+        super::super::sighted::called(&search, &HashMap::new(), Some(&serde_json::json!({ "total_count": 2, "items": [repo("kilnworks/glaze", 5120), repo("harbour/rigging", 880)] })), true, 40, 0);
+        let narrower = HashMap::from([("q".to_string(), "repo:kilnworks/glaze".to_string())]);
+        assert!(by_its_call(&search, &narrower, &serde_json::json!({ "total_count": 1, "items": [repo("kilnworks/glaze", 5133)] })).is_ok());
+        assert_eq!(terms_of("repo:kilnworks/glaze user:harbour"), Some(vec!["kilnworks/glaze".to_string(), "harbour".to_string()]));
+        assert_eq!(terms_of("tokyo hotels"), None);
+    }
+
+    /// A route whose first answer never said its value is held to its records alone, never its whole answer: a page's
+    /// frame answers every value with the same records beside what it changes on each load (a token, ids made of the
+    /// time, one promotion rotated into its list), and that is the first value's answer again: in doubt. The same route
+    /// whose records themselves differ stands. (The project's worst incident was a frame served warm as another
+    /// value's answer.)
+    #[test]
+    fn a_frame_that_changes_on_each_load_is_never_another_values_answer() {
+        store::scratch_home("calls-first-frame");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let frame = |token: &str, at: u64, promo: &str, items: &[&str]| {
+            let mut list: Vec<serde_json::Value> = items.iter().enumerate().map(|(n, t)| serde_json::json!({ "id": at + n as u64, "title": t, "price": 20 + n, "shelf": "picks" })).collect();
+            list.push(serde_json::json!({ "id": at + 99, "title": promo, "price": 1, "shelf": "picks" }));
+            serde_json::json!({ "session": token, "rendered_at": at, "strip": { "banner": promo }, "items": list })
+        };
+        let picks = ["Garden chair", "Desk fan", "Wall clock", "Bread bin", "Tea towel", "Plant pot", "Door mat", "Lamp shade", "Coat hook", "Step stool"];
+        let mut route = route();
+        route.id = "frame".into();
+        super::super::sighted::called(&route, &HashMap::new(), Some(&frame("tok-a1", now, "Half price rugs", &picks)), true, 40, 0);
+        let again = frame("tok-z9", now + 5_000, "Free delivery week", &picks);
+        assert!(by_its_call(&route, &glass(), &again).is_err(), "the same records beside a new token, new times, one rotated promotion");
+        let other = ["Mixing bowl", "Storage jar", "Flower vase", "Water carafe", "Butter dish", "Salt cellar", "Milk jug", "Sugar bowl", "Cake stand", "Gravy boat"];
+        assert!(by_its_call(&route, &glass(), &frame("tok-z9", now + 5_000, "Free delivery week", &other)).is_ok(), "other records");
+    }
+
+    /// The incident's shape, from the matrix's unknown-frame page: for a value the site holds nothing for, the page's
+    /// state says the value back in its heading, its crumb, its box and its share link, beside its filters and an
+    /// empty list where the records were. The route's call for it says the value back on four lines and holds no
+    /// record of it: in doubt, never served warm. A real value's records stand.
+    #[test]
+    fn a_page_that_says_the_value_back_only_in_its_copy_is_in_doubt() {
+        store::scratch_home("calls-first-copy");
+        let state = |q: &str, found: bool| {
+            let results: Vec<serde_json::Value> = if found { ["enamel stovetop model", "brushed steel classic", "glass electric with light", "copper camping edition"].iter().map(|k| serde_json::json!({ "title": format!("{q} {k}"), "price": 12, "seller": "The shop's own range of things for the kitchen" })).collect() } else { Vec::new() };
+            serde_json::json!({ "search": { "query": q, "results": results }, "filters": [{ "name": "Free returns" }, { "name": "In stock" }, { "name": "On sale today" }],
+                "said": { "heading": format!("Results for {q}"), "crumb": format!("Home > Search > {q}"), "box": format!("You searched for {q}"), "share": format!("Share your search for {q}") } })
+        };
+        let mut route = route();
+        route.id = "copy".into();
+        route.inputs[0].default = Some("kettle".into());
+        super::super::sighted::called(&route, &HashMap::new(), Some(&state("kettle", true)), true, 40, 0);
+        let unknown = HashMap::from([("q".to_string(), "qzxvorb".to_string())]);
+        assert!(by_its_call(&route, &unknown, &state("qzxvorb", false)).is_err());
+        let teapot = HashMap::from([("q".to_string(), "teapot".to_string())]);
+        assert!(by_its_call(&route, &teapot, &state("teapot", true)).is_ok());
     }
 }
