@@ -75,18 +75,44 @@ fn canonical_root(root: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed to resolve file root {}: {}", root.display(), e))
 }
 
-fn outside(raw: &str, root: &Path) -> String {
+/// The refusal ends with the step that works: an agent can't change the
+/// root (the owner sets `AGENT_BROWSER_FILE_ROOT` for the process it runs
+/// under), so it is told the path inside the root to use instead, and for a
+/// file to read, the copy that puts it there.
+fn outside(raw: &str, root: &Path, reading: bool) -> String {
+    let name = Path::new(raw)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty() && n != "..")
+        .unwrap_or_else(|| "file".to_string());
+    let inside = root.join(&name);
+    let door = if reading {
+        format!(
+            "copy the file in and give that path: cp {} {}, then use '{}'",
+            sh_quote(raw),
+            sh_quote(&inside.to_string_lossy()),
+            inside.display()
+        )
+    } else {
+        format!("write inside it instead, e.g. '{}'", inside.display())
+    };
     format!(
-        "Path '{}' is outside the file root {}; set {} to choose another root",
+        "Path '{}' is outside the file root {} (the owner chooses the root with {}); {}",
         raw,
         root.display(),
-        FILE_ROOT_ENV
+        FILE_ROOT_ENV,
+        door
     )
+}
+
+/// A path as one shell word.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Resolves `raw` against `root` lexically and checks it stays inside the
 /// root as written or as resolved (`real_root`).
-fn resolve_in(raw: &str, root: &Path, real_root: &Path) -> Result<PathBuf, String> {
+fn resolve_in(raw: &str, root: &Path, real_root: &Path, reading: bool) -> Result<PathBuf, String> {
     let inside = |path: &Path| path.starts_with(root) || path.starts_with(real_root);
     if raw.is_empty() {
         return Err("Empty file path".to_string());
@@ -103,7 +129,7 @@ fn resolve_in(raw: &str, root: &Path, real_root: &Path) -> Result<PathBuf, Strin
     };
     let resolved = normalize(&joined);
     if !inside(&resolved) {
-        return Err(outside(raw, root));
+        return Err(outside(raw, root, reading));
     }
     Ok(resolved)
 }
@@ -117,7 +143,7 @@ pub fn output_path(raw: &str) -> Result<PathBuf, String> {
 pub fn output_path_in(raw: &str, root: &Path) -> Result<PathBuf, String> {
     let root = normalize(&absolute(root));
     let real_root = canonical_root(&root)?;
-    let resolved = resolve_in(raw, &root, &real_root)?;
+    let resolved = resolve_in(raw, &root, &real_root, false)?;
     let file_name = resolved
         .file_name()
         .ok_or_else(|| format!("Path '{}' names no file", raw))?
@@ -131,12 +157,12 @@ pub fn output_path_in(raw: &str, root: &Path) -> Result<PathBuf, String> {
     let existing = parent
         .ancestors()
         .find(|ancestor| ancestor.exists())
-        .ok_or_else(|| outside(raw, &root))?;
+        .ok_or_else(|| outside(raw, &root, false))?;
     let real_existing = existing
         .canonicalize()
         .map_err(|e| format!("Failed to resolve {}: {}", existing.display(), e))?;
     if !real_existing.starts_with(&real_root) {
-        return Err(outside(raw, &root));
+        return Err(outside(raw, &root, false));
     }
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
@@ -144,7 +170,7 @@ pub fn output_path_in(raw: &str, root: &Path) -> Result<PathBuf, String> {
         .canonicalize()
         .map_err(|e| format!("Failed to resolve {}: {}", parent.display(), e))?;
     if !real_parent.starts_with(&real_root) {
-        return Err(outside(raw, &root));
+        return Err(outside(raw, &root, false));
     }
     Ok(real_parent.join(file_name))
 }
@@ -153,7 +179,7 @@ pub fn output_path_in(raw: &str, root: &Path) -> Result<PathBuf, String> {
 pub fn output_dir(raw: &str) -> Result<PathBuf, String> {
     let root = root();
     let real_root = canonical_root(&root)?;
-    let resolved = resolve_in(raw, &root, &real_root)?;
+    let resolved = resolve_in(raw, &root, &real_root, false)?;
     let dir = output_path_in(&resolved.join("x").to_string_lossy(), &root)?;
     Ok(dir.parent().map(Path::to_path_buf).unwrap_or(dir))
 }
@@ -166,13 +192,13 @@ pub fn input_path(raw: &str) -> Result<PathBuf, String> {
 
 pub fn input_path_in(raw: &str, root: &Path) -> Result<PathBuf, String> {
     let root = normalize(&absolute(root));
-    let real_root = root.canonicalize().map_err(|_| outside(raw, &root))?;
-    let resolved = resolve_in(raw, &root, &real_root)?;
+    let real_root = root.canonicalize().map_err(|_| outside(raw, &root, true))?;
+    let resolved = resolve_in(raw, &root, &real_root, true)?;
     let real = resolved
         .canonicalize()
         .map_err(|e| format!("Failed to resolve '{}': {}", raw, e))?;
     if !real.starts_with(&real_root) {
-        return Err(outside(raw, &root));
+        return Err(outside(raw, &root, true));
     }
     let meta = fs::metadata(&real).map_err(|e| format!("Failed to read '{}': {}", raw, e))?;
     if !meta.is_file() {
@@ -248,6 +274,28 @@ mod tests {
         }
         fs::write(&victim, "x").unwrap();
         assert!(input_path_in(&victim.to_string_lossy(), &root).is_err());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    // UNB-148: agents told only to "set AGENT_BROWSER_FILE_ROOT" (which they can't, under the node) tried again; the
+    // refusal now ends with the copy and the path inside the root that work.
+    #[test]
+    fn a_refused_path_names_the_copy_and_the_path_that_work() {
+        let base = scratch("door");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let cv = base.join("my CV.pdf");
+        fs::write(&cv, "x").unwrap();
+        let real_root = root.canonicalize().unwrap();
+        let err = input_path_in(&cv.to_string_lossy(), &root).unwrap_err();
+        let inside = root.join("my CV.pdf");
+        assert!(err.ends_with(&format!("cp '{}' '{}', then use '{}'", cv.display(), inside.display(), inside.display())), "{err}");
+        assert!(err.contains("the owner chooses the root with AGENT_BROWSER_FILE_ROOT"), "{err}");
+        fs::copy(&cv, &inside).unwrap();
+        assert_eq!(input_path_in(&inside.to_string_lossy(), &root).unwrap(), real_root.join("my CV.pdf"), "the named door opens");
+        let err = output_path_in("/etc/shot.png", &root).unwrap_err();
+        assert!(err.ends_with(&format!("write inside it instead, e.g. '{}'", root.join("shot.png").display())), "{err}");
+        assert_eq!(sh_quote("it's"), r"'it'\''s'");
         let _ = fs::remove_dir_all(base);
     }
 
