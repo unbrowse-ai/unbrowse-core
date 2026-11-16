@@ -675,7 +675,7 @@ pub(super) fn wired_by_an_agent(walks: &Walks, route: Route, links: &[(usize, St
         tried.id = format!("trial-{}", trial_of.id);
         tried.steps = g.steps.len();
         tried.graph = g.clone();
-        let called = crate::run::call_watched(tried, &crate::vault::Filled { values: i.clone(), secrets: Vec::new() }, "the node", None, &["*".to_string()], None).ok()?;
+        let called = crate::run::call_watched(tried, &crate::vault::Filled { values: i.clone(), secrets: Vec::new(), held: Vec::new() }, "the node", None, &["*".to_string()], None).ok()?;
         called.data.filter(|_| called.ok)
     };
     let route = by_an_agent(route, &walked, &stored, &said, &asked, &word, &mut answers)?;
@@ -1035,7 +1035,7 @@ mod tests {
             ],
             inputs: Vec::new(),
         };
-        let shown = chain_of(&chain(), &walked, &Default::default(), "search stays").to_string();
+        let shown = chain_of(&chain(), &walked, None, &Default::default(), "search stays").to_string();
         assert!(!shown.contains(token), "{shown}");
         assert!(shown.contains("{session} (17 characters, letters and digits)"), "{shown}");
         assert!(shown.contains(r#""value":"50""#), "a value the session does not hold is shown: {shown}");
@@ -1051,7 +1051,7 @@ mod tests {
         literal.steps[n].fields.retain(|f| !matches!(f.loc, Loc::Path(_)));
         let mut stored = unbrowse_learn::sandbox::Storage::default();
         stored.local.insert("auth".into(), format!("\"{kept}\""));
-        let shown = chain_of(&literal, &walked, &stored, "search stays").to_string();
+        let shown = chain_of(&literal, &walked, None, &stored, "search stays").to_string();
         assert!(!shown.contains(token) && !shown.contains(kept), "{shown}");
         assert!(shown.contains("/query/{session}/{session}"), "{shown}");
 
@@ -1063,12 +1063,12 @@ mod tests {
         let n2 = sends.steps.len() - 1;
         sends.steps[n2].fields.push(unbrowse_learn::graph::Field { loc: Loc::Header("x-auth".into()), class: Class::Unconfirmed { value: kept.into() } });
         sends.steps[n2].fields.push(unbrowse_learn::graph::Field { loc: Loc::Header("x-visit".into()), class: Class::Unconfirmed { value: "v-55aa66bb77cc".into() } });
-        let shown = chain_of(&sends, &walked, &under_itself, "search stays").to_string();
+        let shown = chain_of(&sends, &walked, None, &under_itself, "search stays").to_string();
         assert!(!shown.contains(kept) && shown.contains(r#""page_keeps_it_as":"{session}""#) && shown.contains(r#""page_keeps_it_as":"visitor""#), "{shown}");
 
         // Carried inside a longer piece, or written over twice, it is the session's still.
         literal.steps[n].url = format!("https://www.stay.example/query/v2.{kept}.sig/{}", token.replace('9', "%2539"));
-        let shown = chain_of(&literal, &walked, &stored, "search stays").to_string();
+        let shown = chain_of(&literal, &walked, None, &stored, "search stays").to_string();
         assert!(!shown.contains(kept) && !shown.contains("%2539") && shown.contains("/query/{session}/{session}"), "{shown}");
     }
 

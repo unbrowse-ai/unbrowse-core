@@ -42,6 +42,9 @@ impl crate::replay::Fetch for Answering<'_> {
             Said::Refused(why) => Err(ReplayError::Transport(why)),
         }
     }
+    fn fetch_unredirected(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, crate::replay::ReplayError> {
+        self.fetch(req)
+    }
     fn minted(&self, name: &str) -> Option<String> {
         self.jar.get(name).cloned()
     }

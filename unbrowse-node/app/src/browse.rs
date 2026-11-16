@@ -2040,7 +2040,7 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
         }
         // The expiry also as a hosted card field shows it back, spaced ("MM / YY").
         if r.field == unbrowse_core::CardField::Expiry && value.contains('/') {
-            hold_secret(&site, &value.replace('/', " / "), &r.name(), &held, &page);
+            hold_secret(&site, &value.replace('/', " / "), &r.name(), &document, &page);
         }
         // As for a login (`held_then_typed`): read the marks again now the page is held.
         no_secret_after_a_script(&site, &tab)?;

@@ -1749,6 +1749,9 @@ pub(crate) mod tests {
             self.0.push(req.url.clone());
             Empty { jar: false }.fetch(req)
         }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
     }
 
     /// A caller's word that the walked value already says somewhere else (a key of the JSON it rides in) is still

@@ -4664,7 +4664,7 @@ fn things_in(answer: &serde_json::Value) -> usize {
 /// How many things a route's answer lists, asked as its walk asked it. None when it does not answer.
 fn things_listed(route: &Route) -> Option<usize> {
     let values: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
-    let called = crate::run::call_watched(route.clone(), &crate::vault::Filled { values, secrets: Vec::new() }, "the node", None, &["*".to_string()], None).ok()?;
+    let called = crate::run::call_watched(route.clone(), &crate::vault::Filled { values, secrets: Vec::new(), held: Vec::new() }, "the node", None, &["*".to_string()], None).ok()?;
     called.data.filter(|_| called.ok).as_ref().map(things_in)
 }
 
@@ -5165,7 +5165,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             callers_path = read_path();
         }
         if let (Some((value, name)), Some((in_path, _))) = (&second.called, callers_path.as_mut()) {
-            if !in_path.iter().any(|(n, _)| n == name) && !walk_inputs(url, &[]).iter().any(|i| i.name == *name) {
+            if !in_path.iter().any(|(n, _)| n == name) && !walk_inputs(url, &[], &[]).iter().any(|i| i.name == *name) {
                 for (n, v) in in_path.iter_mut().filter(|(n, v)| v == value && n.starts_with("part") && n[4..].chars().all(|c| c.is_ascii_digit())) {
                     eprintln!("   [trial] \"{v}\" is called {name}, as the proposer says, where it was named {n} for its place");
                     *n = name.clone();
@@ -8817,7 +8817,7 @@ mod tests {
     fn walked_twice(earlier: &dyn Fn(&str) -> Exchange, search: &dyn Fn(&str) -> Exchange) -> (Trace, Vec<(Trace, Vec<unbrowse_learn::trace::Probe>)>) {
         let walk = |word: &str| {
             let root = format!("https://shop.example/search?q={word}");
-            Trace { exchanges: vec![walked("GET", &root, "<html><body>a shop</body></html>", true), earlier(word), search(word)], inputs: walk_inputs(&root, &[]) }
+            Trace { exchanges: vec![walked("GET", &root, "<html><body>a shop</body></html>", true), earlier(word), search(word)], inputs: walk_inputs(&root, &[], &[]) }
         };
         (walk("lamp"), vec![(walk("sofa"), Vec::new())])
     }
@@ -8828,7 +8828,7 @@ mod tests {
 
     /// The route every caller of `route_of` gets, with the switch off: a test reads, and never sets, the switch.
     fn as_every_caller_gets(trace: &Trace, index: usize, root: &str, history: &[(Trace, Vec<unbrowse_learn::trace::Probe>)]) -> Option<String> {
-        std::env::var_os("UNBROWSE_LEARN_BY_EXAMPLE").is_none().then(|| serde_json::to_string(&route_of(trace, index, "search the shop", root, true, &[], history).unwrap()).unwrap())
+        std::env::var_os("UNBROWSE_LEARN_BY_EXAMPLE").is_none().then(|| serde_json::to_string(&route_of(trace, index, "search the shop", root, true, &[], history, None).unwrap()).unwrap())
     }
 
     /// One walk ties a number the search sends to an advert's earlier reply that holds it; both walks send the same
@@ -8840,13 +8840,13 @@ mod tests {
         let search = |word: &str| walked("GET", &format!("https://shop.example/api/search?q={word}&placement=8842190117"), &records(word), false);
         let (first, history) = walked_twice(&advert, &search);
         let root = "https://shop.example/search?q=lamp";
-        let by = route_of_by(&first, 2, "search the shop", root, true, &[], &history, true).unwrap();
+        let by = route_of_by(&first, 2, "search the shop", root, true, &[], &history, None, true).unwrap();
         assert_eq!(by.graph.steps.len(), 1, "{:?}", by.graph.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
         let step = &by.graph.steps[0];
         assert!(step.fields.iter().any(|f| f.loc == unbrowse_learn::Loc::Query("placement".into()) && matches!(&f.class, unbrowse_learn::graph::Class::Constant { value, .. } if value == "8842190117")), "{:?}", step.fields);
         assert!(!step.fields.iter().any(|f| matches!(f.class, unbrowse_learn::graph::Class::Derived { .. })), "a plain step reads no earlier reply");
         assert_eq!(by.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["q"]);
-        let off = serde_json::to_string(&route_of_by(&first, 2, "search the shop", root, true, &[], &history, false).unwrap()).unwrap();
+        let off = serde_json::to_string(&route_of_by(&first, 2, "search the shop", root, true, &[], &history, None, false).unwrap()).unwrap();
         if let Some(every) = as_every_caller_gets(&first, 2, root, &history) {
             assert_eq!(off, every, "with the switch off, the route is the one every caller gets");
         }
@@ -8867,10 +8867,10 @@ mod tests {
         };
         let (first, history) = walked_twice(&token, &search);
         let root = "https://shop.example/search?q=lamp";
-        let by = route_of_by(&first, 2, "search the shop", root, true, &[], &history, true).unwrap();
+        let by = route_of_by(&first, 2, "search the shop", root, true, &[], &history, None, true).unwrap();
         assert!(by.body.as_ref().is_some_and(|b| unbrowse_learn::body::to_graph(b).is_err()), "the body no graph says is kept beside the classifier's");
         let by = serde_json::to_string(&by.shown()).unwrap();
-        let off = serde_json::to_string(&route_of_by(&first, 2, "search the shop", root, true, &[], &history, false).unwrap()).unwrap();
+        let off = serde_json::to_string(&route_of_by(&first, 2, "search the shop", root, true, &[], &history, None, false).unwrap()).unwrap();
         assert_eq!(by, off);
         if let Some(every) = as_every_caller_gets(&first, 2, root, &history) {
             assert_eq!(off, every);
@@ -8913,7 +8913,7 @@ mod tests {
     fn two_walks_of(base: &str, search: &dyn Fn(&str) -> String) -> (Trace, Vec<(Trace, Vec<unbrowse_learn::trace::Probe>)>) {
         let walk = |word: &str| {
             let root = format!("{base}/search?q={}", word.replace(' ', "+"));
-            Trace { exchanges: vec![walked("GET", &root, "<html><body>a shop</body></html>", true), walked("GET", &search(word), &records(word), false)], inputs: walk_inputs(&root, &[]) }
+            Trace { exchanges: vec![walked("GET", &root, "<html><body>a shop</body></html>", true), walked("GET", &search(word), &records(word), false)], inputs: walk_inputs(&root, &[], &[]) }
         };
         (walk("red lamp"), vec![(walk("blue sofa"), Vec::new())])
     }
@@ -8933,7 +8933,7 @@ mod tests {
         let (base, asked) = a_shop_on_this_machine();
         let (first, history) = two_walks_of(&base, &|word| format!("{base}/api/search?q={}&placement=8842190117", word.replace(' ', "+")));
         let root = format!("{base}/search?q=red+lamp");
-        let route = route_of_by(&first, 1, "search the shop", &root, true, &[], &history, true).unwrap();
+        let route = route_of_by(&first, 1, "search the shop", &root, true, &[], &history, None, true).unwrap();
         assert_eq!(route.graph.steps.len(), 1, "the graph the body is said as");
         let body = route.body.as_ref().expect("the body is kept for its tests and plan");
         assert!(unbrowse_learn::body::to_graph(body).is_ok(), "a graph says it");
@@ -8963,10 +8963,10 @@ mod tests {
         let twice = |word: &str| url::form_urlencoded::byte_serialize(word.replace(' ', "+").as_bytes()).collect::<String>().replace('%', "%25");
         let (first, history) = two_walks_of(&base, &|word| format!("{base}/api/search?q={}", twice(word)));
         let root = format!("{base}/search?q=red+lamp");
-        let route = route_of_by(&first, 1, "search the shop", &root, true, &[], &history, true).unwrap();
+        let route = route_of_by(&first, 1, "search the shop", &root, true, &[], &history, None, true).unwrap();
         let body = route.body.clone().expect("the body is kept");
         let unsaid = unbrowse_learn::body::to_graph(&body).expect_err("no graph says a value written twice over");
-        let off = route_of_by(&first, 1, "search the shop", &root, true, &[], &history, false).unwrap();
+        let off = route_of_by(&first, 1, "search the shop", &root, true, &[], &history, None, false).unwrap();
         assert!(off.body.is_none(), "with the switch off a learn keeps no body");
         // The route offers what its body asks and its graph takes no input for: the word, optional, as walked.
         assert!(off.inputs.is_empty(), "the classifier's graph takes no input: {:?}", off.inputs);
@@ -9006,7 +9006,7 @@ mod tests {
         let twice = |word: &str| url::form_urlencoded::byte_serialize(word.replace(' ', "+").as_bytes()).collect::<String>().replace('%', "%25");
         let (first, history) = two_walks_of(&base, &|word| format!("{base}/api/search?q={}", twice(word)));
         let root = format!("{base}/search?q=red+lamp");
-        let mut route = route_of_by(&first, 1, "search the shop", &root, true, &[], &history, true).unwrap();
+        let mut route = route_of_by(&first, 1, "search the shop", &root, true, &[], &history, None, true).unwrap();
         assert!(route.body.is_some());
         // The paging pass, as it writes the graph and the route's inputs again (`what_the_page_took`).
         let step = route.graph.steps.last_mut().unwrap();
@@ -9066,7 +9066,7 @@ mod tests {
     /// carries the plan it was learned by.
     fn learned_by_example_on(base: &str, path: &str) -> Route {
         let (first, history) = two_walks_of(base, &|word| format!("{base}{path}?q={}", word.replace(' ', "+")));
-        let route = route_of_by(&first, 1, "search the shop", &format!("{base}/search?q=red+lamp"), true, &[], &history, true).unwrap();
+        let route = route_of_by(&first, 1, "search the shop", &format!("{base}/search?q=red+lamp"), true, &[], &history, None, true).unwrap();
         store::save_route(&route).unwrap();
         route
     }

@@ -658,7 +658,7 @@ mod tests {
         let (Some(capture), Some(url)) = (std::env::var_os("UNBROWSE_WALK").map(std::path::PathBuf::from), std::env::var("UNBROWSE_WALK_URL").ok()) else { return };
         let (dir, session) = (capture.parent().expect("a folder"), capture.file_stem().and_then(|s| s.to_str()).expect("a name"));
         let trace = trace_from_walk(dir, session).expect("the capture holds a walk");
-        let asked: Vec<String> = walk_inputs(&url, &[]).into_iter().map(|i| i.value).collect();
+        let asked: Vec<String> = walk_inputs(&url, &[], &[]).into_iter().map(|i| i.value).collect();
         println!("asked {asked:?}");
         println!("the page's links and the answers' wordings: {:?}", offered_without_records(&trace, &url, &asked));
         println!("the words the answer's records share: {:?}", unbrowse_learn::lab::answer::shared_words(&trace, &url, &asked));
