@@ -61,6 +61,12 @@ pub struct CallResult {
     /// again from its plan, as a new route that took its place (`learn::learned_again`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learned_again: Option<String>,
+    /// How many records the answer holds where this route's records were seen (`Heard::records_at`), read on the
+    /// answer whole, as the site sent it and as a confirming browse read it, before the reply chose its fields or cut
+    /// it (`records_where_seen`): `Some(Some(0))` is the site finding nothing, `Some(None)` an answer without that
+    /// place, None a route with no place seen. The reply says it as `records`.
+    #[serde(skip)]
+    pub records: Option<Option<usize>>,
 }
 
 /// How much answer a reply carries, at most: a ceiling, not a default. It bounds what one reply costs an agent's
@@ -668,6 +674,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
     let mut learned_fields = None;
     let mut more = None;
+    let mut records = None;
+    let mut whole_answer = None;
     // The frame of an answer with none of the records this route returns is not the answer: a page served without
     // the data its script would fetch says `200` and holds the request's key. A search that found nothing still has
     // its list, empty, and passes (`fields::frame_without_records`).
@@ -693,6 +701,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let (ok, data, error, whole) = match answer {
         Ok(v) => {
             let v = scrub.json(v);
+            records = records_where_seen(&route, &v);
+            whole_answer = Some(v.clone());
             more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
             // Results a call hands back drawn already, markup in a field, are read as a page is before the fields a
             // reply shows are chosen: what it lists is in that markup. A caller who names fields gets them as sent.
@@ -740,7 +750,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     };
     record(&route, socket_before, ok, ms, whole.clone(), learned_fields, healed);
     log_made(&CallMade::of(&route, ok, ms, &made, unbrowse_learn::judge::requests_made() - model_before));
-    crate::learn::sighted::called(&route, &values, data.as_ref(), ok, ms, made.reached as u8);
+    // The sighting reads the answer whole, as the site sent it, as a later call for another value is read
+    // (`learn::confirm::by_its_call`), never the reply's view of it.
+    crate::learn::sighted::called(&route, &values, whole_answer.as_ref().or(data.as_ref()), ok, ms, made.reached as u8);
     if let Some(v) = variant.as_deref().filter(|_| !ok) {
         crate::report::note_failure(&route.id, v);
         if rewalked {
@@ -776,7 +788,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             }
         }
     }
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used, fell_back, unheld, learned_again: None })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used, fell_back, unheld, learned_again: None, records })
 }
 
 /// What one call cost the owner's machine (`learn.rung`), a line of `made.jsonl`: the highest rung it reached, the
@@ -1124,6 +1136,17 @@ fn fragment(url: &str) -> String {
         .to_string()
 }
 
+/// Whether `answer`, a call of `route` answered whole, holds records where a confirming browse saw the route's
+/// records (`Heard::records_at`), and how many: the one reading of it, made on the answer as the site sent it, before a
+/// reply chooses its fields (a feed's text without its type, a page's state projected to its names) or cuts it to
+/// `REPLY_BUDGET`. Read on the reply instead, a right answer whose view no longer holds the place reads as none, and a
+/// confirmed route is browsed for every value. None where the route has no place seen; `Some(None)` where the answer
+/// lacks it (`learn::confirm::lacks_its_records`).
+pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Value) -> Option<Option<usize>> {
+    let place = route.heard.records_at.as_deref()?;
+    Some((!crate::learn::confirm::lacks_its_records(route, answer)).then(|| crate::learn::confirm::count_at(answer, place).unwrap_or_default()))
+}
+
 /// An answer the browser got for `route`'s ask with `values` (a confirming browse's, `learn::confirm`), as a call of
 /// the route hands its answer back: the fields shown are the route's, else the ones its answer's own shape names for
 /// what was asked (`fields::defaults_on`), and an answer over `REPLY_BUDGET` is cut, saying so. Nothing is asked of
@@ -1437,7 +1460,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false, fell_back: Vec::new(), unheld: None, learned_again: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false, fell_back: Vec::new(), unheld: None, learned_again: None, records: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);

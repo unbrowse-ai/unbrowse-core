@@ -3481,3 +3481,113 @@ fn a_learn_left_to_page_code_on_a_runtime_too_old_says_so() {
     assert!(v["held_back"]["owner_can"].as_str().unwrap().contains("first on the node's PATH"));
     assert!(!v["why"].as_str().unwrap().contains("no JavaScript runtime"), "{v}");
 }
+
+/// Whether a called route's answer holds its records is read on the answer whole, where a confirming browse saw them
+/// (`Heard::records_at`), never on the reply's view of it: the fields a reply shows (here the ones an agent named, as a
+/// feed's view keeps only its text) leave the place out of a right answer, and read there a confirmed route was served
+/// by the browser for every value (a news feed's confirmed route, live). The reply says how many records it holds there.
+#[test]
+fn a_routes_records_are_read_on_its_answer_whole_not_on_the_replys_view() {
+    let rows: Vec<String> = (0..60).map(|n| format!(r#"{{"id":{n},"title":"teapot number {n}, glazed stoneware from the shop's own kilns","price":{n}}}"#)).collect();
+    let body: &'static str = Box::leak(format!(r#"{{"query":"teapot","results":[{}]}}"#, rows.join(",")).into_boxed_str());
+    let (home, rt, node, a, port) = node_and_site("records-on-the-whole", vec![(200, body)]);
+    let url = format!("http://127.0.0.1:{port}/api/items?q=teapot");
+    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
+    store::update_route(&route.id, |r| {
+        r.provisional = false;
+        r.heard.said_back = Some("teapot".into());
+        r.heard.records_at = Some("results".into());
+        r.fields = vec!["query".into()];
+        r.judged.fields = true;
+    })
+    .unwrap();
+    let body = DoBody { goal: "search the items".into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
+    assert_eq!(r["how"], "called", "{r}");
+    assert!(r["result"]["data"].get("results").is_none(), "the reply's view holds only the named field: {r}");
+    assert_eq!(r["result"]["records"], json!(60), "{r}");
+    // An answer without the place holds no records there, whatever its view shows.
+    let stored = store::load_route(&route.id).unwrap();
+    assert_eq!(crate::run::records_where_seen(&stored, &json!({ "query": "teapot", "earlier": [{ "title": "teapot" }] })), Some(None));
+    assert_eq!(crate::run::records_where_seen(&stored, &json!({ "query": "qzxv", "results": [] })), Some(Some(0)), "an empty list there is the site finding nothing");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A page that is its own data (its address answers with JSON, and the route's call is that address) answers with
+/// itself, whatever its address's words name: a dashboard's data lists leases and transactions and never says
+/// "dashboard". Held to a subject read from its own address, the right answer read as "other things" and the page was
+/// walked, learning nothing (a live data address, and its relearn). A page about one thing answered by another call's
+/// list of other things is still not its answer.
+#[test]
+fn a_page_that_is_its_own_data_answers_with_itself() {
+    let graph = |url: &str| serde_json::from_value(json!({ "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }], "provisional": false })).unwrap();
+    let page = "https://console.example/v1/dashboard-data";
+    let route = store::Route::from_graph("r".into(), "get dashboard stats".into(), page.into(), graph(page)).unwrap();
+    let subject = crate::learn::subject_of(page, "get dashboard stats");
+    let none = HashMap::new();
+    let data = json!({ "ok": true, "data": { "latestTransactions": [{ "hash": "A1F0", "fee": 12 }, { "hash": "B7C2", "fee": 9 }, { "hash": "C3D9", "fee": 4 }], "now": { "activeLeaseCount": 811 } } });
+    let ask = Asked { url: page, goal: "get dashboard stats", subject: &subject, reworded: false, sibling: false, given: &none };
+    assert!(!subject.is_empty(), "the address names something: {subject:?}");
+    assert_eq!(unanswered(&data, &route, &ask), None, "the page's own data");
+    let templated = store::Route::from_graph("t".into(), "downloads".into(), page.into(), graph("https://api.example/downloads/range/{path[2]}/{path[3]}")).unwrap();
+    assert!(calls_the_page_itself(&templated, "https://api.example/downloads/range/2026-09-01:2026-09-30/mongodb"));
+    assert!(!calls_the_page_itself(&templated, "https://api.example/downloads/point/last-week/mongodb"));
+    let coin = "https://coins.example/coins/bitcoin";
+    let other = store::Route::from_graph("o".into(), "price".into(), coin.into(), graph("https://coins.example/api/rankings")).unwrap();
+    let subject = crate::learn::subject_of(coin, "get the price");
+    let ranking = json!({ "ok": true, "data": [{ "name": "ether" }, { "name": "dogecoin" }, { "name": "solana" }] });
+    assert!(unanswered(&ranking, &other, &Asked { url: coin, goal: "get the price", subject: &subject, reworded: false, sibling: false, given: &none }).is_some(), "another call's list of other things");
+}
+
+/// A learn whose first reply came from the walk writes the route's first answer as its first sighting, as a call's
+/// does: the next value is then served warm by the route's own call, its answer held against that first one, with no
+/// browser (`browser: "never"`). Without the sighting, the next value's call had nothing to be held against and went
+/// to the browser on doubt.
+#[test]
+fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_call() {
+    // An item looked up by its number: the answer says the number once, so only the first sighting's answer tells a
+    // right answer for the next number from a call deaf to it (`confirm::by_its_call`, a value that names a thing).
+    let item = |id: &str, name: &str, price: u32| -> &'static str {
+        Box::leak(serde_json::json!({ "item": { "sku": id, "name": name, "price": price, "maker": format!("{name} works of the old town"), "about": format!("A {name}, made by hand and finished in the workshop"),
+            "material": format!("{name} timber and metal"), "care": format!("Wipe the {name} with a dry cloth"), "shipping": format!("The {name} ships in five days"), "stock": price % 7 } }).to_string().into_boxed_str())
+    };
+    let (home, rt, node, a, port) = node_and_site("first-from-the-walk", vec![(200, item("7731", "brass desk lamp", 40)), (200, item("8842", "oak writing desk", 310)), (200, item("8842", "oak writing desk", 310))]);
+    let url = format!("http://127.0.0.1:{port}/api/item?id=7731");
+    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "details of this item", "You") else { panic!("a JSON url is its own route") };
+    // The first reply, as the walk path makes it: the walk's own answer for 7731.
+    let inputs = goal::inputs_for(&route, &url, HashMap::new());
+    let subject = crate::learn::subject_of(&url, "details of this item");
+    let ask = Asked { url: &url, goal: "details of this item", subject: &subject, reworded: false, sibling: false, given: &inputs };
+    let first = goal::take_the_walks_answer(&route, &inputs, &[], &serde_json::from_str(item("7731", "brass desk lamp", 40)).unwrap(), &ask).expect("the walk's answer answers");
+    assert!(first["data"].to_string().contains("brass desk lamp"), "{first}");
+    let next = format!("http://127.0.0.1:{port}/api/item?id=8842");
+    let again = DoBody { goal: "details of this item".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, again)).await.expect("answered") });
+    let r = r.unwrap_or_else(|f| panic!("served warm, no browser: {f:?}"));
+    assert_eq!((r["how"].as_str(), r["route"]["verdict"].as_str()), (Some("called"), Some("agreed")), "{r}");
+    assert!(r["result"]["data"].to_string().contains("oak writing desk") && !r["result"]["data"].to_string().contains("brass"), "{r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Calls first: a route learned on one value is called for the next, the agent's own ask, and its answer stands by the
+/// readers a confirming browse holds it to (the new value's own records, said back by them, not the first value's
+/// again): it is served warm, the call is the route's second sighting and the route stands confirmed, and no browser
+/// is opened (`browser: "never"` would fail a browse). Before, the browser served the first new value of every route
+/// of one sighting (3 to 45 s on the owner's real routes, where PR 542 called them warm).
+#[test]
+fn a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands() {
+    let body = |w: &str| -> &'static str { Box::leak(serde_json::json!({ "query": w, "results": (0..6).map(|n| json!({ "id": n, "title": format!("{w} item number {n}") })).collect::<Vec<_>>() }).to_string().into_boxed_str()) };
+    let (home, rt, node, a, port) = node_and_site("calls-first", vec![(200, body("kettle")), (200, body("teapot"))]);
+    let url = format!("http://127.0.0.1:{port}/api/items?q=kettle");
+    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
+    crate::learn::sighted::called(&route, &HashMap::new(), Some(&serde_json::from_str(body("kettle")).unwrap()), true, 40, 0);
+    let next = format!("http://127.0.0.1:{port}/api/items?q=teapot");
+    let ask = DoBody { goal: "search the items".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, ask)).await.expect("answered") }).unwrap();
+    assert_eq!(r["how"], "called", "{r}");
+    assert_eq!(r["route"]["verdict"], "agreed", "{r}");
+    assert!(r["result"]["data"].to_string().contains("teapot item number 2"), "{r}");
+    let stood = store::load_route(&route.id).expect("the route stands");
+    assert!(!stood.provisional && stood.heard.said_back.as_deref() == Some("teapot") && stood.heard.records_at.as_deref() == Some("results"), "{:?}", stood.heard);
+    let _ = std::fs::remove_dir_all(&home);
+}

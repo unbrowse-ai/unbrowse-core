@@ -132,6 +132,52 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             failed = failed.or(fail(json!(format!("its answer takes nothing from {}, so the page is learned", deaf.join(", ")))));
             continue;
         }
+        // Calls first (`own_asks::calls_first`): a route learned from one sighting, asked a value it was not learned on,
+        // is called for it, the agent's own ask. An answer that stands by the readers a confirming browse holds it to,
+        // read whole (`confirm::by_its_call`), is served, and that call is the route's second sighting: the route stands
+        // confirmed. One in doubt is served by the browser below. A route that is its own page's data (a JSON or a feed
+        // address, `calls_the_page_itself`) has no page a browser could confirm it by: its doubt is said, and the page is
+        // learned again as the goal goes on (a plain request), never walked to learn nothing.
+        if learn::own_asks::confirms_by_use() && learn::own_asks::calls_first() && !url.is_empty() && !browsed && learn::confirm::served_by_the_browser(&route, &inputs) {
+            let began = std::time::Instant::now();
+            let doubt = match do_call_fields(node, a, route.id.clone(), inputs.clone(), vec!["*".to_string()]).await {
+                Ok(r) if r["ok"].as_bool() == Some(true) => {
+                    let whole = r["truncated"]["whole"].as_str().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_else(|| r["data"].clone());
+                    let reply = crate::run::as_a_reply(&route, &inputs, &body.fields, whole.clone());
+                    let held = unanswered(&reply, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &inputs }).map(|w| w.as_str().unwrap_or("its answer is not this page's").to_string());
+                    match held.map_or_else(|| learn::confirm::by_its_call(&route, &inputs, &whole), Err) {
+                        Ok((place, said)) => {
+                            let standing = store::update_route(&route.id, |r| {
+                                r.provisional = false;
+                                r.heard.said_back = Some(said.clone());
+                                if place.is_some() {
+                                    r.heard.records_at = place.clone();
+                                }
+                            })
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| route.clone());
+                            eprintln!("   [confirm] {}: agreed by its own call for the value, {} ms", route.id, began.elapsed().as_millis());
+                            let reply = crate::run::as_a_reply(&standing, &inputs, &body.fields, whole);
+                            let mut out = json!({ "how": "called", "route": route_json(&standing), "result": own_records(reply, &subject, &body.fields) });
+                            out["result"]["answered_by"] = json!("the route's call");
+                            out["route"]["verdict"] = json!("agreed");
+                            return Ok(out);
+                        }
+                        Err(why) => why,
+                    }
+                }
+                Ok(r) => r["error"].as_str().unwrap_or("its call failed").to_string(),
+                Err((_, e)) => e,
+            };
+            eprintln!("   [confirm] {}: in doubt by its own call for the value: {doubt}", route.id);
+            if calls_the_page_itself(&route, &url) {
+                failed = failed.or(fail(json!(format!("its call for this value does not stand on its own: {doubt}"))));
+                continue;
+            }
+            queue.push_front((route.clone(), true));
+            continue;
+        }
         // A route learned from one sighting, asked a value it was not learned on, with the switch on: the browser
         // serves the ask, a walk of this page for the value, and the route is called once beside it and compared
         // (`learn::confirm`). The reply is what the walk's own call answered for the value, never the first route's
@@ -405,8 +451,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     .as_deref()
                     .filter(|_| takes_the_walks_answer(&route))
                     .and_then(|w| learn::walks_answer(&node.walks, w, &route, &inputs))
-                    .map(|data| crate::run::as_a_reply(&route, &inputs, &body.fields, data))
-                    .filter(|r| unanswered(r, &route, &ask).is_none());
+                    .and_then(|whole| take_the_walks_answer(&route, &inputs, &body.fields, &whole, &ask));
                 if let Some(r) = from_the_walk {
                     first_call_behind(node, a, &route, &inputs, &body.fields, &url, &subject);
                     break Ok((route, BY_THE_WALK, r));
@@ -655,6 +700,19 @@ pub(super) fn found_nothing_of_the_goal(
     asks(&route.graph, &walked).is_some_and(|own| holds_goal(&own, goal))
 }
 
+/// Whether `route`'s call is the page `url` itself: the same host and the same path, piece by piece, a piece the route
+/// fills from its caller standing for any. Such a page answers with data, and that data is the page.
+pub(super) fn calls_the_page_itself(route: &store::Route, url: &str) -> bool {
+    let (Some(step), Ok(page)) = (route.graph.steps.last(), url::Url::parse(url)) else { return false };
+    let address = step.url.split('?').next().unwrap_or_default();
+    let Some((host, path)) = address.split_once("://").and_then(|(_, rest)| rest.split_once('/').map(|(h, p)| (h.to_string(), p.to_string()))) else { return false };
+    let pieces: Vec<&str> = page.path_segments().map(|s| s.filter(|p| !p.is_empty()).collect()).unwrap_or_default();
+    let theirs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    page.host_str().is_some_and(|h| h.eq_ignore_ascii_case(&host))
+        && pieces.len() == theirs.len()
+        && pieces.iter().zip(&theirs).all(|(a, b)| b.contains('{') || a.eq_ignore_ascii_case(b))
+}
+
 /// What `unanswered` says of an answer without what the goal asks for.
 pub(super) const LACKS_THE_GOAL: &str = "its answer doesn't hold what this goal asks for";
 
@@ -674,15 +732,18 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
         return Some(json!(LACKS_THE_GOAL));
     }
     // A page for one thing answered with a list of others (a ranking that holds this coin on one page and not on the
-    // next) is not this page's answer.
-    if ok && !ask.subject.is_empty() && records(data) && !learn::data_names(data, ask.subject) {
+    // next) is not this page's answer. A page that is its own data is not a page for one thing: its address is the
+    // call's (`calls_the_page_itself`), and its answer is the page whatever its address's words name.
+    if ok && !ask.subject.is_empty() && records(data) && !learn::data_names(data, ask.subject) && !calls_the_page_itself(route, ask.url) {
         return Some(json!("its answer lists other things, never this page's"));
     }
     // An answer that says what the walk was asked and nothing of what this call asked answers the walk, whatever the
     // site's status says: some value of the walk's rode along where no input reaches it.
     // A route a confirming browse saw answer with records at a place answers without that place: no records for the
     // value asked (the page's title, its chrome, the session's earlier searches), whatever else it says.
-    if ok && page && learn::confirm::lacks_its_records(route, data) {
+    // Read by the call on its answer whole (`run::records_where_seen`), never on `data`: the reply's fields and its cut
+    // may leave the place out of a right answer.
+    if ok && page && r.get("records").is_some_and(Value::is_null) {
         return Some(json!("its answer holds no records where the browser saw this route's records"));
     }
     if ok && page && answers_the_walk(route, ask.given, data) {
@@ -1660,6 +1721,30 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
         });
     }
     Ok((route, by, walk))
+}
+
+/// The reply a learn's first answer makes when the walk answered (`learn::walks_answer`, `whole` as the site sent it):
+/// shaped as a call's (`run::as_a_reply`), with `records` counted on the whole answer where the route's records were
+/// seen (`run::records_where_seen`), as a call's reply carries it, so `unanswered` reads it alike.
+pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &Value) -> Value {
+    let mut r = crate::run::as_a_reply(route, inputs, fields, whole.clone());
+    if let Some(records) = crate::run::records_where_seen(route, whole) {
+        r["records"] = json!(records);
+    }
+    r
+}
+
+/// A learn's first reply from the walk's own answer (`whole`, as the site sent it), when it answers the ask as a call's
+/// answer would (`unanswered`): the reply (`walk_served`), and the route's first answer written whole as a call's
+/// sighting is (`sighted::called`, as `run.rs` writes one): the answer a later value's own call is held against (calls
+/// first, `confirm::by_its_call`). None, and nothing written, where it doesn't answer.
+pub(super) fn take_the_walks_answer(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &Value, ask: &Asked) -> Option<Value> {
+    let r = walk_served(route, inputs, fields, whole);
+    if unanswered(&r, route, ask).is_some() {
+        return None;
+    }
+    learn::sighted::called(route, &HashMap::new(), Some(whole), true, 0, 0);
+    Some(r)
 }
 
 /// Whether a learn's first reply may be the walk's own answer for the value: the route's call writes nothing, so the

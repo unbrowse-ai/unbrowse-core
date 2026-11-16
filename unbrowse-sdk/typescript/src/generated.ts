@@ -183,6 +183,8 @@ export type CallResult = {
   also_sends?: RouteStep[];
   notes?: string[];
   more?: Record<string, string>;
+  /** How many records the answer holds where a confirming browse saw this route's records, read on the answer whole before the reply chose its fields or cut it: 0 is the site finding nothing, null an answer without that place. Absent where no place was seen. */
+  records?: number | null;
   bounties?: BountyAsks;
   browser?: boolean;
   outcome?: Outcome;

@@ -3721,6 +3721,14 @@ fn shows_nothing(e: &Exchange, shown: &unbrowse_learn::shown::Shown, site: &str,
 /// the goal asks for that has a look of its own (a price, a link, a day), and names what it is about, the thing the
 /// page names for a goal for one thing, or every name a goal for a list spells in capitals. A call that fails is never
 /// kept for the goal, or every later call for it would answer something else.
+/// Whether `e` is the page `page` itself: the walk's main document at the page's own address (its host and path), as a
+/// page that is its own data is walked. A route's call that is the page is read the same way at call time
+/// (`api::goal::calls_the_page_itself`).
+fn is_the_page_itself(e: &Exchange, page: &str) -> bool {
+    let Ok(page) = url::Url::parse(page) else { return false };
+    e.is_main_document() && e.url.host_str() == page.host_str() && e.url.path().trim_end_matches('/') == page.path().trim_end_matches('/')
+}
+
 fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &str, trace: &Trace) -> Option<String> {
     // A page that says it wants a person is the site's check, wherever the walk's browser was sent to meet it: never
     // the page that was asked for, and never a route. Only a short page: a long one that mentions the word among its
@@ -3845,8 +3853,10 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
         return Some(format!("its answer never names {}", subject.join(" or ")));
     }
     // A list answers a page for one thing only when one of its records is that thing: a ranking of others that names
-    // it elsewhere (a heading, a tag) is about something else.
-    if !subject.is_empty() && h.records >= 2 && e.json_body().is_some_and(|v| lists_others(&v, &subject)) {
+    // it elsewhere (a heading, a tag) is about something else. A page that is its own data (the document at the
+    // page's own address answered with JSON) is no page for one thing answered by a list: its list is the page
+    // (a package's downloads by day, named once at its head).
+    if !subject.is_empty() && h.records >= 2 && !is_the_page_itself(e, page) && e.json_body().is_some_and(|v| lists_others(&v, &subject)) {
         return Some(format!("its records never name {}", subject.join(" or ")));
     }
     None
@@ -5358,8 +5368,8 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // The pieces of the page's path that are the caller's, on the site's word (`trial::callers_own`): asked once,
     // before anything is probed with them, so no probe replaces a word of the address.
     let read_path = || {
-        let read = walks.0.locked().get(&view.walk).map(|w| path_inputs(url, goal, &w.trace));
-        read.map(|(in_path, by)| (if node.is_some() { trial::callers_own(url, in_path) } else { in_path }, by))
+        let read = walks.0.locked().get(&view.walk).map(|w| (path_inputs(url, goal, &w.trace), w.trace.exchanges.iter().find_map(|e| e.request_header("user-agent").map(String::from))));
+        read.map(|((in_path, by), walked)| (if node.is_some() { trial::callers_own(url, in_path, walked.as_deref()) } else { in_path }, by))
     };
     let mut callers_path = read_path();
     let (mut walk_deaf, deaf_names) = if second_walk() { deaf_on_a_second_walk(walks, &view, url, callers_path.as_ref().map(|(p, _)| p.as_slice()).unwrap_or_default(), id, who) } else { Default::default() };
@@ -5580,12 +5590,36 @@ pub(crate) fn the_walk_found_nothing(trace: &Trace, index: usize, route: &Route,
         return None;
     }
     let e = trace.exchanges.get(index)?;
+    if saw_records_for(trace, asked) {
+        return None;
+    }
     let read = confirm::as_the_route_reads(route, e, asked)?;
     let shown = page_shown(&trace.exchanges, url, &[]);
     let values: Vec<&str> = asked.iter().map(String::as_str).collect();
     let walked = unbrowse_learn::answer::Walked::of(e, Some(&shown));
     unbrowse_learn::answer::lists_nothing_walked(&read, &values, None, Some(&walked)).then(|| {
         format!("the site answered the page's ask for {} and lists nothing for it: a walk that saw no record teaches no route", values.iter().map(|v| format!("\"{v}\"")).collect::<Vec<_>>().join(", "))
+    })
+}
+
+/// Whether the walk saw records for a value it was asked (`asked`): one of its calls sends the value (a piece of its
+/// address, a key of its query, its body) and answered, 2xx, with a list of records (two objects or more). Such a walk
+/// did not find nothing, whichever of its calls was picked: a page that draws its charts from calls carrying its own
+/// address's word reads as its headings alone, and the calls hold the records.
+fn saw_records_for(trace: &Trace, asked: &[String]) -> bool {
+    fn lists_records(v: &serde_json::Value, depth: usize) -> bool {
+        match v {
+            _ if depth > 32 => false,
+            serde_json::Value::Array(items) => items.iter().filter(|x| x.is_object()).count() >= 2 || items.iter().any(|x| lists_records(x, depth + 1)),
+            serde_json::Value::Object(o) => o.values().any(|x| lists_records(x, depth + 1)),
+            _ => false,
+        }
+    }
+    let asked: Vec<String> = asked.iter().map(|a| a.trim().to_lowercase()).filter(|a| a.chars().count() >= 3).collect();
+    trace.exchanges.iter().any(|e| {
+        (200..300).contains(&e.status)
+            && unbrowse_learn::slots::slots(e).iter().any(|s| asked.iter().any(|a| s.value.trim().eq_ignore_ascii_case(a)))
+            && e.own_json().is_some_and(|v| lists_records(&v, 0))
     })
 }
 
@@ -7991,6 +8025,61 @@ mod tests {
         assert_eq!(not_the_page(&moved, url), None, "a page that moved is the page");
         let recovered = Trace { exchanges: vec![main_page(404, url, "<html></html>"), main_page(200, url, "<html><body>Phones</body></html>")], inputs: vec![] };
         assert_eq!(not_the_page(&recovered, url), None, "a page the site went on to serve");
+    }
+
+    /// A page that is its own data, the document at the agent's own address answered with JSON, is the page whatever its
+    /// list holds: a package's downloads by day, named once at its head, are not a list of other things on a page about
+    /// the package (a live data address: its confirming browse learned nothing and a right route was marked failing).
+    /// The same list from another call, on a page for the package, still lists others.
+    #[test]
+    fn a_page_that_is_its_own_data_is_not_held_to_a_list_of_others() {
+        let url = "https://api.reg.example/downloads/range/2026-09-01:2026-09-30/kettlejs";
+        let days: Vec<serde_json::Value> = (1..=30).map(|d| serde_json::json!({ "day": format!("2026-09-{d:02}"), "downloads": 40_000 + d * 17 })).collect();
+        let body = serde_json::json!({ "start": "2026-09-01", "end": "2026-09-30", "package": "kettlejs", "downloads": days }).to_string();
+        let mut doc = main_page(200, url, &body);
+        doc.response_mime = "application/json".into();
+        doc.response_headers = vec![("content-type".into(), "application/json".into())];
+        let walk = Trace { exchanges: vec![doc.clone()], inputs: walk_inputs(url, &[]) };
+        let goal = "get daily download counts for an npm package over a date range";
+        let asked = vec!["2026-09-01:2026-09-30".to_string(), "kettlejs".to_string()];
+        assert!(is_the_page_itself(&walk.exchanges[0], url));
+        assert_eq!(fails_goal(&walk.exchanges[0], goal, url, &asked, "", &walk), None);
+        let page = "https://reg.example/package/kettlejs";
+        let mut call = doc;
+        call.url = "https://api.reg.example/v1/trending?range=month".parse().unwrap();
+        call.main_frame = None;
+        call.resource_type = Some("XHR".into());
+        assert!(!is_the_page_itself(&call, page));
+    }
+
+    /// A page that draws its charts from calls carrying its own address's word reads as its headings alone, and its
+    /// calls hold the records: the walk saw records for the value and did not find nothing, whichever call was picked
+    /// (a live stats page answered `answered_empty` though its calls listed 24 and 7 records). A call carrying the
+    /// value that lists no records (names, a count) is no such sighting.
+    #[test]
+    fn a_walk_whose_calls_listed_records_for_the_value_did_not_find_nothing() {
+        let url = "https://chain.example/en/stats/miner";
+        let page = main_page(200, url, "<html><head><title>Miner stats</title></head><body><main><h1>Miner stats</h1><h2>Network power</h2><p>miner</p></main></body></html>");
+        let series: Vec<serde_json::Value> = (0..24).map(|n| serde_json::json!({ "height": 5_000_000 + n, "timestamp": 1_794_000_000 + n * 3600, "rewardPerByte": 0.000_12 })).collect();
+        let call = |at: &str, body: String| Exchange {
+            method: "GET".into(),
+            url: at.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(body),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let walk = Trace { exchanges: vec![page.clone(), call("https://chain.example/api/v1/stats/miner/reward-per-byte?duration=24h", serde_json::Value::Array(series).to_string())], inputs: walk_inputs(url, &[]) };
+        let asked = vec!["miner".to_string()];
+        let route = route_of(&walk, 0, "get mining charts", url, true, &[], &[]).expect("the page as a route");
+        assert_eq!(the_walk_found_nothing(&walk, 0, &route, url, &asked), None);
+        let names = Trace { exchanges: vec![page, call("https://chain.example/api/v1/stats/miner/names", r#"{"names":["f01","f02"],"count":2}"#.into())], inputs: walk_inputs(url, &[]) };
+        assert!(!saw_records_for(&names, &asked), "names and a count are no records");
+        assert!(saw_records_for(&walk, &asked));
     }
 
     /// A value the site cannot place, turned away to another page (its front page, with a marker of its own and none of

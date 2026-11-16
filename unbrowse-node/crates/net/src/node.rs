@@ -344,22 +344,31 @@ pub struct Load {
     pub refused_kad: u64,
 }
 
-#[derive(NetworkBehaviour)]
-struct Behaviour {
-    kad: Gated<OwnPort<kad::Behaviour<MemoryStore>>>,
-    identify: identify::Behaviour,
-    hello: OwnPort<request_response::json::Behaviour<Hello, Claim>>,
-    listings: OwnPort<request_response::json::Behaviour<ListingsAsk, ListingsAnswer>>,
-    body: OwnPort<request_response::Behaviour<BodyCodec>>,
-    tower: OwnPort<request_response::Behaviour<TowerCodec>>,
-    leaving: OwnPort<request_response::json::Behaviour<Leaving, Left>>,
-    gossip: gossipsub::Behaviour,
-    ping: ping::Behaviour,
-    autonat: autonat::Behaviour,
-    relay: relay::Behaviour,
-    relay_client: relay::client::Behaviour,
-    dcutr: dcutr::Behaviour,
+// `NetworkBehaviour` generates the code that Rust 1.100 reports as an `unreachable call` (rust-lang/rust, lint
+// `unreachable_code`): a sub-behaviour whose handler event is uninhabited (`Infallible`) is handed that event, and the
+// call can never run. The code is the macro's, not ours, so the allow covers this module and the struct alone.
+mod derived {
+    #![allow(unreachable_code)]
+    use super::*;
+
+    #[derive(NetworkBehaviour)]
+    pub(super) struct Behaviour {
+        pub(super) kad: Gated<OwnPort<kad::Behaviour<MemoryStore>>>,
+        pub(super) identify: identify::Behaviour,
+        pub(super) hello: OwnPort<request_response::json::Behaviour<Hello, Claim>>,
+        pub(super) listings: OwnPort<request_response::json::Behaviour<ListingsAsk, ListingsAnswer>>,
+        pub(super) body: OwnPort<request_response::Behaviour<BodyCodec>>,
+        pub(super) tower: OwnPort<request_response::Behaviour<TowerCodec>>,
+        pub(super) leaving: OwnPort<request_response::json::Behaviour<Leaving, Left>>,
+        pub(super) gossip: gossipsub::Behaviour,
+        pub(super) ping: ping::Behaviour,
+        pub(super) autonat: autonat::Behaviour,
+        pub(super) relay: relay::Behaviour,
+        pub(super) relay_client: relay::client::Behaviour,
+        pub(super) dcutr: dcutr::Behaviour,
+    }
 }
+use derived::{Behaviour, BehaviourEvent};
 
 /// AutoNAT as the network runs it. A peer may confirm a private address: on a LAN or a tailnet the nodes that dial
 /// this one are on that network too. Dial-backs it does for others are few, each to the address the asker is seen at.
@@ -580,14 +589,16 @@ impl Net {
         gossip.with_peer_score(params, thresholds)?;
         let gate = KadGate::new();
         let kad_gate = gate.clone();
-        let mut swarm = libp2p::SwarmBuilder::with_existing_identity(key)
+        let builder = libp2p::SwarmBuilder::with_existing_identity(key)
             .with_tokio()
             .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
             .map_err(|e| e.to_string())?
             .with_quic()
             .with_relay_client(noise::Config::new, yamux::Config::default)
-            .map_err(|e| e.to_string())?
-            .with_behaviour(|k, relay_client| Behaviour {
+            .map_err(|e| e.to_string())?;
+        // The closure returns a `Behaviour`, not a `Result`, so `with_behaviour` cannot fail (its error type is
+        // `Infallible`): Rust 1.100 reports a `map_err` on it as an unreachable call, so the pattern takes the `Ok` alone.
+        let Ok(builder) = builder.with_behaviour(|k, relay_client| Behaviour {
                 kad: Gated::new(OwnPort::new(kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kcfg)), kad_gate),
                 identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), k.public()).with_agent_version(agent.clone())),
                 hello: OwnPort::new(request_response::json::Behaviour::with_codec(
@@ -623,10 +634,8 @@ impl Net {
                 relay: relay::Behaviour::new(peer_id, relay_config()),
                 relay_client,
                 dcutr: dcutr::Behaviour::new(peer_id),
-            })
-            .map_err(|e| e.to_string())?
-            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
-            .build();
+        });
+        let mut swarm = builder.with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120))).build();
         // A machine without IPv6, say, can't listen on every address asked for; the node needs one.
         let mut failed = Vec::new();
         for a in &cfg.listen {

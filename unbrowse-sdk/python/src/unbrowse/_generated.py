@@ -279,6 +279,8 @@ class CallResult(_CallResultRequired, total=False):
     also_sends: List[RouteStep]
     notes: List[str]
     more: Dict[str, str]
+    records: Optional[int]
+    """How many records the answer holds where a confirming browse saw this route's records, read on the answer whole before the reply chose its fields or cut it: 0 is the site finding nothing, null an answer without that place. Absent where no place was seen."""
     bounties: BountyAsks
     browser: bool
     outcome: Outcome

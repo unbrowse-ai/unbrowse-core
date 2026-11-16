@@ -287,6 +287,8 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
         // site holds nothing for, the API answers its envelope alone (the ask said back and its cache's bookkeeping,
         // no results place at all). Asked first, on a fresh node.
         "first-unknown-api" => simple("Search items", "fetch('/api/first-unknown-api/search?q=' + enc(q) + '&page_url=' + enc(location.href)).then(json).then(show);"),
+        "word-by-word" => simple("Search items", "fetch('/api/word-by-word/search?q=' + enc(q)).then(json).then(show);"),
+        "one-record" => simple("Item", "fetch('/api/one-record/search?q=' + enc(q)).then(json).then(show);"),
         // A search page the server renders: results in its main part, a heading's word linking to the site's
         // categories, sponsors after its footer. For a value the site holds nothing for, it says so under its
         // headings and links only from that frame. Asked first, on a fresh node.
@@ -590,6 +592,24 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             .into_response()
         }
         "first-unknown-api" => Json(results(&id, &q)).into_response(),
+        // A search that reads its value word by word: its records say the value's last word, one of them the value
+        // whole, and nothing says the ask back.
+        // One record for the value asked, an object and no list of records: the value said back as its code, its
+        // owner, its shelf and its counts of its own, empty lists of its traits, and its handles keyed by name.
+        "one-record" => {
+            let id = hex::encode(Sha256::digest(q.as_bytes()));
+            Json(json!({ "code": q, "kind": 0, "owner": { "id": format!("4{}", &id[..17]), "handle": "harbour", "avatar": &id[..32], "flags": 0 },
+                "shelf": { "id": format!("5{}", &id[17..35]), "label": "Kilns", "level": 2, "traits": [] },
+                "counts": { "held": 4211, "seen": 389, "badges": [] }, "handles": { format!("{q} two"): 1 } }))
+            .into_response()
+        }
+        "word-by-word" => {
+            let word = q.split_whitespace().last().unwrap_or_default().to_string();
+            let kinds = ["kiln report", "glaze story", "market notes", "maker review", "studio diary", "fair guide", "price watch", "craft letter"];
+            let mut rows: Vec<Value> = kinds.iter().enumerate().map(|(n, k)| json!({ "title": format!("{word} {k} {n}"), "price": 10 + n })).collect();
+            rows.push(json!({ "title": format!("{q} two"), "price": 99 }));
+            Json(json!({ "row": id, "results": rows })).into_response()
+        }
         "lies" => Json(results(&id, "kettle")).into_response(),
         "html-token" => {
             let visitor = cookie(&headers, "v").unwrap_or_default();
