@@ -30,10 +30,18 @@
 //!   unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,path>] [--writes|--reads] [--bounty <id> --entry <entry>]
 //!                                           say what a route's answer was: wrong for a page (the next `unb do` for it
 //!                                           learns it afresh), what it really is, or which fields are the answer
-//!   unb connect [agent index]               register this node with Claude Code as agent `index` (default: the key the
-//!                                           node made itself), starting the node first if it isn't running
-//!   unb mcp                                 the node's MCP server over stdio, for an agent's MCP config: each message
-//!                                           goes to the node signed with the token, which never leaves this process
+//!   unb connect [agent index] [--dry-run] [--yes]
+//!                                           register this node with Claude Code as agent `index` (default: the key the
+//!                                           node made itself), starting the node first if it isn't running. An older
+//!                                           Unbrowse's entries are shown first, backed up, and replaced once the new
+//!                                           one answers (`migrate`); without a terminal it only shows them unless
+//!                                           `--yes`
+//!   unb connect --undo [<time>] [--purge]   put back what connect replaced; --purge then deletes the backup
+//!   unb grant [<n> | first]                 let agent `n` (else the node's first key) be used by a client on this
+//!                                           machine: the owner is asked once, and the yes is kept as its grant
+//!   unb mcp [--agent <index|first>]         the node's MCP server over stdio, for an agent host to start: the agent's
+//!                                           token is read from its grant (`unb grant`), never a command line or
+//!                                           config, and each message goes to the node signed with it
 //!
 //! Every request is signed with the agent's token (`unbrowse_core::signed`): the token never goes over the wire, and an
 //! answer is used only when the node signed it.
@@ -44,12 +52,16 @@ use serde_json::{json, Value};
 
 #[path = "../signed_client.rs"]
 mod signed_client;
+#[path = "unb/legacy.rs"]
+mod legacy;
+#[path = "unb/migrate.rs"]
+mod migrate;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let base = std::env::var("UNBROWSE_NODE").unwrap_or_else(|_| "http://127.0.0.1:7788".into());
     if args.first().map(String::as_str) == Some("connect") {
-        return connect(&base, args.get(1).and_then(|i| i.parse().ok()));
+        return connect(&base, &args[1..]);
     }
     if args.first().map(String::as_str) == Some("grant") {
         return grant(args.get(1).map(String::as_str));
@@ -485,12 +497,58 @@ fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<Strin
     (words, url, inputs, fields)
 }
 
-/// Register agent `index` (else the key the node made itself) with Claude Code, its token handed straight to `claude
-/// mcp add` so it never passes through a terminal, a clipboard or a chat. The token comes from `unbrowse-node agent
-/// token`, which reads the root key wherever the node keeps it (the Keychain, or the 0600 file a dev build or a Linux
-/// machine with no keystore uses). A machine where the node has never run gets it started here, and connect waits for
-/// it to make its first key, so `npm i -g unbrowse && unbrowse connect` works on a fresh machine.
-fn connect(base: &str, index: Option<u32>) -> ExitCode {
+/// Register agent `index` (else the key the node made itself) with Claude Code. The entry names the agent (`unb mcp
+/// --agent <index|first>`), so no command line, config or printed text holds its token. A machine where the node has
+/// never run gets it started here, and connect waits for it to make its first key, so `npm i -g unbrowse && unbrowse
+/// connect` works on a fresh machine. What an older Unbrowse left is found first and shown, and replaced only once the
+/// new entry answers (`migrate`).
+fn connect(base: &str, args: &[String]) -> ExitCode {
+    use std::io::IsTerminal;
+    let opts = match migrate::parse(args) {
+        Ok(o) => o,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return ExitCode::from(2);
+        }
+    };
+    let machine = legacy::Machine::here(base);
+    let root = unbrowse_files::private::home().join("migration");
+    let mut hosts = migrate::Real::here();
+    let mut out = std::io::stdout();
+    if let Some(at) = &opts.undo {
+        return match migrate::undo(&machine, &root, at.as_deref(), opts.purge, &mut hosts, &mut out) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let unb = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("unb"));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let plan = migrate::Plan::new(machine, migrate::entry(base, opts.index, &unb), root.join(migrate::stamp(now)));
+    print!("{}", plan.text());
+    match migrate::next(&opts, plan.changes(), std::io::stdin().is_terminal()) {
+        migrate::Next::OnlyShow if opts.dry_run => {
+            println!("\nDry run: nothing was changed.");
+            return ExitCode::SUCCESS;
+        }
+        migrate::Next::OnlyShow => {
+            println!("\nNothing was changed. Run `unbrowse connect` in a terminal to answer, or `unbrowse connect --yes` to go ahead.");
+            return ExitCode::SUCCESS;
+        }
+        migrate::Next::Go => {}
+        migrate::Next::Ask => {
+            print!("Continue? [Y/n] ");
+            let _ = std::io::Write::flush(&mut out);
+            let mut answer = String::new();
+            let _ = std::io::stdin().read_line(&mut answer);
+            if matches!(answer.trim().to_ascii_lowercase().as_str(), "n" | "no") {
+                println!("Nothing was changed.");
+                return ExitCode::SUCCESS;
+            }
+        }
+    }
     let program = node_program();
     let probe = signed_client::plain(std::time::Duration::from_secs(2));
     let started = !answers(&probe, base);
@@ -509,7 +567,7 @@ fn connect(base: &str, index: Option<u32>) -> ExitCode {
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    let token = match agent_token(&program, index, started.then_some(deadline)) {
+    let token = match agent_token(&program, opts.index, started.then_some(deadline)) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("{e}");
@@ -521,7 +579,7 @@ fn connect(base: &str, index: Option<u32>) -> ExitCode {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
-    let which = index.map(|i| format!("agent {i}")).unwrap_or_else(|| "your first agent".into());
+    let which = opts.index.map(|i| format!("agent {i}")).unwrap_or_else(|| "your first agent".into());
     match ask(base, &token, Req::Get("/v1/whoami".into(), None)) {
         Ok(v) if v.get("error").is_none() => eprintln!("{which} is live on the node: {}", v.get("agent").and_then(Value::as_str).unwrap_or("unnamed")),
         Ok(_) => {
@@ -536,34 +594,17 @@ fn connect(base: &str, index: Option<u32>) -> ExitCode {
     if let Some(said) = http.get(format!("{base}/v1/health")).send().and_then(|r| r.json::<Value>()).ok().as_ref().and_then(waiting_on_owner) {
         eprintln!("{said}");
     }
-    // Claude Code starts `unb mcp --agent <index>`, which reads the agent's token from the node's keystore when it starts
-    // and signs each message with it: the token is in no command line and no config, and Claude never sends it. An
-    // earlier `connect`'s entry (a bearer header, or the token in its environment) is replaced.
+    // Claude Code starts `unb mcp --agent <index>`, which reads the agent's token from the grant the owner's yes left
+    // (`agent_token` above) and signs each message with it: the token is in no command line and no config, and Claude
+    // never sends it. An earlier Unbrowse's entries (a bearer header, or the token in their environment) are replaced.
     drop(token);
-    let unb = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("unb"));
-    let _ = std::process::Command::new("claude").args(["mcp", "remove", "--scope", "user", "unbrowse"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-    let status = std::process::Command::new("claude").args(claude_mcp_add(base, index, &unb)).status();
-    match status {
-        Ok(s) if s.success() => ExitCode::SUCCESS,
-        Ok(_) => ExitCode::FAILURE,
+    match migrate::apply(&plan, &mut hosts, &mut out) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("couldn't run claude: {e}");
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }
-}
-
-/// The arguments to `claude mcp add` that register this node: `unb mcp`, naming the agent (`index`, else the node's own
-/// first key), never its token, so no command line and no config holds it.
-fn claude_mcp_add(base: &str, index: Option<u32>, unb: &std::path::Path) -> Vec<String> {
-    let mut args: Vec<String> = ["mcp", "add", "--scope", "user", "unbrowse", "--env"].map(String::from).to_vec();
-    args.push(format!("UNBROWSE_NODE={base}"));
-    args.push("--".into());
-    args.push(unb.display().to_string());
-    args.push("mcp".into());
-    args.push("--agent".into());
-    args.push(index.map(|i| i.to_string()).unwrap_or_else(|| "first".into()));
-    args
 }
 
 /// The token the owner granted agent `which` (`Some(n)`, or `None` for the node's first key): the grant file the node
@@ -809,7 +850,7 @@ mod tests {
     #[test]
     fn connect_puts_no_token_on_a_command_line_or_in_a_config() {
         for (index, named) in [(None, "first"), (Some(3), "3")] {
-            let args = claude_mcp_add("http://127.0.0.1:7788", index, std::path::Path::new("/opt/unb"));
+            let args = migrate::add_args("unbrowse", &migrate::entry("http://127.0.0.1:7788", index, std::path::Path::new("/opt/unb")));
             let line = args.join(" ");
             assert!(line.ends_with(&format!("-- /opt/unb mcp --agent {named}")), "{line}");
             assert!(!line.contains("UNBROWSE_AGENT_TOKEN") && !line.contains("unb_") && !line.contains("Bearer") && !line.contains("--transport"), "{line}");
