@@ -5241,8 +5241,8 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // The pieces of the page's path that are the caller's, on the site's word (`trial::callers_own`): asked once,
     // before anything is probed with them, so no probe replaces a word of the address.
     let read_path = || {
-        let read = walks.0.locked().get(&view.walk).map(|w| path_inputs(url, goal, &w.trace));
-        read.map(|(in_path, by)| (if node.is_some() { trial::callers_own(url, in_path) } else { in_path }, by))
+        let read = walks.0.locked().get(&view.walk).map(|w| (path_inputs(url, goal, &w.trace), w.trace.exchanges.iter().find_map(|e| e.request_header("user-agent").map(String::from))));
+        read.map(|((in_path, by), walked)| (if node.is_some() { trial::callers_own(url, in_path, walked.as_deref()) } else { in_path }, by))
     };
     let mut callers_path = read_path();
     let (mut walk_deaf, deaf_names) = if second_walk() { deaf_on_a_second_walk(walks, &view, url, callers_path.as_ref().map(|(p, _)| p.as_slice()).unwrap_or_default(), id, who) } else { Default::default() };
