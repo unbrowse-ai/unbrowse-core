@@ -38,3 +38,6 @@ unbrowse-sdk/python/src/unbrowse/app-team
 unbrowse-sdk/typescript/skill/
 unbrowse-sdk/typescript/manifest.json
 unbrowse-sdk/typescript/manifest.sig
+
+# Machine notes kept beside a working copy; never published (UNB-158)
+LOCAL-USE.md

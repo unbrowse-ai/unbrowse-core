@@ -92,8 +92,8 @@ fn a_chrome_shaped_transport_is_built_in_known_places() {
             "crates/learn/src/site.rs",
             // A plain request for a page nobody has walked yet: there is no sample, and the transport sends its own.
             "app/src/learn.rs",
-            // Whether an address is a page at all, with a word nobody searches for in one piece of its path: only the
-            // status is read, of an address no walk has seen.
+            // The address probe: it asks a page for a made-up word in place of one piece of its path and reads only the
+            // status, so there is no walked sample to give and the transport sends its own.
             "app/src/learn/trial.rs",
         ],
     );

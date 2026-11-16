@@ -970,7 +970,7 @@ test "settings choose the browser; an import says what it kept and what to delet
         "{\"name\":\"Brave\",\"path\":\"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser\",\"downloaded\":false}],\"downloading\":false,\"download_error\":null}");
     var t: ui.Tester = undefined;
     // Tall enough for every section down to the browser's, sharing's included.
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1900 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
     defer t.deinit();
     a.store.put(.update_status, "{\"running\":\"13.1.0\",\"enabled\":true,\"latest\":\"13.2.0\",\"min_version\":\"13.0.0\",\"outdated\":false,\"checking\":false,\"ready\":\"13.2.0\",\"error\":null}");
     a.go(.settings);
@@ -1238,7 +1238,7 @@ test "the node's address shows and copies with no Settlement deployed, from Mone
     t.settle(1);
     try std.testing.expect(t.hasText(me));
     try std.testing.expect(t.hasText("0x1234…5678"));
-    try t.clickText("Copy address");
+    try t.clickText("0x1234…5678");
     t.settle(0.5);
     try std.testing.expectEqualStrings(me, t.clipboard.items);
     a.go(.wallet);
@@ -1814,4 +1814,135 @@ test "a screen arrives as the landing's do: rising into place, then still; with 
     const first = t.findText("How an agent connects").?.y;
     t.settle(2);
     try std.testing.expectEqual(first, t.findText("How an agent connects").?.y);
+}
+
+/// One sign-in state, drawn at `w` by `h` and snapped as `name` (with UNB_SNAP_DIR), light or dark.
+fn signInShot(name: []const u8, dark: bool, w: f32, h: f32, setup: *const fn (a: *App) void) !void {
+    return signInShotAt(name, dark, w, h, setup, "");
+}
+
+/// `signInShot`, the page scrolled until `to` sits near the top of the sheet.
+fn signInShotAt(name: []const u8, dark: bool, w: f32, h: f32, setup: *const fn (a: *App) void, to: []const u8) !void {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.identity, "{\"address\":\"0x1234567890abcdef1234567890abcdef12345678\",\"created\":false}");
+    a.store.put(.money, money_funded);
+    a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
+    setup(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = w, .height = h, .dark = dark });
+    defer t.deinit();
+    t.settle(1.5);
+    if (to.len > 0) {
+        var i: usize = 0;
+        while (i < 80) : (i += 1) {
+            const r = t.findText(to) orelse break;
+            if (r.y < 160) break;
+            t.scroll(w * 0.6, h * 0.5, -40);
+        }
+        t.settle(1.5);
+    }
+    var buf: [96]u8 = undefined;
+    const shot = try std.fmt.bufPrint(&buf, "unb160-{s}{s}", .{ name, if (dark) "-dark" else "" });
+    snap(&t, shot);
+    if (std.c.getenv("UNB_SNAP_DIR") != null) count(&t, shot, w, h);
+}
+
+/// simple-surface's counts for what the frame shows: visible words, text blocks and controls.
+fn count(t: *ui.Tester, name: []const u8, w: f32, h: f32) void {
+    var words: usize = 0;
+    var blocks: usize = 0;
+    var controls: usize = 0;
+    for (t.ctx.nodes.items) |n| {
+        const r = n.rect;
+        if (r.x + r.w <= 0 or r.y + r.h <= 0 or r.x >= w or r.y >= h) continue;
+        if (n.style.control) controls += 1;
+        switch (n.content) {
+            .text => |tx| {
+                blocks += 1;
+                var it = std.mem.tokenizeAny(u8, tx.str, " \n\t");
+                while (it.next()) |_| words += 1;
+            },
+            else => {},
+        }
+    }
+    std.debug.print("UNB160-COUNT {s} words={d} blocks={d} controls={d}\n", .{ name, words, blocks, controls });
+}
+
+const money_funded = "{\"balance\":\"4.20\",\"available_to_spend\":\"4.20\",\"needed_to_start\":\"0.00\",\"payments\":\"open\"," ++
+    "\"parts\":{\"at_address\":\"0.40\",\"kept_for_fees\":\"0.05\",\"deposit\":\"3.80\",\"account_deposit\":null,\"signed\":\"0.12\"},\"agents\":[{\"index\":0,\"spent_today\":\"0.12\",\"pays_from\":\"node\"}],\"earnings\":{\"available\":\"0.00\",\"on_hold\":\"0.31\",\"security_hold\":\"0.00\"}}";
+
+const S = struct {
+    fn firstRunReading(a: *App) void {
+        a.store.put(.settings, settings_due);
+    }
+    fn firstRun(a: *App) void {
+        a.store.put(.settings, settings_due);
+        a.store.put(.terms_text, terms_text_long);
+    }
+    fn firstRunOff(a: *App) void {
+        firstRun(a);
+        a.keep_off = true;
+    }
+    fn firstRunFailed(a: *App) void {
+        firstRun(a);
+        a.fail("The node didn't answer: it may have stopped. Try again.");
+    }
+    fn moneyEmpty(a: *App) void {
+        a.store.put(.money, money_empty);
+        a.go(.wallet);
+    }
+    fn money(a: *App) void {
+        a.go(.wallet);
+    }
+    fn moneyDown(a: *App) void {
+        a.store.put(.chain_status, "{\"up\":false,\"error\":\"no answer from https://rpc.testnet.arc.io\",\"rpc\":\"https://rpc.testnet.arc.io\",\"deployment\":null,\"payments\":\"offline\"}");
+        a.go(.wallet);
+    }
+    fn settingsLink(a: *App) void {
+        a.go(.settings);
+    }
+    fn settingsWaiting(a: *App) void {
+        a.store.put(.link_status, "{\"owner\":null,\"waiting\":true,\"error\":null}");
+        a.go(.settings);
+    }
+    fn settingsFailed(a: *App) void {
+        a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":\"the sign-in wasn't finished in 15 minutes; start it again\"}");
+        a.go(.settings);
+    }
+    fn settingsLinked(a: *App) void {
+        a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
+        a.go(.settings);
+    }
+    fn moneyAdvanced(a: *App) void {
+        a.go(.wallet);
+        a.money_advanced = true;
+    }
+};
+
+const terms_text_long = "{\"version\":\"2026-11-01\",\"terms\":\"# Terms of Service\\n\\nYour node runs on your computer and joins a network of nodes run by other people. Routes go straight between nodes.\\n\\nWhat your node shares, serves and calls is your responsibility.\\n\\n- You keep your node's key.\\n- You can leave the network at any time in Settings.\",\"privacy\":\"# Privacy Policy\\n\\nWhat leaves this machine.\"}";
+
+test "the sign-in screens in every state, at the window's size (snapped with UNB_SNAP_DIR, UNB-160)" {
+    const W = 1180;
+    const H = 780;
+    try signInShot("first-run-reading", false, W, H, S.firstRunReading);
+    try signInShot("first-run", false, W, H, S.firstRun);
+    try signInShot("first-run", true, W, H, S.firstRun);
+    try signInShot("first-run-off", false, W, H, S.firstRunOff);
+    try signInShot("first-run-failed", false, W, H, S.firstRunFailed);
+    try signInShot("money-empty", false, W, H, S.moneyEmpty);
+    try signInShot("money", false, W, H, S.money);
+    try signInShot("money", true, W, H, S.money);
+    try signInShot("money-chain-down", false, W, H, S.moneyDown);
+    try signInShotAt("money-addresses", false, W, H, S.moneyAdvanced, "Addresses");
+    // The whole of Money's Advanced at once, so counts compare the same content.
+    try signInShot("money-advanced-full", false, W, 3600, S.moneyAdvanced);
+    try signInShotAt("settings-link", false, W, H, S.settingsLink, "Linked wallet");
+    try signInShotAt("settings-link", true, W, H, S.settingsLink, "Linked wallet");
+    try signInShotAt("settings-link-waiting", false, W, H, S.settingsWaiting, "Linked wallet");
+    try signInShotAt("settings-link-failed", false, W, H, S.settingsFailed, "Linked wallet");
+    try signInShotAt("settings-linked", false, W, H, S.settingsLinked, "Linked wallet");
 }

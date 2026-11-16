@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use unbrowse_core::{KeyStore, RootKey, Sealer};
+use unbrowse_core::{keystore, KeyStore, RootKey, Sealer};
 
 use crate::sync::Locked;
 use crate::store::{self, Activity};
@@ -148,7 +148,8 @@ impl Keep {
 
     fn put(&self, slot: Slot, site: &str, account: &str, secret: &str) -> Result<(), String> {
         let Some((sealer, dir)) = &self.sealed else {
-            return self.keystore(slot, site, account)?.set_password(secret).map_err(|e| e.to_string());
+            let item = self.keystore(slot, site, account)?;
+            return keystore::retrying(|| item.set_password(secret)).map_err(|e| e.to_string());
         };
         let name = sealed_name(slot, site, account);
         let sealed = sealer.seal(sealed_about(&name).as_bytes(), secret.as_bytes()).map_err(|e| e.to_string())?;
@@ -176,10 +177,12 @@ impl Keep {
                 return String::from_utf8(plain.to_vec()).map(|p| Some(Zeroizing::new(p))).map_err(|_| damaged());
             }
         }
-        match self.keystore(slot, site, account)?.get_password() {
+        let item = self.keystore(slot, site, account)?;
+        match keystore::retrying(|| item.get_password()) {
             Err(keyring::Error::NoEntry) => {
                 // A login imported by the other build is listed here with its secret under that build's name: read it there.
-                let secret = match self.other_build(slot, site, account)?.get_password() {
+                let other = self.other_build(slot, site, account)?;
+                let secret = match keystore::retrying(|| other.get_password()) {
                     Ok(secret) => Zeroizing::new(secret),
                     Err(keyring::Error::NoEntry) => return Ok(None),
                     Err(e) => return Err(e.to_string()),
@@ -205,9 +208,9 @@ impl Keep {
                 }
             }
         }
-        let _ = self.keystore(slot, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
+        let _ = self.keystore(slot, site, account).and_then(|e| keystore::retrying(|| e.delete_credential()).map_err(|e| e.to_string()));
         // `get` reads the other build's item too, so one left there would come back as this login's secret.
-        let _ = self.other_build(slot, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
+        let _ = self.other_build(slot, site, account).and_then(|e| keystore::retrying(|| e.delete_credential()).map_err(|e| e.to_string()));
     }
 }
 
