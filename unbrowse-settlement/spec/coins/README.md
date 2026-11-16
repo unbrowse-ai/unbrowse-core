@@ -411,7 +411,11 @@ unit.
 
 - **Launch** (`coin.launch`, `coin.per-entry`). A coin sits at its key, the content identifier, at most one per key.
   Its whole supply goes onto the curve, and the first buy pays no snipe tax. Only the entry's credited lister (R2.18)
-  or a bounty launches it. An exact copy is the same entry and keeps its first lister's credit and price (R2.21). A
+  or a bounty launches it. The contracts depart here: a bounty never launches a coin (PR #549 review item 2, departure
+  16 in `src/coins/README.md`, replay `D_NO_COIN`), so four replays stop at that step: `bounty_launch` (step 17),
+  `random_2` (17), `limit_not_filled` (22) and `bounty_released_by_use` (26). A fifth, `bounty_buys_trading`, stops at
+  step 29, where the model confirms inside the coin's snipe window and the contracts refuse (departure 17,
+  `D_CONFIRM_SNIPE`). An exact copy is the same entry and keeps its first lister's credit and price (R2.21). A
   near copy or a fix is a new entry with its own coin. The node's default first buy at listing
   (`decide.dev-buy-default-on`) is `coins_dev_buy`; `coins_current` lists without it.
 - **Curve** (`coin.curve`, `coin.snipe-tax`, `build.clank`). Constant product against UNB with virtual UNB only. The

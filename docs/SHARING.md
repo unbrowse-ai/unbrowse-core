@@ -270,9 +270,9 @@ With that yes, it runs under the owner's session for its site, and nothing it ea
 - **Heals happen in an empty profile.** With `shared_mint` on, its heal walks in an empty profile of its own, in the
   node's folder and removed with the call, never in the site's signed-in profile or a browser the owner has running.
 
-**Billing and keeping.** The use's receipt line names the node that served the body as its **server**, which is how the
-serving share is paid (R7.6). The line passes only if the call did, judged by the caller from what it received. Only a
-passed line keeps the body (`share::keep`): a body this node keeps is one its use was billed for. Once kept, the route
+**Billing and keeping.** The use's receipt line names the node that served the body as its **server**, which is paid
+no share (R7.6). The line passes only if the call did, judged by the caller from what it received. Only a passed line
+keeps the body (`share::keep`): a body this node keeps is one its use was billed for. Once kept, the route
 is reused with no new payment while it works (R3.12). When the owner serves kept routes (`serve_kept`, off by default),
 the node also seeds it and serves its listing, so the route stays findable while its contributor is offline (spec
 §103); off, using a route says nothing to the network. A kept route that fails is let go, and the
@@ -403,8 +403,9 @@ background pass) and those whose entries it is about to pick (`network_goal`, a 
 
 A node has one detail fee for every route it lists, set on Settlement (`setFee`). It starts at 0.01 USDC and, with auto
 pricing on (the default), moves at most once an epoch with its paid fetches and the median fee other contributors list
-for the same sites, between the owner's floor and ceiling (`main.rs` `reprice`, `peers::market_fee`). Each fee splits
-55 / 30 / 5 / 5 / 5 between the contributor, the site's escrow, the platform, the server the line names and the burn.
+for the same sites, between the owner's floor and ceiling (`main.rs` `reprice`, `peers::market_fee`). Each passed fee
+splits 65 / 30 / 5 between the route, the site's escrow and the burn (`LeanSettlement` `ROUTE_PCT = 65`). The route's
+share pays the stake behind the entry and buys its coin for the payer; no server and no platform is paid a share.
 The numbers, the gas and the claim timing are [MONEY.md §2 and §3](MONEY.md#3-where-money-flows).
 
 ---
