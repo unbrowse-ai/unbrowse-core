@@ -1231,12 +1231,36 @@ pub(crate) fn binary() -> Result<PathBuf, String> {
         .ok_or_else(|| format!("the node's browser program isn't installed: run `{}`, or set UNBROWSE_BROWSER to it", crate::browsers::INSTALL))
 }
 
+/// A command the node's browser doesn't take, ending with the door that does what it was for (UNB-148). The site's
+/// cookies and storage are its session, which the node keeps and the owner gives it: `session import` takes the
+/// owner's own sign-in for a site, and `session forget` drops the node's.
+fn not_taken(verb: &str, host: Option<&str>) -> String {
+    match verb {
+        "cookies" | "storage" | "state" | "session" => {
+            let host = host.filter(|h| !h.is_empty()).unwrap_or("<host>");
+            format!(
+                "the node's browser doesn't take {verb}: a site's cookies are the node's session for it, which the owner sets. To sign the node in as the owner, the owner runs `unbrowse-node session import {host}` (or `session forget {host}` to drop it); to sign in here, open the site's sign-in page and fill it"
+            )
+        }
+        _ => format!("the node's browser doesn't take {verb}; it takes {}", COMMANDS.join(", ")),
+    }
+}
+
+/// A flag the command doesn't read, ending with what to give instead (UNB-148): the flags the command does read, and
+/// for a flag that would pick the browser, its profile or its proxy, the owner's setting that does.
+fn flag_refused(verb: &str, flag: &str, flags: &[&str]) -> String {
+    let takes = if flags.is_empty() { format!("{verb} takes no flags: send it without {flag}") } else { format!("{verb} takes {}", flags.join(", ")) };
+    format!("{flag} isn't for agents here: the node picks the browser, its profile and its session (the owner picks the browser program with UNBROWSE_BROWSER); {takes}")
+}
+
 /// Checks the command is one an agent may give, and says which site it acts on: the opened page's, else the one
 /// named, else the last one `session` browsed.
 fn site_for(args: &[String], site: Option<&str>, session: &str) -> Result<(String, Option<url::Url>), String> {
     let verb = args.first().ok_or("say what to do, e.g. [\"open\", \"https://example.com\"] or [\"snapshot\", \"-i\"]")?;
     if !COMMANDS.contains(&verb.as_str()) {
-        return Err(format!("the node's browser doesn't take {verb}; it takes {}", COMMANDS.join(", ")));
+        let named = site.map(str::trim).filter(|s| !s.is_empty()).map(|s| site_of(s.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or(s)));
+        let host = named.or_else(|| LAST.locked().iter().find(|(w, _)| w == session).map(|(_, s)| s.clone()));
+        return Err(not_taken(verb, host.as_deref()));
     }
     if let Some((_, asks)) = ASKS.iter().find(|(v, _)| v == verb) {
         if let Some(what) = args.get(1).filter(|w| !asks.contains(&w.as_str())) {
@@ -1248,7 +1272,7 @@ fn site_for(args: &[String], site: Option<&str>, session: &str) -> Result<(Strin
     let flags = FLAGS.iter().find(|(v, _)| v == verb).map_or(&[][..], |(_, f)| *f);
     let number = |a: &str| a[1..].chars().any(|c| c.is_ascii_digit()) && a[1..].chars().all(|c| c.is_ascii_digit() || c == '.');
     if let Some(flag) = args[1..].iter().find(|a| a.starts_with('-') && a.len() > 1 && !flags.contains(&a.as_str()) && !number(a)) {
-        return Err(format!("{flag} isn't for agents here: the node picks the browser, its profile and its session"));
+        return Err(flag_refused(verb, flag, flags));
     }
     let opened = matches!(verb.as_str(), "open" | "goto" | "navigate")
         .then(|| args.get(1))
@@ -3418,6 +3442,24 @@ mod tests {
         assert!(refused(&["find", "label", "Password", "fill", "vault:a.example:me"]));
         assert!(refused(&["fill", "@e3", "vault:a.example:me", "extra"]));
         assert!(vault_fill(&args(&["fill", "@e3", "hunter22"])).is_none());
+    }
+
+    /// UNB-148: a refused command or flag ends with the door that does what the agent wanted, never the refusal alone.
+    /// Mined on the Deck, 1 to 15 Nov: `cookies clear` and `--executable-path` were refused with nothing to do next.
+    #[test]
+    fn a_refused_command_or_flag_names_the_door_that_works() {
+        let err = site_for(&args(&["cookies", "clear"]), Some("https://www.shop.co.uk/cart"), "").unwrap_err();
+        assert!(err.contains("`unbrowse-node session import shop.co.uk`"), "{err}");
+        assert!(err.contains("session forget shop.co.uk"), "{err}");
+        let err = site_for(&args(&["cookies", "get"]), None, "").unwrap_err();
+        assert!(err.contains("`unbrowse-node session import <host>`"), "{err}");
+        let err = site_for(&args(&["auth", "login"]), Some("a.example"), "").unwrap_err();
+        assert!(err.ends_with(&COMMANDS.join(", ")), "another verb still lists what the browser takes: {err}");
+        let err = site_for(&args(&["open", "https://example.com", "--executable-path", "/bin/sh"]), None, "").unwrap_err();
+        assert!(err.contains("UNBROWSE_BROWSER") && err.ends_with("open takes no flags: send it without --executable-path"), "{err}");
+        let err = site_for(&args(&["snapshot", "--profile", "x"]), Some("a.example"), "").unwrap_err();
+        assert!(err.ends_with("snapshot takes -i, --interactive, -c, --compact, -d, --depth, -s, --selector, --full"), "{err}");
+        assert!(site_for(&args(&["open", "https://example.com"]), None, "").is_ok(), "the door named opens");
     }
 
     /// An agent drives pages; the browser, its profile and its session are the node's.

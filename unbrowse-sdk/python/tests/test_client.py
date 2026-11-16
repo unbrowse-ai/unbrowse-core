@@ -100,7 +100,7 @@ def answer(method, path, query, headers, body):
         # No route does it, so the page is walked: a node without its browser says so, and so does one told never.
         if goal == "list new arrivals":
             if body.get("browser") == "never":
-                return 422, dict(MISSING, error="this needs the node's browser, and the call said browser: never. Call a route that does it (unbrowse_search), or let the call use the browser")
+                return 422, dict(MISSING, error="this needs the node's browser, and the call said browser: never. Call a route that does it (unbrowse_search), or let this one call use the browser: send it again with browser: \"auto\" (or leave browser out)")
             return 422, MISSING
         if not body.get("url"):
             return 404, {"error": "no route does that yet: give url, a page that does it, and the node learns it"}
