@@ -1323,162 +1323,20 @@ impl Fetch for Runner {
         }
     }
 
+    /// The page's own call for `req` (`signed_by_the_page`), kept only where it asks what `req` asks: each caller's
+    /// value `req` carries is in the call the page made (`carries_the_values`). A page whose call asks another value
+    /// (the page as walked, its address unable to carry this value; a visit of the browser's that read another
+    /// visit's page) signs another request: its answer is that value's, whenever it runs, and the step is walled.
     fn sign_request(&mut self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
-        let Some(page) = self.page.as_deref() else { eprintln!("   [sign] no page on the route"); return None };
-        if self.scripts.is_empty() { eprintln!("   [sign] no scripts on the route"); }
-        let walked_page = page.to_string();
-        let page = page_with(page, inputs);
-        // A page opened for a value the walk never asked: the data the walk's page read is that page's (its own city,
-        // its own query), and handing it back would have the page's code sign the walked value again. Ask the site for
-        // what this page reads instead (trip.com's flight list answered the walked city for every value before this).
-        let for_another_value = page != walked_page;
-        let key = page_call_key(&req.method, req.url.as_str(), req.body.as_deref());
-        if let Some(found) = the_pages_call(&self.signed.borrow(), &key) {
-            return Some(found.clone());
-        }
-        // A page already booted at this address has already made the calls this run read: take this step's from that
-        // run. A step it did *not* make may be one the walk's storage suppressed (its result cache): boot the page once
-        // more with empty storage — what a browser opened fresh would see — before giving up on it.
-        let mut fresh_only = false;
-        if let Some(calls) = self.sandbox_pages.borrow().get(&page) {
-            if let Some(found) = calls.get(&key) {
-                return Some(found.clone());
-            }
-            if self.sandbox_retried.borrow().contains(&page) {
-                return None;
-            }
-            fresh_only = true;
-        }
-        // A bundle simple enough for the sandbox is signed without opening a page — once: a bundle it could not sign
-        // is not signable by it later either.
-        if let Some(why) = crate::sandbox::unheld().filter(|_| !self.scripts.is_empty() && !self.sandbox_off.get()) {
-            eprintln!("   [sign] {}: the sandbox is skipped", why.said());
-            said(&self.fell_back, format!("{}, so the sandbox was skipped", why.said()));
-            self.sandbox_off.set(true);
-        }
-        // The walk's page carries what the walked page was asked, written into its document (a search the server
-        // rendered): booted at another value's address it signs the walked call again, and the caller is answered
-        // with the walk's data. A page opened for another value is the site's own document for that address; when the
-        // site won't hand one over, the browser reads the page.
-        let sandbox = !self.scripts.is_empty() && !self.sandbox_off.get();
-        let html = if !sandbox {
-            None
-        } else if for_another_value {
-            let asked = self.the_sites_page(&page);
-            if asked.is_none() {
-                eprintln!("   [sign] the site did not hand over the page for this value: the sandbox is skipped");
-                said(&self.fell_back, "the site did not hand over the page for this value, so the sandbox was skipped".to_string());
-            }
-            asked
-        } else {
-            Some(self.page_html.clone().unwrap_or_default())
-        };
-        if let Some(html) = html {
-            let bundle: crate::sandbox::Bundle = self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect();
-            // The cookie this request would carry, in a browser's order: the page is asked with the session the call
-            // sends, not with the jar wholesale (a header token is not a cookie).
-            // The page's own `document.cookie` is the jar the walk left, as the browser's page saw it: a consent
-            // cookie or a flag the page reads before its data layer runs is there. The request still sends only the
-            // session the call carries; the page's view of the cookie jar is the walk's, not the call's.
-            let page_cookies = self.jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
-            let storage = self.storage.clone();
-            let fingerprint = self.fingerprint.clone();
-            // What the page's script asks for while it signs — a config, a chunk, a challenge key — is fetched by the
-            // node, not by the sandbox: with this call's session, through this call's transport, from the pinned
-            // address. A host off the route's site is refused, as it is for any other step.
-            let answers = if for_another_value { Vec::new() } else { self.answers.clone() };
-            let targets = self.signing_targets.clone();
-            let foreign = self.egress == crate::egress::Egress::Foreign;
-            let mut bridge = |r: &Request| -> Result<Exchange, String> {
-                let with = self.with_session_cookies(r);
-                if foreign && !self.on_the_routes_site(with.url.as_str()) {
-                    return Err("the sandbox asked for a host off the route's site".to_string());
-                }
-                // The one address the page named: a redirect is the answer, and the sandbox hands the page none.
-                let ex = Fetch::fetch_unredirected(self.transport.as_mut(), &with).map_err(|e| e.to_string())?;
-                self.keep_set_cookies(&ex);
-                Ok(ex)
-            };
-            // The walk's storage is the page **after** it ran: its result caches (session/local storage) can make the
-            // page decide it already has what this call asks for, so it makes no call. A browser opened fresh would;
-            // so retry the page with empty storage before ever opening one. Cookies stay: they are the session, not a
-            // cache. Only when the page still makes nothing does the browser run it.
-            let has_storage = !storage.local.is_empty() || !storage.session.is_empty();
-            let attempts: Vec<crate::sandbox::Storage> = if fresh_only {
-                vec![crate::sandbox::Storage::default()]
-            } else if has_storage {
-                vec![storage.clone(), crate::sandbox::Storage::default()]
-            } else {
-                vec![storage.clone()]
-            };
-            let mut made_last: Option<HashMap<String, crate::sandbox::Signed>> = None;
-            for (attempt, storage) in attempts.iter().enumerate() {
-                match crate::sandbox::sign_page(&bundle, &page, &page_cookies, storage, &html, &fingerprint, &answers, Some(&mut bridge), &targets) {
-                    Some(calls) => {
-                        // One boot signs every step its page makes: keep them all, keyed as the route keys a step.
-                        let mut made: HashMap<String, crate::sandbox::Signed> = HashMap::new();
-                        for c in calls {
-                            made.insert(page_call_key(&c.method, &c.url, c.body.as_deref()), c);
-                        }
-                        let found = the_pages_call(&made, &key).cloned();
-                        made_last = Some(made);
-                        if let Some(f) = found.as_ref() {
-                            self.reach(f.by);
-                            if attempt > 0 && std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                                eprintln!("   [sign] the page needed fresh storage: signed on the retry");
-                            }
-                            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                                let names: Vec<&str> = f.headers.iter().map(|(k, _)| k.as_str()).collect();
-                                eprintln!("   [sign] sandbox signed {} {} with {:?}", req.method, req.url.path(), names);
-                            }
-                            if let Some(made) = made_last.take() {
-                                self.sandbox_pages.borrow_mut().insert(page.clone(), made);
-                            }
-                            return found
-                        }
-                        eprintln!("   [sign] sandbox ran the page but made no call at {} {} (storage {})", req.method, req.url.path(), if attempt == 0 { "as walked" } else { "fresh" });
-                    }
-                    None => {
-                        eprintln!("   [sign] sandbox made no matching call for {} {}", req.method, req.url.path());
-                        self.sandbox_off.set(true);
-                        made_last = None;
-                        break;
-                    }
-                }
-            }
-            if fresh_only {
-                self.sandbox_retried.borrow_mut().insert(page.clone());
-            }
-            if let Some(made) = made_last {
-                self.sandbox_pages.borrow_mut().insert(page.clone(), made);
+        let signed = self.signed_by_the_page(req, inputs)?;
+        match carries_the_values(req, inputs, &signed) {
+            Ok(()) => Some(signed),
+            Err(value) => {
+                eprintln!("   [sign] the page's call at {} {} does not ask {value:?}, which this request asks: another value's call", req.method, req.url.path());
+                said(&self.fell_back, "the page's own call asked another value than this request, so it was not sent".to_string());
+                None
             }
         }
-        // Otherwise the page's own code signs it, in the browser the node runs: one page load per run, its calls kept
-        // for every step after.
-        if self.page_read.get() {
-            eprintln!("   [sign] the page made no call at {} {}", req.method, req.url.path());
-            return None;
-        }
-        if self.egress == crate::egress::Egress::Foreign && !self.on_the_routes_site(&page) {
-            eprintln!("   [sign] the page is not on the route's site: a shared route opens no browser there");
-            return None;
-        }
-        let Some(browser) = self.browser.as_ref() else { eprintln!("   [sign] no browser for the page bridge"); return None };
-        self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.reach(crate::rung::Rung::Page);
-        said(&self.fell_back, format!("the sandbox did not make the page's own call ({key}), so the node's browser opened the page to make it"));
-        let made = browser.signed_page(&page);
-        // The page has been read for this run whether or not it made the call asked about: asking it again would
-        // load the same page and make the same calls, which is a visit's cost for no new answer.
-        self.page_read.set(true);
-        if made.is_empty() {
-            return None;
-        }
-        // The browser keys a call by its method and path alone; here each is keyed as a step is, by its operation too.
-        let made: HashMap<String, crate::sandbox::Signed> = made.into_iter().map(|(_, c)| (page_call_key(&c.method, &c.url, c.body.as_deref()), c)).collect();
-        eprintln!("   [sign] the page made {} calls; {} one for {}", made.len(), if the_pages_call(&made, &key).is_some() { "including" } else { "none" }, key);
-        *self.signed.borrow_mut() = made;
-        the_pages_call(&self.signed.borrow(), &key).cloned()
     }
 
     /// What the store holds of a session step's cookies, when it holds them all. A jar short of any leaves the step to
@@ -1903,6 +1761,191 @@ mod heal_tests {
 /// The route's page with the caller's values in its address: in each `{name}` it holds, and in each query value whose
 /// key is an input's name (a page kept as the address it was walked on, `?acity=kul`, still says what the page asks
 /// for in that key). Else a page whose code signs the call would sign the walk's search, not the caller's.
+impl Runner {
+    /// The call the page's own code makes for `req`: in the sandbox, else in the browser the node runs.
+    fn signed_by_the_page(&mut self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+        let Some(page) = self.page.as_deref() else { eprintln!("   [sign] no page on the route"); return None };
+        if self.scripts.is_empty() { eprintln!("   [sign] no scripts on the route"); }
+        let walked_page = page.to_string();
+        let page = page_with(page, inputs);
+        // A page opened for a value the walk never asked: the data the walk's page read is that page's (its own city,
+        // its own query), and handing it back would have the page's code sign the walked value again. Ask the site for
+        // what this page reads instead (trip.com's flight list answered the walked city for every value before this).
+        let for_another_value = page != walked_page;
+        let key = page_call_key(&req.method, req.url.as_str(), req.body.as_deref());
+        if let Some(found) = the_pages_call(&self.signed.borrow(), &key) {
+            return Some(found.clone());
+        }
+        // A page already booted at this address has already made the calls this run read: take this step's from that
+        // run. A step it did *not* make may be one the walk's storage suppressed (its result cache): boot the page once
+        // more with empty storage — what a browser opened fresh would see — before giving up on it.
+        let mut fresh_only = false;
+        if let Some(calls) = self.sandbox_pages.borrow().get(&page) {
+            if let Some(found) = calls.get(&key) {
+                return Some(found.clone());
+            }
+            if self.sandbox_retried.borrow().contains(&page) {
+                return None;
+            }
+            fresh_only = true;
+        }
+        // A bundle simple enough for the sandbox is signed without opening a page — once: a bundle it could not sign
+        // is not signable by it later either.
+        if let Some(why) = crate::sandbox::unheld().filter(|_| !self.scripts.is_empty() && !self.sandbox_off.get()) {
+            eprintln!("   [sign] {}: the sandbox is skipped", why.said());
+            said(&self.fell_back, format!("{}, so the sandbox was skipped", why.said()));
+            self.sandbox_off.set(true);
+        }
+        // The walk's page carries what the walked page was asked, written into its document (a search the server
+        // rendered): booted at another value's address it signs the walked call again, and the caller is answered
+        // with the walk's data. A page opened for another value is the site's own document for that address; when the
+        // site won't hand one over, the browser reads the page.
+        let sandbox = !self.scripts.is_empty() && !self.sandbox_off.get();
+        let html = if !sandbox {
+            None
+        } else if for_another_value {
+            let asked = self.the_sites_page(&page);
+            if asked.is_none() {
+                eprintln!("   [sign] the site did not hand over the page for this value: the sandbox is skipped");
+                said(&self.fell_back, "the site did not hand over the page for this value, so the sandbox was skipped".to_string());
+            }
+            asked
+        } else {
+            Some(self.page_html.clone().unwrap_or_default())
+        };
+        if let Some(html) = html {
+            let bundle: crate::sandbox::Bundle = self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect();
+            // The cookie this request would carry, in a browser's order: the page is asked with the session the call
+            // sends, not with the jar wholesale (a header token is not a cookie).
+            // The page's own `document.cookie` is the jar the walk left, as the browser's page saw it: a consent
+            // cookie or a flag the page reads before its data layer runs is there. The request still sends only the
+            // session the call carries; the page's view of the cookie jar is the walk's, not the call's.
+            let page_cookies = self.jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+            let storage = self.storage.clone();
+            let fingerprint = self.fingerprint.clone();
+            // What the page's script asks for while it signs — a config, a chunk, a challenge key — is fetched by the
+            // node, not by the sandbox: with this call's session, through this call's transport, from the pinned
+            // address. A host off the route's site is refused, as it is for any other step.
+            let answers = if for_another_value { Vec::new() } else { self.answers.clone() };
+            let targets = self.signing_targets.clone();
+            let foreign = self.egress == crate::egress::Egress::Foreign;
+            let mut bridge = |r: &Request| -> Result<Exchange, String> {
+                let with = self.with_session_cookies(r);
+                if foreign && !self.on_the_routes_site(with.url.as_str()) {
+                    return Err("the sandbox asked for a host off the route's site".to_string());
+                }
+                // The one address the page named: a redirect is the answer, and the sandbox hands the page none.
+                let ex = Fetch::fetch_unredirected(self.transport.as_mut(), &with).map_err(|e| e.to_string())?;
+                self.keep_set_cookies(&ex);
+                Ok(ex)
+            };
+            // The walk's storage is the page **after** it ran: its result caches (session/local storage) can make the
+            // page decide it already has what this call asks for, so it makes no call. A browser opened fresh would;
+            // so retry the page with empty storage before ever opening one. Cookies stay: they are the session, not a
+            // cache. Only when the page still makes nothing does the browser run it.
+            let has_storage = !storage.local.is_empty() || !storage.session.is_empty();
+            let attempts: Vec<crate::sandbox::Storage> = if fresh_only {
+                vec![crate::sandbox::Storage::default()]
+            } else if has_storage {
+                vec![storage.clone(), crate::sandbox::Storage::default()]
+            } else {
+                vec![storage.clone()]
+            };
+            let mut made_last: Option<HashMap<String, crate::sandbox::Signed>> = None;
+            for (attempt, storage) in attempts.iter().enumerate() {
+                match crate::sandbox::sign_page(&bundle, &page, &page_cookies, storage, &html, &fingerprint, &answers, Some(&mut bridge), &targets) {
+                    Some(calls) => {
+                        // One boot signs every step its page makes: keep them all, keyed as the route keys a step.
+                        let mut made: HashMap<String, crate::sandbox::Signed> = HashMap::new();
+                        for c in calls {
+                            made.insert(page_call_key(&c.method, &c.url, c.body.as_deref()), c);
+                        }
+                        let found = the_pages_call(&made, &key).cloned();
+                        made_last = Some(made);
+                        if let Some(f) = found.as_ref() {
+                            self.reach(f.by);
+                            if attempt > 0 && std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                eprintln!("   [sign] the page needed fresh storage: signed on the retry");
+                            }
+                            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                let names: Vec<&str> = f.headers.iter().map(|(k, _)| k.as_str()).collect();
+                                eprintln!("   [sign] sandbox signed {} {} with {:?}", req.method, req.url.path(), names);
+                            }
+                            if let Some(made) = made_last.take() {
+                                self.sandbox_pages.borrow_mut().insert(page.clone(), made);
+                            }
+                            return found
+                        }
+                        eprintln!("   [sign] sandbox ran the page but made no call at {} {} (storage {})", req.method, req.url.path(), if attempt == 0 { "as walked" } else { "fresh" });
+                    }
+                    None => {
+                        eprintln!("   [sign] sandbox made no matching call for {} {}", req.method, req.url.path());
+                        self.sandbox_off.set(true);
+                        made_last = None;
+                        break;
+                    }
+                }
+            }
+            if fresh_only {
+                self.sandbox_retried.borrow_mut().insert(page.clone());
+            }
+            if let Some(made) = made_last {
+                self.sandbox_pages.borrow_mut().insert(page.clone(), made);
+            }
+        }
+        // Otherwise the page's own code signs it, in the browser the node runs: one page load per run, its calls kept
+        // for every step after.
+        if self.page_read.get() {
+            eprintln!("   [sign] the page made no call at {} {}", req.method, req.url.path());
+            return None;
+        }
+        if self.egress == crate::egress::Egress::Foreign && !self.on_the_routes_site(&page) {
+            eprintln!("   [sign] the page is not on the route's site: a shared route opens no browser there");
+            return None;
+        }
+        let Some(browser) = self.browser.as_ref() else { eprintln!("   [sign] no browser for the page bridge"); return None };
+        self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.reach(crate::rung::Rung::Page);
+        said(&self.fell_back, format!("the sandbox did not make the page's own call ({key}), so the node's browser opened the page to make it"));
+        let made = browser.signed_page(&page);
+        // The page has been read for this run whether or not it made the call asked about: asking it again would
+        // load the same page and make the same calls, which is a visit's cost for no new answer.
+        self.page_read.set(true);
+        if made.is_empty() {
+            return None;
+        }
+        // The browser keys a call by its method and path alone; here each is keyed as a step is, by its operation too.
+        let made: HashMap<String, crate::sandbox::Signed> = made.into_iter().map(|(_, c)| (page_call_key(&c.method, &c.url, c.body.as_deref()), c)).collect();
+        eprintln!("   [sign] the page made {} calls; {} one for {}", made.len(), if the_pages_call(&made, &key).is_some() { "including" } else { "none" }, key);
+        *self.signed.borrow_mut() = made;
+        the_pages_call(&self.signed.borrow(), &key).cloned()
+    }
+}
+
+/// Whether `signed`, the call a page made, carries each caller's value (`inputs`, two characters or more) that `req`,
+/// the request the route built for the caller, carries in its address or its body. Err, the first it lacks.
+fn carries_the_values(req: &Request, inputs: &HashMap<String, String>, signed: &crate::sandbox::Signed) -> Result<(), String> {
+    let decoded = |url: &str, body: Option<&str>| {
+        let mut all = percent_encoding::percent_decode_str(&url.replace('+', " ")).decode_utf8_lossy().to_lowercase();
+        if let Some(b) = body {
+            all.push('\n');
+            all.push_str(&percent_encoding::percent_decode_str(&b.replace('+', " ")).decode_utf8_lossy().to_lowercase());
+            all.push('\n');
+            all.push_str(&b.to_lowercase());
+        }
+        all
+    };
+    let text = |b: Option<&Vec<u8>>| b.map(|b| String::from_utf8_lossy(b).into_owned());
+    let ours = decoded(req.url.as_str(), text(req.body.as_ref()).as_deref());
+    let theirs = decoded(&signed.url, text(signed.body.as_ref()).as_deref());
+    let mut values: Vec<String> = inputs.values().map(|v| v.trim().to_lowercase()).filter(|v| v.chars().count() >= 2).collect();
+    values.sort();
+    match values.into_iter().find(|v| ours.contains(v.as_str()) && !theirs.contains(v.as_str())) {
+        Some(v) => Err(v),
+        None => Ok(()),
+    }
+}
+
 fn page_with(page: &str, inputs: &HashMap<String, String>) -> String {
     let mut page = page.to_string();
     for (name, value) in inputs {
@@ -2761,6 +2804,22 @@ mod tests {
 
     fn get(url: &str) -> Request {
         Request { method: "GET".into(), url: url.parse().unwrap(), exchange: 0, headers: vec![], body: None }
+    }
+
+    /// The call a page made stands for a request only where it asks the caller's values the request asks: the walked
+    /// page's call (its address unable to carry the new value), or another visit's, asks another value, and its
+    /// answer is that value's however it runs (live: a search's second value answered with the first's records). A
+    /// call that asks the value, its own way (form encoding, the page's own extra keys), is the request's.
+    #[test]
+    fn a_pages_call_that_asks_another_value_is_not_this_requests() {
+        let signed = |url: &str| crate::sandbox::Signed { method: "GET".into(), url: url.into(), headers: Vec::new(), body: None, modules: Vec::new(), values: Vec::new(), by: crate::rung::Rung::Page };
+        let req = get("https://lib.example/services/search?user_query=apollo%2013&hits_per_page=50&uid=R:1");
+        let inputs = HashMap::from([("query".to_string(), "apollo 13".to_string()), ("hits_per_page".to_string(), "50".to_string())]);
+        assert_eq!(carries_the_values(&req, &inputs, &signed("https://lib.example/services/search?user_query=apollo+11&hits_per_page=50&uid=R:2")), Err("apollo 13".into()));
+        assert_eq!(carries_the_values(&req, &inputs, &signed("https://lib.example/services/search?user_query=apollo+13&hits_per_page=50&uid=R:2&aggregations=false")), Ok(()));
+        let posted = Request { method: "POST".into(), url: "https://lib.example/graphql".parse().unwrap(), exchange: 0, headers: vec![], body: Some(br#"{"q":"apollo 13"}"#.to_vec()) };
+        let page_posted = crate::sandbox::Signed { body: Some(br#"{"q":"apollo 11","op":"Search"}"#.to_vec()), ..signed("https://lib.example/graphql") };
+        assert!(carries_the_values(&posted, &inputs, &page_posted).is_err(), "a body asking another value");
     }
 
     fn cookie(r: &Request) -> Option<&str> {

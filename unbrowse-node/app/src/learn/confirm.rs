@@ -273,7 +273,7 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
 /// - it says the value back by its records (`says_back_by_records`'s reading: at one place, half of them or more, held
 ///   to the route's records place where it is known), never by the page's lines, which say the value back whatever
 ///   was found; a value in a search syntax by its terms. A value that names a thing (a piece of the
-///   route's address written as one token, an id or a date: any digit in it; or any value of a route whose first answer
+///   route's address, or an id or a date, one token with a digit in it; or any value of a route whose first answer
 ///   never said its own) is said back by an item's own record once, or not at all; such an answer
 ///   stands where its lines are not the first sighting's (it must differ where the value differs), and only then.
 ///
@@ -338,7 +338,9 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
         }
         return Ok((place.or_else(|| records_place(&read, &now)), now[0].clone()));
     }
-    let names_a_thing = moved.iter().all(|(name, _, now)| now.chars().any(|c| c.is_ascii_digit()) || (in_the_address(route, name) && !now.trim().contains(char::is_whitespace)));
+    // A value of one token names a thing when it holds a digit (an id, a date) or the route writes it into its address;
+    // words beside a number (`apollo 13`) are a search's, said back by its records.
+    let names_a_thing = moved.iter().all(|(name, _, now)| !now.trim().contains(char::is_whitespace) && (now.chars().any(|c| c.is_ascii_digit()) || in_the_address(route, name)));
     if names_a_thing && first.is_some() {
         return Ok((place.or_else(|| records_place(&read, &now)), said));
     }
@@ -1778,5 +1780,22 @@ mod tests {
         assert!(by_its_call(&route, &unknown, &state("qzxvorb", false)).is_err());
         let teapot = HashMap::from([("q".to_string(), "teapot".to_string())]);
         assert!(by_its_call(&route, &teapot, &state("teapot", true)).is_ok());
+    }
+
+    /// A search's value with a number in it (`apollo 13`) is a search's words, not a thing's id: the call that answered
+    /// with the first value's records again, more of them than the first answer held (a page-signed call that took
+    /// another visit's request, live), says none of its records for it and is in doubt. One token with a digit (an id)
+    /// still names a thing.
+    #[test]
+    fn words_beside_a_number_are_a_search_not_a_things_id() {
+        store::scratch_home("calls-first-number");
+        let page = |w: &str, n: usize| serde_json::json!({ "hits": (0..n).map(|k| serde_json::json!({ "identifier": format!("{}-reel-{k}", w.replace(' ', "-")), "title": format!("{w} mission reel {k}") })).collect::<Vec<_>>() });
+        let mut search = route();
+        search.id = "number".into();
+        search.inputs[0].default = Some("apollo 11".into());
+        super::super::sighted::called(&search, &HashMap::new(), Some(&page("apollo 11", 50)), true, 40, 0);
+        let thirteen = HashMap::from([("q".to_string(), "apollo 13".to_string())]);
+        assert!(by_its_call(&search, &thirteen, &page("apollo 11", 100)).is_err(), "the first value's records, more of them");
+        assert!(by_its_call(&search, &thirteen, &page("apollo 13", 100)).is_ok(), "its own records");
     }
 }
