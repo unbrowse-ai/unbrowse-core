@@ -7868,6 +7868,47 @@
       }
     },
     {
+      "command": "remote_answers",
+      "description": "Whether an agent's ask for the owner (a sign-in, a two-step code) may be answered from another device through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner while such a device keeps calling this command with `via` (within 30 s), though no window is open on the machine, and `hands_answer` types the code they send into the page. Turning it on asks the owner first, in the node's dialog; off asks nothing. `on` sets it; null only reads it. `via` names the device that is there (\"Telegram\").",
+      "input": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "via": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "since": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "on"
+        ],
+        "additionalProperties": false
+      },
+      "sdk": {
+        "ts": "remoteAnswers",
+        "py": "remote_answers"
+      }
+    },
+    {
       "command": "report_discard",
       "description": "Drops an agent's waiting bug report unsent.",
       "input": {
@@ -7952,47 +7993,6 @@
       "sdk": {
         "ts": "reportsWaiting",
         "py": "reports_waiting"
-      }
-    },
-    {
-      "command": "remote_answers",
-      "description": "Whether an agent's ask for the owner (a sign-in, a two-step code) may be answered from another device through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner while such a device keeps calling this command with `via` (within 30 s), though no window is open on the machine, and `hands_answer` types the code they send into the page. Turning it on asks the owner first, in the node's dialog; off asks nothing. `on` sets it; null only reads it. `via` names the device that is there (\"Telegram\").",
-      "input": {
-        "type": "object",
-        "properties": {
-          "on": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "via": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": []
-      },
-      "returns": {
-        "type": "object",
-        "properties": {
-          "on": {
-            "type": "boolean"
-          },
-          "since": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "on"
-        ],
-        "additionalProperties": false
-      },
-      "sdk": {
-        "ts": "remoteAnswers",
-        "py": "remote_answers"
       }
     },
     {
