@@ -178,6 +178,7 @@ UNBROWSE_TELEMETRY=0             # in the environment: off, whatever the file sa
 | `tool` | which agent tool or API route: `unbrowse_do`, `unbrowse_call`, `/v1/routes/{id}/call`, … (never which route) |
 | `outcome`, `error_class` | `ok`, `failed` (the site's call failed) or `error` (the node refused it), and a coarse class: `not_found`, `forbidden`, `site`, …; for a failed route or fetch, the kind of failure from a fixed list (`http`, `door`, `shape_mismatch`, `no_body`, …) |
 | `duration_ms` | how long the call took |
+| `from` | on `node_start` only: the source tag the node was first started with, `unbrowse start --from <tag>` or `UNBROWSE_FROM`, such as `hn-e` (lowercase letters, digits and dashes); kept once in `~/.unbrowse/from.json` |
 
 **Never sent:** URLs, sites or host names, page content, requests or answers, route ids, goals or inputs, cookies,
 passwords, passkeys, vault entries, keys, wallet addresses, user or machine names, or your IP address. Every field and
