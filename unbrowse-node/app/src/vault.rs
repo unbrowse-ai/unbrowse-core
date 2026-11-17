@@ -116,11 +116,18 @@ impl Keep {
         true
     }
 
+    /// The sealed file as it stands. One that is there and doesn't read is an error, never no secrets: read as empty,
+    /// the next secret sealed would be written over every other one, and a secret kept there would be said to be
+    /// absent (which the mask passes over).
+    fn all(&self) -> Result<BTreeMap<String, String>, String> {
+        store::read_json_strict(&self.file, &unbrowse_files::VAULT_SEALED)
+    }
+
     fn put(&self, slot: Slot, site: &str, account: &str, secret: &str) -> Result<(), String> {
         let name = sealed_name(slot, site, account);
         let sealed = self.sealer.seal(sealed_about(&name).as_bytes(), secret.as_bytes()).map_err(|e| e.to_string())?;
         let _held = store::hold_file(&self.file)?;
-        let mut all: BTreeMap<String, String> = store::read_json(&self.file, &unbrowse_files::VAULT_SEALED);
+        let mut all = self.all()?;
         all.insert(name, base64::engine::general_purpose::STANDARD.encode(sealed));
         store::write_json(&self.file, &unbrowse_files::VAULT_SEALED, &all)
     }
@@ -136,7 +143,7 @@ impl Keep {
     /// something kept that didn't read.
     fn find(&self, slot: Slot, site: &str, account: &str) -> Result<Option<Zeroizing<String>>, String> {
         let name = sealed_name(slot, site, account);
-        let Some(b64) = store::read_json::<BTreeMap<String, String>>(&self.file, &unbrowse_files::VAULT_SEALED).get(&name).cloned() else {
+        let Some(b64) = self.all()?.remove(&name) else {
             return Ok(None);
         };
         let damaged = || format!("the vault's {} for {account} on {site} is damaged", slot.label());
@@ -148,9 +155,9 @@ impl Keep {
     fn delete(&self, slot: Slot, site: &str, account: &str) {
         // Rewritten only under its lock: the file holds every login's secret, and a rewrite without it could drop one
         // another process sealed meanwhile. Without the lock the secret is left: the index no longer names the login,
-        // so it opens nothing, and it is written over if the login comes back.
+        // so it opens nothing, and it is written over if the login comes back. A file that doesn't read is left as it is.
         if let Ok(_held) = store::hold_file(&self.file) {
-            let mut all: BTreeMap<String, String> = store::read_json(&self.file, &unbrowse_files::VAULT_SEALED);
+            let Ok(mut all) = self.all() else { return };
             if all.remove(&sealed_name(slot, site, account)).is_some() {
                 let _ = store::write_json(&self.file, &unbrowse_files::VAULT_SEALED, &all);
             }
@@ -1682,6 +1689,36 @@ mod tests {
         let left: BTreeMap<String, String> = store::read_json(&sealed_file(&dir, false), &unbrowse_files::VAULT_SEALED);
         assert!(!left.keys().any(|k| k.ends_with("|github.com|me")), "{left:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sealed file that is there and doesn't read is damage, in either file a root seals into: a secret sealed after it
+    /// is refused rather than written over every other one, a secret kept in it is an error rather than absent (which
+    /// the mask would pass over), and a removal leaves the file as it is.
+    #[test]
+    fn a_damaged_sealed_file_is_never_read_as_empty_or_written_over() {
+        store::scratch_home("vault-damaged");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let login = Login { site: "shop.example".into(), account: "me".into(), kind: "stored".into(), counter: 0, created: 0, code: false, derivation: DERIVATION };
+        store::write_json(&path(), &unbrowse_files::VAULT, &vec![login]).unwrap();
+        for keystore_root in [false, true] {
+            let keep = if keystore_root { Keep::sealed_beside_keystore(&keys, &store::home()) } else { Keep::sealed(&keys, &store::home()) }.unwrap();
+            let file = sealed_file(&store::home(), keystore_root);
+            let damaged = b"{\"version\": 1, \"items\": {\"password|shop.example|me\": \"AAAA".to_vec();
+            std::fs::write(&file, &damaged).unwrap();
+            assert!(keep.put(Slot::Password, "other.example", "me", "new secret").is_err(), "a seal over a damaged file is refused");
+            assert_eq!(std::fs::read(&file).unwrap(), damaged, "and the file is not written over");
+            assert!(keep.find(Slot::Password, "shop.example", "me").is_err(), "a secret in it is an error, not absent");
+            let r = Ref { site: "shop.example".into(), account: "me".into(), new: false, code: false };
+            assert!(held_secret(&keep, &keys, &r).is_err(), "the mask refuses rather than passing it over");
+            keep.delete(Slot::Password, "shop.example", "me");
+            assert_eq!(std::fs::read(&file).unwrap(), damaged, "a removal leaves it as it is");
+            // A file that isn't there is no secrets, as before.
+            std::fs::remove_file(&file).unwrap();
+            assert!(keep.find(Slot::Password, "shop.example", "me").unwrap().is_none());
+            keep.put(Slot::Password, "shop.example", "me", "kept").unwrap();
+            assert_eq!(keep.get(Slot::Password, "shop.example", "me").unwrap().as_str(), "kept");
+        }
     }
 
     /// A vault index written before code keys existed still reads, each login without one.
