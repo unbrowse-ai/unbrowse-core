@@ -37,7 +37,8 @@ pub fn view(a: *App, c: *ui.Context) void {
             look.rule(c);
             look.empty(c, "No routes listed on this network yet. List a route and it appears here once an agent pays for it.");
         }
-        for (rows, 0..) |r, i| {
+        const page = look.pageRows(&a.contributors_page, rows.len);
+        for (rows[page.from..page.to], page.from..) |r, i| {
             const you = me.len > 0 and std.ascii.eqlIgnoreCase(me, r.contributor);
             var tr = look.tableRow(c, r.contributor, false);
             if (you) tr = tr.bg(look.x(c).selected);
@@ -68,6 +69,7 @@ pub fn view(a: *App, c: *ui.Context) void {
             look.figure(c, c.print("${s}", .{fmt.usdcd(fa, r.earned, 3)}), false);
         }
     }
+    look.pager(c, "contributors-pages", &a.contributors_page, look.pageRows(&a.contributors_page, rows.len), rows.len);
     look.small(c, "Past amounts only, never a projection. Ranking counts paid fetches that passed; coin stakes and holdings never enter it.");
     entries(a, c);
 }
@@ -102,7 +104,9 @@ fn entries(a: *App, c: *ui.Context) void {
             look.rule(c);
             look.empty(c, "No live routes on this network yet.");
         }
-        for (routes) |r| {
+        // A page of routes, each with every one of its entries.
+        const page = look.pageRows(&a.entries_page, routes.len);
+        for (routes[page.from..page.to]) |r| {
             for (r.entries, 0..) |e, i| {
                 var tr = look.tableRow(c, e.id, false);
                 if (e.yours) tr = tr.bg(look.x(c).selected);
@@ -147,6 +151,7 @@ fn entries(a: *App, c: *ui.Context) void {
             }
         }
     }
+    look.pager(c, "entries-pages", &a.entries_page, look.pageRows(&a.entries_page, routes.len), routes.len);
     look.small(c, "Each route's default is the entry agents are sent to first: the first to pass 30 counted uses keeps it until another is clearly better. A use counts when it was paid and passed, from a payer with a record that the entry's contributor doesn't fund or hold keys for. Unverified entries still get a small share of picks. Your node computes this from the network's public record itself; stake never enters it.");
 }
 
