@@ -782,6 +782,9 @@ mod tests {
             "",
             "-hn",
             "HN",
+            // An upper-case first letter alone: the first character has its own check.
+            "H",
+            "Hn",
             "hn_c",
             "hn.c",
             "hn c",
