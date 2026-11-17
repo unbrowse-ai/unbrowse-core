@@ -45,8 +45,8 @@ We never receive any of these. You can delete them by deleting the node's data f
   once in `~/.unbrowse/from.json` and shared by everyone copying that install line) so Unbrowse can count which places
   send people who reach a first working call. It never sends URLs, sites or host names, page content, requests or
   answers, route ids, goals or inputs, cookies, passwords, passkeys, vault entries, keys, wallet addresses, user or
-  machine names, or your IP address. We keep each event and the hour it arrived, and never read or keep your IP
-  address. A build from source sends nothing unless you turn it on.
+  machine names, or your IP address. We keep each event and the hour it arrived, delete it 400 days after that hour,
+  and never read or keep your IP address. A build from source sends nothing unless you turn it on.
 - **Everyone, as bug reports.** While telemetry and reports are on, an agent can report a problem with Unbrowse (a
   result for the wrong thing, a block page answered as a success, a call that failed), and the node reports a few
   problems it notices itself (a crash, an internal error, a route that still failed after its page was walked again).
@@ -71,14 +71,17 @@ We never receive any of these. You can delete them by deleting the node's data f
   An agent is told never to put personal data in a report, and every reply shows the agent exactly what was filed.
 - **Unbrowse, as your account.** Linking a wallet is optional because the node joins the network with its own wallet.
   If you link one (with email or Google on unbrowse.ai, or your own wallet), the node sends unbrowse.ai three signed
-  events while telemetry is on: `node_started`, `owner_linked` and `owner_unlinked`. Each carries the node's address,
-  your wallet, `install_id`, and, when you sign in on unbrowse.ai, your browser's random visitor id (cookie `ub_vid`,
-  kept in `~/.unbrowse/owner.json`). Unbrowse collects these to see each signed-in person's path from first visit to
-  installing, signing in, and their agent's first good call, to fix where people drop off. `ub_vid` requires Allow in
-  the EU, EEA, UK and Switzerland, has a one-click Opt out notice elsewhere, and is skipped for Global Privacy
-  Control. Visits join only through the sign-in the site kept itself, and events never name a site, route or input.
-  Unlinked nodes send none, outside links send no `ub_vid`, turning telemetry off stops them, and opting out on
-  unbrowse.ai/privacy deletes everything kept under `ub_vid`.
+  events while telemetry is on: `node_started`, `owner_linked` and `owner_unlinked`. If unbrowse.ai cannot be reached,
+  the node sends them to unbrowse.si instead, a second address of the same Unbrowse website run by Unbrowse under the
+  same site privacy policy. Each carries the node's address, your wallet, `install_id`, and, when you sign in on
+  unbrowse.ai, your browser's random visitor id (cookie `ub_vid`, kept in `~/.unbrowse/owner.json`). Unbrowse collects
+  these to see each signed-in person's path from first visit to installing, signing in, and their agent's first good
+  call, to fix where people drop off. `ub_vid` requires Allow in the EU, EEA, UK and Switzerland, has a one-click Opt
+  out notice elsewhere, and is skipped for Global Privacy Control. Visits join only through the sign-in the site kept
+  itself, and events never name a site, route or input. The website deletes each record it holds under `ub_vid`
+  (visits, sign-in, and the node and install it joined) 400 days after it last changed. Unlinked nodes send
+  none, outside links send no `ub_vid`, turning telemetry off stops them, and opting out on unbrowse.ai/privacy
+  deletes everything kept under `ub_vid`.
 - **Public blockchains.** Registering your node, listing routes, and paying or being paid for calls are recorded on
   chain with your wallet address. Blockchain records are public and permanent; we can't change or delete them.
 
