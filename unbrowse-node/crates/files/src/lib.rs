@@ -345,6 +345,8 @@ pub const CARDS: Format = items("cards", "cards.json");
 pub const PASSKEYS: Format = items("passkeys", "passkeys.json");
 // The owner's choices and the node's own bookkeeping.
 pub const TELEMETRY: Format = fields("telemetry", "telemetry.json");
+/// The source tag the node was first started with (`unbrowse start --from <tag>`), kept once (`app/src/telemetry.rs`).
+pub const FROM: Format = fields("from", "from.json");
 pub const LINK: Format = fields("link", "owner.json");
 pub const JOINED: Format = fields("joined", "joined.json");
 pub const BROWSER: Format = fields("browser", "browser.json");
@@ -442,6 +444,7 @@ pub const ALL: &[&Format] = &[
     &CARDS,
     &PASSKEYS,
     &TELEMETRY,
+    &FROM,
     &LINK,
     &JOINED,
     &BROWSER,
