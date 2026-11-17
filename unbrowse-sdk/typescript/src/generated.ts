@@ -809,7 +809,7 @@ export interface AgentPrimitives {
       pages?: { url: string; goal?: string; inputs?: Record<string, string> }[];
       /** auto (default): when needed, fetched if missing and the owner allows; if_present: only one present; never: routes, network routes, plain requests only. Missing: error and outcome browser_missing, saying what and how to get it; ruled out: that error, outcome browser_declined, declined: true, nothing to install, next: the call with browser auto. */
       browser?: "auto" | "if_present" | "never";
-      /** USDC this task pays at most to fetch one network route; only lowers the owner's max. Over it: network_skipped. */
+      /** Most USDC this task pays to fetch one network route; only lowers the owner's max (over it: network_skipped). */
       budget_usdc?: number;
     };
     result: DoResult;
@@ -933,9 +933,9 @@ export interface AgentPrimitives {
       word?: string;
       /** true: calling changes the site whatever its method (even a GET): a write from then on, held to write rules, never called to read. false undoes it. */
       writes?: boolean;
-      /** From result.bounties.confirm, with entry: right, its answer does it; wrong, it doesn't. Confirmed only on the owner's yes. */
+      /** From result.bounties.confirm, with entry. */
       bounty?: number;
-      /** The entry that bounty ask named, with bounty. */
+      /** The entry that ask named, with bounty. */
       entry?: string;
     };
     result: JudgeResult | BountyAnswer;

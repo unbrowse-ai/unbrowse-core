@@ -418,7 +418,7 @@ class DoArgs(TypedDict, total=False):
     browser: Literal["auto", "if_present", "never"]
     """auto (default): when needed, fetched if missing and the owner allows; if_present: only one present; never: routes, network routes, plain requests only. Missing: error and outcome browser_missing, saying what and how to get it; ruled out: that error, outcome browser_declined, declined: true, nothing to install, next: the call with browser auto."""
     budget_usdc: float
-    """USDC this task pays at most to fetch one network route; only lowers the owner's max. Over it: network_skipped."""
+    """Most USDC this task pays to fetch one network route; only lowers the owner's max (over it: network_skipped)."""
 
 
 class _DoArgsPagesItemRequired(TypedDict):
@@ -755,9 +755,9 @@ class JudgeArgs(_JudgeArgsRequired, total=False):
     writes: bool
     """true: calling changes the site whatever its method (even a GET): a write from then on, held to write rules, never called to read. false undoes it."""
     bounty: int
-    """From result.bounties.confirm, with entry: right, its answer does it; wrong, it doesn't. Confirmed only on the owner's yes."""
+    """From result.bounties.confirm, with entry."""
     entry: str
-    """The entry that bounty ask named, with bounty."""
+    """The entry that ask named, with bounty."""
 
 
 JudgeArgsLinksItem = TypedDict('JudgeArgsLinksItem', {'step': 'int', 'at': 'str', 'is': 'str'})
