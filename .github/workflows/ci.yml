@@ -17,6 +17,50 @@ concurrency:
 permissions: {}
 
 jobs:
+  # Which of the long jobs below a pull request's changed files can reach: .github/scripts/ci-scope.py holds the table
+  # and says, in this job's summary, why each runs or is left out. A push, a manual run, a change to .github/, or a
+  # list of changed files GitHub can't give in full runs every job, and a long job runs if this one fails. The short
+  # jobs don't wait for it.
+  scope:
+    permissions:
+      contents: read
+      pull-requests: read
+    name: What this change reaches
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    outputs:
+      settlement: ${{ steps.scope.outputs.settlement }}
+      engine: ${{ steps.scope.outputs.engine }}
+      node: ${{ steps.scope.outputs.node }}
+      elsewhere: ${{ steps.scope.outputs.elsewhere }}
+      window: ${{ steps.scope.outputs.window }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/ci-scope.py
+          sparse-checkout-cone-mode: false
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+        run: |
+          complete=true
+          : > changed.txt
+          if [ "$EVENT" = pull_request ]; then
+            # Each file, and for a rename the path it had. GitHub lists at most 3000 files of a pull request: a list
+            # with fewer files than the count it gives runs every job.
+            gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
+              --jq '.[] | "f \(.filename)", (.previous_filename // empty | "p \(.)")' > listed.txt || complete=false
+            [ "$(grep -c '^f ' listed.txt || true)" -ge "$CHANGED" ] || complete=false
+            cut -c3- listed.txt > changed.txt
+          fi
+          python3 -I .github/scripts/ci-scope.py --event "$EVENT" --complete "$complete" < changed.txt 2> why.txt >> "$GITHUB_OUTPUT"
+          cat why.txt
+          { echo "### What this change reaches"; sed 's/^/- /' why.txt; } >> "$GITHUB_STEP_SUMMARY"
+
   papers:
     permissions:
       contents: read
@@ -40,6 +84,7 @@ jobs:
       - run: python3 -I .github/scripts/test/test_pinned_actions.py
       - run: python3 -I .github/scripts/test/test_artifact_hashes.py
       - run: python3 -I .github/scripts/test/test_workflow_security.py
+      - run: python3 -I .github/scripts/test/test_ci_scope.py
       - run: node --test .github/scripts/test/updates.test.mjs
       - run: python3 -I papers/sync.py check
       # Every number core hard-codes equals papers/params.toml (papers/params-map.json says where each one lives).
@@ -150,6 +195,8 @@ jobs:
     permissions:
       contents: read
     name: Browser engine
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true') }}
     runs-on: blacksmith-4vcpu-ubuntu-2404
     # The runner's AppArmor holds user namespaces back, so Chrome runs without its sandbox here, said outright: the
     # browser no longer turns its sandbox off for a `CI` variable (external security review round 4).
@@ -212,6 +259,8 @@ jobs:
     permissions:
       contents: read
     name: Node
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true') }}
     runs-on: blacksmith-6vcpu-macos-latest
     defaults:
       run:
@@ -270,6 +319,8 @@ jobs:
     permissions:
       contents: read
     name: Builds on ${{ matrix.os }}
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.elsewhere == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -333,6 +384,8 @@ jobs:
     permissions:
       contents: read
     name: Window (nanoui)
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true') }}
     runs-on: blacksmith-6vcpu-macos-latest
     defaults:
       run:
@@ -368,6 +421,8 @@ jobs:
     permissions:
       contents: read
     name: Settlement contracts
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true') }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     defaults:
       run:
@@ -395,6 +450,8 @@ jobs:
     # hold, each finding is still found, every reachability witness is reached, and the trace fixtures are the ones the
     # spec makes now.
     name: Route-coin spec
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true') }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: read
