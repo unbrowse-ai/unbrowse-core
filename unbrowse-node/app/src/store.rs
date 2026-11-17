@@ -17,10 +17,33 @@ use crate::sync::Locked;
 /// `~/.unbrowse`, or `UNBROWSE_HOME` when set (tests use a scratch folder so they never touch the owner's data).
 pub fn home() -> PathBuf {
     #[cfg(test)]
+    {
+        engine_reads_the_test_home();
+        test_home()
+    }
+    #[cfg(not(test))]
+    unbrowse_files::private::home()
+}
+
+/// A test's home: its thread's scratch home, else `UNBROWSE_HOME` when a test set it, else a folder of this test
+/// process's own. Never the owner's `~/.unbrowse`: a thread the engine starts for a test's walk has no scratch home of
+/// its own, and before this it opened its browser in the owner's profile for the site (a matrix run left one there).
+#[cfg(test)]
+fn test_home() -> PathBuf {
     if let Some(h) = TEST_HOME.with(|h| h.borrow().clone()) {
         return h;
     }
-    unbrowse_files::private::home()
+    if let Some(h) = std::env::var_os("UNBROWSE_HOME") {
+        return PathBuf::from(h);
+    }
+    std::env::temp_dir().join(format!("unbrowse-test-unhomed-{}", std::process::id()))
+}
+
+/// Has every crate's home ([`unbrowse_files::private::home`]: the engine's profiles, the learner's browser program)
+/// read this test thread's, as [`home`] does.
+#[cfg(test)]
+fn engine_reads_the_test_home() {
+    unbrowse_files::private::read_home_with(test_home);
 }
 
 #[cfg(test)]
@@ -128,6 +151,7 @@ pub fn with_a_body_saying(mut route: Route, text: &str) -> Route {
 /// Makes `dir` this test thread's home (a thread a test starts takes the test's home this way).
 #[cfg(test)]
 pub fn use_home(dir: &Path) {
+    engine_reads_the_test_home();
     TEST_HOME.with(|h| *h.borrow_mut() = Some(dir.to_path_buf()));
 }
 
@@ -490,6 +514,11 @@ pub struct Heard {
     /// back (`learn::trial`): the route is known to answer a second value, not only the walked one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said_back: Option<String>,
+    /// Where the answer holds its records, as a confirming browse saw them for a value the route was not learned on
+    /// (`confirm::records_place`): the keys by name down to the list, `[]` for a list on the way. A later answer
+    /// without that place holds no records for its value, whatever else it says (`confirm::lacks_its_records`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub records_at: Option<String>,
 }
 
 impl Heard {
@@ -2424,6 +2453,7 @@ mod route_record_tests {
     /// `UNBROWSE_ROUTES=<a node's routes folder> cargo test -p unbrowse-node-app --bin unbrowse-node the_routes_a_node_holds -- --nocapture`.
     #[test]
     fn the_routes_a_node_holds_read_and_write_back_as_they_were() {
+        let _offline = unbrowse_learn::http::offline();
         let Some(dir) = std::env::var_os("UNBROWSE_ROUTES") else { return };
         let mut files: Vec<PathBuf> = fs::read_dir(&dir).expect("the routes folder").filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
         files.sort();
@@ -2644,5 +2674,31 @@ mod file_input_tests {
         let saved = |name: &str| serde_json::to_value(route.inputs.iter().find(|i| i.name == name).unwrap()).unwrap();
         assert_eq!(saved("file")["file"], true);
         assert!(saved("title").get("file").is_none(), "a text input is saved as before");
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+
+    /// A test's walks open their browser, profile and browser program in the test's home, never the owner's: the
+    /// engine and the learner read the home from `unbrowse_files::private::home`, and a matrix run once opened a
+    /// browser in the owner's profile for its site from a thread that had no scratch home.
+    #[test]
+    fn a_test_never_opens_the_owners_home() {
+        let owners = unbrowse_files::private::user_home().join(".unbrowse");
+        let home = scratch_home("owners-home");
+        assert_eq!(unbrowse_files::private::home(), home, "the engine reads the test's home");
+        assert_eq!(unbrowse_learn::site::Site::new().profile_root, home.join("profiles"), "a walk's profile is in the test's home");
+        let elsewhere = std::thread::spawn(|| (unbrowse_files::private::home(), unbrowse_learn::site::Site::new().profile_root)).join().unwrap();
+        assert!(!elsewhere.0.starts_with(&owners) && !elsewhere.1.starts_with(&owners), "a thread with no scratch home still never opens the owner's: {elsewhere:?}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// A browse session's tab closes when idle, and the browser program's daemon closes no sooner: a tab the node still
+    /// counts as open is never pulled from under it.
+    #[test]
+    fn the_program_closes_an_idle_browser_no_sooner_than_its_tabs() {
+        assert!(unbrowse_learn::mint::PROGRAM_IDLE >= crate::browse::TAB_IDLE);
     }
 }

@@ -38,20 +38,9 @@ pub(super) fn compact(v: &Value) -> Value {
     }
 }
 
-/// Whether an answer holds a list of named records near its top: two or more objects, each with a word among its
-/// values (a name, a symbol), not just figures.
+/// Whether an answer holds a list of named records near its top (`learn::holds_records`).
 pub(super) fn records(v: &Value) -> bool {
-    fn named(x: &Value) -> bool {
-        x.as_object().is_some_and(|o| o.values().any(|v| v.as_str().is_some_and(|s| s.chars().any(char::is_alphabetic))))
-    }
-    fn at(v: &Value, depth: usize) -> bool {
-        match v {
-            Value::Array(a) => a.iter().filter(|x| named(x)).count() >= 2 || (depth < 4 && a.iter().any(|x| at(x, depth + 1))),
-            Value::Object(o) => depth < 4 && o.values().any(|x| at(x, depth + 1)),
-            _ => false,
-        }
-    }
-    at(v, 0)
+    crate::learn::holds_records(v)
 }
 
 /// Whether an answer holds any value: a string, number or bool somewhere in it.
