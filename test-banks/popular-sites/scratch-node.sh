@@ -202,7 +202,8 @@ start
 wait_for
 # `agent new` names the agent's number and no longer prints its key; `agent token <n>` prints it.
 agent=$(in_scratch "$node" agent new bank 2>/dev/null | sed -n 's/.* agent token \([0-9][0-9]*\).*/\1/p' | head -n 1)
-[ -n "$agent" ] && in_scratch "$node" agent token "$agent" < /dev/null 2>/dev/null | grep -o 'unb_[A-Za-z0-9_.-]*' | head -n 1 > "$dir/token"
+[ -n "$agent" ] || { echo "couldn't make an agent: \`agent new\` named no number" >&2; exit 1; }
+in_scratch "$node" agent token "$agent" < /dev/null 2>/dev/null | grep -o 'unb_[A-Za-z0-9_.-]*' | head -n 1 > "$dir/token"
 chmod 600 "$dir/token"
 [ -s "$dir/token" ] || { echo "couldn't make an agent key" >&2; exit 1; }
 echo "scratch node on 127.0.0.1:$port, browsing through $chrome"
