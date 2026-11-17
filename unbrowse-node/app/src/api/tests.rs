@@ -3267,7 +3267,9 @@ fn every_do_reply_names_one_outcome() {
     let result = |ok: bool, truncated: Value| json!({ "ok": ok, "ms": 3, "data": if ok { json!([{ "name": "desk lamp" }]) } else { Value::Null },
         "error": if ok { Value::Null } else { json!("the site answered 500") }, "paid_usdc": 0.0, "paid_unb": 0.0, "possible_commit": false, "retry": "as_is", "truncated": truncated });
     let cut = json!({ "kept_bytes": 10, "total_bytes": 90, "cuts": [], "whole": null, "note": "cut" });
-    let entry = json!({ "id": "0xe", "contributor": "0xc", "fee": 0.01, "listed_as": { "site": "shop.example", "what": "search" }, "reputation": { "default": true, "unverified": false, "counted_uses": 1, "pass_rate": 1.0, "unavailable": false, "version": 1 } });
+    // An entry's standing as the reply says it: made by the reply's own reader (`search::reputation_json`), so this
+    // shape never drifts from what a network reply carries.
+    let entry = json!({ "id": "0xe", "contributor": "0xc", "fee": 0.01, "listed_as": { "site": "shop.example", "what": "search" }, "reputation": super::search::reputation_json(&Ranking::default(), "0xe") });
     let shapes = [
         (json!({ "how": "called", "route": route, "result": result(true, Value::Null) }), Outcome::Answered),
         (json!({ "how": "learned", "picked_by": "the walk", "route": route, "result": result(true, cut.clone()) }), Outcome::AnsweredCut),
