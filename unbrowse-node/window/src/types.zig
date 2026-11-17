@@ -315,6 +315,9 @@ pub const WalletKey = struct { agent: []const u8 = "", cap_usdc: f64 = 0, expiry
 /// The owner's wallet, its deposit, every key it granted, and when its grant to this node's keys runs out, once that
 /// is within a week (`owner_nodes`).
 pub const OwnerNodes = wire.OwnerNodes;
+/// A listing this node keeps for the owner's wallet to sign (`listings_to_sign`): the node lists under the wallet's
+/// identity and doesn't hold its key. `what` says what signing it does, in plain words.
+pub const ListingToSign = struct { id: []const u8 = "", site: []const u8 = "", description: []const u8 = "", wallet: []const u8 = "", what: []const u8 = "" };
 
 /// The Money screen, in dollars (`money`): every sum a decimal string of USDC.
 pub const MoneyAgent = struct { index: u32 = 0, name: []const u8 = "", daily_limit: []const u8 = "0.00", spent_today: []const u8 = "0.00", pays_from: []const u8 = "node" };
@@ -364,6 +367,7 @@ pub const Res = enum {
     link_status,
     earnings,
     owner_nodes,
+    listings_to_sign,
     money,
     terms_text,
     coin_holdings,
@@ -395,6 +399,7 @@ pub const Res = enum {
             .link_status => OwnerLink,
             .earnings => Earnings,
             .owner_nodes => OwnerNodes,
+            .listings_to_sign => []const ListingToSign,
             .money => Money,
             .terms_text => TermsText,
             .coin_holdings => Holdings,

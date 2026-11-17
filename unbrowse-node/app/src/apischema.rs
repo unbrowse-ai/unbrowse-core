@@ -266,7 +266,7 @@ pub fn types() -> Map<String, Value> {
         (
             "ShareStanding",
             json!({ "anyOf": [
-                variant("why", &["listed", "off", "opted_out", "not_run_yet", "queued", "preview"], json!({}), &[], false),
+                variant("why", &["listed", "off", "opted_out", "not_run_yet", "queued", "preview", "unsigned"], json!({}), &[], false),
                 variant("why", &["local"], json!({ "signed_in": yes() }), &["signed_in"], false),
                 variant("why", &["unspread"], json!({ "poster": yes() }), &["poster"], false),
                 variant("why", &["excluded"], json!({ "host": s() }), &["host"], false),
@@ -402,6 +402,7 @@ pub fn types() -> Map<String, Value> {
             })),
         ),
         ("ListingSigned", all(json!({ "id": s(), "spread": yes() }))),
+        ("ListingsSign", all(json!({ "url": s_null(), "opened": yes(), "asked": int() }))),
         (
             "Passkey",
             all(json!({ "id": s(), "site": s(), "account": s(), "created": int(), "used": int_null(), "how": one_of(&["auto", "manual"]) })),
