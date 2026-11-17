@@ -14,6 +14,9 @@ const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
 test("start and the node's own commands go to the node; the rest to unb", () => {
   assert.deepEqual(route(["start"]), { program: "unbrowse-node", args: [] });
+  // The install line's source tag reaches the node as it was typed: `unbrowse-node --from <tag>` starts it with the tag.
+  assert.deepEqual(route(["start", "--from", "hn-e"]), { program: "unbrowse-node", args: ["--from", "hn-e"] });
+  assert.deepEqual(route(["start", "--from=hn-e"]), { program: "unbrowse-node", args: ["--from=hn-e"] });
   assert.deepEqual(route(["wallet", "show"]), { program: "unbrowse-node", args: ["wallet", "show"] });
   // Bounties and route coins are the owner's, signed by the node's key: `unbrowse bounty post shop.example 2000`.
   assert.deepEqual(route(["bounty", "post", "shop.example", "2000"]), { program: "unbrowse-node", args: ["bounty", "post", "shop.example", "2000"] });
