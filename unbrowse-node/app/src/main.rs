@@ -42,6 +42,7 @@ mod passkey;
 mod peers;
 #[cfg(test)]
 mod primitives;
+mod prune;
 mod rank;
 mod recipe;
 mod report;
@@ -56,6 +57,7 @@ mod share;
 mod session_held;
 mod socket;
 mod challenge;
+mod outcome;
 mod store;
 mod telemetry;
 mod terms;
@@ -4214,6 +4216,16 @@ fn main() {
             loop {
                 tokio::time::sleep(browse::SWEEP_EVERY).await;
                 let _ = tokio::task::spawn_blocking(browse::sweep_idle).await;
+            }
+        });
+        // What walks and browsing leave on disk is kept under its caps (`prune`): the walks' captures, the profiles'
+        // caches. As the node starts, once the browsers a dead node left are closed, and hourly after.
+        let n = node.clone();
+        tokio::spawn(async move {
+            loop {
+                let needed = prune::needed_walks(&n.walks);
+                let _ = tokio::task::spawn_blocking(move || prune::run(&needed)).await;
+                tokio::time::sleep(prune::EVERY).await;
             }
         });
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
