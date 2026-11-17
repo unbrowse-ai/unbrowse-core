@@ -410,7 +410,32 @@ async function afterReply($: EngineInterface, reply: unknown, id: string, url: s
   const rr = obj(reply)
   if (rr.how === 'browse') $.ui.toast(`unbrowse: ${r.site || 'the page'} needs hands: ${clip(str(rr.why) ?? 'clicks or typing', 80)}`)
   if (o.heal && failedRoute(reply) && url !== null && goal !== null) void heal($, goal, url)
+  if (r.ok && r.route !== null) await offerWatch($, r.route, r.site)
 }
+
+// The same route asked twice in a session is something the person is keeping an eye on: offer to watch it, once,
+// as a prompt in the box they can send or ignore.
+const askedRoutes = new Map<string, number>()
+const offered = new Set<string>()
+
+export function watchOffer(what: string, site: string): string {
+  return `Watch ${what} on ${site} for me and tell me when it changes`
+}
+
+async function offerWatch($: EngineInterface, routeId: string, site: string): Promise<void> {
+  const n = (askedRoutes.get(routeId) ?? 0) + 1
+  askedRoutes.set(routeId, n)
+  if (n < 2 || offered.has(routeId)) return
+  offered.add(routeId)
+  const watching = await storeGet<Watch[]>($, 'watches', [])
+  if (watching.some(w => w.routeId === routeId)) return
+  const what = routeById.get(routeId)?.what || routeId
+  await $.prompt.suggest({ text: watchOffer(what, site || routeById.get(routeId)?.site || 'its site') }).catch(() => undefined)
+}
+
+export const WATCH_GUIDE = `# Unbrowse watches
+
+You can watch a site with the watch tool: the Unbrowse node replays one of its routes on a timer and the watch fires when the answer changes, crosses a value or gains list items, then toasts, starts a turn here, suggests a prompt, starts a background agent or messages the person's phone. Offer one when the person asks to be told when something changes, waits on a price, stock, listing, release, status or reply, or keeps checking the same page. Say in one line what it would watch, how often and what it would do, and set it once they say yes. Don't set one unasked.`
 
 async function loadRoutes($: EngineInterface, withTools: boolean): Promise<void> {
   const reply = await callNode($, 'unbrowse_search', { query: '' }, 30_000)
@@ -654,8 +679,9 @@ export const register: Register = (on, options) => {
   on('prompt.compose', async ($, e, next) => {
     const out = await next(e)
     const index = await read($, routesAtom)
-    if (index === null || index.count === 0) return out
-    return { ...out, sections: [...out.sections, { id: `${PLUGIN}:routes`, text: promptSection(index), scope: 'session' as const }] }
+    const added = [{ id: `${PLUGIN}:watches`, text: WATCH_GUIDE, scope: 'session' as const }]
+    if (index !== null && index.count > 0) added.unshift({ id: `${PLUGIN}:routes`, text: promptSection(index), scope: 'session' as const })
+    return { ...out, sections: [...out.sections, ...added] }
   }).catch(($, e, next) => next(e))
 
   if (o.intercept) {
