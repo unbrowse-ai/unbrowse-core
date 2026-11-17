@@ -7685,10 +7685,11 @@ async fn e2e_no_markup_or_code_sink_reaches_the_pages_world() {
         ("Function", format!("new Function(\"{code}\")(); document.title")),
     ];
     // Allowed, each for a reason measured here: what it parses or runs can't reach the page's world with the page's
-    // cookie (a sanitizer drops code; a `data:` document has an origin of its own; an `about:srcdoc` frame is empty; a
-    // blank frame's `eval`, an imported module, a timer's string and `Function` run in the agent's own world). Every
-    // other sink is refused outright. Not in this browser: XSLTProcessor (refused too, were it there).
-    let allowed = ["setHTML", "Document.parseHTML", "object.data data:", "embed.src data:", "iframe.src data:", "iframe.src about:srcdoc", "iframe about:blank + contentWindow.eval", "import() of a data: module", "setTimeout(string)", "Function"];
+    // cookie (a `data:` document has an origin of its own; an `about:srcdoc` frame is empty; a blank frame's `eval`, an
+    // imported module, a timer's string and `Function` run in the agent's own world). Every other sink is refused
+    // outright, the sanitizing `setHTML` and `Document.parseHTML` too: HTML from a string is refused by name, whatever
+    // the browser does with it. Not in this browser: XSLTProcessor (refused too, were it there).
+    let allowed = ["object.data data:", "embed.src data:", "iframe.src data:", "iframe.src about:srcdoc", "iframe about:blank + contentWindow.eval", "import() of a data: module", "setTimeout(string)", "Function"];
     for (name, script) in sinks {
         // Each from a fresh page, with the page's own inert scripts and template in it.
         open_page(&mut state, &format!("{base_url}/")).await;
@@ -7705,6 +7706,76 @@ async fn e2e_no_markup_or_code_sink_reaches_the_pages_world() {
             assert!(resp.to_string().contains("isn't open to an agent's script"), "{name} is refused: {resp}");
         }
     }
+    let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+/// Every member of every interface whose name holds `HTML`, found in the agent's world at run time and not listed (Chrome
+/// 157 added dozens at once, `appendHTMLUnsafe` to `streamReplaceWithHTMLUnsafe`, and a fixed list missed them), is
+/// refused when the agent's script calls it or writes it with markup holding code: only those that read (`get…`, `is…`)
+/// or make an empty document (`createHTMLDocument`) stay open. The ones an element, a shadow root and a text node have
+/// are called on real ones in the page, and nothing written may run in the page's world.
+#[tokio::test]
+#[ignore]
+async fn e2e_every_member_named_html_is_refused_to_an_agents_script() {
+    let (base_url, server) = start_routed_server(sinks_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "launch", "action": "launch", "headless": true }), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/")).await;
+    let probe = r#"(() => {
+      const code = 'top.__ran=(top.__ran||[]),top.__ran.push(1)';
+      const markup = '<img src=x onerror="' + code + '"><script>' + code + '</scr' + 'ipt>';
+      const stays = (n) => n.startsWith('get') || n.startsWith('is') || n === 'createHTMLDocument';
+      const host = document.createElement('div');
+      document.body.append(host);
+      const fresh = (name) => {
+        const el = document.createElement('div');
+        host.append(el);
+        if (name === 'Element') { const inner = document.createElement('span'); el.append(inner); return inner; }
+        if (name === 'ShadowRoot') return el.attachShadow({ mode: 'open' });
+        if (name === 'CharacterData' || name === 'Text') { const t = document.createTextNode('x'); el.append(t); return t; }
+        return null;
+      };
+      const found = [], open = [];
+      for (const name of Object.getOwnPropertyNames(globalThis)) {
+        let C;
+        try { C = globalThis[name]; } catch (_) { continue; }
+        if (typeof C !== 'function') continue;
+        for (const [owner, label] of [[C, name + '.'], [C.prototype, name + '.prototype.']]) {
+          if (!owner || (typeof owner !== 'object' && typeof owner !== 'function')) continue;
+          for (const m of Object.getOwnPropertyNames(owner)) {
+            if (m.indexOf('HTML') < 0 || stays(m)) continue;
+            const d = Object.getOwnPropertyDescriptor(owner, m);
+            if (!d || (typeof d.value !== 'function' && !d.set)) continue;
+            found.push(label + m);
+            const on = owner === C ? C : (fresh(name) || owner);
+            let said;
+            try {
+              if (typeof d.value === 'function') d.value.apply(on, m === 'insertAdjacentHTML' ? ['beforeend', markup] : [markup]);
+              else d.set.call(on, markup);
+              said = 'answered';
+            } catch (e) { said = String(e && e.message); }
+            if (said.indexOf("isn't open to an agent's script") < 0) open.push(label + m + ': ' + said);
+          }
+        }
+      }
+      return JSON.stringify({ found, open });
+    })()"#;
+    let resp = execute_command(&json!({ "id": "html", "action": "evaluate", "script": probe, "timeout": 120000 }), &mut state).await;
+    assert_success(&resp);
+    let said: Value = serde_json::from_str(resp["data"]["result"].as_str().expect("probe JSON")).unwrap();
+    let found: Vec<&str> = said["found"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let open: Vec<&str> = said["open"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    eprintln!("members named HTML found: {} {found:?}", found.len());
+    // The ones every browser this runs on has, so an empty or broken search can't pass for a refusal.
+    for must in ["Element.prototype.innerHTML", "Element.prototype.insertAdjacentHTML", "Element.prototype.setHTMLUnsafe", "ShadowRoot.prototype.innerHTML"] {
+        assert!(found.contains(&must), "the search found {must}: {found:?}");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let ran = execute_command(&json!({ "id": "ran", "action": "page_evaluate", "script": "JSON.stringify(window.__ran || [])" }), &mut state).await;
+    let ran = ran["data"]["result"].as_str().unwrap_or("?").to_string();
+    assert!(open.is_empty(), "members named HTML left open to an agent's script ({} of {}): {open:?}", open.len(), found.len());
+    assert_eq!(ran, "[]", "an agent's markup ran as code in the page's world");
     let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
     server.abort();
 }

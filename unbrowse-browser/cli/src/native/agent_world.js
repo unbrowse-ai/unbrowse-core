@@ -179,18 +179,39 @@
     method(E, 'removeAttributeNode', function removeAttributeNode() { refuse('removing an attribute node'); });
     method(E, 'setAttributeNode', function setAttributeNode() { refuse('setting an attribute node'); });
     method(E, 'setAttributeNodeNS', function setAttributeNodeNS() { refuse('setting an attribute node'); });
-    method(E, 'insertAdjacentHTML', function insertAdjacentHTML() { refuse('HTML from a string'); });
-    method(E, 'setHTMLUnsafe', function setHTMLUnsafe() { refuse('HTML from a string'); });
-    for (const name of ['innerHTML', 'outerHTML']) {
-      const was = desc(E, name);
-      if (was) lock(E, name, { get: was.get, set: function () { refuse('HTML from a string'); }, enumerable: was.enumerable });
-    }
   }
-  const SR = g.ShadowRoot && g.ShadowRoot.prototype;
-  if (SR) {
-    const was = desc(SR, 'innerHTML');
-    if (was) lock(SR, 'innerHTML', { get: was.get, set: function () { refuse('HTML from a string'); }, enumerable: was.enumerable });
-    method(SR, 'setHTMLUnsafe', function setHTMLUnsafe() { refuse('HTML from a string'); });
+  // HTML from a string, by whatever name the browser gives it: every method and every setter of every interface, and
+  // every method on an interface itself, whose name holds `HTML` takes markup and parses it (`innerHTML`, `outerHTML`,
+  // `insertAdjacentHTML`, `setHTMLUnsafe`, `Document.parseHTMLUnsafe`, the sanitizing `setHTML` and `Document.parseHTML`,
+  // and what Chrome 157 added on elements, shadow roots and text: `append…`, `prepend…`, `before…`, `after…` and
+  // `replaceWith…HTML` and `…HTMLUnsafe`, and every `stream…HTML…`). They are found here, not listed: a fixed list of
+  // seven left 46 of the 59 Chrome 157 has open. Left open are the names that only read or make nothing from markup:
+  // `get…` (`getHTML`), `is…` (`isHTML`) and `createHTMLDocument` (its title is text).
+  const parsesHTML = (name) => typeof name === 'string' && apply(indexOf, name, ['HTML']) >= 0
+    && !apply(startsWith, name, ['get']) && !apply(startsWith, name, ['is']) && name !== 'createHTMLDocument';
+  const refuseHTML = (on) => {
+    const keys = ownKeys(on);
+    for (let j = 0; j < keys.length; j++) {
+      const name = keys[j];
+      if (!parsesHTML(name)) continue;
+      const was = desc(on, name);
+      if (!was || !was.configurable) continue;
+      try {
+        if (typeof was.value === 'function') lock(on, name, { value: function () { refuse('HTML from a string'); }, writable: false, enumerable: false });
+        else if (was.set) lock(on, name, { get: was.get, set: function () { refuse('HTML from a string'); }, enumerable: was.enumerable });
+      } catch (_) { /* a member the platform won't let be redefined */ }
+    }
+  };
+  {
+    const globals = ownKeys(g);
+    for (let i = 0; i < globals.length; i++) {
+      let C;
+      try { C = g[globals[i]]; } catch (_) { continue; }
+      if (typeof C !== 'function') continue;
+      refuseHTML(C);
+      const p = C.prototype;
+      if (p && typeof p === 'object') refuseHTML(p);
+    }
   }
   const A = g.Attr && g.Attr.prototype;
   if (A) {
@@ -289,8 +310,6 @@
   method(Doc, 'write', function write() { refuse('document.write'); });
   method(Doc, 'writeln', function writeln() { refuse('document.write'); });
   method(Doc, 'execCommand', function execCommand() { refuse('execCommand'); });
-  const Dc = g.Document;
-  if (Dc && desc(Dc, 'parseHTMLUnsafe')) lock(Dc, 'parseHTMLUnsafe', { value: function parseHTMLUnsafe() { refuse('HTML from a string'); }, writable: false, enumerable: false });
   method(g.Range && g.Range.prototype, 'createContextualFragment', function createContextualFragment() { refuse('HTML from a string'); });
   method(g.DOMParser && g.DOMParser.prototype, 'parseFromString', function parseFromString() { refuse('HTML from a string'); });
   // A `blob:` address the script makes has the page's own origin: a page made of it would run the script's markup in
