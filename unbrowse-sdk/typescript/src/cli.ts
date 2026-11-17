@@ -11,7 +11,8 @@
 //   unbrowse update [channel …]     check for a newer release now; the node restarts into it once idle
 //   unbrowse restart                restart the running node, into the newest release here
 //   unbrowse agent|vault|wallet|passkey|session|share|sign-in|telemetry|max-fetch|coin|bounty …   the node's own commands
-//   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse)
+//   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse); anything there that
+//                                   isn't a copy we wrote, unchanged, is moved aside first, never deleted
 //   unbrowse where                  where the programs are
 //   unbrowse mcp [--agent <n|first>] the node's MCP server over stdio, for an agent's config: each request signed with
 //                                   the token of the agent named (its grant, `unbrowse grant`), else UNBROWSE_AGENT_TOKEN,
@@ -20,12 +21,13 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bridge } from "./mcp.js";
+import { OLD_SKILL_FILES } from "./old-skills.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
@@ -275,7 +277,7 @@ function hashes(dir: string): Record<string, string> {
  * copy), with the record that install left, every file it wrote unchanged and none added.
  */
 export function onlyOursAt(to: string): boolean {
-  if (!existsSync(to)) return true;
+  if (!there(to)) return true;
   try {
     if (!lstatSync(to).isDirectory()) return false;
     const written = JSON.parse(readFileSync(join(to, WRITTEN), "utf8")) as Record<string, string>;
@@ -287,21 +289,61 @@ export function onlyOursAt(to: string): boolean {
   }
 }
 
+/** Whether anything is at `p`, a link to nothing included. */
+function there(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Puts the skill in `to`, replacing what is there whole (a file an earlier skill of this name left would read as part
- * of this one), and leaves the record of what it wrote. With `onlyOurs` (an install, which no one asked for by name) it
- * replaces only a skill an install wrote and nobody changed since: an agent's instructions the owner edited, linked
- * from their own copy, or that came from elsewhere are theirs, and an install never rewrites them. `undefined` when it
- * left `to` as it was.
+ * Whether `to` is a real folder holding an older Unbrowse's skill as it was published: SKILL.md and only files whose
+ * SHA-256 is one of a published copy's (`OLD_SKILL_FILES`). The 12.x client and `npx skills add` left no record, so
+ * this is how an install knows that copy was ours and isn't the owner's edit (R-I3).
  */
-function installSkill(to = join(homedir(), ".claude", "skills", "unbrowse"), onlyOurs = false): string | undefined {
+export function oldCopyAt(to: string): boolean {
+  try {
+    if (!lstatSync(to).isDirectory()) return false;
+    const now = Object.entries(hashes(to)).map(([n, h]) => [n.split(sep).join("/"), h] as const);
+    return now.some(([n]) => n === "SKILL.md") && now.every(([n, h]) => OLD_SKILL_FILES[n]?.includes(h) ?? false);
+  } catch {
+    return false;
+  }
+}
+
+/** Moves what is at `to` to `<to>.before-unbrowse-<local time>` (`-<n>` added if that is taken), the name the Codex installer uses. */
+function moveAside(to: string): string {
+  const d = new Date();
+  const two = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}`;
+  let kept = `${to}.before-unbrowse-${stamp}`;
+  for (let n = 1; there(kept); n++) kept = `${to}.before-unbrowse-${stamp}-${n}`;
+  renameSync(to, kept);
+  return kept;
+}
+
+/**
+ * Puts the skill in `to` and leaves the record of what it wrote. A copy we wrote there that nobody changed since (this
+ * package's, by its record, or an older Unbrowse's, by its published hashes) is replaced whole, so no file an earlier
+ * skill left reads as part of this one. Anything else (instructions the owner edited, their own skill of this name, a
+ * link to their copy) is theirs: it is moved aside first, never deleted, and `kept` says where.
+ */
+function installSkill(to = join(homedir(), ".claude", "skills", "unbrowse")): { to: string; kept?: string } {
   const from = skillDir();
   if (!from) throw new Error("this package carries no skill");
-  if (onlyOurs && !onlyOursAt(to)) return undefined;
+  const kept = onlyOursAt(to) || oldCopyAt(to) ? undefined : moveAside(to);
   rmSync(to, { recursive: true, force: true });
   cpSync(from, to, { recursive: true });
   writeFileSync(join(to, WRITTEN), JSON.stringify(hashes(to), null, 2));
-  return to;
+  return { to, kept };
+}
+
+/** What to say about an install of the skill. */
+function saySkill({ to, kept }: { to: string; kept?: string }): string {
+  return (kept ? `kept what was at ${to} as ${kept}, as it was; ` : "") + `the unbrowse skill is in ${to}`;
 }
 
 /** Opens the window, which starts the node itself when none is running. */
@@ -373,19 +415,18 @@ function main(args: string[]): number {
     case "app":
       return openApp();
     case "skill":
-      console.log(`the unbrowse skill is in ${installSkill(args[1])}`);
+      console.log(saySkill(installSkill(args[1] ? resolve(args[1]) : undefined)));
       return 0;
     case "postinstall":
-      // A global install puts the skill where Claude Code reads skills, when Claude Code is here, unless a skill of
-      // that name there isn't the one an install wrote, unchanged (`installSkill`). It never fails the install.
-      try {
-        if (process.env.npm_config_global === "true" && existsSync(join(homedir(), ".claude")) && !installSkill(undefined, true)) {
-          console.error(
-            "unbrowse: left ~/.claude/skills/unbrowse as it is: it isn't the copy an install wrote, or it was changed since. `unbrowse skill` replaces it.",
-          );
+      // A global install puts the skill where Claude Code reads skills, when Claude Code is here: an older Unbrowse's
+      // copy there is replaced, anything else moved aside (`installSkill`). It never fails the install.
+      if (process.env.npm_config_global === "true" && existsSync(join(homedir(), ".claude"))) {
+        try {
+          const done = installSkill();
+          if (done.kept) console.error(`unbrowse: ${saySkill(done)}`);
+        } catch (e) {
+          console.error(`unbrowse: the skill wasn't put in ~/.claude/skills/unbrowse (${(e as Error).message}); \`unbrowse skill\` does it.`);
         }
-      } catch {
-        // `unbrowse skill` does it by hand.
       }
       return 0;
     default: {
