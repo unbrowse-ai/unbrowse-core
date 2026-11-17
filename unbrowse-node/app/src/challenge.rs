@@ -128,11 +128,27 @@ fn take(page: &mut CdpPage, act: &Act) -> Result<(), String> {
 fn save_shot(session: &str, png: &[u8]) -> Result<String, String> {
     let dir = crate::store::home().join("shots");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    forget_old_shots(&dir, SystemTime::now());
     let safe: String = session.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let path = dir.join(format!("challenge-{safe}-{stamp}.png"));
     std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// How long a picture of a page is kept: long enough for the agent that asked for it to read it.
+const SHOT_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Clears the pictures in `dir` older than `SHOT_KEPT`: each shows a signed-in page, and none has a use after the
+/// agent has looked. MCP removes its own as it hands it over (`api::mcp`); this is for one read by its path.
+// shortcut: runs when the next picture is taken, so the last ones stay until then; clear on a timer if that matters.
+fn forget_old_shots(dir: &std::path::Path, now: SystemTime) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok()).is_some_and(|age| age > SHOT_KEPT);
+        if old && entry.file_name().to_string_lossy().starts_with("challenge-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// What the page is before the first step: the tab's line, its size, and where it is.
@@ -385,5 +401,23 @@ mod wants_tests {
     fn a_page_that_says_it_wants_a_person_is_one_that_asks() {
         assert!(super::wants_a_person("We’re noticing unusual browser activity\nCheck the box to confirm you’re human."));
         assert!(!super::wants_a_person("1-48 of over 30,000 results for flask\nSort by: Featured"));
+    }
+
+    /// A picture of a page is of a signed-in session. It is kept long enough for the agent that asked to read it, and
+    /// the next one taken clears those older than that; nothing else in the folder is touched.
+    #[test]
+    fn a_picture_of_a_page_is_not_kept_past_its_use() {
+        let home = crate::store::scratch_home("shots");
+        let shot = std::path::PathBuf::from(super::save_shot("s", b"png").unwrap());
+        let shots = shot.parent().unwrap();
+        let other = shots.join("notes.txt");
+        std::fs::write(&other, "kept").unwrap();
+        let now = std::time::SystemTime::now();
+        super::forget_old_shots(shots, now + super::SHOT_KEPT / 2);
+        assert!(shot.exists(), "a picture still in use was cleared");
+        super::forget_old_shots(shots, now + super::SHOT_KEPT * 2);
+        assert!(!shot.exists(), "a picture past its use is still there");
+        assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
