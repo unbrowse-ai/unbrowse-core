@@ -3037,7 +3037,10 @@ fn sent_from_the_graphs_sources(body: &mut unbrowse_learn::route::Route, graph: 
     let ids: Vec<String> = body.steps.iter().map(|s| s.id.clone()).collect();
     let mut changed = Vec::new();
     for step in &mut body.steps {
-        let Some(theirs) = from.steps.iter().find(|s| s.id == step.id) else { continue };
+        // The graph's step for this one: the same step, or the same call learned from another sighting of it (the body
+        // and the graph may each have taken a different one of a call the page made several times).
+        let address = |url: &str| url.split('?').next().unwrap_or_default().to_string();
+        let Some(theirs) = from.steps.iter().find(|s| s.id == step.id).or_else(|| from.steps.iter().find(|s| s.method == step.method && address(&s.url) == address(&step.url))) else { continue };
         for hole in &mut step.holes {
             if hole.ways.iter().any(|w| !w.expr.reads().is_empty()) {
                 continue;
@@ -9449,6 +9452,14 @@ mod tests {
         let session = alone.steps[0].holes.iter_mut().find(|h| h.at == unbrowse_learn::route::Place::Json("/session".into())).unwrap();
         session.ways = vec![unbrowse_learn::route::Way { rung: 0, expr: cursor() }];
         assert!(sent_from_the_graphs_sources(&mut alone, &graph).is_empty());
+        // The body learned from another sighting of the same call (another step id, the same method and address) is
+        // still that call: its place is read from the earlier answer too.
+        let mut other = unbrowse_learn::body::from_graph(&graph, "shop.example");
+        let api = other.steps.iter().position(|s| s.method == "POST").unwrap();
+        other.steps[api].id = "x9".into();
+        let session = other.steps[api].holes.iter_mut().find(|h| h.at == unbrowse_learn::route::Place::Json("/session".into())).unwrap();
+        session.ways = vec![unbrowse_learn::route::Way { rung: 0, expr: cursor() }];
+        assert_eq!(sent_from_the_graphs_sources(&mut other, &graph).len(), 1, "another sighting of the same call");
     }
 
     /// A walk whose capture holds nothing from the walked page's own site (only the browser's start page) never saw
