@@ -102,9 +102,11 @@ fn offer(a: *App, c: *ui.Context) void {
 
 fn tabs(a: *App, c: *ui.Context, browsers: []const types.HandsBrowser) void {
     const x = look.x(c);
-    const r = ui.div(c).row().wFull().gap(6);
+    const r = ui.div(c).row().wFull().gap(6).itemsCenter();
     defer r.end();
-    for (browsers) |b| {
+    // Eight to a page: one browser per site agents use, which can be many.
+    const shown = look.pageRowsBy(&a.browsers_page, browsers.len, browsers_per_page);
+    for (browsers[shown.from..shown.to]) |b| {
         const on = std.mem.eql(u8, b.site, a.hands_site.get());
         ui.key(c, b.site);
         var chip = ui.div(c).row().px(10).h(28).gap(6).itemsCenter().rounded(7).control();
@@ -114,7 +116,15 @@ fn tabs(a: *App, c: *ui.Context, browsers: []const types.HandsBrowser) void {
         ui.text(c, b.site, .{ .size = 12.5, .weight = if (on) .semibold else .medium });
         if (b.held) look.chip(c, "yours", false);
     }
+    if (look.pagesBy(browsers.len, browsers_per_page) > 1) {
+        ui.spacer(c);
+        ui.key(c, "browsers-pages");
+        _ = nanoui.kit.pagination(c, &a.browsers_page, look.pagesBy(browsers.len, browsers_per_page));
+    }
 }
+
+/// The browser tabs a row shows at a time.
+const browsers_per_page = 8;
 
 fn page(a: *App, c: *ui.Context, site: []const u8, b: types.HandsBrowser) void {
     const x = look.x(c);
