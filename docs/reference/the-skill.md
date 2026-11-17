@@ -14,9 +14,17 @@ file itself is the source.
 | An agent plugin ([integrations/](../../integrations/README.md)) | Claude Code's plugin links `skills/unbrowse`; Codex's, OpenClaw's and Hermes's carry copies, written by `python3 integrations/sync-skills.py` (CI fails on a stale copy) |
 
 ```sh
-unbrowse skill          # into ~/.claude/skills/unbrowse, replacing what was there
+unbrowse skill          # into ~/.claude/skills/unbrowse
 unbrowse skill <dir>    # anywhere an agent reads skills
 ```
+
+What is already there is replaced only when it is a copy we wrote, unchanged: one an install of this package wrote
+(it leaves `.unbrowse-installed.json` beside the skill), or an older Unbrowse's (12.x and the hosted service's
+`unbrowse.ai/skill/SKILL.md`), known by the SHA-256 of each published file (`unbrowse-sdk/typescript/src/old-skills.ts`).
+Anything else, such as a copy the owner edited, their own skill of that name or a link to their own copy, is moved
+aside to `unbrowse-kept/<name>.before-unbrowse-<time>` beside the skills folder (`~/.claude/unbrowse-kept/` for
+`~/.claude/skills/unbrowse`) and kept as it was; nothing is deleted. It is kept outside the skills folder because the
+agent would load a copy left in it as a second skill. The install and `unbrowse skill` follow the same rule.
 
 The release copies `skills/unbrowse` into both packages (`.github/scripts/pack-sdks.sh`). The repository holds a
 second skill, [`skills/unbrowse-map`](../../skills/unbrowse-map/SKILL.md), for learning a site's route by browsing it

@@ -340,11 +340,15 @@ pub const HELD: Format = items("held", "held.json");
 // Agents and the vault.
 pub const AGENTS: Format = items("agents", "agents.json");
 pub const VAULT: Format = items("vault", "vault.json");
+/// The same format in each file a root key seals into: `vault.sealed.json` (a root key in a file) and
+/// `vault.sealed.keychain.json` (a root key in the system's keystore).
 pub const VAULT_SEALED: Format = items("vault-sealed", "vault.sealed.json");
 pub const CARDS: Format = items("cards", "cards.json");
 pub const PASSKEYS: Format = items("passkeys", "passkeys.json");
 // The owner's choices and the node's own bookkeeping.
 pub const TELEMETRY: Format = fields("telemetry", "telemetry.json");
+/// The source tag the node was first started with (`unbrowse start --from <tag>`), kept once (`app/src/telemetry.rs`).
+pub const FROM: Format = fields("from", "from.json");
 pub const LINK: Format = fields("link", "owner.json");
 pub const JOINED: Format = fields("joined", "joined.json");
 pub const BROWSER: Format = fields("browser", "browser.json");
@@ -442,6 +446,7 @@ pub const ALL: &[&Format] = &[
     &CARDS,
     &PASSKEYS,
     &TELEMETRY,
+    &FROM,
     &LINK,
     &JOINED,
     &BROWSER,

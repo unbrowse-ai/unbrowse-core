@@ -9,19 +9,25 @@ fetches now: no install downloads it.
   unbrowse agent|vault|wallet|share|sign-in|max-fetch|coin|bounty ...  the node's own commands
   unbrowse browser install|status|remove|fetch on|off  the browser add-on: get it, see it, take it away, or let the node fetch it
   unbrowse update [channel ...] | unbrowse restart  check for a newer release now, or restart the running node
-  unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse)
+  unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse); anything there that
+                                  isn't a copy we wrote, unchanged, is moved aside first, never deleted
   unbrowse where                  where the programs are
   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
 """
 
+import hashlib
+import json
 import os
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+
+from unbrowse._old_skills import OLD_SKILL_FILES
 
 HERE = Path(__file__).resolve().parent
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
@@ -222,15 +228,85 @@ def route(args: List[str]) -> Tuple[str, List[str]]:
     return "unb", args
 
 
-def install_skill(to: Optional[str] = None) -> Path:
+# What an install leaves beside the skill it wrote: each file's SHA-256, so a later install can tell its copy is untouched.
+# The same record the npm package's install leaves (unbrowse-sdk/typescript/src/cli.ts).
+WRITTEN = ".unbrowse-installed.json"
+
+
+def _hashes(d: Path) -> Dict[str, str]:
+    """Every file under `d` but `WRITTEN`, by its path there (with `/`), with its SHA-256."""
+    out = {}
+    for f in sorted(d.rglob("*")):
+        if f.is_file() and f != d / WRITTEN:
+            out[f.relative_to(d).as_posix()] = hashlib.sha256(f.read_bytes()).hexdigest()
+    return out
+
+
+def only_ours_at(to: Path) -> bool:
+    """Whether `to` holds nothing, or exactly the skill an install wrote there: a real folder with that install's record,
+    every file it wrote unchanged and none added."""
+    if not os.path.lexists(to):
+        return True
+    try:
+        if to.is_symlink() or not to.is_dir():
+            return False
+        return json.loads((to / WRITTEN).read_text()) == _hashes(to)
+    except (OSError, ValueError):
+        return False
+
+
+def old_copy_at(to: Path) -> bool:
+    """Whether `to` is a real folder holding an older Unbrowse's skill as it was published: SKILL.md and only files whose
+    SHA-256 is one of a published copy's. The 12.x client and `npx skills add` left no record, so this is how an install
+    knows that copy was ours and isn't the owner's edit (R-I3)."""
+    try:
+        if to.is_symlink() or not to.is_dir():
+            return False
+        now = _hashes(to)
+    except OSError:
+        return False
+    return "SKILL.md" in now and all(h in OLD_SKILL_FILES.get(n, ()) for n, h in now.items())
+
+
+def kept_dir(to: Path) -> Path:
+    """Where a skill folder that isn't ours is kept: `unbrowse-kept` beside the skills folder (`~/.claude/unbrowse-kept`
+    for `~/.claude/skills/unbrowse`), not in it, so the agent doesn't load the old copy as a second skill."""
+    return to.parent.parent / "unbrowse-kept"
+
+
+def _move_aside(to: Path) -> Path:
+    """Moves what is at `to` to `kept_dir(to)/<name>.before-unbrowse-<local time>` (`-<n>` added if that is taken). A
+    link is kept as a link to the same place, its target made absolute so the move can't break it."""
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    where = kept_dir(to)
+    where.mkdir(parents=True, exist_ok=True)
+    kept = where / f"{to.name}.before-unbrowse-{stamp}"
+    n = 0
+    while os.path.lexists(kept):
+        n += 1
+        kept = where / f"{to.name}.before-unbrowse-{stamp}-{n}"
+    if to.is_symlink():
+        os.symlink(os.path.join(os.path.dirname(to), os.readlink(to)), kept)
+        os.unlink(to)
+    else:
+        os.rename(to, kept)
+    return kept
+
+
+def install_skill(to: Optional[str] = None) -> Tuple[Path, Optional[Path]]:
+    """Puts the skill in `to` and leaves the record of what it wrote. A copy we wrote there that nobody changed since (an
+    install's, by its record, or an older Unbrowse's, by its published hashes) is replaced whole, so no file an earlier
+    skill left reads as part of this one. Anything else (instructions the owner edited, their own skill of this name, a
+    link to their copy) is theirs: it is moved aside first, never deleted, and the second value says where."""
     source = skill_dir()
     if source is None:
         raise SystemExit("unbrowse: this package carries no skill")
-    dest = Path(to) if to else Path.home() / ".claude" / "skills" / "unbrowse"
-    # Replaced whole: a file an earlier skill of this name left would read as part of this one.
+    dest = Path(to).absolute() if to else Path.home() / ".claude" / "skills" / "unbrowse"
+    kept = None if only_ours_at(dest) or old_copy_at(dest) else _move_aside(dest)
     shutil.rmtree(dest, ignore_errors=True)
     shutil.copytree(source, dest)
-    return dest
+    (dest / WRITTEN).write_text(json.dumps(_hashes(dest), indent=2))
+    return dest, kept
 
 
 def make_runnable(d: Path, programs) -> None:
@@ -301,7 +377,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args[0] == "app":
         return open_app()
     if args[0] == "skill":
-        print(f"the unbrowse skill is in {install_skill(args[1] if len(args) > 1 else None)}")
+        dest, kept = install_skill(args[1] if len(args) > 1 else None)
+        print((f"kept what was at {dest} as {kept}, as it was; " if kept else "") + f"the unbrowse skill is in {dest}")
         return 0
     program, rest = route(args)
     return run(program, rest)

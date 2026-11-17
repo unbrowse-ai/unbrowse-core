@@ -70,7 +70,18 @@ fn main() -> ExitCode {
         let token = match mcp_agent(&args[1..]) {
             // The owner's grant for that agent, and nothing else: `unb mcp` never asks the keystore itself.
             Ok(Some(index)) => granted_token(&unbrowse_files::private::home(), index),
-            Ok(None) => std::env::var("UNBROWSE_AGENT_TOKEN").map_err(|_| "name the agent: `unb mcp --agent <index>` (or `--agent first`), once the owner has let it in (`unbrowse grant <index>`), or set UNBROWSE_AGENT_TOKEN where the MCP client starts".to_string()),
+            Ok(None) => match std::env::var("UNBROWSE_AGENT_TOKEN") {
+                Ok(token) => Ok(token),
+                // An entry an older Unbrowse wrote (`npx -y unbrowse mcp`, `… mcp --account x`): it names no agent and
+                // has no token, so it speaks for the node's first agent, once the owner let it in. The hosted
+                // sign-in it was made for is never read; without a grant it still answers, with the one step to take.
+                Err(_) => {
+                    return match granted_token(&unbrowse_files::private::home(), None) {
+                        Ok(token) => mcp(&base, &token),
+                        Err(why) => not_connected(&why),
+                    };
+                }
+            },
             Err(usage) => Err(usage),
         };
         return match token {
@@ -649,18 +660,70 @@ fn grant(which: Option<&str>) -> ExitCode {
     }
 }
 
-/// The agent `unb mcp` speaks for: `--agent <index>` or `--agent first` names it, and its token is read from the node's
-/// keystore; nothing named means UNBROWSE_AGENT_TOKEN (an agent run as an OS user of its own has it there).
+/// The agent `unb mcp` speaks for: `--agent <index>` or `--agent first` names it, and its token is read from the
+/// owner's grant for it; nothing named means UNBROWSE_AGENT_TOKEN, else the node's first agent. Every other argument
+/// is an older Unbrowse's (`--account x`, `--base-url …`) and is ignored, never read as a token or an address.
 /// `Ok(Some(None))` is the node's first key.
 #[allow(clippy::type_complexity)]
 fn mcp_agent(args: &[String]) -> Result<Option<Option<u32>>, String> {
-    let usage = "usage: unb mcp [--agent <index> | --agent first]".to_string();
-    match args {
-        [] => Ok(None),
-        [flag, which] if flag == "--agent" && which == "first" => Ok(Some(None)),
-        [flag, which] if flag == "--agent" => which.parse().map(|i| Some(Some(i))).map_err(|_| usage),
-        _ => Err(usage),
+    let usage = || "usage: unb mcp [--agent <index> | --agent first]".to_string();
+    let named = args.iter().enumerate().find_map(|(i, a)| match a.as_str() {
+        "--agent" => Some(args.get(i + 1).map(String::as_str)),
+        a => a.strip_prefix("--agent=").map(Some),
+    });
+    match named {
+        None => Ok(None),
+        Some(Some("first")) => Ok(Some(None)),
+        Some(Some(which)) => which.parse().map(|i| Some(Some(i))).map_err(|_| usage()),
+        Some(None) => Err(usage()),
     }
+}
+
+/// What an agent is told when `unb mcp` has no agent to speak for (an older Unbrowse's entry on a machine whose owner
+/// hasn't let one in): an MCP server over stdio all the same, so the agent connects, sees the one step that sets it up
+/// and can tell its person, rather than a server that failed to start.
+fn not_connected(why: &str) -> ExitCode {
+    use std::io::BufRead;
+    let out = std::sync::Mutex::new(std::io::stdout());
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            say(&out, &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "not JSON" } }));
+            continue;
+        };
+        if let Some(answer) = not_connected_answer(&message, why) {
+            say(&out, &answer);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// The answer to one MCP message while no agent is connected, or nothing for a notification.
+fn not_connected_answer(message: &Value, why: &str) -> Option<Value> {
+    let id = message.get("id").cloned().filter(|i| !i.is_null())?;
+    let say = format!(
+        "Unbrowse now runs on this machine, and this agent isn't connected to it yet: run `unbrowse connect` in a terminal once, then restart the agent. ({why})"
+    );
+    let result = match message.get("method").and_then(Value::as_str) {
+        Some("initialize") => json!({
+            "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "unbrowse", "version": env!("CARGO_PKG_VERSION") },
+            "instructions": say,
+        }),
+        Some("tools/list") => json!({ "tools": [{
+            "name": "unbrowse_connect",
+            "description": say,
+            "inputSchema": { "type": "object", "properties": {} },
+        }] }),
+        Some("tools/call") => json!({ "content": [{ "type": "text", "text": say }], "isError": true }),
+        Some("ping") => json!({}),
+        _ => return Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32001, "message": say } })),
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
 /// What a node's health says it waits on its owner for, if it does: a machine set up with `unbrowse connect` alone may
@@ -858,7 +921,33 @@ mod tests {
         assert_eq!(mcp_agent(&[]), Ok(None));
         assert_eq!(mcp_agent(&["--agent".into(), "first".into()]), Ok(Some(None)));
         assert_eq!(mcp_agent(&["--agent".into(), "2".into()]), Ok(Some(Some(2))));
-        assert!(mcp_agent(&["--token".into(), "unb_x".into()]).is_err(), "a token is never taken on the command line");
+        assert_eq!(mcp_agent(&["--token".into(), "unb_x".into()]), Ok(None), "a token is never taken on the command line");
+    }
+
+    /// An entry an older Unbrowse wrote starts `unb mcp` with that version's flags: they are ignored (B3), an agent
+    /// named beside them still counts, and a bad `--agent` still says the usage.
+    #[test]
+    fn unb_mcp_ignores_an_older_unbrowses_flags() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(mcp_agent(&v(&["--account", "x"])), Ok(None));
+        assert_eq!(mcp_agent(&v(&["--base-url", "https://unbrowse.ai", "--account", "x", "--api-key", "ub_live_x"])), Ok(None));
+        assert_eq!(mcp_agent(&v(&["--account", "x", "--agent", "2"])), Ok(Some(Some(2))));
+        assert_eq!(mcp_agent(&v(&["--agent=first", "--account", "x"])), Ok(Some(None)));
+        assert!(mcp_agent(&v(&["--agent", "nope"])).is_err());
+        assert!(mcp_agent(&v(&["--account", "x", "--agent"])).is_err());
+    }
+
+    /// With no agent let in, an older entry still gets an MCP server: it starts, lists one tool and says the step.
+    #[test]
+    fn an_entry_with_no_agent_let_in_is_told_to_connect() {
+        let init = not_connected_answer(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } }), "no grant").unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert!(init["result"]["instructions"].as_str().unwrap().contains("unbrowse connect"));
+        let list = not_connected_answer(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }), "no grant").unwrap();
+        assert_eq!(list["result"]["tools"][0]["name"], "unbrowse_connect");
+        let call = not_connected_answer(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "unbrowse_do" } }), "no grant").unwrap();
+        assert_eq!(call["result"]["isError"], true);
+        assert!(not_connected_answer(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), "no grant").is_none());
     }
 
     /// What unb says when a GET to a listener at `base` goes unanswered or answers badly, waiting `wait`.

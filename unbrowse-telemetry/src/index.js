@@ -11,9 +11,12 @@
 
 import { checkBatch, MAX_BODY_BYTES } from "./schema.js";
 import * as report from "./report.js";
+import { namedQueries } from "./sql.js";
 
-const COLUMNS = ["event", "version", "os", "install_id", "tool", "outcome", "duration_ms", "error_class"];
-const INSERT = `INSERT INTO events (received_hour, ${COLUMNS.join(", ")}) VALUES (?, ${COLUMNS.map(() => "?").join(", ")})`;
+// Each event field and the column it is kept in: `from` is a word SQL keeps for itself, so its column is from_tag.
+const COLUMNS = { event: "event", version: "version", os: "os", install_id: "install_id", tool: "tool", outcome: "outcome", duration_ms: "duration_ms", error_class: "error_class", from: "from_tag" };
+const FIELDS_KEPT = Object.keys(COLUMNS);
+const INSERT = `INSERT INTO events (received_hour, ${Object.values(COLUMNS).join(", ")}) VALUES (?, ${FIELDS_KEPT.map(() => "?").join(", ")})`;
 
 function answer(status, body) {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -61,7 +64,9 @@ export function hourOf(now) {
 
 export async function handle(request, env, now = Date.now(), fetcher = (url, init) => fetch(url, init)) {
   const { pathname } = new URL(request.url);
+  if (pathname === "/healthz") return answer(200, { status: "ok" });
   if (pathname === "/v1/reports") return relay(request, env, now, fetcher);
+  if (pathname.startsWith("/v1/stats/")) return stats(request, env, pathname.slice("/v1/stats/".length));
   if (pathname !== "/v1/events") return answer(404, { error: "not found" });
   if (request.method !== "POST") return answer(405, { error: "POST a batch of events" });
   if (!isJson(request)) return answer(415, { error: "send JSON" });
@@ -78,7 +83,7 @@ export async function handle(request, env, now = Date.now(), fetcher = (url, ini
   const hour = hourOf(now);
   const insert = env.TELEMETRY_DB.prepare(INSERT);
   try {
-    await env.TELEMETRY_DB.batch(events.map((e) => insert.bind(hour, ...COLUMNS.map((c) => e[c] ?? null))));
+    await env.TELEMETRY_DB.batch(events.map((e) => insert.bind(hour, ...FIELDS_KEPT.map((f) => e[f] ?? null))));
   } catch {
     return answer(503, { error: "not kept; the node drops it" });
   }
@@ -299,6 +304,38 @@ async function relay(request, env, now, fetcher) {
     return answer(200, { issue: row.issue_url, number: row.issue_number, new: false, reports: row.reports, fingerprint: fp });
   } catch {
     return answer(503, { error: "not kept; the node tries later" });
+  }
+}
+
+// ---- reading the counts ----
+//
+//   GET /v1/stats/<name>   Authorization: Bearer <ADMIN_TOKEN>   → 200 {"name": …, "rows": [...]}
+//
+// Only the named questions in queries.sql, never SQL from the caller. With no ADMIN_TOKEN secret the door doesn't
+// exist (404), and a wrong token gets the same 404, so the worker never says whether it has one.
+
+/** Whether two strings are equal, in time that depends only on their lengths. */
+function same(a, b) {
+  const x = new TextEncoder().encode(a);
+  const y = new TextEncoder().encode(b);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+  return diff === 0;
+}
+
+async function stats(request, env, name) {
+  const token = env.ADMIN_TOKEN || "";
+  const given = (request.headers.get("authorization") || "").replace(/^Bearer /, "");
+  if (token.length < 16 || !same(given, token)) return answer(404, { error: "not found" });
+  if (request.method !== "GET") return answer(405, { error: "GET a named question" });
+  const queries = namedQueries(env.QUERIES || "");
+  if (!name) return answer(200, { names: Object.keys(queries) });
+  if (!Object.hasOwn(queries, name)) return answer(404, { error: `no question named ${name}`, names: Object.keys(queries) });
+  try {
+    const { results } = await env.TELEMETRY_DB.prepare(queries[name]).all();
+    return answer(200, { name, rows: results });
+  } catch {
+    return answer(503, { error: "the store didn't answer" });
   }
 }
 

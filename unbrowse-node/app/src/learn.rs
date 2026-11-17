@@ -5628,6 +5628,21 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             }
         }
     }
+    // Still sent to a sign-in: the owner's own browser on this machine may be signed in to the site. Its session is
+    // taken in and the page walked again, so the owner isn't asked for what their browser already holds.
+    if !experiment && node.is_some() {
+        let sent = walks.0.locked().get(&view.walk).and_then(|w| page_detoured(&w.trace, url));
+        if let Some(why) = sent {
+            match crate::import::when_signed_out(&host) {
+                Some(Ok(kept)) => {
+                    eprintln!("   [learn] {why}; took in the owner's browser session for {} ({} cookies) and walked the page again", kept.host, kept.cookies);
+                    view = walk_as(walks, url, id, who, eye)?;
+                }
+                Some(Err(none)) => eprintln!("   [learn] {why}; the owner's browser holds no session for it: {none}"),
+                None => {}
+            }
+        }
+    }
     // What the site's answers on this walk say of how many asks it has left (`budget`).
     if let Some(w) = walks.0.locked().get(&view.walk) {
         w.trace.exchanges.iter().for_each(unbrowse_learn::budget::note);

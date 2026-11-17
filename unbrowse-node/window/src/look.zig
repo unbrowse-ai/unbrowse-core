@@ -295,6 +295,70 @@ pub fn empty(c: *ui.Context, s: []const u8) void {
     body(c, s);
 }
 
+/// The rows a long table shows at a time.
+pub const per_page = 25;
+
+/// How many pages `n` rows take: none for none.
+pub fn pages(n: usize) usize {
+    return (n + per_page - 1) / per_page;
+}
+
+pub const Rows = struct { from: usize, to: usize };
+
+/// The rows of `n` that page `page` shows. A page past the end (a delete, a narrower search) becomes the last one there is.
+pub fn pageRows(page: *usize, n: usize) Rows {
+    page.* = @min(page.*, pages(n) -| 1);
+    const from = page.* * per_page;
+    return .{ .from = from, .to = @min(from + per_page, n) };
+}
+
+/// Under a table of `n` rows: which this page shows, of how many, and the pages to move to. Nothing for one page.
+pub fn pager(c: *ui.Context, key: []const u8, page: *usize, rows: Rows, n: usize) void {
+    if (pages(n) < 2) return;
+    const r = ui.div(c).row().wFull().gap(12).itemsCenter();
+    defer r.end();
+    small(c, c.print("Showing {s}\u{2013}{s} of {s}", .{ count(c, rows.from + 1), count(c, rows.to), count(c, n) }));
+    ui.spacer(c);
+    ui.key(c, key);
+    _ = kit.pagination(c, page, pages(n));
+}
+
+fn count(c: *ui.Context, n: usize) []const u8 {
+    return @import("fmt.zig").count(c.alloc(), @floatFromInt(n));
+}
+
+/// A table's count: "15 of 30" while a search narrows it.
+pub fn countOf(c: *ui.Context, shown: usize, all: usize, searching: bool) []const u8 {
+    return if (searching) c.print("{s} of {s}", .{ count(c, shown), count(c, all) }) else count(c, all);
+}
+
+/// A search over a table: typing narrows it and goes back to the first page; Clear shows all again.
+pub fn search(c: *ui.Context, key: []const u8, q: *ui.TextBuffer, page: *usize, hint: []const u8, focus: ?*bool) void {
+    const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+    defer r.end();
+    ui.key(c, key);
+    if (focus) |f| if (f.*) {
+        c.focus = c.peekId(null);
+        f.* = false;
+    };
+    if (ui.textField(c, q, .{ .width = .{ .px = 420 }, .placeholder = hint }).changed) page.* = 0;
+    if (q.len > 0 and ghost(c, "Clear", .{ .size = .sm })) {
+        q.clear();
+        page.* = 0;
+    }
+}
+
+/// Whether every word of `query` is in one of `fields`, in any case. A search of no words finds everything.
+pub fn findsAll(fields: []const []const u8, query: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, query, " \t\r\n");
+    while (words.next()) |w| {
+        var found = false;
+        for (fields) |f| found = found or std.ascii.findIgnoreCase(f, w) != null;
+        if (!found) return false;
+    }
+    return true;
+}
+
 /// A grey well for code and setup strings.
 pub fn well(c: *ui.Context, s: []const u8) void {
     const d = ui.div(c).wFull().p(12).rounded(8).bg(x(c).well);

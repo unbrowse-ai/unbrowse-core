@@ -88,10 +88,13 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -I integrations/check.py
-      # The Codex installer, run against a scratch home: it keeps a skill folder that was there and takes only a
-      # plain node address.
+      # The Codex installer, run against a scratch home: it keeps a skill folder that was there, takes only a plain
+      # node address, and replaces an older Unbrowse's server table keeping every other setting. Once with each awk
+      # an owner may have: mawk (Ubuntu's), the one true awk (macOS's) and busybox's.
       - name: Codex installer
-        run: python3 -I -m unittest discover -s integrations/codex -p 'test_*.py' -v
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq mawk original-awk busybox > /dev/null
+          UNBROWSE_TEST_AWKS="mawk:original-awk:busybox awk" python3 -I -m unittest discover -s integrations/codex -p 'test_*.py' -v
       - name: Hermes plugin
         working-directory: integrations/hermes
         run: python3 -m unittest discover -s tests -v
@@ -277,6 +280,11 @@ jobs:
       # token on a command line (scripts/connect-e2e.sh).
       - name: Connect, end to end
         run: cargo build --locked -p unbrowse-node-app --bins && sh scripts/connect-e2e.sh target/debug/unbrowse-node target/debug/unb
+      # The MCP entries an older Unbrowse wrote (`npx -y unbrowse mcp`, `… dist/cli.js mcp --account x`), run against
+      # this build through the npm command: they list the node's tools at its default address, and the old hosted
+      # sign-in is left byte-identical (scripts/legacy-mcp-e2e.sh).
+      - name: Old MCP entries, end to end
+        run: (cd ../unbrowse-sdk/typescript && npm ci --ignore-scripts && npm run build) && sh scripts/legacy-mcp-e2e.sh target/debug/unbrowse-node target/debug/unb ../unbrowse-sdk/typescript/dist/cli.js
 
   # The node, the browser and the window build on Linux and Windows as they are released there, and the node finds
   # the machine's browsers the way that system keeps them.
@@ -379,10 +387,14 @@ jobs:
       - run: node --test test/*.test.mjs
 
   settlement:
+    # The contracts' sources are private (`.github/public-tree-exclude`): the public unbrowse-ai/unbrowse carries none.
+    if: github.repository == 'unbrowse-ai/unbrowse-core'
     permissions:
       contents: read
     name: Settlement contracts
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    env:
+      FOUNDRY_VERSION: v1.8.5
     defaults:
       run:
         working-directory: unbrowse-settlement
@@ -392,7 +404,17 @@ jobs:
           persist-credentials: false
       - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
         with:
-          version: v1.8.5
+          version: ${{ env.FOUNDRY_VERSION }}
+      # Compiling the contracts (via-IR, one solc process) is half this job: about 10 of its 21 minutes on staging
+      # 40c12c79. The build is kept for exactly the files forge reads and this forge, so a run whose contracts, tests,
+      # scripts and libraries are unchanged compiles nothing ("No files changed, compilation skipped") and runs every
+      # test on the same bytes a fresh build makes. No partial match is restored: any change builds from nothing.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            unbrowse-settlement/out
+            unbrowse-settlement/cache
+          key: forge-${{ runner.os }}-${{ env.FOUNDRY_VERSION }}-${{ hashFiles('unbrowse-settlement/foundry.toml', 'unbrowse-settlement/src/**', 'unbrowse-settlement/test/**', 'unbrowse-settlement/script/**', 'unbrowse-settlement/lib/**') }}
       - run: forge test
       # What the node holds a live network to (`chain/conform.rs`) is what these sources compile to.
       - run: forge build && python3 script/runtime-manifest.py --check
@@ -407,11 +429,20 @@ jobs:
   coins-spec:
     # The Quint spec of the route-coin contracts (unbrowse-settlement/spec/coins): the invariants every switch holds
     # hold, each finding is still found, every reachability witness is reached, and the trace fixtures are the ones the
-    # spec makes now.
-    name: Route-coin spec
+    # spec makes now. check.sh's five sections are independent and ran one after another for about 51 minutes
+    # (8, 17, 12, 2 and 12 on staging 40c12c79), so each runs in a job of its own; together they make the same quint
+    # runs, and "Route-coin spec" below passes only when every part did.
+    # The contracts' sources are private (`.github/public-tree-exclude`): the public unbrowse-ai/unbrowse carries none.
+    if: github.repository == 'unbrowse-ai/unbrowse-core'
+    name: Route-coin spec, part ${{ matrix.part }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The fixtures ride with the short section 4.
+        part: [1, 2, 3, 4, 5]
     defaults:
       run:
         working-directory: unbrowse-settlement
@@ -423,5 +454,22 @@ jobs:
         with:
           node-version: 22
       - run: npm i -g @informalsystems/quint@0.33.1
-      - run: SAMPLES=2000 STEPS=20 spec/coins/check.sh
-      - run: spec/coins/traces.sh && git diff --exit-code -- test/coins/fixtures/quint
+      - run: SECTIONS=${{ matrix.part }} SAMPLES=2000 STEPS=20 spec/coins/check.sh
+      - if: matrix.part == 4
+        run: spec/coins/traces.sh && git diff --exit-code -- test/coins/fixtures/quint
+
+  coins-spec-all:
+    # The one check that says the whole spec passed, under the name it always had. Skipped means no part was asked to
+    # run (a pull request the contracts' files don't reach, once ci.yml chooses jobs by changed files); a part that
+    # failed or was cancelled fails it.
+    name: Route-coin spec
+    needs: coins-spec
+    if: ${{ !cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions: {}
+    steps:
+      - env:
+          RESULT: ${{ needs.coins-spec.result }}
+        run: |
+          echo "the parts: $RESULT"
+          case $RESULT in success | skipped) ;; *) exit 1 ;; esac
