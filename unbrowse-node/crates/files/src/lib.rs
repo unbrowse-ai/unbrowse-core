@@ -340,6 +340,8 @@ pub const HELD: Format = items("held", "held.json");
 // Agents and the vault.
 pub const AGENTS: Format = items("agents", "agents.json");
 pub const VAULT: Format = items("vault", "vault.json");
+/// The same format in each file a root key seals into: `vault.sealed.json` (a root key in a file) and
+/// `vault.sealed.keychain.json` (a root key in the system's keystore).
 pub const VAULT_SEALED: Format = items("vault-sealed", "vault.sealed.json");
 pub const CARDS: Format = items("cards", "cards.json");
 pub const PASSKEYS: Format = items("passkeys", "passkeys.json");

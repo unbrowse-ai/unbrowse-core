@@ -416,7 +416,7 @@ const Job = struct {
     fn savePatch(job: *Job, a: std.mem.Allocator) api.Reply {
         const now = job.net.post(a, "settings", "{}");
         if (now.status != 200) return now;
-        const body = merged(a, now.body, job.body) catch return .{ .status = 500, .body = @constCast("{\"error\":\"The node's settings couldn't be read.\"}") };
+        const body = merged(a, now.body, job.body) catch return api.said(a, 500, "{\"error\":\"The node's settings couldn't be read.\"}");
         return job.net.post(a, "save_settings", body);
     }
 
