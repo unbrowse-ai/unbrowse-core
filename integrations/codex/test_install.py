@@ -181,14 +181,29 @@ class Install(unittest.TestCase):
         (mine / "extra.txt").write_text("keep me\n")
         r = self.run_install()
         self.assertEqual(r.returncode, 0, r.stderr)
-        kept = [p for p in self.skills.iterdir() if p.name.startswith("unbrowse.before-unbrowse-")]
-        self.assertEqual(len(kept), 1, list(self.skills.iterdir()))
+        kept_dir = self.skills.parent / "unbrowse-kept"
+        kept = [p for p in kept_dir.iterdir() if p.name.startswith("unbrowse.before-unbrowse-")]
+        self.assertEqual(len(kept), 1, list(kept_dir.iterdir()))
         self.assertEqual((kept[0] / "extra.txt").read_text(), "keep me\n")
+        self.assertEqual([p.name for p in self.skills.iterdir() if ".before-unbrowse-" in p.name], [], "not in the skills folder, where Codex would load it")
         self.assertTrue((mine / "SKILL.md").read_text() != "my own notes\n", "the new copy is in place")
         # Run again: the copy is current, so nothing more is moved aside.
         r = self.run_install()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len([p for p in self.skills.iterdir() if p.name.startswith("unbrowse.before-unbrowse-")]), 1)
+        self.assertEqual(len([p for p in kept_dir.iterdir() if p.name.startswith("unbrowse.before-unbrowse-")]), 1)
+
+    def test_a_relative_link_in_the_skills_folder_is_kept_pointing_at_the_same_place(self):
+        mine = self.skills.parent / "my-checkout"
+        mine.mkdir(parents=True)
+        (mine / "SKILL.md").write_text("my checkout's skill\n")
+        self.skills.mkdir(parents=True, exist_ok=True)
+        os.symlink("../my-checkout", self.skills / "unbrowse")
+        r = self.run_install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [kept] = list((self.skills.parent / "unbrowse-kept").iterdir())
+        self.assertTrue(kept.is_symlink())
+        self.assertEqual((kept / "SKILL.md").read_text(), "my checkout's skill\n")
+        self.assertEqual([p.name for p in mine.iterdir()], ["SKILL.md"])
 
     def test_only_a_plain_node_address_goes_into_config(self):
         for hostile in ['http://a"b', "http://a|b", "http://a&b", "http://a\\b", "http://ok\n[mcp_servers.evil]", "file:///etc", "http://", "javascript:x"]:

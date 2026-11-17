@@ -8,7 +8,8 @@
 #   was. This node's server is left alone, and so is one no Unbrowse install wrote.
 #   It names the agent (`--agent first`), never its token, which `unbrowse mcp` reads from the owner's grant.
 # - Copies the skills into ~/.agents/skills, where Codex reads a user's skills. A folder already there under a skill's
-#   name that isn't this copy is moved aside (to <name>.before-unbrowse-<time>), never deleted.
+#   name that isn't this copy is moved aside (to ~/.agents/unbrowse-kept/<name>.before-unbrowse-<time>, outside the
+#   skills folder so Codex doesn't load it), never deleted.
 #
 # Safe to run again. UNBROWSE_NODE, when set, is the node's address (default http://127.0.0.1:7788): http:// or
 # https://, a host and an optional port, nothing else.
@@ -272,14 +273,26 @@ for skill in "$here"/plugins/unbrowse/skills/*/; do
     continue
   fi
   # Whatever is there (the user's own skill of that name, an edited or older copy) is kept, moved aside.
+  # It goes to unbrowse-kept beside the skills folder, not in it, so Codex doesn't load it as a second skill.
   if [ -e "$target" ] || [ -L "$target" ]; then
-    kept="$target.before-unbrowse-$(date +%Y%m%d%H%M%S)"
+    kept_dir="$(dirname "$skills_to")/unbrowse-kept"
+    mkdir -p "$kept_dir"
+    stamp=$(date +%Y%m%d%H%M%S)
+    kept="$kept_dir/$name.before-unbrowse-$stamp"
     n=0
     while [ -e "$kept" ] || [ -L "$kept" ]; do
       n=$((n + 1))
-      kept="$target.before-unbrowse-$(date +%Y%m%d%H%M%S)-$n"
+      kept="$kept_dir/$name.before-unbrowse-$stamp-$n"
     done
-    mv "$target" "$kept"
+    if [ -L "$target" ]; then
+      # A link stays a link to the same place, its target made absolute so the move can't break it.
+      link=$(readlink "$target")
+      case $link in /*) ;; *) link="$skills_to/$link" ;; esac
+      ln -s "$link" "$kept"
+      rm "$target"
+    else
+      mv "$target" "$kept"
+    fi
     echo "skill: kept what was at $target as $kept"
   fi
   cp -R "$skill" "$target"
