@@ -22,8 +22,9 @@ What is already there is replaced only when it is a copy we wrote, unchanged: on
 (it leaves `.unbrowse-installed.json` beside the skill), or an older Unbrowse's (12.x and the hosted service's
 `unbrowse.ai/skill/SKILL.md`), known by the SHA-256 of each published file (`unbrowse-sdk/typescript/src/old-skills.ts`).
 Anything else, such as a copy the owner edited, their own skill of that name or a link to their own copy, is moved
-aside to `<dir>.before-unbrowse-<time>` and kept as it was; nothing is deleted. The install and `unbrowse skill` follow
-the same rule.
+aside to `unbrowse-kept/<name>.before-unbrowse-<time>` beside the skills folder (`~/.claude/unbrowse-kept/` for
+`~/.claude/skills/unbrowse`) and kept as it was; nothing is deleted. It is kept outside the skills folder because the
+agent would load a copy left in it as a second skill. The install and `unbrowse skill` follow the same rule.
 
 The release copies `skills/unbrowse` into both packages (`.github/scripts/pack-sdks.sh`). The repository holds a
 second skill, [`skills/unbrowse-map`](../../skills/unbrowse-map/SKILL.md), for learning a site's route by browsing it

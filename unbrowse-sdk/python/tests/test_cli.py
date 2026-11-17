@@ -72,14 +72,14 @@ class Cli(unittest.TestCase):
 
     def test_puts_the_skill_where_its_asked(self):
         with tempfile.TemporaryDirectory() as d:
-            to = Path(d) / "unbrowse"
+            to = Path(d) / "skills" / "unbrowse"
             r = unbrowse("skill", str(to))
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertTrue((to / "SKILL.md").read_text().startswith("---\nname: unbrowse\n"))
 
     def test_replaces_an_earlier_skill_of_the_same_name_whole(self):
         with tempfile.TemporaryDirectory() as d:
-            to = Path(d) / "unbrowse"
+            to = Path(d) / "skills" / "unbrowse"
             (to / "references").mkdir(parents=True)
             (to / "references" / "old.md").write_text("an earlier skill's page")
             self.assertEqual(unbrowse("skill", str(to)).returncode, 0)
@@ -87,14 +87,16 @@ class Cli(unittest.TestCase):
             self.assertTrue((to / "SKILL.md").exists())
 
     def asides(self, to):
-        return sorted(p for p in to.parent.iterdir() if p.name.startswith(f"{to.name}.before-unbrowse-"))
+        self.assertEqual([p for p in to.parent.iterdir() if ".before-unbrowse-" in p.name], [], "nothing kept in the skills folder")
+        where = to.parent.parent / "unbrowse-kept"
+        return sorted(p for p in where.iterdir() if p.name.startswith(f"{to.name}.before-unbrowse-")) if where.exists() else []
 
     def new_skill(self, to):
         self.assertTrue((to / "SKILL.md").read_text().startswith("---\nname: unbrowse\n"))
 
     def test_its_own_unchanged_copy_is_replaced_and_an_edited_one_moved_aside(self):
         with tempfile.TemporaryDirectory() as d:
-            to = Path(d) / "unbrowse"
+            to = Path(d) / "skills" / "unbrowse"
             self.assertEqual(unbrowse("skill", str(to)).returncode, 0)
             self.assertTrue((to / ".unbrowse-installed.json").exists(), "the record the npm install leaves too")
             self.assertEqual(unbrowse("skill", str(to)).returncode, 0)
@@ -110,7 +112,7 @@ class Cli(unittest.TestCase):
 
     def test_an_older_unbrowses_published_skill_is_replaced_and_an_edited_one_moved_aside(self):
         with tempfile.TemporaryDirectory() as d:
-            to = Path(d) / "unbrowse"
+            to = Path(d) / "skills" / "unbrowse"
             shutil.copytree(OLD_SKILL, to)
             self.assertEqual(unbrowse("skill", str(to)).returncode, 0)
             self.new_skill(to)
@@ -131,13 +133,15 @@ class Cli(unittest.TestCase):
             mine = Path(d) / "my-checkout"
             mine.mkdir()
             (mine / "SKILL.md").write_text("my checkout's skill")
-            to = Path(d) / "unbrowse"
-            to.symlink_to(mine, target_is_directory=True)
+            to = Path(d) / "skills" / "unbrowse"
+            to.parent.mkdir()
+            to.symlink_to("../my-checkout", target_is_directory=True)
             self.assertEqual(unbrowse("skill", str(to)).returncode, 0)
             self.assertFalse(to.is_symlink())
             self.new_skill(to)
             [kept] = self.asides(to)
             self.assertTrue(kept.is_symlink())
+            self.assertEqual((kept / "SKILL.md").read_text(), "my checkout's skill", "a relative link still points at it")
             self.assertEqual([p.name for p in mine.iterdir()], ["SKILL.md"])
             self.assertEqual((mine / "SKILL.md").read_text(), "my checkout's skill")
 
