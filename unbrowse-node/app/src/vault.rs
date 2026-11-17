@@ -764,6 +764,16 @@ pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Zeroizing
     Ok(derived(&root, &r.site, &r.account, next_counter(&list(), &r.site), DERIVATION))
 }
 
+/// The secret `r` names, when the vault holds one: `None` for a stored login whose secret isn't sealed here (one an
+/// older build kept in the system's keystore). What the node never has, it can't show an agent, so the mask every
+/// answer crosses passes it over rather than refusing the answer (`browse::know_vault`).
+pub fn held_secret(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Option<Zeroizing<String>>, String> {
+    match list().into_iter().find(|l| l.site == r.site && l.account == r.account) {
+        Some(l) if l.kind != "derived" && !r.code => keep.find(Slot::Password, &r.site, &r.account),
+        _ => secret_for(keep, keys, r).map(Some),
+    }
+}
+
 /// Keeps the login a `vault:new:` reference made, once its password was typed: a fill that failed leaves nothing.
 pub fn keep_new(keep: &Keep, r: &Ref, who: &str) -> Result<(), String> {
     if r.new && !list().iter().any(|l| l.site == r.site && l.account == r.account) {
@@ -1579,6 +1589,30 @@ mod tests {
         assert_eq!(read_export(&csv).unwrap().1, [(UNCLAIMED_APP.to_string(), 2)]);
         assert!(app_of("android://not base64@com.ride.passenger").is_some_and(|a| a.cert.is_none()));
         assert!(app_of("android://@").is_none() && app_of("androidapp://nodots").is_none() && app_of("https://ride.example").is_none());
+    }
+
+    /// `vault.unlock-once`, without migrating: a stored login whose secret an older build kept in the system's keystore
+    /// isn't read. The vault holds nothing for it, so the mask passes it over; using it says to import it again; and a
+    /// sealed secret that doesn't open is still an error, never passed over.
+    #[test]
+    fn a_login_kept_only_in_the_keystore_is_never_read() {
+        store::scratch_home("vault-unsealed");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let login = |account: &str| Login { site: "shop.example".into(), account: account.into(), kind: "stored".into(), counter: 0, created: 0, code: false, derivation: DERIVATION };
+        store::write_json(&path(), &unbrowse_files::VAULT, &vec![login("old"), login("new")]).unwrap();
+        let keep = Keep::sealed_beside_keystore(&keys, &store::home()).unwrap();
+        keep.put(Slot::Password, "shop.example", "new", "battery staple").unwrap();
+        let r = |account: &str| Ref { site: "shop.example".into(), account: account.into(), new: false, code: false };
+        assert!(held_secret(&keep, &keys, &r("old")).unwrap().is_none(), "nothing held, nothing to hide");
+        assert_eq!(held_secret(&keep, &keys, &r("new")).unwrap().unwrap().as_str(), "battery staple");
+        assert!(secret_for(&keep, &keys, &r("old")).unwrap_err().contains("import the login again"));
+        // A record that doesn't open is damage, and the mask refuses rather than passing it over.
+        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(&store::home(), true), &unbrowse_files::VAULT_SEALED);
+        let moved = all[&sealed_name(Slot::Password, "shop.example", "new")].clone();
+        all.insert(sealed_name(Slot::Password, "shop.example", "old"), moved);
+        store::write_json(&sealed_file(&store::home(), true), &unbrowse_files::VAULT_SEALED, &all).unwrap();
+        assert!(held_secret(&keep, &keys, &r("old")).unwrap_err().contains("damaged"));
     }
 
     /// A dev build (its root key in a file) and a release build (in the system's keystore) share a folder but not a
