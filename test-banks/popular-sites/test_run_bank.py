@@ -2131,7 +2131,7 @@ class StubSite:
                 if self.path == "/aps/certified-search/":
                     return self.send(200, "application/json", json.dumps(StubSite.ITEMS(said["filters"]["query"])))
                 if self.path == "/restapi/FlightListSSE":
-                    events = "".join(f"data: {json.dumps({'flights': [{'name': f'Air {said.get('dcity')} {n}', 'price': 200 + n}]})}\n\n" for n in range(6))
+                    events = "".join(f"data: {json.dumps({'flights': [{'name': 'Air %s %s' % (said.get('dcity'), n), 'price': 200 + n}]})}\n\n" for n in range(6))
                     return self.send(200, "text/event-stream", events)
                 return self.send(404, "text/plain", "nothing here")
 
