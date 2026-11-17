@@ -647,8 +647,11 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     }
     // The ask must reach the owner: a window watching the node shows it. With none, one is opened; when none comes,
     // the agent hears so now, not after a wait nobody can answer.
+    // UNB-147: with remote answers on (off by default), a device of the owner's that answers away from the machine
+    // (the daemon hub's Telegram bot, calling `remote_answers` with `via`) reaches them too.
     let watching = node.events.clone();
-    crate::hands::reach_owner(move || watching.watchers(), crate::hands::open_window, crate::hands::WINDOW_WAIT)
+    let away = crate::hands::away_there() && crate::owner_dialog::remote_answers(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore)).on;
+    crate::hands::reach_owner(move || watching.watchers() + usize::from(away), crate::hands::open_window, crate::hands::WINDOW_WAIT)
         .await
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     store::log_activity(&store::Activity {
