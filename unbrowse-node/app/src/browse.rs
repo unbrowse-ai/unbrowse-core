@@ -631,18 +631,25 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
     let now = address_without_the_turn(site, tab);
     let holds = holds_at(site, document.as_deref(), &now);
     if holds {
-        // A picture is no script: it shows what the page paints, and a page whose secret is painted nowhere (a password
-        // box paints dots) shows none. The node's own read of what is painted decides, never the agent's.
-        if !runs_script(args) && picture_hides_secrets(site, shown_in(site, tab)) {
-            return Ok(());
-        }
-        return Err(held_from_scripts());
+        return refused_where_held(args, || picture_hides_secrets(site, shown_in(site, tab)));
     }
     Ok(())
 }
 
+/// What a page holding a secret answers a command near it (`held_near_a_secret`): `hides` is the node's own read of
+/// whether the secret is painted nowhere on the page (`picture_hides_secrets`), asked only where it decides.
+fn refused_where_held(args: &[String], hides: impl FnOnce() -> bool) -> Result<(), String> {
+    // A picture is no script: it shows what the page paints, and a page whose secret is painted nowhere (a password
+    // box paints dots) shows none. The node's own read of what is painted decides, never the agent's. Only a picture:
+    // a raw read of a field's value, an attribute or the markup says what the field holds, painted or not.
+    if args.first().map(String::as_str) == Some("screenshot") && hides() {
+        return Ok(());
+    }
+    Err(held_from_scripts())
+}
+
 /// What an agent hears when a page holding a secret refuses its script or picture.
-pub(crate) const HELD_FROM_SCRIPTS: &str = "this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script here while it may still hold it (a script could read it), and takes a picture only while the secret is painted nowhere (a picture shows what is painted). ";
+pub(crate) const HELD_FROM_SCRIPTS: &str = "this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script and reads no field's value, attribute or markup here while it may still hold it (a script could read it, and a raw read shows it), and takes a picture only while the secret is painted nowhere (a picture shows what is painted). Read the page's text or a snapshot, or submit the form. ";
 
 /// What releases a hold, said wherever one refuses: true to [`holds_at`] and [`scripts_closed`]. A hold is kept by the
 /// site and the page's address, not by the tab: a reload, a new tab or another session at the same address holds
@@ -4657,6 +4664,21 @@ mod tests {
             assert!(no_script_near_a_login(site, "1:t", &args(read)).is_ok(), "{read:?}");
         }
         FILLED.locked().retain(|(s, ..)| s != site);
+    }
+
+    /// The run that exposed it: on a tree holding both the picture rule (a page whose secret is painted nowhere may be
+    /// pictured) and the raw reads of a field (`get value`, `get html`, `get attr`) held near a secret, the picture's
+    /// leave reached the raw reads: a password box paints dots, so `get value` on it was let through and said the
+    /// password. Only a picture is judged by what is painted; a script and a raw read are refused wherever a secret is
+    /// held, painted or not, and the refusal names the read.
+    #[test]
+    fn only_a_picture_is_let_through_where_the_secret_is_painted_nowhere() {
+        for read in [&["get", "value", "#pw"][..], &["get", "html", "body"], &["get", "attr", "#pw", "value"], &["eval", "document.title"]] {
+            let r = refused_where_held(&args(read), || true);
+            assert!(r.as_ref().is_err_and(|e| e.contains("reads no field's value")), "{read:?}: {r:?}");
+        }
+        assert_eq!(refused_where_held(&args(&["screenshot"]), || true), Ok(()), "a picture of a page that paints no secret");
+        assert!(refused_where_held(&args(&["screenshot"]), || false).is_err(), "a picture of a page that may paint it");
     }
 
     /// A checkout page an agent's script ran in is never shown to the owner for a card: what they read there (the
