@@ -1721,6 +1721,74 @@ mod tests {
         }
     }
 
+    /// The system's keystore as the vault can reach it, the root key's store and nothing else: counts every read and
+    /// every write (a write of empty seed words is how one is removed).
+    #[derive(Default)]
+    struct Counting {
+        inner: unbrowse_core::MemoryStore,
+        reads: std::sync::atomic::AtomicUsize,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl KeyStore for Counting {
+        fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, unbrowse_core::KeystoreError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get()
+        }
+        fn set(&self, secret: &[u8]) -> Result<(), unbrowse_core::KeystoreError> {
+            self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.set(secret)
+        }
+        fn seed(&self) -> Result<Option<Zeroizing<Vec<u8>>>, unbrowse_core::KeystoreError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.seed()
+        }
+        fn set_seed(&self, entropy: &[u8]) -> Result<(), unbrowse_core::KeystoreError> {
+            self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.set_seed(entropy)
+        }
+    }
+
+    /// A node whose home isn't the owner's own (a test home, an `UNBROWSE_HOME`) has its sealed file and nothing else:
+    /// a secret missing there is missing. Every path that reads or removes a vault secret (a card fill, card limits,
+    /// a login's or a card's removal, a stored login's password and code, the mask's read, the start's card pass)
+    /// finds it missing with no read or write of a keystore item, under either file a root seals into. The vault's
+    /// one door to a keystore is the root key's store it is handed; it names no other.
+    #[test]
+    fn a_scratch_homes_missing_secret_opens_no_keystore_item() {
+        let _one = crate::testchain::one_at_a_time_blocking();
+        store::scratch_home("vault-scratch-missing");
+        let login = |code| Login { site: "shop.example".into(), account: "me".into(), kind: "stored".into(), counter: 0, created: 0, code, derivation: DERIVATION };
+        for keystore_root in [false, true] {
+            let keys = Counting::default();
+            unbrowse_core::load_or_create(&keys.inner).unwrap();
+            let keep = if keystore_root { Keep::sealed_beside_keystore(&keys, &store::home()) } else { Keep::sealed(&keys, &store::home()) }.unwrap();
+            let opened = (keys.reads.load(std::sync::atomic::Ordering::SeqCst), keys.writes.load(std::sync::atomic::Ordering::SeqCst));
+            store::write_json(&path(), &unbrowse_files::VAULT, &vec![login(true)]).unwrap();
+            store::write_json(&cards_path(), &unbrowse_files::CARDS, &[CardInfo { label: "visa".into(), last4: "4242".into(), created: 1, code: false }]).unwrap();
+            let r = |code| Ref { site: "shop.example".into(), account: "me".into(), new: false, code };
+            let card = CardRef { label: "visa".into(), field: unbrowse_core::CardField::Number };
+
+            assert!(card_value(&keep, &card, false).is_err(), "a card fill");
+            assert!(card_limits(&keep).is_empty(), "card limits");
+            assert_eq!(take_from_limit(&keep, "visa", "shop.example", Some(1.0), store::now()), Err(None), "a payment asks");
+            forget_unchosen_codes(&keep, false);
+            assert!(reveal(&keep, &keys, "shop.example", "me").is_err(), "a stored login's read");
+            assert!(secret_for(&keep, &keys, &r(false)).is_err(), "a stored login's fill");
+            assert!(secret_for(&keep, &keys, &r(true)).is_err(), "its code");
+            assert!(held_secret(&keep, &keys, &r(false)).unwrap().is_none(), "the mask: nothing held");
+            assert!(remove(&keep, "shop.example", "me").is_ok(), "a login's removal");
+            let _ = remove_card(&keep, "visa", "You");
+
+            let now = (keys.reads.load(std::sync::atomic::Ordering::SeqCst), keys.writes.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(now, opened, "no keystore read or write past the root key's (file in the keystore: {keystore_root})");
+        }
+        let source = include_str!("vault.rs");
+        for door in [concat!("keyring", "::"), concat!("KeychainStore", "::"), concat!("system", "_item(")] {
+            assert!(!source.contains(door), "the vault opens no keystore item of its own: {door}");
+        }
+    }
+
     /// A vault index written before code keys existed still reads, each login without one.
     #[test]
     fn an_older_vault_index_reads() {
