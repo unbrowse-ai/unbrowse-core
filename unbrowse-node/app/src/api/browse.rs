@@ -193,13 +193,28 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             // What a click set off lands once the page goes quiet: the learn above waited for it; without one, this does.
             crate::browse::settle(&on, std::time::Duration::from_millis(1000), std::time::Duration::from_secs(6));
         }
-        let came = match &done {
-            Ok(_) if clicks || leaves => {
-                let after = crate::browse::look(&on, &tab);
-                crate::browse::came_to(&verb2, if leaves { args.get(1).map(String::as_str) } else { None }, before.as_ref(), after.as_ref())
-            }
+        let came_now = || {
+            let after = crate::browse::look(&on, &tab);
+            crate::browse::came_to(&verb2, if leaves { args.get(1).map(String::as_str) } else { None }, before.as_ref(), after.as_ref())
+        };
+        let mut came = match &done {
+            Ok(_) if clicks || leaves => came_now(),
             _ => crate::browse::Came::Done,
         };
+        // A page opened onto the site's sign-in: the owner's own browser on this machine may be signed in to the site.
+        // Its session is taken in and the page opened once more, so the owner isn't asked for what it already holds.
+        let mut done = done;
+        if let (true, crate::browse::Came::Walled { at }) = (leaves && !card_held, &came) {
+            match crate::import::when_signed_out(&on) {
+                Some(Ok(kept)) => {
+                    eprintln!("   [browse] {on} sent the page to {at}; took in the owner's browser session ({} cookies) and opened it again", kept.cookies);
+                    done = crate::browse::act(&args, named, &who2, &session);
+                    came = if done.is_ok() { came_now() } else { crate::browse::Came::Done };
+                }
+                Some(Err(none)) => eprintln!("   [browse] {on} sent the page to {at}; the owner's browser holds no session for it: {none}"),
+                None => {}
+            }
+        }
         done.map(|text| (on, text, came))
     })
     .await
