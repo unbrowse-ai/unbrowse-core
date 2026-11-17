@@ -57,6 +57,11 @@ answer `needs_owner: true` with `next: ["ask_owner", …]`.
   password and you never see it. `vault:code:<site>:<account>` fills its one-time code; `vault:new:<site>:<account>`
   makes a fresh derived password for a sign-up and keeps it. The route keeps the reference as its secret input, so
   later calls sign in again from the vault with no browser (`vault.rs`).
+- **A sign-up with a human check.** Meet the check first (`unbrowse_challenge`), then fill the vault secret. A page
+  holding a secret the vault filled or the owner typed runs no agent script, answers no raw read of a field, and takes
+  no picture, whatever it seems to paint (a show-password toggle paints the secret). So a check that appears after the
+  fill is an honest stop: the owner meets it (`ask_owner`), or the sign-up begins again with the check first
+  (`browse.rs`, "the two safeguards around a secret").
 - **A session from your browser.** Import the site's cookies once and the first call is already signed in
   ([sessions-and-passwords.md](sessions-and-passwords.md)).
 - **A page only a person can pass.** `unbrowse browse ask_owner "sign in so I can read your messages"` shows the page

@@ -205,7 +205,9 @@ flowchart TB
 
 **When only a person can get past** (a login the vault has no entry for, a two-step code, a human check), an agent that
 can see the page meets a check itself with `unbrowse_challenge`: the node shows the page as a picture, the agent's own
-model reads it, and the node takes one click, drag or key at a time until the page stops asking. What a picture cannot
+model reads it, and the node takes one click, drag or key at a time until the page stops asking. A check is met before
+any vault secret is filled: a page holding a secret takes no picture, so a check that appears after the fill is the
+owner's. What a picture cannot
 settle — a password, a one-time code — is the owner's, and the agent calls `unbrowse_browse ["ask_owner", "..."]`. The
 page shows live in the window's **Browser** screen; the owner clicks and types on it; the agent carries on, signed in,
 in the site's own profile. The agent never sees what the owner types, and the owner's manual sign-in is never turned

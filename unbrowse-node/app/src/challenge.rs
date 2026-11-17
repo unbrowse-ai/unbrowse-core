@@ -93,10 +93,9 @@ fn shown(_who: &str, site: &str, session: &str, act: Option<Act>) -> Result<Valu
     let opened = rt.block_on(open(&cdp, &target))?;
     let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title };
     let done = matches!(act, Some(Act::Done));
-    // A page holding a secret is pictured only while the secret is painted nowhere on it, read before the step and
-    // again before the picture (a step may show it: the page's own "show password"). The steps themselves are hands,
-    // never the agent's code, so they leave the tab fillable and may touch a held page (`browse::picture_hides_secrets`).
-    crate::browse::may_picture(&site, &tab, || page.shown(&site))?;
+    // A page holding a secret takes no picture, whatever it seems to paint, so a check on it is never met here: asked
+    // before the step, and again before the picture. A check is met before the fill (`browse::may_picture`).
+    crate::browse::may_picture(&site, &tab)?;
     if let Some(act) = &act {
         match take(&mut page, act) {
             Ok(()) => note(&site, session, act.said()),
@@ -110,7 +109,7 @@ fn shown(_who: &str, site: &str, session: &str, act: Option<Act>) -> Result<Valu
         // later, so the page is given that moment before it is read.
         page.settle(500);
     }
-    crate::browse::may_picture(&site, &tab, || page.shown(&site))?;
+    crate::browse::may_picture(&site, &tab)?;
     let state = page.state()?;
     // A picture only of a page the node judges to be asking for a person: the tool is for meeting a challenge, not a
     // camera on any page. A page that doesn't ask is answered with its words alone.
@@ -344,12 +343,6 @@ struct CdpPage {
 impl CdpPage {
     fn send(&self, method: &str, params: Value) -> Result<Value, String> {
         self.rt.block_on(async { self.client.send_command(method, Some(params), Some(&self.session)).await })
-    }
-
-    /// The node's own read of what the page paints (`browse::shown_js`): `None` when the page wouldn't say.
-    fn shown(&self, site: &str) -> Option<crate::browse::Shown> {
-        let said = self.send("Runtime.evaluate", json!({ "expression": crate::browse::shown_js(site), "returnByValue": true })).ok()?;
-        crate::browse::Shown::of(&said.pointer("/result/value")?.to_string())
     }
 }
 
