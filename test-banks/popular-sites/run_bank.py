@@ -38,6 +38,7 @@ HERE = Path(__file__).resolve().parent
 
 OWNER_PORT = 7788
 WAIT_SECS = 340  # the agent API's call_wait_secs (330), and a little
+ASK_WAIT_MS = 300_000  # the node's longest wait for one ask (app/src/api/asks.rs MOST_WAIT)
 GAP_SECS = 4.0  # between two calls to one site
 SITE_GAP_SECS = 10.0  # between two sites
 MAX_BATCH = 5  # sites a run takes at once
@@ -558,7 +559,9 @@ class Node:
         return self.ask("GET", "/v1/routes")[1].get("routes", [])
 
     def do(self, goal, url):
-        return self.ask("POST", "/v1/do", {"goal": goal, "url": url})
+        # The node answers `still_working` once an ask's wait runs out (45 s unsaid, app/src/api/asks.rs DEFAULT_WAIT), and
+        # the bank reads one reply per ask: it asks for the node's longest wait (MOST_WAIT), inside WAIT_SECS.
+        return self.ask("POST", "/v1/do", {"goal": goal, "url": url, "wait_ms": ASK_WAIT_MS})
 
     def call(self, route_id, inputs):
         return self.ask("POST", f"/v1/routes/{route_id}/call", {"inputs": inputs})
