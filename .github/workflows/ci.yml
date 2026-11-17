@@ -113,6 +113,19 @@ jobs:
           persist-credentials: false
       - run: python3 -I -m unittest discover -s scripts/xray -p 'test_*.py' -v
 
+  verify-skill:
+    permissions:
+      contents: read
+    # The verification skill's CLI (skills/verify-unbrowse): it refuses the owner's port, never kills a process it
+    # didn't start, and keeps the evidence through cleanup. Standard library only; no node is built or started.
+    name: Verify skill CLI
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I -m unittest discover -s skills/verify-unbrowse/scripts -p 'test_*.py' -v
+
   sdk-python:
     permissions:
       contents: read
