@@ -17,7 +17,7 @@ const event = (over = {}) => ({
   ...over,
 });
 
-/** A D1 stand-in that keeps each bound row. */
+/** A D1 stand-in that keeps each inserted row (the batch's expiry DELETE inserts none). */
 function fakeDb({ fails = false } = {}) {
   const rows = [];
   return {
@@ -27,7 +27,7 @@ function fakeDb({ fails = false } = {}) {
     },
     async batch(statements) {
       if (fails) throw new Error("D1 is down");
-      for (const s of statements) rows.push(s.values);
+      for (const s of statements) if (s.sql.startsWith("INSERT")) rows.push(s.values);
       return statements.map(() => ({ success: true }));
     },
   };
