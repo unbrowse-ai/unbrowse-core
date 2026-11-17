@@ -32,6 +32,9 @@ const COMMANDS = {
   activity: (a) => [{ at: 1, who: "claude", site: "hn.algolia.com", what: `limit ${a.limit ?? "none"}`, kind: "call", result: "passed", ms: 212, unb: null, tx: null, note: null }],
   agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_usdc: a.cap_usdc, cap_unb: a.cap_usdc, expires: 9, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
   vault_add: (a) => ({ site: a.site, account: a.account, kind: a.kind, counter: 0, created: 1 }),
+  vault_card_add: (a) => ({ label: a.label, last4: a.number.slice(-4), created: 1, code: a.cvv != null }),
+  vault_cards: () => [{ label: "work", last4: "4242", created: 1, code: false }],
+  vault_card_remove: () => null,
   vault_reveal: () => "hunter2",
   vault_import: () => ({ added: 2, known: 1, skipped: [{ why: "no username", count: 1 }] }),
   vault_code: (a) => ({ site: a.site, account: a.account, kind: "stored", counter: 0, created: 1, code: true }),
@@ -201,6 +204,14 @@ test("named methods send the node's own argument names", async () => {
   await o.vaultAdd({ site: "example.com", account: "me", kind: "derived" });
   assert.deepEqual(last().body, { site: "example.com", account: "me", kind: "derived", password: null });
   assert.equal(await o.vaultReveal("example.com", "me"), "hunter2");
+  const card = await o.vaultCardAdd({ label: "work", number: "4242424242424242", expiry: "12/30", name: "A Person" });
+  assert.deepEqual(last().body, { label: "work", number: "4242424242424242", expiry: "12/30", name: "A Person", cvv: null });
+  assert.deepEqual(card, { label: "work", last4: "4242", created: 1, code: false });
+  await o.vaultCardAdd("work", "4242424242424242", "12/30", "A Person", "123");
+  assert.equal(last().body.cvv, "123");
+  assert.equal((await o.vaultCards())[0].last4, "4242");
+  await o.vaultCardRemove("work");
+  assert.deepEqual(last().body, { card: "work" });
   const imported = await o.vaultImport("url,username,password\nhttps://example.com,me,pw\n");
   assert.deepEqual(last().body, { csv: "url,username,password\nhttps://example.com,me,pw\n" });
   assert.equal(imported.added, 2);

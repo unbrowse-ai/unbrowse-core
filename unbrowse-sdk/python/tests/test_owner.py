@@ -42,6 +42,9 @@ COMMANDS = {
     "activity": lambda a: [{"at": 1, "who": "claude", "site": "hn.algolia.com", "what": f"limit {a.get('limit', 'none')}", "kind": "call", "result": "passed", "ms": 212, "unb": None, "tx": None, "note": None}],
     "agent_create": lambda a: {"agent": {"index": 3, "name": a["name"], "address": "0xabc", "cap_usdc": a["cap_usdc"], "cap_unb": a["cap_usdc"], "expires": 9, "created": 1, "revoked": False, "tx": None}, "setup": "UNBROWSE_AGENT_TOKEN=…"},
     "vault_add": lambda a: {"site": a["site"], "account": a["account"], "kind": a["kind"], "counter": 0, "created": 1, "code": False},
+    "vault_card_add": lambda a: {"label": a["label"], "last4": a["number"][-4:], "created": 1, "code": a.get("cvv") is not None},
+    "vault_cards": lambda a: [{"label": "work", "last4": "4242", "created": 1, "code": False}],
+    "vault_card_remove": lambda a: None,
     "vault_reveal": lambda a: "hunter2",
     "delete_route": lambda a: None,
     "claim_now": lambda a: 2,
@@ -278,6 +281,14 @@ class OwnerTest(unittest.TestCase):
         o.vault_add(site="example.com", account="me", kind="stored", password="pw")
         self.assertEqual(last()["body"], {"site": "example.com", "account": "me", "kind": "stored", "password": "pw"})
         self.assertEqual(o.vault_reveal("example.com", "me"), "hunter2")
+        card = o.vault_card_add("work", "4242424242424242", "12/30", "A Person")
+        self.assertEqual(last()["body"], {"label": "work", "number": "4242424242424242", "expiry": "12/30", "name": "A Person"})
+        self.assertEqual(card, {"label": "work", "last4": "4242", "created": 1, "code": False})
+        o.vault_card_add("work", "4242424242424242", "12/30", "A Person", cvv="123")
+        self.assertEqual(last()["body"]["cvv"], "123")
+        self.assertEqual(o.vault_cards()[0]["last4"], "4242")
+        o.vault_card_remove("work")
+        self.assertEqual(last()["body"], {"card": "work"})
         self.assertEqual(o.activity()[0]["what"], "limit none")
         o.activity(50)
         self.assertEqual(last()["body"], {"limit": 50})

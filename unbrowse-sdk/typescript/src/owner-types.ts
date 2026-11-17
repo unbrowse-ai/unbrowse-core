@@ -82,6 +82,12 @@ export type AgentSpend = W.AgentSpend;
 export type VaultLogin = W.VaultLogin;
 /** What an import did. Rows it left out are counted by why, never listed. */
 export type VaultImport = W.VaultImport;
+/**
+ * A payment card in the vault, as `vaultCards` lists it: its label (agents name it `vault:card:<label>:<field>`), its
+ * last four digits, when it was added, and whether it is kept with its security code (`code`). Never its number,
+ * expiry, name or code.
+ */
+export type VaultCard = W.VaultCard;
 /** A Chromium browser on this Mac the node can drive. `downloaded`: the Chrome for Testing the node downloaded. */
 export type BrowserFound = W.BrowserFound;
 /**

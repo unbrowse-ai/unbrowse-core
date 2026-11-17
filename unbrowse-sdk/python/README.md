@@ -312,7 +312,10 @@ There is one method per owner command, named as the node names it (`agents_list(
 password=None)`, `wallet()`, ...), generated from the node's `agent-api.json`: every command the node answers is here,
 with its arguments in order, required ones first. An optional argument left as None isn't sent. Records come back as
 the node's own snake-case dicts, typed as TypedDicts in `unbrowse.wire`, so a record goes back as it came:
-`owner.save_settings(dict(owner.settings(), paused=True))`. On top: `command(name, args)` (any command by name),
+`owner.save_settings(dict(owner.settings(), paused=True))`. Payment cards in the vault: `vault_cards()` lists each
+one's label, last four digits and whether it is kept with its security code (never the number),
+`vault_card_add(label, number, expiry, name, cvv=None)` keeps one (expiry `MM/YY`; agents name it
+`vault:card:<label>:<field>`) and `vault_card_remove(card)` removes it. On top: `command(name, args)` (any command by name),
 `address()`, `set_max_fetch(usdc)`, `frame(walk)` (a walk's latest picture, as JPEG bytes) and `events()`.
 
 Route coins: `coin_holdings()` reads what the wallet holds, per coin (its entry, unstaked coins, each staked lot by exit

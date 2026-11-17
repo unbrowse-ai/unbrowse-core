@@ -1,7 +1,7 @@
 import { DEFAULT_NODE, UnbrowseError, errorFor, env, keepOutOfLogs, send, signedNonce, trimBase, type Line } from "./http.js";
 import { eventMac, sameHex } from "./signed.js";
 import { CALL_WAIT_MS, OwnerCommands } from "./generated.js";
-import type { NewAgent, OwnerEvents, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
+import type { NewAgent, OwnerEvents, PasskeyArmed, Pricing, Settings, VaultCard, VaultLogin } from "./owner-types.js";
 
 /** A call the owner runs may heal by walking the site again: it can take minutes. */
 
@@ -254,6 +254,24 @@ export class UnbrowseOwner extends OwnerCommands {
   ): Promise<VaultLogin> {
     if (typeof login === "string") return super.vaultAdd(login, account as string, kind as "derived" | "stored", password);
     return this.command("vault_add", { site: login.site, account: login.account, kind: login.kind, password: login.password ?? null });
+  }
+
+  /**
+   * Keep a payment card under a `label` (letters, digits and dashes). Agents name it `vault:card:<label>:<field>`. The
+   * `expiry` is MM/YY. The security code (`cvv`) is kept only while the vault keeps card security codes; otherwise none
+   * is, whatever is sent. Answers the card as `vaultCards` lists it, never its number, expiry, name or code.
+   */
+  vaultCardAdd(card: { label: string; number: string; expiry: string; name: string; cvv?: string | null }): Promise<VaultCard>;
+  vaultCardAdd(label: string, number: string, expiry: string, name: string, cvv?: string | null): Promise<VaultCard>;
+  vaultCardAdd(
+    card: string | { label: string; number: string; expiry: string; name: string; cvv?: string | null },
+    number?: string,
+    expiry?: string,
+    name?: string,
+    cvv?: string | null,
+  ): Promise<VaultCard> {
+    if (typeof card === "string") return super.vaultCardAdd(card, number as string, expiry as string, name as string, cvv);
+    return this.command("vault_card_add", { label: card.label, number: card.number, expiry: card.expiry, name: card.name, cvv: card.cvv ?? null });
   }
 
   /** The node's one fee for all its routes, in USDC, and whether demand may move it between `floor` and `ceiling`. */
