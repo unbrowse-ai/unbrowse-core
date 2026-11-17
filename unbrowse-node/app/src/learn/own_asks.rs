@@ -101,6 +101,18 @@ pub fn held_by(value: Option<&str>) -> bool {
 /// (`confirm::confirm_by_use`): arm B's serving path, where the node never asks a site on its own.
 pub const CONFIRM_BY_USE: &str = "UNBROWSE_CONFIRM_BY_USE";
 
+/// The switch that confirms a route of one sighting by its own answer to the agent's new value, where that answer shows
+/// the call hears its caller (`confirm::by_its_own_answer`), so the ask needs no browser: on by default, `0` turns it
+/// off and every such route is confirmed by the browser (`confirm::confirm_by_use`). Nothing is asked of the site
+/// beyond the agent's own call.
+pub const CONFIRM_BY_ANSWER: &str = "UNBROWSE_CONFIRM_BY_ANSWER";
+
+/// Whether a route of one sighting may be confirmed by its own answer (`CONFIRM_BY_ANSWER`): by default, unless the
+/// switch is `0`.
+pub fn confirms_by_answer() -> bool {
+    std::env::var(CONFIRM_BY_ANSWER).ok().as_deref().map(str::trim) != Some("0")
+}
+
 /// The switch that asks families again: `UNBROWSE_OWN_ASKS=<family>,…` or `all`.
 pub const OWN_ASKS: &str = "UNBROWSE_OWN_ASKS";
 

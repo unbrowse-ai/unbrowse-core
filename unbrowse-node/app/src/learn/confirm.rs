@@ -441,6 +441,97 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
     Ok(Confirmation { verdict, standing, sent_beside, answer: browsers })
 }
 
+/// Why a route of one sighting is not confirmed by its own answer to a new value (`heard_in_its_answer`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotHeard {
+    /// The ask gives no value other than the one the route was learned on.
+    NoNewValue,
+    /// The first walk is not in hand, or made no call of the route that reads as an answer.
+    NoFirstWalk,
+    /// One of the two answers holds no records.
+    NoRecords,
+    /// One answer holds nothing the other lacks: the call answered alike for both values, or one is the other's frame.
+    Alike,
+    /// The new answer does not say its own value back on two lines and more than the first value, or the first walk's
+    /// answer does not say its own value back so.
+    NotSaidBack,
+}
+
+/// Whether the route's answer to the agent's own new value (`answer`, for `given`) shows by itself that the call hears
+/// its caller, held against the first walk's answer to the same call (`first`, the walk the route was learned on), with
+/// nothing asked of the site and no browser (UNB-97). All of:
+/// - both answers hold records (`found_nothing`, `said_lines`);
+/// - each holds lines the other lacks (`nothing_of_its_own`, both ways): a call deaf to its value answers alike;
+/// - each says its own value back on two lines or more, and on more lines than it says the other's: the answer for the
+///   new value names it, the first walk's answer names the first value, and neither is a page that names both alike.
+///
+/// Where all hold, the route needs no confirming browse for this value (`by_its_own_answer`); where any fails, the
+/// confirming browse goes ahead as before (`confirm_by_use`). Stricter than `compared` on what the answer says, as it
+/// has no browser's answer beside it.
+pub fn heard_in_its_answer(first: &Trace, route: &Route, answer: &serde_json::Value, given: &HashMap<String, String>) -> Result<(), NotHeard> {
+    let moved = moved(route, given);
+    if moved.is_empty() {
+        return Err(NotHeard::NoNewValue);
+    }
+    let was: Vec<String> = moved.iter().map(|(_, was, _)| was.to_lowercase()).collect();
+    let now: Vec<String> = moved.iter().map(|(_, _, now)| now.to_lowercase()).collect();
+    let i = its_call(route, first).ok_or(NotHeard::NoFirstWalk)?;
+    let old = as_the_route_reads(route, &first.exchanges[i], &asked_of(route, &HashMap::new())).map(|v| as_records(&v)).ok_or(NotHeard::NoFirstWalk)?;
+    let answer = as_records(answer);
+    if found_nothing(&first.exchanges[i], &answer) || found_nothing(&first.exchanges[i], &old) {
+        return Err(NotHeard::NoRecords);
+    }
+    let (ours, theirs) = (said_lines(&answer, &[]), said_lines(&old, &[]));
+    if ours.is_empty() || theirs.is_empty() {
+        return Err(NotHeard::NoRecords);
+    }
+    if nothing_of_its_own(&ours, &theirs) || nothing_of_its_own(&theirs, &ours) {
+        return Err(NotHeard::Alike);
+    }
+    let naming = |lines: &std::collections::BTreeSet<String>, words: &[String]| words.iter().map(|w| lines.iter().filter(|l| l.contains(w.as_str())).count()).max().unwrap_or(0);
+    let (new_here, old_here) = (naming(&ours, &now), naming(&ours, &was));
+    let (old_there, new_there) = (naming(&theirs, &was), naming(&theirs, &now));
+    if new_here < 2 || old_there < 2 || new_here <= old_here || old_there <= new_there {
+        return Err(NotHeard::NotSaidBack);
+    }
+    Ok(())
+}
+
+/// Confirms `route`, a route of one sighting asked a new value (`given`) on the page `url`, by its own answer to that
+/// value (`answer`, what the agent's own call got), where the first walk is still in hand and the answer shows the call
+/// hears its caller (`heard_in_its_answer`): the route is confirmed in place, its id kept (no longer provisional, its
+/// `heard` saying the new value back and where its records are), and the ask is answered by that call, no browser
+/// launched. Said on the node's log as `   [confirm] <route id>: agreed by its own answer`, or why not. Whether it was.
+/// `UNBROWSE_CONFIRM_BY_ANSWER=0` turns it off, and every such route is confirmed by the browser as before.
+pub fn by_its_own_answer(walks: &Walks, url: &str, route: &Route, given: &HashMap<String, String>, answer: &serde_json::Value) -> bool {
+    if !super::own_asks::confirms_by_answer() {
+        return false;
+    }
+    let first = {
+        let guard = walks.0.locked();
+        history_of(&guard, "", url).into_iter().map(|(t, _)| t).find(|t| its_call(route, t).is_some())
+    };
+    let heard = match &first {
+        Some(first) => heard_in_its_answer(first, route, answer, given),
+        None => Err(NotHeard::NoFirstWalk),
+    };
+    if let Err(why) = heard {
+        eprintln!("   [confirm] {}: not confirmed by its own answer ({why:?}): the browser confirms it", route.id);
+        return false;
+    }
+    let word = moved(route, given).first().map(|(_, _, now)| now.to_string());
+    let place = records_place(&as_records(answer), &word.iter().cloned().collect::<Vec<_>>());
+    let _ = store::update_route(&route.id, |r| {
+        r.provisional = false;
+        r.heard.said_back = word.clone();
+        if place.is_some() {
+            r.heard.records_at = place.clone();
+        }
+    });
+    eprintln!("   [confirm] {}: agreed by its own answer", route.id);
+    true
+}
+
 /// The whole answer of a call whose reply carried `data`: a reply cut to the budget a reply carries
 /// (`run::REPLY_BUDGET`) keeps only the first records of each list, and held against the browser's whole answer it
 /// would hold fewer records than the walk's; the whole is read from where the call kept it (`Truncated::whole`). The
@@ -1142,5 +1233,29 @@ mod tests {
         let asked = HashMap::from([("q".to_string(), word.to_string())]);
         assert_eq!(compared(Some(&walk("brass", true)), &route(), Ok(&empty), &second, &asked), Confirmed::CannotTell { why: NO_RECORDS.into() });
         assert!(matches!(compared(Some(&walk("brass", true)), &route(), Ok(&empty), &walk("glass", true), &glass()), Confirmed::Differed { .. }));
+    }
+
+    /// The route's own answer for the new value says it back, and the first walk's answer says the first value back,
+    /// each with records of its own: the call hears its caller, and no browser is needed to confirm it.
+    #[test]
+    fn an_answer_that_says_its_own_value_back_beside_the_first_walks_confirms_without_the_browser() {
+        assert_eq!(heard_in_its_answer(&walk("brass", true), &route(), &records("glass"), &glass()), Ok(()));
+    }
+
+    /// An answer that is the first walk's answer again, or holds no records, or never names the new value, or names
+    /// both values alike, is not confirmed by itself: the browser confirms it as before.
+    #[test]
+    fn an_answer_that_does_not_show_its_call_hears_its_caller_leaves_the_browser_to_confirm() {
+        let first = walk("brass", true);
+        assert_eq!(heard_in_its_answer(&first, &route(), &records("brass"), &glass()), Err(NotHeard::Alike), "the first walk's answer again");
+        let empty = serde_json::json!({ "query": "glass", "results": [] });
+        assert_eq!(heard_in_its_answer(&first, &route(), &empty, &glass()), Err(NotHeard::NoRecords));
+        let shelf = serde_json::json!({ "results": (0..8).map(|n| serde_json::json!({ "id": n, "title": format!("shelf item number {n}") })).collect::<Vec<_>>() });
+        assert_eq!(heard_in_its_answer(&first, &route(), &shelf, &glass()), Err(NotHeard::NotSaidBack), "never says the new value");
+        let both = serde_json::json!({ "results": (0..8).map(|n| serde_json::json!({ "id": n, "title": format!("glass and brass piece {n}") })).collect::<Vec<_>>() });
+        assert_eq!(heard_in_its_answer(&first, &route(), &both, &glass()), Err(NotHeard::NotSaidBack), "names both values alike");
+        assert_eq!(heard_in_its_answer(&walk("brass", false), &route(), &records("glass"), &glass()), Err(NotHeard::NoFirstWalk), "the first walk made no such call");
+        let same = HashMap::from([("q".to_string(), "brass".to_string())]);
+        assert_eq!(heard_in_its_answer(&first, &route(), &records("glass"), &same), Err(NotHeard::NoNewValue));
     }
 }

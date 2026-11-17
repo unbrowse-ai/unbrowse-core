@@ -51,7 +51,11 @@ Since 15 November the node asks a site nothing nobody asked for: browsing is the
 one sighting answers its first new value through the browser, a walk of the agent's own page, with the route called
 once beside it and compared (`learn/confirm.rs`); the walk is the route's second sighting. The learner writes routes by
 example from those walks (`UNBROWSE_LEARN_BY_EXAMPLE`) and a call runs the body it was learned as
-(`UNBROWSE_FILL_BODY`). The A/B behind this is in REBUILD §12. The old behaviour is kept for one release, behind one
+(`UNBROWSE_FILL_BODY`). The A/B behind this is in REBUILD §12. Before that walk, the route is called once for the
+agent's own value: where its answer says that value back and the first walk's answer says the first value back, each
+with records the other lacks, the route is confirmed by that answer in place, its id kept, and the ask needs no browser
+(`confirm::by_its_own_answer`; `UNBROWSE_CONFIRM_BY_ANSWER=0` turns this off). Any other answer is confirmed by the
+browser as above. The old behaviour is kept for one release, behind one
 scheme (`app/src/learn/own_asks.rs`):
 
 | Family (log name) | What it asks | Default | Back on |
