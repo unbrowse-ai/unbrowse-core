@@ -1,5 +1,6 @@
 //! Settings: two columns per section, what it is on the left
-//! and its controls on the right. Every control saves itself.
+//! and its controls on the right; in a narrow window, what it is above
+//! its controls. Every control saves itself.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
@@ -153,9 +154,12 @@ fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64) void {
     }
     const day: f64 = per_day orelse if (std.mem.eql(u8, mode, "all")) 20 else if (std.mem.eql(u8, mode, "off")) 0 else 5;
     look.small(c, if (std.mem.eql(u8, mode, "off")) shareHint(mode) else c.print("{s} At most {d} a day.", .{ shareHint(mode), @as(u64, @intFromFloat(day)) }));
-    const r = ui.div(c).row().gap(8).itemsCenter();
+    const r = ui.div(c).row().wFull().gap(8).itemsCenter();
     defer r.end();
     if (look.secondary(c, "Delist every route", .{ .loading = a.store.isBusy("delist_all") })) a.store.act(.generic, "delist_all", "delist_all", "{}");
+    // The note takes what is left beside the button and wraps in it.
+    const note = ui.div(c).grow().minW(0);
+    defer note.end();
     look.small(c, "Turning sharing off delists nothing; this does, and keeps each off until you share it again.");
 }
 
@@ -310,14 +314,17 @@ fn setExcluded(a: *App, now: []const []const u8, add: ?[]const u8, remove: ?[]co
 }
 
 fn section(c: *ui.Context, t: []const u8, description: []const u8) Section {
-    const r = ui.div(c).row().wFull().gap(32).py(12).itemsStart();
+    // Side by side when the window has room; narrower, what it is above its controls, so neither is squeezed.
+    const side = look.tableWidth(c) >= 760;
+    const r = if (side) ui.div(c).row().wFull().gap(32).py(12).itemsStart() else ui.div(c).column().wFull().gap(12).py(12);
     {
-        const l = ui.div(c).column().w(300).gap(4);
+        const l = if (side) ui.div(c).column().w(300).gap(4) else ui.div(c).column().wFull().gap(4);
         defer l.end();
         ui.text(c, t, .{ .size = 15, .weight = .semibold });
         look.body(c, description);
     }
-    _ = ui.div(c).column().grow().minW(0).gap(16).p(16).rounded(12).bg(look.x(c).well);
+    const controls = ui.div(c).column().grow().minW(0).gap(16).p(16).rounded(12).bg(look.x(c).well);
+    if (!side) _ = controls.wFull();
     return .{ .c = c, .row = r };
 }
 
