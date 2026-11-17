@@ -14,7 +14,8 @@
 //   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse)
 //   unbrowse where                  where the programs are
 //   unbrowse mcp [--agent <n|first>] the node's MCP server over stdio, for an agent's config: each request signed with
-//                                   the token of the agent named (its grant, `unbrowse grant`), else UNBROWSE_AGENT_TOKEN
+//                                   the token of the agent named (its grant, `unbrowse grant`), else UNBROWSE_AGENT_TOKEN,
+//                                   else the node's first agent's grant; an older Unbrowse's flags are ignored
 //   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
 
 import { spawn, spawnSync } from "node:child_process";
@@ -400,8 +401,10 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
   // Every run, whatever the command: an unchecked app is never on quietly.
   const unchecked = uncheckedWarning();
   if (unchecked) console.error(unchecked);
-  if (args[0] === "mcp" && args.includes("--agent")) {
-    // An agent named, not its token: `unb mcp --agent` reads the owner's grant for it as it starts.
+  if (args[0] === "mcp" && (args.some((a) => a === "--agent" || a.startsWith("--agent=")) || !process.env.UNBROWSE_AGENT_TOKEN)) {
+    // An agent named, not its token: `unb mcp --agent` reads the owner's grant for it as it starts. With neither, this
+    // is an entry an older Unbrowse wrote (`npx -y unbrowse mcp`, `… mcp --account x`): unb ignores its flags and
+    // speaks for the node's first agent, and never reads the hosted sign-in that entry was made for.
     process.exit(run("unb", args));
   } else if (args[0] === "mcp") {
     // Runs until the agent closes its end.
