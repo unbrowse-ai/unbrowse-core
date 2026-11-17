@@ -294,9 +294,9 @@ fn replaced_account(account: &str, previous: &str) -> String {
 pub fn vault_keep(keys: Result<&dyn KeyStore, String>) -> Result<vault::Keep, String> {
     let keys = keys.map_err(|why| format!("the vault opens once the node has its key: {why}"))?;
     if root_in_file() {
-        return vault::Keep::sealed(DEV, keys, &store::home());
+        return vault::Keep::sealed(keys, &store::home());
     }
-    vault::Keep::sealed_beside_keystore(DEV, keys, &store::home())
+    vault::Keep::sealed_beside_keystore(keys, &store::home())
 }
 
 /// The vault's store for a command run from a shell: the root key read as the node reads it, made if this is the
@@ -4129,17 +4129,6 @@ fn main() {
                 if let Ok(keys) = n.key() {
                     // Card security codes an older node kept, or kept before the owner turned keeping them off (#185).
                     if let Ok(keep) = vault_keep(Ok(keys as &dyn KeyStore)) {
-                        // Every secret an older build kept as a keystore item of its own, sealed now and all at once
-                        // (`vault.unlock-once`): any dialog this takes comes as the node opens, never on a call.
-                        let unread = tokio::task::spawn_blocking({
-                            let keep = vault_keep(Ok(keys as &dyn KeyStore));
-                            move || keep.map(|k| vault::seal_all(&k)).unwrap_or_default()
-                        })
-                        .await
-                        .unwrap_or_default();
-                        for why in unread {
-                            eprintln!("vault: left in the system's keystore, read again when it's needed: {why}");
-                        }
                         vault::forget_unchosen_codes(&keep, store::load_settings().keep_card_codes);
                     }
                     match agents::ensure_first(keys, n.info.api_port) {
