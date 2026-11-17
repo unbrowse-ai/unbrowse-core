@@ -85,6 +85,9 @@ const sh = (bin, args, opts = {}) => { const r = spawnSync(bin, args, { encoding
 const gh = (args, opts) => sh(process.env.GH_BIN ?? "gh", args, opts);
 /** `gh api --paginate` prints one JSON array per page, end to end: all of them as one list. */
 export function pages(text) { const t = String(text ?? "").trim(); try { return JSON.parse(t); } catch { return JSON.parse(t.replace(/\]\s*\[/g, ",")); } }
+/** The records a manifest pinned to a Cloudflare account counts as its own: those that account's deploys wrote. Without
+ *  a pin, all of them (a repo with one account). Version ids are per account: another account's are no rollback target. */
+export function ofAccount(records, account = "") { return account ? records.filter((r) => r.account === account) : records; }
 export function load(root, repo) {
   const file = join(root, ".deploy/.ledger.jsonl"), recs = new Map();
   if (existsSync(file)) for (const l of readFileSync(file, "utf8").split("\n").filter(Boolean)) { try { const r = JSON.parse(l); recs.set(r.id, r); } catch { /* a torn line */ } }
@@ -111,7 +114,8 @@ function main() {
   const argv = process.argv.slice(2), cmd = argv[0], arg = (n, d) => { const i = argv.indexOf(`--${n}`); return i >= 0 ? argv[i + 1] : d; };
   const root = resolve(arg("root", process.cwd())), env = arg("env");
   const git = (...a) => sh("git", a, { cwd: root }).out.trim(), wrangler = (args) => sh("npx", ["--no-install", "wrangler", ...args], { cwd: root });
-  const manifestPath = join(root, arg("manifest", ".deploy/manifest.json")), m = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, "utf8")) : { workers: [] };
+  const manifestPath = resolve(root, arg("manifest", ".deploy/manifest.json")), m = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, "utf8")) : { workers: [] };
+  const account = String(m.account ?? ""), mark = account ? { account } : {}, records = () => ofAccount(load(root, repo), account);
   // One ledger for every checkout and for CI: GitHub's deployments of the repo named by --repo, by CI, or by the
   // manifest ("repo": "owner/name"). With none of them the ledger is this checkout's file alone.
   const repo = process.env.LEDGER_GITHUB === "off" ? "" : arg("repo", process.env.GITHUB_REPOSITORY || m.repo || "");
@@ -127,7 +131,7 @@ function main() {
     const outcome = arg("gate", "").startsWith("drill") ? "drill" : arg("outcome", "ok");
     if (!["ok", "failed", "rolled_back", "adopted", "drill"].includes(outcome)) { console.error("--outcome is ok, failed or rolled_back"); process.exit(2); }
     const at = new Date().toISOString(), sha = git("rev-parse", "HEAD");
-    const rec = { train: 1, id: `${env}-${at}`, env, at, sha, tree, ref: process.env.GITHUB_REF_NAME || git("rev-parse", "--abbrev-ref", "HEAD"), committed_at: git("show", "-s", "--format=%cI", "HEAD"), outcome, gate: arg("gate", ""), workers: live(), digests: arts[tree]?.[env] ?? {}, by: process.env.GITHUB_ACTOR || "local" };
+    const rec = { train: 1, id: `${env}-${at}`, env, at, sha, tree, ref: process.env.GITHUB_REF_NAME || git("rev-parse", "--abbrev-ref", "HEAD"), committed_at: git("show", "-s", "--format=%cI", "HEAD"), outcome, gate: arg("gate", ""), workers: live(), digests: arts[tree]?.[env] ?? {}, by: process.env.GITHUB_ACTOR || "local", ...mark };
     console.log(`LEDGER_OK env=${env} outcome=${outcome} sha=${sha.slice(0, 7)} workers=${Object.keys(rec.workers).length} store=${save(root, repo, rec)}`);
   } else if (cmd === "artifact") {
     const tested = testedEnv(m), auto = argv.includes("--auto");
@@ -149,25 +153,25 @@ function main() {
     const differs = typeof m.artifact?.differs === "string" && m.artifact.differs.trim().length >= 15 ? m.artifact.differs.trim() : "";
     if (from && differs) { console.log(`ARTIFACT_WAIVED env=${env}: not held to ${from}'s bundle (${differs}). What is gated there is not provably what ships here`); return; }
     if (from) {
-      const tested = arts[tree]?.[from] ?? load(root, repo).filter((r) => r.env === from && r.tree === tree && r.outcome === "ok").at(-1)?.digests;
+      const tested = arts[tree]?.[from] ?? records().filter((r) => r.env === from && r.tree === tree && r.outcome === "ok").at(-1)?.digests;
       const bad = sameArtifact(tested, mine, from, env);
       if (bad.length) { console.log(`ARTIFACT_FAIL ${bad.length}:\n  ${bad.join("\n  ")}`); process.exit(1); }
     }
     console.log(`ARTIFACT_OK env=${env} workers=${workers.length}${from ? ` same_as=${from}` : ""} ${Object.entries(mine).map(([k, d]) => `${k}=${d.slice(0, 12)}`).join(" ")}`);
   } else if (cmd === "drift") {
     needEnv();
-    const now = live(), last = load(root, repo).filter((r) => r.env === env).at(-1);
-    if (argv.includes("--adopt") && !last) { const at = new Date().toISOString(); console.log(`LEDGER_OK env=${env} outcome=adopted workers=${Object.keys(now).length} store=${save(root, repo, { train: 1, id: `${env}-${at}`, env, at, sha: git("rev-parse", "HEAD"), tree, outcome: "adopted", workers: now, digests: {}, by: process.env.GITHUB_ACTOR || "local" })}`); return; }
+    const now = live(), last = records().filter((r) => r.env === env).at(-1);
+    if (argv.includes("--adopt") && !last) { const at = new Date().toISOString(); console.log(`LEDGER_OK env=${env} outcome=adopted workers=${Object.keys(now).length} store=${save(root, repo, { train: 1, id: `${env}-${at}`, env, at, sha: git("rev-parse", "HEAD"), tree, outcome: "adopted", workers: now, digests: {}, by: process.env.GITHUB_ACTOR || "local", ...mark })}`); return; }
     const bad = driftOf(now, last);
     if (bad.length) { console.log(`DRIFT_FAIL env=${env} ${bad.length}:\n  ${bad.join("\n  ")}`); process.exit(1); }
     console.log(`DRIFT_OK env=${env} workers=${Object.keys(now).length} as_of=${last.at}`);
   } else if (cmd === "previous") {
     needEnv();
-    const prev = previousOf(load(root, repo), env);
+    const prev = previousOf(records(), env);
     if (!Object.keys(prev).length) { console.log(`LEDGER_FAIL env=${env}: no earlier good deploy with other versions is on the ledger`); process.exit(1); }
     console.log(`LEDGER_PREVIOUS env=${env} ${JSON.stringify(prev)}`);
   } else if (cmd === "stats") {
-    const days = Number(arg("days", "30")), e = env ?? "production", s = stats(load(root, repo), Date.now(), days, e), n = (x, f = 1) => (x === null ? "none" : x.toFixed(f));
+    const days = Number(arg("days", "30")), e = env ?? "production", s = stats(records(), Date.now(), days, e), n = (x, f = 1) => (x === null ? "none" : x.toFixed(f));
     console.log(`LEDGER_STATS env=${e} days=${days} deploys=${s.deploys} failed=${s.failed} change_failure_rate=${s.failureRate === null ? "none" : `${(100 * s.failureRate).toFixed(1)}%`} restore_median_min=${n(s.restoreMin, 0)} unrestored=${s.unrestored} per_week=${n(s.perWeek)} lead_median_h=${n(s.leadHours)}`);
   } else { console.error("usage: ledger.mjs record|artifact|drift|previous|stats --env <env> [...]"); process.exit(2); }
 }

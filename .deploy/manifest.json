@@ -1,12 +1,21 @@
 {
-  "subdomain": "lewis-6d8",
-  "branches": { "staging": "staging", "release": "release/", "main": "main" },
+  "account": "a1f3367ed0ac5a77ba388cf23800b5fb",
+  "subdomain": "lewistham9x",
+  "branches": {
+    "staging": "staging",
+    "release": "release/",
+    "main": "main"
+  },
   "workers": [
     {
       "name": "unbrowse-telemetry",
       "envs": {
-        "staging": { "config": "unbrowse-telemetry/wrangler.staging.jsonc" },
-        "production": { "config": "unbrowse-telemetry/wrangler.jsonc" }
+        "staging": {
+          "config": "unbrowse-telemetry/wrangler.staging.jsonc"
+        },
+        "production": {
+          "config": "unbrowse-telemetry/wrangler.jsonc"
+        }
       },
       "soak": {
         "minRequests": 50,
@@ -30,7 +39,7 @@
     "staging": [
       {
         "name": "deployed telemetry worker: keeps a node's batch, refuses bad ones, stats door needs the token",
-        "cmd": "node unbrowse-telemetry/gate.mjs https://unbrowse-telemetry-staging.lewis-6d8.workers.dev",
+        "cmd": "node unbrowse-telemetry/gate.mjs https://unbrowse-telemetry-staging.lewistham9x.workers.dev",
         "marker": "TELEMETRY_GATE_OK",
         "timeout_s": 180
       }
@@ -61,13 +70,15 @@
     "hours": 6,
     "minRequests": 50,
     "maxErrorRate": 0.01,
-    "probe": { "staging": "https://unbrowse-telemetry-staging.lewis-6d8.workers.dev/healthz" },
+    "probe": {
+      "staging": "https://unbrowse-telemetry-staging.lewistham9x.workers.dev/healthz"
+    },
     "traffic": {
       "everyMinutes": 25,
       "run": [
         {
           "name": "a node's batch through the deployed staging worker, and the stats door",
-          "cmd": "node unbrowse-telemetry/gate.mjs https://unbrowse-telemetry-staging.lewis-6d8.workers.dev",
+          "cmd": "node unbrowse-telemetry/gate.mjs https://unbrowse-telemetry-staging.lewistham9x.workers.dev",
           "marker": "TELEMETRY_GATE_OK",
           "timeout_s": 180
         }
@@ -77,14 +88,23 @@
   "surfaces": [
     {
       "name": "telemetry",
-      "kind": ["http", "durable-object"],
+      "kind": [
+        "http",
+        "durable-object"
+      ],
       "what": "telemetry.unbrowse.ai: POST /v1/events from nodes, POST /v1/reports (bug reports to GitHub issues), GET /v1/stats/<name> for the team, and the TelemetryStore Durable Object behind them",
-      "unit": ["telemetry worker tests, on the D1-shaped stand-in and through the Durable Object client"],
-      "e2e": ["deployed telemetry worker: keeps a node's batch, refuses bad ones, stats door needs the token"],
+      "unit": [
+        "telemetry worker tests, on the D1-shaped stand-in and through the Durable Object client"
+      ],
+      "e2e": [
+        "deployed telemetry worker: keeps a node's batch, refuses bad ones, stats door needs the token"
+      ],
       "waive": {
         "user": "Its only users are nodes, and a node sends only once it is on the network, so a throwaway node can't be a reliable gate. The production watch an hour on stands in: it needs real release nodes' installs in the counts."
       }
     }
   ],
-  "doctor": { "secrets": [] }
+  "doctor": {
+    "secrets": []
+  }
 }
