@@ -1957,8 +1957,11 @@ class ScratchScriptRefusalTests(unittest.TestCase):
 
 
 FAKE_NODE = r"""#!/bin/sh
-# A stand-in for a debug node: says a key to `agent new`, writes the environment it was started with, answers health.
-if [ "$1" = agent ]; then echo "unb_fake_token_for_tests"; exit 0; fi
+# A stand-in for a debug node: names the agent's number to `agent new` as the node does, says a key to `agent token <n>`,
+# writes the environment it was started with, answers health.
+if [ "$1 $2" = "agent new" ]; then echo 'export UNBROWSE_AGENT_TOKEN="$(/x/debug/unbrowse-node agent token 1)"'; exit 0; fi
+if [ "$1 $2 $3" = "agent token 1" ]; then echo "unb_fake_token_for_tests"; exit 0; fi
+if [ "$1" = agent ]; then exit 1; fi
 env > "$UNBROWSE_HOME/node.env"
 exec /usr/bin/python3 -c '
 import http.server, json, os
