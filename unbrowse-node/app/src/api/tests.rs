@@ -2502,7 +2502,7 @@ fn the_tool_list_stays_small_and_keeps_every_argument() {
     assert!(bytes <= TOOLS_LIST_MAX, "tools/list is {bytes} bytes, over {TOOLS_LIST_MAX}: say the same in fewer words");
     let takes: &[(&str, &[&str], &[&str])] = &[
         ("unbrowse_search", &["query"], &[]),
-        ("unbrowse_do", &["ask", "browser", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], &[]),
+        ("unbrowse_do", &["ask", "browser", "budget_usdc", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], &[]),
         ("unbrowse_walk", &["goal", "pick", "session", "url", "what"], &["url"]),
         ("unbrowse_browse", &["do", "goal", "session", "site"], &["do"]),
         ("unbrowse_challenge", &["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], &["action"]),
@@ -2511,9 +2511,7 @@ fn the_tool_list_stays_small_and_keeps_every_argument() {
         ("unbrowse_open", &["link"], &["link"]),
         ("unbrowse_call", &["fields", "inputs", "route_id"], &["route_id"]),
         ("unbrowse_inspect", &["route_id"], &["route_id"]),
-        ("unbrowse_judge", &["bounty", "fields", "intent", "links", "report", "route_id", "url", "verdict", "what", "why", "word", "writes"], &["route_id", "verdict"]),
-        ("unbrowse_verify_candidates", &[], &[]),
-        ("unbrowse_verify", &["amount", "entry", "route"], &["route", "entry", "amount"]),
+        ("unbrowse_judge", &["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], &["route_id", "verdict"]),
         ("unbrowse_whoami", &[], &[]),
         ("unbrowse_report", &["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], &["kind", "summary", "expected", "got"]),
     ];
