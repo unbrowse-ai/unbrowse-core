@@ -23,6 +23,14 @@ on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
+    inputs:
+      # A rehearsal: every job up to the publish runs, with the keys, and nothing leaves (no npm, no GitHub release, no
+      # tag). Npm lacking a package is a warning, not a stop. Used when the workflow moves to a new repository or
+      # environment, to prove the keys sign there before anything ships.
+      dry_run:
+        description: Build and sign, publish nothing
+        type: boolean
+        default: false
 
 # One release at a time, each reading the tags the last one made.
 concurrency:
@@ -75,7 +83,14 @@ jobs:
         if: steps.next.outputs.version != ''
         env:
           VERSION: ${{ steps.next.outputs.version }}
-        run: node .github/scripts/npm-preflight.mjs "$VERSION"
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+            node .github/scripts/npm-preflight.mjs "$VERSION" || echo "::warning::a dry run: npm can't take $VERSION yet (above), so it is built and signed and not published"
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          else
+            node .github/scripts/npm-preflight.mjs "$VERSION"
+          fi
 
   # The programs for each machine, built on it: the node, `unb`, the browser and the window. A Mac's are Unbrowse.app;
   # Linux's and Windows' the four programs in one folder.
@@ -632,7 +647,7 @@ jobs:
   release:
     name: Release
     needs: [version, programs, platforms, sdks, pack-updates, sign-artifacts, npm]
-    if: ${{ !cancelled() && !failure() && needs.version.outputs.channel == 'production' }}
+    if: ${{ !cancelled() && !failure() && needs.version.outputs.channel == 'production' && inputs.dry_run != true }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
@@ -751,7 +766,7 @@ jobs:
   npm:
     name: Publish to npm
     needs: [version, sdks, platforms, pack-updates, sign-artifacts]
-    if: ${{ !cancelled() && !failure() && needs.version.outputs.version != '' }}
+    if: ${{ !cancelled() && !failure() && needs.version.outputs.version != '' && inputs.dry_run != true }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:

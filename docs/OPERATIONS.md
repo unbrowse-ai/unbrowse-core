@@ -120,6 +120,10 @@ To release a ref again (a new run, so a new prerelease number), run it by hand o
 A pull request that changes the release workflow or its scripts gets a dry run: everything is built and packed, and
 nothing is published.
 
+To prove the keys sign in a repository or environment before anything ships there (a move, a new key), run it by hand
+with `dry_run`: every job up to the publish runs with the keys, npm lacking a package is a warning, and nothing goes to
+npm or a GitHub release: `gh workflow run release.yml --repo unbrowse-ai/unbrowse --ref staging -f dry_run=true`.
+
 | Job | Runner | Does |
 |---|---|---|
 | `version` | `blacksmith-2vcpu-ubuntu-2404` | the ref's version and channel, and that npm has every package a release publishes and not yet this version (`npm-preflight.mjs`), so a missing package or a spent version stops the run before anything is built |
