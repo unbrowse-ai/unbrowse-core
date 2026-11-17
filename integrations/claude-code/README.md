@@ -145,6 +145,11 @@ and `goal` for the node to learn first. `every` is `5m` by default, at least a m
 often each fired; `unwatch` stops one; the `/unb` pane shows them and the last fires, and the band says how many are
 watching and what fired in the last quarter hour.
 
+Claude offers a watch on its own when it should: a short section of the system prompt tells it to offer one when
+you ask to be told when something changes, wait on a price, stock, listing, release or status, or keep checking the
+same page, and to set it only once you say yes. And when you call the same route a second time in a session, the
+plugin puts `Watch <what> on <site> for me and tell me when it changes` in the prompt box, once, to send or ignore.
+
 Watches are kept in the plugin's store, so every session sees the same ones. They're checked while a Claude Code
 session is open, by one session at a time (a lease the checking session renews), and wait while none is. A check is
 one `unbrowse_call` of a route on this node, which pays nothing.

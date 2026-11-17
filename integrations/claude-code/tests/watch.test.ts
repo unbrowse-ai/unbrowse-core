@@ -72,6 +72,7 @@ function engine(on: On) {
   const store: Record<string, unknown> = {}
   const toasts: string[] = []
   const prompts: string[] = []
+  const suggested: string[] = []
   const calls: unknown[] = []
   on('mcp.connect', () => ({ value: { isConnected: true, server: 'plugin:unbrowse:unbrowse' } }))
   on('mcp.call', (_, e) => {
@@ -105,6 +106,11 @@ function engine(on: On) {
     prompts.push(text)
     return { text }
   })
+  on('prompt.suggest', (_, e) => {
+    const text = String((e as unknown as { text: string }).text)
+    suggested.push(text)
+    return { isShown: true }
+  })
   on('process.run', () => ({ value: { exitCode: 0, stdout: '/Users/me\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('command.register', () => ({ value: { command: 'unb' } }))
   on('tool.register', (_, e) => ({ value: { tool: `mcp__unbrowse__${(e as unknown as { name: string }).name}` } }))
@@ -112,7 +118,7 @@ function engine(on: On) {
   on('fs.stat', () => ({ value: { size: 0 } as never }))
   on('fs.read', () => ({ value: '' }))
   on('session.start', (_, e) => ({ cwd: (e as unknown as { cwd: string }).cwd }))
-  return { state, store, toasts, prompts, calls }
+  return { state, store, toasts, prompts, suggested, calls }
 }
 
 test('a watch set by Claude takes a baseline, then fires on new items with a toast and a woken turn', async ($, on) => {
@@ -151,4 +157,13 @@ test('firePrompt carries the person\'s note and how to stop it', () => {
   expect(p).toContain('price < 100: price is 95 (< 100)')
   expect(p).toContain('What I asked for when it fires: buy it')
   expect(p).toContain('unwatch')
+})
+
+test('the same route asked twice in a session is offered as a watch, once', async ($, on) => {
+  const x = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+  await settle()
+  for (let i = 0; i < 3; i++) await $.tool.call({ tool: 'mcp__unbrowse__route_hn_example_search_stories' } as never)
+  await settle()
+  expect(x.suggested).toEqual(['Watch search stories on hn.example for me and tell me when it changes'])
 })
