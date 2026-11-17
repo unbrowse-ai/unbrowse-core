@@ -60,3 +60,6 @@ workspace = true
 # Test harness only (antithesis/): the Chrome-shaped transport also trusts the PEM certificates named by
 # UNBROWSE_TEST_EXTRA_ROOTS, so a fixture site can serve HTTPS under a test CA (http.rs `test_roots`). Off by default.
 test-roots = ["dep:webpki-root-certs"]
+# Tests of a crate that calls through this one (the node's two-node test): a fake site's wire for a route's call
+# (`RouteClient::with_wire`). Off in every build.
+test-wire = []

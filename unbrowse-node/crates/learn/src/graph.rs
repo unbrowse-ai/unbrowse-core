@@ -470,6 +470,86 @@ pub struct Graph {
     /// (`body::to_graph`), for a step the body asks for as a page.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visited: Vec<usize>,
+    /// What must hold before any step is sent, by the thing, never by a route id (docs/ROUTE-GRAPH.md §3): met from the
+    /// caller's own session, or by a route of the caller's that gives it, run first under the caller's session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<Thing>,
+    /// What a step of this route hands the routes that need it: the thing, and the step that earns it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gives: Vec<Give>,
+}
+
+/// A thing a route needs or gives, by kind; the site is the route's. Closed, as a body's operations are: a kind a reader
+/// does not know refuses what holds it. It holds no value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Thing {
+    /// The site's signed-in state: the cookies a step that establishes it sets, which the taker sends from the session.
+    Session,
+}
+
+/// What a route gives: the thing, and the exchange of the step whose answer earns it. Names a step, never a value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Give {
+    pub thing: Thing,
+    pub step: usize,
+}
+
+/// A walk's graph split at the step that establishes the site's session: the giver (that step and what it reads from),
+/// and the taker (the rest), which needs the session and sends each cookie the giver set from the session, by name.
+#[derive(Clone, Debug)]
+pub struct Split {
+    pub giver: Graph,
+    pub taker: Graph,
+}
+
+/// Splits `graph` where a step establishes the site's session ([`establishes_session`]) and a later step sends a
+/// cookie that step's answer set: the sign-in is learned once, as its own route that gives `Session`, and the rest
+/// needs it instead of carrying it. None when no step does both. A step of the giver that reads what a taker step
+/// gives would make a cycle of needs: refused, with the reason (the steps stay inline, as before).
+pub fn split_at_session(graph: &Graph) -> Result<Option<Split>, String> {
+    let steps = &graph.steps;
+    let set_by = |s: &Step, by: usize| s.fields.iter().any(|f| matches!((&f.loc, &f.class), (Loc::Cookie(_), Class::Derived { origin }) if origin.exchange == by && matches!(origin.at, crate::provenance::At::SetCookie { .. })));
+    let Some(sign_in) = steps.iter().position(|s| establishes_session(s, steps) && steps.iter().any(|t| set_by(t, s.exchange))) else { return Ok(None) };
+    // The giver: the sign-in and every step it reads from, transitively; nothing after it.
+    let mut keep: BTreeSet<usize> = BTreeSet::from([steps[sign_in].exchange]);
+    loop {
+        let more: Vec<usize> = steps.iter().filter(|s| keep.contains(&s.exchange)).flat_map(|s| &s.fields).filter_map(|f| match &f.class {
+            Class::Derived { origin } => Some(origin.exchange),
+            _ => None,
+        }).filter(|e| !keep.contains(e)).collect();
+        if more.is_empty() {
+            break;
+        }
+        keep.extend(more);
+    }
+    if keep.iter().any(|&e| steps.iter().position(|s| s.exchange == e) > Some(sign_in)) {
+        return Err(format!("the step that signs in (exchange {}) reads what a step after it answers: a cycle of needs, so the steps stay inline", steps[sign_in].exchange));
+    }
+    let giver = Graph { steps: steps.iter().filter(|s| keep.contains(&s.exchange)).cloned().collect(), gives: vec![Give { thing: Thing::Session, step: steps[sign_in].exchange }], needs: Vec::new(), ..graph.clone() };
+    // The taker: every step not the giver's. A cookie the sign-in set is the session's; a value read from a giver step
+    // other than as a cookie can't cross (a token is not this slice's): refused.
+    let mut taker = Graph { steps: steps.iter().filter(|s| !keep.contains(&s.exchange)).cloned().collect(), needs: vec![Thing::Session], gives: Vec::new(), ..graph.clone() };
+    for s in &mut taker.steps {
+        for f in &mut s.fields {
+            if let Class::Derived { origin } = &f.class {
+                if keep.contains(&origin.exchange) {
+                    match &f.loc {
+                        Loc::Cookie(name) => f.class = Class::Minted { name: name.clone() },
+                        _ => return Err(format!("{} reads a value the sign-in answered other than as a cookie: only the session crosses between routes so far", f.loc)),
+                    }
+                }
+            }
+        }
+    }
+    if taker.steps.is_empty() {
+        return Ok(None);
+    }
+    if taker.gives.iter().any(|g| taker.needs.contains(&g.thing)) {
+        return Err("the route would need what it gives: a cycle of needs".into());
+    }
+    Ok(Some(Split { giver, taker }))
 }
 
 /// The origin (scheme and host, and a port that isn't the scheme's) of `page`, if it is a web address.

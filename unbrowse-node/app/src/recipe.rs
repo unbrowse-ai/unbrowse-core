@@ -33,6 +33,10 @@ pub const FORMAT: &str = "unbrowse.recipe/1";
 /// byte, so its identifier doesn't change.
 pub const FORMAT_2: &str = "unbrowse.recipe/2";
 
+/// A body that names what it needs or gives (docs/ROUTE-GRAPH.md §3): a reader that knows no needs refuses it whole
+/// rather than run a route without the session it needs.
+pub const FORMAT_3: &str = "unbrowse.recipe/3";
+
 /// The prefix of a content identifier, naming its hash.
 pub const HASH_PREFIX: &str = "sha256:";
 
@@ -63,6 +67,13 @@ pub struct Recipe {
     /// How the call reads on to its list's next page (version 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paging: Option<unbrowse_learn::paging::Paging>,
+    /// What must hold before any step is sent, by the thing (version 3): the caller's own session, or a route of the
+    /// caller's that gives it, run first under the caller's session. Never a value, never a route id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<unbrowse_learn::graph::Thing>,
+    /// What a step of this body gives the routes that need it, by the thing and the step (version 3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gives: Vec<unbrowse_learn::graph::Give>,
 }
 
 /// One value the caller supplies.
@@ -554,8 +565,11 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
         }
     }
     let extended = route.paging.is_some() || !optional.is_empty();
+    let referenced = !route.graph.needs.is_empty() || !route.graph.gives.is_empty();
     let recipe = Recipe {
-        format: if extended { FORMAT_2 } else { FORMAT }.into(),
+        format: if referenced { FORMAT_3 } else if extended { FORMAT_2 } else { FORMAT }.into(),
+        needs: route.graph.needs.clone(),
+        gives: route.graph.gives.clone(),
         paging: route.paging.clone(),
         site: route.site.clone(),
         method: target.method.clone(),
@@ -645,8 +659,17 @@ fn without_shapes(r: &Recipe) -> Value {
 /// runs: it is a recipe of this format; no cookie travels with a value; no credential field holds a value the site
 /// doesn't serve publicly; no header holds a token with no public source; and no string in it names a vault login.
 pub fn check(r: &Recipe) -> Result<(), String> {
-    if r.format != FORMAT && r.format != FORMAT_2 {
+    if r.format != FORMAT && r.format != FORMAT_2 && r.format != FORMAT_3 {
         return Err(format!("not a recipe this client reads ({})", r.format));
+    }
+    if (r.format == FORMAT_3) != (!r.needs.is_empty() || !r.gives.is_empty()) {
+        return Err("a body names what it needs or gives exactly when it is of version 3".into());
+    }
+    if let Some(g) = r.gives.iter().find(|g| !r.steps.iter().any(|s| s.exchange == g.step)) {
+        return Err(format!("the body gives the {:?} from a step it doesn't have ({})", g.thing, g.step));
+    }
+    if r.gives.iter().any(|g| r.needs.contains(&g.thing)) {
+        return Err("the body needs what it gives: a cycle of needs".into());
     }
     for p in &r.params {
         if p.secret && (p.optional || p.default.is_some() || !p.options.is_empty()) {
@@ -1048,7 +1071,7 @@ fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result
     let digest = listing.content_id.strip_prefix(HASH_PREFIX).unwrap_or(&listing.content_id);
     let id: String = format!("{}-{}", listing.route_id, &digest[..digest.len().min(12)]).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     let what = format!("{} {}", recipe.method, recipe.endpoint);
-    let mut route = store::Route::from_graph(id, what, recipe.root.clone(), Graph { steps, provisional: false, page_origin: unbrowse_learn::graph::origin_of(&recipe.root) , ..Graph::default() }).ok_or("the body has no target step")?;
+    let mut route = store::Route::from_graph(id, what, recipe.root.clone(), Graph { steps, provisional: false, page_origin: unbrowse_learn::graph::origin_of(&recipe.root), needs: recipe.needs.clone(), gives: recipe.gives.clone(), ..Graph::default() }).ok_or("the body has no target step")?;
     if route.site != recipe.site || route.site != listing.site {
         return Err("the body calls another site than its listing names".into());
     }

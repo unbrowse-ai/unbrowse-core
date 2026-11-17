@@ -110,8 +110,11 @@ pub struct RouteClient {
     /// (`with_held_inputs`): checked on every graph the call sends, a healed one included.
     held: Option<(Vec<String>, String)>,
     /// The wire a test's call goes over, in place of the node's: a fake site.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-wire"))]
     wire: Option<fn() -> Box<dyn Fetch>>,
+    /// The session a route that gives it earned for this caller just before this call (`with_given`), by cookie name:
+    /// the caller's own, held as the session the call starts from, so it is sent only where the caller's session is.
+    given: HashMap<String, String>,
     /// The body the route was learned as by example, run in the graph's place (`with_body`): each step's request is
     /// the body's, and the graph keeps what the node keeps beside a body. Let go when a heal rebuilds the graph from
     /// another walk.
@@ -133,7 +136,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, learn_again: false, drifted: None, heal_held: false, #[cfg(test)] wire: None }
+        Self { cdp: None, frames: None, sign_in: None, body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, learn_again: false, drifted: None, heal_held: false, given: HashMap::new(), #[cfg(any(test, feature = "test-wire"))] wire: None }
     }
 
     /// A call that, where the site drifted (`a_drift`), does not heal the route in place: no browser re-walks the
@@ -237,6 +240,29 @@ impl RouteClient {
     /// each request is actually sent from, at the moment it is sent ([`RouteClient::owner_material_for`]): a graph a
     /// heal rebuilt, or any other the call comes to run, is not the one consented to, and runs with none of the owner's
     /// session.
+    /// The session a giver earned for this caller just before (`session_earned` of its client), held as the session
+    /// this call starts from ([`RouteClient::load_jar`]): it goes where the caller's own session goes, and nowhere a
+    /// stranger's route without the caller's yes could send it.
+    pub fn with_given(mut self, given: HashMap<String, String>) -> Self {
+        self.given = given;
+        self
+    }
+
+    /// The cookies the last call's answers set that the session it started from didn't hold, as they stand: what a
+    /// route that gives the session earned for its caller. Read from the call's own jar, which a stranger's route never
+    /// writes to the store.
+    pub fn session_earned(&self) -> HashMap<String, String> {
+        let before = self.loaded.clone().unwrap_or_default();
+        self.jar.iter().filter(|(k, v)| before.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// A test's wire in place of the node's, for a crate that tests through this one (`test-wire`): never in a build.
+    #[cfg(feature = "test-wire")]
+    pub fn with_wire(mut self, wire: fn() -> Box<dyn Fetch>) -> Self {
+        self.wire = Some(wire);
+        self
+    }
+
     pub fn with_owner_consent(mut self, body: &str, digest: &str) -> Self {
         self.owner_consent = Some(Consent { body: body.to_string(), digest: digest.to_string() });
         self
@@ -460,6 +486,19 @@ impl RouteClient {
     }
 
     fn load_jar(&mut self) {
+        self.load_jar_file();
+        // What a giver earned for this caller is the caller's session, held as what the call started from: sent only
+        // where the caller's session is (a stranger's route with the caller's yes, the node's own), never kept by a
+        // stranger's route, never more than once replaced.
+        if !self.given.is_empty() {
+            let mut loaded = self.loaded.clone().unwrap_or_default();
+            loaded.extend(self.given.clone());
+            self.jar.extend(self.given.clone());
+            self.loaded = Some(loaded);
+        }
+    }
+
+    fn load_jar_file(&mut self) {
         if let (Some(dir), Some(host)) = (&self.store, self.host()) {
             let path = dir.join(format!("{host}.json"));
             if let Ok(Some(jar)) = unbrowse_files::JAR.read_at(&path) {
@@ -770,7 +809,7 @@ impl RouteClient {
     /// a page that refuses or hands back nothing new leaves the walk to the browser. `true` when the jar changed: the
     /// chain is worth running again.
     fn refresh_session(&mut self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-wire"))]
         if let Some(wire) = self.wire {
             return self.refresh_with(wire().as_mut());
         }
@@ -1192,7 +1231,7 @@ impl RouteClient {
                 Err(e) => return (Err(e), ledger),
             },
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-wire"))]
         let transport = match self.wire {
             Some(wire) => wire(),
             None => transport,
