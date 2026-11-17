@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
-import { handle } from "../src/index.js";
+import { handle, KEEP_DAYS } from "../src/index.js";
 import { client, migrate, namedQueries } from "../src/sql.js";
 import { fakeStore, sqlExec } from "./d1.mjs";
 
@@ -35,6 +35,17 @@ test("a batch through the store is kept, one row per event, and a missing field 
     { received_hour: Date.UTC(2026, 10, 16, 3) / 1000, event: "tool_call", tool: "unbrowse_do", duration_ms: 90 },
     { received_hour: Date.UTC(2026, 10, 16, 3) / 1000, event: "node_start", tool: null, duration_ms: null },
   ]);
+});
+
+test("a kept batch deletes every event past KEEP_DAYS from the hour it arrived, and keeps the rest", async () => {
+  const { db, env } = store();
+  const day = 86_400_000;
+  const now = Date.UTC(2026, 10, 16, 3, 40);
+  await handle(post([event({ duration_ms: 1 })]), env, now - (KEEP_DAYS + 1) * day);
+  await handle(post([event({ duration_ms: 2 })]), env, now - KEEP_DAYS * day + 3_600_000);
+  const r = await handle(post([event({ duration_ms: 3 })]), env, now);
+  assert.equal(r.status, 204);
+  assert.deepEqual(db.prepare("SELECT duration_ms FROM events ORDER BY id").all().map((x) => x.duration_ms), [2, 3]);
 });
 
 test("a batch the store can't take is refused whole, and nothing is half kept", async () => {
