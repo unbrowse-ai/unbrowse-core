@@ -17,7 +17,7 @@ const Res = types.Res;
 pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
 pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes", "Money", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
 
-pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, rotate_login, forget_session, open_link, card_limit, pricing, code_key, restore_key, import_logins, import_session };
+pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, rotate_login, forget_session, open_link, card_limit, add_card, remove_card, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw };
 
 pub const Text = live.Text;
@@ -95,6 +95,12 @@ pub const App = struct {
     routes_page: usize = 0,
     /// Command-F was pressed: the search takes the keys when it is next drawn.
     routes_find: bool = false,
+    /// Vault: what the owner searches the logins for, and the page shown of the logins it finds and of the sessions.
+    logins_query: ui.TextBuffer = .{},
+    logins_page: usize = 0,
+    sessions_page: usize = 0,
+    /// Vault: the page shown of the cards.
+    cards_page: usize = 0,
     /// When something was copied (ms): Uni hops and is happy for a moment, as the landing's Uni cheers a copy.
     cheer_ms: f64 = -1e9,
     /// When Agent access was opened (ms): its example requests type themselves from then.
@@ -167,7 +173,7 @@ pub const App = struct {
             .activity => &.{.activity},
             .access => &.{ .agents_list, .money },
             .wallet => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .coin_holdings, .owner_nodes },
-            .vault => &.{ .sessions, .vault_list, .card_limits },
+            .vault => &.{ .sessions, .vault_list, .vault_cards, .card_limits },
             .board => &.{ .board, .entries, .wallet },
             .settings => &.{ .browsers, .update_status, .link_status },
         };
@@ -298,7 +304,11 @@ pub const App = struct {
     pub fn close(a: *App) void {
         a.dialog_open = false;
         a.forgetSecrets();
-        // Fields may have held a password or a secret input.
+        a.wipeFields();
+    }
+
+    /// Wipes the dialog's fields: they may have held a password, a card or a secret input.
+    pub fn wipeFields(a: *App) void {
         for (&a.fields) |*f| {
             std.crypto.secureZero(u8, f.buf[0..f.len]);
             f.clear();

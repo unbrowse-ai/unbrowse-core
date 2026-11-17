@@ -441,6 +441,9 @@ dialog, or on a node with no screen waits on the owner passphrase (`confirm`).
 | `vault_rotate` | `{site, account}` | A new derived password |
 | `vault_code` | `{site, account, key}` | A one-time code key |
 | `vault_import` | `{csv}` | An export's text |
+| `vault_cards` | | Payment cards: `label`, `last4`, `created`, `code` (kept with its security code); never a number |
+| `vault_card_add` | `{label, number, expiry, name, cvv?}` | Keeps a card (expiry MM/YY); `cvv` is kept only while `keep_card_codes` is on. Answers the card as `vault_cards` lists it |
+| `vault_card_remove` | `{card}` | Deletes a card and its limits, on the owner's yes |
 | `passkeys` | | Whether passkeys are on, the never list, and the passkeys |
 | `passkey_never` | `{site, never?}` | Never, or allowed again |
 | `passkey_remove` | `{id}` | Deletes one |
