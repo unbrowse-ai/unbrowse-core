@@ -627,6 +627,11 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     // (`decide.failures-reported-off-chain`), each channel as its own switch allows.
     if !r.ok && !r.possible_commit {
         crate::report::failed_use(&route, paying.is_some(), r.ms, r.variant.as_deref());
+        // A failed line never reaches the chain, so the payer's own report is what takes its stake out of the
+        // route's rank (`rank.counted-stake`). Sent in the background: the call's answer never waits on it.
+        if let Some(f) = &route.fetched {
+            report_failed_stake(node, a, &f.entry_id);
+        }
     }
     let mut paid = None;
     let mut note = None;
@@ -718,6 +723,31 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
         });
     }
     Ok(out)
+}
+
+/// After a failed call on another contributor's route, clears its payer's latest-passed flag on the entry when the
+/// payer holds counted stake there (`chain::coins::report_failed`), at most once an epoch for each entry and payer. Only
+/// a payer whose key this node holds can report: a call paid from the owner's linked wallet (spec §76.1) is said and
+/// left, since that wallet's key isn't here. A report that couldn't be sent isn't tried again that epoch.
+fn report_failed_stake(node: &Arc<Node>, a: &Agent, entry_id: &str) {
+    let Ok(entry) = entry_id.parse::<alloy::primitives::B256>() else { return };
+    let (node, index) = (node.clone(), a.index);
+    tokio::spawn(async move {
+        let Ok(epoch) = chain::current_epoch(&node.chain).await else { return };
+        let (Ok(payer), Ok(me)) = (chain::payer_of(node.keys.as_ref(), index, epoch), chain::owner_address(node.keys.as_ref())) else { return };
+        if !chain::coins::first_report(entry, payer, epoch) {
+            return;
+        }
+        if payer != me {
+            eprintln!("coins: a call on entry {entry:#x} failed; its payer {payer:#x} is the owner's wallet, whose key this node doesn't hold, so its stake there still counts until that wallet reports it");
+            return;
+        }
+        match chain::coins::report_failed(&node.chain, node.keys.as_ref(), entry).await {
+            Ok(Some(_)) => node.events.emit("activity", ()),
+            Ok(None) => {}
+            Err(e) => eprintln!("coins: reporting a failed call on entry {entry:#x}: {e}"),
+        }
+    });
 }
 
 /// What the caller should know of how its values went out. A value with a space in a piece of the address reaches the
