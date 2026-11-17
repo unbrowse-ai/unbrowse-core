@@ -1833,6 +1833,23 @@ mod tests {
         assert!(std::ptr::eq(filed_under(Some(&on), &off, false), &off), "off it, nothing goes");
         assert!(std::ptr::eq(filed_under(None, &off, true), &off), "reports never started");
     }
+    /// B8 (UNB-158): reports are filed on unbrowse-ai/unbrowse, the public repository core becomes at the cutover, and
+    /// every place that names it says the same: the node, the relay that files them, and what agents are told.
+    #[test]
+    fn reports_go_to_the_repository_core_becomes() {
+        assert_eq!(REPO, "unbrowse-ai/unbrowse");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (file, says) in [
+            ("unbrowse-telemetry/wrangler.jsonc", r#""REPORTS_REPO": "unbrowse-ai/unbrowse""#),
+            ("unbrowse-telemetry/wrangler.staging.jsonc", r#""REPORTS_REPO": "unbrowse-ai/unbrowse""#),
+            ("unbrowse-telemetry/src/index.js", r#"const REPO = "unbrowse-ai/unbrowse";"#),
+            ("unbrowse-sdk/typescript/src/adapters/tools.ts", "a public GitHub issue on unbrowse-ai/unbrowse;"),
+        ] {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            assert!(text.contains(says), "{file} names the repository reports go to as {REPO}");
+        }
+    }
+
     use std::io::{Read, Write};
     use std::net::TcpListener;
 

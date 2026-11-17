@@ -678,7 +678,7 @@ systemctl --user status unbrowse-node
   written over or read by the node. To restore a file an older build emptied:
   1. Stop the node (quit the app, or `systemctl --user stop unbrowse-node`).
   2. Copy the kept bytes back: `cp -p ~/.unbrowse/vault.json.v0 ~/.unbrowse/vault.json`, and the same for each file
-     that read as empty (`cards.json`, `passkeys.json`, `held.json`, `vault.sealed.json`, jars).
+     that read as empty (`cards.json`, `passkeys.json`, `held.json`, `vault.sealed.json`, `vault.sealed.keychain.json`, jars).
   3. Start the node of this release or later. It reads the file forward again; its copy stays as it was.
 
   The copy is what the file held the first time a node read it forward; anything added under the newer release since

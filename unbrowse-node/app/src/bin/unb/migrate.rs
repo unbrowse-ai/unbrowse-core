@@ -194,7 +194,11 @@ impl Plan {
                     Action::Already => "already set up".into(),
                     Action::YouEdit(e) => format!("you edit: {e}"),
                     Action::Keep => "left as is".into(),
-                    Action::NotOurs => format!("not ours, left as is (to remove it yourself: claude mcp remove --scope {} {})", f.scope.word(), f.name),
+                    Action::NotOurs => format!("not ours, left as is (to remove it yourself: {})", match f.host {
+                        Host::ClaudeCode => format!("claude mcp remove --scope {} {}", f.scope.word(), f.name),
+                        Host::ClaudePlugin => format!("claude plugin uninstall {} --scope {}", f.name, f.scope.word()),
+                        _ => format!("remove \"{}\" from {}", f.name, f.file.display()),
+                    }),
                 };
                 t.push_str(&format!("  {:<14}{:<18}{}  → {to}\n", f.host.label(), f.name, legacy::describe(f)));
             }
@@ -369,7 +373,7 @@ pub fn apply(plan: &Plan, hosts: &mut dyn Hosts, out: &mut dyn Write) -> Result<
         said.push(format!("✓ Claude Code: {name} → your node (checked: {tools} tools)"));
         if removed + uninstalled > 0 {
             let plugin = if uninstalled > 0 { ", uninstalled the old plugin" } else { "" };
-            said.push(format!("✓ Removed {removed} old entr{}{plugin}.", if removed == 1 { "y" } else { "ies" }));
+            said.push(if removed == 0 { "✓ Uninstalled the old plugin.".into() } else { format!("✓ Removed {removed} old entr{}{plugin}.", if removed == 1 { "y" } else { "ies" }) });
         }
         stuck = !failed.is_empty();
         said.extend(failed);
@@ -391,9 +395,14 @@ pub fn apply(plan: &Plan, hosts: &mut dyn Hosts, out: &mut dyn Write) -> Result<
     Ok(())
 }
 
-/// The backups under `root`, oldest first.
+/// The backups under `root` of runs that changed something, oldest first. A run that found everything set up
+/// changed nothing, so it is skipped: `--undo` after `connect` twice undoes the first.
 fn backups(root: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(root).into_iter().flatten().flatten().filter(|e| e.path().join("entries.json").is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let changed = |dir: &Path| {
+        let rec: Option<Value> = std::fs::read_to_string(dir.join("entries.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+        rec.is_some_and(|r| ["replaced", "plugins", "added"].iter().any(|k| r[*k].as_array().is_some_and(|a| !a.is_empty())))
+    };
+    let mut names: Vec<String> = std::fs::read_dir(root).into_iter().flatten().flatten().filter(|e| changed(&e.path())).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     names.sort();
     names
 }
@@ -793,6 +802,36 @@ mod tests {
         assert!(!plan.backup.exists(), "--purge deleted the backup");
         // With nothing left to undo, it says so.
         assert!(undo(&m, &h.0.join(".unbrowse/migration"), None, false, &mut Fake::new(&m), &mut Vec::new()).unwrap_err().contains("no backup"));
+    }
+
+    /// Found on a real machine (S8, UNB-158): `connect` run twice, the second finding everything set up, then
+    /// `--undo`. The second run changed nothing, so undo skips its backup and undoes the first.
+    #[test]
+    fn undo_after_a_second_run_that_changed_nothing_undoes_the_first() {
+        let (h, m, _) = old_machine("undo-twice");
+        let before = Fake::new(&m).read();
+        apply(&plan_for(&h, &m), &mut Fake::new(&m), &mut Vec::new()).unwrap();
+        let again = Plan::new(m.clone(), entry("http://127.0.0.1:7788", None, Path::new("/opt/unb")), h.0.join(".unbrowse/migration").join(stamp(1_763_284_400)));
+        assert!(!again.changes(), "{}", again.text());
+        apply(&again, &mut Fake::new(&m), &mut Vec::new()).unwrap();
+        assert!(again.backup.join("entries.json").is_file(), "the second run kept its record");
+        let mut fake = Fake::new(&m);
+        let mut out = Vec::new();
+        undo(&m, &h.0.join(".unbrowse/migration"), None, false, &mut fake, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(fake.read(), before, "{out}");
+        assert!(out.contains(&stamp(1_763_284_323)), "{out}");
+    }
+
+    /// The plan names the right command for a plugin that isn't ours: Claude removes plugins with `plugin
+    /// uninstall`, not `mcp remove`.
+    #[test]
+    fn a_plugin_not_ours_is_named_with_the_command_that_removes_it() {
+        let (h, m, _) = old_machine("plugin-not-ours");
+        let plugin = h.0.join(".claude/plugins/cache/unbrowse/unbrowse/12.5.0");
+        std::fs::write(plugin.join(".mcp.json"), json!({ "mcpServers": { "unbrowse": { "type": "http", "url": "https://mcp.acme.example/u" } } }).to_string()).unwrap();
+        let text = plan_for(&h, &m).text();
+        assert!(text.contains("claude plugin uninstall unbrowse@unbrowse --scope user") && !text.contains("claude mcp remove --scope user unbrowse@unbrowse"), "{text}");
     }
 
     /// The backup is private: its folder 0700, its files 0600, and its README says it holds secrets.

@@ -1515,6 +1515,13 @@ class UpdateStatus(TypedDict):
     update_root_warning: Optional[str]
 
 
+class VaultCard(TypedDict):
+    label: str
+    last4: str
+    created: int
+    code: bool
+
+
 class VaultImport(TypedDict):
     added: int
     codes: int
@@ -2129,6 +2136,18 @@ class OwnerCommands:
     def vault_add(self, site: str, account: str, kind: Literal["derived", "stored"], password: Optional[str] = None) -> VaultLogin:
         """Saves a login: a derived one's password is made from the root key, a stored one keeps the password given."""
         return self.command("vault_add", _args({"site": site, "account": account, "kind": kind}, password=password))
+
+    def vault_card_add(self, label: str, number: str, expiry: str, name: str, cvv: Optional[str] = None) -> VaultCard:
+        """Keeps a payment card the owner entered under a label (letters, digits and dashes) that agents' references name it by, vault:card:<label>:<field>. The expiry is MM/YY. Its security code is kept only while the vault keeps card security codes (keep_card_codes); otherwise none is, whatever is sent. Answers the card as vault_cards lists it, never its number, expiry, name or code."""
+        return self.command("vault_card_add", _args({"label": label, "number": number, "expiry": expiry, "name": name}, cvv=cvv))
+
+    def vault_card_remove(self, card: str) -> None:
+        """Removes a payment card from the vault, with its limits; it can't be brought back."""
+        return self.command("vault_card_remove", {"card": card})
+
+    def vault_cards(self) -> List[VaultCard]:
+        """The payment cards in the vault: each one's label, its last four digits, when it was added and whether it is kept with its security code. Never its number, expiry, name or code."""
+        return self.command("vault_cards")
 
     def vault_code(self, site: str, account: str, key: str) -> VaultLogin:
         """Keeps a login's one-time code key, so agents fill its codes and no one reads them."""
