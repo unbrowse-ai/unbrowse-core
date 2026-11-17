@@ -209,7 +209,7 @@ test('the band shows calls, payments and tokens not read', async ($, on) => {
   on('state.get', ((_: unknown, e: { key: string }) => {
     if (e.key === 'session') return { value: { value: { shape: 'ledger-1', value: l }, version: 1 } }
     if (e.key === 'routes') return { value: { value: { shape: 'routes-1', value: { count: 286, sites: [] } }, version: 1 } }
-    return { value: undefined }
+    return { value: { value: null, version: 0 } }
   }) as never)
   const ui = await $.ui.mount({
     plugin: 'unbrowse', component: 'AbovePrompt', surface: 'terminal',

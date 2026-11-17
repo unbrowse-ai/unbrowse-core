@@ -117,6 +117,38 @@ routes are left out: those stay with `unbrowse_do` and `unbrowse_call`, where th
 A short section of the system prompt names the sites the node has routes for, so Claude reaches for a route before
 `WebFetch` or a browser.
 
+## Watches: a webhook for any site
+
+Ask Claude to watch something ("tell me when a new listing for 2x32GB SODIMM shows up", "wake me when the model's
+downloads pass a million") and it sets a watch with the plugin's `watch` tool. A watch replays one of the node's
+routes on a timer (the site's own API, warm HTTP, no browser) and fires when the answer changes the way it says:
+
+| `when` | Fires when |
+|---|---|
+| `{"kind":"changed","path"?}` | the answer, or the value at `path`, changed |
+| `{"kind":"threshold","path","op","value"}` | the value at `path` becomes `>`, `<`, `>=`, `<=`, `==`, `!=` or `contains` the value (once as it becomes true, not on every check while it stays true) |
+| `{"kind":"new_items","path","key"?}` | the list at `path` gained items (`key` names the field that tells them apart) |
+
+Paths read the route's data: `hits`, `items[0].price`, `stats.downloads`. The first check is the baseline and never
+fires. Then it does any of:
+
+| `then` | What happens |
+|---|---|
+| `toast` (the default) | a toast in the open session |
+| `wake` | a Claude turn starts in that session with what changed and the person's `note` ("summarise the new story") |
+| `suggest` | the same text is put in the prompt box, to send or not |
+| `agent` | a background agent is given it |
+| `phone` | a message through the daemon hub's `notify_send`, where one is connected |
+
+A watch takes a route id (from `unbrowse_search`, or a `route_<site>_<what>` tool's name) with its inputs, or a `url`
+and `goal` for the node to learn first. `every` is `5m` by default, at least a minute. `watches` lists them, with how
+often each fired; `unwatch` stops one; the `/unb` pane shows them and the last fires, and the band says how many are
+watching and what fired in the last quarter hour.
+
+Watches are kept in the plugin's store, so every session sees the same ones. They're checked while a Claude Code
+session is open, by one session at a time (a lease the checking session renews), and wait while none is. A check is
+one `unbrowse_call` of a route on this node, which pays nothing.
+
 ## Pages that need hands, and failed routes
 
 When the node says a page needs clicks or typing (`how: browse`), a toast says so with the node's reason. When a
@@ -130,6 +162,7 @@ nothing paid, and a toast says whether it works again.
 | `.claude-plugin/plugin.json` | The manifest, and the two values Claude Code asks for |
 | `.mcp.json` | The node's MCP server: `unbrowse mcp`, given the node address and the agent token in its environment |
 | `skills/unbrowse` | A link to `skills/unbrowse` at the repository root |
+| `hooks/watch.ts` | Watches: reading a route's answer and deciding to fire |
 | `hooks/hooks.json`, `hooks/register.tsx` | The hooks module: WebFetch through the node, receipts, the ledger, route tools, the `/unb` pane |
 | `types/index.d.ts` | The module's state contract: receipts, ledgers, activity, routes, sites wanted |
 | `tests/` | `claude plugin test ./integrations/claude-code` runs them |
