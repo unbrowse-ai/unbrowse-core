@@ -393,11 +393,18 @@ jobs:
   coins-spec:
     # The Quint spec of the route-coin contracts (unbrowse-settlement/spec/coins): the invariants every switch holds
     # hold, each finding is still found, every reachability witness is reached, and the trace fixtures are the ones the
-    # spec makes now.
-    name: Route-coin spec
+    # spec makes now. check.sh's five sections are independent and ran one after another for about 51 minutes
+    # (8, 17, 12, 2 and 12 on staging 40c12c79), so each runs in a job of its own; together they make the same quint
+    # runs, and "Route-coin spec" below passes only when every part did.
+    name: Route-coin spec, part ${{ matrix.part }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The fixtures ride with the short section 4.
+        part: [1, 2, 3, 4, 5]
     defaults:
       run:
         working-directory: unbrowse-settlement
@@ -409,5 +416,22 @@ jobs:
         with:
           node-version: 22
       - run: npm i -g @informalsystems/quint@0.33.1
-      - run: SAMPLES=2000 STEPS=20 spec/coins/check.sh
-      - run: spec/coins/traces.sh && git diff --exit-code -- test/coins/fixtures/quint
+      - run: SECTIONS=${{ matrix.part }} SAMPLES=2000 STEPS=20 spec/coins/check.sh
+      - if: matrix.part == 4
+        run: spec/coins/traces.sh && git diff --exit-code -- test/coins/fixtures/quint
+
+  coins-spec-all:
+    # The one check that says the whole spec passed, under the name it always had. Skipped means no part was asked to
+    # run (a pull request the contracts' files don't reach, once ci.yml chooses jobs by changed files); a part that
+    # failed or was cancelled fails it.
+    name: Route-coin spec
+    needs: coins-spec
+    if: ${{ !cancelled() }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions: {}
+    steps:
+      - env:
+          RESULT: ${{ needs.coins-spec.result }}
+        run: |
+          echo "the parts: $RESULT"
+          case $RESULT in success | skipped) ;; *) exit 1 ;; esac
