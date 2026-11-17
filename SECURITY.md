@@ -107,6 +107,21 @@ takes the owner's yes too (below).
   read a file-kept root key. Nothing else moves off the dialog: the recovery phrase, vault passwords, spending caps and
   wallets still wait on it. `vault card approver dialog` turns it off with no question.
 
+- **Sign-in and code asks answered away from the machine (opt-in, UNB-147).** An agent's `ask_owner` (a two-step
+  code, a sign-in) waits on the owner's window by default, and is refused at once when no window can be reached. The
+  owner may let a device of theirs answer instead: the owner command `remote_answers` with `on: true`, which waits on
+  their yes in this dialog. The choice is kept in `~/.unbrowse/owner.remote-answers`, mode 0600, sealed with HMAC-SHA256
+  under a key derived from the root key, like the payment approver; a record the node's key didn't seal reads as off.
+  With it on, a program holding the owner token that calls `remote_answers` with `via` every few seconds counts as
+  reaching the owner (30 s), and `hands_answer` types the code it sends into the page's code field as the owner's own
+  typing: kept out of the walk record before Enter can send it, said as `[typed by the owner]` in anything the browser
+  returns to an agent, never logged and never in the command's answer. It is refused for an ask that no longer waits, for
+  a card payment's ask, for a page an agent's script ran in, and for a page with no field the node can find for a code.
+  The daemon hub's Telegram bot uses it behind its own flag (`UNBROWSE_SIGNIN_ANSWERS`, off by default): the owner
+  replies to its message with the code, and the bot deletes that message. **Limit:** with it on, any program running as
+  the owner's OS user that reads `owner.token` can answer an ask that waits, as it could already type into the page with
+  `hands_input`. `remote_answers` with `on: false` turns it off with no question.
+
 - **With a screen**, the node opens a native dialog itself (osascript on macOS, zenity or kdialog on Linux, a
   MessageBox on Windows).
   - Whether there is a screen is read from the node's own session before anything starts: on macOS whether the

@@ -610,6 +610,12 @@ class Hands(TypedDict):
     watching: Optional[str]
 
 
+class HandsAnswerResult(TypedDict):
+    site: str
+    answered: int
+    field: str
+
+
 class _HandsAskRequired(TypedDict):
     id: str
     site: str
@@ -1117,6 +1123,14 @@ class Pricing(TypedDict):
     epoch: int
     block: int
     lines: int
+
+
+class _RemoteAnswersResultRequired(TypedDict):
+    on: bool
+
+
+class RemoteAnswersResult(_RemoteAnswersResultRequired, total=False):
+    since: int
 
 
 class _ReportArgsRequired(TypedDict):
@@ -1989,6 +2003,10 @@ class OwnerCommands:
         """The sites' browsers the owner can take over, the agents' asks waiting on them, and the site being watched."""
         return self.command("hands")
 
+    def hands_answer(self, site: str, ask: str, text: str, submit: Optional[bool] = None, via: Optional[str] = None) -> HandsAnswerResult:
+        """Answers an agent's ask with what the owner sent from another device (`remote_answers` on): `text`, a two-step code, is typed into the page's code field as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then Enter is pressed (`submit` false skips it) and the page is given back with done. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered."""
+        return self.command("hands_answer", _args({"site": site, "ask": ask, "text": text}, submit=submit, via=via))
+
     def hands_give_back(self, site: str, done: Optional[bool] = None, ask: Optional[str] = None, via: Optional[str] = None) -> HandsGiveBackResult:
         """Gives a page back to the agents, telling the one that asked whether the owner did what it needed. `ask` names the ask answered (`hands` lists them): refused when that ask no longer waits, and, with `payment_approver` set to sdk, what lets done approve that ask's card payment without the node's dialog. `via` says where the owner answered ("Telegram"), for the activity they read."""
         return self.command("hands_give_back", _args({"site": site}, done=done, ask=ask, via=via))
@@ -2084,6 +2102,10 @@ class OwnerCommands:
     def payment_approver(self, approver: Optional[Literal["dialog", "sdk"]] = None) -> PaymentApprover:
         """Who approves a card payment an agent waits on: `dialog` (the default: the owner's yes in the node's dialog, or by passphrase) or `sdk` (`hands_give_back` naming the ask approves it with no dialog, for an owner who answers on another device, such as the daemon hub's Telegram bot). Card payments only: the recovery phrase, vault passwords, spend caps and wallets still wait on the dialog. Turning `sdk` on asks the owner first, in the dialog; `dialog` asks nothing. `approver` sets it; null only reads it."""
         return self.command("payment_approver", _args({}, approver=approver))
+
+    def remote_answers(self, on: Optional[bool] = None, via: Optional[str] = None) -> RemoteAnswersResult:
+        """Whether an agent's ask for the owner (a sign-in, a two-step code) may be answered from another device through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner while such a device keeps calling this command with `via` (within 30 s), though no window is open on the machine, and `hands_answer` types the code they send into the page. Turning it on asks the owner first, in the node's dialog; off asks nothing. `on` sets it; null only reads it. `via` names the device that is there ("Telegram")."""
+        return self.command("remote_answers", _args({}, on=on, via=via))
 
     def report_discard(self, fingerprint: str) -> None:
         """Drops an agent's waiting bug report unsent."""
