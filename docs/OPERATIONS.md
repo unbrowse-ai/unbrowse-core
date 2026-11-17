@@ -124,6 +124,13 @@ To prove the keys sign in a repository or environment before anything ships ther
 with `dry_run`: every job up to the publish runs with the keys, npm lacking a package is a warning, and nothing goes to
 npm or a GitHub release: `gh workflow run release.yml --repo unbrowse-ai/unbrowse --ref staging -f dry_run=true`.
 
+The public repository `unbrowse-ai/unbrowse` gets core's tree as one squashed commit per sync, through a pull request,
+without the paths in `.github/public-tree-exclude`. Today that is `unbrowse-settlement/`: the contracts' sources,
+tests and deploy scripts stay private, in `unbrowse-ai/unbrowse-settlement` and here. The node's compiled contracts
+(`unbrowse-node/app/contracts/`) stay in the public tree, since the node deploys and checks deployments from them.
+The contracts' CI jobs run only in unbrowse-core, and `papers/params_check.py` reports their sites as PRIVATE where
+the folder is absent.
+
 | Job | Runner | Does |
 |---|---|---|
 | `version` | `blacksmith-2vcpu-ubuntu-2404` | the ref's version and channel, and that npm has every package a release publishes and not yet this version (`npm-preflight.mjs`), so a missing package or a spent version stops the run before anything is built |

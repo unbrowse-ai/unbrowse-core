@@ -387,6 +387,8 @@ jobs:
       - run: node --test test/*.test.mjs
 
   settlement:
+    # The contracts' sources are private (`.github/public-tree-exclude`): the public unbrowse-ai/unbrowse carries none.
+    if: github.repository == 'unbrowse-ai/unbrowse-core'
     permissions:
       contents: read
     name: Settlement contracts
@@ -430,6 +432,8 @@ jobs:
     # spec makes now. check.sh's five sections are independent and ran one after another for about 51 minutes
     # (8, 17, 12, 2 and 12 on staging 40c12c79), so each runs in a job of its own; together they make the same quint
     # runs, and "Route-coin spec" below passes only when every part did.
+    # The contracts' sources are private (`.github/public-tree-exclude`): the public unbrowse-ai/unbrowse carries none.
+    if: github.repository == 'unbrowse-ai/unbrowse-core'
     name: Route-coin spec, part ${{ matrix.part }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
@@ -460,7 +464,7 @@ jobs:
     # failed or was cancelled fails it.
     name: Route-coin spec
     needs: coins-spec
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions: {}
     steps:
