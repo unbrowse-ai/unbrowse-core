@@ -170,7 +170,18 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     }
     // A folder of the node's own can't always reach the keystore: say what else it can do.
     let hint = if takes_keychain_key(&store::home(), &account_home()) { "" } else { " (a node in a folder of its own can keep its key in a file instead: UNBROWSE_ROOT_KEY_FILE=1)" };
-    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &root_account()).map_err(|e| format!("{e}{hint}"))?))
+    // Read once a run and held (`vault.unlock-once`): the system's keystore asks the owner at most once, not on every
+    // signature, seal or open. One store a process, so the read that opened the node is the one every later reader
+    // has, whichever of them asked for the store.
+    static HELD: std::sync::Mutex<std::collections::BTreeMap<String, Arc<unbrowse_core::Remembered<KeychainStore>>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let account = root_account();
+    let mut held = HELD.locked();
+    if let Some(store) = held.get(&account) {
+        return Ok(Box::new(store.clone()));
+    }
+    let store = Arc::new(unbrowse_core::Remembered::new(KeychainStore::new(KEYCHAIN_SERVICE, &account).map_err(|e| format!("{e}{hint}"))?));
+    held.insert(account, store.clone());
+    Ok(Box::new(store))
 }
 
 /// This node's keystore account (`keychain_account`), its folder made first: a folder is named as the system resolves
@@ -278,22 +289,21 @@ fn replaced_account(account: &str, previous: &str) -> String {
     format!("{account}.replaced.{previous}")
 }
 
-/// Where the vault keeps logins' secrets: beside the root key (`vault::Keep`). Sealing needs the root key; the
-/// system's keystore doesn't, so a node still waiting on the Keychain can keep a login there.
+/// Where the vault keeps logins' secrets: sealed under the root key (`vault::Keep`, `vault.unlock-once`). Until the
+/// node has its key the vault is locked: what needs it is told so, and nothing asks the owner from here.
 pub fn vault_keep(keys: Result<&dyn KeyStore, String>) -> Result<vault::Keep, String> {
+    let keys = keys.map_err(|why| format!("the vault opens once the node has its key: {why}"))?;
     if root_in_file() {
-        return vault::Keep::sealed(DEV, keys?, &store::home());
+        return vault::Keep::sealed(keys, &store::home());
     }
-    Ok(vault::Keep::keychain(DEV))
+    vault::Keep::sealed_beside_keystore(keys, &store::home())
 }
 
 /// The vault's store for a command run from a shell: the root key read as the node reads it, made if this is the
 /// node's first run, so a headless machine can import before the node has ever started.
 fn cli_vault_keep() -> Result<vault::Keep, String> {
     let keys = root_store()?;
-    if root_in_file() {
-        open_identity(keys.as_ref())?;
-    }
+    open_identity(keys.as_ref())?;
     vault_keep(Ok(keys.as_ref()))
 }
 
@@ -761,7 +771,7 @@ fn no_data_left_behind(keys: &dyn KeyStore, key: &[u8; 32]) -> Result<(), String
         return Ok(());
     }
     let listed = store::load_routes().iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).count();
-    let tied = made_under_this_key(vault::list().iter().filter(|l| l.kind == "derived").count(), vault::sealed_count(), passkey::list().len(), listed);
+    let tied = made_under_this_key(vault::list().iter().filter(|l| l.kind == "derived").count(), vault::sealed_count(!root_in_file()), passkey::list().len(), listed);
     if tied.is_empty() {
         return Ok(());
     }
@@ -892,7 +902,7 @@ fn wallet_cli(args: &[String]) -> i32 {
         eprintln!("couldn't read the words from stdin: {e}");
         return 1;
     }
-    match root_store().and_then(|keys| restore_from_shell(keys.as_ref(), root_in_file(), &words)) {
+    match no_node_holds_the_key().and_then(|()| root_store()).and_then(|keys| restore_from_shell(keys.as_ref(), root_in_file(), &words)) {
         Ok(RestoreView { address, previous: Some(p) }) => {
             println!("restored {address}; the key for {p} is kept in the Keychain");
             0
@@ -971,6 +981,16 @@ fn shell_write_allowed(argv: &[&str]) -> Result<(), String> {
     shell_owner_yes(keys.as_ref(), root_in_file(), &question)
 }
 
+/// A shell replaces the node's key only while no node runs here: a running node holds the key it read from the system's
+/// keystore from the first read of the run (`vault.unlock-once`), and would go on signing and sealing with the one
+/// replaced. A key in a file is read from the file each time, so nothing holds it.
+fn no_node_holds_the_key() -> Result<(), String> {
+    if !root_in_file() && listening_here(store::api_port()) {
+        return Err("the node is running here, and holds its key until it stops: stop it first (quit the app, or stop its service), then run this again".into());
+    }
+    Ok(())
+}
+
 /// `wallet restore`, from a shell: the key the words make, in the node's key's place, on the owner's yes.
 fn restore_from_shell(keys: &dyn KeyStore, key_in_file: bool, words: &str) -> Result<RestoreView, String> {
     shell_owner_yes(keys, key_in_file, "Something on this computer is asking Unbrowse to replace this node's key with the one some recovery words make: the node would then earn and pay as that key. Allow it only if you ran `unbrowse-node wallet restore` yourself just now.")?;
@@ -1012,6 +1032,7 @@ fn backup_cli(export: bool, file: &str) -> i32 {
             log_key_event("Exported an encrypted backup of the node's key");
             Ok(format!("wrote an encrypted backup of {} to {file}: keep it, and its passphrase, off this machine", v.address))
         } else {
+            no_node_holds_the_key()?;
             let backup = std::fs::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
             Ok(match import_from_shell(keys.as_ref(), root_in_file(), &backup, pass)? {
                 RestoreView { address, previous: Some(p) } => format!("restored {address}; the key for {p} is kept beside it. Sign in again: a sign-in names the key it was made for"),
@@ -4084,7 +4105,7 @@ fn main() {
         let n = node.clone();
         std::thread::spawn(move || {
             keep_opening(
-                || root_store().and_then(|k| open_identity(k.as_ref())),
+                || open_identity(n.keys.as_ref()),
                 |read| {
                     *n.identity.writing() = Some(read);
                     n.events.emit("identity", ());
