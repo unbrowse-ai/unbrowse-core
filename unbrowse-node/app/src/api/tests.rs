@@ -3807,7 +3807,9 @@ fn a_call_that_forbade_the_browser_says_it_was_declined_not_missing() {
     assert_eq!(body["next"], json!({ "tool": "unbrowse_do", "args": again }), "the same call, letting the browser: {body}");
     let error = body["error"].as_str().unwrap();
     assert!(error.contains("browser: never") && error.contains("walked"), "what was declined, and what would answer: {error}");
-    assert!(!error.contains("install") && !error.contains("unbrowse_search") && !error.contains("isn't installed"), "{error}");
+    // Declined, never missing: nothing to install. It ends with what lets this call do it (UNB-148).
+    assert!(!error.contains("install") && !error.contains("isn't installed"), "{error}");
+    assert!(error.contains("send it again with browser: \"auto\""), "what lets this one call use the browser: {error}");
     assert!(body.get("install").is_none() && body.get("missing").is_none() && body.get("fetch").is_none(), "nothing to install: {body}");
     // Over MCP the same.
     let mcp = crate::outcome::failure_body(json!({}), &f);
