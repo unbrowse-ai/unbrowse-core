@@ -419,7 +419,7 @@ mod tests {
 
         let owner = attacker.address().to_string();
         let signature = format!("0x{}", hex::encode(attacker.sign_message_sync(link::message(&me, &owner, "ab12").as_bytes()).unwrap().as_bytes()));
-        let forged = link::Link { owner, nonce: "ab12".into(), signature, linked: 1, seal: None };
+        let forged = link::Link { owner, nonce: "ab12".into(), signature, linked: 1, seal: None, vid: None };
         store::write_json(&store::home().join("owner.json"), &unbrowse_files::LINK, &forged).unwrap();
         assert!(link::signed_in(&n).is_some(), "the file checks as a link");
         let (now, own) = (chain::current_epoch(&n.chain).await.unwrap(), chain::owner_address(n.keys.as_ref()).unwrap());
