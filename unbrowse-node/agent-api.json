@@ -4575,6 +4575,31 @@
       ],
       "additionalProperties": false
     },
+    "VaultCard": {
+      "title": "VaultCard",
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "last4": {
+          "type": "string"
+        },
+        "created": {
+          "type": "integer"
+        },
+        "code": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "label",
+        "last4",
+        "created",
+        "code"
+      ],
+      "additionalProperties": false
+    },
     "VaultImport": {
       "title": "VaultImport",
       "type": "object",
@@ -8388,6 +8413,87 @@
       "sdk": {
         "ts": "vaultAdd",
         "py": "vault_add"
+      }
+    },
+    {
+      "command": "vault_card_add",
+      "description": "Keeps a payment card the owner entered under a label (letters, digits and dashes) that agents' references name it by, vault:card:<label>:<field>. The expiry is MM/YY. Its security code is kept only while the vault keeps card security codes (keep_card_codes); otherwise none is, whatever is sent. Answers the card as vault_cards lists it, never its number, expiry, name or code.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "number": {
+            "type": "string"
+          },
+          "expiry": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "cvv": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "label",
+          "number",
+          "expiry",
+          "name"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/VaultCard"
+      },
+      "sdk": {
+        "ts": "vaultCardAdd",
+        "py": "vault_card_add"
+      }
+    },
+    {
+      "command": "vault_card_remove",
+      "description": "Removes a payment card from the vault, with its limits; it can't be brought back.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "card": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "card"
+        ]
+      },
+      "returns": {
+        "type": "null"
+      },
+      "sdk": {
+        "ts": "vaultCardRemove",
+        "py": "vault_card_remove"
+      }
+    },
+    {
+      "command": "vault_cards",
+      "description": "The payment cards in the vault: each one's label, its last four digits, when it was added and whether it is kept with its security code. Never its number, expiry, name or code.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/VaultCard"
+        }
+      },
+      "sdk": {
+        "ts": "vaultCards",
+        "py": "vault_cards"
       }
     },
     {
