@@ -1329,6 +1329,10 @@ export interface OwnerCommandTypes {
     args: { approver?: "dialog" | "sdk" | null };
     result: PaymentApprover;
   };
+  remote_answers: {
+    args: { on?: boolean | null; via?: string | null };
+    result: { on: boolean; since?: number };
+  };
   report_discard: {
     args: { fingerprint: string };
     result: null;
@@ -1340,10 +1344,6 @@ export interface OwnerCommandTypes {
   reports_waiting: {
     args: Record<string, never>;
     result: { fingerprint: string; at: number; contents: ReportContents; scrubbed: Record<string, number> }[];
-  };
-  remote_answers: {
-    args: { on?: boolean | null; via?: string | null };
-    result: { on: boolean; since?: number };
   };
   request_withdraw: {
     args: { amount: number };
@@ -1946,6 +1946,11 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"payment_approver">>("payment_approver", { approver });
   }
 
+  /** Whether an agent's ask for the owner (a sign-in, a two-step code) may be answered from another device through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner while such a device keeps calling this command with `via` (within 30 s), though no window is open on the machine, and `hands_answer` types the code they send into the page. Turning it on asks the owner first, in the node's dialog; off asks nothing. `on` sets it; null only reads it. `via` names the device that is there ("Telegram"). */
+  remoteAnswers(on?: boolean | null, via?: string | null): Promise<{ on: boolean; since?: number }> {
+    return this.command<OwnerResult<"remote_answers">>("remote_answers", { on, via });
+  }
+
   /** Drops an agent's waiting bug report unsent. */
   reportDiscard(fingerprint: string): Promise<null> {
     return this.command<OwnerResult<"report_discard">>("report_discard", { fingerprint });
@@ -1959,11 +1964,6 @@ export abstract class OwnerCommands {
   /** The bug reports agents wrote that wait for the owner: each with its fingerprint, when it was written, and what it would be filed with as a public issue. Nothing an agent writes is sent until the owner sends it. */
   reportsWaiting(): Promise<{ fingerprint: string; at: number; contents: ReportContents; scrubbed: Record<string, number> }[]> {
     return this.command<OwnerResult<"reports_waiting">>("reports_waiting");
-  }
-
-  /** Whether an agent's ask for the owner (a sign-in, a two-step code) may be answered from another device through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner while such a device keeps calling this command with `via` (within 30 s), though no window is open on the machine, and `hands_answer` types the code they send into the page. Turning it on asks the owner first, in the node's dialog; off asks nothing. `on` sets it; null only reads it. `via` names the device that is there ("Telegram"). */
-  remoteAnswers(on?: boolean | null, via?: string | null): Promise<{ on: boolean; since?: number }> {
-    return this.command<OwnerResult<"remote_answers">>("remote_answers", { on, via });
   }
 
   /** Asks to take USDC out of the deposit, which withdraw completes two epochs later. */
