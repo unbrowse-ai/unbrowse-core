@@ -288,7 +288,23 @@ A daemon command may come from an agent, so the files it names are confined to o
 
 It says started only once the dashboard is listening, and clears its files if it never does.
 
+## The browser's debugger answers only its launcher (`core/src/cdp/pipe.rs`)
+
+A launched Chrome gets `--remote-debugging-pipe` and opens no debugging port: Chrome has no authentication on a port, and checks a WebSocket's Origin only when one is sent, so any local process of any OS user could read every cookie of a signed-in profile and run script in it. Chrome reads commands on fd 3 and answers on fd 4 (on Windows, the C runtime's inherited handles), which only the launching process holds. A `--remote-debugging-port` in `--args` is dropped.
+
+The launcher serves the pipe to its other clients (the daemon's own connection, the node's walk and picture) through a relay in the same process: it listens on loopback but answers a WebSocket only at `/devtools/browser/<secret>`, a 256-bit secret drawn at launch and compared in constant time, refuses any request that names an Origin (a web page), and serves nothing else, no `/json` listing and no frontend. Each client gets its own browser session (`Target.attachToBrowserTarget`), so its ids, events and sessions are its own and it can't drive or detach another's. The secret goes only to the launcher's callers and into `DevToolsActivePort`, written 0600 (the runtime dir is 0700).
+
+Measured on Chrome 155: a browser driven over a pipe tells pages `navigator.webdriver` is true, as one on an ephemeral port does, so the launch also passes `--disable-blink-features=AutomationControlled` (merged with any the caller gives); the browser's other switches are unchanged, and the node passed the same switch already. `inspect` on a launched browser opens DevTools as a tab of that browser, from the copy it carries (`devtools://`), since there is no HTTP server to serve it from; on a browser attached with `--cdp` it opens as before.
+
+The cost: Chrome closes when its pipe does, so a browser lives as long as the process that launched it. The reattach below still finds a live launcher's browser, but a daemon that crashes or is killed takes its browser with it. A launcher that leaves on purpose (`close`, the idle timeout, SIGINT/SIGTERM/SIGHUP) while another daemon still holds a place on its runtime Chrome doesn't close it under that daemon: it removes its socket and files, so a new command starts a new daemon (which reattaches), and the process stays, serving the browser, until the last other daemon has gone; then it closes the browser as anyone last out would (`ChromeProcess::serve_while_others_remain`, `serve_kept_browsers`). The launcher stays the owner; the others only detach. A second signal ends it at once. Clients that hold no place (a node's walk or picture) are not counted.
+
+## A daemon takes commands only from its owner (`cli/src/owner_only.rs`)
+
+On Unix the daemon's door is a socket made 0600 in a socket folder the daemon narrows to 0700. On Windows the door is a loopback port anyone on the machine can reach, so the daemon writes a 256-bit key to `<session>.key` beside its `.port` file (a protected DACL naming only the current user) and refuses, and hangs up on, any command that doesn't carry it as `doorKey`, compared in constant time and taken off before the command runs. The CLI and the node add it. The capture logs, which hold the traffic of signed-in sessions, are 0600 in a folder narrowed to 0700.
+
 ## Fixed runtime dir and daemon-crash reattach
+
+Since the debugger moved to a pipe (above), a Chrome closes with the process that launched it, so what follows holds only while that process lives.
 
 A no-profile Chrome launch uses a fixed runtime dir, `~/.agent-browser/chrome-runtime-{headless,headed}`, instead of a random temp dir (`AGENT_BROWSER_RUNTIME_DIR` overrides). When a daemon dies without cleanup — a crash, exactly what orphaned the SISTIC purchase sessions to a manufactured `about:blank` — the Chrome it launched survives with its pages, cookies and capture, and the next daemon reattaches through the `DevToolsActivePort` file that lives in the runtime dir, instead of launching a fresh Chrome and manufacturing a blank page. A deliberate `close --all` still shuts the browser down.
 

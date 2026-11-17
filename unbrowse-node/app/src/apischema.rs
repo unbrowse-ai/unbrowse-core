@@ -69,7 +69,7 @@ pub fn types() -> Map<String, Value> {
         // `kind` says a file input takes a path to upload; a route listed by a node that predates file inputs has none.
         // A step of a route besides its last that may change something on the site: never an input of the agent's.
         ("RouteStep", all(json!({ "method": s(), "host": s(), "path": s() }))),
-        ("RouteInput", obj(json!({ "name": s(), "default": s_null(), "secret": yes(), "kind": one_of(&["text", "file"]), "optional": yes(),
+        ("RouteInput", obj(json!({ "name": s(), "default": s_null(), "secret": yes(), "kind": one_of(&["text", "file"]), "optional": yes(), "supply": yes(),
             "options": list(obj(json!({ "value": s(), "label": s() }), &["value"])) }), &["name", "default", "secret"])),
         (
             "Route",
@@ -87,7 +87,8 @@ pub fn types() -> Map<String, Value> {
         ("PaymentApprover", obj(json!({ "approver": { "type": "string", "enum": ["dialog", "sdk"] }, "since": { "type": "integer" } }), &["approver"])),
         (
             "LinkPreview",
-            obj(json!({ "link": s(), "site": s(), "entry": s(), "routes": list(r("Route")), "checked": yes(), "unavailable": s(), "next": s() }),
+            obj(json!({ "link": s(), "site": s(), "entry": s(), "routes": list(r("Route")), "checked": yes(), "unavailable": s(), "next": s(),
+                "asked_network": yes(), "not_asked": s() }),
                 &["link", "site", "routes", "next"]),
         ),
         ("Retry", one_of(&["as_is", "check_first", "never"])),
@@ -104,7 +105,9 @@ pub fn types() -> Map<String, Value> {
                 json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "paid_usdc": num_null(),
                     "paid_unb": { "type": ["number", "null"], "description": "@deprecated The same as paid_usdc, under its name from before fees were USDC." },
                     "possible_commit": yes(), "retry": or_null(r("Retry")), "truncated": or_null(r("Truncated")), "fields": or_null(r("Fields")),
-                    "ignored_inputs": list(s()), "inputs": list(s()), "also_sends": list(r("RouteStep")), "notes": list(s()), "more": { "type": "object", "additionalProperties": s() }, "bounties": r("BountyAsks"),
+                    "ignored_inputs": list(s()), "inputs": list(s()), "also_sends": list(r("RouteStep")), "notes": list(s()), "more": { "type": "object", "additionalProperties": s() },
+                    "records": { "type": ["integer", "null"], "description": "How many records the answer holds where a confirming browse saw this route's records, read on the answer whole before the reply chose its fields or cut it: 0 is the site finding nothing, null an answer without that place. Absent where no place was seen." },
+                    "bounties": r("BountyAsks"),
                     "browser": yes(), "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
                         "listed_as": s(), "ran_on": s() })) }),
                 &["ok", "ms", "data", "error", "paid_usdc", "paid_unb", "possible_commit", "retry", "truncated"],
@@ -112,13 +115,13 @@ pub fn types() -> Map<String, Value> {
         ),
         ("RouteFailure", json!({ "anyOf": [all(json!({ "route_id": s(), "error": s_null() })), all(json!({ "entry_id": s(), "error": s_null() }))] })),
         ("PaymentRefused", all(json!({ "entry_id": s(), "error": s(), "why": s() }))),
-        ("NetworkSkipped", all(json!({ "entries": list(all(json!({ "entry_id": s(), "fee_usdc": num() }))), "max_fetch_usdc": num(), "why": s() }))),
+        ("NetworkSkipped", all(json!({ "entries": list(all(json!({ "entry_id": s(), "fee_usdc": num() }))), "max_fetch_usdc": num(), "budget_usdc": num_null(), "why": s() }))),
         // The site's listings in other words than the goal's, for the agent to judge and call by entry id (R3.2).
         ("NetworkOffers", all(json!({ "entries": list(all(json!({ "entry_id": s(), "what": s(), "fee_usdc": num() }))), "next": s() }))),
         // An entry's standing among its route's entries (R3.36), as this node computes it from the chain.
         (
             "Reputation",
-            all(json!({ "default": yes(), "unverified": yes(), "counted_uses": int(), "pass_rate": num(), "unavailable": yes(), "version": int() })),
+            all(json!({ "default": yes(), "unverified": yes(), "counted_uses": int(), "pass_rate": num(), "unavailable": yes(), "version": int(), "rank_version": int() })),
         ),
         ("NetworkEntry", all(json!({ "id": s(), "contributor": s(), "fee": num(), "listed_as": all(json!({ "site": s(), "what": s() })), "reputation": r("Reputation") }))),
         (
@@ -157,8 +160,8 @@ pub fn types() -> Map<String, Value> {
         (
             "ChallengeReply",
             obj(
-                json!({ "site": s(), "url": s(), "title": s(), "text": s(), "asks": yes(), "w": num(), "h": num(), "image": s(), "mime": s(), "said": list(s()) }),
-                &["site", "url", "title", "text", "asks", "w", "h", "image", "mime", "said"],
+                json!({ "site": s(), "url": s(), "title": s(), "text": s(), "asks": yes(), "w": num(), "h": num(), "image": { "type": ["string", "null"] }, "mime": s(), "said": list(s()), "note": s() }),
+                &["site", "url", "title", "text", "asks", "image", "said"],
             ),
         ),
         // `browser` and `browser_fetch` are absent from a node older than the browser add-on.
@@ -180,7 +183,7 @@ pub fn types() -> Map<String, Value> {
         (
             "ReportResult",
             obj(
-                json!({ "report": one_of(&["sent", "queued", "already_sent", "limited", "off", "refused"]), "fingerprint": s(),
+                json!({ "report": one_of(&["sent", "queued", "already_sent", "limited", "off", "refused", "waiting_for_owner"]), "fingerprint": s(),
                     "scrubbed": { "type": "object", "additionalProperties": int() }, "contents": r("ReportContents"), "public": s(), "next": s(),
                     "why": s(), "issue": s(), "new_issue": yes(), "reports": int() }),
                 &["report", "fingerprint", "scrubbed", "contents", "public", "next"],
@@ -190,22 +193,20 @@ pub fn types() -> Map<String, Value> {
         ("WrongPage", all(json!({ "page": s(), "why": s() }))),
         ("Judged", all(json!({ "wrong_pages": list(r("WrongPage")), "named": yes(), "fields": list(s()), "writes": yes() }))),
         ("JudgeResult", all(json!({ "route": r("Route"), "judged": r("Judged"), "next": s() }))),
-        // What a passed call's result asks the agent about bounties (spec §88): intents to judge for the route it
-        // called, the owner's reports on the entry it called, and reports owed an answer soon.
+        // What a passed call's result asks the agent about bounties (spec ch. 8): whether the entry it called does one of
+        // the owner's open bounties for its site.
         (
             "BountyAsks",
             all(json!({
-                "judge": list(all(json!({ "route_id": s(), "intent_id": s(), "intent": s(), "open_unb": num() }))),
-                "release": list(all(json!({ "bounty": int(), "report": int(), "intent": s() }))),
-                "owed": list(all(json!({ "bounty": int(), "report": int(), "intent": s(), "entry": s(), "answer_by": int(), "epochs_left": int() }))),
+                "confirm": list(all(json!({ "bounty": int(), "entry": s(), "site": s(), "amount_unb": num(), "limit_unb": num_null() }))),
                 "next": s()
             })),
         ),
-        // The agent's answer to a bounty ask, as the node kept it (`unbrowse_judge` with intent, or bounty and report).
+        // The agent's answer to a bounty ask, as the node kept it (`unbrowse_judge` with bounty and entry).
         (
             "BountyAnswer",
             all(json!({
-                "answered": all(json!({ "route_id": s(), "intent_id": s_null(), "bounty": int_null(), "report": int_null(), "does": yes() })),
+                "answered": all(json!({ "bounty": int(), "entry": s(), "does": yes() })),
                 "next": s()
             })),
         ),
@@ -228,14 +229,20 @@ pub fn types() -> Map<String, Value> {
                 "deposit_floor_usdc": num(), "deposited_usdc": num_null(), "fund_usdc": num_null(),
                 "other_chains": or_null(all(json!({ "cctp_domain": int(), "cctp_messenger": s(), "gateway_minter": s() }))) })),
         ),
-        // The Money screen's one reply (`money.rs`): decimal strings of USDC, but the security hold, in UNB.
+        // The Money screen's one reply (`money.rs`): decimal strings of USDC.
         (
             "Money",
             all(json!({ "balance": s(), "available_to_spend": s(), "needed_to_start": s(), "add_funds_url": s_null(),
                 "payments": one_of(&["test", "open", "not_open", "offline", "starting"]),
                 "parts": all(json!({ "at_address": s(), "kept_for_fees": s(), "deposit": s(), "account_deposit": s_null(), "signed": s() })),
                 "agents": list(all(json!({ "index": int(), "name": s(), "daily_limit": s(), "spent_today": s(), "pays_from": one_of(&["node", "account"]) }))),
-                "earnings": all(json!({ "available": s(), "on_hold": s(), "security_hold": s() })) })),
+                "earnings": all(json!({ "available": s() })),
+                "first_buys": list(r("FirstBuy")) })),
+        ),
+        (
+            "FirstBuy",
+            all(json!({ "entry": s(), "coin": s(), "bps": int(), "unb": num(), "coins": num(), "units": s(), "delay": int(),
+                "launch_tx": s_null(), "stake_tx": s_null(), "at": int() })),
         ),
         ("AddFunds", all(json!({ "url": s(), "opened": yes() }))),
         ("ShareMode", one_of(&["used", "all", "off"])),
@@ -294,41 +301,32 @@ pub fn types() -> Map<String, Value> {
                     "socket": { "type": "object" },
                     "fetched": r("FetchedFrom"),
                     "share": yes(),
+                    // What the node read of its walk for sharing it (`learn::page_made`, `learn::walk_without_fragment`):
+                    // its own record, read back only by the node.
+                    "page_made": or_null(list(s())),
+                    "walk_without_fragment": yes(),
+                    "read_by": all(json!({ "addresses": int(), "page_made": int() })),
+                    "given": list(s()),
+                    "session_gave": yes(),
                     "graph": { "type": "object" } }),
                 &["id", "site", "what", "method", "path", "root", "inputs", "steps", "browser_assisted", "write", "provisional", "learned_at", "stats",
                     "listing", "yours", "graph"],
             ),
         ),
         ("FetchedFrom", all(json!({ "entry_id": s(), "route_id": s(), "agent_id": s(), "content_id": s(), "listed_as": s(), "fetched_at": int() }))),
-        ("RouteChain", all(json!({ "id": s(), "listed": yes(), "live": yes(), "fee": num(), "held": yes(), "staked": num(), "stake_counts": yes(), "pool_earned": num(), "last_check": int(), "lapse": int(), "cooling": num() }))),
-        ("RouteStake", all(json!({ "staked": num(), "counts": yes(), "earned": num(), "last_check": int(), "lapse": int(), "checked": list(s()), "cooling": num(), "cool_until": int() }))),
-        ("Checked", all(json!({ "route": s(), "entry": s(), "claim": s_null(), "stake": r("RouteStake") }))),
-        ("ProofListing", all(json!({ "routeId": s(), "site": s(), "contentId": s(), "agentId": s(), "version": int(), "supersedes": s(), "terms": s() }))),
-        ("ProofListings", all(json!({ "a": r("ProofListing"), "sig_a": s(), "b": r("ProofListing"), "sig_b": s() }))),
-        ("FraudCommitted", all(json!({ "tx": s(), "pair": s() }))),
-        ("Backed", all(json!({ "route": s(), "entries": list(s()), "staked": num(), "counts": yes(), "lapse": int(), "cooling": num(), "by_use": yes() }))),
-        ("Backing", all(json!({ "budget": num(), "risk": s(), "routes": list(r("Backed")) }))),
-        ("CandidateEntry", all(json!({ "entry": s(), "contributor": s(), "fee": num() }))),
-        ("Candidate", all(json!({ "route": s(), "entries": list(r("CandidateEntry")), "counted": num(), "inflow": num(), "net_per_unb": num(),
-            "check_price": num(), "staked": num(), "picked": yes() }))),
-        ("Candidates", all(json!({ "budget": num(), "stake": num(), "check_budget": num(), "check_spent": num(), "risk": s(), "routes": list(r("Candidate")) }))),
-        ("Verified", all(json!({ "route": s(), "entry": s(), "staked": num(), "stake_tx": s_null(), "check": {}, "note": s() }))),
-        ("VoteCommitted", all(json!({ "tx": s(), "salt": s() }))),
-        ("LeftNetwork", all(json!({ "tx": s(), "back_at": int() }))),
+        ("RouteChain", all(json!({ "id": s(), "listed": yes(), "live": yes(), "fee": num(), "held": yes(), "coin": s_null(), "staked": num(), "held_coins": num(), "rank": num() }))),
+        // Route coins (`chain::coins`).
+        ("CoinDone", all(json!({ "tx": s(), "coin": s(), "entry": s(), "amount": num_null() }))),
+        ("CoinLot", all(json!({ "delay": int(), "earning": num(), "pending": num(), "unstaking": num(), "ready_at": int() }))),
         (
-            "DomainProof",
-            all(json!({ "domain": s(), "wallet": s(), "url": s(), "file": s(), "served": s_null(), "unreachable": s_null(), "deposit_usdc": num(),
-                "request": int_null(), "tx": s_null(), "next": s() })),
+            "Holding",
+            all(json!({ "coin": s(), "entry": s(), "state": one_of(&["trading", "not launched"]), "held": num(), "lots": list(r("CoinLot")),
+                "owed_usdc": num(), "parked_usdc": num(), "checked": yes(), "latest_passed": yes(), "price": num(), "value_unb": num(), "value_usd": num_null() })),
         ),
-        (
-            "DomainRound",
-            all(json!({ "id": int(), "recheck": yes(), "state": one_of(&["waiting", "drawn", "done", "none"]), "witnesses": list(s()), "committed": int(),
-                "revealed": int(), "named": int(), "commit_end": int(), "reveal_end": int() })),
-        ),
+        ("Holdings", all(json!({ "wallet": s(), "coins": list(r("Holding")), "owed_as_contributor_usdc": num(), "fetch_delay": int(), "unb_usd": num_null() }))),
         (
             "DomainStatus",
-            all(json!({ "domain": s(), "wallet": s_null(), "proven_by": one_of(&["dnssec", "http", "none"]), "release_at": int_null(), "escrow_usdc": num(),
-                "backlog_usdc": num(), "checking": yes(), "seasoned": yes(), "round": or_null(r("DomainRound")) })),
+            all(json!({ "domain": s(), "wallet": s_null(), "release_at": int_null(), "escrow_usdc": num(), "note": s_null() })),
         ),
         (
             "OwnerCallResult",
@@ -349,11 +347,11 @@ pub fn types() -> Map<String, Value> {
                 &["index", "name", "address", "cap_usdc", "cap_unb", "expires", "created", "revoked", "tx"],
             ),
         ),
-        ("NewAgent", all(json!({ "agent": r("Agent"), "setup": s() }))),
+        ("NewAgent", all(json!({ "agent": r("Agent"), "setup": s(), "token": s() }))),
         ("AgentSpend", all(json!({ "index": int(), "spent": num(), "cap": num() }))),
         (
             "VaultLogin",
-            all(json!({ "site": s(), "account": s(), "kind": one_of(&["derived", "stored"]), "counter": int(), "created": int(), "code": yes() })),
+            all(json!({ "site": s(), "account": s(), "kind": one_of(&["derived", "stored"]), "counter": int(), "created": int(), "code": yes(), "derivation": int() })),
         ),
         ("VaultImport", all(json!({ "added": int(), "codes": int(), "known": int(), "skipped": list(all(json!({ "why": s(), "count": int() }))) }))),
         ("BrowserFound", all(json!({ "name": s(), "path": s(), "downloaded": yes() }))),
@@ -366,13 +364,10 @@ pub fn types() -> Map<String, Value> {
         ),
         ("Restored", all(json!({ "address": s(), "previous": s_null() }))),
         ("KeyBackup", all(json!({ "address": s(), "backup": s() }))),
-        (
-            "EarningsLine",
-            all(json!({ "earned": num(), "vesting": num(), "withdrawable": num(), "withdrawn": num(), "to_bond": num(), "uncollected": num(), "held": num() })),
-        ),
+        ("EarningsLine", all(json!({ "earned": num(), "claimed": num(), "to_claim": num() }))),
         (
             "Earnings",
-            all(json!({ "routes": r("EarningsLine"), "serving": r("EarningsLine"), "verifying": r("EarningsLine"), "vesting": num(), "withdrawable": num() })),
+            all(json!({ "staking": r("EarningsLine"), "contributor": r("EarningsLine"), "routes_paid": num(), "to_claim": num() })),
         ),
         (
             "WalletGrant",
@@ -397,7 +392,6 @@ pub fn types() -> Map<String, Value> {
             })),
         ),
         ("ListingSigned", all(json!({ "id": s(), "spread": yes() }))),
-        ("Earning", all(json!({ "budget_unb": num(), "risk": s() }))),
         (
             "Passkey",
             all(json!({ "id": s(), "site": s(), "account": s(), "created": int(), "used": int_null(), "how": one_of(&["auto", "manual"]) })),
@@ -407,40 +401,40 @@ pub fn types() -> Map<String, Value> {
         (
             "UpdateStatus",
             all(json!({ "running": s(), "enabled": yes(), "latest": s_null(), "min_version": s_null(), "outdated": yes(), "checking": yes(),
-                "ready": s_null(), "error": s_null(), "channel": s_null(), "halted": s_null() })),
+                "ready": s_null(), "error": s_null(), "channel": s_null(), "halted": s_null(), "update_root_warning": s_null() })),
         ),
         (
             "Deployment",
-            all(json!({ "usdc": s(), "usdc_decimals": int(), "unb": s(), "pool": s(), "settlement": s(), "dnssec": s(), "domains": s(), "escrow_wait": int(), "bounties": or_null(s()), "chain_id": int(),
+            all(json!({ "usdc": s(), "usdc_decimals": int(), "unb": s(), "pool": s(), "settlement": s(), "dnssec": s(), "domains": s(), "escrow_wait": int(), "coins": r("Coins"), "chain_id": int(),
                 "block": int(), "code": s() })),
         ),
-        ("ChainStatus", all(json!({ "up": yes(), "error": s_null(), "rpc": s(), "network": s(), "deployment": or_null(r("Deployment")), "settlement_missing": yes(), "payments": s() }))),
+        (
+            "Coins",
+            all(json!({ "route_coins": s(), "route_coin_implementation": s(), "coin_stakes": s(), "coin_fetch": s(), "coin_bounties": s() })),
+        ),
+        ("ChainStatus", all(json!({ "up": yes(), "error": s_null(), "rpc": s(), "network": s(), "deployment": or_null(r("Deployment")), "settlement_missing": yes(), "payments": s(), "second_rpc": s(), "held_back": s_null() }))),
         (
             "Wallet",
             all(json!({ "address": s(), "chain_id": int(), "block": int(), "epoch": int(), "epoch_ends_in": int(), "usdc": s(), "unb": s(),
                 "settlement": s(), "held": num(), "unb_held": num(), "deposit": num(), "pending_withdrawal": num(),
-                "withdraw_epoch": int(), "bond": num(), "bond_cooling": num(), "bond_free": num(), "bond_left": yes(),
-                "marked_until": int(), "marks": int(),
-                // Each day as [day, USDC earned].
-                "earned": all(json!({ "entries": num(), "holding": num(), "pool": num(), "lines": int(), "by_day": list(list(num())) })),
-                "vesting": num(), "vested": num(), "fee": num(), "pricing": r("Pricing"), "split": r("Split") })),
+                "withdraw_epoch": int(),
+                // Each day as [day, USDC its entries' lines sent to their coins].
+                "earned": all(json!({ "entries": num(), "staking": num(), "lines": int(), "by_day": list(list(num())) })),
+                "to_claim": num(), "fee": num(), "pricing": r("Pricing"), "split": r("Split") })),
         ),
         ("Split", all(json!({ "contributor": int(), "site": int(), "platform": int(), "serving": int(), "burn": int() }))),
         ("Pricing", all(json!({ "auto": yes(), "floor": num(), "ceiling": num(), "epoch": int(), "block": int(), "lines": int() }))),
         (
-            "BountyReport",
-            all(json!({ "id": int(), "entry": s(), "builder": s(), "at": int(), "respond_by": int(),
-                "status": one_of(&["live", "declined", "void", "answered", "released"]), "late": yes() })),
-        ),
-        (
             "BountyView",
-            all(json!({ "id": int(), "intent": s(), "intent_id": s(), "poster": s(), "mine": yes(), "state": one_of(&["none", "open", "released", "withdrawn", "burned"]),
-                "amount": num(), "open_on_intent": num(), "since": int(), "epoch": int(),
-                "withdraw": one_of(&["none", "waiting", "blocked", "ready", "closed"]), "exit_at": int(), "unanswered": int(),
-                "silence_deadline": int_null(), "burnable": yes(), "reports": list(r("BountyReport")), "entry": s_null(), "route": s_null(), "builder": s_null() })),
+            obj(
+                json!({ "id": int(), "poster": s(), "mine": yes(), "site": s(), "site_name": s(), "amount": num(), "limit_price": num(),
+                    "posted_at": int(), "deadline": int(), "confirmed": yes(), "settled": yes(), "reserved": num(), "use_usdc": num(), "refundable": num(),
+                    "state": one_of(&["open", "to settle", "confirmed", "settled"]) }),
+                &["id", "poster", "mine", "site", "amount", "posted_at", "deadline", "confirmed", "settled", "reserved", "use_usdc", "refundable", "state"],
+            ),
         ),
         ("BountyAuto", all(json!({ "on": yes() }))),
-        ("BountyDone", all(json!({ "id": int(), "did": one_of(&["posted", "reported", "named", "declined", "withdraw_requested", "withdrawn"]), "txs": list(s()), "note": s() }))),
+        ("BountyDone", all(json!({ "tx": s(), "id": int() }))),
         ("BoardRow", all(json!({ "contributor": s(), "entries": int(), "lines": int(), "earned": num(), "sites": int() }))),
         (
             "EntryStanding",
@@ -504,15 +498,15 @@ pub fn settings(taking: bool) -> Value {
         "share_previewed": yes,
         "share_preview_told": { "type": ["integer", "null"] },
         "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
-        "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes, "fetch_browser": yes, "headless_only": yes,
+        "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "serve_kept": yes, "auto_update": yes, "fetch_browser": yes, "headless_only": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
-        "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "auto_stake_unb": num, "check_budget_usdc": num,
-        "gas_reserve_usdc": num, "claim_gas_share": num, "witness": yes, "bounty_auto": yes, "keep_card_codes": yes
+        "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "coin_dev_buy_bps": { "type": "integer" }, "coin_complete_others": yes,
+        "gas_reserve_usdc": num, "max_gas_price_gwei": num, "gas_budget_usdc_per_day": num, "check_rpc": { "type": ["string", "null"] }, "claim_gas_share": num, "bounty_auto": yes, "keep_card_codes": yes, "accept_bearer": yes
     });
     if taking {
         return open(props, &["map_while_browsing", "hold_routes", "signed_in_calls", "paused", "api_port", "storage_gb", "excluded"]);
     }
-    let required: Vec<String> = props.as_object().unwrap().keys().filter(|k| *k != "list_per_day").cloned().collect();
+    let required: Vec<String> = props.as_object().unwrap().keys().filter(|k| *k != "list_per_day" && *k != "check_rpc").cloned().collect();
     let required: Vec<&str> = required.iter().map(String::as_str).collect();
     obj(props, &required)
 }

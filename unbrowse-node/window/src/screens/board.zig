@@ -68,7 +68,7 @@ pub fn view(a: *App, c: *ui.Context) void {
             look.figure(c, c.print("${s}", .{fmt.usdcd(fa, r.earned, 3)}), false);
         }
     }
-    look.small(c, "Past amounts only, never a projection. Ranking counts paid fetches that passed; security holds and holdings never enter it.");
+    look.small(c, "Past amounts only, never a projection. Ranking counts paid fetches that passed; coin stakes and holdings never enter it.");
     entries(a, c);
 }
 

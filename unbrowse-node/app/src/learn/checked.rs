@@ -231,11 +231,12 @@ mod tests {
             let root = format!("https://{host}/search?q={word}");
             let mut exchanges = vec![walked("GET", &root, &[], "<html><body>a shop</body></html>", true)];
             exchanges.extend(calls(word));
-            Trace { exchanges, inputs: super::super::walk_inputs(&root, &[]) }
+            let inputs = super::super::walk_inputs(&root, &[], &exchanges);
+            Trace { exchanges, inputs }
         };
         let (first, second) = (walk("lamp"), walk("sofa"));
         let at = first.exchanges.len() - 1;
-        let mut route = super::super::route_of_by(&first, at, "search the shop", &format!("https://{host}/search?q=lamp"), true, &[], &[(second, Vec::new())], true).unwrap();
+        let mut route = super::super::route_of_by(&first, at, "search the shop", &format!("https://{host}/search?q=lamp"), true, &[], &[(second, Vec::new())], None, true).unwrap();
         // The second look's trial said the route answers its second word back.
         route.heard.said_back = Some("sofa".into());
         (route, first)
@@ -297,6 +298,7 @@ mod tests {
     /// four tests and shrinking are held to. Shrinking then runs, and leaves out the header the site does not read.
     #[test]
     fn the_check_finds_a_second_word_the_page_offers_when_the_trial_heard_none() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         store::scratch_home("checked-finds-a-word");
         let (mut route, first) = learned_from("offers.shop.example", &|word| vec![walked("GET", &format!("https://offers.shop.example/api/search?q={word}"), &[("x-client", "web")], &offering(word), false)]);
         route.heard.said_back = None;
@@ -316,6 +318,7 @@ mod tests {
     /// words tried; nothing is shrunk.
     #[test]
     fn the_check_names_the_words_it_tried_when_none_is_said_back() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         store::scratch_home("checked-names-words");
         let (mut route, first) = learned_from("deaf.shop.example", &|word| vec![walked("GET", &format!("https://deaf.shop.example/api/search?q={word}"), &[], &offering(word), false)]);
         route.heard.said_back = None;
@@ -333,6 +336,7 @@ mod tests {
     /// out without it: the site answers the walk's word and a second word as themselves with it gone.
     #[test]
     fn a_learned_route_whose_token_step_nothing_reads_comes_out_without_it() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         store::scratch_home("checked-token-step");
         // The token differs on each walk, and each walk's search sends its own: the search reads it from the token step.
         let token = |word: &str| if word == "lamp" { "tok_9f8e7d6c5b4a3210" } else { "tok_1a2b3c4d5e6f7a8b" };
@@ -361,6 +365,7 @@ mod tests {
     /// as the classifier reads it, and comes from the jar.)
     #[test]
     fn a_part_the_site_refuses_without_is_kept() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         store::scratch_home("checked-kept");
         let route = learned("kept.shop.example", &|word| vec![walked("GET", &format!("https://kept.shop.example/api/search?q={word}"), &[("x-app", "web")], &records(word), false)]);
         let mut site = Shop { needs: |built: &unbrowse_learn::route::Built| header(built, "x-app").as_deref() == Some("web"), asked: Vec::new() };
@@ -374,6 +379,7 @@ mod tests {
     /// A site that says it has few asks left is asked nothing: the check is not made.
     #[test]
     fn a_site_that_says_it_has_few_asks_left_is_asked_nothing() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         store::scratch_home("checked-few-asks");
         let route = learned("few.shop.example", &|word| vec![walked("GET", &format!("https://few.shop.example/api/search?q={word}"), &[], &records(word), false)]);
         let mut said = walked("GET", "https://few.shop.example/api/search", &[], "{}", false);

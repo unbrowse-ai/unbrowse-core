@@ -430,6 +430,19 @@ pub fn left_standing(standing: &[Expr], walked: &str) -> Option<Left> {
     Some(Left { readings: standing.to_vec(), separates: (name.to_string(), separates), by_proposer: false })
 }
 
+/// Whether the sightings so far cannot tell how `name`'s value is written where a call sends it: given what each
+/// sighting was asked and sent at one place (`seen`, the first walk's first), more than one reading rebuilds every
+/// sighting and they part on another value of the kind ([`left_standing`]). The value they part on, where they do: a
+/// next sighting asked one like it settles which. None where one reading stands or none does, or they agree on every
+/// value tried. Read from the sightings alone, as the learn's search reads them, for whoever holds two walks' calls
+/// after the route was kept (a confirming browse), when the readings the search left are no longer in hand.
+pub fn writings_left(name: &str, seen: &[(&str, &str)]) -> Option<String> {
+    let (walked, sent) = *seen.first()?;
+    let moved = seen.iter().any(|(asked, _)| *asked != walked);
+    let standing: Vec<Expr> = candidates(name, walked, sent, moved).into_iter().filter(|c| seen.iter().all(|(asked, sent)| sends(c, name, asked).as_deref() == Some(*sent))).collect();
+    left_standing(&standing, walked).map(|left| left.separates.1)
+}
+
 /// Whether a call sends `value`, an asked date, time or number, in a written form of the site's: a place of the call
 /// holds it in a form the walk reads (a date within a longer text, a number only as the place's whole value, since a
 /// short number inside a text is any number). What a call's pick counts as sending the asked value, as it counts
@@ -539,6 +552,18 @@ mod tests {
         let one: Vec<Expr> = candidates("date", "2026-03-14", "14/03/2026", false).into_iter().filter(|c| sends(c, "date", "2026-11-05").as_deref() == Some("05/11/2026")).collect();
         assert_eq!(one.len(), 1);
         assert_eq!(left_standing(&one, "2026-03-14"), None);
+    }
+
+    /// Two walks each on a day of twelve or less, written day first, are rebuilt as well by a reading that takes the
+    /// day for the month and writes them the other way round: they cannot tell the two apart, and a day above twelve
+    /// does. A walk on a day above twelve leaves one reading, and a value written as asked leaves none.
+    #[test]
+    fn two_walks_on_days_a_month_could_be_leave_both_writings() {
+        let left = writings_left("date", &[("2026-03-04", "04/03/2026"), ("2026-11-07", "07/11/2026")]).expect("two writings fit both walks");
+        assert!(left.ends_with("-25"), "a day above twelve parts them: {left}");
+        assert_eq!(writings_left("date", &[("2026-03-04", "04/03/2026"), ("2026-06-21", "21/06/2026")]), None, "the twenty-first is no month");
+        assert_eq!(writings_left("date", &[("2026-03-04", "2026-03-04"), ("2026-11-07", "2026-11-07")]), None, "sent as asked");
+        assert_eq!(writings_left("q", &[("kettle", "kettle"), ("lamp", "lamp")]), None);
     }
 
     #[test]

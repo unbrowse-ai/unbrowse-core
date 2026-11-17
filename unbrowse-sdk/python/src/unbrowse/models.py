@@ -257,8 +257,8 @@ class CallResult:
     fields: Optional[AnswerFields] = None
     """Which of the answer's fields ``data`` holds, and the rest by path; None from a node from before fields."""
     bounties: Optional[Dict[str, Any]] = None
-    """What the node asks about bounties beside a passed call (spec §88): ``judge``, ``release`` and ``owed``, with
-    ``next``; answer with ``answer_bounty``. None when it asks nothing."""
+    """What the node asks about your owner's bounties beside a passed call (spec ch. 8): ``confirm``, the entries you
+    called that may do one, with ``next``; answer each with ``answer_bounty``. None when it asks nothing."""
 
     @property
     def paid_unb(self) -> Optional[float]:

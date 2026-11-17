@@ -73,7 +73,42 @@ pub fn allowed(robots: &str, user_agent: &str, url: &Url) -> bool {
     let Some(best_agent) = groups.iter().filter_map(&specificity).max() else {
         return true;
     };
+    verdict(
+        groups
+            .iter()
+            .filter(|group| specificity(group) == Some(best_agent)),
+        url,
+    )
+    .unwrap_or(false)
+}
 
+/// Whether a group naming `token` exactly (case-insensitively, as RFC 9309 matches a product token) disallows `url`.
+///
+/// Only such a group counts: a `*` group or one naming another agent never does, and neither does a name that only
+/// contains the token. Groups naming it are merged, and their rules are judged as in [`allowed`] (longest match wins,
+/// Allow wins ties). Unlike [`allowed`], every limit fails open: a document too large, a line too long, too many rules
+/// or a pattern that can't be compiled says nothing, so nothing is disallowed. A site opts out by saying so.
+pub fn disallowed_by_name(robots: &str, token: &str, url: &Url) -> bool {
+    let query_len = url.query().map_or(0, |query| query.len().saturating_add(1));
+    if robots.len() > MAX_ROBOTS_BYTES || url.path().len().saturating_add(query_len) > MAX_TARGET_BYTES {
+        return false;
+    }
+    let Some(groups) = parse(robots) else {
+        return false;
+    };
+    let named: Vec<&Group<'_>> = groups
+        .iter()
+        .filter(|group| group.agents.iter().any(|agent| agent.eq_ignore_ascii_case(token)))
+        .collect();
+    if named.is_empty() {
+        return false;
+    }
+    verdict(named.into_iter(), url) == Some(false)
+}
+
+/// The winning rule's verdict for `url` among `groups` (true for allow), or allow when none matches; `None` when a
+/// pattern can't be compiled within the regex limits.
+fn verdict<'a, 'b: 'a>(groups: impl Iterator<Item = &'a Group<'b>>, url: &Url) -> Option<bool> {
     let mut target = url.path().to_owned();
     if let Some(query) = url.query() {
         target.push('?');
@@ -81,10 +116,7 @@ pub fn allowed(robots: &str, user_agent: &str, url: &Url) -> bool {
     }
     let target = normalize_percent(&target);
     let mut winner: Option<(usize, bool)> = None;
-    for group in groups
-        .iter()
-        .filter(|group| specificity(group) == Some(best_agent))
-    {
+    for group in groups {
         for rule in &group.rules {
             if rule.pattern.is_empty() {
                 continue;
@@ -112,7 +144,7 @@ pub fn allowed(robots: &str, user_agent: &str, url: &Url) -> bool {
                 .dfa_size_limit(64 * 1024)
                 .build()
             else {
-                return false;
+                return None;
             };
             if regex.is_match(target.as_bytes()) {
                 match winner {
@@ -128,7 +160,7 @@ pub fn allowed(robots: &str, user_agent: &str, url: &Url) -> bool {
             }
         }
     }
-    winner.is_none_or(|(_, allow)| allow)
+    Some(winner.is_none_or(|(_, allow)| allow))
 }
 
 fn parse(robots: &str) -> Option<Vec<Group<'_>>> {
@@ -321,6 +353,46 @@ mod tests {
         assert!(!permits(robots, "/%70rivate/%7Euser"));
         assert!(!permits(robots, "/encoded%2Fslash"));
         assert!(permits(robots, "/encoded/slash"));
+    }
+
+    fn named(robots: &str, path: &str) -> bool {
+        disallowed_by_name(robots, "Unbrowse", &Url::parse(&format!("https://example.test{path}")).unwrap())
+    }
+
+    /// Only a group naming the product token opts a path out: `*` never does, nor another agent, nor a name that
+    /// merely contains the token.
+    #[test]
+    fn only_a_group_naming_the_token_disallows() {
+        assert!(named("User-agent: Unbrowse\nDisallow: /api", "/api/items"));
+        assert!(named("user-agent: UNBROWSE\ndisallow: /", "/anything"), "the token's case doesn't matter");
+        assert!(!named("User-agent: *\nDisallow: /", "/anything"), "a wildcard group never opts out");
+        assert!(!named("User-agent: Googlebot\nDisallow: /", "/anything"));
+        assert!(!named("User-agent: unbrowse-node\nDisallow: /", "/anything"), "another product's token");
+        assert!(!named("User-agent: Unbrowse\nDisallow: /api", "/search"), "another path");
+        assert!(!named("", "/anything"));
+        // A `*` group beside the named one adds nothing to it.
+        assert!(!named("User-agent: *\nDisallow: /\nUser-agent: Unbrowse\nDisallow: /private", "/public"));
+    }
+
+    /// Inside the named group the longest rule wins and Allow wins a tie (RFC 9309, 2.2.2); groups naming it merge.
+    #[test]
+    fn allow_overrides_inside_the_named_group() {
+        let robots = "User-agent: Unbrowse\nDisallow: /api\nAllow: /api/public\n\nUser-agent: Unbrowse\nDisallow: /api/public/secret";
+        assert!(named(robots, "/api/items"));
+        assert!(!named(robots, "/api/public/items"));
+        assert!(named(robots, "/api/public/secret/x"));
+        assert!(!named("User-agent: Unbrowse\nDisallow: /same\nAllow: /same", "/same"), "Allow wins a tie");
+    }
+
+    /// Where `allowed` fails closed, an opt-out fails open: a site's silence, or a file past the limits, is no opt-out.
+    #[test]
+    fn limits_never_opt_a_site_out() {
+        let deny = "User-agent: Unbrowse\nDisallow: /\n";
+        assert!(!named(&format!("{deny}{}", " ".repeat(MAX_ROBOTS_BYTES + 1)), "/"));
+        assert!(!named(&format!("{deny}{}", "#".repeat(MAX_LINE_BYTES + 1)), "/"));
+        let rules = "Disallow: /x\n".repeat(MAX_RULES + 1);
+        assert!(!named(&format!("{deny}{rules}"), "/x"));
+        assert!(named(deny, "/"), "the same rule within the limits");
     }
 
     #[test]

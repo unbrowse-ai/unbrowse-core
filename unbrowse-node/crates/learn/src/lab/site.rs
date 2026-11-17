@@ -197,6 +197,9 @@ mod tests {
                 main_frame: None,
             })
         }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
     }
 
     fn step(method: &str, writes: bool) -> (route::Step, route::Built) {

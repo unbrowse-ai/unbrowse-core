@@ -44,6 +44,18 @@ pub struct Row {
     /// of the A/B of the node's own asks): `saucepan` otherwise.
     #[serde(default)]
     pub third: Option<String>,
+    /// A value the site holds nothing for, asked between `called` and `third` (arm B): its confirming browse must not
+    /// agree, and must put nothing in the standing route's place, so the third value is answered by the route that
+    /// stood after `called` agreed.
+    #[serde(default)]
+    pub unknown: Option<String>,
+    /// The row is about the first ask alone, as a fresh node serves it: the route one walk of the page keeps must be a
+    /// call of the page's own site, with no second sighting to set it right.
+    #[serde(default)]
+    pub first: bool,
+    /// What a `first` row asks for: `search items` otherwise.
+    #[serde(default)]
+    pub goal: Option<String>,
 }
 
 impl Row {
@@ -96,6 +108,12 @@ fn new_id(db: &Db, prefix: &str) -> String {
     site.made += 1;
     let seed = format!("{prefix}{}{:?}", site.made, std::time::SystemTime::now());
     format!("{prefix}{}", &hex::encode(Sha256::digest(seed.as_bytes()))[..16])
+}
+
+/// Whether the site holds nothing for a value: its catalogue has nothing under a word that begins `qzx` (the rows'
+/// made-up word), whatever page asks.
+fn nothing_for(q: &str) -> bool {
+    q.to_lowercase().starts_with("qzx")
 }
 
 /// The records a search answers with. They say the value back, so an answer for another value is another answer.
@@ -265,6 +283,31 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
     let simple = |title: &str, script: &str| page(title, "", script).into_response();
     match id.as_str() {
         "plain" => simple("Search items", "fetch('/api/plain/search?q=' + enc(q)).then(json).then(show);"),
+        // A search the page asks its own API for, which tells the API the page's address for its logs: for a value the
+        // site holds nothing for, the API answers its envelope alone (the ask said back and its cache's bookkeeping,
+        // no results place at all). Asked first, on a fresh node.
+        "first-unknown-api" => simple("Search items", "fetch('/api/first-unknown-api/search?q=' + enc(q) + '&page_url=' + enc(location.href)).then(json).then(show);"),
+        "word-by-word" => simple("Search items", "fetch('/api/word-by-word/search?q=' + enc(q)).then(json).then(show);"),
+        "one-record" => simple("Item", "fetch('/api/one-record/search?q=' + enc(q)).then(json).then(show);"),
+        // A search page the server renders: results in its main part, a heading's word linking to the site's
+        // categories, sponsors after its footer. For a value the site holds nothing for, it says so under its
+        // headings and links only from that frame. Asked first, on a fresh node.
+        "first-unknown-page" => {
+            let q = asked.get("q").cloned().unwrap_or_default();
+            let found: String = if nothing_for(&q) {
+                format!("<div class=\"callout\"><p>There was nothing for '{q}'</p></div>")
+            } else {
+                records(&q).iter().map(|r| format!("<a class=\"card\" href=\"/item/{t}\"><h3>{t}</h3><p>{p} for the kitchen, from the shop's own range</p></a>", t = r["title"].as_str().unwrap_or_default(), p = r["price"])).collect()
+            };
+            let n = if nothing_for(&q) { 0 } else { 3 };
+            Html(format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>Search items</title></head><body><a href=\"#content\">Skip to main content</a><nav><a href=\"/\">Home</a> <a href=\"/about\">About this shop</a></nav>\
+                 <main id=\"content\"><div><h2>Filter by <a href=\"/categories\">category</a></h2><form><input type=\"checkbox\" id=\"c1\"><label for=\"c1\">Kettles</label><input type=\"checkbox\" id=\"c2\"><label for=\"c2\">Teapots</label></form></div>\
+                 <div><h2>Search results</h2><form action=\"\" method=\"get\"><p><strong>{n}</strong> items for \"{q}\"</p><input type=\"search\" name=\"q\" id=\"q\"><button>Search</button></form>{found}</div></main>\
+                 <footer><a href=\"/help\">Help</a> <a href=\"/returns\">Returns</a></footer><div class=\"sponsors\"><a href=\"http://localhost/sponsor-one\"><span>Sponsor One</span> <span>Gold sponsor</span></a> <a href=\"http://localhost/sponsor-two\"><span>Sponsor Two</span> <span>Silver sponsor</span></a></div><a href=\"/sitemap\">Site map</a><script>window.started = true;</script></body></html>"
+            ))
+            .into_response()
+        }
         // A token the page's own HTML carries, good for this visitor only.
         "html-token" => {
             let visitor = cookie(&headers, "v").unwrap_or_else(|| new_id(&db, "v_"));
@@ -336,6 +379,88 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
         .into_response(),
         // The results are in the page's own HTML, in its state, inside a list of one entry that wraps all of it, beside
         // a title and logging ids that say the search back. No call is made: the page is the route.
+        // A value the site holds nothing for is answered with its results page all the same: the results state with an
+        // empty list, beside the site's interface copy and its filters, the value named in the page's own words. The
+        // route that answers is the results state; the copy is the page's for any value.
+        "unknown-frame" => {
+            let q = asked.get("q").cloned().unwrap_or_default();
+            // Records that read as a site's do: long enough to be lines of their own once the value is struck out.
+            let found: Vec<Value> = if nothing_for(&q) {
+                Vec::new()
+            } else {
+                // Other things for another value, not the same names with the value swapped: a search for another
+                // word finds other records.
+                let kinds: [&str; 8] = match q.chars().next() {
+                    Some('t') => ["one bone china with gold rim", "two loose leaf infuser glass", "three cast iron tetsubin", "four stoneware for six cups", "five clay yixing small", "six double walled thermal", "seven floral porcelain set", "eight travel with strainer"],
+                    Some('s') => ["one nonstick with glass lid", "two copper core triple ply", "three milk pan with spout", "four stainless induction ready", "five enamelled cast iron", "six aluminium camping light", "seven ceramic coated green", "eight heavy base for sauces"],
+                    _ => ["one enamel stovetop model", "two brushed steel classic", "three glass electric with light", "four copper camping edition", "five matte black gooseneck", "six cast iron heritage", "seven travel folding silicone", "eight smart temperature control"],
+                };
+                kinds
+                    .iter()
+                    .map(|k| json!({ "title": format!("{q} {k}"), "price": 12, "seller": "The shop's own range of things for the kitchen" }))
+                    .collect()
+            };
+            let state = json!({ "search": { "query": q.clone(), "results": found.clone() },
+                "filters": [{ "name": "Free returns" }, { "name": "In stock" }, { "name": "On sale today" }],
+                "said": { "heading": format!("Results for {q}"), "crumb": format!("Home > Search > {q}"), "box": format!("You searched for {q}"), "share": format!("Share your search for {q}") } });
+            // The site's interface copy, which says the value back on several lines whatever was found: for a value it
+            // has nothing for, it is the page's largest blob, as the live page's was.
+            let copy = json!({ "copyTags": { "heading": format!("Results for {q}"), "searching": format!("Searching {q} across the shop"), "popular": format!("Popular with people searching {q}"), "sort": format!("{q}: sort by price or rating"),
+                "deals": "Deals for the weekend on things for the kitchen", "next": "Where are you going next with your kitchen?", "sign_in": "Sign in and save on your next order", "help": "Help with an order, a return or a delivery", "returns": "Returns are free for thirty days on every order" } });
+            // The page lists what its state holds, as a results page does, under a heading that names the value.
+            let listed: String = if nothing_for(&q) { "<li>Nothing matched your search.</li>".to_string() } else { found.iter().map(|r| format!("<li>{} {}</li>", r["title"].as_str().unwrap_or_default(), r["price"])).collect() };
+            Html(format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>Search items</title></head><body><nav><a href=\"/\">Home</a> <a href=\"/about\">About this shop</a></nav>\
+                 <h1>Results for {q}</h1><form action=\"\" method=\"get\"><input type=\"search\" name=\"q\" id=\"q\"><button>Search</button></form><ul id=\"results\">{listed}</ul>\
+                 <script id=\"page-state\" type=\"application/json\">{state}</script><script id=\"page-copy\" type=\"application/json\">{copy}</script><script>window.started = true;</script></body></html>"
+            ))
+            .into_response()
+        }
+        // A value the site holds nothing for is sent to its front page, with a marker of its own and none of the value;
+        // the front page loads its interface copy by a call of its own. Any other value is searched.
+        "unknown-elsewhere" => {
+            let q = asked.get("q").cloned().unwrap_or_default();
+            if nothing_for(&q) {
+                return (StatusCode::FOUND, [(header::LOCATION, "/p/unknown-home?label=gen1&error_unknown=q")]).into_response();
+            }
+            simple("Search items", "fetch('/api/unknown-elsewhere/search?q=' + enc(q)).then(json).then(show);")
+        }
+        // The page lists its records in its own document, and its script asks another host about the asked value:
+        // that host's answer is a record about the subject, naming the goal's words only in its keys (`items_url`,
+        // an address template). The page is the answer; the other host's call did not make what the page showed.
+        // The same, where the other host's record names the value back as a field of its own, as a record about a
+        // subject does.
+        "foreign-subject" | "foreign-named" => {
+            let q = asked.get("q").cloned().unwrap_or_default();
+            // Other things for another value, as a search finds: not the same names with the value swapped.
+            let kinds: [&str; 6] = match q.chars().next() {
+                Some('t') => ["bone china with gold rim", "loose leaf infuser glass", "cast iron tetsubin", "stoneware for six cups", "clay yixing small", "floral porcelain set"],
+                Some('s') => ["nonstick with glass lid", "copper core triple ply", "milk pan with spout", "stainless induction ready", "enamelled cast iron", "ceramic coated green"],
+                _ => ["enamel stovetop model", "brushed steel classic", "glass electric with light", "copper camping edition", "matte black gooseneck", "cast iron heritage"],
+            };
+            let said = ["one", "two", "three", "four", "five", "six"];
+            // A listing whose lines name the value (a search's), or, for `foreign-named`, lines that don't (a release
+            // history: a version and a day), with the value named around them, in the heading, the summary and how to
+            // get it.
+            let listed: String = if id == "foreign-named" {
+                (0..6).map(|n| format!("<li>version 3.{n}.0, released on day {} of the month</li>", 10 + n)).collect::<String>() + &format!("<p>Get {q} with the shop's own installer: install {q}</p>")
+            } else {
+                kinds.iter().zip(said).enumerate().map(|(n, (k, s))| format!("<li>{q} {s} {k} {}</li>", 10 + n)).collect()
+            };
+            Html(format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>Search items</title></head><body><nav><a href=\"/\">Home</a> <a href=\"/about\">About this shop</a></nav>\
+                 <h1>Items for {q}</h1><form action=\"\" method=\"get\"><input type=\"search\" name=\"q\" id=\"q\"><button>Search</button></form><ul id=\"results\">{listed}</ul>\
+                 <p><a href=\"http://localhost:{port}/code/{q}\">The code for {q}, elsewhere</a></p>{summary}\
+                 <script>fetch('http://localhost:' + location.port + '/api/{id}/about?name=' + encodeURIComponent({qj})).then(function (r) {{ return r.json(); }}).then(function (d) {{ window.about = d; }});</script></body></html>",
+                port = headers.get("host").and_then(|h| h.to_str().ok()).and_then(|h| h.rsplit(':').next()).unwrap_or_default(),
+                qj = serde_json::to_string(&q).unwrap_or_default(),
+                id = id,
+                // The subject's one line of summary, which the other host's record carries too.
+                summary = if id == "foreign-named" { "<p>Things for the kitchen, made to last a lifetime.</p><h2>Release history</h2>".to_string() } else { String::new() },
+            ))
+            .into_response()
+        }
+        "unknown-home" => page("Find your next thing", "", "fetch('/api/unknown-home/popular').then(json).then(function (c) { show({ results: c.popular }); });").into_response(),
         "wrapped-state" => {
             let q = asked.get("q").cloned().unwrap_or_default();
             let state = json!({ "clientData": [["Search:1", { "data": { "search": {
@@ -454,7 +579,37 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
     let q = get("q");
     let mut site = db.lock().expect("the site's state");
     match id.as_str() {
-        "plain" | "frame" | "worker" => Json(results(&id, &q)).into_response(),
+        "plain" | "frame" | "worker" | "unknown-elsewhere" => Json(results(&id, &q)).into_response(),
+        // As the live API answers: its account of the request (the caller's own user agent said back with a mark, a
+        // note in brackets for who asked), its cache's bookkeeping, and the records place, empty, beside counts of
+        // nothing and a note in brackets where the routing would be.
+        "first-unknown-api" if nothing_for(&q) => {
+            let agent = head(&headers, "user-agent").unwrap_or_default();
+            Json(json!({ "session_context": { "username": "(guest user)", "client_characterization": { "client_useragent": format!("{agent}:sua"), "client_ip": "203.0.113.7:sra" } },
+                "request": { "client_request_parameters": { "client_url": get("page_url"), "user_query": q } },
+                "caching": { "search": { "name": "PX-1x7o:XX-T:sr-Q:9ad9ba12+CS:some", "acceptable_names": ["PX-1x7o:XX-T:std-Q:9ad9ba12+CS:some"], "statsd_bucket": "search.cache.metadata.search_results", "utilization": { "hit": true } } },
+                "response": { "header": { "succeeded": true, "query_time": 328, "forensics": { "routing": { "index_addressed": "(cannot determine without hits)" } } }, "body": { "hits": { "total": 0, "returned": 0, "hits": [] } }, "hit_schema": [] } }))
+            .into_response()
+        }
+        "first-unknown-api" => Json(results(&id, &q)).into_response(),
+        // A search that reads its value word by word: its records say the value's last word, one of them the value
+        // whole, and nothing says the ask back.
+        // One record for the value asked, an object and no list of records: the value said back as its code, its
+        // owner, its shelf and its counts of its own, empty lists of its traits, and its handles keyed by name.
+        "one-record" => {
+            let id = hex::encode(Sha256::digest(q.as_bytes()));
+            Json(json!({ "code": q, "kind": 0, "owner": { "id": format!("4{}", &id[..17]), "handle": "harbour", "avatar": &id[..32], "flags": 0 },
+                "shelf": { "id": format!("5{}", &id[17..35]), "label": "Kilns", "level": 2, "traits": [] },
+                "counts": { "held": 4211, "seen": 389, "badges": [] }, "handles": { format!("{q} two"): 1 } }))
+            .into_response()
+        }
+        "word-by-word" => {
+            let word = q.split_whitespace().last().unwrap_or_default().to_string();
+            let kinds = ["kiln report", "glaze story", "market notes", "maker review", "studio diary", "fair guide", "price watch", "craft letter"];
+            let mut rows: Vec<Value> = kinds.iter().enumerate().map(|(n, k)| json!({ "title": format!("{word} {k} {n}"), "price": 10 + n })).collect();
+            rows.push(json!({ "title": format!("{q} two"), "price": 99 }));
+            Json(json!({ "row": id, "results": rows })).into_response()
+        }
         "lies" => Json(results(&id, "kettle")).into_response(),
         "html-token" => {
             let visitor = cookie(&headers, "v").unwrap_or_default();
@@ -572,6 +727,26 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
 /// What a row asks for before its search: a token, a pass, a session, a suggestion.
 async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Query(asked): Query<HashMap<String, String>>) -> Response {
     match (id.as_str(), what.as_str()) {
+        // The front page's own list: things popular on the site, the same whatever anyone asked.
+        ("foreign-subject", "about") => {
+            let name = asked.get("name").cloned().unwrap_or_default();
+            let at = "http://localhost/api/foreign-subject";
+            (
+                [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
+                Json(json!({ "id": 41, "full_name": format!("acme/{name}"), "items_url": format!("{at}/{name}/items{{/id}}"), "results_url": format!("{at}/{name}/results{{/id}}"), "search_url": format!("{at}/{name}/search{{?q}}"), "watchers_count": 5100, "default_branch": "main" })),
+            )
+                .into_response()
+        }
+        ("foreign-named", "about") => {
+            let name = asked.get("name").cloned().unwrap_or_default();
+            let at = "http://localhost/api/foreign-named";
+            (
+                [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
+                Json(json!({ "id": 41, "name": name, "full_name": format!("acme/{name}"), "description": "Things for the kitchen, made to last a lifetime.", "topics": ["kitchen", "home"], "releases_url": format!("{at}/{name}/releases{{/id}}"), "items_url": format!("{at}/{name}/items{{/id}}"), "watchers_count": 5100, "default_branch": "main" })),
+            )
+                .into_response()
+        }
+        ("unknown-home", "popular") => Json(json!({ "popular": [{ "title": "Kettles for every kitchen", "price": 20 }, { "title": "Teapots of every size", "price": 15 }, { "title": "Saucepans and their lids", "price": 30 }, { "title": "Mugs with a thick wall", "price": 8 }] })).into_response(),
         ("storage-token", "issue") => {
             let token = new_id(&db, "t_");
             db.lock().expect("the site's state").issued.insert(token.clone());
@@ -806,6 +981,8 @@ pub fn learn_then_call_costed(base: &str, row: &Row, first: &str, second: &str, 
 pub struct ArmB {
     /// What the confirming browse of the row's called value said of the route of one sighting.
     pub confirm: learn::confirm::Confirmed,
+    /// What the confirming browse of the row's unknown value said, where the row has one (`Row::unknown`).
+    pub unknown: Option<learn::confirm::Confirmed>,
     /// The first warm call, for the row's third value, of the route that stood after the confirming browse.
     pub third: Ran,
     /// The route that stood.
@@ -842,9 +1019,32 @@ pub fn learn_then_confirm_costed(base: &str, row: &Row, cost: &mut Cost) -> Resu
     let given = HashMap::from([(input.clone(), row.called().to_string())]);
     let confirmation = timed(&mut cost.ms_second, || learn::confirm::confirm_by_use(&walks, &page(row.called()), goal, "You", &route, &given, None));
     cost.walks = walked(&walks);
-    let confirmation = confirmation.map_err(|e| format!("the confirming browse learned nothing: {e}"))?;
+    // The site turned the called value away to another page: it has nothing for it, the route stands as it was, and
+    // the verdict is that the browse could not tell (`api::goal` answers the agent `how: elsewhere`).
+    let confirmation = match confirmation {
+        Err(learn::Unlearned::Elsewhere(why) | learn::Unlearned::Nothing(why)) => {
+            learn::confirm::Confirmation { verdict: learn::confirm::Confirmed::CannotTell { why }, standing: route.clone(), sent_beside: 0, answer: None }
+        }
+        other => other.map_err(|e| format!("the confirming browse learned nothing: {e}"))?,
+    };
     cost.harness_sent += confirmation.sent_beside;
-    let standing = confirmation.standing;
+    let mut standing = confirmation.standing;
+    let after_called = standing.id.clone();
+    // A value the site holds nothing for, asked of the route that stood: its own confirming browse (`Row::unknown`).
+    let unknown = match row.unknown.as_deref() {
+        None => None,
+        Some(u) => {
+            let name = standing.inputs.iter().find(|i| i.default.as_deref() == Some(row.called())).or_else(|| standing.inputs.iter().find(|i| i.name == input)).map(|i| i.name.clone()).unwrap_or_else(|| input.clone());
+            let asked = HashMap::from([(name, u.to_string())]);
+            let seen = match learn::confirm::confirm_by_use(&walks, &page(u), goal, "You", &standing, &asked, None) {
+                Err(learn::Unlearned::Elsewhere(why) | learn::Unlearned::Nothing(why)) => learn::confirm::Confirmation { verdict: learn::confirm::Confirmed::CannotTell { why }, standing: standing.clone(), sent_beside: 0, answer: None },
+                other => other.map_err(|e| format!("the confirming browse of {u}, a value the site holds nothing for, did not say the site has nothing for it: {e}"))?,
+            };
+            cost.harness_sent += seen.sent_beside;
+            standing = seen.standing;
+            Some(seen.verdict)
+        }
+    };
     // The route that stood was learned on the called value: its input for it, else the first route's by name.
     let third_input = standing.inputs.iter().find(|i| i.default.as_deref() == Some(row.called())).or_else(|| standing.inputs.iter().find(|i| i.name == input)).map(|i| i.name.clone());
     let third_input = third_input.ok_or_else(|| format!("the route that stood takes no input for the value: {:?}", standing.inputs.iter().map(|i| (&i.name, &i.default)).collect::<Vec<_>>()))?;
@@ -855,13 +1055,15 @@ pub fn learn_then_confirm_costed(base: &str, row: &Row, cost: &mut Cost) -> Resu
     let lines = run::made_log_in(&home);
     let after = lines.get(before..).unwrap_or_default();
     let line = after.last().filter(|l| l.route == standing.id).ok_or("the third value's call left no line in made.jsonl")?;
-    let ours = [route.id.as_str(), standing.id.as_str()];
-    // The harness made two calls: any line past two, or of another route, the node made on its own.
-    let own: Vec<String> = after.iter().enumerate().filter(|(n, l)| *n + 2 < after.len() || !ours.contains(&l.route.as_str())).map(|(_, l)| l.route.clone()).collect();
+    // The harness made two calls (three with an unknown value's browse): any line past those, or of a route neither
+    // learned nor standing, the node made on its own.
+    let made = 2 + usize::from(unknown.is_some());
+    let ours = [route.id.as_str(), after_called.as_str(), standing.id.as_str()];
+    let own: Vec<String> = after.iter().enumerate().filter(|(n, l)| *n + made < after.len() || !ours.contains(&l.route.as_str())).map(|(_, l)| l.route.clone()).collect();
     let walked = walks.0.lock().map(|w| w.len()).unwrap_or_default();
     let third = Ran { ok: called.ok, answer: called.data.unwrap_or(Value::Null), error: called.error, rung: line.rung.number(), browser: line.browser, steps: line.steps.iter().map(|r| r.number()).collect() };
     let route = store::load_route(&standing.id).unwrap_or(standing);
-    Ok(ArmB { confirm: confirmation.verdict, third, route, walks: walked, own })
+    Ok(ArmB { confirm: confirmation.verdict, unknown, third, route, walks: walked, own })
 }
 
 /// Runs one row in a scratch home of its own and says whether it passed, and why not.
@@ -878,6 +1080,34 @@ pub fn run_row(base: &str, row: &Row) -> Result<(), String> {
             Err(learn::Unlearned::Loading | learn::Unlearned::Hands(_)) => Ok(()),
             Err(other) => Err(format!("it was refused for another reason: {other}")),
             Ok((route, _)) => Err(format!("the node kept a route ({} {}) for a page only a person passes", route.method, route.path)),
+        };
+    }
+    if row.first {
+        let walks = learn::Walks::default();
+        let mut settings = store::load_settings();
+        settings.headless_only = true;
+        store::save_settings(&settings)?;
+        a_rows_browser();
+        let page = format!("{base}{}?q={}", row.page, row.walked());
+        let (route, _, _) = learn::learn_goal_walked(&walks, &page, row.goal.as_deref().unwrap_or("search items"), "You", &|_| {}, None).map_err(|e| format!("not learned: {e}"))?;
+        let own = url::Url::parse(&page).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of)).unwrap_or_default();
+        return if unbrowse_learn::identity::site_of(&route.site) == own { Ok(()) } else { Err(format!("the first ask kept {} {}{}, a call to another site, over the page's own", route.method, route.site, route.path)) };
+    }
+    if nothing_for(row.walked()) {
+        // A value the site holds nothing for, asked first on a fresh node: the learn keeps no route, and says the site
+        // has nothing for it.
+        let walks = learn::Walks::default();
+        let mut settings = store::load_settings();
+        settings.headless_only = true;
+        store::save_settings(&settings)?;
+        a_rows_browser();
+        let learned = learn::learn_goal_walked(&walks, &format!("{base}{}?q={}", row.page, row.walked()), "search items", "You", &|_| {}, None);
+        let kept = store::load_routes();
+        return match learned {
+            Err(learn::Unlearned::Nothing(_)) if kept.is_empty() => Ok(()),
+            Err(learn::Unlearned::Nothing(_)) => Err(format!("it said the site has nothing for the value, and kept {} route(s) all the same", kept.len())),
+            Err(other) => Err(format!("it kept no route, for another reason: {other}")),
+            Ok((route, _, _)) => Err(format!("the node kept a route ({} {}) from a walk that saw no record", route.method, route.path)),
         };
     }
     learn_then_call(base, row, row.walked(), row.called())?.passes(row, row.called())
@@ -1097,7 +1327,7 @@ mod tests {
     fn a_row_whose_page_lies_fails_the_matrix() {
         store::scratch_home("matrix-lies");
         let base = site();
-        let lies = Row { id: "lies".into(), family: "sources".into(), page: "/p/lies".into(), ceiling: 0, person: false, walked: None, called: None, third: None };
+        let lies = Row { id: "lies".into(), family: "sources".into(), page: "/p/lies".into(), ceiling: 0, person: false, walked: None, called: None, third: None, unknown: None, first: false, goal: None };
         let ran = learn_then_call(&base, &lies, WALKED, CALLED).unwrap_or_else(|e| panic!("the lying page is still learned and called: {e}"));
         assert!(ran.ok, "the lying page's call answers: {ran:?}");
         let verdict = ran.passes(&lies, CALLED);
@@ -1185,7 +1415,8 @@ mod one_row {
     fn the_matrix_through_the_learner_the_switch_names() {
         let Some(table) = std::env::var_os("MATRIX_TABLE") else { return };
         // `MATRIX_ARM=b`: each row as arm B of the A/B of the node's own asks runs it (`arm_b_line`).
-        let arm_b = std::env::var("MATRIX_ARM").is_ok_and(|a| a.trim().eq_ignore_ascii_case("b"));
+        // Arm B is the node's default (15 November); `MATRIX_ARM=a` with `UNBROWSE_ARM_A=1` runs the old node.
+        let arm_b = !std::env::var("MATRIX_ARM").is_ok_and(|a| a.trim().eq_ignore_ascii_case("a")) && learn::own_asks::confirms_by_use();
         let second_look = !arm_b && (learn::learns_by_example() || std::env::var_os("MATRIX_SECOND_LOOK").is_some());
         // Every request the node sends has a line in the sent log (`UNBROWSE_SENT_LOG`), which a process reads once:
         // one log for the run, beside the table unless one is named, and a row's are the lines it added.
@@ -1195,13 +1426,18 @@ mod one_row {
             std::env::set_var("UNBROWSE_SENT_LOG", &log);
             log
         });
+        // Each browser the run launches is said on the log as the node says it (`browser {"launched"…}`), so a row's
+        // launches are the lines after its `== row` line; the records are kept beside the table.
+        let _ = agent_browser_core::cdp::launched::keep_records_in(std::path::Path::new(&format!("{}.launches", table.to_string_lossy())));
         let base = site();
         let mut lines = Vec::new();
         for r in matrix().into_iter().filter(|r| std::env::var("MATRIX_ROWS").map_or(true, |only| only.split(',').any(|id| id == r.id))) {
             eprintln!("== row {} (by example {}, second look {second_look})", r.id, learn::learns_by_example());
             let sent_before = lines_in(&sent_log);
             let mut cost = Cost::default();
-            let mut line = if r.person {
+            // A row only a person passes, or one walked with a value the site holds nothing for, is judged by what
+            // the learn keeps (`run_row`): no route.
+            let mut line = if r.person || r.first || nothing_for(r.walked()) {
                 json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": match run_row(&base, &r) { Ok(()) => "pass".to_string(), Err(why) => format!("fail: {why}") } })
             } else if arm_b {
                 store::scratch_home(&format!("matrix-{}", r.id));
@@ -1294,18 +1530,32 @@ mod one_row {
             }
         };
         let third = ran.third.passes(r, r.third());
+        let walks = 2 + usize::from(r.unknown.is_some());
         let quiet = match (ran.walks, ran.own.is_empty()) {
-            (2, true) => Ok(()),
-            (2, false) => Err(format!("the node called the site on its own: {}", ran.own.join(", "))),
-            (n, _) => Err(format!("{n} walks were made, not the learn's and the confirming browse's two")),
+            (n, true) if n == walks => Ok(()),
+            (n, false) if n == walks => Err(format!("the node called the site on its own: {}", ran.own.join(", "))),
+            (n, _) => Err(format!("{n} walks were made, not the learn's and the confirming browses' {walks}")),
         };
+        // A value the site holds nothing for confirms nothing: a browse of it that agreed agreed on nothing.
+        if let (Some(u), Some(learn::confirm::Confirmed::Agreed)) = (r.unknown.as_deref(), &ran.unknown) {
+            line["verdict"] = json!(format!("fail: the confirming browse agreed on {u}, which the site holds nothing for"));
+            line["unknown"] = json!({ "value": u, "verdict": "agreed" });
+            line["third"] = json!(match ran.third.passes(r, r.third()) { Ok(()) => "pass".to_string(), Err(why) => format!("fail: {why}") });
+            return line;
+        }
         line["verdict"] = json!(match (&ran.confirm, &third, &quiet) {
             (learn::confirm::Confirmed::Agreed, Ok(()), Ok(())) => "pass".to_string(),
-            (learn::confirm::Confirmed::Agreed, Ok(()), Err(why)) => format!("fail: {why}"),
-            (learn::confirm::Confirmed::Agreed, Err(why), _) => format!("fail: the third value: {why}"),
+            // The walks could not tell two writings of the value apart: the route stands unconfirmed, and is not counted
+            // wrong. Its third value, where that parts the writings, still says whether the route answers.
+            (learn::confirm::Confirmed::CannotTell { why }, Ok(()), Ok(())) => format!("unconfirmed: {why}"),
+            (learn::confirm::Confirmed::Agreed | learn::confirm::Confirmed::CannotTell { .. }, Ok(()), Err(why)) => format!("fail: {why}"),
+            (learn::confirm::Confirmed::Agreed | learn::confirm::Confirmed::CannotTell { .. }, Err(why), _) => format!("fail: the third value: {why}"),
             (other, _, _) => format!("fail: the confirming browse {}", other.said()),
         });
         line["confirm"] = json!({ "verdict": ran.confirm.word(), "why": ran.confirm.why() });
+        if let (Some(u), Some(v)) = (r.unknown.as_deref(), &ran.unknown) {
+            line["unknown"] = json!({ "value": u, "verdict": v.word(), "why": v.why() });
+        }
         line["third"] = json!(match &third {
             Ok(()) => "pass".to_string(),
             Err(why) => format!("fail: {why}"),

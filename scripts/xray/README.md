@@ -37,6 +37,16 @@ refuse to write into one. No value of a route is printed: a value is described b
 is written `‹word›`. A value shaped like a key, an id or a number of six digits or more is shown by its shape
 (`‹18 chars, token-like›`). A cookie, a stored value or a secret slot is shown by its name.
 
+## The cost strip
+
+Beside the flags, each home of the group shows what it cost against its budgets (`docs/PERFORMANCE.md`): page loads
+(`eye … started` in the node's log), browsers launched (`browser {"launched":…}`), calls (`made.jsonl`) and the requests
+they sent (`sent.jsonl`, kept when the node runs with `UNBROWSE_SENT_LOG`; `SENT_LOG=1` for a scratch node), the largest
+and median reply an agent was sent (`reply {"tool":…,"bytes":…}`), and browsers a stopped node of the home left running
+(`browsers-launched/*.launch` whose launcher is gone). A field over its budget is red, and `state` carries the same as
+`cost` (with `over`: field, value, budget). Each route's line shows the median time of its recent calls. All are names,
+counts and sizes; the log's counts are over the whole log, which a scratch node appends to across restarts.
+
 ## What the live view shows
 
 Every route of a home at once. Each hole of each request sits on the bottom sheet, with a string running up to the

@@ -1,9 +1,10 @@
 #!/bin/sh
 # Connects Codex to the Unbrowse node without the plugin.
 #
-# - Adds the node's MCP server to $CODEX_HOME/config.toml (default ~/.codex/config.toml) as [mcp_servers.unbrowse].
+# - Adds the node's MCP server to $CODEX_HOME/config.toml (default ~/.codex/config.toml) as [mcp_servers.unbrowse]:
+#   `unbrowse mcp`, which signs each message with the token and never sends it (npm install -g unbrowse puts it on PATH).
 #   The file is only appended to. If it already names an unbrowse server, it is left alone.
-#   The token is never written: Codex reads it from UNBROWSE_AGENT_TOKEN.
+#   It names the agent (`--agent first`), never its token, which `unbrowse mcp` reads from the owner's grant.
 # - Copies the skills into ~/.agents/skills, where Codex reads a user's skills. A folder already there under a skill's
 #   name that isn't this copy is moved aside (to <name>.before-unbrowse-<time>), never deleted.
 #
@@ -76,7 +77,7 @@ inline_servers() {
   ' "$1"
 }
 
-block=$(sed "s|http://127.0.0.1:7788/mcp|$node/mcp|" "$here/mcp-server.toml")
+block=$(sed "s|\"http://127.0.0.1:7788\"|\"$node\"|" "$here/mcp-server.toml")
 
 mkdir -p "$codex_home"
 [ -f "$config" ] || : > "$config"
@@ -107,7 +108,7 @@ else
   fi
   # Written in place, so the file keeps its owner and mode.
   cat "$candidate" > "$config"
-  echo "config: added [mcp_servers.unbrowse] at $node/mcp to $config"
+  echo "config: added [mcp_servers.unbrowse] (unbrowse mcp, to the node at $node) to $config"
 fi
 
 # ---- the skills ----
@@ -135,13 +136,9 @@ for skill in "$here"/plugins/unbrowse/skills/*/; do
   echo "skill: $target"
 done
 
-if [ -z "${UNBROWSE_AGENT_TOKEN:-}" ]; then
-  cat << EOF
+cat << EOF
 
-UNBROWSE_AGENT_TOKEN isn't set here. Codex sends it to the node as the bearer token, so set it where Codex starts
-(your shell profile, for example). \`unbrowse agent token\` prints the token of the key the node made on its first run;
-\`unbrowse agent new codex\` makes a key of Codex's own and prints its setup once:
-
-  export UNBROWSE_AGENT_TOKEN=<token>
+Codex starts \`unbrowse mcp --agent first\`, which acts as the node's first agent key once you let it in: run
+\`unbrowse grant first\` once (the node asks you). For a key of Codex's own, run \`unbrowse agent new codex\`, put the
+number it shows in place of first in $config, and run \`unbrowse grant <number>\`.
 EOF
-fi

@@ -68,7 +68,7 @@ node's address and the agent's token:
 
 ```bash
 export UNBROWSE_NODE=http://127.0.0.1:7788
-export UNBROWSE_AGENT_TOKEN=<token>
+export UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
 ```
 
 ```ts
@@ -81,6 +81,16 @@ console.log(await node.whoami()); // { agent, address, node }
 `new UnbrowseNode({ token, baseUrl, timeoutMs, fetch })`: `token` defaults to `UNBROWSE_AGENT_TOKEN`; `baseUrl` to
 `UNBROWSE_NODE`, then `http://127.0.0.1:7788`; `timeoutMs` to 330 000 (`do` may walk a page, which can take a
 minute).
+
+The token never goes over the wire. Each request is signed with it: the request names the token by its key and carries
+an HMAC-SHA256 keyed by the token over the method, the host and port it is sent to, the path with its query, the body's SHA-256, the time and a fresh
+nonce, which the node takes once. The node signs its answer over the status, the body's SHA-256 and the nonce (and each
+event of the owner's stream with its place in it), and the client uses only an answer the node signed. A process that
+took the node's address, or relays it, gets the one request it relayed and nothing it can use again, and can't hand the
+client an answer of its own: an unsigned or wrongly signed answer is a `NodeConnectionError`. Before each request the
+client also asks what listens at `baseUrl` to prove it is the node the token is for (`GET /v1/node/proof`, with a fresh
+challenge and the token's key): a listener that took the port and can't reach the node gets nothing of what a request
+says. The proof alone doesn't keep the token safe (a relay passes it); the signing does.
 
 ## Say what you want
 
@@ -301,14 +311,15 @@ that calls no model API.
 
 ## MCP
 
-The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
-`unbrowse_call`. `mcpServer()` returns the config agent frameworks take:
+The node is also an MCP server with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and `unbrowse_call`.
+`mcpServer()` returns the config agent frameworks take: `unbrowse mcp` over stdio, which signs each message with the
+token, so the framework never sends the token over a transport of its own:
 
 ```ts
-node.mcpServer(); // { type: "http", url: "http://127.0.0.1:7788/mcp", headers: { Authorization: "Bearer …" } }
+await node.mcpServer(); // { type: "stdio", command: "unbrowse", args: ["mcp"], env: { UNBROWSE_NODE: "http://127.0.0.1:7788", UNBROWSE_AGENT_TOKEN: "…" } }
 ```
 
-It carries the token: keep it out of logs. For Claude Code, `unb connect` registers the node without the token ever
+It carries the token in the bridge's environment: keep it out of logs. For Claude Code, `unb connect` registers the node without the token ever
 passing through a terminal.
 
 ## The owner
@@ -324,7 +335,7 @@ import { ownerToken } from "unbrowse/local"; // Node.js only
 const owner = new UnbrowseOwner({ token: ownerToken }); // the function: each request reads the token
 
 const { agent, setup } = await owner.createAgent({ name: "claude", capUsdc: 5, days: 30 }); // spends up to 5 USDC an epoch
-// setup carries the agent's token and is shown once: hand it to the agent.
+// setup names the agent, never its token; the token comes on this answer alone (`token`): hand it to the agent, then let it go.
 await owner.setMaxFetch(0.1); // the most the node pays to fetch one route, in USDC; agents spend up to it on their own
 
 const events = owner.events();
@@ -346,9 +357,9 @@ Every command the node answers has its method, generated from the node's `agent-
 them (`wire.KeptRoute`, re-exported under the names below). `createAgent`, `vaultAdd`, `setPricing` and
 `passkeyEnrol` also take the object forms shown.
 
-Fees, deposits, caps and earnings are USDC; the bond is UNB. An agent key's cap is `cap_usdc` (`cap_unb` is the same
-amount under its deprecated old name), and an activity line's `unb` is still named from before fees were USDC (USDC on
-every line but a `bond` one, which is UNB).
+Fees, deposits, caps and earnings are USDC; route coins are bought, launched and bountied with UNB. An agent key's cap
+is `cap_usdc` (`cap_unb` is the same amount under its deprecated old name), and an activity line's `unb` is still named
+from before fees were USDC (it is USDC).
 
 | Area | Methods |
 |---|---|
@@ -359,10 +370,11 @@ every line but a `bond` one, which is UNB).
 | Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)`, `vaultImport(csv)`: a browser's or password manager's CSV export |
 | Passkeys | `passkeys()`, `passkeyNever(site, never?)`, `passkeyRemove(id)`, `passkeyEnrol(site, { cdp?, minutes? })`, `passkeyUse(site, cdp)` |
 | Money | `money()`: one balance in dollars (`balance`, `available_to_spend`, `needed_to_start`, each agent's `daily_limit` and `spent_today`, earnings, `add_funds_url`), every sum a decimal string of USDC; `addFunds()` opens the page that adds funds |
-| Chain and wallet | `chainStatus()`, `wallet()`; the agents' deposit, in USDC: `deposit(n)`, `requestWithdraw(n)`, `withdraw()`; earnings: `claimNow()`, `withdrawVested()`; the entry bond, in UNB, which is stake on routes (spec §85): `stakeRoute(id, n)`, `unstakeRoute(id, n)`, `unbond()`; `board()`, `entries({ site })` (every route on the chain with its live entries, the default first), `funding()` |
-| The network | `listRoute(id)`, `delistRoute(id)`, `shareStatus()`, `shareRoute(id, on)`, `delistAll()`, `holdRoute(id, on)`, `setPricing({ fee, auto, floor, ceiling })`: the node's one fee in USDC, `routesOnChain()` |
+| Chain and wallet | `chainStatus()`, `wallet()`; the agents' deposit, in USDC: `deposit(n)`, `requestWithdraw(n)`, `withdraw()`; earnings: `earnings()` (from staking route coins and as a contributor, paid whole: nothing vests), `collectEarnings()`, `claimNow()`; `board()`, `entries({ site })` (every route on the chain with its live entries, the default first), `funding()` |
+| Route coins | `coinHoldings()`: each coin the wallet holds, its staked lots and what they earned; `coinLaunch(entry, unb)`: the coin of an entry the wallet is credited with; `coinBuy(entry, unb)`, `coinSell(entry, coins)`; `coinStake(entry, coins, delay?)` (24 hours when left out), `coinUnstake(entry, delay, coins)`, `coinWithdraw(entry, delay)`; `coinClaim(entry)`; `coinFetchDelay(delay?)`, `coinDevBuy(bps?)`: read or set (the listing's first buy is a share of the wallet's UNB in basis points, 100 by default, 0 for none); `coinRank(entries)` |
+| The network | `listRoute(id)`, `delistRoute(id)`, `shareStatus()`, `shareRoute(id, on)`, `delistAll()`, `setPricing({ fee, auto, floor, ceiling })`: the node's one fee in USDC, `routesOnChain()`: each kept route's listing, coin, the owner's coins of it and its rank |
 | The owner's hands | `hands()`, `handsWatch(site)`, `handsInput(site, input)`, `handsGiveBack(site, done?)`, `handsStop()` |
-| Bounties (spec §80, §84) | `bountyPost(intent, amount)`: stakes UNB, a whole number of 1,000 (`BOUNTY_UNIT`; anything else throws `BadRequestError` before it is sent, `checkBountyAmount`), on a route that doesn't exist yet; `bountyReport(id, route)`: a route this node lists, reported against that stake; `bountyVerify(id, report)`: your word to release the stake on that report, so your next passed paid call to its route names it and the stake is released when that call is claimed; `bountyDecline(id, report?)`: declines the report named, or every live report in one batch; `bountyWithdraw(id)`: asks, then takes it back 30 epochs on; `bountyList(mine?)`, `bountyShow(id)`: amount, reports, `silence_deadline`, `withdraw`; `bountyAuto(on?)`: whether the node reports, releases and declines for you as its agent judges (spec §88), on by default |
+| Bounties (spec ch. 8) | `bountyPost(site, amount, limit?, days?)`: UNB for a site, with the most it pays a coin (`limit`; none buys at market), open for `days` (30 when left out); `bountyConfirm(id, entry)`: once your own paid call on an entry of the site passed and was claimed, launches or buys that entry's coin; after the deadline `bountySettle(id)`, `bountyRelease(id, entry)`: an entry's share by use, and `bountyRefund(id)`: what is yours; `bountyList(mine?)`, `bountyShow(id)`: site, amount, `limit_price`, `deadline`, `state`, `refundable`; `bountyAuto(on?)`: whether the node takes these steps for you, off by default. An agent asked about a bounty (`result.bounties`) answers with `answerBounty({ routeId, verdict, bounty, entry })` |
 | Devnet | `faucet(n)`, `advanceDay()` |
 | Anything | `command(name, args)`: any owner command by the node's name for it |
 | Live | `events({ onError? })`: one connection, back by itself after a restart (with `token: ownerToken`, or behind a proxy); `frame(walk?)`: a walk's latest picture as a JPEG `Blob` |
@@ -409,7 +421,7 @@ try {
 
 ## HTTP
 
-Each method is one request to the node's agent API, authenticated with `Authorization: Bearer <token>`. Request
+Each method is one request to the node's agent API, signed with the token (above). Request
 bodies use the API's snake case; results come back camel-cased.
 
 | Method | Route |
@@ -423,7 +435,7 @@ bodies use the API's snake case; results come back camel-cased.
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `judge({ routeId, verdict, url?, why?, what?, fields? })` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
 | `report({ kind, summary, expected, got, ... })` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
-| `mcpServer()` | `POST /mcp` |
+| `mcpServer()` | `GET /v1/node/proof`; the bridge it names then sends each message to `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
 ## Develop

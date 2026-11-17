@@ -14,9 +14,27 @@ pub fn user_home() -> PathBuf {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// The node's home: `UNBROWSE_HOME` when set, else `.unbrowse` in the user's home.
+/// The node's home: the reader [`read_home_with`] set when there is one, else [`default_home`]. Every crate asks here,
+/// so a test that gives its thread a scratch home has the engine and the learner open their profiles, jars and
+/// browsers there too, never in the owner's.
 pub fn home() -> PathBuf {
+    match HOME_READER.get() {
+        Some(read) => read(),
+        None => default_home(),
+    }
+}
+
+/// `UNBROWSE_HOME` when set, else `.unbrowse` in the user's home.
+pub fn default_home() -> PathBuf {
     std::env::var_os("UNBROWSE_HOME").map(PathBuf::from).unwrap_or_else(|| user_home().join(".unbrowse"))
+}
+
+static HOME_READER: std::sync::OnceLock<fn() -> PathBuf> = std::sync::OnceLock::new();
+
+/// Has [`home`] answer with `read` from now on, for the whole process (the first reader set stays). A test binary sets
+/// the one that knows each test's scratch home; a node never sets one.
+pub fn read_home_with(read: fn() -> PathBuf) {
+    let _ = HOME_READER.set(read);
 }
 
 /// Writes `bytes` at `path`, whole, readable by the owner alone; the folder is made private if it isn't there.
@@ -91,9 +109,39 @@ pub fn open(path: &Path, append: bool) -> std::io::Result<std::fs::File> {
     o.open(path)
 }
 
+/// The node's own scratch folder, for what it writes and reads back while it works (a walk's capture, a throwaway
+/// profile, a command's output): under the node's home, its owner's alone (0700), never the machine's shared temporary
+/// folder, where another local user could make a name first and have the node read their file or write through their
+/// link.
+pub fn scratch() -> std::io::Result<PathBuf> {
+    scratch_in(&home())
+}
+
+/// [`scratch`], under `home`.
+pub fn scratch_in(home: &Path) -> std::io::Result<PathBuf> {
+    let dir = home.join("tmp");
+    dir_at(&dir)?;
+    narrow(&dir)?;
+    Ok(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scratch folder sits in the node's home and is its owner's alone, a looser one narrowed.
+    #[test]
+    #[cfg(unix)]
+    fn the_scratch_folder_is_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = scratch("tmp");
+        std::fs::create_dir_all(home.join("tmp")).unwrap();
+        std::fs::set_permissions(home.join("tmp"), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let dir = scratch_in(&home).unwrap();
+        assert!(dir.starts_with(&home));
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(home);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("unbrowse-files-private-{name}-{}", std::process::id()));

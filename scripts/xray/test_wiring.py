@@ -342,3 +342,40 @@ class Live(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CostStripTests(unittest.TestCase):
+    """The cost strip: what a home cost, read from the node's own records (names, counts and sizes), against budgets."""
+
+    def test_a_home_over_its_budgets_is_flagged_on_each_field(self):
+        home = tempfile.mkdtemp(prefix='cost')
+        self.addCleanup(shutil.rmtree, home, True)
+        log = os.path.join(home, 'node.log')
+        with open(log, 'w') as f:
+            f.write('eye {"kind":"started","walk":"w1"}\n' + 'browser {"launched":1,"open":1}\n' * 3)
+            f.write('reply {"tool":"unbrowse_do","bytes":18029}\nreply {"tool":"unbrowse_do","bytes":900}\n')
+        os.makedirs(os.path.join(home, 'browsers-launched'))
+        gone = subprocess_dead_pid()
+        with open(os.path.join(home, 'browsers-launched', '1.launch'), 'w') as f:
+            json.dump({'owner': gone, 'browser': os.getpid(), 'profile': '/x'}, f)
+        made = {'r1': [{'ms': 200}, {'ms': 220}]}
+        sent = [{'site': 'shop.example'}] * 4
+        c = W.cost_of(home, W.cost_lines(log), made, sent)
+        self.assertEqual((c['walks'], c['launches'], c['calls'], c['sent'], c['browsers_left']), (1, 3, 2, 4, 1))
+        self.assertEqual(sorted(o['field'] for o in c['over']), ['browsers_left', 'launches_per_walk', 'reply_bytes_max', 'sent_per_call'])
+
+    def test_a_home_within_its_budgets_has_no_flag(self):
+        home = tempfile.mkdtemp(prefix='cost')
+        self.addCleanup(shutil.rmtree, home, True)
+        log = os.path.join(home, 'node.log')
+        with open(log, 'w') as f:
+            f.write('eye {"kind":"started","walk":"w1"}\nbrowser {"launched":1,"open":1}\nreply {"tool":"unbrowse_do","bytes":900}\n')
+        c = W.cost_of(home, W.cost_lines(log), {'r1': [{'ms': 40}]}, [{'site': 'shop.example'}])
+        self.assertEqual(c['over'], [])
+
+
+def subprocess_dead_pid():
+    import subprocess
+    p = subprocess.Popen(['true'])
+    p.wait()
+    return p.pid

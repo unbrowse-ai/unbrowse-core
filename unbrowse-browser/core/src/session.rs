@@ -39,6 +39,30 @@ pub struct MintedSession {
     /// samples the environment computes the values the browser did, not a generic shim's.
     #[serde(default)]
     pub fingerprint: Option<serde_json::Value>,
+    /// Cookie name -> what the browser knew of it beyond its value and domain: the path it goes to and whether a page's
+    /// script may read it. A cookie with no entry here is one whose path and script access weren't seen: a caller sends
+    /// it as a root-path cookie and never shows it to a page's script.
+    #[serde(default)]
+    pub facts: HashMap<String, CookieFacts>,
+    /// The walk's browser was asked what it holds and `cookies` is its answer: a cookie it doesn't name is one it doesn't
+    /// hold, so a caller takes out what its jar held under such a name, even when the browser holds nothing at all.
+    #[serde(default)]
+    pub judged: bool,
+    /// The browser's own answer when asked which cookies it holds (`Network.getAllCookies`), as it gave it: a caller
+    /// reads the session's cookies from this, one per name with each one's own reach and facts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_answer: Option<serde_json::Value>,
+}
+
+/// What a browser knows of a cookie beyond its value: the path it is sent to and whether it is HttpOnly (sent with
+/// requests, never shown to a page's script).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CookieFacts {
+    pub path: String,
+    pub http_only: bool,
+    /// When it runs out, in Unix seconds; None for a cookie that lives as long as its session.
+    #[serde(default)]
+    pub expires: Option<f64>,
 }
 
 impl MintedSession {
@@ -49,9 +73,20 @@ impl MintedSession {
 
     /// Merge another session's values over this one.
     pub fn absorb(&mut self, other: MintedSession) {
+        // Each cookie comes with its own line's reach and facts, or none: a value never keeps what an older value of the
+        // name had.
+        for name in other.cookies.keys() {
+            match other.domains.get(name) {
+                Some(d) => self.domains.insert(name.clone(), d.clone()),
+                None => self.domains.remove(name),
+            };
+            match other.facts.get(name) {
+                Some(f) => self.facts.insert(name.clone(), f.clone()),
+                None => self.facts.remove(name),
+            };
+        }
         self.cookies.extend(other.cookies);
         self.tokens.extend(other.tokens);
-        self.domains.extend(other.domains);
         self.local_storage.extend(other.local_storage);
         self.session_storage.extend(other.session_storage);
     }
@@ -183,6 +218,50 @@ mod tests {
         assert!(carries_what_was_asked("https://air.example/s?q=tiny%20house", &["tiny house".to_string()]));
     }
 
+    /// A nudge the page answers with nothing, in any of its contexts, ends the walk's browsing; one it answers with a
+    /// call, a script or a new document does not, nor does one whose answer is still arriving or just arrived. What the
+    /// page fetches to show (an image) is not the page reading on, and what the browser's own pages ask is not the page.
+    #[test]
+    fn a_nudge_the_page_does_nothing_with_ends_the_browsing() {
+        let sent = |id: &str, kind: &str, url: &str, doc: &str| serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": id, "type": kind, "documentURL": doc, "request": {"url": url}}});
+        let said = |method: &str, id: &str| serde_json::json!({"method": method, "params": {"requestId": id}});
+        const PAGE: &str = "https://shop.example/search/?q=router";
+        let (asked, t0, ms) = (asked_of(PAGE), tokio::time::Instant::now(), std::time::Duration::from_millis);
+        let mut open = Open::default();
+        open.note(&sent("list", "Fetch", "https://shop.example/api/search?q=router", PAGE), PAGE, &asked, t0);
+        open.note(&said("Network.loadingFinished", "list"), PAGE, &asked, t0 + ms(200));
+        let nudged = t0 + ms(1500);
+        assert!(open.did_nothing_since(nudged, nudged + ms(1500)), "the page was answered before the nudge and sent nothing after");
+        open.note(&sent("img", "Image", "https://img.example/a.jpg", PAGE), PAGE, &asked, nudged + ms(100));
+        open.note(&sent("bar", "XHR", "https://bar.example/rpc", "chrome://new-tab-page/"), PAGE, &asked, nudged + ms(100));
+        assert!(open.did_nothing_since(nudged, nudged + ms(1500)), "an image, and the browser's own page, are not the page reading on");
+        let mut worker = open.clone();
+        worker.note(&sent("w:more", "Fetch", "https://shop.example/api/search?q=router&page=2", PAGE), PAGE, &asked, nudged + ms(300));
+        assert!(!worker.did_nothing_since(nudged, nudged + ms(1500)), "a call after the nudge: the page read on");
+        worker.note(&said("Network.loadingFinished", "w:more"), PAGE, &asked, nudged + ms(1400));
+        assert!(!worker.did_nothing_since(nudged + ms(1500), nudged + ms(1600)), "just answered: the page is acting on it");
+        assert!(worker.did_nothing_since(nudged + ms(1500), nudged + ms(3000)), "the next nudge brought nothing");
+        let mut script = open.clone();
+        script.note(&sent("chunk", "Script", "https://shop.example/chunk.js", PAGE), PAGE, &asked, nudged + ms(100));
+        assert!(!script.did_nothing_since(nudged, nudged + ms(1500)), "a script still arriving");
+    }
+
+    /// What the browser's own pages ask for (its new-tab page's bar: a call and a script that never come back) never
+    /// holds the walk past its settle time; the same requests made by the walked page do.
+    #[test]
+    fn the_browsers_own_pages_never_hold_the_walk() {
+        let sent = |id: &str, kind: &str, url: &str, doc: &str| serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": id, "type": kind, "documentURL": doc, "request": {"url": url}}});
+        const PAGE: &str = "https://shop.example/search/?q=router";
+        let (asked, t0) = (asked_of(PAGE), tokio::time::Instant::now());
+        let past = std::time::Duration::from_secs(1);
+        let mut open = Open::default();
+        open.note(&sent("bar", "XHR", "https://bar.example/rpc/GetData", "chrome-untrusted://new-tab-page/one-google-bar"), PAGE, &asked, t0);
+        open.note(&sent("og", "Script", "https://static.example/og.js", "chrome://new-tab-page/"), PAGE, &asked, t0);
+        assert!(!open.holds(past, t0), "the browser's own page asked: the walk does not wait");
+        open.note(&sent("x", "XHR", "https://bar.example/rpc/GetData", PAGE), PAGE, &asked, t0);
+        assert!(open.holds(past, t0), "the walked page asked: it waits, as before");
+    }
+
     /// A request the page's code made is kept with the stack that made it: the frames at the send, innermost first,
     /// then the frames that scheduled it. Code with no address names no script, and a request the parser made has
     /// no stack at all.
@@ -289,13 +368,13 @@ mod tests {
     /// said.
     #[test]
     fn a_walk_starts_with_the_session_where_the_site_set_it() {
-        let host = SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None };
-        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()) };
+        let host = SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None, ..Default::default() };
+        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()), path: Some("/app".into()), http_only: Some(false) };
         assert_eq!(
             seed_params(&[host, site], "https://bank.site.example/overview.htm"),
             serde_json::json!({ "cookies": [
-                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/overview.htm", "path": "/" },
-                { "name": "pref", "value": "b2", "domain": ".site.example", "path": "/" },
+                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/overview.htm", "path": "/", "httpOnly": true },
+                { "name": "pref", "value": "b2", "domain": ".site.example", "path": "/app", "httpOnly": false },
             ] })
         );
     }
@@ -604,15 +683,22 @@ mod tests {
         assert!(remembered.exists(), "a window in the remembered profile leaves it where it is");
     }
 
-    /// The walk never holds a worker or a frame back until it is ready for it (`learn.record`): a target held is a page
-    /// stalled whenever the walk is slow to let it go. Read from this file's own text: every command that attaches to
-    /// new targets says outright that they do not wait, and none says they do.
+    /// The walk holds a worker at its first line only until the worker's own network is on, and never a frame
+    /// (`learn.record`): a worker that called as it started called before its network was on, and the walk heard the
+    /// answer without the request (a matrix row, 2 runs in 10). The hold is the attaching task's, bounded, never the
+    /// walk loop's, so a walk slow to read its events never stalls the page; a frame held would (one took 14 s to turn
+    /// on). This changes the earlier rule that no target is ever held (e24bae06), whose test read this file the same way.
     #[test]
-    fn the_walk_never_holds_a_target_back() {
+    fn the_walk_holds_only_a_worker_and_only_until_its_network_is_on() {
+        assert!(is_a_worker("worker") && is_a_worker("shared_worker") && is_a_worker("service_worker"));
+        assert!(!is_a_worker("iframe") && !is_a_worker("page") && !is_a_worker("other"));
+        assert!(HOLD_A_WORKER <= std::time::Duration::from_secs(1), "a held worker's page never stalls long");
         let source = include_str!("session.rs");
-        let key = "waitForDebuggerOnStart";
-        assert!(source.contains(&format!("\"{key}\": false")), "the walk says outright that nothing waits");
-        assert!(!source.contains(&format!("\"{key}\": true")), "the walk holds a new target until it lets it go");
+        // The code, not this test's own text: the last place each is written.
+        let release = source.rfind("tokio::time::timeout(HOLD_A_WORKER, turn_on)").expect("the hold is bounded");
+        assert!(source[release..release + 120].contains("run().await"), "a held worker is let run once its network is on, or the bound is up");
+        let frame = source.rfind("if !held {").expect("a frame is told apart");
+        assert!(source[frame..frame + 80].contains("run().await"), "a frame is let run before anything else");
     }
 
     /// A context slow to turn on never holds up the next (`learn.record`). A frame of the tab's start page took 14 s
@@ -866,23 +952,56 @@ pub struct MintOptions {
     /// page that needs it is walked signed in. A session cookie dies with the browser that got it, and the walk's
     /// browser is often a new one.
     pub cookies: Vec<SeedCookie>,
+    /// Set when whoever waits on the walk has given up on it (an agent's request cancelled, its connection dropped):
+    /// the walk ends at once, with [`STOPPED`], and its browser and profile go back. Nobody would read what it found.
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// What a walk stopped by its [`MintOptions::stop`] says.
+pub const STOPPED: &str = "stopped: whoever waited on this walk gave up on it";
+
+/// How often a walk that can be stopped looks whether it has been.
+const STOP_LOOKS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether the walk's [`MintOptions::stop`] has been set.
+fn asked_to_stop(opts: &MintOptions) -> bool {
+    opts.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// A cookie a walk starts with. With no `domain` it is the walked host's alone, as one the host set for itself is.
+/// It is set as the browser that earned it had it: on its `path` (the root when none was recorded), and kept from the
+/// page's script unless it is known not to be HttpOnly (`http_only` of `Some(false)`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeedCookie {
     pub name: String,
     pub value: String,
     pub domain: Option<String>,
+    pub path: Option<String>,
+    pub http_only: Option<bool>,
+}
+
+impl SeedCookie {
+    /// Whether a page's script may read it: only when it is known not to be HttpOnly.
+    pub fn shown_to_script(&self) -> bool {
+        self.http_only == Some(false)
+    }
+
+    /// The path it goes to: the one recorded, or the root.
+    pub fn path(&self) -> &str {
+        self.path.as_deref().filter(|p| p.starts_with('/')).unwrap_or("/")
+    }
 }
 
 /// The cookies as `Network.setCookies` takes them, for a walk of `url`.
 pub fn seed_params(cookies: &[SeedCookie], url: &str) -> serde_json::Value {
     let list: Vec<serde_json::Value> = cookies
         .iter()
-        .map(|c| match &c.domain {
-            Some(domain) => serde_json::json!({ "name": c.name, "value": c.value, "domain": domain, "path": "/" }),
-            None => serde_json::json!({ "name": c.name, "value": c.value, "url": url, "path": "/" }),
+        .map(|c| {
+            let http_only = !c.shown_to_script();
+            match &c.domain {
+                Some(domain) => serde_json::json!({ "name": c.name, "value": c.value, "domain": domain, "path": c.path(), "httpOnly": http_only }),
+                None => serde_json::json!({ "name": c.name, "value": c.value, "url": url, "path": c.path(), "httpOnly": http_only }),
+            }
         })
         .collect();
     serde_json::json!({ "cookies": list })
@@ -1503,7 +1622,7 @@ const ACT_ON_IT: std::time::Duration = std::time::Duration::from_millis(1_200);
 /// What a walk still has open once its settle time is up, and so whether the page has been answered. A walk that
 /// ends on its clock alone learns from the page's shell on a slow load: the call that answers was sent and not yet
 /// answered, or its scripts had not all arrived and it was never sent.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Open {
     /// Every data call sent and not yet finished.
     calls: std::collections::HashSet<String>,
@@ -1516,26 +1635,28 @@ struct Open {
     scripts: std::collections::HashSet<String>,
     /// When the last of those ended.
     last_done: Option<tokio::time::Instant>,
+    /// When the page, in any of its contexts (its frames, its workers), last sent something that can carry or fetch
+    /// data: a call, a script, a document. What it fetches to show (an image, a font) is not the page reading on.
+    last_sent: Option<tokio::time::Instant>,
 }
 
 impl Open {
     /// Notes one of the browser's network events. `asked` is what the walked address holds (`asked_of`).
     fn note(&mut self, v: &serde_json::Value, page: &str, asked: &[String], now: tokio::time::Instant) {
         let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
+        // A request one of the browser's own pages made (its new-tab page, at `chrome://` or `chrome-untrusted://`) is
+        // not the walked page's: the page's answer never waits on it. A new-tab page's bar asked for its data and its
+        // scripts and never heard back, and the walk sat out the whole grace for them, 6 s of a 15 s walk.
+        let by_the_browser = v.pointer("/params/documentURL").and_then(|d| d.as_str()).is_some_and(|d| !d.starts_with("http"));
         match v.get("method").and_then(|m| m.as_str()).unwrap_or_default() {
-            "Network.requestWillBeSent" => match v.pointer("/params/type").and_then(|t| t.as_str()) {
-                Some("XHR" | "Fetch") => {
-                    let sent = format!("{} {}", v.pointer("/params/request/url").and_then(|u| u.as_str()).unwrap_or_default(), v.pointer("/params/request/postData").and_then(|p| p.as_str()).unwrap_or_default());
-                    if carries_what_was_asked(&sent, asked) && !reports_the_page(&sent, page) {
-                        self.asking.insert(id.clone());
-                    }
-                    self.calls.insert(id);
+            "Network.requestWillBeSent" if by_the_browser => {}
+            "Network.requestWillBeSent" => {
+                let kind = v.pointer("/params/type").and_then(|t| t.as_str());
+                if matches!(kind, Some("XHR" | "Fetch" | "Script" | "Document" | "EventSource" | "WebSocket")) {
+                    self.last_sent = Some(now);
                 }
-                Some("Script") if v.pointer("/params/request/url").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("http")) => {
-                    self.scripts.insert(id);
-                }
-                _ => {}
-            },
+                self.note_sent(v, kind, id, page, asked);
+            }
             // An answer that has begun: until it ends, it is arriving.
             "Network.responseReceived" if self.calls.contains(&id) => {
                 self.asking.insert(id);
@@ -1548,6 +1669,30 @@ impl Open {
             }
             _ => {}
         }
+    }
+
+    /// Notes a request the walked page sent, of Chrome's `kind`.
+    fn note_sent(&mut self, v: &serde_json::Value, kind: Option<&str>, id: String, page: &str, asked: &[String]) {
+        match kind {
+            Some("XHR" | "Fetch") => {
+                let sent = format!("{} {}", v.pointer("/params/request/url").and_then(|u| u.as_str()).unwrap_or_default(), v.pointer("/params/request/postData").and_then(|p| p.as_str()).unwrap_or_default());
+                if carries_what_was_asked(&sent, asked) && !reports_the_page(&sent, page) {
+                    self.asking.insert(id.clone());
+                }
+                self.calls.insert(id);
+            }
+            Some("Script") if v.pointer("/params/request/url").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("http")) => {
+                self.scripts.insert(id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether a nudge made at `nudged` left the page doing nothing: it sent nothing since, in any context, and nothing
+    /// it asked is still open or just answered. A reader who scrolls to the end and sees nothing come has read the page.
+    fn did_nothing_since(&self, nudged: tokio::time::Instant, now: tokio::time::Instant) -> bool {
+        let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
+        self.last_sent.is_none_or(|at| at < nudged) && self.asking.is_empty() && self.scripts.is_empty() && !acting
     }
 
     /// Whether the walk waits on, `past` its settle time: for what the page is still asking, and a moment after each
@@ -1601,6 +1746,10 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     // How many browsers one walk may ask the site in: the remembered one, one that remembers nothing, a window, and a
     // window that remembers nothing. A site that refuses all four has answered in every browser the walk can be, and
     // asking again is the loop the door wait and the retries exist to end.
+    // A walk whose caller has already given up launches nothing.
+    if asked_to_stop(&opts) {
+        return Err(STOPPED.to_string());
+    }
     mint_at(opts, 0).await
 }
 
@@ -1823,6 +1972,8 @@ async fn walk_tab(
     // itself, and a subscription made after the navigation misses it.
     let mut events = client.relay();
     let mut missed: u64 = 0;
+    // Whether the browser's line ended before the walk did: then the record is not whole.
+    let mut cut_off = false;
     client
         .send_command(
             "Page.enable",
@@ -1836,9 +1987,14 @@ async fn walk_tab(
     //
     // A task of its own turns each one's network on the moment it starts. The walk's loop reads events one at a time
     // and waits on the browser between them, so a worker whose network were turned on from there would have made its
-    // first call before anyone was reading: the call a worker makes as it starts would not be in the walk. Nothing is
-    // held back for it (`waitForDebuggerOnStart` stays off): a worker or frame held until the walk lets it go stalls
-    // its page whenever the walk is slow to, and a stalled page is not the page an owner sees.
+    // first call before anyone was reading: the call a worker makes as it starts would not be in the walk.
+    //
+    // Even turned on at once, a worker that calls as it starts can call before its network is on: Chrome hears the
+    // answer and never the request, and the walk holds no call to learn (a matrix row failed 2 runs in 10 so, on a
+    // loaded machine). So a worker is held at its first line until its own network is on, then let run, by this task,
+    // never by the walk's loop, and for no longer than `HOLD_A_WORKER`, so a walk slow to read its events never stalls
+    // the page. A frame is never held: it is let run the moment it is announced, as before (a frame of a start page
+    // once took 14 s to turn on, and its page would have stalled that long). Once the walk ends, nothing new is held.
     //
     // Each context is turned on by itself ([`EachByItself`]): a frame whose network takes seconds to answer (a start
     // page's own frame did, 14 s) never holds up the worker announced after it, whose first call would go by unseen.
@@ -1859,22 +2015,33 @@ async fn walk_tab(
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) else { continue };
                 let Some(child) = v.pointer("/params/sessionId").and_then(|s| s.as_str()).map(String::from) else { continue };
                 let kind = v.pointer("/params/targetInfo/type").and_then(|t| t.as_str()).unwrap_or("other").to_string();
+                let held = is_a_worker(&kind);
                 if let Ok(mut known) = contexts.lock() {
                     known.insert(child.clone(), kind);
                 }
                 let client = client.clone();
                 each.start(async move {
                     let child = child.as_str();
-                    let _ = client.send_command("Network.enable", Some(serde_json::json!({})), Some(child)).await;
-                    // Its code is read as the page's is (`learn.record`).
-                    read_the_pages_code(&client, child).await;
-                    // A worker Chrome held at its first line anyway is let run.
-                    let _ = client.send_command("Runtime.runIfWaitingForDebugger", Some(serde_json::json!({})), Some(child)).await;
-                    // A worker may start a worker.
+                    let run = || client.send_command("Runtime.runIfWaitingForDebugger", Some(serde_json::json!({})), Some(child));
+                    if !held {
+                        let _ = run().await;
+                    }
+                    let turn_on = async {
+                        let _ = client.send_command("Network.enable", Some(serde_json::json!({})), Some(child)).await;
+                        // Its code is read as the page's is (`learn.record`).
+                        read_the_pages_code(&client, child).await;
+                    };
+                    if held {
+                        let _ = tokio::time::timeout(HOLD_A_WORKER, turn_on).await;
+                        let _ = run().await;
+                    } else {
+                        turn_on.await;
+                    }
+                    // A worker may start a worker, held the same way.
                     let _ = client
                         .send_command(
                             "Target.setAutoAttach",
-                            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })),
+                            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })),
                             Some(child),
                         )
                         .await;
@@ -1886,7 +2053,7 @@ async fn walk_tab(
     if let Err(e) = client
         .send_command(
             "Target.setAutoAttach",
-            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })),
+            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })),
             Some(&session_id),
         )
         .await
@@ -1996,6 +2163,9 @@ async fn walk_tab(
             "url": opts.url,
             "t": now_secs(),
         }));
+        // This capture records every address the walk's browser was at (`address` and `target` lines, below), and ends
+        // with a line that counts them (`addresses_end`): a reader takes the record as whole only with that line.
+        log.write(serde_json::json!({ "type": "addresses", "recorded": true, "t": now_secs() }));
     }
     // Wait for the door, not for the clock: a challenge page runs its own
     // script and reloads when it passes, so a fixed wait harvests the
@@ -2009,6 +2179,9 @@ async fn walk_tab(
     let door_deadline = tokio::time::Instant::now() + DOOR_WAIT;
     let mut pass_deadline = settled_at;
     loop {
+        if asked_to_stop(opts) {
+            return Err(STOPPED.to_string());
+        }
         if tokio::time::Instant::now() >= pass_deadline || events.line_closed() {
             break;
         }
@@ -2034,6 +2207,10 @@ async fn walk_tab(
     }
 
     let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+    // How many address and target lines the walk wrote: its closing line says so.
+    let mut addresses_written: u64 = 0;
+    // The body text this walk keeps, in all (`WALK_BODIES_CAP`).
+    let mut kept_bodies = KeptBodies::default();
     // The session each logged request came from: its body is read on that session, not the page's.
     let mut request_sessions: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Anti-forgery tokens the page sent in its calls' headers (`csrf-token`, `x-xsrf-token`): session values like
@@ -2048,6 +2225,8 @@ async fn walk_tab(
     let nudge_every = std::time::Duration::from_millis(1_500);
     let mut next_nudge = tokio::time::Instant::now() + nudge_every;
     let mut nudges = 0;
+    // When the last nudge was made: browsing ends at the next nudge's turn when that one made the page do nothing.
+    let mut nudged_at: Option<tokio::time::Instant> = None;
     // Trying the page's controls, once browsing is done: what has been tried, the one to put back, and the page's path.
     let (mut tried, mut undo, mut home): (Vec<String>, Option<String>, Option<String>) = (Vec::new(), None, None);
     let (mut tries, mut trying) = (0, opts.try_controls);
@@ -2060,6 +2239,9 @@ async fn walk_tab(
     let settle_at = deadline;
     loop {
         let now = tokio::time::Instant::now();
+        if asked_to_stop(opts) {
+            return Err(STOPPED.to_string());
+        }
         if now >= deadline {
             if open.holds(now.saturating_duration_since(settle_at), now) && !events.line_closed() {
                 deadline = now + std::time::Duration::from_millis(250);
@@ -2067,7 +2249,20 @@ async fn walk_tab(
             }
             break;
         }
+        if opts.browse && nudges < 4 && now >= next_nudge && nudged_at.is_some_and(|at| open.did_nothing_since(at, now)) {
+            // The last nudge made the page do nothing, in any of its contexts, and nothing it asked is still open: it
+            // has no more to give, and the walk ends here rather than at its fixed settle time and three nudges more.
+            if let Some(log) = log.as_mut() {
+                log.write(serde_json::json!({ "type": "walk_end", "t": now_secs(), "why": "the last nudge made the page do nothing" }));
+            }
+            nudges = 4;
+            if !trying {
+                deadline = now;
+            }
+            continue;
+        }
         if opts.browse && nudges < 4 && now >= next_nudge {
+            nudged_at = Some(now);
             let did = client
                 .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": own(NUDGE), "returnByValue": true })), Some(&session_id))
                 .await
@@ -2105,12 +2300,42 @@ async fn walk_tab(
             (false, true) => deadline.min(next_try),
             _ => deadline,
         };
+        // A walk that can be stopped looks at its flag at least this often, however quiet the page.
+        let wait_until = if opts.stop.is_some() { wait_until.min(now + STOP_LOOKS_EVERY) } else { wait_until };
         match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Some(Ok(msg))) => {
                 // Which session the event is from: the page's, or a worker's/out-of-process frame's. Its requests
                 // are logged under the session's name so a same-numbered request on another session never pairs
                 // with the wrong answer.
                 let event_session = msg.session_id.clone().unwrap_or_else(|| session_id.clone());
+                // A message that doesn't read is an event the walk lost: it may have been a move to an address with a
+                // fragment, so it is counted with the events the relay dropped (`missed`), and the record's close says so.
+                if event_lost(&msg.text) {
+                    missed += 1;
+                    continue;
+                }
+                // A session attaching (its network and code are turned on by the walk's own task, `_attaching`): an
+                // out-of-process frame says where it navigates only once asked to, so every address the walk's browser
+                // was at is recorded, a frame's included. The target's own address as it attached, and whether its moves
+                // can be recorded: a frame or a page that can't be asked is said to be so, and a reader reads the walk as
+                // one that can't say where it was. A worker has no such domain.
+                if msg.text.contains("Target.attachedToTarget") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+                        if let Some(child) = v.pointer("/params/sessionId").and_then(|x| x.as_str()) {
+                            let info = v.pointer("/params/targetInfo").cloned().unwrap_or_default();
+                            let kind = info.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+                            let navigates = matches!(kind.as_str(), "iframe" | "page");
+                            let enabled = !navigates || client.send_command("Page.enable", Some(serde_json::json!({})), Some(child)).await.is_ok();
+                            if let Some(log) = log.as_mut() {
+                                log.write(serde_json::json!({ "type": "target", "t": now_secs(), "session": child, "kind": kind, "url": info.get("url").cloned().unwrap_or_default() }));
+                                addresses_written += 1;
+                                if !enabled {
+                                    log.write(serde_json::json!({ "type": "address_off", "t": now_secs(), "session": child }));
+                                }
+                            }
+                        }
+                    }
+                }
                 if msg.text.contains("\"Network.") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
                         open.note(&v, &opts.url, &page_asked, now);
@@ -2160,6 +2385,15 @@ async fn walk_tab(
                         if method == "Network.requestWillBeSent" {
                             request_sessions.insert(log_id.clone(), event_session.clone());
                         }
+                        // Every address the page itself was at, fragment and all: a navigation of the main frame
+                        // (its address and the fragment Chrome reports apart), and a move within the document (a
+                        // hash change, a history push). A request's own address never carries its fragment, so
+                        // these lines are the only record of what the page's code could read from `location.hash`.
+                        if let Some((url, frame)) = page_address(method, &v) {
+                            let from = (event_session != *session_id).then(|| event_session.clone());
+                            log.write(serde_json::json!({ "type": "address", "t": now_secs(), "url": url, "session": from, "frame": frame }));
+                            addresses_written += 1;
+                        }
                         if method == "Network.responseReceived" {
                             let mut resp = v.pointer("/params/response").cloned().unwrap_or_default();
                             // Who asked for it, as Chrome names it: a reply the page's own script read is kept as its
@@ -2177,7 +2411,7 @@ async fn walk_tab(
                                 } else {
                                     Body::default()
                                 };
-                                log.write(body_line(&log_id, &resp, &body));
+                                log.write(kept_bodies.body_line(&log_id, &resp, &body));
                             }
                         }
                         // The headers Chrome sent, which `requestWillBeSent` does not carry: a `Cookie` is added at
@@ -2242,11 +2476,20 @@ async fn walk_tab(
                 missed += n;
                 continue;
             }
-            Ok(None) => break,
+            // The line to the browser closed before the walk was done with it (the browser went, or its connection
+            // broke): the walk didn't end its record itself, so the record says so.
+            Ok(None) => {
+                cut_off = true;
+                break;
+            }
             // The wait ran out: the walk's end, or the next nudge's turn.
             Err(_) => continue,
         }
     }
+    // The walk has ended: a worker the page starts from here on runs at once, as it would in a browser nobody walks.
+    let _ = client
+        .send_command("Target.setAutoAttach", Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })), Some(session_id))
+        .await;
     if missed > 0 {
         eprintln!("   [mint] {missed} of the browser's events came faster than the walk read them and weren't seen");
     }
@@ -2255,12 +2498,16 @@ async fn walk_tab(
     if let Some(log) = log.as_mut() {
         for (request_id, resp) in awaiting_body.drain() {
             let body = response_body(client, session_id, &request_id, read_by_script(&resp)).await;
-            log.write(body_line(&request_id, &resp, &body));
+            log.write(kept_bodies.body_line(&request_id, &resp, &body));
         }
         // What the storage holds when the walk ends: what the page wrote while it ran.
         for line in storage_lines(client, session_id, "end").await {
             log.write(line);
         }
+        // The record of addresses closes with how many it holds, whether any line failed to reach the file, and how many
+        // of the browser's events the walk knows it lost (`missed`): a lost one may have been a move to an address with a
+        // fragment, so a reader takes a record that lost any as no record.
+        log.write(serde_json::json!({ "type": "addresses_end", "t": now_secs(), "written": addresses_written, "failed": log.failed(), "missed": missed, "cut_off": cut_off }));
     }
 
     if let Some(c) = cast.take() {
@@ -2467,7 +2714,7 @@ async fn walk_tab(
         .send_command("Network.getAllCookies", Some(serde_json::json!({})), Some(&session_id))
         .await
         .map_err(|e| format!("cookies: {e}"))?;
-    let mut session = MintedSession::default();
+    let mut session = MintedSession { browser_answer: Some(cookies.clone()), ..Default::default() };
     session.local_storage = local_storage;
     session.session_storage = session_storage;
     session.fingerprint = fingerprint;
@@ -2624,6 +2871,49 @@ pub fn set_cookie_domain(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The longest a worker is held at its first line while its network is turned on: well past the few milliseconds that
+/// takes, and short enough that a browser slow to answer never stalls the page for long.
+const HOLD_A_WORKER: std::time::Duration = std::time::Duration::from_millis(1_000);
+
+/// Whether Chrome's kind of target is a worker: a context that runs the page's script with no document of its own, and
+/// can call as it starts. A frame (`iframe`, `page`) is not.
+fn is_a_worker(kind: &str) -> bool {
+    kind.ends_with("worker") || kind == "worklet"
+}
+
+/// The address a frame of the walk is at after a DevTools event, when the event moved it: `Page.frameNavigated` (its
+/// `url` and the `urlFragment` Chrome reports apart), or `Page.navigatedWithinDocument` (a hash change or a history push
+/// or replace, whose `url` is whole). Every frame counts, the page's own and every frame inside it: each is an address
+/// the walk's browser was at, and its own code can read its own fragment. With the address, the frame's id.
+pub fn page_address(method: &str, event: &serde_json::Value) -> Option<(String, String)> {
+    page_address_of(method, event)
+}
+
+/// Whether a message from the browser is one the walk can't read, and so lost: anything that isn't JSON, a frame that
+/// wasn't UTF-8 and was handed on with its bad bytes replaced included. A walk counts each with the events the relay
+/// dropped (`missed`).
+pub fn event_lost(text: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).is_err()
+}
+
+fn page_address_of(method: &str, event: &serde_json::Value) -> Option<(String, String)> {
+    match method {
+        "Page.frameNavigated" => {
+            let frame = event.pointer("/params/frame")?;
+            let url = frame.get("url").and_then(|u| u.as_str())?;
+            let fragment = frame.get("urlFragment").and_then(|f| f.as_str()).unwrap_or_default();
+            let id = frame.get("id").and_then(|i| i.as_str()).unwrap_or_default();
+            Some((format!("{url}{fragment}"), id.to_string()))
+        }
+        "Page.navigatedWithinDocument" => {
+            let url = event.pointer("/params/url").and_then(|u| u.as_str())?;
+            let id = event.pointer("/params/frameId").and_then(|i| i.as_str()).unwrap_or_default();
+            Some((url.to_string(), id.to_string()))
+        }
+        _ => None,
+    }
 }
 
 /// The response's body while Chrome still holds it, as text. Chrome hands a body over encoded when the type the
@@ -2881,6 +3171,12 @@ const BYTES_BODY_CAP: usize = 4_000_000;
 
 /// A reply's body as Chrome holds it: text as text; bytes that are no text kept in base64 where the page's script read
 /// them (`keep_bytes`), up to [`BYTES_BODY_CAP`], and otherwise nothing, as before.
+///
+/// What is bounded and what isn't: the walk keeps at most each body's own cap and [`WALK_BODIES_CAP`] in all
+/// ([`KeptBodies`]), so the capture written to disk and read back is bounded. The body asked for here is not: it comes
+/// whole from the browser, as large as whatever the browser itself kept of the answer, and is held in memory until
+/// `KeptBodies` cuts it. The walk passes the browser no buffer limit (`Network.enable`'s `maxResourceBufferSize`), so a
+/// single answer the browser already holds bounds this read, and the node does not.
 async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str, request_id: &str, keep_bytes: bool) -> Body {
     let Some(b) = client.send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id)).await.ok() else { return Body::default() };
     let raw = b.get("body").and_then(|x| x.as_str()).unwrap_or_default();
@@ -2945,25 +3241,88 @@ fn is_data(mime: &str, body: &str) -> bool {
     })
 }
 
-fn body_line(request_id: &str, resp: &serde_json::Value, body: &Body) -> serde_json::Value {
-    let mut line = response_line(request_id, resp, &body.text);
-    // Bytes are kept whole or not at all (`bytes_kept`): base64 cut short opens as nothing.
-    if body.base64 {
-        line["body"] = serde_json::Value::String(body.text.clone());
-        line["encoding"] = serde_json::json!("base64");
-    }
-    line
+/// The most body text one walk keeps in all, in bytes, whatever each body's own cap allows: a page that draws answer
+/// after answer of data-sized bodies would otherwise grow the capture (and the memory that reads it back) without end.
+/// The same total the browser's own HAR recording keeps.
+pub const WALK_BODIES_CAP: usize = 128 * 1024 * 1024;
+
+/// What is left of a walk's [`WALK_BODIES_CAP`]: each body is kept up to its own cap (by what it is) and to no more
+/// than what is left, so however many answers a page draws, one walk's capture holds a bounded amount of body text.
+/// Once it is spent, a body is recorded empty; the request and its answer's status and headers still are.
+pub struct KeptBodies {
+    left: usize,
 }
 
+impl Default for KeptBodies {
+    fn default() -> Self {
+        Self::within(WALK_BODIES_CAP)
+    }
+}
+
+impl KeptBodies {
+    /// A walk's allowance of `total` bytes of body text.
+    pub fn within(total: usize) -> Self {
+        Self { left: total }
+    }
+
+    /// The bytes of body text the walk may still keep.
+    pub fn left(&self) -> usize {
+        self.left
+    }
+
+    /// The capture's line for an answer, its body kept within its own cap and what is left of the walk's.
+    pub fn line(&mut self, request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
+        let mime = resp.get("mimeType").and_then(|m| m.as_str()).unwrap_or_default();
+        let cap = if mime.starts_with("text/html") {
+            PAGE_BODY_CAP
+        } else if is_data(mime, body) {
+            DATA_BODY_CAP
+        } else {
+            BODY_CAP
+        };
+        let mut kept = String::new();
+        for c in body.chars().take(cap) {
+            if kept.len() + c.len_utf8() > self.left {
+                break;
+            }
+            kept.push(c);
+        }
+        self.left -= kept.len();
+        answer_line(request_id, resp, kept)
+    }
+
+    /// The capture's line for an answer read as [`Body`]: text kept as [`KeptBodies::line`] keeps it; bytes kept in
+    /// base64 whole or not at all (`bytes_kept`: base64 cut short opens as nothing), and only within what is left of the
+    /// walk's total, which they spend like text.
+    fn body_line(&mut self, request_id: &str, resp: &serde_json::Value, body: &Body) -> serde_json::Value {
+        if !body.base64 {
+            return self.line(request_id, resp, &body.text);
+        }
+        let mut line = answer_line(request_id, resp, String::new());
+        if body.text.len() > self.left {
+            eprintln!("   [mint] a reply the page's script read is past what is left of the walk's {WALK_BODIES_CAP} bytes of bodies: kept with no body");
+            return line;
+        }
+        self.left -= body.text.len();
+        line["body"] = serde_json::Value::String(body.text.clone());
+        line["encoding"] = serde_json::json!("base64");
+        line
+    }
+}
+
+/// An answer's line read as [`Body`], with no walk's total to keep to.
+#[cfg(test)]
+fn body_line(request_id: &str, resp: &serde_json::Value, body: &Body) -> serde_json::Value {
+    KeptBodies::within(usize::MAX).body_line(request_id, resp, body)
+}
+
+/// An answer's line with no walk's total to keep to: a body kept up to its own cap.
+#[cfg(test)]
 fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
-    let mime = resp.get("mimeType").and_then(|m| m.as_str()).unwrap_or_default();
-    let cap = if mime.starts_with("text/html") {
-        PAGE_BODY_CAP
-    } else if is_data(mime, body) {
-        DATA_BODY_CAP
-    } else {
-        BODY_CAP
-    };
+    KeptBodies::within(usize::MAX).line(request_id, resp, body)
+}
+
+fn answer_line(request_id: &str, resp: &serde_json::Value, body: String) -> serde_json::Value {
     serde_json::json!({
         "type": "response",
         "t": now_secs(),
@@ -2972,7 +3331,7 @@ fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serd
         "status": resp.get("status").cloned().unwrap_or_default(),
         "mimeType": resp.pointer("/mimeType").cloned().unwrap_or_default(),
         "headers": resp.get("headers").cloned().unwrap_or_default(),
-        "body": body.chars().take(cap).collect::<String>(),
+        "body": body,
     })
 }
 

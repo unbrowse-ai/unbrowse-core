@@ -402,8 +402,17 @@ static CHECKING: Mutex<()> = Mutex::new(());
 /// Whether `typed` is the owner passphrase `record` keeps, counting a wrong one. Refused, without checking, while
 /// wrong ones have locked it. Slow on purpose.
 pub fn check(record: &Record, typed: &str) -> Result<bool, String> {
+    check_waiting(record, typed, store::MONEY_LOCK_WAIT)
+}
+
+/// `check`, waiting at most `wait` for the count's lock. The node and a shell's command each check passphrases and
+/// write the count back, so the count is read, the guess checked and the count written under a lock every process
+/// takes: guesses made side by side in several processes each count, and take turns at the slow hash. A lock not
+/// taken in time checks nothing.
+fn check_waiting(record: &Record, typed: &str, wait: std::time::Duration) -> Result<bool, String> {
     let _one = CHECKING.lock().unwrap_or_else(|p| p.into_inner());
     let path = tries_file();
+    let _file = store::hold_money_file(&path, wait).map_err(|e| format!("the count of wrong owner passphrases is held by another process ({e}): nothing was checked"))?;
     let now = store::now();
     // A passphrase is set with its count beside it (`keep_passphrase`), so a count gone or spoiled was taken away: it
     // counts as locked, and that lock is written, so it runs out instead of starting over at every check. Neither
@@ -768,6 +777,25 @@ mod tests {
         assert!(check(&record, "the owner's own words").unwrap_err().contains("too many wrong"));
         std::fs::remove_file(tries_file()).unwrap();
         assert!(check(&record, "the owner's own words").unwrap_err().contains("too many wrong"), "the file went, and the lock stays");
+    }
+
+    /// Every process counts its guesses into one count: a check takes the count's lock across processes from the read
+    /// to the write, and one that can't take it checks nothing and counts nothing, so guesses made side by side in
+    /// several processes can't each read the same count and write back one wrong each.
+    #[test]
+    fn guesses_from_several_processes_each_count() {
+        let _home = store::scratch_home("tries-locked");
+        let record = owners_record();
+        keep_passphrase(&record).unwrap();
+        assert_eq!(check(&record, "a guess at them"), Ok(false));
+        let other = store::hold_money_file(&tries_file(), store::MONEY_LOCK_WAIT).unwrap();
+        let before = std::fs::read(tries_file()).unwrap();
+        assert!(check_waiting(&record, "the owner's own words", std::time::Duration::from_millis(50)).is_err_and(|e| e.contains("another process")));
+        assert_eq!(std::fs::read(tries_file()).unwrap(), before, "nothing counted, nothing reset");
+        drop(other);
+        let kept: Tries = serde_json::from_slice(&before).unwrap();
+        assert_eq!(kept.wrong, 1);
+        assert_eq!(check(&record, "the owner's own words"), Ok(true));
     }
 
     /// Setting a passphrase again keeps the count as it is, so a lock running stays running.

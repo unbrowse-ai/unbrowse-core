@@ -89,8 +89,42 @@ fn is_address(host: &str) -> bool {
     matches!(Host::parse(bare), Ok(Host::Ipv4(_)) | Ok(Host::Ipv6(_)))
 }
 
+/// `url` as a label or a log line may say it: its scheme, host, port and path. Never a login, a query or a fragment,
+/// which hold what the page was asked and can hold a credential (`#access_token=…`). Text that isn't an address is cut
+/// at its first `?` or `#` all the same.
+pub fn said_address(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(mut u) if u.has_host() => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        }
+        _ => url.split(['?', '#']).next().unwrap_or_default().to_string(),
+    }
+}
+
+/// `text` with every web address in it said as [`said_address`] says it: what a label or a log line carries, whoever
+/// wrote it.
+pub fn said_addresses(text: &str) -> String {
+    text.split(' ')
+        .map(|w| if w.contains("://") { said_address(w) } else { w.to_string() })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
+    /// A label or a log line says an address without what it asked or held: no query, no fragment, no login.
+    #[test]
+    fn no_label_carries_an_addresss_query_or_fragment() {
+        assert_eq!(super::said_address("https://bank.example/cb?code=abc#access_token=tok_123"), "https://bank.example/cb");
+        assert_eq!(super::said_address("https://user:pw@bank.example:8443/a/b"), "https://bank.example:8443/a/b");
+        assert_eq!(super::said_addresses("this node's walk of https://bank.example/#access_token=tok_123 (2 s)"), "this node's walk of https://bank.example/ (2 s)");
+        assert_eq!(super::said_address("not an address?q=1"), "not an address");
+    }
+
     use super::*;
 
     /// A hosting suffix is one site per tenant: another user's page under it is
