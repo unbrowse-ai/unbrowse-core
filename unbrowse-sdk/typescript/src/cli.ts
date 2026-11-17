@@ -12,7 +12,8 @@
 //   unbrowse restart                restart the running node, into the newest release here
 //   unbrowse agent|vault|wallet|passkey|session|share|sign-in|telemetry|max-fetch|coin|bounty …   the node's own commands
 //   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse); anything there that
-//                                   isn't a copy we wrote, unchanged, is moved aside first, never deleted
+//                                   isn't a copy we wrote, unchanged, is moved aside first (to unbrowse-kept beside
+//                                   the skills folder), never deleted
 //   unbrowse where                  where the programs are
 //   unbrowse mcp [--agent <n|first>] the node's MCP server over stdio, for an agent's config: each request signed with
 //                                   the token of the agent named (its grant, `unbrowse grant`), else UNBROWSE_AGENT_TOKEN,
@@ -21,10 +22,10 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bridge } from "./mcp.js";
 import { OLD_SKILL_FILES } from "./old-skills.js";
@@ -314,14 +315,32 @@ export function oldCopyAt(to: string): boolean {
   }
 }
 
-/** Moves what is at `to` to `<to>.before-unbrowse-<local time>` (`-<n>` added if that is taken), the name the Codex installer uses. */
+/**
+ * Where a skill folder that isn't ours is kept: `unbrowse-kept` beside the skills folder (`~/.claude/unbrowse-kept` for
+ * `~/.claude/skills/unbrowse`), not in it, so the agent doesn't load the old copy as a second skill (it would with
+ * `<to>.before-unbrowse-<time>`, found in S8 with Claude Code 2.1.326).
+ */
+export function keptDir(to: string): string {
+  return join(dirname(dirname(to)), "unbrowse-kept");
+}
+
+/**
+ * Moves what is at `to` to `keptDir(to)/<name>.before-unbrowse-<local time>` (`-<n>` added if that is taken), the name
+ * the Codex installer uses. A link is kept as a link to the same place, its target made absolute so the move can't break it.
+ */
 function moveAside(to: string): string {
   const d = new Date();
   const two = (n: number) => String(n).padStart(2, "0");
   const stamp = `${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}`;
-  let kept = `${to}.before-unbrowse-${stamp}`;
-  for (let n = 1; there(kept); n++) kept = `${to}.before-unbrowse-${stamp}-${n}`;
-  renameSync(to, kept);
+  const dir = keptDir(to);
+  mkdirSync(dir, { recursive: true });
+  const name = `${basename(to)}.before-unbrowse-${stamp}`;
+  let kept = join(dir, name);
+  for (let n = 1; there(kept); n++) kept = join(dir, `${name}-${n}`);
+  if (lstatSync(to).isSymbolicLink()) {
+    symlinkSync(resolve(dirname(to), readlinkSync(to)), kept);
+    unlinkSync(to);
+  } else renameSync(to, kept);
   return kept;
 }
 

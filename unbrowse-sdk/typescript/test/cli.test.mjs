@@ -68,14 +68,14 @@ test("runs the program it finds, with the caller's arguments and exit code", () 
 });
 
 test("puts the skill where it's asked", () => {
-  const to = join(mkdtempSync(join(tmpdir(), "unbrowse-skill-")), "unbrowse");
+  const to = join(mkdtempSync(join(tmpdir(), "unbrowse-skill-")), "skills", "unbrowse");
   const r = spawnSync(process.execPath, [cli, "skill", to]);
   assert.equal(r.status, 0, r.stderr.toString());
   assert.match(readFileSync(join(to, "SKILL.md"), "utf8"), /^---\nname: unbrowse\n/);
 });
 
 test("replaces an earlier skill of the same name whole", () => {
-  const to = join(mkdtempSync(join(tmpdir(), "unbrowse-skill-")), "unbrowse");
+  const to = join(mkdtempSync(join(tmpdir(), "unbrowse-skill-")), "skills", "unbrowse");
   mkdirSync(join(to, "references"), { recursive: true });
   writeFileSync(join(to, "references", "old.md"), "an earlier skill's page");
   assert.equal(spawnSync(process.execPath, [cli, "skill", to]).status, 0);
@@ -83,7 +83,18 @@ test("replaces an earlier skill of the same name whole", () => {
   assert.ok(existsSync(join(to, "SKILL.md")));
 });
 
-const asides = (to) => readdirSync(dirname(to)).filter((n) => n.startsWith(`${basename(to)}.before-unbrowse-`));
+const keptIn = (to) => join(dirname(dirname(to)), "unbrowse-kept");
+const asides = (to) => {
+  // Never in the skills folder itself, where the agent would load it as a second skill.
+  assert.deepEqual(readdirSync(dirname(to)).filter((n) => n.includes(".before-unbrowse-")), [], "nothing kept in the skills folder");
+  return existsSync(keptIn(to)) ? readdirSync(keptIn(to)).filter((n) => n.startsWith(`${basename(to)}.before-unbrowse-`)) : [];
+};
+/** A skill's place under a skills folder of its own, so what is kept lands in the scratch folder too. */
+const skillAt = () => {
+  const to = join(mkdtempSync(join(tmpdir(), "unbrowse-skill-")), "skills", "unbrowse");
+  mkdirSync(dirname(to), { recursive: true });
+  return to;
+};
 const newSkill = (to) => assert.match(readFileSync(join(to, "SKILL.md"), "utf8"), /^---\nname: unbrowse\n/);
 
 test("an install replaces its own unchanged copy, and moves anything else aside, never deleting it", () => {
@@ -102,8 +113,8 @@ test("an install replaces its own unchanged copy, and moves anything else aside,
   assert.equal(r.status, 0, "an install never fails for it");
   const [kept] = asides(to);
   assert.match(kept, /^unbrowse\.before-unbrowse-\d{14}$/);
-  assert.match(r.stderr.toString(), /kept what was at .*\.claude\/skills\/unbrowse as .*unbrowse\.before-unbrowse-\d{14}, as it was/);
-  assert.equal(readFileSync(join(dirname(to), kept, "SKILL.md"), "utf8"), "the owner's own words");
+  assert.match(r.stderr.toString(), /kept what was at .*\.claude\/skills\/unbrowse as .*\.claude\/unbrowse-kept\/unbrowse\.before-unbrowse-\d{14}, as it was/);
+  assert.equal(readFileSync(join(keptIn(to), kept, "SKILL.md"), "utf8"), "the owner's own words");
   newSkill(to);
   // The owner's own command does the same.
   writeFileSync(join(to, "SKILL.md"), "edited again");
@@ -114,7 +125,7 @@ test("an install replaces its own unchanged copy, and moves anything else aside,
 
 test("an older Unbrowse's skill, as it was published, is replaced (R-I3); an edited one is moved aside", () => {
   const old = fileURLToPath(new URL("fixtures/skill-12.5.0", import.meta.url));
-  const to = join(mkdtempSync(join(tmpdir(), "unbrowse-skill-")), "unbrowse");
+  const to = skillAt();
   cpSync(old, to, { recursive: true });
   assert.ok(oldCopyAt(to), "the 12.5.0 copy is known by its hashes");
   assert.ok(!onlyOursAt(to), "it has no record of an install's");
@@ -129,8 +140,8 @@ test("an older Unbrowse's skill, as it was published, is replaced (R-I3); an edi
   assert.ok(!oldCopyAt(to));
   assert.equal(spawnSync(process.execPath, [cli, "skill", to]).status, 0);
   const [kept] = asides(to);
-  assert.match(readFileSync(join(dirname(to), kept, "SKILL.md"), "utf8"), /my own rule\n$/);
-  assert.ok(existsSync(join(dirname(to), kept, "references", "tools.json")));
+  assert.match(readFileSync(join(keptIn(to), kept, "SKILL.md"), "utf8"), /my own rule\n$/);
+  assert.ok(existsSync(join(keptIn(to), kept, "references", "tools.json")));
   newSkill(to);
   // A page the owner added beside an unchanged old copy is theirs too.
   rmSync(to, { recursive: true });
@@ -144,13 +155,15 @@ test("a link to the owner's own skill is moved aside; what it points at is untou
   const mine = join(dir, "my-checkout");
   mkdirSync(mine);
   writeFileSync(join(mine, "SKILL.md"), "my checkout's skill");
-  const to = join(dir, "unbrowse");
-  symlinkSync(mine, to);
+  const to = join(dir, "skills", "unbrowse");
+  mkdirSync(dirname(to));
+  symlinkSync("../my-checkout", to);
   assert.equal(spawnSync(process.execPath, [cli, "skill", to]).status, 0);
   assert.ok(!lstatSync(to).isSymbolicLink());
   newSkill(to);
   const [kept] = asides(to);
-  assert.ok(lstatSync(join(dir, kept)).isSymbolicLink());
+  assert.ok(lstatSync(join(keptIn(to), kept)).isSymbolicLink());
+  assert.equal(readFileSync(join(keptIn(to), kept, "SKILL.md"), "utf8"), "my checkout's skill", "a relative link still points at it");
   assert.equal(readFileSync(join(mine, "SKILL.md"), "utf8"), "my checkout's skill");
   assert.deepEqual(readdirSync(mine), ["SKILL.md"]);
 });

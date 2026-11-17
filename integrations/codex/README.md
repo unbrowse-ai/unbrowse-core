@@ -54,6 +54,8 @@ and Codex says so. The Codex app started from the Dock doesn't read your shell p
   Unbrowse install wrote, are left alone. With Python 3.11 or later, the result is checked before it's written: it must
   parse, and only the `unbrowse` server may differ.
 - It copies the skills into `~/.agents/skills`, where Codex reads a user's skills.
+  A folder already there under a skill's name that isn't this copy is moved to `~/.agents/unbrowse-kept/`, outside
+  the skills folder so Codex doesn't load it, never deleted.
 - It can be run again.
 
 Use one route, not both: the plugin and `install.sh` each bring the skills, so Codex would list them twice.
