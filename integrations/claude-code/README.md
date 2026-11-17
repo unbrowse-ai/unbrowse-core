@@ -5,6 +5,8 @@ A Claude Code plugin that connects Claude to the Unbrowse node on your machine. 
 - the node's MCP server, through `unbrowse mcp`: every agent tool the node serves (`unbrowse_do`, `unbrowse_browse`,
   `unbrowse_search`, `unbrowse_call`, `unbrowse_logins`, `unbrowse_judge`, `unbrowse_report` and the rest, as
   [CLI.md §5](../../docs/CLI.md#5-the-agent-api-and-mcp-tools) lists them)
+- a hooks module ([`hooks/register.tsx`](hooks/register.tsx)) that sends Claude's `WebFetch` calls to the node first
+  and puts a receipt under each node answer (below)
 - the skill [`unbrowse`](../../skills/unbrowse/SKILL.md), linked from the repository's `skills/` so there is one copy
   (`unbrowse-map` isn't included: it works only from a checkout of this repository)
 
@@ -22,12 +24,13 @@ cashing out ([ONBOARDING.md](../../docs/ONBOARDING.md#2-linking-a-wallet-optiona
 /plugin install unbrowse@unbrowse
 ```
 
-Claude Code asks for two values when the plugin is enabled:
+Claude Code asks for these values when the plugin is enabled:
 
 | Value | What to give |
 |---|---|
 | Agent | Which agent key Claude uses: `first` (the default, the key the node made on its first run) or a key's number (`unbrowse agent new <name>` prints it; the window shows it under Money, Agents). Let it in once with `unbrowse grant first` (or `unbrowse grant <number>`): the node asks you, and `unbrowse mcp` reads that grant as it starts. No token is asked for here or kept in any config |
 | Node address | Where the node listens. Defaults to `http://127.0.0.1:7788` |
+| WebFetch | `routes` (the default) answers Claude's `WebFetch` from the node's routes when it has one; `off` leaves `WebFetch` alone |
 
 Change them later in `/config`, or with `/plugin` on the plugin's page.
 
@@ -61,6 +64,29 @@ maximum; nothing waits for you. Add funds in the window (Money, Add funds) for t
 
 A call can take minutes when the node walks a page, so the server's tool timeout is 330 seconds, the same as the SDKs.
 
+## WebFetch goes to the node first
+
+When Claude fetches a page with `WebFetch`, the plugin asks the node first, through `unbrowse_do` with the page as `url`
+and Claude's prompt as `goal`, `browser: "never"` and `budget_usdc: 0`. The node answers only from a route it already
+has, a route another contributor lists for free, or a plain request: it opens no browser and pays nothing. When that
+answer holds the site's data, Claude reads it as the fetch's result, as JSON from the site's own API with the route it
+came from; otherwise, or when the node takes longer than 15 seconds, `WebFetch` fetches the page as it always does.
+Continuing a long page (`offset`) always goes to `WebFetch`. Set the plugin's WebFetch value to `off` to switch it off.
+
+Claude can still ask the node for anything with `unbrowse_do`, including a page it has to learn or a route that
+costs a fee.
+
+## Receipts
+
+Under each node answer, the plugin draws one line: how it went (`called`, `network`, `learned`, `browse`), the site,
+the route, the call's own time as the node measured it, whether the browser was used, and what was paid, e.g.
+
+```
+  ▌ unbrowse called · hn.algolia.com · hn-search · 84 ms · no browser · in place of WebFetch
+```
+
+It reads only what the node's reply says.
+
 ## Files
 
 | Path | What it is |
@@ -68,10 +94,14 @@ A call can take minutes when the node walks a page, so the server's tool timeout
 | `.claude-plugin/plugin.json` | The manifest, and the two values Claude Code asks for |
 | `.mcp.json` | The node's MCP server: `unbrowse mcp`, given the node address and the agent token in its environment |
 | `skills/unbrowse` | A link to `skills/unbrowse` at the repository root |
+| `hooks/hooks.json`, `hooks/register.tsx` | The hooks module: WebFetch through the node, and the receipts |
+| `types/index.d.ts` | The module's state contract |
+| `tests/` | `claude plugin test ./integrations/claude-code` runs them |
 
 The marketplace is [`.claude-plugin/marketplace.json`](../../.claude-plugin/marketplace.json) at the repository root.
 Installed from git, Claude Code copies the linked skill into the plugin's cache. Check a change with
-`claude plugin validate ./integrations/claude-code` and `claude plugin validate .`; CI checks the manifests and the
+`claude plugin validate ./integrations/claude-code`, `claude plugin test ./integrations/claude-code` and
+`claude plugin validate .`; CI checks the manifests and the
 link with `python3 integrations/check.py`.
 
 Docs: [plugin manifest](https://code.claude.com/docs/en/plugins-reference),
