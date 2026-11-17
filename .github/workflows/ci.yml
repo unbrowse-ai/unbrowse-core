@@ -391,6 +391,8 @@ jobs:
       contents: read
     name: Settlement contracts
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    env:
+      FOUNDRY_VERSION: v1.8.5
     defaults:
       run:
         working-directory: unbrowse-settlement
@@ -400,7 +402,17 @@ jobs:
           persist-credentials: false
       - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
         with:
-          version: v1.8.5
+          version: ${{ env.FOUNDRY_VERSION }}
+      # Compiling the contracts (via-IR, one solc process) is half this job: about 10 of its 21 minutes on staging
+      # 40c12c79. The build is kept for exactly the files forge reads and this forge, so a run whose contracts, tests,
+      # scripts and libraries are unchanged compiles nothing ("No files changed, compilation skipped") and runs every
+      # test on the same bytes a fresh build makes. No partial match is restored: any change builds from nothing.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            unbrowse-settlement/out
+            unbrowse-settlement/cache
+          key: forge-${{ runner.os }}-${{ env.FOUNDRY_VERSION }}-${{ hashFiles('unbrowse-settlement/foundry.toml', 'unbrowse-settlement/src/**', 'unbrowse-settlement/test/**', 'unbrowse-settlement/script/**', 'unbrowse-settlement/lib/**') }}
       - run: forge test
       # What the node holds a live network to (`chain/conform.rs`) is what these sources compile to.
       - run: forge build && python3 script/runtime-manifest.py --check
@@ -415,11 +427,18 @@ jobs:
   coins-spec:
     # The Quint spec of the route-coin contracts (unbrowse-settlement/spec/coins): the invariants every switch holds
     # hold, each finding is still found, every reachability witness is reached, and the trace fixtures are the ones the
-    # spec makes now.
-    name: Route-coin spec
+    # spec makes now. check.sh's five sections are independent and ran one after another for about 51 minutes
+    # (8, 17, 12, 2 and 12 on staging 40c12c79), so each runs in a job of its own; together they make the same quint
+    # runs, and "Route-coin spec" below passes only when every part did.
+    name: Route-coin spec, part ${{ matrix.part }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The fixtures ride with the short section 4.
+        part: [1, 2, 3, 4, 5]
     defaults:
       run:
         working-directory: unbrowse-settlement
@@ -431,5 +450,22 @@ jobs:
         with:
           node-version: 22
       - run: npm i -g @informalsystems/quint@0.33.1
-      - run: SAMPLES=2000 STEPS=20 spec/coins/check.sh
-      - run: spec/coins/traces.sh && git diff --exit-code -- test/coins/fixtures/quint
+      - run: SECTIONS=${{ matrix.part }} SAMPLES=2000 STEPS=20 spec/coins/check.sh
+      - if: matrix.part == 4
+        run: spec/coins/traces.sh && git diff --exit-code -- test/coins/fixtures/quint
+
+  coins-spec-all:
+    # The one check that says the whole spec passed, under the name it always had. Skipped means no part was asked to
+    # run (a pull request the contracts' files don't reach, once ci.yml chooses jobs by changed files); a part that
+    # failed or was cancelled fails it.
+    name: Route-coin spec
+    needs: coins-spec
+    if: ${{ !cancelled() }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions: {}
+    steps:
+      - env:
+          RESULT: ${{ needs.coins-spec.result }}
+        run: |
+          echo "the parts: $RESULT"
+          case $RESULT in success | skipped) ;; *) exit 1 ;; esac
