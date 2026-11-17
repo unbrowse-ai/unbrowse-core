@@ -93,6 +93,13 @@ pub const App = struct {
     /// My routes: what the owner searches them for, and the page of what it finds shown, from 0.
     routes_query: ui.TextBuffer = .{},
     routes_page: usize = 0,
+    /// The page Activity, the needs on Overview, the leaderboard, the route entries and the browser tabs show, from 0
+    /// (`look.pageRowsBy`).
+    activity_page: usize = 0,
+    needs_page: usize = 0,
+    contributors_page: usize = 0,
+    entries_page: usize = 0,
+    browsers_page: usize = 0,
     /// Command-F was pressed: the search takes the keys when it is next drawn.
     routes_find: bool = false,
     /// Vault: what the owner searches the logins for, and the page shown of the logins it finds and of the sessions.
