@@ -1793,34 +1793,33 @@ async fn mint_at(opts: MintOptions, asked: u8) -> Result<MintedSession, String> 
     let client = std::sync::Arc::new(client);
     let mut chrome = launched;
 
-    // Which page session to walk: when attaching, open our own tab so the
-    // human's open tabs are untouched; when launching, the browser's first
-    // page (Chrome replaces its initial about:blank target as it starts, so
-    // list and attach together, and retry).
+    // Which page session to walk: a blank tab the walk opens itself, in a browser it attached to (so the human's open
+    // tabs are untouched) and in one it launched alike. A launched browser's first page is one Chrome is still setting
+    // up as it starts (its start page, replacing its initial about:blank target): a walk sent there recorded only the
+    // start page's traffic and none of the page it was sent to, while the same walk in a tab of its own recorded the
+    // page. Only where no tab can be opened is the browser's first page walked (list and attach together, and retry).
     let mut session_id = String::new();
     let mut own_tab: Option<String> = None;
-    if opts.cdp_endpoint.is_some() {
-        if let Ok(created) = client
-            .send_command(
-                "Target.createTarget",
-                Some(serde_json::json!({ "url": "about:blank" })),
-                None,
-            )
-            .await
-        {
-            if let Some(id) = created.get("targetId").and_then(|v| v.as_str()) {
-                own_tab = Some(id.to_string());
-                if let Ok(attached) = client
-                    .send_command(
-                        "Target.attachToTarget",
-                        Some(serde_json::json!({ "targetId": id, "flatten": true })),
-                        None,
-                    )
-                    .await
-                {
-                    if let Some(sid) = attached.get("sessionId").and_then(|v| v.as_str()) {
-                        session_id = sid.to_string();
-                    }
+    if let Ok(created) = client
+        .send_command(
+            "Target.createTarget",
+            Some(serde_json::json!({ "url": "about:blank" })),
+            None,
+        )
+        .await
+    {
+        if let Some(id) = created.get("targetId").and_then(|v| v.as_str()) {
+            own_tab = Some(id.to_string());
+            if let Ok(attached) = client
+                .send_command(
+                    "Target.attachToTarget",
+                    Some(serde_json::json!({ "targetId": id, "flatten": true })),
+                    None,
+                )
+                .await
+            {
+                if let Some(sid) = attached.get("sessionId").and_then(|v| v.as_str()) {
+                    session_id = sid.to_string();
                 }
             }
         }
@@ -1872,8 +1871,8 @@ async fn mint_at(opts: MintOptions, asked: u8) -> Result<MintedSession, String> 
     let walked = walk_tab(&client, &session_id, &mut chrome, &opts, asked).await;
     // The tab the walk opened in someone else's browser closes with the walk: a burst of walks must not leave a tab
     // each. Only a door left for a person to pass keeps its tab open: a plain refusal or a page that never answered
-    // shows them nothing to do.
-    if let Some(id) = own_tab {
+    // shows them nothing to do. A browser the walk launched goes with the walk's own handling of it, tab and all.
+    if let Some(id) = own_tab.filter(|_| opts.cdp_endpoint.is_some()) {
         if !walked.as_ref().is_err_and(|e| e.starts_with("mint unresolved (challenge)")) {
             let _ = client.send_command("Target.closeTarget", Some(serde_json::json!({ "targetId": id })), None).await;
         }

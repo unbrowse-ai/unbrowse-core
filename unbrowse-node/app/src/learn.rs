@@ -2806,7 +2806,13 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
                         graph = said;
                         the_sites_own_kept(&mut graph, walked, root);
                     }
-                    Err(unsaid) => eprintln!("   [route] learned by example: {}, which a graph cannot say ({unsaid}); the classifier's graph is kept beside it", counted_body(&kept)),
+                    Err(unsaid) => {
+                        eprintln!("   [route] learned by example: {}, which a graph cannot say ({unsaid}); the classifier's graph is kept beside it", counted_body(&kept));
+                        let read = sent_from_the_graphs_sources(&mut kept, &graph);
+                        if !read.is_empty() {
+                            eprintln!("   [route] the body reads {} from the earlier answer the graph reads them from, not as walked", read.join(", "));
+                        }
+                    }
                 }
                 body = Some(kept);
             }
@@ -3013,6 +3019,44 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     // Both judged now, by this build's rules: a route judged by others is read as unjudged.
     route.read_by = Some(store::ReadBy::current());
     Ok(route)
+}
+
+/// The body kept beside the classifier's graph sends a place from where the graph reads it: where the graph has that
+/// place read from an earlier step's answer (`Derived`) and the body has a step for that answer, the body's own ways
+/// for it (a walked literal, a caller's value spliced into one) give way to the graph's read. A value the walk saw
+/// once is the walk's; one a step answers each time is read from that answer on every call, so state the page hands
+/// over on each load (a cursor, a session, a token) is never sent as recorded. A place the body already reads from
+/// an earlier answer keeps its own reading. Answers the places it changed.
+fn sent_from_the_graphs_sources(body: &mut unbrowse_learn::route::Route, graph: &unbrowse_learn::Graph) -> Vec<String> {
+    let from = unbrowse_learn::body::from_graph(graph, &body.site);
+    let ids: Vec<String> = body.steps.iter().map(|s| s.id.clone()).collect();
+    let mut changed = Vec::new();
+    for step in &mut body.steps {
+        let Some(theirs) = from.steps.iter().find(|s| s.id == step.id) else { continue };
+        for hole in &mut step.holes {
+            if hole.ways.iter().any(|w| !w.expr.reads().is_empty()) {
+                continue;
+            }
+            let Some(read) = theirs.holes.iter().find(|h| h.at == hole.at) else { continue };
+            let reads: Vec<&str> = read.ways.iter().flat_map(|w| w.expr.reads()).collect();
+            let answered_here = |id: &str| ids.iter().position(|s| s == id).is_some_and(|at| ids.iter().position(|s| *s == step.id).is_some_and(|me| at < me));
+            if reads.is_empty() || !reads.iter().all(|id| answered_here(id)) {
+                continue;
+            }
+            hole.ways = read.ways.clone();
+            hole.open = false;
+            changed.push(format!("{} {}", step.id, hole.at));
+        }
+    }
+    // What the body says it learned of those places says so too.
+    for test in &mut body.tests {
+        for seen in test.sightings.iter_mut().flat_map(|s| s.seen.iter_mut()) {
+            if changed.iter().any(|c| *c == format!("{} {}", test.step, seen.at)) {
+                seen.from = unbrowse_learn::route::Source::Read;
+            }
+        }
+    }
+    changed
 }
 
 /// A value the learner by example left open for want of a second sighting (`Unconfirmed`) that the site served whole
@@ -4892,13 +4936,16 @@ pub enum Unlearned {
     /// The page's answer is read only by the page's own code, and this machine runs none (`sandbox::Unheld`: no runtime,
     /// or one that can't be held): what a held runtime would read, the browser still can.
     Runtime(String),
+    /// The walk's capture holds nothing from the walked page's own site, not even its document (`unseen`): the capture
+    /// failed, and says nothing of what loading the page sends. Never a page that needs hands.
+    Unseen(String),
 }
 
 impl std::fmt::Display for Unlearned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Unlearned::Loading => NEEDS_HANDS,
-            Unlearned::Hands(why) | Unlearned::Unwalkable(why) | Unlearned::Gone(why) | Unlearned::Elsewhere(why) | Unlearned::Runtime(why) => why,
+            Unlearned::Hands(why) | Unlearned::Unwalkable(why) | Unlearned::Gone(why) | Unlearned::Elsewhere(why) | Unlearned::Runtime(why) | Unlearned::Unseen(why) => why,
             Unlearned::Nothing(why) => why,
         })
     }
@@ -5334,10 +5381,33 @@ fn learn_goal_from(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, n
     if matches!(r, Err(Unlearned::Loading)) && unbrowse_learn::goal::only_reads(goal) && !asked_values(url, &[]).is_empty() && !own_asks::held_at(own_asks::Ask::Rewalk, "learn::learn_goal_from") {
         r = pick_and_keep(walks, url, goal, who, &id, eye, node, false);
     }
+    // A walk whose capture holds nothing from the page's own site never saw the page: it is walked again, once, whatever
+    // the page asks for. A second capture that fails says so (`Unlearned::Unseen`), never that the page needs hands.
+    if matches!(r, Err(Unlearned::Unseen(_))) && !own_asks::held_at(own_asks::Ask::Rewalk, "learn::learn_goal_from") {
+        eprintln!("   [learn] the walk's capture holds nothing from the page's own site: walked once more");
+        r = pick_and_keep(walks, url, goal, who, &id, eye, node, false);
+    }
     if let Err(e) = &r {
         eye(Eye::Failed { walk: id, error: e.to_string() });
     }
     r
+}
+
+/// Why a walk never saw the page it was sent to, when it didn't: its capture holds no exchange from the walked page's
+/// own site, not its document and not one of its calls (only the browser's own pages, `chrome://` and the like, or
+/// nothing). Such a walk is a capture that failed, not a reading of the page: whatever the page does as it loads is
+/// not in it. None when anything of the site's is there, however little.
+fn unseen(trace: &Trace, url: &str) -> Option<String> {
+    let host = url::Url::parse(url).ok()?.host_str()?.to_string();
+    let site = site_of(&host);
+    let theirs = |e: &Exchange| matches!(e.url.scheme(), "http" | "https") && e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, &site));
+    if trace.exchanges.iter().any(theirs) {
+        return None;
+    }
+    let own = trace.exchanges.iter().filter(|e| !matches!(e.url.scheme(), "http" | "https")).count();
+    Some(format!(
+        "the walk's capture recorded nothing from {site} (not the page's document, nor any of its calls; {own} request(s) of the browser's own pages): the capture failed, which says nothing of whether the page needs clicks or typing"
+    ))
 }
 
 /// The calls agents rejected for `page` (`unbrowse_judge`): the target call of each route judged wrong for the page, and,
@@ -5513,6 +5583,9 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         return Err(Unlearned::Unwalkable(why));
     }
     let mut view = if experiment { view(walks, id).ok_or(Unlearned::Loading)? } else { walk_as(walks, url, id, who, eye)? };
+    if let Some(why) = walks.0.locked().get(&view.walk).and_then(|w| unseen(&w.trace, url)) {
+        return Err(Unlearned::Unseen(why));
+    }
     // One reading for this learn: a reply no standard reader reads, that the page's own code unpacked, reads as what
     // it was turned into, everywhere recognition and the build ask `own_json` (`trace::DecodedGuard`). Computed once
     // from the walk's recording; empty when no reply needs it.
@@ -9049,6 +9122,65 @@ mod tests {
             let compiled = crate::recipe::compile(&route);
             assert!(compiled.as_ref().is_err_and(|why| why.contains("fragment")), "by_example={by_example}: {:?}", compiled.map(|r| serde_json::to_string(&r).unwrap()));
         }
+    }
+
+    /// Where the graph reads a place from an earlier step's answer, the body kept beside it sends that place from the
+    /// same answer, never as the walk recorded it: a cursor the page hands over on each load, held in the body as the
+    /// walk's literal (or as a literal a caller's value was spliced into), would carry the first query's state into
+    /// every later call. A place the body has no earlier step for, and one it already reads, keep their own ways.
+    #[test]
+    fn a_place_the_graph_reads_from_an_earlier_answer_is_never_sent_as_walked() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/search/lamp/", "fields": [], "needs_browser": false, "sets_cookie": false },
+            { "exchange": 1, "method": "POST", "status": 200, "url": "https://shop.example/api/search", "fields": [
+                { "loc": { "in": "json", "key": "/session" }, "class": "derived", "origin": { "exchange": 0, "url": "https://shop.example/search/lamp/", "at": { "from": "json", "pointer": "/listing/session" } } },
+                { "loc": { "in": "json", "key": "/query" }, "class": "input", "name": "q", "secret": false, "default": "lamp" }
+            ], "needs_browser": false, "sets_cookie": false }
+        ]}))
+        .unwrap();
+        let mut body = unbrowse_learn::body::from_graph(&graph, "shop.example");
+        let api = body.steps.iter().position(|s| s.method == "POST").unwrap();
+        let cursor = || unbrowse_learn::route::Expr::text("eyJxdWVyeSI6ImxhbXAiLCJvZmZzZXQiOjQ4fQ==");
+        // The body as the learner by example held it: the walk's cursor, open.
+        let session = body.steps[api].holes.iter_mut().find(|h| h.at == unbrowse_learn::route::Place::Json("/session".into())).unwrap();
+        session.ways = vec![unbrowse_learn::route::Way { rung: 0, expr: cursor() }];
+        session.open = true;
+        let query_before = body.steps[api].holes.iter().find(|h| h.at == unbrowse_learn::route::Place::Json("/query".into())).unwrap().ways.clone();
+        let changed = sent_from_the_graphs_sources(&mut body, &graph);
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        let session = body.steps[api].holes.iter().find(|h| h.at == unbrowse_learn::route::Place::Json("/session".into())).unwrap();
+        assert!(!session.open && session.ways.iter().all(|w| !w.expr.reads().is_empty() || w.expr != cursor()), "{:?}", session.ways);
+        assert!(session.ways[0].expr.reads() == vec![body.steps[0].id.as_str()], "read from the page's answer: {:?}", session.ways);
+        assert_eq!(body.steps[api].holes.iter().find(|h| h.at == unbrowse_learn::route::Place::Json("/query".into())).unwrap().ways, query_before, "the caller's place keeps its way");
+        // A body with no step for the answer the graph reads keeps the walk's value: there is nothing to read it from.
+        let mut alone = unbrowse_learn::body::from_graph(&graph, "shop.example");
+        alone.steps.retain(|s| s.method == "POST");
+        let session = alone.steps[0].holes.iter_mut().find(|h| h.at == unbrowse_learn::route::Place::Json("/session".into())).unwrap();
+        session.ways = vec![unbrowse_learn::route::Way { rung: 0, expr: cursor() }];
+        assert!(sent_from_the_graphs_sources(&mut alone, &graph).is_empty());
+    }
+
+    /// A walk whose capture holds nothing from the walked page's own site (only the browser's start page) never saw
+    /// the page: it reads as a capture that failed, never as a page that needs hands. Anything of the site's, its
+    /// document on another of its hosts included, is the page seen.
+    #[test]
+    fn a_walk_with_nothing_from_the_pages_own_site_is_a_capture_that_failed() {
+        let url = "https://www.shop.example/search/m3%20screws";
+        let start_page = |path: &str| walked("GET", &format!("chrome://new-tab-page/{path}"), "", false);
+        let blind = Trace { exchanges: vec![start_page("strings.m.js"), start_page("icons/search.svg")], inputs: Vec::new() };
+        let why = unseen(&blind, url).expect("nothing of the site's is in the walk");
+        assert!(why.contains("shop.example") && why.contains("capture failed") && why != NEEDS_HANDS, "{why}");
+        assert_ne!(Unlearned::Unseen(why).to_string(), Unlearned::Loading.to_string());
+        assert!(unseen(&Trace { exchanges: Vec::new(), inputs: Vec::new() }, url).is_some(), "an empty capture saw nothing either");
+        let mut seen = blind.clone();
+        seen.exchanges.push(walked("GET", "https://shop.example/search/m3%20screws", "<html>results</html>", true));
+        assert_eq!(unseen(&seen, url), None, "the site's document on another of its hosts is the page seen");
+        let mut called = blind.clone();
+        called.exchanges.push(walked("POST", "https://api.shop.example/search", "{}", false));
+        assert_eq!(unseen(&called, url), None, "one call of the site's is the page seen");
+        let mut elsewhere = blind;
+        elsewhere.exchanges.push(walked("GET", "https://cdn.other.example/app.js", "", false));
+        assert!(unseen(&elsewhere, url).is_some(), "another site's traffic is not the page");
     }
 
     /// A walked address with a fragment of any shape keeps what the page made from it at home: a token in a path-style
