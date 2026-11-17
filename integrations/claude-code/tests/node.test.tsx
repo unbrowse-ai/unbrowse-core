@@ -3,7 +3,7 @@ import type { On } from 'claude-code'
 
 import {
   addMeasured, addTo, answers, cardText, failedRoute, fmtTokens, fmtUsdc, forModel, ledgerSaved, parseActivity,
-  parseOutput, promptSection, receiptFrom, routeIndex, routeTools, savedTokens,
+  parseOutput, persistedPath, promptSection, receiptFrom, routeIndex, routeTools, savedTokens,
 } from '../hooks/register'
 import type { Ledger } from '../types'
 
@@ -83,6 +83,14 @@ test('local read routes become tools with their own inputs; writes, remote and s
   expect(idx.count).toBe(3)
   expect(idx.sites.map(s => s.site)).toContain('www.lazada.sg')
   expect(promptSection(idx)).toContain('- www.lazada.sg: search products')
+})
+
+test('a reply saved to a file is found by the path its pointer names', () => {
+  const pointer = [{ type: 'text', text: '<persisted-output>Output too large (106.3KB). Full output saved to: /Users/me/.claude/projects/p/s/tool-results/mcp-plugin_unbrowse_unbrowse-unbrowse_search-1-abc.txt\nPreview: ...</persisted-output>' }]
+  expect(persistedPath(pointer)).toBe('/Users/me/.claude/projects/p/s/tool-results/mcp-plugin_unbrowse_unbrowse-unbrowse_search-1-abc.txt')
+  const quoted = [{ type: 'text', text: "Output saved to '/Users/me/x/tool-results/a-1.txt'. Read it with offset." }]
+  expect(persistedPath(quoted)).toBe('/Users/me/x/tool-results/a-1.txt')
+  expect(persistedPath(mcpText(CALLED).content)).toBe(null)
 })
 
 test('reads the node\'s activity log, skipping a cut line', () => {
