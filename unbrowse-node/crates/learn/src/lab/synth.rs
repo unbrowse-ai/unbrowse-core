@@ -157,6 +157,9 @@ pub struct Lab<'a> {
     /// The places a cut function was found for and refused, with why: the reads it makes that the node holds no source
     /// for ([`Lab::refusals`]).
     refused: RefCell<Vec<(Loc, String)>>,
+    /// The names of the values the walk kept as secrets (a password, a message the site never said back): the
+    /// caller's to give like any other, but their walked value is never kept on the body nor shown to the proposer.
+    secrets: Vec<String>,
 }
 
 /// One sighting as a world: what a way is worked out against to see whether it makes what that sighting sent.
@@ -306,7 +309,7 @@ fn way(expr: Expr) -> Way {
 
 impl<'a> Lab<'a> {
     pub fn new(walks: &'a [Walk<'a>]) -> Self {
-        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None, sender: None, scripts: Vec::new(), tables: Vec::new(), proposer: None, storage: Vec::new(), refused: RefCell::new(Vec::new()) }
+        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None, sender: None, scripts: Vec::new(), tables: Vec::new(), proposer: None, storage: Vec::new(), refused: RefCell::new(Vec::new()), secrets: Vec::new() }
     }
 
     /// The lab with what each walk's page kept in its storage when it made the call, by walk (None: that walk's
@@ -374,6 +377,18 @@ impl<'a> Lab<'a> {
     }
 
     /// The lab offered the tables the sending script of the call [`Lab::reading`] names ships (`slice::tables`).
+    /// The lab with the names of the values the walk kept as secrets ([`Lab::is_secret`]).
+    pub fn with_secrets(mut self, names: Vec<String>) -> Self {
+        self.secrets = names;
+        self
+    }
+
+    /// Whether the walk asked the value it names as a secret: the caller's slot, whose walked value no body keeps and
+    /// no proposer is shown.
+    pub fn is_secret(&self, name: &str) -> bool {
+        self.secrets.iter().any(|s| s == name)
+    }
+
     pub fn with_tables(mut self, tables: Vec<Vec<serde_json::Value>>) -> Self {
         self.tables = tables;
         self
@@ -1177,7 +1192,8 @@ impl<'a> Lab<'a> {
                 made.left = self.formats_left(&seen, &slot.loc, &values, &expr, !same).or_else(|| self.listed_left(&seen, &slot.loc, &values, &expr, !same));
                 // Where readings are left standing, the proposer (if any) is shown them and names one; it is one the
                 // search held to every sighting, and the site's tests judge it after.
-                if let (Some(left), Some(proposer)) = (made.left.as_mut(), self.proposer.as_ref()) {
+                let shows_a_secret = expr.slots().iter().any(|n| self.is_secret(n));
+                if let (Some(left), Some(proposer), false) = (made.left.as_mut(), self.proposer.as_ref(), shows_a_secret) {
                     if let Some(i) = crate::lab::propose::which_reading(proposer, &slot.loc.to_string(), &made.sent, &left.readings, &left.separates) {
                         left.readings.swap(0, i);
                         left.by_proposer = true;
@@ -1723,7 +1739,7 @@ pub(crate) mod tests {
     /// walk sent. The site is a fixture here; the engine names none.
     #[test]
     fn a_header_a_function_of_the_sending_script_makes_is_cut_and_run() {
-        if crate::sandbox::runtime().is_none() {
+        if !crate::sandbox::available() {
             eprintln!("no signing runtime on this machine: the sender-program test is skipped");
             return;
         }
@@ -1759,7 +1775,7 @@ pub(crate) mod tests {
     /// never sends) makes a value the sandbox cannot reproduce: the program is refused, and the place stays open.
     #[test]
     fn a_function_that_reads_a_value_the_call_does_not_carry_is_refused() {
-        if crate::sandbox::runtime().is_none() {
+        if !crate::sandbox::available() {
             eprintln!("no signing runtime on this machine: the refusal test is skipped");
             return;
         }

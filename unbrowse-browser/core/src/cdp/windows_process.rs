@@ -60,7 +60,14 @@ impl Drop for Desktop {
 }
 
 impl Child {
-    pub fn spawn(program: &Path, args: &[String], headless: bool) -> io::Result<Self> {
+    /// `debugger`: the child's ends of the debugger's pipes, which it finds as fds 3 (it reads) and 4 (it writes), the
+    /// way `--remote-debugging-pipe` looks for them.
+    pub fn spawn(
+        program: &Path,
+        args: &[String],
+        headless: bool,
+        debugger: Option<(&std::io::PipeReader, &std::io::PipeWriter)>,
+    ) -> io::Result<Self> {
         // Resolve relative paths without relying on CreateProcess's executable
         // search rules. Chrome discovery and --executable-path supply a path.
         let program = std::fs::canonicalize(program)?;
@@ -120,9 +127,29 @@ impl Child {
         let (stderr_reader, stderr_writer) = io::pipe()?;
         let null_handle = inheritable(null_file.as_raw_handle() as HANDLE)?;
         let stderr_handle = inheritable(stderr_writer.as_raw_handle() as HANDLE)?;
+        let pipe_handles = match debugger {
+            Some((reads, writes)) => Some((
+                inheritable(reads.as_raw_handle() as HANDLE)?,
+                inheritable(writes.as_raw_handle() as HANDLE)?,
+            )),
+            None => None,
+        };
         // The handle allowlist excludes the job, the desktop, and all other
         // daemon handles, even when another thread is spawning concurrently.
-        let handles = [raw(&null_handle), raw(&stderr_handle)];
+        let mut handles = vec![raw(&null_handle), raw(&stderr_handle)];
+        if let Some((ref r, ref w)) = pipe_handles {
+            handles.extend([raw(r), raw(w)]);
+        }
+        // The C runtime's inherited descriptors: Chrome reads its debugger's pipe as fds 3 and 4 (`_get_osfhandle`).
+        let mut crt_fds = pipe_handles.as_ref().map(|(r, w)| {
+            crt_descriptors(&[
+                (FOPEN | FDEV, raw(&null_handle)),
+                (FOPEN | FDEV, raw(&null_handle)),
+                (FOPEN | FPIPE, raw(&stderr_handle)),
+                (FOPEN | FPIPE, raw(r)),
+                (FOPEN | FPIPE, raw(w)),
+            ])
+        });
         let jobs = [raw(&job)];
         let mut attributes = AttributeList::new(2)?;
         attributes.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
@@ -140,6 +167,10 @@ impl Child {
             null_mut()
         };
         startup.lpAttributeList = attributes.as_ptr();
+        if let Some(ref mut block) = crt_fds {
+            startup.StartupInfo.cbReserved2 = block.len() as u16;
+            startup.StartupInfo.lpReserved2 = block.as_mut_ptr();
+        }
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: All strings, attribute values and inherited handles stay
         // alive through CreateProcessW. The environment and cwd are inherited,
@@ -210,6 +241,22 @@ impl Drop for Child {
         let _ = self.kill();
         let _ = self.wait();
     }
+}
+
+const FOPEN: u8 = 0x01;
+const FPIPE: u8 = 0x08;
+const FDEV: u8 = 0x40;
+
+/// The block the Microsoft C runtime reads its inherited descriptors from (`STARTUPINFO.lpReserved2`): a count, a
+/// flag byte per descriptor, then a handle per descriptor, packed.
+fn crt_descriptors(fds: &[(u8, HANDLE)]) -> Vec<u8> {
+    let mut block = Vec::with_capacity(4 + fds.len() * (1 + size_of::<HANDLE>()));
+    block.extend_from_slice(&(fds.len() as u32).to_le_bytes());
+    block.extend(fds.iter().map(|(flags, _)| *flags));
+    for (_, handle) in fds {
+        block.extend_from_slice(&(*handle as usize).to_le_bytes());
+    }
+    block
 }
 
 /// Attribute storage must be aligned and must outlive CreateProcessW.
@@ -447,6 +494,7 @@ mod tests {
             &std::env::current_exe().unwrap(),
             &helper_args("tree_helper"),
             true,
+            None,
         )
         .unwrap();
         std::fs::write(test_dir().join("root.pid"), child.id().to_string()).unwrap();
@@ -463,6 +511,7 @@ mod tests {
                 &std::env::current_exe().unwrap(),
                 &helper_args("tree_helper"),
                 headless,
+                None,
             )
             .unwrap();
             let actual_desktop = wait_for_file(&dir.path().join("desktop.txt"));
@@ -495,6 +544,7 @@ mod tests {
             &std::env::current_exe().unwrap(),
             &helper_args("tree_helper"),
             false,
+            None,
         )
         .unwrap();
         let leaf_pid: u32 = wait_for_file(&dir.path().join("leaf.pid")).parse().unwrap();
@@ -560,6 +610,6 @@ mod tests {
     #[test]
     fn missing_executable_fails_without_starting_process() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(Child::spawn(&dir.path().join("missing.exe"), &[], true).is_err());
+        assert!(Child::spawn(&dir.path().join("missing.exe"), &[], true, None).is_err());
     }
 }

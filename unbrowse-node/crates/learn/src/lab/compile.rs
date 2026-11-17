@@ -244,7 +244,8 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
     for expr in steps.iter().flat_map(|s| &s.holes).flat_map(|h| &h.ways).flat_map(|w| w.expr.all()) {
         if let Expr::Slot { name, or, .. } = expr {
             if !slots.iter().any(|s| s.name == *name) {
-                slots.push(route::Slot { name: name.clone(), secret: false, example: or.clone(), choices: Vec::new() });
+                let secret = lab.is_secret(name);
+                slots.push(route::Slot { name: name.clone(), secret, example: or.clone().filter(|_| !secret), choices: Vec::new() });
             }
         }
     }
@@ -268,7 +269,7 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
     // A slot the ways say only is free text is shown to the proposer, where there is one, with every walk's value of
     // it; a place it names is kept only where every one of those values is a place's name (`propose::kind_of`).
     if let Some(proposer) = lab.proposer() {
-        for (name, kind) in kinds.iter_mut().filter(|(_, k)| **k == route::meaning::Kind::Text) {
+        for (name, kind) in kinds.iter_mut().filter(|(_, k)| **k == route::meaning::Kind::Text).filter(|(name, _)| !lab.is_secret(name)) {
             let values: Vec<String> = lab.walks.iter().filter_map(|w| w.asked.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())).collect();
             if let Some(proposed) = crate::lab::propose::kind_of(proposer, name, &values) {
                 *kind = proposed;
@@ -287,7 +288,61 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
         .filter_map(|(walk, i)| Some((lab.walks[walk].trace.exchanges.get((*i)?)?.own_json()?, lab.walks[walk].asked.clone())))
         .collect();
     body.meaning = route::meaning::Meaning { kinds, records: crate::lab::meaning::records(&replies) };
+    for way in body.steps.iter_mut().flat_map(|s| s.holes.iter_mut()).flat_map(|h| h.ways.iter_mut()) {
+        way.expr = way.expr.with_no_walked_value_for(&|n| lab.is_secret(n));
+    }
+    named_by_their_fields(&mut body);
     Some(body)
+}
+
+/// Each slot named as the classifier names an input (`graph::input_name`): the name the walk asked it by, unless that
+/// name says nothing of the field (a snapshot's ref, `@e7`, renumbered by every snapshot, or the control's kind), when
+/// it is the key the call sends it under. Done once the body is built, since the lab looks each value up by the name
+/// it was asked by. A slot two places would name apart, or whose new name another slot holds, keeps its name.
+fn named_by_their_fields(body: &mut route::Route) {
+    let mut named: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for hole in body.steps.iter().flat_map(|s| &s.holes) {
+        let loc = crate::body::loc_of(&hole.at);
+        for name in hole.ways.iter().flat_map(|w| w.expr.slots()) {
+            let new = crate::graph::input_name(name, &loc);
+            if new == name {
+                continue;
+            }
+            match named.get(name) {
+                Some(Some(was)) if *was != new => {
+                    named.insert(name.to_string(), None);
+                }
+                Some(_) => {}
+                None => {
+                    named.insert(name.to_string(), Some(new));
+                }
+            }
+        }
+    }
+    let held: BTreeSet<String> = body.slots.iter().map(|s| s.name.clone()).collect();
+    let rename: BTreeMap<String, String> = named.into_iter().filter_map(|(old, new)| new.filter(|n| !held.contains(n)).map(|n| (old, n))).collect();
+    if rename.is_empty() {
+        return;
+    }
+    let to = |n: &str| rename.get(n).cloned();
+    for way in body.steps.iter_mut().flat_map(|s| s.holes.iter_mut()).flat_map(|h| h.ways.iter_mut()) {
+        way.expr = way.expr.with_slots_renamed(&to);
+    }
+    for slot in body.slots.iter_mut() {
+        if let Some(new) = to(&slot.name) {
+            slot.name = new;
+        }
+    }
+    for (old, new) in &rename {
+        if let Some(kind) = body.meaning.kinds.remove(old) {
+            body.meaning.kinds.insert(new.clone(), kind);
+        }
+    }
+    for says in body.meaning.records.iter_mut().flat_map(|r| r.fields.iter_mut()).filter_map(|f| f.says.as_mut()) {
+        if let Some(new) = to(says) {
+            *says = new;
+        }
+    }
 }
 
 /// The plan to learn a route again (`route::Plan`): the page it was learned on (`page`, the first walk's own address),
@@ -525,7 +580,10 @@ pub fn body_by_example_stored(first: &Trace, page: &str, others: &[&Trace], is_t
     let first = crate::graph::without_its_door(first, &is_target);
     let at = first.exchanges.iter().rposition(&is_target).ok_or("the walk does not hold the call")?;
     let walked = url::Url::parse(page).map_err(|e| format!("the page's address does not read: {e}"))?;
-    let asked: Vec<(String, String)> = first.inputs.iter().filter(|i| !i.secret).map(|i| (i.name.clone(), i.value.clone())).collect();
+    // A value the walk kept as a secret is asked as any other is: the caller's to give. Only its walked value is never
+    // kept (`Lab::with_secrets`).
+    let asked: Vec<(String, String)> = first.inputs.iter().map(|i| (i.name.clone(), i.value.clone())).collect();
+    let secrets: Vec<String> = first.inputs.iter().filter(|i| i.secret).map(|i| i.name.clone()).collect();
     // A walk with no page of its own was asked nothing that can be read, and is no sighting.
     let again: Vec<(Trace, Vec<(String, String)>, Option<crate::sandbox::Storage>)> = others
         .iter()
@@ -585,7 +643,7 @@ pub fn body_by_example_stored(first: &Trace, page: &str, others: &[&Trace], is_t
         .unwrap_or_default();
     // What each walk's page kept in its storage when it made the call (`storage_when_called`): a value the call
     // sends that the page held there is the storage's, and a cut function that reads the storage is held to it.
-    let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts).with_tables(tables).with_proposer(crate::lab::propose::configured()).stored(stores);
+    let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts).with_tables(tables).with_proposer(crate::lab::propose::configured()).stored(stores).with_secrets(secrets);
     let body = route(&lab, at, &site).ok_or("the lab wrote no step for the call")?;
     // A function cut from the sending script and refused says why, naming the read the node has no source for.
     for (loc, why) in lab.refusals() {
@@ -594,9 +652,9 @@ pub fn body_by_example_stored(first: &Trace, page: &str, others: &[&Trace], is_t
     // A fallback says so (`AGENTS.md`): without a JavaScript runtime, the sending script's constants (the digest
     // search's parts) and its functions (a cut program) cannot be searched, so a header the script makes stays open.
     // Say it once, naming the places, when a sender was in hand and a runtime would have been the only thing to try.
-    if saw_sender && !crate::sandbox::available() {
+    if let Some(why) = crate::sandbox::unheld().filter(|_| saw_sender) {
         let open: Vec<route::Place> = lab.holes(at).into_iter().filter(|h| h.kind == Kind::Open && matches!(h.at, Loc::Header(_))).map(|h| place_of(&h.at)).collect();
-        if let Some(line) = no_runtime_note(&open) {
+        if let Some(line) = no_runtime_note(&open, why) {
             eprintln!("   [route] {line}");
         }
     }
@@ -604,14 +662,14 @@ pub fn body_by_example_stored(first: &Trace, page: &str, others: &[&Trace], is_t
     Ok(ByExample { body, graph })
 }
 
-/// The line a learn says when it has no JavaScript runtime and so searched the sending script neither for the
+/// The line a learn says when it runs no page's code (no runtime, or one that can't be held: `sandbox::Unheld`) and so searched the sending script neither for the
 /// constants a digest is made over ([`crate::slice::literals`]) nor for a function to cut and run
 /// ([`crate::lab::synth::Lab::program`]): a header the script makes stays open, and the line names which. None when
 /// nothing was left open, so a machine with a runtime, or one with no such header, says nothing.
-pub fn no_runtime_note(open: &[route::Place]) -> Option<String> {
+pub fn no_runtime_note(open: &[route::Place], why: crate::sandbox::Unheld) -> Option<String> {
     (!open.is_empty()).then(|| {
         let places = open.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
-        format!("the search ran without the sending script's constants or functions: no JavaScript runtime on this machine; left open: {places}")
+        format!("the search ran without the sending script's constants or functions: {}; left open: {places}", why.said())
     })
 }
 
@@ -684,6 +742,60 @@ mod tests {
         assert_eq!(learned.body.asked(), ["q"]);
     }
 
+    /// A value the walk asked by the ref its snapshot numbered the control by (`@e7`), or by the control's kind, is
+    /// offered under the key the call sends it as, as the classifier names an input (`graph::input_name`): a ref is
+    /// renumbered by every snapshot, and a caller passes the field by its name. A name that says what it fills stays.
+    #[test]
+    fn a_value_asked_by_a_snapshots_ref_is_offered_by_the_key_the_call_sends_it_as() {
+        use crate::lab::sighting::tests::call;
+        let mut first = crate::trace::Trace {
+            exchanges: vec![
+                call("GET", "https://bank.example/transfer", &[], None, "<html></html>"),
+                call("POST", "https://bank.example/api/transfer?toAccount=28440&amount=15&note=rent", &[], None, r#"{"ok":true,"id":991}"#),
+            ],
+            inputs: vec![crate::trace::Input::new("@e7", "28440"), crate::trace::Input::new("textbox", "15"), crate::trace::Input::new("note", "rent")],
+        };
+        first.exchanges[0].resource_type = Some("Document".into());
+        let is_target = |e: &Exchange| e.url.path() == "/api/transfer";
+        let learned = body_by_example(&first, "https://bank.example/transfer", &[], is_target, None).expect("one walk writes a body");
+        let mut asked = learned.body.asked();
+        asked.sort();
+        assert_eq!(asked, ["amount", "note", "toAccount"], "{}", serde_json::to_string(&learned.body).unwrap());
+        let step = learned.body.steps.iter().find(|s| s.url.contains("/api/transfer")).unwrap();
+        let to = step.holes.iter().find(|h| h.at == route::Place::Query("toAccount".into())).expect("a hole at toAccount");
+        assert_eq!(to.ways[0].expr.slots(), ["toAccount"]);
+    }
+
+    /// A value the walk kept as a secret (a message the site never said back, a password) is the caller's to give, as
+    /// the classifier keeps it: a secret slot under the name the page gave its field. Its walked value is kept
+    /// nowhere on the body, neither as the slot's example nor as text sent as walked.
+    #[test]
+    fn a_typed_secret_is_the_callers_slot_and_its_value_is_kept_nowhere() {
+        use crate::lab::sighting::tests::call;
+        let typed = "meet at noon by the gate";
+        let mut first = crate::trace::Trace {
+            exchanges: vec![
+                call("GET", "https://shop.example/p/77001", &[], None, "<html></html>"),
+                call("POST", "https://shop.example/api/item/77001/offer", &[], Some(&format!(r#"{{"message":"{typed}"}}"#)), r#"{"ok":true}"#),
+            ],
+            inputs: vec![crate::trace::Input { name: "Type here...".into(), value: typed.into(), secret: true }],
+        };
+        first.exchanges[0].resource_type = Some("Document".into());
+        let is_target = |e: &Exchange| e.url.path().ends_with("/offer");
+        let learned = body_by_example(&first, "https://shop.example/p/77001", &[], is_target, None).expect("one walk writes a body");
+        let said = serde_json::to_string(&learned.body).unwrap();
+        assert_eq!(learned.body.asked(), ["Type here..."], "{said}");
+        let slot = &learned.body.slots[0];
+        assert!(slot.secret && slot.example.is_none(), "{said}");
+        assert!(!said.contains(typed), "the typed value is kept nowhere: {said}");
+        let graph = learned.graph.expect("a graph says the body");
+        let input = graph.steps.iter().flat_map(|s| &s.fields).find_map(|f| match &f.class {
+            crate::graph::Class::Input { name, secret, default, .. } => Some((name.clone(), *secret, default.clone())),
+            _ => None,
+        });
+        assert_eq!(input, Some(("Type here...".to_string(), true, None)));
+    }
+
     /// A place one walk cannot explain is sent as walked, plain: "open" is a mark for the learner, for a second
     /// sighting to settle, and never a reason for a browser at call time. Found on a bank site driven by hand, where
     /// a one-walk body sent its call through the browser (35 to 64 s) where the classifier's answered plain in 1.3 s.
@@ -717,11 +829,15 @@ mod tests {
     /// call that left no such header open, says nothing.
     #[test]
     fn without_a_runtime_the_search_says_so_and_names_what_it_left_open() {
-        assert_eq!(no_runtime_note(&[]), None, "nothing open: nothing said");
-        let line = no_runtime_note(&[route::Place::Header("x-sig".into())]).expect("a header left open says so");
+        use crate::sandbox::Unheld;
+        assert_eq!(no_runtime_note(&[], Unheld::NoRuntime), None, "nothing open: nothing said");
+        let line = no_runtime_note(&[route::Place::Header("x-sig".into())], Unheld::NoRuntime).expect("a header left open says so");
         assert!(line.contains("no JavaScript runtime"), "it says why: {line}");
         assert!(line.contains("constants or functions"), "it says what was not searched: {line}");
         assert!(line.contains("x-sig"), "it names the place left open: {line}");
+        // A runtime there but unable to be held is not said to be none: it is said as the probe found it.
+        let old = no_runtime_note(&[route::Place::Header("x-sig".into())], Unheld::Lacks("has no permission model (process.permission); a newer Node has it".into())).expect("a header left open says so");
+        assert!(old.contains("has no permission model") && !old.contains("no JavaScript runtime"), "{old}");
     }
 
     /// The plan's page holds each word it was asked as that slot's `{name}`, in the query, the path and the fragment;

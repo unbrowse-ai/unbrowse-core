@@ -1,11 +1,14 @@
 """The settlement invariants, read from the chain (and, for what a line was, from the payers' own receipt files):
 
-  settlement-unb-covers-every-bond              UNB held >= every wallet's own UNB here (its stake and what cooled out of the bond)
-  settlement-usdc-equals-its-liabilities        USDC held == deposits + escrow + vesting + burn buffer
+  settlement-holds-no-unb                       there is no bond: Settlement holds no UNB at all
+  settlement-usdc-equals-its-liabilities        USDC held == deposits + escrow + burn buffer + route shares held
   each-line-is-paid-at-most-once                no line claimed more often than it was signed; claimed <= cap, <= signed
-  serving-share-pays-the-node-that-served       a claimed line's serving share reaches the server it names, and a
-                                                payer never earns from its own line
-  vesting-stays-withdrawable                    withdrawVested fits the block gas limit for every earner
+  the-fetch-holds-exactly-what-it-owes          CoinFetch's USDC == what it accounts for: parked buys and what it owes
+                                                contributors (`coin.split`)
+  only-a-claims-contributors-are-owed           a claim makes the fetch owe only the credited contributors of the
+                                                entries it paid; no server earns a share (`fees.server` = 0)
+  the-route-share-stays-withdrawable            `CoinFetch.withdraw` fits the block gas limit for every contributor
+                                                it owes
 
 These are the forge invariants of unbrowse-settlement/test/lean/Invariants.t.sol, checked on the deployment the nodes
 really use, under the traffic they really make. Every chain read is pinned to one block so a block mined between
@@ -21,8 +24,6 @@ import helper_chain as C
 import helper_nodes as N
 
 USDC_UNITS = 10**6
-# bond.withheld_share in papers/params.toml (spec §85, R6.9): half of each claim of a wallet that lists.
-WITHHELD_SHARE_BPS = 5_000
 
 
 def check():
@@ -40,7 +41,7 @@ def check():
 
 def _check():
     c = C.contracts()
-    s, usdc, unb = c["settlement"], c["usdc"], c["unb"]
+    s, usdc, unb, fetch = c["settlement"], c["usdc"], c["unb"], c["fetch"]
     at = C.block_number()
     if C.rolled_back(at):
         print("settlement check skipped: the chain restarted from an older state", flush=True)
@@ -50,31 +51,34 @@ def _check():
     # contributor and domain of every entry known, as the chain has them at `at` (there is no listing event).
     known = {e: s.call("entry", e, block=at) for e in C.entries_known(s, at)}
     wallets = {N.PLATFORM, *N.OWNER.values()}
-    for ev, field in (("Deposited", "payer"), ("Vesting", "who"), ("BondWithheld", "identity"), ("BondFilled", "identity"), ("Joined", "identity")):
-        wallets |= {l[field].lower() for l in s.logs(ev, at)}
+    wallets |= {l["payer"].lower() for l in s.logs("Deposited", at)}
     agents = N.agents()
     wallets |= {a["address"] for a in agents}
+    contributor_of = {e: v.contributor.lower() for e, v in known.items() if int(v.contributor, 16)}
+    contributors = set(contributor_of.values())
 
-    # settlement-unb-covers-every-bond
-    bonded = 0
-    for w in wallets:
-        # `filled` is the wallet's own UNB held here: its stake and what cooled out of the bond (Invariants.t.sol bonded()).
-        bonded += s.call("bondOf", w, block=at).filled
+    # settlement-holds-no-unb (Invariants.t.sol invariant_settlementHoldsNoUnb): there is no bond to hold, and every
+    # unit the burn batch buys it destroys in the same call (R4.6).
     held_unb = unb.call("balanceOf", s.address, block=at)[0]
-    always_greater_than_or_equal_to(held_unb, bonded, "Settlement's UNB covers every bond and everything unbonding", {"block": at})
+    always(held_unb == 0, "Settlement holds no UNB", {"block": at, "held": held_unb})
 
-    # settlement-usdc-equals-its-liabilities
+    # settlement-usdc-equals-its-liabilities (invariant_settlementUsdcEqualsItsLiabilities)
     deposits = sum(s.call("account", w, block=at)[0] for w in wallets)
     domains = {v.domainHash for v in known.values() if int(v.domainHash, 16)}
     escrow = sum(s.call("escrow", d, block=at)[0] for d in domains)
-    vesting = {w: s.call("vestingOf", w, block=at)[0] + s.call("vestedOf", w, block=at)[0] for w in wallets}
     burn_buffer = s.call("burnBuffer", block=at)[0]
+    held_route = s.call("heldRoute", block=at)[0]
     held_usdc = usdc.call("balanceOf", s.address, block=at)[0]
-    owed = deposits + escrow + sum(vesting.values()) + burn_buffer
-    always(held_usdc == owed, "Settlement's USDC equals its deposits, escrow, vesting and burn buffer", {"block": at, "held": held_usdc, "deposits": deposits, "escrow": escrow, "vesting": sum(vesting.values()), "burn_buffer": burn_buffer})
+    owed = deposits + escrow + burn_buffer + held_route
+    always(held_usdc == owed, "Settlement's USDC equals its deposits, escrow, burn buffer and the route shares it holds", {"block": at, "held": held_usdc, "deposits": deposits, "escrow": escrow, "burn_buffer": burn_buffer, "held_route": held_route})
 
-    # Which payer each agent key is, from the workload's own record of the keys it made.
-    payer_of = {a["address"]: N.OWNER[a["node"]] for a in agents}
+    # the-fetch-holds-exactly-what-it-owes (invariant_theFetchHoldsExactlyWhatItOwes): every unit a line sends the
+    # fetch is owed to a contributor, parked for a buy, paid to stakers or spent on a buy within the claim.
+    accounted = fetch.call("accounted", block=at)[0]
+    fetch_usdc = usdc.call("balanceOf", fetch.address, block=at)[0]
+    always(fetch_usdc == accounted, "the fetch holds exactly the USDC it accounts for", {"block": at, "held": fetch_usdc, "accounted": accounted})
+
+    # Which node and key index each agent key is, from the workload's own record of the keys it made.
     index_of = {a["address"]: (a["node"], a["idx"]) for a in agents}
     lines = {}
     for name in N.CALLERS:
@@ -88,12 +92,6 @@ def _check():
             for e, l in lines.get((name, idx), [])
             if l.get("passed") and str(l.get("entry", "")).lower() == entry and l.get("index") == index and (epochs is None or e in epochs)
         ]
-
-    def claimable_epochs(block):
-        """The voucher epochs a claim mined in `block` can be for: the block's epoch and the one before (the window)."""
-        # The contract's own epoch at that block, however it counts them (spec R0.7 counts in blocks; the code may not).
-        now = s.call("epoch", block=block)[0]
-        return {now, now - 1}
 
     # each-line-is-paid-at-most-once
     times = {}
@@ -115,85 +113,38 @@ def _check():
             cap = s.call("termsFor", payer, agent, epoch, block=at)[0]
             always_less_than_or_equal_to(got, cap, "the claims of an epoch never pass its agent key's cap", {"agent": agent, "epoch": epoch})
 
-    # serving-share-pays-the-node-that-served
-    contributor_of = {e: v.contributor.lower() for e, v in known.items()}
+    # only-a-claims-contributors-are-owed: the fetch owes a claim's route share to the credited contributor of an entry
+    # it paid, and to nobody else; no server is paid a share of a line (`fees.server` = 0).
+    owed_ev = fetch.events["ContributorOwed"]
     for tx in sorted({ev["tx"] for ev in claimed}):
         r = C.receipt(tx)
         if not r:
             continue
-        vest_topic, withheld_topic = s.topic("Vesting"), s.topic("BondWithheld")
-        earned = {"0x" + l["topics"][1][-40:] for l in r["logs"] if l["address"].lower() == s.address.lower() and l["topics"][0] in (vest_topic, withheld_topic)}
-        named, may_earn = set(), set()
-        epochs = claimable_epochs(int(r["blockNumber"], 16))
-        for ev in (e for e in claimed if e["tx"] == tx):
-            payer, agent, entry = ev["payer"].lower(), ev["agent"].lower(), ev["entryId"].lower()
-            own = {payer} | {a for a, p in payer_of.items() if p == payer}
-            may_earn.add(contributor_of.get(entry, ""))
-            # Indexes restart in each epoch's file: a line is told apart only when one claimable epoch has it.
-            candidates = signed_lines(agent, entry, ev["index"], epochs)
-            if len(candidates) != 1:
-                continue
-            for _e, line in candidates:
-                for h in line.get("holders") or []:
-                    h = h.lower()
-                    if h not in own and h != "0x" + "0" * 40:
-                        named.add(h)
-                        may_earn.add(h)
-        for h in named:
-            always_or_unreachable(h in earned, "the serving share of a claimed line reaches the server it names", {"tx": tx, "server": h})
-        sometimes(len(named) > 0, "a claimed line named a server other than its payer", {"tx": tx})
-        for w in earned:
-            if any(len(signed_lines(e["agent"].lower(), e["entryId"].lower(), e["index"], epochs)) != 1 for e in claimed if e["tx"] == tx):
-                break  # a line this claim paid isn't told apart on disk: who it names is unknown
-            always_or_unreachable(w in may_earn, "nobody earns from a claim but its contributors and the servers its lines name", {"tx": tx, "earner": w})
-
-    # withholding-follows-the-stake-only-bond (spec §85): only a wallet that lists has earnings withheld (R6.8), and
-    # from each of its claims exactly ⌊s·c⌋ is withheld and the rest paid (R6.9), with s = bond.withheld_share. The
-    # claim `c` of a wallet in one claim transaction is what it was paid (Vesting) plus what was withheld; one unit of
-    # rounding per line the transaction claimed is allowed, since the spec floors per claim and a batch holds several.
-    listers = {v.contributor.lower() for v in known.values() if int(v.contributor, 16)}
-    vest_ev, withheld_ev = s.events["Vesting"], s.events["BondWithheld"]
-    for tx in sorted({ev["tx"] for ev in claimed}):
-        r = C.receipt(tx)
-        if not r:
-            continue
-        lines_in_tx = sum(1 for ev in claimed if ev["tx"] == tx)
-        paid, withheld = {}, {}
+        paid = {ev["entryId"].lower() for ev in claimed if ev["tx"] == tx}
         for l in r["logs"]:
-            if l["address"].lower() != s.address.lower():
+            if l["address"].lower() != fetch.address.lower() or l["topics"][0] != fetch.topic("ContributorOwed"):
                 continue
-            if l["topics"][0] == s.topic("Vesting"):
-                v = s.decode_log(vest_ev, l)
-                paid[v["who"].lower()] = paid.get(v["who"].lower(), 0) + v["amount"]
-            elif l["topics"][0] == s.topic("BondWithheld"):
-                v = s.decode_log(withheld_ev, l)
-                withheld[v["identity"].lower()] = withheld.get(v["identity"].lower(), 0) + v["usdcWithheld"]
-        for w, amount in withheld.items():
-            if w not in listers:
-                always(amount == 0, "a wallet that never listed has none of its earnings withheld (R6.8)", {"tx": tx, "wallet": w, "withheld": amount})
-        for w in listers:
-            c_ = paid.get(w, 0) + withheld.get(w, 0)
-            if c_ == 0:
-                continue
-            want = (c_ * WITHHELD_SHARE_BPS) // 10_000
-            got = withheld.get(w, 0)
-            always(abs(got - want) <= lines_in_tx, "a listing wallet's claim has exactly half withheld and the rest paid (R6.9)", {"tx": tx, "wallet": w, "claim": c_, "withheld": got, "want": want})
-            sometimes(got > 0, "a listing wallet's claim was withheld into stake on its routes", {"tx": tx})
+            v = fetch.decode_log(owed_ev, l)
+            entry, who = v["entryId"].lower(), v["contributor"].lower()
+            always(entry in paid, "the fetch owes a route share only for an entry the claim paid", {"tx": tx, "entry": entry})
+            # Credit can move to an earlier listing of the same body, so the contributor is read as of the claim's block.
+            credited = s.call("entry", entry, block=int(r["blockNumber"], 16)).contributor.lower()
+            always(who == credited, "a route share is owed to the entry's credited contributor", {"tx": tx, "entry": entry, "owed": who, "credited": credited})
+            sometimes(True, "a claim's route share was owed to its contributor", {"tx": tx})
 
-    # vesting-stays-withdrawable
+    # the-route-share-stays-withdrawable: every contributor the fetch owes can take it, within a block.
     limit = C.block_gas_limit()
-    nothing = "0x" + C.keccak256(b"NothingVested()")[:4].hex()
-    for w, total in vesting.items():
-        if s.call("vestedOf", w, block=at)[0] == 0:
+    for w in contributors | {l["contributor"].lower() for l in fetch.logs("ContributorOwed", at)}:
+        if fetch.call("owedOf", w, block=at)[0] == 0:
             continue
-        reachable("an earner had vested earnings to withdraw", {"wallet": w, "vesting": total})
+        reachable("a contributor had route shares to withdraw from the fetch", {"wallet": w})
         try:
-            gas = s.estimate("withdrawVested", w)
+            gas = fetch.estimate("withdraw", w)
         except C.ChainError as e:
             # Withdrawn meanwhile is fine; any other failure is the withdrawal not fitting or reverting.
-            always_or_unreachable(nothing in str(e) or "NothingVested" in str(e), "withdrawing vested earnings never fails for an earner who has some", {"wallet": w, "error": str(e)[:300]})
+            always_or_unreachable("NothingOwed" in str(e) or ("0x" + C.keccak256(b"NothingOwed()")[:4].hex()) in str(e), "withdrawing a route share never fails for a contributor who is owed one", {"wallet": w, "error": str(e)[:300]})
             continue
-        always_less_than_or_equal_to(gas, limit, "withdrawing vested earnings fits in a block", {"wallet": w})
+        always_less_than_or_equal_to(gas, limit, "withdrawing a route share fits in a block", {"wallet": w})
     sometimes(True, "the settlement invariants were all checked on the chain", {"block": at})
     return True
 

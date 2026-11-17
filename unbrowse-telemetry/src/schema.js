@@ -3,7 +3,7 @@
 
 export const FIELDS = ["event", "version", "os", "install_id", "tool", "outcome", "duration_ms", "error_class"];
 export const REQUIRED = ["event", "version", "os", "install_id", "outcome"];
-export const EVENTS = ["node_start", "tool_call"];
+export const EVENTS = ["node_start", "tool_call", "route_failed", "fetch_failed"];
 export const TOOLS = [
   "unbrowse_search",
   "unbrowse_do",
@@ -27,6 +27,25 @@ export const ERROR_CLASSES = [
   "internal",
   "site",
   "other",
+  // How a route use failed: a failed route call or paid fetch's variant, by name alone (the node's \`failure_class\`).
+  "step_status",
+  "door",
+  "not_an_answer",
+  "needs_browser",
+  "source_missing",
+  "unsupported_body",
+  "breaks_body",
+  "missing_input",
+  "missing_minted",
+  "shape_mismatch",
+  "http",
+  "transport",
+  "bad_url",
+  "refused",
+  "refused_hop",
+  "file",
+  "socket",
+  "no_body",
 ];
 export const OSES = ["macos", "linux", "windows", "other"];
 export const MAX_DURATION_MS = 86_400_000;

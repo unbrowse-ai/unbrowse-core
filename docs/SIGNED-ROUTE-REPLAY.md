@@ -113,9 +113,32 @@ replay has to keep — not a set of headers to copy.
    - **`crates/learn/src/sandbox.rs`** boots the captured scripts in a Node sandbox
      with shimmed `window`, `document`, storage, timers, `fetch` and `XHR`, and reads
      back the request the page's code made. `SIGNING_PROGRAM` names the runtime
-     (default: `node` on the path); a machine without one answers `None` and the step
-     goes to the browser as before. It answers the page's **whole request** (URL,
+     (default: `node` on the path); a machine without one, or with one whose permission
+     model can't deny a page's code child processes and the network (Node before 25),
+     answers `None` and the step goes to the browser as before. It answers the page's **whole request** (URL,
      headers, body), because a signature is bound to the body the page made it for.
+     The page's code is the site's, and adversarial: it runs **confined**, each layer
+     denying on its own. The child process runs under the runtime's permission model
+     (no file past the run's own folder, no write, no process, no worker), under the
+     OS sandbox (a deny-by-default profile on macOS; on Linux a landlock ruleset for
+     files and a seccomp filter refusing every socket and every new process), with an
+     empty environment, a fresh private folder (0700, files 0600, removed after the
+     run), and wall-time, CPU and memory limits the node enforces by killing it. Each
+     layer is shown to deny by itself before any page code runs: the probe tries a
+     file outside the run, the owner's home, a write anywhere, a process, a TCP, Unix
+     and (Linux) abstract socket, and on macOS a mach service lookup, under the OS
+     layer with the runtime's model off and under the runtime's model with the OS
+     layer off. A platform where a layer can't be shown to hold alone (Windows has no
+     OS layer) runs no page code: the step goes to the browser. Inside it the page's realm holds no object of the runtime's
+     (the shim and the platform it offers are made in that realm), so no
+     constructor, error or stack frame leads back to the process. Its only way out
+     is a line to the node, which fetches for it only the page's own site, over
+     HTTPS, at a public address checked where it connects; never the owner's
+     machine or network. For a route that came from another node it fetches only
+     an origin the route's graph names, every redirect hop included, as each step
+     of the call is held (`client::Runner::page_asks`): another host of the same
+     site may be someone else's, and the page's script may hold owner material. There is no real-DOM mode: a DOM module is the runtime's
+     own code, and every object of it leads back to the process.
    - **`BrowserMint::signed_page`** is the warm-page bridge for bundles that render
      through a real DOM (a framework app makes no calls in a shim): the page is
      opened in the browser the node already has for the site, at the route's page

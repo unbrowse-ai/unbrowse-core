@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -1664,6 +1665,28 @@ def one_ask_refusal(node_log, guard_log):
     return None
 
 
+# The flags and the trial of sandbox.rs (`HELD`, `TRIED`) and scratch-node.sh, held to them by a test in sandbox.rs: under
+# the permission model, no child process, no network, and no SQLite of the runtime's own.
+RUNTIME_FLAGS = ["--permission", "--no-experimental-sqlite"]
+RUNTIME_HOLDS = 'if(!process.permission||process.permission.has("child")||process.getBuiltinModule("node:sqlite"))process.exit(1);var denied=function(e){process.exit(e&&e.code==="ERR_ACCESS_DENIED"?0:1)};try{require("net").connect(9,"127.0.0.1").on("error",denied).on("connect",function(){process.exit(1)})}catch(e){denied(e)}'
+
+
+def runtime_refusal(program=None):
+    """Why the bank can't run with this signing runtime, or None. The node runs a page's code only in a runtime it can hold
+    (no child process, no network), and with any other every page-signed route goes to the browser: a run would measure
+    nothing of the sandbox. The runtime is the one scratch-node.sh gives the node: SIGNING_PROGRAM, else `node` on the path."""
+    program = program or os.environ.get("SIGNING_PROGRAM") or shutil.which("node")
+    if not program:
+        return "no runtime to sign a page's calls in: the bank needs Node 25 or later on the path, or SIGNING_PROGRAM naming one"
+    try:
+        holds = subprocess.run([program, *RUNTIME_FLAGS, "-e", RUNTIME_HOLDS], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        holds = False
+    if holds:
+        return None
+    return f"{program} can't hold a page's code: the bank needs Node 25 or later, whose permission model denies child processes and the network (22.13 to 24 leave the network open, older ones have no such model)"
+
+
 def private_node_refusal(cases, node_home, token_file):
     """Why these cases can't run on this node, or None. A node with `private_network` on is for a test's stub site: a public
     page there could send a route at this machine's own services. Settings are read from the node's home, else the scratch
@@ -1697,7 +1720,7 @@ def command_run(args):
     wanted = args.sites.split(",")
     if len(wanted) > MAX_BATCH:
         raise SystemExit(f"a batch is at most {MAX_BATCH} sites")
-    refusal = (one_ask_refusal(args.node_log, args.guard_log) if args.one_ask else None) or private_node_refusal([cases[name] for name in wanted], args.node_home, args.token_file)
+    refusal = runtime_refusal() or (one_ask_refusal(args.node_log, args.guard_log) if args.one_ask else None) or private_node_refusal([cases[name] for name in wanted], args.node_home, args.token_file)
     if refusal:
         raise SystemExit(refusal)
     node = Node(args.node, Path(args.token_file).read_text().strip())
@@ -1926,26 +1949,52 @@ def walks_started(log_lines):
     return out
 
 
+def owners_folder(path):
+    """Makes `path` a folder its owner alone can read, or refuses: one made now is made so, one already there that is
+    this user's is narrowed to the owner, and one that is a link, not a folder, or someone else's is refused, since a
+    case holds the session that walked and the page's whole address, fragment and all."""
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    held = os.lstat(path)
+    if stat.S_ISLNK(held.st_mode) or not stat.S_ISDIR(held.st_mode):
+        raise PermissionError(f"{path} is not a folder of its own: a walk's case is kept only in its owner's folder")
+    if held.st_uid != os.getuid():
+        raise PermissionError(f"{path} is another user's: a walk's case is kept only in its owner's folder")
+    if held.st_mode & 0o077:
+        os.chmod(path, 0o700)
+    return path
+
+
+def write_private(path, text):
+    """Writes `text` to `path` for its owner alone (0600), whatever was there, never through a link."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+
+
 def keep_capture(capture, case, corpus):
     """Moves one walk's capture into the corpus as a case of its own, with the page and the goal it was walked for
-    (`case`: url, goal). A capture holds the session that walked, so the corpus is made for its owner alone and is never
-    the repository's. Returns the case's name, or nothing for a walk that recorded nothing."""
-    capture, corpus = Path(capture), Path(corpus)
+    (`case`: url, goal). A capture holds the session that walked, and the case the page's whole address, so the corpus
+    and every case in it are their owner's alone (`owners_folder`, files 0600), and are never the repository's. Returns
+    the case's name, or nothing for a walk that recorded nothing."""
+    capture, corpus = Path(capture), owners_folder(corpus)
     if not capture.is_file() or capture.stat().st_size == 0:
         return None
-    corpus.mkdir(mode=0o700, parents=True, exist_ok=True)
     host = urllib.parse.urlsplit(case["url"]).hostname or "unknown"
-    home = corpus / f"{host.removeprefix('www.')}--{capture.stem.removeprefix('learn_')}"
-    home.mkdir(mode=0o700, exist_ok=True)
+    home = owners_folder(corpus / f"{host.removeprefix('www.')}--{capture.stem.removeprefix('learn_')}")
     shutil.move(str(capture), str(home / capture.name))
-    (home / "case.json").write_text(json.dumps(case, indent=2, ensure_ascii=False) + "\n")
+    os.chmod(home / capture.name, 0o600)
+    write_private(home / "case.json", json.dumps(case, indent=2, ensure_ascii=False) + "\n")
     return home.name
 
 
 def keep_walks(log_lines, walks_dir, corpus):
     """Keeps every walk the node's log says it started (`keep_capture`): what the learner reads again offline
     (`learn/corpus.rs`)."""
-    Path(corpus).mkdir(mode=0o700, parents=True, exist_ok=True)
+    owners_folder(corpus)
     kept = [keep_capture(Path(walks_dir) / f"learn_{walk}.jsonl", case, corpus) for walk, case in sorted(walks_started(log_lines).items())]
     return [name for name in kept if name]
 

@@ -1,7 +1,0 @@
-# The leak prover (protocol R6.15(b), R6.36): an SP1 program that proves a body whose SHA-256 is an entry's content
-# identifier matches pattern `k` of the pinned detector, without revealing the body, and the host that proves it.
-# Its own workspace: the program builds for the zkVM with SP1's toolchain, and the host links SP1's prover, which the
-# node itself never links (it runs `unbrowse-leak-prover` when it has a leak to prove).
-[workspace]
-members = ["program", "host"]
-resolver = "2"

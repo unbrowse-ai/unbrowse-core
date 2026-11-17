@@ -21,14 +21,14 @@ Eight fields, and no others ([schema.json](schema.json), which the worker's and 
 
 | Field | Values |
 |---|---|
-| `event` | `node_start`, `tool_call` |
+| `event` | `node_start`, `tool_call`, `route_failed` (a route the node keeps ran and failed), `fetch_failed` (a paid fetch of another identity's entry failed, or no node served its body) |
 | `version` | the node's version, `X.Y.Z` |
 | `os` | `macos`, `linux`, `windows`, `other` |
 | `install_id` | 32 hex characters, drawn at random once per install and tied to nothing else |
 | `tool` | an agent API tool (`unbrowse_search`, `unbrowse_do`, `unbrowse_browse`, `unbrowse_call`) or route template (`/v1/do`, `/v1/routes/{id}/call`, …); never a route's id |
 | `outcome` | `ok`, `failed` (the site's call failed), `error` (the node refused the call) |
 | `duration_ms` | a whole number, up to a day |
-| `error_class` | `bad_request`, `unauthorized`, `payment_required`, `forbidden`, `not_found`, `conflict`, `unavailable`, `internal`, `site`, `other` |
+| `error_class` | `bad_request`, `unauthorized`, `payment_required`, `forbidden`, `not_found`, `conflict`, `unavailable`, `internal`, `site`, `other`; for a failed route use, how it failed: `step_status`, `door`, `not_an_answer`, `needs_browser`, `source_missing`, `unsupported_body`, `breaks_body`, `missing_input`, `missing_minted`, `shape_mismatch`, `http`, `transport`, `bad_url`, `refused`, `refused_hop`, `file`, `socket`, `no_body` |
 
 A batch holds at most 100 events and 64 KiB. One event with a field off the list, a value off its list, or a value
 that looks like an address (a URL, host, host and port, email or IP address) refuses the whole batch.
@@ -54,8 +54,18 @@ POST https://telemetry.unbrowse.ai/v1/reports
  "version": "1.4.2", "os": "macos", "source": "agent", "install_id": "<32 hex>"}
 → 201 {"issue": "https://github.com/unbrowse-ai/unbrowse/issues/12", "number": 12, "new": true, "reports": 1, "fingerprint": "…"}
 → 200 the same, "new": false, for a problem that already has its issue
-→ 400 with the reason, 413, 429 (a limit), 502 (GitHub didn't take it) or 503 (not set up, or D1 down): nothing filed
+→ 400 with the reason, 401 (not signed by a node), 413, 429 (a limit), 502 (GitHub didn't take it) or 503 (not set
+  up, or D1 down): nothing filed
 ```
+
+Every report is signed by the node that sends it, with its own report key (Ed25519, made once and kept owner-only in
+the node's folder as `report.key`, apart from its wallet, so a report names no one): `x-unbrowse-key` (the public
+key, hex) and `x-unbrowse-signature` (hex, over `unbrowse/report\n` followed by the body's exact bytes). The relay
+checks it before it reads or keeps anything, and refuses an unsigned or badly signed report with 401. While nodes
+from before signing are out, `REPORTS_ACCEPT_UNSIGNED=1` takes unsigned reports too, all of them together at most 5
+a day and 1 new issue a day (far below one signer's 20 and 5), each logged as a warning naming how to turn it off. It
+is a switch for the rollout only: once nodes sign, turn it off with `npx wrangler secret delete REPORTS_ACCEPT_UNSIGNED`
+(or remove it from the worker's variables in the dashboard), then `npx wrangler deploy`.
 
 The fields, their lists and lengths are `reports` in [schema.json](schema.json), which the node's tests read too, with
 examples of the scrub and the fingerprint that both sides must produce (each scrub example lists what must not be
@@ -72,16 +82,28 @@ site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page
   its title and the rest in a fixed template where every value sits in a code block (no markdown, link or mention
   renders). Later reports bump its count and add a "seen again" comment, at most once a day, that holds only the
   count: nothing a sender wrote. A problem whose issue was closed opens a new issue that names the old one. If D1 loses
-  a new issue's number, the next day's report finds it by its fingerprint (GitHub's search) before opening another.
-- **Limits.** 20 reports an install a day, 30 new issues and 100 comments a day from everyone, so a flood can't bury
-  the repository. The install id is the sender's own word, so its limit only slows an honest node; the daily caps hold
-  whatever ids are sent, and the edge rate limit below slows one address. D1 keeps today's count under
-  `sha256(install_id:day)`, and drops earlier days' counts by an index on the day.
+  a new issue's number, the next day's report finds it (GitHub's search) before opening another: only an issue the
+  relay opened counts, one carrying its label and its mark (an HMAC of the fingerprint under the relay's own token,
+  which nobody else can make), and of those the first. The fingerprint is public and anyone can open an issue here, so
+  an issue someone else opened with the fingerprint in it, or a copy of the relay's, is never taken for the problem's.
+  Rotating `GITHUB_TOKEN` changes the mark: an issue whose number D1 lost before a rotation is opened once more.
+- **Limits.** 20 reports and 5 new issues a signer a day, 30 new issues and 100 comments a day from everyone, so a
+  flood can't bury the repository and one node can't spend the day. A report key costs nothing to make, so the daily
+  caps still hold for everyone, and the edge rate limit below slows one address. D1 keeps today's counts under
+  `sha256(signer:<key>:day)` and `sha256(issues:<key>:day)`, and drops earlier days' counts by an index on the day.
+  The install id limits nothing.
 - **Source.** A report that says `source: "node"` is labelled as unverified in its issue: the relay can't tell a node
   from anyone else.
+- **What the signature proves, and what it doesn't.** A signature proves that one key sent a report, so limits hold
+  per key; it does not prove the sender runs a real node, since a key costs nothing and nodes are anonymous by design
+  (a report names no one). So anyone can file a report, as anyone can open an issue in the public repository, and the
+  first report of a problem writes its issue's words. The issue says so ("the words below are the first report's own,
+  unverified"), later reports of the problem only add to its count and never its text, and the daily caps bound how
+  many issues anyone can open. What no sender can do is make the relay adopt, comment on or count toward an issue the
+  relay didn't open.
 - **What D1 keeps** (`report_issues`, `report_limits` in [schema.sql](schema.sql)): each fingerprint's issue, kind,
   count and days, and today's counts. Never a report's text, which lives only in the public issue; never the install
-  id itself, the caller's IP address or a header.
+  id itself, a report key, the caller's IP address or another header.
 
 ## Test
 

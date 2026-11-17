@@ -650,10 +650,11 @@ impl Missing {
         Missing { message, lacking, state: if running { "installing" } else { state() } }
     }
 
-    /// The call said `browser: never`, and the goal needs the browser.
+    /// The call said `browser: never`, and the goal needs the browser. The refusal ends with how to let this one call
+    /// use it (UNB-148: agents told only "let the call use the browser" sent it again unchanged, or gave up).
     fn declined(need: Need) -> Missing {
         Missing {
-            message: "this needs the node's browser, and the call said browser: never. Call a route that does it (unbrowse_search), or let the call use the browser".into(),
+            message: "this needs the node's browser, and the call said browser: never. Call a route that does it (unbrowse_search), or let this one call use the browser: send it again with browser: \"auto\" (or leave browser out)".into(),
             lacking: lacking(need),
             state: state(),
         }
@@ -712,11 +713,6 @@ pub fn ensure(node: &Arc<crate::Node>, need: Need, how: Use) -> Result<(), Missi
         }
     }
     Err(Missing::now(need))
-}
-
-/// The name of the browser at `exe`, as `found` lists it.
-pub fn name_of(exe: &str) -> Option<String> {
-    found().into_iter().find(|f| f.path == exe).map(|f| f.name)
 }
 
 /// The default profile directory (Chromium's `--user-data-dir`) of the browser at `exe`: where it keeps `Local State`
@@ -801,6 +797,16 @@ mod addon_tests {
         assert_eq!(b["missing"], serde_json::json!(["program", "chromium"]));
         assert_eq!(b["install"], "unbrowse browser install");
         assert!(b["fetch"].is_boolean());
+    }
+
+    /// UNB-148: a call that said browser: never and needed it is told the one setting that lets that call use it,
+    /// and that setting parses as the browser allowed.
+    #[test]
+    fn a_call_that_said_never_is_told_how_to_allow_the_browser_for_it() {
+        let m = Missing::declined(Need::Walk);
+        assert!(m.message.ends_with("send it again with browser: \"auto\" (or leave browser out)"), "{}", m.message);
+        assert_eq!(Use::parse("auto").unwrap(), Use::Auto);
+        assert_eq!(Use::parse("").unwrap(), Use::Auto);
     }
 
     /// The program the node installed is kept under its own home, whole or not at all, with the release it came from,

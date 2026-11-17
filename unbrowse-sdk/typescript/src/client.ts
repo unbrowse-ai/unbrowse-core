@@ -1,7 +1,7 @@
 import { Browser, type BrowserOptions } from "./browser.js";
 import { CALL_WAIT_MS, primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type PrimitiveResult } from "./generated.js";
 import type * as W from "./generated.js";
-import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
+import { DEFAULT_NODE, errorFor, env, keepOutOfLogs, proveNode, send, trimBase, type Line } from "./http.js";
 import type { StartOptions } from "./start.js";
 import type { LinkPreview, BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
@@ -168,6 +168,7 @@ export class UnbrowseNode {
     const { autoStart, baseUrl, ...rest } = opts;
     const named = baseUrl ?? env("UNBROWSE_NODE");
     this.autoStart = autoStart ? { ...rest, ...(named && { baseUrl: named }), ...(typeof autoStart === "object" ? autoStart : {}) } : null;
+    keepOutOfLogs(this, "line", "autoStart");
   }
 
   /**
@@ -274,20 +275,6 @@ export class UnbrowseNode {
   async capabilities(): Promise<Capabilities> {
     const w = await this.whoami();
     return { browser: w.browser ?? "unknown", fetchesBrowser: w.browserFetch === true, browserOption: w.browser !== undefined };
-  }
-
-  /**
-   * Routes this agent could verify to earn from their pools (spec §74), when the owner turned on Earn from routes I
-   * use: ranked by what a UNB staked there can expect from the pool over the next window, less one check
-   * (`net_per_unb`), each with the live entries to check through. The entry picked is the one the wallet answers for.
-   */
-  async candidates() {
-    return this.primitive("unbrowse_verify_candidates", {});
-  }
-
-  /** Stakes `amount` UNB of the owner's bond on `route` and checks it through `entry`; `amount` 0 takes it off. */
-  async verify(route: string, entry: string, amount: number) {
-    return this.primitive("unbrowse_verify", { route, entry, amount });
   }
 
   /**
@@ -532,14 +519,13 @@ export class UnbrowseNode {
   }
 
   /**
-   * Answer what a call's `bounties` asked (spec §88), once each. `intent` (an `intent_id` from `bounties.judge`) with
-   * `right`: this route does that bounty's intent, and the node reports it for the bounty, free. `bounty` and `report`
-   * (from `bounties.release` or `bounties.owed`) with `right`: the reported route's answer does your owner's bounty, and
-   * your next paid call to the entry names it, so the bounty is released to the builder once that call is claimed (spec
-   * §84): call the entry once more. `wrong` declines that report.
+   * Answer what a call's `bounties.confirm` asked (spec ch. 8), once each, with its `bounty` and `entry`: `right` when
+   * the answer you got from that entry does your owner's bounty, and the node asks your owner, confirming the bounty
+   * (it buys that entry's coin) only on their yes; `wrong` when it doesn't, and you won't be asked about that entry
+   * again. Never call an entry only to answer: calls are paid.
    */
-  async answerBounty(a: { routeId: string; verdict: "right" | "wrong"; intent?: string; bounty?: number; report?: number }, opts: { signal?: AbortSignal } = {}): Promise<W.BountyAnswer> {
-    const x = await this.primitive("unbrowse_judge", { route_id: a.routeId, verdict: a.verdict, intent: a.intent, bounty: a.bounty, report: a.report }, opts.signal);
+  async answerBounty(a: { routeId: string; verdict: "right" | "wrong"; bounty: number; entry: string }, opts: { signal?: AbortSignal } = {}): Promise<W.BountyAnswer> {
+    const x = await this.primitive("unbrowse_judge", { route_id: a.routeId, verdict: a.verdict, bounty: a.bounty, entry: a.entry }, opts.signal);
     return x as W.BountyAnswer;
   }
 
@@ -568,11 +554,16 @@ export class UnbrowseNode {
   }
 
   /**
-   * The node as an MCP server (Streamable HTTP), for agent frameworks that take one: tools `unbrowse_do`,
-   * `unbrowse_browse`, `unbrowse_search`, `unbrowse_call` and `unbrowse_report`. Carries the token: keep it out of logs.
+   * The node as an MCP server, for agent frameworks that take one: tools `unbrowse_do`, `unbrowse_browse`,
+   * `unbrowse_search`, `unbrowse_call` and `unbrowse_report`. It is `unbrowse mcp` over stdio, which signs each message
+   * with the token: the framework never sends the token, so it never reaches a process that took or relays the node's
+   * address. The config carries the token in the bridge's environment: keep it out of logs.
    */
-  mcpServer(): { type: "http"; url: string; headers: Record<string, string> } {
-    if (!this.line.token) throw errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");
-    return { type: "http", url: `${this.baseUrl}/mcp`, headers: { Authorization: `Bearer ${this.line.token}` } };
+  async mcpServer(): Promise<{ type: "stdio"; command: string; args: string[]; env: Record<string, string> }> {
+    await this.ensureStarted();
+    const token = this.line.token;
+    if (!token) throw errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");
+    await proveNode(this.line, token, this.line.timeoutMs);
+    return { type: "stdio", command: "unbrowse", args: ["mcp"], env: { UNBROWSE_NODE: this.baseUrl, UNBROWSE_AGENT_TOKEN: token } };
   }
 }

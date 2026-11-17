@@ -24,9 +24,12 @@ pub const Text = live.Text;
 
 pub const Run = struct { ok: bool, ms: f64, text: []u8, err: []u8 };
 
-/// What a cash-out did. The node answers an empty transaction when nothing had vested yet: nothing was sent.
+/// What a cash-out did. The node answers the transactions it sent (`collect_earnings`): none when nothing was waiting.
 pub fn cashedOut(answer: []const u8) []const u8 {
-    return if (std.mem.eql(u8, std.mem.trim(u8, answer, " \n"), "\"\"")) "Nothing was ready to cash out yet." else "Sent.";
+    const ws = " \t\r\n";
+    const t = std.mem.trim(u8, answer, ws);
+    const none = t.len >= 2 and t[0] == '[' and t[t.len - 1] == ']' and std.mem.trim(u8, t[1 .. t.len - 1], ws).len == 0;
+    return if (none) "Nothing was waiting to cash out." else "Sent.";
 }
 
 pub const App = struct {
@@ -102,9 +105,10 @@ pub const App = struct {
     /// The per-fetch maximum as the owner types it, seeded from the node's settings (`seed`).
     max_fetch_field: ui.TextBuffer = .{},
     max_fetch_seen: Text = .{},
-    /// The verifying-by-use budget as the owner types it, seeded from the node's settings (`seed`).
-    auto_stake_field: ui.TextBuffer = .{},
-    auto_stake_seen: Text = .{},
+    /// The first buy the node launches the owner's entries' coins with, as the owner types it, seeded from the node's
+    /// settings (`seed`).
+    dev_buy_field: ui.TextBuffer = .{},
+    dev_buy_seen: Text = .{},
     /// The Money screen's Advanced fold, and Settings' Security fold: closed until the owner opens them.
     money_advanced: bool = false,
     security_open: bool = false,
@@ -162,7 +166,7 @@ pub const App = struct {
             .routes => &.{ .routes, .routes_on_chain, .agents_list, .wallet, .share_status },
             .activity => &.{.activity},
             .access => &.{ .agents_list, .money },
-            .wallet => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .owner_nodes },
+            .wallet => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .coin_holdings, .owner_nodes },
             .vault => &.{ .sessions, .vault_list, .card_limits },
             .board => &.{ .board, .entries, .wallet },
             .settings => &.{ .browsers, .update_status, .link_status },

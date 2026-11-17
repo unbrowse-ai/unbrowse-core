@@ -116,14 +116,14 @@ export type CallResult<T = Json> = {
    */
   fields: AnswerFields | null;
   /**
-   * What the node asks you about bounties beside a passed call (spec §88): intents to judge for this route (`judge`),
-   * your owner's reports on the entry you called (`release`), and reports owed an answer soon (`owed`). Answer with
+   * What the node asks you about your owner's bounties beside a passed call (spec ch. 8): the entries you called that
+   * may do one (`confirm`, each with its bounty, site, amount and limit), and what to do `next`. Answer each with
    * `answerBounty`. Absent when it asks nothing.
    */
   bounties?: BountyAsks;
 };
 
-/** What a call's result asks about bounties (spec §88), as the node sends it. */
+/** What a call's result asks about bounties (spec ch. 8), as the node sends it. */
 export type BountyAsks = W.BountyAsks;
 
 /** A field of an answer, by its path (`items[].price`), with the kind of value it holds and one of its values. */
@@ -332,7 +332,7 @@ export type ReportResult = {
   /** `sent` (to the relay, which files or counts the issue), `queued` (offline: the node sends it later),
    * `already_sent` (this problem was reported from this node today), `limited`, `off` (the owner turned reports off)
    * or `refused`. */
-  report: "sent" | "queued" | "already_sent" | "limited" | "off" | "refused";
+  report: "sent" | "queued" | "already_sent" | "limited" | "off" | "refused" | "waiting_for_owner";
   /** The GitHub issue, once known. */
   issue: string | null;
   /** Whether this report opened the issue. */

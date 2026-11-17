@@ -1,9 +1,8 @@
 # Decentralised from launch
 
-In the papers Unbrowse has no central server on the path. Nodes find each other and pay each other directly; a
+In the design Unbrowse has no central server on the path. Nodes find each other and pay each other directly; a
 contract on a public chain keeps the ledger; the contracts have no owner and no admin key, and nobody can change a
-split after deployment (spec R10.3). This page says how that holds together, and where the code still has a party in
-the middle.
+split after deployment (spec R10.3). This page says how that holds together, and where the code still differs.
 
 ## Finding each other
 
@@ -25,6 +24,14 @@ by **on-chain identity** (ERC-8004), not by address: a peer enters a routing tab
 ID under the identity it names, and its position in the table starts with bits fixed by that identity's registration
 (R7.25, R7.26). Crowding one site's key with fake peers then costs a paid registration per peer. A peer that can't be
 admitted may still ask questions, rate-limited, but never enters a routing table and its records are dropped.
+
+## Where each rule lives
+
+Rules that move money or stake live on chain, in Settlement and the route-coin contracts: a modified client can't pay
+itself a higher split or fake a check, because the contracts verify voucher signatures and Merkle proofs themselves.
+Rules that pick routes live in the client. Each client picks in proportion to rank, read from each route coin's price
+and the stake its users hold. A client that ranks otherwise, such as an old one that picks by pass rate, only picks
+differently for its own owner (`rank.pick`; rule names are the current spec's, `protocol/spec/` in unbrowse-papers).
 
 ## Changing a network nobody controls
 
@@ -51,6 +58,7 @@ That is said plainly, not called solved.
 
 **Built.**
 
+- **Route coins are built.** The contracts are in [`unbrowse-settlement/src/coins/`](../../unbrowse-settlement/src/coins/README.md) (the coin, its curve, staking, the fetch path and bounties), Settlement pays the 65 / 30 / 5 split and calls them on every claimed line, and the node trades, stakes, claims and ranks through them (`unbrowse-node/app/src/chain/coins.rs`, `rank/coin.rs`). The earlier economy (entry bond, route pool, fraud court, HTTP domain witnesses) is removed. Nothing is deployed yet: Arc mainnet has no deployment, and the earlier Arc testnet contracts are no longer supported.
 - The swarm, admission, fixed positions, joining with no bootstrap list, and failure behaviour:
   `unbrowse-node/crates/net` (`admission.rs` `admit`, `position.rs`, `node.rs`) and `app/src/peers.rs`, `erc8004.rs`.
   [NETWORK.md](../NETWORK.md) is the whole story; [§12](../NETWORK.md#12-failure-behaviour) is what happens when the
@@ -58,31 +66,29 @@ That is said plainly, not called solved.
 - The version gate and signed updates: `app/src/update.rs` (`verify`, `network_minimum`, `below_minimum`), with the
   minimum in `unbrowse-node/MIN_VERSION` ([NETWORK.md §2](../NETWORK.md#2-who-counts-admission),
   [OPERATIONS.md §2](../OPERATIONS.md#2-cutting-a-release)).
-- Settlement has no upgrade path and no function that moves a deposit, bond or earnings except to its owner
-  (`unbrowse-settlement/src/lean/LeanSettlement.sol`; the [contracts reference](../../unbrowse-settlement/README.md)).
+- Settlement has no upgrade path, no owner and no admin, and no function that moves a deposit, a coin, a stake or earnings except
+  at its owner's own call (`unbrowse-settlement/src/lean/LeanSettlement.sol`; the
+  [contracts reference](../../unbrowse-settlement/README.md)). The UNB/USDC pool is fixed at construction (`pool` is
+  immutable).
+- Domains proven without an admin or any committee: a DNSSEC proof alone (`Domains.claimEscrow` in
+  `unbrowse-settlement/src/lean/Domains.sol`). A domain without DNSSEC cannot be bound until it enables it.
 - Arc as the chain: the networks the node knows are in `app/src/arc.rs` and `app/networks/*.json`; fees are Arc's own
   USDC ([ARCHITECTURE.md §8](../ARCHITECTURE.md#8-on-chain-the-money)).
 
-**Differs from the papers.**
+**Differs from the design.**
 
-- **Two privileged roles in the contract.** The admin, the deployer, binds each domain to the wallet its escrow pays
-  (`bindDomain`), on every deployment, live ones included; DNSSEC proofs are meant to replace it (R4.14). The platform
-  address may replace the UNB/USDC pool every swap goes through (`setPool`), though only with a pool of the same two
-  tokens, and the contract never leaves a balance approved to it. The spec allows neither (R1.10, R10.3).
 - **Rate limits are partial.** Bodies are rate-limited per peer (`crates/net/src/body.rs`, `BODY_RATE`), and listings
   answers share 16 slots across all peers (`node.rs`, `MAX_ANSWERING`). Kademlia's own `GET_PROVIDERS` is not limited
   per peer, which R7.18 and R7.26 ask for ([NETWORK.md §13](../NETWORK.md#13-not-built-yet)).
 - **A build from source defaults to a devnet.** It runs its own local Anvil chain, forking Arc testnet so the real
   identity registry is there (`app/src/build_config.rs`); a release runs on Arc testnet unless its variable names
-  another (`UNBROWSE_DEFAULT_CHAIN`, [OPERATIONS.md §1](../OPERATIONS.md#1-build-time-flags)). A devnet's admin is that
-  node's own key.
+  another (`UNBROWSE_DEFAULT_CHAIN`, [OPERATIONS.md §1](../OPERATIONS.md#1-build-time-flags)).
 
 **Not built yet.**
 
-- **Nothing is deployed on Arc testnet or mainnet.** Both network files say `"deployment": null`
-  (`unbrowse-node/app/networks/arc-testnet.json`, `arc-mainnet.json`), so the shared ledger the papers describe doesn't
-  exist yet.
-- DNSSEC domain proofs, and the closed pilot and token gates of spec §11, which are launch steps, not code.
+- **Nothing is deployed on Arc mainnet.** Its network file says `"deployment": null`
+  (`unbrowse-node/app/networks/arc-mainnet.json`).
+- The closed pilot and the gates of spec chapter 11, which are launch steps, not code.
 - A real position anchor on a devnet that forks nothing, and receipts sent between machines (they go over HTTP through
   a folder on one machine; [NETWORK.md §13](../NETWORK.md#13-not-built-yet)).
 

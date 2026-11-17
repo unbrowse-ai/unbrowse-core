@@ -86,34 +86,107 @@ impl InterceptBudget {
     }
 }
 
-/// Conservative public-IP check. Rejects loopback, private, link-local,
-/// multicast, documentation, benchmarking, and transition ranges.
+/// The IPv4 ranges the protocol sets aside (the IANA IPv4 Special-Purpose Address Registry, plus multicast and the
+/// limited broadcast address): none of them is a host on the public internet, so none is a public address. A table
+/// of the protocol's own ranges, as (network, prefix length).
+pub const SPECIAL_IPV4: &[([u8; 4], u8)] = &[
+    ([0, 0, 0, 0], 8),        // "this network" (RFC 791)
+    ([10, 0, 0, 0], 8),       // private use (RFC 1918)
+    ([100, 64, 0, 0], 10),    // shared address space, carrier-grade NAT (RFC 6598)
+    ([127, 0, 0, 0], 8),      // loopback (RFC 1122)
+    ([169, 254, 0, 0], 16),   // link-local, where metadata services answer (RFC 3927)
+    ([172, 16, 0, 0], 12),    // private use (RFC 1918)
+    ([192, 0, 0, 0], 24),     // IETF protocol assignments (RFC 6890), the whole block
+    ([192, 0, 2, 0], 24),     // documentation, TEST-NET-1 (RFC 5737)
+    ([192, 88, 99, 0], 24),   // deprecated 6to4 relay anycast (RFC 7526)
+    ([192, 168, 0, 0], 16),   // private use (RFC 1918)
+    ([198, 18, 0, 0], 15),    // benchmarking (RFC 2544)
+    ([198, 51, 100, 0], 24),  // documentation, TEST-NET-2 (RFC 5737)
+    ([203, 0, 113, 0], 24),   // documentation, TEST-NET-3 (RFC 5737)
+    ([224, 0, 0, 0], 4),      // multicast (RFC 5771)
+    ([240, 0, 0, 0], 4),      // reserved for future use (RFC 1112), limited broadcast within it
+];
+
+/// The IPv6 ranges the protocol sets aside (the IANA IPv6 Special-Purpose Address Registry, multicast, and everything
+/// outside global unicast `2000::/3`), as (network, prefix length). The ranges that embed an IPv4 address
+/// ([`embedded_ipv4`]) are judged by the address they carry, before this table is read.
+pub const SPECIAL_IPV6: &[([u16; 8], u8)] = &[
+    ([0, 0, 0, 0, 0, 0, 0, 0], 128),             // unspecified
+    ([0, 0, 0, 0, 0, 0, 0, 1], 128),             // loopback
+    ([0x64, 0xff9b, 1, 0, 0, 0, 0, 0], 48),      // local-use IPv4/IPv6 translation (RFC 8215)
+    ([0x100, 0, 0, 0, 0, 0, 0, 0], 64),          // discard-only (RFC 6666)
+    ([0x100, 0, 0, 1, 0, 0, 0, 0], 64),          // dummy prefix (RFC 9780)
+    ([0x2001, 0, 0, 0, 0, 0, 0, 0], 23),         // IETF protocol assignments, Teredo among them (RFC 2928)
+    ([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0], 32),     // documentation (RFC 3849)
+    ([0x2002, 0, 0, 0, 0, 0, 0, 0], 16),         // 6to4 (RFC 3056)
+    ([0x3fff, 0, 0, 0, 0, 0, 0, 0], 20),         // documentation (RFC 9637)
+    ([0x5f00, 0, 0, 0, 0, 0, 0, 0], 16),         // segment routing SIDs (RFC 9602)
+    ([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7),          // unique local (RFC 4193)
+    ([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),         // link-local (RFC 4291)
+    ([0xff00, 0, 0, 0, 0, 0, 0, 0], 8),          // multicast (RFC 4291)
+];
+
+/// The IPv4 address an IPv6 address carries, where the protocol puts one in it: IPv4-mapped (`::ffff:a.b.c.d`),
+/// IPv4-compatible (`::a.b.c.d`, deprecated), the well-known IPv4/IPv6 translation prefix (`64:ff9b::/96`), 6to4
+/// (`2002:aabb:ccdd::/48`) and Teredo (`2001:0::/32`, the client's address inverted in the last 32 bits). `::` and
+/// `::1` carry none: they are themselves.
+pub fn embedded_ipv4(ip: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = ip.segments();
+    let o = ip.octets();
+    let last = std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+    if let Some(v4) = translated_to(ip) {
+        return Some(v4);
+    }
+    if s[0] == 0x2002 {
+        return Some(std::net::Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+    }
+    if s[0] == 0x2001 && s[1] == 0 {
+        return Some(std::net::Ipv4Addr::from(!u32::from(last)));
+    }
+    None
+}
+
+/// The IPv4 address a connection to `ip` reaches: the forms where the IPv6 address stands for the IPv4 one (mapped,
+/// compatible, the well-known translation prefix). 6to4 and Teredo carry an address too, but are relays, not it.
+fn translated_to(ip: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = ip.segments();
+    let o = ip.octets();
+    let last = std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+    let mapped = s[..5] == [0; 5] && s[5] == 0xffff;
+    let compatible = s[..6] == [0; 6] && u32::from(last) > 1;
+    let translated = s[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    (mapped || compatible || translated).then_some(last)
+}
+
+/// Whether `ip` is an address on the public internet: not in a range the protocol sets aside ([`SPECIAL_IPV4`],
+/// [`SPECIAL_IPV6`]), and for IPv6 within global unicast, an IPv6 address that carries an IPv4 one judged as the
+/// IPv4. The one classification every caller uses: the transport's resolver, the browser's proxy and the sandbox's
+/// line to the node.
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !(a == 0
-                || a == 10
-                || a == 127
-                || a >= 224
-                || (a == 100 && (64..=127).contains(&b))
-                || (a == 169 && b == 254)
-                || (a == 172 && (16..=31).contains(&b))
-                || (a == 192 && b == 168)
-                || (a == 192 && b == 0 && (c == 0 || c == 2))
-                || (a == 192 && b == 88 && c == 99)
-                || (a == 198 && (b == 18 || b == 19))
-                || (a == 198 && b == 51 && c == 100)
-                || (a == 203 && b == 0 && c == 113))
+        IpAddr::V4(v4) => {
+            let a = u32::from(v4);
+            !SPECIAL_IPV4.iter().any(|(net, len)| {
+                let mask = if *len == 0 { 0 } else { u32::MAX << (32 - u32::from(*len)) };
+                a & mask == u32::from_be_bytes(*net) & mask
+            })
         }
-        IpAddr::V6(ip) => {
-            let s = ip.segments();
-            // Only native global unicast. Reject mapped IPv4, local, NAT64,
-            // multicast, 6to4, Teredo and protocol/documentation allocations.
-            (s[0] & 0xe000) == 0x2000
-                && s[0] != 0x2002
-                && !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8))
-                && !(s[0] == 0x3fff && s[1] < 0x1000)
+        IpAddr::V6(v6) => {
+            // An IPv6 address that carries a set-aside IPv4 address is set aside too; one that stands for a public
+            // IPv4 address is public as that address is.
+            if embedded_ipv4(v6).is_some_and(|v4| !is_public_ip(IpAddr::V4(v4))) {
+                return false;
+            }
+            if let Some(v4) = translated_to(v6) {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let a = u128::from(v6);
+            let global_unicast = (v6.segments()[0] & 0xe000) == 0x2000;
+            global_unicast
+                && !SPECIAL_IPV6.iter().any(|(net, len)| {
+                    let mask = if *len == 0 { 0 } else { u128::MAX << (128 - u32::from(*len)) };
+                    a & mask == u128::from(std::net::Ipv6Addr::from(*net)) & mask
+                })
         }
     }
 }
@@ -463,6 +536,51 @@ mod tests {
         ] {
             assert!(is_public_ip(address.parse().unwrap()), "{address}");
         }
+    }
+
+    /// Every address of every range the protocol sets aside is no public address, its first, its last and one in
+    /// between, and so is each of them carried in an IPv6 address that stands for it; the addresses around them are.
+    #[test]
+    fn every_special_purpose_range_is_not_public_wherever_it_is_written() {
+        for (net, len) in SPECIAL_IPV4 {
+            let first = u32::from_be_bytes(*net);
+            let span = if *len == 0 { u32::MAX } else { (1u32 << (32 - u32::from(*len))) - 1 };
+            for a in [first, first + span / 2, first + span] {
+                let v4 = std::net::Ipv4Addr::from(a);
+                assert!(!is_public_ip(IpAddr::V4(v4)), "{v4} is in {net:?}/{len}");
+                for v6 in [v4.to_ipv6_mapped(), std::net::Ipv6Addr::from((0x0064_ff9b_u128 << 96) | u128::from(a))] {
+                    assert!(!is_public_ip(IpAddr::V6(v6)), "{v6} carries {v4}");
+                }
+                if a > 1 {
+                    assert!(!is_public_ip(IpAddr::V6(v4.to_ipv6_compatible())), "{} carries {v4}", v4.to_ipv6_compatible());
+                }
+                let six_to_four = std::net::Ipv6Addr::from((0x2002_u128 << 112) | (u128::from(a) << 80));
+                let teredo = std::net::Ipv6Addr::from((0x2001_0000_u128 << 96) | u128::from(!a));
+                for v6 in [six_to_four, teredo] {
+                    assert_eq!(embedded_ipv4(v6), Some(v4), "{v6} carries {v4}");
+                    assert!(!is_public_ip(IpAddr::V6(v6)), "{v6} carries {v4}");
+                }
+            }
+        }
+        for (net, len) in SPECIAL_IPV6 {
+            let first = u128::from(std::net::Ipv6Addr::from(*net));
+            let span = if *len == 0 { u128::MAX } else { (1u128 << (128 - u32::from(*len))) - 1 };
+            for a in [first, first + span / 2, first + span] {
+                let v6 = std::net::Ipv6Addr::from(a);
+                assert!(!is_public_ip(IpAddr::V6(v6)), "{v6} is in {net:x?}/{len}");
+            }
+        }
+        // Outside global unicast is no internet host either.
+        for address in ["4000::1", "8000::1", "e000::1", "1000::1"] {
+            assert!(!is_public_ip(address.parse().unwrap()), "{address}");
+        }
+        // The neighbours of the ranges are public: the table takes no more than it names.
+        for address in ["1.1.1.1", "8.8.8.8", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "172.15.255.255", "172.32.0.0",
+            "192.0.1.0", "192.0.3.0", "192.167.255.255", "192.169.0.0", "198.17.255.255", "198.20.0.0", "223.255.255.255",
+            "::ffff:8.8.8.8", "64:ff9b::808:808", "2001:200::1", "2003::1", "2606:4700:4700::1111", "2001:4860:4860::8888", "3fff:1000::1"] {
+            assert!(is_public_ip(address.parse().unwrap()), "{address}");
+        }
+        assert!(!is_public_ip("192.0.0.1".parse().unwrap()), "the whole IETF protocol block, not only its first addresses");
     }
 
     #[test]
