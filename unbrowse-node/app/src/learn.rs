@@ -4485,6 +4485,47 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
     }
 }
 
+/// Whether the page at `url`, asked for plainly as `learn_plain` asks for it, lists results of `goal` that say back
+/// what it was asked (`asked`, the caller's values): then the site has found something for them, whatever one of the
+/// page's other calls answered. A page that can't be read plainly, or shows no such list, says nothing either way.
+pub fn page_lists(url: &str, goal: &str, asked: &[String]) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else { return false };
+    let Some(host) = parsed.host_str().filter(|_| matches!(parsed.scheme(), "http" | "https")) else { return false };
+    if store::load_settings().excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(host, e)) {
+        return false;
+    }
+    let Ok(mut transport) = unbrowse_learn::http::ChromeFetch::new() else { return false };
+    let req = unbrowse_learn::replay::Request { method: "GET".into(), url: parsed.clone(), exchange: 0, headers: Vec::new(), body: None };
+    let Ok(got) = unbrowse_learn::replay::Fetch::fetch(&mut transport, &req) else { return false };
+    if !(200..300).contains(&got.status) {
+        return false;
+    }
+    let ex = Exchange {
+        method: "GET".into(),
+        url: parsed,
+        request_headers: Vec::new(),
+        request_body: None,
+        status: got.status,
+        response_headers: got.response_headers.clone(),
+        response_mime: got.response_header("content-type").unwrap_or_default().to_string(),
+        response_body: got.response_body.clone(),
+        resource_type: Some("Document".into()),
+        main_frame: Some(true),
+    };
+    lists_the_ask(&ex, goal, asked)
+}
+
+/// Whether a page's answer lists results of `goal` that say back `asked`: records holding every field of the goal
+/// with a look of its own (`has_shapes`), most of them saying the value back (`echoes`), read as its route would
+/// read it (`holding_of`). A page that found nothing shows no records, or others it suggests, which don't say it.
+pub(crate) fn lists_the_ask(e: &Exchange, goal: &str, asked: &[String]) -> bool {
+    if asked.is_empty() {
+        return false;
+    }
+    let h = holding_of(e, &goal::fields(goal), asked);
+    h.has_shapes() && !h.covered.is_empty() && h.echoes && h.records >= 2
+}
+
 /// Why a walk of a page kept no route, which says what comes next. Handing the page over is right only where someone
 /// on the page could get further than loading it did: an address that can't be walked, or a page the site says isn't
 /// there, has nothing to click.
@@ -7782,6 +7823,34 @@ mod tests {
             Some((i, by, reasons)) => println!("PICK {} {}{}  (by {by}: {})", trace.exchanges[i].method, trace.exchanges[i].url.host_str().unwrap(), trace.exchanges[i].url.path(), reasons.join("; ")),
             None => println!("NONE {NEEDS_HANDS}"),
         }
+    }
+
+    /// UNB-165. A search page that lists the value (Carousell's, for `macbook air`: dozens of cards, each named and
+    /// priced) says the site found something for it, whatever a call beside it answered; one that found nothing and
+    /// suggests other things, or lists nothing, says nothing of the kind. Checked on the live pages of 17 November
+    /// 2026 too: 49 priced records saying the value back, and 1 record for a word nobody searches for.
+    #[test]
+    fn a_page_lists_the_ask_only_with_priced_results_that_say_it_back() {
+        let goal = "search listings with titles and prices";
+        let card = |href: &str, title: &str, price: &str| format!("<div class=\"card\"><a href=\"{href}\"><img alt=\"{title}\"><p>{title}</p></a><p>{price}</p><p>Used</p></div>");
+        let listed: String = [
+            card("/p/apple-macbook-air-m1-13-1401/", "Apple MacBook Air M1 13.3-inch 8GB RAM", "S$650"),
+            card("/p/macbook-air-m2-2022-1402/", "MacBook Air M2 2022 Midnight", "S$980"),
+            card("/p/macbook-air-13-m3-1403/", "MacBook Air 13 M3 16GB", "S$1,250"),
+            card("/p/macbook-air-2020-intel-1404/", "MacBook Air 2020 Intel i5", "S$320"),
+            card("/p/macbook-air-15-m2-1405/", "MacBook Air 15 M2 512GB", "S$1,100"),
+        ]
+        .concat();
+        let page = format!("<html><head><title>macbook air - View all macbook air ads in Carousell Singapore</title></head><body><h1>macbook air</h1>{listed}</body></html>");
+        let asked = ["macbook air".to_string()];
+        assert!(lists_the_ask(&main_page(200, "https://www.market.example/search/macbook%20air/", &page), goal, &asked));
+        // A page that found nothing, with things it suggests instead: they don't say the value.
+        let suggested: String = [card("/p/desk-lamp-1/", "Brass desk lamp", "S$20"), card("/p/sofa-2/", "Three seat sofa", "S$150"), card("/p/bike-3/", "Folding bike", "S$90")].concat();
+        let none = format!("<html><head><title>zqdqxmhdqsfv - Carousell Singapore</title></head><body><h1>zqdqxmhdqsfv</h1><p>No results found</p><h2>You may also like</h2>{suggested}</body></html>");
+        let nonsense = ["zqdqxmhdqsfv".to_string()];
+        assert!(!lists_the_ask(&main_page(200, "https://www.market.example/search/zqdqxmhdqsfv/", &none), goal, &nonsense));
+        // Nothing asked, nothing to say back.
+        assert!(!lists_the_ask(&main_page(200, "https://www.market.example/search/macbook%20air/", &page), goal, &[]));
     }
 
     fn no_walk() -> Trace {
