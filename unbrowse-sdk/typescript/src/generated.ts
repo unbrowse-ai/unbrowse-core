@@ -675,6 +675,7 @@ export type UpdateStatus = {
   halted: string | null;
   update_root_warning: string | null;
 };
+export type VaultCard = { label: string; last4: string; created: number; code: boolean };
 export type VaultImport = { added: number; codes: number; known: number; skipped: { why: string; count: number }[] };
 export type VaultLogin = {
   site: string;
@@ -1445,6 +1446,18 @@ export interface OwnerCommandTypes {
     args: { site: string; account: string; kind: "derived" | "stored"; password?: string | null };
     result: VaultLogin;
   };
+  vault_card_add: {
+    args: { label: string; number: string; expiry: string; name: string; cvv?: string | null };
+    result: VaultCard;
+  };
+  vault_card_remove: {
+    args: { card: string };
+    result: null;
+  };
+  vault_cards: {
+    args: Record<string, never>;
+    result: VaultCard[];
+  };
   vault_code: {
     args: { site: string; account: string; key: string };
     result: VaultLogin;
@@ -2018,6 +2031,21 @@ export abstract class OwnerCommands {
   /** Saves a login: a derived one's password is made from the root key, a stored one keeps the password given. */
   vaultAdd(site: string, account: string, kind: "derived" | "stored", password?: string | null): Promise<VaultLogin> {
     return this.command<OwnerResult<"vault_add">>("vault_add", { site, account, kind, password });
+  }
+
+  /** Keeps a payment card the owner entered under a label (letters, digits and dashes) that agents' references name it by, vault:card:<label>:<field>. The expiry is MM/YY. Its security code is kept only while the vault keeps card security codes (keep_card_codes); otherwise none is, whatever is sent. Answers the card as vault_cards lists it, never its number, expiry, name or code. */
+  vaultCardAdd(label: string, number: string, expiry: string, name: string, cvv?: string | null): Promise<VaultCard> {
+    return this.command<OwnerResult<"vault_card_add">>("vault_card_add", { label, number, expiry, name, cvv });
+  }
+
+  /** Removes a payment card from the vault, with its limits; it can't be brought back. */
+  vaultCardRemove(card: string): Promise<null> {
+    return this.command<OwnerResult<"vault_card_remove">>("vault_card_remove", { card });
+  }
+
+  /** The payment cards in the vault: each one's label, its last four digits, when it was added and whether it is kept with its security code. Never its number, expiry, name or code. */
+  vaultCards(): Promise<VaultCard[]> {
+    return this.command<OwnerResult<"vault_cards">>("vault_cards");
   }
 
   /** Keeps a login's one-time code key, so agents fill its codes and no one reads them. */

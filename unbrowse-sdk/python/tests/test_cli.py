@@ -2,6 +2,8 @@
 arguments and exit code, and that it puts the skill where it's asked."""
 
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,6 +12,8 @@ import unittest
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "src"
+# The 12.5.0 npm package's skill, as published (SKILL.md and references/tools.json).
+OLD_SKILL = Path(__file__).resolve().parents[2] / "typescript" / "test" / "fixtures" / "skill-12.5.0"
 sys.path.insert(0, str(SRC))
 
 from unbrowse.cli import route  # noqa: E402
@@ -68,19 +72,94 @@ class Cli(unittest.TestCase):
 
     def test_puts_the_skill_where_its_asked(self):
         with tempfile.TemporaryDirectory() as d:
-            to = Path(d) / "unbrowse"
+            to = Path(d) / "skills" / "unbrowse"
             r = unbrowse("skill", str(to))
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertTrue((to / "SKILL.md").read_text().startswith("---\nname: unbrowse\n"))
 
     def test_replaces_an_earlier_skill_of_the_same_name_whole(self):
         with tempfile.TemporaryDirectory() as d:
-            to = Path(d) / "unbrowse"
+            to = Path(d) / "skills" / "unbrowse"
             (to / "references").mkdir(parents=True)
             (to / "references" / "old.md").write_text("an earlier skill's page")
             self.assertEqual(unbrowse("skill", str(to)).returncode, 0)
             self.assertFalse((to / "references").exists())
             self.assertTrue((to / "SKILL.md").exists())
+
+    def asides(self, to):
+        self.assertEqual([p for p in to.parent.iterdir() if ".before-unbrowse-" in p.name], [], "nothing kept in the skills folder")
+        where = to.parent.parent / "unbrowse-kept"
+        return sorted(p for p in where.iterdir() if p.name.startswith(f"{to.name}.before-unbrowse-")) if where.exists() else []
+
+    def new_skill(self, to):
+        self.assertTrue((to / "SKILL.md").read_text().startswith("---\nname: unbrowse\n"))
+
+    def test_its_own_unchanged_copy_is_replaced_and_an_edited_one_moved_aside(self):
+        with tempfile.TemporaryDirectory() as d:
+            to = Path(d) / "skills" / "unbrowse"
+            self.assertEqual(unbrowse("skill", str(to)).returncode, 0)
+            self.assertTrue((to / ".unbrowse-installed.json").exists(), "the record the npm install leaves too")
+            self.assertEqual(unbrowse("skill", str(to)).returncode, 0)
+            self.assertEqual(self.asides(to), [], "its own copy, untouched: replaced, nothing kept")
+            (to / "SKILL.md").write_text("the owner's own words")
+            r = unbrowse("skill", str(to))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            [kept] = self.asides(to)
+            self.assertRegex(kept.name, r"^unbrowse\.before-unbrowse-\d{14}$")
+            self.assertIn(f"kept what was at {to} as {kept}, as it was", r.stdout)
+            self.assertEqual((kept / "SKILL.md").read_text(), "the owner's own words")
+            self.new_skill(to)
+
+    def test_an_older_unbrowses_published_skill_is_replaced_and_an_edited_one_moved_aside(self):
+        with tempfile.TemporaryDirectory() as d:
+            to = Path(d) / "skills" / "unbrowse"
+            shutil.copytree(OLD_SKILL, to)
+            self.assertEqual(unbrowse("skill", str(to)).returncode, 0)
+            self.new_skill(to)
+            self.assertEqual(self.asides(to), [], "the 12.5.0 copy was ours: replaced, nothing kept")
+            self.assertFalse((to / "references" / "tools.json").exists())
+            shutil.rmtree(to)
+            shutil.copytree(OLD_SKILL, to)
+            with open(to / "SKILL.md", "a") as f:
+                f.write("\nmy own rule\n")
+            self.assertEqual(unbrowse("skill", str(to)).returncode, 0)
+            [kept] = self.asides(to)
+            self.assertTrue((kept / "SKILL.md").read_text().endswith("my own rule\n"))
+            self.assertTrue((kept / "references" / "tools.json").exists())
+            self.new_skill(to)
+
+    def test_a_link_to_the_owners_skill_is_moved_aside_and_what_it_points_at_untouched(self):
+        with tempfile.TemporaryDirectory() as d:
+            mine = Path(d) / "my-checkout"
+            mine.mkdir()
+            (mine / "SKILL.md").write_text("my checkout's skill")
+            to = Path(d) / "skills" / "unbrowse"
+            to.parent.mkdir()
+            to.symlink_to("../my-checkout", target_is_directory=True)
+            self.assertEqual(unbrowse("skill", str(to)).returncode, 0)
+            self.assertFalse(to.is_symlink())
+            self.new_skill(to)
+            [kept] = self.asides(to)
+            self.assertTrue(kept.is_symlink())
+            self.assertEqual((kept / "SKILL.md").read_text(), "my checkout's skill", "a relative link still points at it")
+            self.assertEqual([p.name for p in mine.iterdir()], ["SKILL.md"])
+            self.assertEqual((mine / "SKILL.md").read_text(), "my checkout's skill")
+
+    def test_the_old_skill_hashes_are_the_npm_packages(self):
+        from unbrowse._old_skills import OLD_SKILL_FILES
+
+        ts = (Path(__file__).resolve().parents[2] / "typescript" / "src" / "old-skills.ts").read_text()
+        table, name = {}, None
+        for line in ts.splitlines():
+            m = re.match(r'^  "([^"]+)": \[$', line)
+            if m:
+                name = m.group(1)
+                table[name] = set()
+            m = re.match(r'^    "([0-9a-f]{64})",$', line)
+            if m:
+                table[name].add(m.group(1))
+        self.assertEqual({k: set(v) for k, v in OLD_SKILL_FILES.items()}, table)
+        self.assertGreater(len(table["SKILL.md"]), 10)
 
     def test_the_programs_run_from_inside_the_app_the_package_brings(self):
         with tempfile.TemporaryDirectory() as d:
