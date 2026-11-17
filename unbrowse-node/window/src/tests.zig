@@ -6,6 +6,7 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const App = @import("app.zig").App;
 const shell = @import("shell.zig");
+const look = @import("look.zig");
 
 test {
     _ = @import("types.zig");
@@ -1095,6 +1096,47 @@ fn manyRoutes(gpa: std.mem.Allocator, n: usize) ![]u8 {
 }
 
 const search_hint = "Search by what a route does, its site, path or inputs";
+
+test "a list pages at its own size: a page past the end becomes the last, and none is none" {
+    var page: usize = 0;
+    try std.testing.expectEqual(@as(usize, 3), look.pagesBy(11, 5));
+    try std.testing.expectEqual(@as(usize, 0), look.pagesBy(0, 5));
+    try std.testing.expectEqual(look.Rows{ .from = 0, .to = 5 }, look.pageRowsBy(&page, 11, 5));
+    page = 2;
+    try std.testing.expectEqual(look.Rows{ .from = 10, .to = 11 }, look.pageRowsBy(&page, 11, 5));
+    page = 9;
+    try std.testing.expectEqual(look.Rows{ .from = 50, .to = 55 }, look.pageRowsBy(&page, 55, 50));
+    try std.testing.expectEqual(@as(usize, 1), page);
+    page = 4;
+    try std.testing.expectEqual(look.Rows{ .from = 0, .to = 0 }, look.pageRowsBy(&page, 0, 8));
+    try std.testing.expectEqual(look.pageRows(&page, 30), look.pageRowsBy(&page, 30, look.per_page));
+}
+
+test "Needs a look shows five failed routes to a page, its asks above them" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const many = try manyRoutes(std.testing.allocator, 12);
+    defer std.testing.allocator.free(many);
+    const failed = try std.mem.replaceOwned(u8, std.testing.allocator, many, "\"last_error\":null", "\"last_error\":\"the site answered 500\"");
+    defer std.testing.allocator.free(failed);
+    a.store.put(.routes, failed);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 2600 });
+    defer t.deinit();
+    a.go(.node);
+    t.settle(1);
+    try std.testing.expect(t.hasText("route 00 failed its last call") and t.hasText("route 04 failed its last call"));
+    try std.testing.expect(!t.hasText("route 05 failed its last call"));
+    try std.testing.expect(t.hasText("Showing 1\u{2013}5 of 12"));
+    try t.clickText("3");
+    t.settle(1);
+    try std.testing.expect(!t.hasText("route 00 failed its last call"));
+    try std.testing.expect(t.hasText("route 10 failed its last call") and t.hasText("route 11 failed its last call"));
+    try std.testing.expect(t.hasText("Showing 11\u{2013}12 of 12"));
+}
 
 test "My routes shows 25 to a page, and the pager moves through the rest" {
     const a = try std.testing.allocator.create(App);
