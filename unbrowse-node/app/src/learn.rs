@@ -4367,6 +4367,10 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     let shown = page_shown(&trace.exchanges, &view.url, &[]);
     let mut held: Vec<(goal::Holding, f64, usize, Vec<String>)> = Vec::new();
     for (score, i, noise, reasons) in scores {
+        // An ask that gave up is answered by no pick: the learn returns rather than weigh the rest of the walk's calls.
+        if unbrowse_learn::mint::asked_to_stop() {
+            return Err(agent_browser_core::session::STOPPED.to_string());
+        }
         let (Some(c), false) = (view.candidates.iter().find(|c| c.index == i), noise) else { continue };
         let e = &trace.exchanges[i];
         let h = holding_of(e, &fields, query_values);
@@ -5482,6 +5486,8 @@ fn walk_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     }
     match rule_pick(trace, view, goal, query_values, scores) {
         Ok((i, reasons)) => Some((i, "the rule", reasons)),
+        // A stopped ask picks nothing, not the page in the call's place.
+        Err(_) if unbrowse_learn::mint::asked_to_stop() => None,
         // No call answers, but a page the agent opened that serves the answer in its own content is the answer
         // itself: for a server-rendered page the route is just the GET that returns the HTML.
         Err(_) => document_answer(trace).filter(|&i| passes(i)).map(|i| (i, "the page itself", vec!["the page the agent opened serves the answer in its own content; no call is needed".to_string()])),
