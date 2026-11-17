@@ -680,6 +680,15 @@ fn vault_add(node: St, site: String, account: String, kind: String, password: Op
     vault::add(&node_vault(node)?, &site, &account, &kind, password.as_deref(), "You")
 }
 
+/// The window's card, read as `vault card add` reads one: its security code is kept only while the vault keeps them
+/// (`Settings::keep_card_codes`), whatever was sent. Nothing of the card is said back but its label and last four digits.
+fn vault_card_add(node: St, label: &str, number: &str, expiry: &str, cvv: Option<&str>, name: &str) -> Result<vault::CardInfo, String> {
+    let codes = store::load_settings().keep_card_codes;
+    let cvv = cvv.map(str::trim).filter(|c| codes && !c.is_empty());
+    let card = zeroize::Zeroizing::new(unbrowse_core::Card::read(number, expiry, cvv, name)?);
+    vault::add_card(&node_vault(node)?, label, &card, codes, "You")
+}
+
 fn vault_remove(node: St, site: String, account: String) -> Result<(), String> {
     vault::remove(&node_vault(node)?, &site, &account)
 }
@@ -3176,7 +3185,7 @@ fn vault_cli(args: &[String]) -> i32 {
             }
         }),
         ("card", 5 | 6) if a(1) == "limit" => card_limit_cli(a(2), a(3), a(4), args.get(5).map(String::as_str)),
-        ("card", 3) if a(1) == "remove" => cli_vault_keep().and_then(|k| vault::remove_card(&k, a(2))).map(|_| println!("removed the card {}", a(2))),
+        ("card", 3) if a(1) == "remove" => cli_vault_keep().and_then(|k| vault::remove_card(&k, a(2), "You")).map(|_| println!("removed the card {}", a(2))),
         ("add", 3) => cli_vault_keep().and_then(|k| vault::add(&k, a(1), a(2), "derived", None, "You")).map(|l| println!("added vault:{}:{} (derived)", l.site, l.account)),
         ("add", 4) if a(3) == "--stored" => {
             let mut password = zeroize::Zeroizing::new(String::new());
@@ -3610,6 +3619,21 @@ impl From<String> for OwnerError {
 
 fn arg<T: serde::de::DeserializeOwned>(a: &serde_json::Value, k: &str) -> Result<T, OwnerError> {
     serde_json::from_value(a.get(k).cloned().unwrap_or(serde_json::Value::Null)).map_err(|e| OwnerError::Failed(format!("{k}: {e}")))
+}
+
+/// A secret argument (a card's number, its code): what was sent is never said back, as serde's own error would say it.
+/// None when it wasn't sent.
+fn secret_arg(a: &serde_json::Value, k: &str) -> Result<Option<zeroize::Zeroizing<String>>, OwnerError> {
+    match a.get(k) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(zeroize::Zeroizing::new(s.clone()))),
+        Some(_) => Err(OwnerError::Failed(format!("{k}: give it as text"))),
+    }
+}
+
+/// A secret argument the command needs.
+fn needed_secret(a: &serde_json::Value, k: &str) -> Result<zeroize::Zeroizing<String>, OwnerError> {
+    secret_arg(a, k)?.ok_or_else(|| OwnerError::Failed(format!("{k}: it is needed")))
 }
 
 fn out<T: Serialize>(v: T) -> Result<serde_json::Value, OwnerError> {
