@@ -209,39 +209,52 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // A navigation the browser never got the page for (no address, nothing listening) is a page that isn't there,
         // said as one, not a step that failed.
         let unreached = leaves && matches!(&done, Err(e) if crate::browse::never_reached(e));
-        let mut passed: Option<String> = None;
-        let came = match &done {
-            Ok(_) if clicks || leaves => {
-                let asked = if leaves { args.get(1).map(String::as_str) } else { None };
-                // The document the tab shows, read from the step's lines; the page asked for when the tab shows none
-                // of the site's (the browser's own page for a site it couldn't reach). A click that loaded no page
-                // has none, and isn't waited on for one. A navigation is read until it lands on a page: past a door
-                // that only waits on its own code, and once its document is written (`browse::landed_settled`).
-                let read = || {
-                    let after = crate::browse::look(&on, &tab);
-                    let at = after.as_ref().map(|l| l.url.clone()).or_else(|| asked.map(String::from));
-                    let landed = at.and_then(|at| match leaves {
-                        true => crate::browse::landed_read(&on, mark, |lines| crate::browse::landed_in(lines, &at)),
-                        false => crate::browse::landed_in(&crate::browse::lines_since(&on, mark), &at),
-                    });
-                    (after, landed)
-                };
-                let (after, landed, looks) = match leaves {
-                    true => crate::browse::landed_settled(read, std::thread::sleep),
-                    false => {
-                        let (after, landed) = read();
-                        (after, landed, 0)
-                    }
-                };
-                // The program's words name the page it returned on: past a door, that was the door.
-                if looks > 0 {
-                    passed = landed.as_ref().map(crate::browse::landed_said);
+        // Where the step came to, and the program's words for the page it returned on when it passed a door.
+        let came_now = || {
+            let asked = if leaves { args.get(1).map(String::as_str) } else { None };
+            // The document the tab shows, read from the step's lines; the page asked for when the tab shows none of
+            // the site's (the browser's own page for a site it couldn't reach). A click that loaded no page has none,
+            // and isn't waited on for one. A navigation is read until it lands on a page: past a door that only waits
+            // on its own code, and once its document is written (`browse::landed_settled`).
+            let read = || {
+                let after = crate::browse::look(&on, &tab);
+                let at = after.as_ref().map(|l| l.url.clone()).or_else(|| asked.map(String::from));
+                let landed = at.and_then(|at| match leaves {
+                    true => crate::browse::landed_read(&on, mark, |lines| crate::browse::landed_in(lines, &at)),
+                    false => crate::browse::landed_in(&crate::browse::lines_since(&on, mark), &at),
+                });
+                (after, landed)
+            };
+            let (after, landed, looks) = match leaves {
+                true => crate::browse::landed_settled(read, std::thread::sleep),
+                false => {
+                    let (after, landed) = read();
+                    (after, landed, 0)
                 }
-                crate::browse::came_to_page(&verb2, asked, before.as_ref(), after.as_ref(), landed.as_ref())
-            }
-            Err(_) if unreached => crate::browse::Came::Gone { status: 0 },
-            _ => crate::browse::Came::Done,
+            };
+            // The program's words name the page it returned on: past a door, that was the door.
+            let passed = if looks > 0 { landed.as_ref().map(crate::browse::landed_said) } else { None };
+            (crate::browse::came_to_page(&verb2, asked, before.as_ref(), after.as_ref(), landed.as_ref()), passed)
         };
+        let (mut came, mut passed) = match &done {
+            Ok(_) if clicks || leaves => came_now(),
+            Err(_) if unreached => (crate::browse::Came::Gone { status: 0 }, None),
+            _ => (crate::browse::Came::Done, None),
+        };
+        // A page opened onto the site's sign-in: the owner's own browser on this machine may be signed in to the site.
+        // Its session is taken in and the page opened once more, so the owner isn't asked for what it already holds.
+        let mut done = done;
+        if let (true, crate::browse::Came::Walled { at }) = (leaves && !card_held, &came) {
+            match crate::import::when_signed_out(&on) {
+                Some(Ok(kept)) => {
+                    eprintln!("   [browse] {on} sent the page to {at}; took in the owner's browser session ({} cookies) and opened it again", kept.cookies);
+                    done = crate::browse::act(&args, named, &who2, &session);
+                    (came, passed) = if done.is_ok() { came_now() } else { (crate::browse::Came::Done, None) };
+                }
+                Some(Err(none)) => eprintln!("   [browse] {on} sent the page to {at}; the owner's browser holds no session for it: {none}"),
+                None => {}
+            }
+        }
         let done = match done {
             Err(e) if unreached => Ok(e),
             Ok(_) if passed.is_some() => Ok(passed.unwrap_or_default()),
