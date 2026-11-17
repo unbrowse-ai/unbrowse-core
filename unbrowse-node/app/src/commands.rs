@@ -180,6 +180,10 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         "payment_approver" if a.get("approver").and_then(Value::as_str) == Some("sdk") => Some(format!(
             "Something on this computer is asking Unbrowse to let a program holding the owner token approve card payments without this dialog: one that asks you on another device, such as the daemon hub's Telegram bot. Each payment is still asked and logged, one at a time, but any program running as you on this computer could then approve one an agent waits on. `unbrowse-node vault card approver dialog` turns it off. {only}"
         )),
+        // Letting a device away from the machine answer sign-in and code asks is asked once; turning it off asks nothing.
+        "remote_answers" if a.get("on").and_then(Value::as_bool) == Some(true) => Some(format!(
+            "Something on this computer is asking Unbrowse to let a program holding the owner token answer agents' sign-in and code asks from another device, such as the daemon hub's Telegram bot: a code you send there is typed into the page, never shown to the agent. Any program running as you on this computer could then answer an ask that waits. `remote_answers` off turns it back. {only}"
+        )),
         // The two commands that set what `save_settings` asks about one at a time ask the same.
         "bounty_auto" if a.get("on").and_then(Value::as_bool) == Some(true) && !store::load_settings().bounty_auto => {
             Some(format!("Something on this computer is asking Unbrowse to take bounty steps for you. {only}"))
@@ -609,6 +613,15 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "listingsToSign",
         sdk_py: "listings_to_sign",
         run: |node, _| Box::pin(async move { out(owner_nodes::to_sign(node).await?) }),
+    },
+    OwnerCommand {
+        name: "listings_sign",
+        description: "Has the owner's wallet sign the listings listings_to_sign names, as it sends its grants: opens the sign-in page in the owner's browser in its signing mode, where the wallet's provider signs each one, and takes each signature back through the site's relay. The node keeps only the wallet's own signature. Up to 8 a page; answers the page's url and how many it asks.",
+        input: none,
+        returns: || r("ListingsSign"),
+        sdk_ts: "listingsSign",
+        sdk_py: "listings_sign",
+        run: |node, _| Box::pin(async move { out(link::sign_listings(node).await?) }),
     },
     OwnerCommand {
         name: "listing_sign",
@@ -1381,6 +1394,42 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         }),
     },
     OwnerCommand {
+        name: "remote_answers",
+        description: "Whether an agent's ask for the owner (a sign-in, a two-step code) may be answered from another device through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner while such a device keeps calling this command with `via` (within 30 s), though no window is open on the machine, and `hands_answer` types the code they send into the page. Turning it on asks the owner first, in the node's dialog; off asks nothing. `on` sets it; null only reads it. `via` names the device that is there (\"Telegram\").",
+        input: || args(json!({ "on": { "type": ["boolean", "null"] }, "via": { "type": ["string", "null"] } }), &[]),
+        returns: || json!({ "type": "object", "properties": { "on": { "type": "boolean" }, "since": { "type": "integer" } }, "required": ["on"], "additionalProperties": false }),
+        sdk_ts: "remoteAnswers",
+        sdk_py: "remote_answers",
+        run: |node, a| Box::pin(async move {
+            let keys = node.key()?;
+            let now = match arg::<Option<bool>>(a, "on")? {
+                Some(on) => crate::owner_dialog::set_remote_answers(keys, on, "You")?,
+                None => crate::owner_dialog::remote_answers(Some(keys as &dyn unbrowse_core::KeyStore)),
+            };
+            if now.on && arg::<Option<String>>(a, "via")?.is_some_and(|v| !v.trim().is_empty()) {
+                hands::away_seen();
+            }
+            out(now)
+        }),
+    },
+    OwnerCommand {
+        name: "hands_answer",
+        description: "Answers an agent's ask with what the owner sent from another device (`remote_answers` on): `text`, a two-step code, is typed into the page's code field as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then Enter is pressed (`submit` false skips it) and the page is given back with done. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered.",
+        input: || args(json!({ "site": s(), "ask": s(), "text": s(), "submit": { "type": ["boolean", "null"] }, "via": { "type": ["string", "null"] } }), &["site", "ask", "text"]),
+        returns: || json!({ "type": "object", "properties": { "site": s(), "answered": { "type": "integer" }, "field": s() }, "required": ["site", "answered", "field"], "additionalProperties": false }),
+        sdk_ts: "handsAnswer",
+        sdk_py: "hands_answer",
+        run: |node, a| Box::pin(async move {
+            let (site, ask, text) = (arg::<String>(a, "site")?, arg::<String>(a, "ask")?, arg::<String>(a, "text")?);
+            let via = arg::<Option<String>>(a, "via")?.map(|v| crate::owner_dialog::plain(&v).replace('\n', " ").trim().chars().take(40).collect::<String>()).filter(|v| !v.is_empty());
+            let submit = arg::<Option<bool>>(a, "submit")?.unwrap_or(true);
+            if !crate::owner_dialog::remote_answers(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore)).on {
+                return Err(OwnerError::Failed("answering asks from another device is off: the owner turns it on at the machine (`remote_answers` on, which asks in the dialog). Nothing was typed".into()));
+            }
+            out(hands::answer_code(&site, &ask, &text, submit, via.as_deref().unwrap_or("another device"), &node.events).await?)
+        }),
+    },
+    OwnerCommand {
         name: "hands_give_back",
         description: "Gives a page back to the agents, telling the one that asked whether the owner did what it needed. `ask` names the ask answered (`hands` lists them): refused when that ask no longer waits, and, with `payment_approver` set to sdk, what lets done approve that ask's card payment without the node's dialog. `via` says where the owner answered (\"Telegram\"), for the activity they read.",
         input: || args(json!({ "site": s(), "done": { "type": ["boolean", "null"] }, "ask": { "type": ["string", "null"] }, "via": { "type": ["string", "null"] } }), &["site"]),
@@ -1705,6 +1754,7 @@ mod tests {
     #[test]
     fn what_each_command_answers_is_what_its_schema_says() {
         const UNEXERCISED: &[(&str, &str)] = &[
+            ("hands_answer", "types into a live page: needs a waiting ask and a browser; a_code_from_another_device_answers_only_a_waiting_sign_in_ask covers its refusals"),
             ("card_limit", "needs a card in the vault; vault.rs tests it"),
             ("report_send", "needs a report waiting and a relay: report.rs tests it (an_agent_report_waits_for_the_owner_before_it_is_sent)"),
             ("report_discard", "needs a report waiting: report.rs tests it (an_agent_report_waits_for_the_owner_before_it_is_sent)"),
@@ -1739,6 +1789,7 @@ mod tests {
             ("collect_earnings", "writes to the chain"),
             ("wallet_renew", "opens the owner's browser"),
             ("listings_to_sign", "reads the chain (checked in owner_nodes' Anvil test)"),
+            ("listings_sign", "opens the owner's browser"),
             ("listing_sign", "reads and writes the chain (checked in owner_nodes' Anvil test)"),
             ("owner_nodes", "reads the chain"),
             ("domain_status", "reads the chain (its answer is checked against its schema in `domains::tests`)"),
@@ -1846,6 +1897,8 @@ mod tests {
             ("keep_card_codes", json!({ "on": null })),
             ("payment_approver", json!({ "approver": null })),
             ("payment_approver", json!({ "approver": "dialog" })),
+            ("remote_answers", json!({ "on": null })),
+            ("remote_answers", json!({ "on": false })),
             ("vault_reveal", json!({ "site": "a.example", "account": "me" })),
             ("vault_rotate", json!({ "site": "b.example", "account": "me" })),
             ("vault_code", json!({ "site": "a.example", "account": "me", "key": "JBSWY3DPEHPK3PXP" })),
@@ -2406,6 +2459,93 @@ mod tests {
             assert_eq!(crate::owner_dialog::asked_in_test().len(), 3, "going back asked nothing");
             assert!(!crate::owner_dialog::approver_file().exists());
             assert!(owner(&node, "payment_approver", json!({ "approver": "anyone" })).await.is_err());
+        });
+    }
+
+    // ---- UNB-147: sign-in and code asks answered away from the machine ----
+
+    /// A sign-in ask waiting on the owner at `site`, as `ask_owner` makes one: the ask and its id.
+    async fn sign_in_waits(site: &'static str) -> (tokio::task::JoinHandle<hands::Answer>, String) {
+        let waiting = tokio::spawn(hands::ask(site, None, "type the two-step code the site sent", "claude-code", std::time::Duration::from_secs(30), None, |_| {}));
+        loop {
+            if let Some(a) = hands::asks().into_iter().find(|a| a.site == site) {
+                return (waiting, a.id);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Answering from another device is off until the owner says yes in the dialog: the token alone, no dialog or a
+    /// no leaves it off, and so does a record the node's key didn't seal. Off asks nothing. A device saying it is there
+    /// counts only while it is on.
+    #[test]
+    fn answering_asks_from_another_device_is_off_until_the_owner_says_yes() {
+        let home = store::scratch_home("remote-answers-switch");
+        let (rt, node) = scratch_node(&home);
+        rt.block_on(async {
+            assert_eq!(owner(&node, "remote_answers", json!({})).await.ok().unwrap()["on"], false, "off by default");
+            for answer in [None, Some(false)] {
+                crate::owner_dialog::answer_in_test(answer);
+                assert!(owner(&node, "remote_answers", json!({ "on": true })).await.is_err());
+                assert_eq!(owner(&node, "remote_answers", json!({ "via": "Telegram" })).await.ok().unwrap()["on"], false);
+            }
+            std::fs::write(crate::owner_dialog::remote_answers_file(), r#"{"approver":"on","since":1,"mac":"00"}"#).unwrap();
+            assert_eq!(owner(&node, "remote_answers", json!({})).await.ok().unwrap()["on"], false, "a record the node didn't seal");
+            let asked = crate::owner_dialog::asked_in_test().len();
+            crate::owner_dialog::answer_in_test(Some(true));
+            assert_eq!(owner(&node, "remote_answers", json!({ "on": true })).await.ok().unwrap()["on"], true);
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), asked + 1, "turning it on asked the dialog");
+            owner(&node, "remote_answers", json!({ "via": "Telegram" })).await.ok().unwrap();
+            assert!(hands::away_there(), "the device that said so is there");
+            crate::owner_dialog::answer_in_test(None);
+            assert_eq!(owner(&node, "remote_answers", json!({ "on": false })).await.ok().unwrap()["on"], false);
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), asked + 1, "turning it off asked nothing");
+            assert!(!crate::owner_dialog::remote_answers_file().exists());
+        });
+    }
+
+    /// A code from another device is typed only for a sign-in ask that still waits, with remote answers on: off, an
+    /// ask that isn't waiting, a card payment's ask, or a code that isn't one types nothing and leaves the ask waiting.
+    /// Nothing the node answers holds the code.
+    #[test]
+    fn a_code_from_another_device_answers_only_a_waiting_sign_in_ask() {
+        let home = store::scratch_home("remote-answers-code");
+        let (rt, node) = scratch_node(&home);
+        rt.block_on(async {
+            let site = "code-ask.example";
+            let (waiting, id) = sign_in_waits(site).await;
+            let code = "482913";
+            match owner(&node, "hands_answer", json!({ "site": site, "ask": id, "text": code, "via": "Telegram" })).await {
+                Err(OwnerError::Failed(m)) => assert!(m.contains("is off") && !m.contains(code), "{m}"),
+                other => panic!("typed with remote answers off: {:?}", other.ok()),
+            }
+            crate::owner_dialog::answer_in_test(Some(true));
+            owner(&node, "remote_answers", json!({ "on": true })).await.ok().unwrap();
+            let long = "9".repeat(65);
+            for (ask, text, said) in [("ask-0-0", code, "isn't waiting"), (id.as_str(), "", "printable"), (id.as_str(), "48\n29", "printable"), (id.as_str(), long.as_str(), "printable")] {
+                match owner(&node, "hands_answer", json!({ "site": site, "ask": ask, "text": text })).await {
+                    Err(OwnerError::Failed(m)) => assert!(m.contains(said) && m.contains("nothing was typed") && !m.contains(code), "{m}"),
+                    other => panic!("{ask}: {:?}", other.ok()),
+                }
+            }
+            // A waiting ask whose site has no browser open: refused, nothing typed, the ask still waits.
+            match owner(&node, "hands_answer", json!({ "site": site, "ask": id, "text": code })).await {
+                Err(OwnerError::Failed(m)) => assert!(!m.contains(code), "{m}"),
+                other => panic!("answered with no page: {:?}", other.ok()),
+            }
+            assert!(hands::asks().iter().any(|a| a.id == id), "the ask waits on");
+            let said = store::read_activity(20).into_iter().map(|a| a.what).collect::<Vec<_>>().join("\n");
+            assert!(!said.contains(code), "the code is never logged: {said}");
+            // A card payment's ask is answered by the payment approver, never by a code.
+            owner(&node, "hands_give_back", json!({ "site": site, "done": false, "ask": id })).await.ok().unwrap();
+            assert_eq!(waiting.await.unwrap(), hands::Answer::Declined);
+            let (waiting, id) = payment_waits("code-pay.example").await;
+            match owner(&node, "hands_answer", json!({ "site": "code-pay.example", "ask": id, "text": code })).await {
+                Err(OwnerError::Failed(m)) => assert!(m.contains("card payment"), "{m}"),
+                other => panic!("a code answered a payment: {:?}", other.ok()),
+            }
+            owner(&node, "hands_give_back", json!({ "site": "code-pay.example", "done": false, "ask": id })).await.ok().unwrap();
+            assert_eq!(waiting.await.unwrap(), hands::Answer::Declined);
         });
     }
 }
