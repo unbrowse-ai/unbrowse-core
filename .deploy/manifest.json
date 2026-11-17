@@ -1,12 +1,21 @@
 {
+  "account": "a1f3367ed0ac5a77ba388cf23800b5fb",
   "subdomain": "$CF_WORKERS_SUBDOMAIN",
-  "branches": { "staging": "staging", "release": "release/", "main": "main" },
+  "branches": {
+    "staging": "staging",
+    "release": "release/",
+    "main": "main"
+  },
   "workers": [
     {
       "name": "unbrowse-telemetry",
       "envs": {
-        "staging": { "config": "unbrowse-telemetry/wrangler.staging.jsonc" },
-        "production": { "config": "unbrowse-telemetry/wrangler.jsonc" }
+        "staging": {
+          "config": "unbrowse-telemetry/wrangler.staging.jsonc"
+        },
+        "production": {
+          "config": "unbrowse-telemetry/wrangler.jsonc"
+        }
       },
       "soak": {
         "minRequests": 50,
@@ -61,7 +70,9 @@
     "hours": 6,
     "minRequests": 50,
     "maxErrorRate": 0.01,
-    "probe": { "staging": "https://unbrowse-telemetry-staging.$CF_WORKERS_SUBDOMAIN.workers.dev/healthz" },
+    "probe": {
+      "staging": "https://unbrowse-telemetry-staging.$CF_WORKERS_SUBDOMAIN.workers.dev/healthz"
+    },
     "traffic": {
       "everyMinutes": 25,
       "run": [
@@ -77,14 +88,23 @@
   "surfaces": [
     {
       "name": "telemetry",
-      "kind": ["http", "durable-object"],
+      "kind": [
+        "http",
+        "durable-object"
+      ],
       "what": "telemetry.unbrowse.ai: POST /v1/events from nodes, POST /v1/reports (bug reports to GitHub issues), GET /v1/stats/<name> for the team, and the TelemetryStore Durable Object behind them",
-      "unit": ["telemetry worker tests, on the D1-shaped stand-in and through the Durable Object client"],
-      "e2e": ["deployed telemetry worker: keeps a node's batch, refuses bad ones, stats door needs the token"],
+      "unit": [
+        "telemetry worker tests, on the D1-shaped stand-in and through the Durable Object client"
+      ],
+      "e2e": [
+        "deployed telemetry worker: keeps a node's batch, refuses bad ones, stats door needs the token"
+      ],
       "waive": {
         "user": "Its only users are nodes, and a node sends only once it is on the network, so a throwaway node can't be a reliable gate. The production watch an hour on stands in: it needs real release nodes' installs in the counts."
       }
     }
   ],
-  "doctor": { "secrets": [] }
+  "doctor": {
+    "secrets": []
+  }
 }

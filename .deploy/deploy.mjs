@@ -22,12 +22,18 @@
 // A gate that fails after a deploy rolls every Worker of that environment back to the version it had before, and the
 // command exits 1. Every deploy, pass or fail, is written to the ledger (ledger.mjs) when that script sits beside this one.
 // Ends with a success-only marker:  DEPLOY_OK env=… workers=… gate=…
+//
+// Several manifests in one repo (one per Cloudflare account, say): --manifest .deploy/manifest.<name>.json on every
+// command. Each is a train of its own: its gate stamps are .deploy/.gate-stamps.<name>.json, not the default manifest's.
+// A manifest with "account": "<Cloudflare account id>" only ever acts on that account: CLOUDFLARE_ACCOUNT_ID is set to
+// it when unset, a command run with another one ends ACCOUNT_FAIL before anything is touched, and the stamps and ledger
+// records another account left are not read as its own.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { vibestackCoverage } from "./vibestack.mjs";
 
 const ENVS = ["preview", "staging", "preprod", "production"];
@@ -178,10 +184,20 @@ export const failTail = (r, n = 2500) => (r.stderr?.trim() && r.stdout?.trim() ?
 const wrangler = (args, opts) => sh("npx", ["--no-install", "wrangler", ...args], opts);
 
 // Run as a command (through a symlinked path too: the skills folder is one), not when imported by a test.
+// The train this run is on, set by main and read by the stamp and ledger helpers below ("" is .deploy/manifest.json).
+let TRAIN = "", ACCOUNT = "", MANIFEST = ".deploy/manifest.json";
 if (import.meta.url === pathToFileURL(realpathSync(process.argv[1] ?? import.meta.dirname)).href) await main();
 
 async function main() {
-  const root = resolve(arg("root", process.cwd())), manifestPath = join(root, arg("manifest", ".deploy/manifest.json"));
+  const root = resolve(arg("root", process.cwd())), manifestPath = resolve(root, arg("manifest", ".deploy/manifest.json"));
+  TRAIN = trainOf(manifestPath); MANIFEST = relative(root, manifestPath) || manifestPath;
+  if (!["env-for", "checks", "coverage"].includes(cmd) && existsSync(manifestPath)) {
+    try { ACCOUNT = String(JSON.parse(readFileSync(manifestPath, "utf8")).account ?? ""); } catch { /* the command says what is wrong with it */ }
+    // `gated` only reads this checkout's stamps: it is asked by hooks that hold no Cloudflare credentials at all.
+    const bad = cmd === "gated" ? "" : accountProblem(ACCOUNT, process.env.CLOUDFLARE_ACCOUNT_ID ?? "");
+    if (bad) { console.log(`ACCOUNT_FAIL ${MANIFEST}: ${bad}; nothing was done`); process.exit(2); }
+    if (ACCOUNT && cmd !== "gated") process.env.CLOUDFLARE_ACCOUNT_ID = ACCOUNT; // (wrangler and soak.mjs read it)
+  }
   if (cmd === "env-for") { const m = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, "utf8")) : {}; console.log(envFor(arg("ref", ""), m.branches)); return; }
   if (cmd === "checks") return checks(root, manifestPath);
   if (cmd === "coverage") { const c = coverageOf(root, manifestPath); for (const l of c.lines) console.log(l); if (!c.ok) { console.log(`COVERAGE_FAIL ${c.bad.length}:\n  ${c.bad.join("\n  ")}`); process.exit(1); } console.log(coverageMarker(c)); return; }
@@ -425,7 +441,7 @@ function gateOnly(root, manifestPath, env, kind = "gates") {
     if (seen.failed && flag("rollback")) {
       // What the gate could not see at deploy time went wrong later: back to the version before, and the pass is withdrawn.
       const prev = previousVersions(root, env, m), back = rollback(prev, root, (s) => console.log(s), "the watch after the deploy failed").length;
-      const all = readStamps(root); delete all[env]; writeFileSync(stampsPath(root), JSON.stringify(all, null, 2));
+      const all = readStamps(root, true); delete all[env]; writeFileSync(stampsPath(root), JSON.stringify(all, null, 2));
       if (back) ledger(root, env, "rolled_back", `watch ${seen.passed}/${list.length}`, (s) => console.log(s));
       console.log(`WATCH_FAIL env=${env} watch=${JSON.stringify(seen.failed)} passed=${seen.passed}/${list.length} rolled_back=${back}${prev.size ? "" : " (there is no record of the version before this deploy: roll back by hand)"}`);
       process.exit(1);
@@ -445,7 +461,17 @@ function gateOnly(root, manifestPath, env, kind = "gates") {
 // ---------- the record that an environment's gates passed on this code (what "tested by default" rests on) ----------
 
 // (Functions, not constants: the command runs from the top of this file, before a constant down here exists.)
-function stampsPath(root) { return join(root, ".deploy/.gate-stamps.json"); }
+function stampsPath(root) { return join(root, `.deploy/.gate-stamps${TRAIN ? `.${TRAIN}` : ""}.json`); }
+/** A manifest's train: "" for the repo's own .deploy/manifest.json, "x" for .deploy/manifest.x.json (or x.json). */
+export function trainOf(manifestPath) {
+  const b = basename(String(manifestPath));
+  return b === "manifest.json" ? "" : b.replace(/^manifest\./, "").replace(/\.json$/, "").replace(/[^\w.-]/g, "_");
+}
+/** Why a manifest pinned to a Cloudflare account must not act with the account in the environment ("" when it may). */
+export function accountProblem(pinned, envAccount) {
+  if (!pinned || !envAccount || pinned === envAccount) return "";
+  return `the manifest is for Cloudflare account ${pinned.slice(0, 8)}… but CLOUDFLARE_ACCOUNT_ID is ${envAccount.slice(0, 8)}…: use that account's token, or the manifest for the other account (--manifest)`;
+}
 /** The code in a checkout as one id: its commit and everything that differs from it, submodule pins included. Untracked
  *  files are left out (a stamp file or a scratch note must not change it). "" outside a git repository. */
 export function treeId(root) {
@@ -453,14 +479,18 @@ export function treeId(root) {
   const head = g("rev-parse", "HEAD").trim();
   return head ? createHash("sha256").update(`${head}\n${g("diff", "HEAD", "--submodule=short")}\n${g("submodule", "status", "--recursive")}`).digest("hex").slice(0, 16) : "";
 }
-function readStamps(root) { try { return JSON.parse(readFileSync(stampsPath(root), "utf8")); } catch { return {}; } }
+/** This train's stamps. A pinned manifest reads only those its account wrote; `raw`: the whole file (what a rewrite keeps). */
+function readStamps(root, raw = false) {
+  let all = {}; try { all = JSON.parse(readFileSync(stampsPath(root), "utf8")); } catch { return {}; }
+  return raw || !ACCOUNT ? all : Object.fromEntries(Object.entries(all).filter(([, v]) => v?.account === ACCOUNT));
+}
 /** Written only after every gate of the environment passed: when, on which code, how many gates. */
 function stamp(root, env, gates, previous) {
-  const tree = treeId(root), all = readStamps(root);
+  const tree = treeId(root), all = readStamps(root, true), mine = readStamps(root)[env];
   if (!tree) return;
   // `previous`: the version each Worker ran before this deploy (what a later watch or a drill goes back to). A gate run
   // on what is already deployed keeps the one the deploy wrote down.
-  writeFileSync(stampsPath(root), JSON.stringify({ ...all, [env]: { at: new Date().toISOString(), tree, gates, previous: previous ?? all[env]?.previous ?? {} } }, null, 2));
+  writeFileSync(stampsPath(root), JSON.stringify({ ...all, [env]: { at: new Date().toISOString(), tree, gates, previous: previous ?? mine?.previous ?? {}, ...(ACCOUNT ? { account: ACCOUNT } : {}) } }, null, 2));
 }
 /** Is a stamp proof that this code was tested? Pure, so it is tested without a repository. */
 export function stampVerdict(s, tree, nowMs, maxHours = 12) {
@@ -517,7 +547,7 @@ function rollback(before, root, log, why = "gate failed after deploy") {
 function previousVersions(root, env, m) {
   const mine = Object.entries(readStamps(root)[env]?.previous ?? {}).filter(([, b]) => b?.version);
   if (mine.length) return new Map(mine);
-  const script = join(dirname(realpathSync(new URL(import.meta.url).pathname)), "ledger.mjs"), r = existsSync(script) ? sh("node", [script, "previous", "--env", env], { cwd: root }) : { code: 1, stdout: "" };
+  const script = join(dirname(realpathSync(new URL(import.meta.url).pathname)), "ledger.mjs"), r = existsSync(script) ? sh("node", [script, "previous", "--env", env, "--manifest", MANIFEST], { cwd: root }) : { code: 1, stdout: "" };
   let was = {}; try { was = r.code === 0 ? JSON.parse(r.stdout.slice(r.stdout.indexOf("{"))) : {}; } catch { /* nothing usable */ }
   const configs = new Map((m.workers ?? []).filter((w) => w.envs?.[env]?.config).map((w) => [parseJsonc(readFileSync(join(root, w.envs[env].config), "utf8")).name, join(root, w.envs[env].config)]));
   return new Map(Object.entries(was).filter(([name, v]) => v && configs.has(name)).map(([name, version]) => [name, { config: configs.get(name), version }]));
@@ -527,7 +557,7 @@ function previousVersions(root, env, m) {
 function ledger(root, env, outcome, gate, log) {
   const script = join(dirname(realpathSync(new URL(import.meta.url).pathname)), "ledger.mjs");
   if (!existsSync(script) || process.env.DEPLOY_LEDGER === "off") return;
-  const r = sh("node", [script, "record", "--env", env, "--outcome", outcome, "--gate", gate], { cwd: root });
+  const r = sh("node", [script, "record", "--env", env, "--outcome", outcome, "--gate", gate, "--manifest", MANIFEST], { cwd: root });
   log(r.code === 0 ? r.stdout.trim().split("\n").at(-1) : `LEDGER NOT RECORDED for ${env} (${outcome}): ${r.out.trim().split("\n").at(-1)}`);
 }
 

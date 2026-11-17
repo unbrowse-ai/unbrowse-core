@@ -46,7 +46,7 @@ test("a batch the store can't take is refused whole, and nothing is half kept", 
 
 test("queries.sql names its questions, and every one runs on the schema", async () => {
   const q = namedQueries(QUERIES);
-  assert.deepEqual(Object.keys(q), ["installs", "calls", "breaks", "times", "versions", "gate"]);
+  assert.deepEqual(Object.keys(q), ["installs", "calls", "breaks", "times", "versions", "gate", "funnel"]);
   const { env } = store();
   await handle(post([event(), event({ outcome: "failed", error_class: "site" })]), env);
   for (const name of Object.keys(q)) {
@@ -63,6 +63,28 @@ test("the counts leave the gate's own events out, and the gate question counts o
   assert.equal(installs.rows[0].installs, 1);
   const gate = await (await handle(get("gate"), env)).json();
   assert.equal(gate.rows[0].events, 1);
+});
+
+test("the funnel counts each install once, at its furthest step, and leaves the gate out", async () => {
+  const { env } = store();
+  const a = "a".repeat(32), b = "b".repeat(32), c = "c".repeat(32);
+  await handle(post([
+    event({ install_id: a, event: "node_start", tool: undefined }),
+    event({ install_id: a, tool: "unbrowse_search" }),
+    event({ install_id: a, tool: "unbrowse_do" }),
+    event({ install_id: a, tool: "unbrowse_do" }),
+    event({ install_id: b, event: "node_start", tool: undefined }),
+    event({ install_id: b, tool: "unbrowse_do", outcome: "failed", error_class: "site" }),
+    event({ install_id: b, tool: "unbrowse_search" }),
+    event({ install_id: c, event: "node_start", tool: undefined }),
+    event({ install_id: GATE, tool: "unbrowse_do" }),
+  ]), env);
+  const { rows } = await (await handle(get("funnel"), env)).json();
+  assert.equal(rows.length, 1);
+  const { week, ...counts } = rows[0];
+  assert.match(week, /^\d{4}-\d{2}-\d{2}$/);
+  assert.equal(new Date(week + "T00:00:00Z").getUTCDay(), 1, "weeks start on Monday");
+  assert.deepEqual(counts, { installs: 3, called: 2, good_call: 1, good_call_7d: 1, back_after_7d: 0 });
 });
 
 test("the stats door is 404 with no token set, a wrong one or none, and never runs a caller's SQL", async () => {

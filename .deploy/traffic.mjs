@@ -150,13 +150,29 @@ function schedulerOf(m) {
   if (s) return s;
   return !process.env.CI && sh("systemctl", ["--user", "show-environment"]).code === 0 ? "systemd" : "none";
 }
-/** What runs now for each Worker, by wrangler (its own login: no analytics token needed). */
-function liveOf(root, workers) {
+/** The environment wrangler runs in. A manifest pinned to an account ("account") acts on that account only, never on
+ *  whichever account wrangler's own login sees first (a Worker of the same name on another account would be tailed and
+ *  judged in its place). CF_ENV_FILE names a file with CLOUDFLARE_API_TOKEN (and CLOUDFLARE_ACCOUNT_ID) lines, as for
+ *  promote-local.sh; it is read every time, so the timer's rounds use what the file says now. */
+export function cfEnv(m, base = process.env) {
+  const env = { ...base }, f = String(base.CF_ENV_FILE ?? "").replace(/^~(?=\/)/, base.HOME ?? "~");
+  if (f && existsSync(f)) for (const l of readFileSync(f, "utf8").split("\n")) {
+    const x = l.match(/^(CLOUDFLARE_API_TOKEN|CLOUDFLARE_ACCOUNT_ID)=(.*)$/);
+    if (x) env[x[1]] = x[2].trim().replace(/^["']|["']$/g, "");
+  }
+  if (m?.account) env.CLOUDFLARE_ACCOUNT_ID = m.account;
+  return env;
+}
+/** What runs now for each Worker, by wrangler (its own login, or CF_ENV_FILE's token: no analytics token needed). */
+function liveOf(root, workers, env = process.env) {
   const live = {};
   for (const w of workers) {
-    const r = sh("npx", ["--no-install", "wrangler", "deployments", "status", "-c", join(root, w.config), "--json"], { cwd: root, timeout: 120_000 });
+    const r = sh("npx", ["--no-install", "wrangler", "deployments", "status", "-c", join(root, w.config), "--json"], { cwd: root, timeout: 120_000, env });
     try { const j = JSON.parse(r.out.slice(r.out.indexOf("{"))); live[w.key] = { version: j.versions?.[0]?.version_id ?? null, liveSince: j.created_on ?? null }; }
-    catch { live[w.key] = { version: null, error: r.out.trim().split("\n").at(-1) ?? "no answer" }; }
+    catch {
+      const said = r.out.replace(/\x1b\[[0-9;]*m/g, "").split("\n").map((l) => l.trim()).filter((l) => l && !/Logs were written/.test(l));
+      live[w.key] = { version: null, error: said.find((l) => /\[code: \d+\]/.test(l)) ?? said.find((l) => /\[ERROR\]/.test(l)) ?? said.at(-1) ?? "no answer" };
+    }
   }
   return live;
 }
@@ -171,9 +187,18 @@ function start(root, manifestPath, env, m) {
   if (!plan.run.length) { console.log(`TRAFFIC_NONE env=${env}: ${plan.off}`); process.exit(plan.waived ? 0 : 4); }
   const given = JSON.parse(arg("workers", "[]"));
   if (!given.length) { console.log(`TRAFFIC_FAIL env=${env}: no Workers were given (--workers)`); process.exit(1); }
-  const live = liveOf(root, given);
-  const workers = given.map((w) => ({ ...w, version: live[w.key]?.version ?? null, liveSince: live[w.key]?.liveSince ?? new Date().toISOString() }));
   const scheduler = schedulerOf(m), unit = unitName(root, env), at = new Date();
+  // Asked with what the timer's rounds will have (systemd keeps only PATH, HOME, CF_ENV_FILE and soak.traffic.env), so a
+  // token that is in this shell only does not hide that the rounds could not see the account.
+  const kept = ["PATH", "HOME", "CF_ENV_FILE", ...plan.env];
+  const roundEnv = scheduler === "systemd" ? Object.fromEntries(kept.filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]])) : process.env;
+  const live = liveOf(root, given, cfEnv(m, roundEnv));
+  const blind = m.account ? given.filter((w) => !live[w.key]?.version) : [];
+  if (blind.length) {
+    console.log(`TRAFFIC_FAIL env=${env}: wrangler, as the rounds would run it, cannot see what runs on account ${m.account} (${blind.map((w) => `${w.name}: ${String(live[w.key]?.error ?? "no answer").slice(0, 160)}`).join("; ")}). Set CF_ENV_FILE to a file with a static CLOUDFLARE_API_TOKEN line for that account (an OAuth token from wrangler login expires within hours), then start again`);
+    process.exit(1);
+  }
+  const workers = given.map((w) => ({ ...w, version: live[w.key]?.version ?? null, liveSince: live[w.key]?.liveSince ?? new Date().toISOString() }));
   const old = readJson(p.window);
   if (old) stopTimer(old.unit ?? unit, old.scheduler ?? scheduler);
   mkdirSync(p.dir, { recursive: true });
@@ -184,7 +209,7 @@ function start(root, manifestPath, env, m) {
   writeFileSync(p.window, JSON.stringify(w, null, 2));
   const self = realpathSync(new URL(import.meta.url).pathname);
   if (scheduler === "systemd") {
-    const keep = ["PATH", "HOME", ...plan.env].filter((k) => process.env[k] !== undefined).map((k) => `--setenv=${k}=${process.env[k]}`);
+    const keep = kept.filter((k) => process.env[k] !== undefined).map((k) => `--setenv=${k}=${process.env[k]}`);
     const r = sh("systemd-run", ["--user", `--unit=${unit}`, `--description=release train: simulated people on ${basename(root)} ${env}`, "--on-active=60",
       `--on-unit-active=${plan.everyMinutes}min`, "--timer-property=AccuracySec=30s", `--working-directory=${root}`, ...keep, "-p", "Nice=10",
       ...(plan.memoryMax ? ["-p", `MemoryMax=${plan.memoryMax}`] : []), "--", process.execPath, self, "tick", env, "--root", root, "--manifest", manifestPath]);
@@ -195,11 +220,11 @@ function start(root, manifestPath, env, m) {
 }
 
 /** wrangler tail on each Worker while `body` runs: what each one answered. */
-async function tailed(root, workers, body, { warmMs, settleMs }) {
+async function tailed(root, workers, body, { warmMs, settleMs, env = process.env }) {
   const bin = join(root, "node_modules", ".bin", "wrangler");
   const tails = workers.map((w) => {
     const [cmd, args] = existsSync(bin) ? [bin, []] : ["npx", ["--no-install", "wrangler"]];
-    const child = spawn(cmd, [...args, "tail", "-c", join(root, w.config), "--format", "json"], { cwd: root, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(cmd, [...args, "tail", "-c", join(root, w.config), "--format", "json"], { cwd: root, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const t = { w, out: "", err: "", child, closed: false };
     child.stdout.on("data", (d) => { t.out += d; }); child.stderr.on("data", (d) => { t.err += d; });
     child.on("close", () => { t.closed = true; }); child.on("error", (e) => { t.err += String(e.message); t.closed = true; });
@@ -235,7 +260,8 @@ async function tick(root, env) {
   }
   writeFileSync(p.lock, String(process.pid));
   try {
-    const live = liveOf(root, w.workers);
+    const wenv = cfEnv(readJson(w.manifest, {}));
+    const live = liveOf(root, w.workers, wenv);
     const moved = w.workers.filter((x) => x.version && live[x.key]?.version && live[x.key].version !== x.version);
     if (moved.length) {
       const why = `a newer deploy landed: ${moved.map((x) => `${x.name} runs ${String(live[x.key].version).slice(0, 8)}, not ${String(x.version).slice(0, 8)}`).join("; ")}`;
@@ -275,7 +301,7 @@ async function tick(root, env) {
     };
     const spent0 = (ran) => ran.reduce((s, x) => s + (x.costUsd ?? 0), 0);
     const warmMs = Number(process.env.TRAFFIC_TAIL_WARM_MS ?? 10_000), settleMs = Number(process.env.TRAFFIC_TAIL_SETTLE_MS ?? 5_000);
-    const { result: commands, tails } = w.tail ? await tailed(root, w.workers, runAll, { warmMs, settleMs }) : { result: await runAll(), tails: [] };
+    const { result: commands, tails } = w.tail ? await tailed(root, w.workers, runAll, { warmMs, settleMs, env: wenv }) : { result: await runAll(), tails: [] };
     const tail = Object.fromEntries(tails.map((t) => { const ev = tailEvents(t.out); return [t.w.key, { ...tally(ev, t.w.version), ...(ev.length ? {} : { said: t.err.trim().split("\n").slice(-2).join(" ").slice(0, 300) }) }]; }));
     const round = { n, checkout, at: roundStart.toISOString(), ended: new Date().toISOString(), versions: Object.fromEntries(w.workers.map((x) => [x.key, live[x.key]?.version ?? null])),
       commands, tail, costUsd: commands.reduce((s, c) => s + (c.costUsd ?? 0), 0) };
@@ -305,7 +331,7 @@ function simCost(root, w, since) {
 
 function verdict(root, env, w, { hours, end } = {}) {
   const m = readJson(w.manifest, {}), o = m.soak ?? {}, p = paths(root, env), rounds = readRounds(p.rounds);
-  const live = liveOf(root, w.workers);
+  const live = liveOf(root, w.workers, cfEnv(m));
   const unknown = w.workers.filter((x) => !live[x.key]?.version);
   if (unknown.length) return { ok: false, unknown: true, lines: unknown.map((x) => `SOAK_UNKNOWN worker=${x.name}: wrangler could not say what runs now (${live[x.key]?.error ?? "?"})`), at: new Date().toISOString() };
   const probes = {};

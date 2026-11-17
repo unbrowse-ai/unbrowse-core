@@ -47,7 +47,8 @@ check((await call("/v1/events")).status === 405, "GET /v1/events answers 405");
 const bad = await post("/v1/events", { events: [{ event: "tool_call", version: "1.0.0", os: "linux", install_id: GATE, outcome: "ok", url: "https://example.com" }] });
 check(bad.status === 400, `a field off the list is refused (got ${bad.status})`);
 const badReport = await post("/v1/reports", { kind: "nonsense" });
-check(badReport.status === 400, `a malformed report is refused (got ${badReport.status})`);
+// Unsigned, so refused before its shape is read (401); nothing is filed either way.
+check(badReport.status === 401, `an unsigned report is refused (got ${badReport.status})`);
 check((await stat("installs", null)).status === 404, "the stats door is 404 with no token");
 check((await stat("installs", "not-the-admin-token")).status === 404, "the stats door is 404 with a wrong token");
 
