@@ -127,6 +127,13 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         let (goal, session) = (goal2, session2);
         let named = Some(site.as_str()).filter(|s| !s.is_empty());
         let on = crate::browse::site(&args, named, &session)?;
+        // A site a card sits in is refused here, before the node does anything of its own in its pages (its passkey
+        // guard, a look before a click): what `act` would refuse sets nothing off first. A card's own approved fill
+        // goes on, held to the measurement (`browse::fill_card`).
+        if crate::browse::card_fill(&args).is_none() {
+            crate::browse::refuse_where_a_card_sits(&on, &args)?;
+        }
+        let card_held = crate::browse::site_holds_a_card(&on);
         // A goal names the flow it was given in. One given with a page to open is that page's: the flow being left
         // keeps its own, and is learned under it below.
         if !goal.trim().is_empty() && !leaves {
@@ -148,7 +155,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // A site with a passkey in the vault gets the node's authenticator before the page can ask for it, and again
         // once a command has started its browser.
         if let Ok(keys) = n.key() {
-            crate::passkey::on_browse(&on, keys);
+            // The node's passkey guard is script it puts in the site's pages: none goes into a site a card sits in.
+            if !card_held {
+                crate::passkey::on_browse(&on, keys);
+            }
             // A page may show a vault password before any is filled: the reply hides it all the same.
             crate::browse::know_vault(&on, keys)?;
         }
@@ -170,7 +180,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         if let Some(leaving) = leaving {
             leaving.over(done.is_ok());
         }
-        if let (Ok(_), Ok(keys)) = (&done, n.key()) {
+        if let (Ok(_), Ok(keys), false) = (&done, n.key(), card_held) {
             crate::passkey::on_browse(&on, keys);
             // A vault login filled is an *agent's* sign-in, and a passkey one could make would be a credential
             // stronger than the agent's own key: this arms nothing (`passkey::SignIn`). The owner's own sign-in
@@ -507,70 +517,79 @@ pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: O
     }
 }
 
-/// A card payment that went without asking, in the activity the owner reads: nothing about it is silent.
-pub(super) fn paid_within_limit(node: &Arc<Node>, a: &Agent, card: &str, site: &str, amount: Option<f64>) {
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: a.name.clone(),
-        site: site.to_string(),
-        what: format!("Paid {} with {card} on {site}, within your limit", amount.map(|x| x.to_string()).unwrap_or_default()),
-        kind: "vault".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: None,
-    });
-    node.events.emit("activity", ());
-}
-
-/// A card goes into a checkout page only once the owner approved paying with it there. One approval covers the
-/// checkout's fields (number, expiry, code, name) on that page's site, in the asking session's own tab, for
-/// `browse::CARD_GRANT_SECS`; a later purchase, or another session's checkout, asks again.
+/// The owner's yes to paying with `card` on the checkout page the agent's tab shows, asked once per page for one fill
+/// sequence: a yes covers the card's fields in that document (`browse::card_approved_here`). What the owner is shown is
+/// bound as the browser measures it over its own protocol (`checkout::measure`), never by script in the page: read once
+/// the tab is locked and before they are asked, and again after, and every fill and the hand-off are held to it. From
+/// the moment the owner is asked until they say the checkout is finished or dismissed, the site is held (`payhold`), and once
+/// the card is in, the page is the owner's to submit.
 async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str, card: &vault::CardRef) -> Result<(), Fail> {
-    let (named, args2, session2) = (site.trim().to_string(), args.to_vec(), session.to_string());
-    let (browser, on) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+    let (named, args2, session2, label) = (site.trim().to_string(), args.to_vec(), session.to_string(), card.label.clone());
+    let asked = tokio::task::spawn_blocking(move || -> Result<Option<Checkout>, String> {
         let browser = crate::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
-        let (on, _) = crate::browse::checkout_site(&browser, &session2)?;
+        // The owner reads the amount and the order on this page: one an agent's script ran in is never shown to them,
+        // nor held, nor measured.
+        crate::browse::unscripted_for_a_card(&browser, &crate::browse::tab_of(&session2))?;
+        let (on, page, measured) = crate::browse::checkout_of(&browser, &session2)?;
+        // From the moment the owner is asked about a card for this site, the site and every host its checkout names
+        // are held (`payhold`): nothing an agent sets off reaches them until the owner says the checkout is finished
+        // or dismissed.
+        let begins = crate::payhold::of(&browser).is_none();
+        crate::browse::hold_checkout(&browser, &measured)?;
+        // A hold that begins pauses every other page the agent has open in the node's browsers (`quiet`): their timers
+        // and workers send nothing while the owner pays. The checkout's own tab is the owner's and stays live.
+        if begins {
+            let keep = crate::browse::target_of(&browser, &crate::browse::tab_of(&session2));
+            for failed in crate::quiet::quiet(keep.as_deref()) {
+                crate::payhold::warn(&browser, &format!("the node couldn't pause one of the agent's other pages or workers ({failed}); it connects nowhere while the checkout waits all the same"));
+            }
+        }
+        // The owner already said yes to this card on this very page: its other fields ask nothing.
+        if crate::browse::card_approved_here(&on, &label, &session2, &measured.document) {
+            return Ok(None);
+        }
         // The owner's window shows the checkout of the session asking.
         crate::browse::to_front(&browser, &session2);
-        Ok((browser, on))
+        Ok(Some(Checkout { browser, on, page, measured }))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    if crate::browse::card_granted(&on, &card.label, session) {
-        return Ok(());
+    match asked {
+        None => Ok(()),
+        Some(checkout) => ask_and_check(node, a, session, card, checkout).await,
     }
+}
+
+/// The checkout page a card approval is asked for, as the browser measured it before the owner was asked.
+struct Checkout {
+    browser: String,
+    on: String,
+    page: String,
+    measured: crate::checkout::Measured,
+}
+
+/// The owner's answer on `checkout`, and the check that the page is still the one they were shown.
+async fn ask_and_check(node: &Arc<Node>, a: &Agent, session: &str, card: &vault::CardRef, checkout: Checkout) -> Result<(), Fail> {
     let shown = card.shown().map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    // Within the owner's limit nothing asks (spec §103): the amount the agent states has to be on the page, so an agent
-    // can't state one the page never shows. Anything else asks, and says why.
-    let amount = crate::browse::card_amount(args);
-    let shows = match amount {
-        Some(x) => {
-            let (b, s) = (browser.clone(), session.to_string());
-            tokio::task::spawn_blocking(move || crate::browse::checkout_shows(&b, &s, x)).await.unwrap_or(false)
-        }
-        None => false,
-    };
-    let keys = node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let keep = crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let over = match amount.filter(|_| !shows) {
-        Some(x) if vault::card_limits(&keep).iter().any(|l| l.card == card.label && l.site == on) => Err(Some(format!("the agent says this costs {x}, and the page doesn't show that"))),
-        _ => vault::take_from_limit(&keep, &card.label, &on, amount, store::now()),
-    };
-    let over = match over {
-        Ok(()) => {
-            paid_within_limit(node, a, &shown, &on, amount);
-            crate::browse::grant_card(&on, &card.label, session);
-            return Ok(());
-        }
-        Err(why) => why,
-    };
-    ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new(), over, amount }).await?;
-    // The approval is for this session's checkout, the one the owner was shown: another session's on the same site
-    // asks again.
-    crate::browse::grant_card(&on, &card.label, session);
+    let held = crate::payhold::of(&checkout.browser).map(|h| crate::payhold::shown(&h)).unwrap_or_else(|| checkout.browser.clone());
+    let over = Some(format!("the node can't vouch for the amount or the order this page shows: read them on the page. One yes covers filling this card here, now. Held for this checkout: {held}. From now until you say it is finished or dismissed, the agent can't act on these, no route reaches them, and the node changes nothing anywhere; the final look and the pay click are yours"));
+    let answered = ask_to_pay(node, a, &checkout.browser, Some(session), crate::hands::Pay { card: shown, merchant: checkout.on.clone(), route: None, inputs: Vec::new(), over, amount: None }).await;
+    // The owner's own "no" to the card dismisses the checkout; no answer leaves it held for them to finish or dismiss.
+    if matches!(&answered, Err((StatusCode::FORBIDDEN, _))) {
+        let _ = crate::payhold::release(&checkout.browser);
+    }
+    answered?;
+    let (browser2, session2) = (checkout.browser.clone(), session.to_string());
+    let (on, page, after) = tokio::task::spawn_blocking(move || crate::browse::checkout_of(&browser2, &session2))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::CONFLICT, e))?;
+    crate::checkout::same_order(&checkout.measured, &after, &[]).map_err(|e| (StatusCode::CONFLICT, format!("{e}: ask the owner again")))?;
+    if on != checkout.on || page != checkout.page {
+        return Err((StatusCode::CONFLICT, "the checkout moved while the owner decided: ask them again".into()));
+    }
+    crate::browse::approve_card(&checkout.browser, &checkout.on, &card.label, session, checkout.measured);
     Ok(())
 }
 
@@ -584,16 +603,19 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     }
     let (why, wait) = crate::hands::parse_ask(args).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let (named, session2) = (site.trim().to_string(), session.to_string());
-    let on = tokio::task::spawn_blocking(move || -> Result<String, String> {
+    let (on, held) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), String> {
         let on = crate::browse::site(&["snapshot".to_string()], Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
         crate::browse::cdp_of(&on).ok_or_else(|| format!("{on}'s browser isn't open: open the page that needs the owner first ([\"open\", \"https://…\"]), then ask_owner"))?;
         // A script the agent ran there could hear what the owner types: such a page never goes to the owner.
         if crate::browse::script_may_have_run(&on, crate::browse::Scope::Tab(&crate::browse::tab_of(&session2))) {
             return Err(crate::browse::SCRIPTED_FOR_THE_OWNER.to_string());
         }
+        // A held checkout goes to the owner with what the node could and couldn't check of it, measured again now: the
+        // final look and the pay click are theirs, and so is the end of the hold.
+        let held = crate::browse::hand_over_note(&on, &session2);
         // The owner's window shows the page of the session asking, not whichever tab acted last.
         crate::browse::to_front(&on, &session2);
-        Ok(on)
+        Ok((on, held))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -622,6 +644,13 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     let events = node.events.clone();
     // The window shows the asking session's page while the ask waits, whichever session acts on the site meanwhile.
     let tab = crate::browse::tab_of(session);
+    let why = match &held {
+        Some(note) => format!("{why}. {note} Done says the checkout is finished and gives the site back to the agent; Can't do it keeps it held until you dismiss it."),
+        None => why,
+    };
+    // What the owner had typed by hand on the site before the hand-over: a passkey is kept after it only if they typed
+    // a secret during it, their own sign-in.
+    let typed_before = crate::browse::owner_secrets_typed(&on);
     let answer = crate::hands::ask_alone(&on, Some(&tab), &why, &a.name, wait, |ask| {
         events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
         events.emit("activity", ());
@@ -634,9 +663,17 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     // This is the one place an enrolment arms itself, because it is the one sign-in that is the owner's own act. A
     // vault login an *agent* filled arms nothing (`passkey::signed_in`): a passkey signs in as the owner with no
     // password and no second factor, so an agent that could make one would hold a credential stronger than its key.
+    // And a Done is a sign-in only when the owner typed a secret during the hand-over (a password, a code): an agent
+    // can ask the owner for anything (a click, a check to solve), and the page it gets back must not keep the next
+    // passkey the agent has the site make.
     if answer == crate::hands::Answer::Done {
-        if let Ok(keys) = node.key() {
+        if let (true, Ok(keys)) = (crate::browse::owner_signed_in_since(&on, typed_before), node.key()) {
             crate::passkey::signed_in(crate::passkey::SignIn::Owner, &on, keys);
+        }
+        // The owner's own "done" on a held checkout's hand-off says it is finished: the one release besides their
+        // finish or dismiss in the window (`checkout_release`).
+        if held.is_some() {
+            let _ = crate::payhold::release(&on);
         }
     }
     let (output, note) = match answer {

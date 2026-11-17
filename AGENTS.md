@@ -117,6 +117,7 @@ so nothing showed until someone timed a call or read an answer.
   | What JSON did this call answer with? | `Exchange::own_json` (the body, inside a callback, behind a guard, a stream's events); `json_body_like` adds a page's embedded state; `trace::body_json` where only the text is at hand |
   | Did the site say the request failed? | `answer::not_an_answer`, and `replayed_not_an_answer` at call time |
   | What does this page's address ask for? | `trace::asked_pairs` (its query, and a fragment written as one) |
+  | Did a value from the address's fragment act as a credential? | `trace::fragment_credential` (sent where a credential goes, or sent and never said back) |
   | Which browser does this request say it is? | `ChromeFetch::as_sampled` (the walk's client hints and user agent together); the transport itself brings the two to agree on every request (`http::agreeing_user_agent`) |
   | Is this the same call on another walk? | `graph::the_same_call_there` (`align`): each is the other's best match, and a path piece that differs is one the walk can source; a step against a request is `same_call` in the node |
   | Where did this value come from? | `graph::unsourced_among`, under a `provenance::Memo` whenever more than one value is asked |
@@ -254,10 +255,10 @@ The papers repo's `AGENTS.md` says the same.
 
 - **Ping him only for an important decision.** Important means it sets the direction, it's hard to undo, and Lewis
   hasn't decided it: what Unbrowse builds or sells and for whom, the launch gates, customer prices, the token's supply
-  and allocation, the fee split, the bond and the burn, and the constitution.
+  and allocation, the fee split, route coins and the burn, and the constitution.
 - **Everything else is Lewis's, even when it touches money.** That covers building a decision Lewis already made (an
   adopted spec section, or his word in a session) into the node, the contracts or the SDKs; a parameter, cap or rule
-  detail inside a direction already set (a bounty's size, a free-failure count, who may call a setter); how to build a
+  detail inside a direction already set (a bounty's size, a key's cap, who may call a setter); how to build a
   rule; a design or security trade-off; and a gap you found. Ask Lewis in the session.
 - **If you're unsure whether it's important, it isn't.** Ask Lewis; he brings steefpls in when it needs him.
 - **One ping per PR.** @-mention steefpls once, in the PR's description, with every question he needs to answer listed

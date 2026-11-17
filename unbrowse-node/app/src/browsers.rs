@@ -657,6 +657,8 @@ impl Missing {
     }
 
     /// The call said `browser: never`, and the goal needs the browser: what was declined, and what would answer it.
+    /// The refusal ends with how to let this one call use it (UNB-148: agents told only "let the call use the browser"
+    /// sent it again unchanged, or gave up).
     pub fn declined(need: Need) -> Missing {
         let what = match need {
             Need::Walk => "no route answers it, and the page has to be walked in the node's browser to learn the call that does",
@@ -664,8 +666,8 @@ impl Missing {
             Need::Confirm => "a route answers this page, learned from one sighting, and a value it was not learned on is served by the node's browser with the route compared beside it, so a route that answers another value's records is never handed over as this one's",
         };
         Missing {
-            message: format!("this needs the node's browser, and the call said browser: never, so the node opened none: {what}. The same call with browser: \"auto\" lets it use the browser"),
-            lacking: Vec::new(),
+            message: format!("this needs the node's browser, and the call said browser: never, so the node opened none: {what}. Call a route that does it (unbrowse_search), or let this one call use the browser: send it again with browser: \"auto\" (or leave browser out)"),
+            lacking: lacking(need),
             state: state(),
             declined: true,
         }
@@ -812,6 +814,16 @@ mod addon_tests {
         assert_eq!(b["missing"], serde_json::json!(["program", "chromium"]));
         assert_eq!(b["install"], "unbrowse browser install");
         assert!(b["fetch"].is_boolean());
+    }
+
+    /// UNB-148: a call that said browser: never and needed it is told the one setting that lets that call use it,
+    /// and that setting parses as the browser allowed.
+    #[test]
+    fn a_call_that_said_never_is_told_how_to_allow_the_browser_for_it() {
+        let m = Missing::declined(Need::Walk);
+        assert!(m.message.ends_with("send it again with browser: \"auto\" (or leave browser out)"), "{}", m.message);
+        assert_eq!(Use::parse("auto").unwrap(), Use::Auto);
+        assert_eq!(Use::parse("").unwrap(), Use::Auto);
     }
 
     /// The program the node installed is kept under its own home, whole or not at all, with the release it came from,

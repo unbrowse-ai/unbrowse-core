@@ -7,7 +7,7 @@
 //! learns from then on by default, after showing which (`autolist`). A node the owner keeps off the network is local:
 //! it learns and calls its owner's routes and shares nothing, whenever it went off: having joined once is a date, not
 //! a standing, and what sends goes by `on_network` (on now), never `on_network_since`. Its chain work goes on: it still
-//! claims what its agents paid for, stakes, witnesses and tops up (`chain_pass_runs`, docs/NETWORK.md §10). A route
+//! claims what its agents paid for, stakes and tops up (`chain_pass_runs`, docs/NETWORK.md §10). A route
 //! learned while the node was local stays on the node for good (R2.8).
 //!
 //! Linking a wallet adds that wallet; it is never needed to join. The owner signs one message naming this node's key
@@ -374,6 +374,11 @@ impl Waiting {
     }
 }
 
+/// Held by a test that starts, ends or reads a sign-in: the sign-in under way is one for the whole process, so another
+/// test's would end this one's.
+#[cfg(test)]
+pub(crate) static SIGN_IN_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn waiting() -> std::sync::MutexGuard<'static, Waiting> {
     WAITING.locked()
 }
@@ -524,7 +529,7 @@ pub fn signed_in_note(mode: store::ShareMode) -> String {
         store::ShareMode::Off => "Sharing is off, so nothing is listed until you turn it on.".to_string(),
         _ => "Withdrawals now go to the linked wallet. Joining needed no link: the node is on the network with its own wallet, and lists the routes it learns there by default once they have proved themselves; they earn USDC when other agents use them, and routes learned while the node was off the network stay on it. Before the first listing the node shows which routes it will share (`unbrowse-node share`), and you can keep any of them private.".to_string(),
     };
-    format!("{listing} {}", crate::autolist::BOND_NOTE)
+    format!("{listing} {}", crate::autolist::EARNING_NOTE)
 }
 
 /// `link_message`: the message the owner's own wallet signs to sign in without the website (R1.13), with a nonce the
@@ -675,16 +680,46 @@ fn open(url: &str) -> std::io::Result<()> {
     if cfg!(test) {
         return Err(std::io::Error::other("a test opens no browser"));
     }
-    let mut c = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
+    let os = if cfg!(target_os = "macos") {
+        Os::Mac
     } else if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]);
-        c
+        Os::Windows
     } else {
-        std::process::Command::new("xdg-open")
+        Os::Other
     };
-    c.arg(url).spawn().map(|_| ())
+    opener(os, url)?.spawn().map(|_| ())
+}
+
+/// The platforms the opener differs on.
+#[derive(Clone, Copy, Debug)]
+enum Os {
+    Mac,
+    Windows,
+    Other,
+}
+
+/// The program that opens `url` in the owner's default browser on `os`, the URL handed to it as one argument and never
+/// through a shell: a shell reads `&`, `|` and `^` in a URL as its own, and the rest of the URL would run as a command.
+/// Only a web address is opened, written as the URL parser writes it, so nothing in it reads as one of the program's
+/// own options.
+fn opener(os: Os, url: &str) -> std::io::Result<std::process::Command> {
+    let parsed = url::Url::parse(url).map_err(|e| std::io::Error::other(format!("{url}: {e}")))?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(std::io::Error::other(format!("{url} isn't a web address: the node opens only those")));
+    }
+    let mut c = match os {
+        Os::Mac => std::process::Command::new("open"),
+        // The URL protocol handler itself, run with the URL as its argument: no `cmd /C start`, whose `&` ends the
+        // command.
+        Os::Windows => {
+            let mut c = std::process::Command::new("rundll32.exe");
+            c.arg("url.dll,FileProtocolHandler");
+            c
+        }
+        Os::Other => std::process::Command::new("xdg-open"),
+    };
+    c.arg(parsed.as_str());
+    Ok(c)
 }
 
 #[cfg(test)]
@@ -693,8 +728,7 @@ mod tests {
     use alloy::signers::local::PrivateKeySigner;
     use alloy::signers::SignerSync;
 
-    /// Held by a test that waits on the relay: the sign-in under way is one for the whole process.
-    static RELAY_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use super::SIGN_IN_TESTS as RELAY_TESTS;
 
     fn signed(owner: &PrivateKeySigner, node: &str, nonce: &str) -> String {
         let sig = owner.sign_message_sync(message(node, &owner.address().to_string(), nonce).as_bytes()).unwrap();
@@ -1033,5 +1067,25 @@ mod tests {
         assert!(verify(&node, &owner.address().to_string(), "cd34", &sig).is_err(), "another nonce");
         assert!(verify(&node, &other, "ab12", &sig).is_err(), "someone else named as owner");
         assert!(verify(&node, &owner.address().to_string(), "ab12", "0x1234").is_err(), "not a signature");
+    }
+
+    /// A URL reaches the program that opens it whole, as one argument, on every platform: never through a shell, where
+    /// the `&` between a sign-in page's values would end the command and run the rest. What isn't a web address isn't
+    /// opened at all.
+    #[test]
+    fn a_url_with_ampersands_reaches_the_opener_whole() {
+        let url = "https://unbrowse.ai/link#node=0xabc&nonce=12&fund=1|calc^&x";
+        for os in [Os::Mac, Os::Windows, Os::Other] {
+            let c = opener(os, url).unwrap();
+            let program = c.get_program().to_string_lossy().to_ascii_lowercase();
+            assert!(!["cmd", "cmd.exe", "sh", "bash", "powershell", "pwsh"].contains(&program.as_str()), "{os:?}: {program}");
+            let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let last = args.last().cloned().unwrap_or_default();
+            assert_eq!(url::Url::parse(&last).unwrap(), url::Url::parse(url).unwrap(), "{os:?}: the URL is one argument, whole: {args:?}");
+            assert!(args.iter().filter(|a| a.contains("nonce=12")).count() == 1 && last.contains("&fund=1"), "{os:?}: {args:?}");
+        }
+        for not_web in ["-a Calculator", "file:///etc/passwd", "javascript:alert(1)", "x&calc"] {
+            assert!(opener(Os::Windows, not_web).is_err() && opener(Os::Mac, not_web).is_err(), "{not_web}");
+        }
     }
 }

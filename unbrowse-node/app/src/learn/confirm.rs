@@ -680,7 +680,7 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
     let second = walks.0.locked().get(&walk).map(|w| w.trace.clone()).ok_or(Unlearned::Loading)?;
     let earlier = first_walk(walks, &walk, url, &first);
     // The one call beside the walk: the route as it was first learned, for the new value, answered as it stands.
-    let filled = crate::vault::Filled { values: given.clone(), secrets: Vec::new() };
+    let filled = crate::vault::Filled { values: given.clone(), secrets: Vec::new(), held: Vec::new() };
     let sent_before = unbrowse_learn::http::sent_so_far();
     let called = not_learning_again(|| crate::run::call_watched(first.clone(), &filled, who, None, &["*".to_string()], None));
     let sent_beside = unbrowse_learn::http::sent_so_far().saturating_sub(sent_before);

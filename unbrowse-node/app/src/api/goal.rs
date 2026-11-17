@@ -254,9 +254,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             }
         }
         let asked = inputs.clone();
-        let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
+        let mut called = do_call_as_seen(node, a, route.id.clone(), inputs.clone(), body.fields.clone(), Some(route.write)).await;
         if came_back_empty(&called, &route, &url) && !learn::own_asks::held_at(learn::own_asks::Ask::Again, "api::goal::came_back_empty") {
-            called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
+            called = do_call_as_seen(node, a, route.id.clone(), inputs, body.fields.clone(), Some(route.write)).await;
         }
         let this = match called {
             Ok(r) => match unanswered(&r, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &asked }) {
@@ -456,9 +456,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     first_call_behind(node, a, &route, &inputs, &body.fields, &url, &subject);
                     break Ok((route, BY_THE_WALK, r));
                 }
-                let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
+                let mut called = do_call_as_seen(node, a, route.id.clone(), inputs.clone(), body.fields.clone(), Some(route.write)).await;
                 if came_back_empty(&called, &route, &url) && !learn::own_asks::held_at(learn::own_asks::Ask::Again, "api::goal::came_back_empty") {
-                    called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
+                    called = do_call_as_seen(node, a, route.id.clone(), inputs, body.fields.clone(), Some(route.write)).await;
                 }
                 match called {
                     Ok(r) => match unanswered(&r, &route, &ask) {
@@ -807,11 +807,26 @@ pub(super) fn over_max(fee: f64, max: f64) -> Option<String> {
     (fee > max + 1e-9).then(|| format!("it costs {} to fetch, over the owner's maximum of {} a fetch, and the node never pays more", dollars(fee), dollars(max)))
 }
 
-/// The entries other contributors list that do the goal but cost more to fetch than the owner's maximum: passed
-/// over as if they weren't offered.
+/// Why an entry at `fee` (USDC a fetch) is never paid for on this task: it costs more than the task's own budget for one
+/// fetch (R3.3, `DoBody::budget_usdc`). None with no budget, or at or under it. A budget below zero is zero: only a
+/// free entry, and one that isn't a number is none.
+pub(super) fn over_budget(fee: f64, budget: Option<f64>) -> Option<String> {
+    let b = task_budget(budget)?;
+    (fee > b + 1e-9).then(|| format!("it costs {} to fetch, over this task's budget of {} a fetch", dollars(fee), dollars(b)))
+}
+
+/// A task's budget as the node holds it to: none when it isn't a number, and never below zero.
+pub(super) fn task_budget(budget: Option<f64>) -> Option<f64> {
+    budget.filter(|b| !b.is_nan()).map(|b| b.max(0.0))
+}
+
+/// The entries other contributors list that do the goal but cost more to fetch than the owner's maximum, or the task's
+/// own budget (R3.3): passed over as if they weren't offered.
 #[derive(Default)]
 pub(super) struct Skipped {
     pub(super) max: f64,
+    /// The task's budget for one fetch, when the agent gave one.
+    pub(super) budget: Option<f64>,
     pub(super) entries: Vec<(String, f64)>,
     /// Listings for the site that other contributors describe in other words than the goal's: the node doesn't take
     /// one for the goal by guessing, the agent reads them and calls one that does it. Entry, description and fee.
@@ -822,18 +837,33 @@ pub(super) struct Skipped {
 const MOST_OFFERS: usize = 10;
 
 impl Skipped {
-    /// What the agent is told about them, if there were any: which, at what fee, and what the owner can do.
+    /// Whether the task's budget, not the owner's maximum, is what an entry is held to: it is the lower of the two.
+    fn by_budget(&self) -> Option<f64> {
+        task_budget(self.budget).filter(|b| *b < self.max)
+    }
+
+    /// Why an entry at `fee` is passed over (`over_max`, `over_budget`), if it is: the lower limit says.
+    pub(super) fn over(&self, fee: f64) -> Option<String> {
+        over_max(fee, self.max).or_else(|| over_budget(fee, self.budget))
+    }
+
+    /// What the agent is told about them, if there were any: which, at what fee, the limit they were over (the task's
+    /// budget when it is the lower, else the owner's maximum), and who can raise it.
     pub(super) fn said(&self) -> Option<Value> {
         let cheapest = self.entries.iter().map(|(_, fee)| *fee).min_by(f64::total_cmp)?;
         let n = self.entries.len();
+        let (whose, limit, then) = match self.by_budget() {
+            Some(b) => ("this task's budget", b, "The agent can give the task a larger budget, up to the owner's maximum."),
+            None => ("the owner's maximum", self.max, "The owner can raise the maximum (Settings, or unbrowse-node max-fetch <usdc>)."),
+        };
         let why = format!(
-            "{n} route{} other contributors list for this site do this, but the cheapest costs {} to fetch, over the owner's maximum of {} a fetch: the node never pays more, so it didn't use {}. The owner can raise the maximum (Settings, or unbrowse-node max-fetch <usdc>).",
+            "{n} route{} other contributors list for this site do this, but the cheapest costs {} to fetch, over {whose} of {} a fetch: the node never pays more, so it didn't use {}. {then}",
             if n == 1 { "" } else { "s" },
             dollars(cheapest),
-            dollars(self.max),
+            dollars(limit),
             if n == 1 { "it" } else { "them" },
         );
-        Some(json!({ "entries": self.entries.iter().map(|(id, fee)| json!({ "entry_id": id, "fee_usdc": fee })).collect::<Vec<_>>(), "max_fetch_usdc": self.max, "why": why }))
+        Some(json!({ "entries": self.entries.iter().map(|(id, fee)| json!({ "entry_id": id, "fee_usdc": fee })).collect::<Vec<_>>(), "max_fetch_usdc": self.max, "budget_usdc": task_budget(self.budget), "why": why }))
     }
 
     /// The site's listings in other words, for the agent to judge (R3.2): the node takes a listing for a goal only when
@@ -859,10 +889,29 @@ impl Skipped {
 /// (`tried`) or off the ranking is skipped, and one whose fee is over the owner's per-fetch maximum is passed over as if
 /// it weren't offered (it comes back in `Skipped`). The failures come back so the agent hears what was tried before the
 /// browser.
-/// Whether a pick may explore an unverified entry (R3.4): never for a goal that changes state, and only while the payer's
-/// next failed line is free under its free-failure cap, so a failed exploration costs it nothing.
-pub(super) fn explores(writes: bool, fail_free: bool) -> bool {
-    !writes && fail_free
+/// Whether a pick may explore an unverified entry (R3.4): only for a public read. Never for a goal that changes state
+/// (R1.25), and never for a call that may carry the owner's session (`signed_in`): an unverified stranger's route is
+/// never run in the owner's name. A failed line costs its payer nothing (`decide.failed-fetch-always-free`), so a failed
+/// exploration of a public read costs it nothing.
+pub(super) fn explores(writes: bool, signed_in: bool) -> bool {
+    !writes && !signed_in
+}
+
+/// Whether a call for a goal on `url`'s site may be a signed-in call (R3.4): this node keeps a session for a host of
+/// that site (a jar holding a value: what a call there sends, `run::call_with`), or an input signs in from the vault
+/// (`vault::is_ref`). Read from what the node keeps, before any entry is fetched: which host a body calls is known only
+/// from the body, so any host of the site counts.
+pub(super) fn signed_in(url: &str, inputs: &HashMap<String, String>) -> bool {
+    if inputs.values().any(|v| vault::is_ref(v.trim())) {
+        return true;
+    }
+    let Some(site) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of)) else { return false };
+    let Ok(jars) = std::fs::read_dir(store::jars_dir()) else { return false };
+    jars.flatten().any(|f| {
+        let name = f.file_name().to_string_lossy().into_owned();
+        let Some(host) = name.strip_suffix(".json") else { return false };
+        unbrowse_learn::identity::site_of(host) == site && !store::read_json::<HashMap<String, String>>(&f.path(), &unbrowse_files::JAR).is_empty()
+    })
 }
 
 pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: &DoBody, tried: &[String]) -> Result<(Option<Value>, Vec<Value>, Skipped), Fail> {
@@ -899,7 +948,8 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
     };
     let (candidates, others): (Vec<_>, Vec<_>) =
         found.into_iter().filter(|v| usable(v)).partition(|v| !said.is_empty() && unbrowse_learn::goal::words(&v.proven.listing.terms.description) == said);
-    let others: Vec<(String, String, f64)> = others.iter().map(|v| (format!("{:#x}", v.entry()), v.proven.listing.terms.description.clone(), v.fee)).collect();
+    // A lister's words, as every reply shows them (`listed_text`): never as they came.
+    let others: Vec<(String, String, f64)> = others.iter().map(|v| (format!("{:#x}", v.entry()), listed_text(&v.proven.listing.terms.description, 300), v.fee)).collect();
     let ranking = Ranking { standings: standings(&node.chain, STANDINGS_WAIT).await, off: Default::default() };
     let of = |v: &crate::listing::Verified| rank::reputation::Candidate {
         entry: v.entry(),
@@ -907,19 +957,28 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         site: unbrowse_learn::identity::site_of(&v.proven.listing.site),
         fee: v.fee,
     };
-    // Exploration only for a payer whose next failed line is still free (R3.4, R4.20): a failed exploration then costs
-    // it nothing. Unknown (the chain didn't answer) is no exploration.
-    let fail_free = match chain::payer_of(node.keys.as_ref(), a.index, epoch) {
-        Ok(payer) => chain::fail_free(&node.chain, payer, epoch).await.unwrap_or(false),
-        Err(_) => false,
+    let reads = explores(unbrowse_learn::goal::asks_a_change(goal), signed_in(url, &body.inputs));
+    let pick = rank::reputation::order(&ranking.standings, candidates, of, reads, rank::reputation::draws(), |e| node.share.demoted(e));
+    // `rank.pick`: with any entry ranked by its coin (`rank.score`, read from the chain and kept a minute), the pick
+    // follows rank in proportion, keeping the exploration share for entries with no rank; the pass rate's order above
+    // stands among those, and for every entry when none is ranked. The pass rate is still reported.
+    let ids: Vec<alloy::primitives::B256> = pick.order.iter().map(|v| v.entry()).collect();
+    let scores: std::collections::HashMap<alloy::primitives::B256, f64> =
+        chain::coins::ranks(&node.chain, &ids, chain::coins::RANK_WAIT).await.into_iter().map(|(e, r)| (e, r.score)).collect();
+    let pick = if scores.values().any(|s| *s > 0.0) {
+        let (d0, d1) = rank::reputation::draws();
+        let mut next = rank::coin::draw;
+        rank::coin::order(&scores, pick.order, |v| v.entry(), reads, (d0, d1, &mut next), |e| node.share.demoted(e))
+    } else {
+        pick
     };
-    let pick = rank::reputation::order(&ranking.standings, candidates, of, explores(unbrowse_learn::goal::asks_a_change(goal), fail_free), rank::reputation::draws(), |e| node.share.demoted(e));
-    let mut skipped = Skipped { max: store::load_settings().max_fetch(), others, ..Skipped::default() };
+    let mut skipped = Skipped { max: store::load_settings().max_fetch(), budget: body.budget_usdc, others, ..Skipped::default() };
     let mut failures = Vec::new();
     for v in pick.order {
         let id = v.entry();
         let entry = format!("{id:#x}");
-        if over_max(v.fee, skipped.max).is_some() {
+        // A listing over the owner's per-fetch maximum or this task's budget is filtered out (R3.3).
+        if skipped.over(v.fee).is_some() {
             skipped.entries.push((entry, v.fee));
             continue;
         }
@@ -928,7 +987,8 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
             continue;
         }
         let listed_as = json!({ "site": listed_text(&v.proven.listing.site, 253), "what": listed_text(&v.proven.listing.terms.description, 300) });
-        match call_entry(node, a, &entry, body.inputs.clone(), url, !unbrowse_learn::goal::asks_a_change(goal), body.fields.clone()).await {
+        let held_to = ForGoal { reads_only: !unbrowse_learn::goal::asks_a_change(goal), budget: body.budget_usdc };
+        match call_entry(node, a, &entry, body.inputs.clone(), url, held_to, body.fields.clone()).await {
             Ok(r) if !use_failed(&r) => {
                 let reputation = reputation_json(&ranking, &entry);
                 let mut reply = json!({ "how": "network", "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "credited": v.credited, "listed_as": listed_as, "reputation": reputation }, "result": r });
@@ -946,6 +1006,8 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
             // A fee that couldn't be paid is about the agent's money, not the entry: it is marked so the reply says
             // so in plain words (`payment_refused`), not only among the entries tried.
             Err((StatusCode::PAYMENT_REQUIRED, e)) => failures.push(json!({ "entry_id": entry, "error": e, "payment": true })),
+            // Any other refusal, a body fetched that couldn't answer the goal and never ran included (`call::refuse_unrun`:
+            // a failed line, free), goes on to the next entry (R3.19).
             Err((_, e)) => failures.push(json!({ "entry_id": entry, "error": e })),
         }
     }
@@ -956,7 +1018,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
 /// code (`needs_page_code`) on a machine whose runtime can't hold it (`unheld`), the sandbox reader's fact and next
 /// steps (`outcome::held_back`); nothing otherwise.
 pub(super) fn held_back_beside(needs_page_code: bool, unheld: Option<unbrowse_learn::sandbox::Unheld>) -> Option<Value> {
-    unheld.filter(|_| needs_page_code).map(crate::outcome::held_back)
+    unheld.filter(|_| needs_page_code).as_ref().map(crate::outcome::held_back)
 }
 
 /// The site whose page taught the route. Its API call may go to a different host (for example, an Algolia endpoint).
@@ -1191,7 +1253,7 @@ async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &Hash
     if tries.is_empty() {
         return None;
     }
-    let first = do_call_fields(node, a, route.id.clone(), given.clone(), Vec::new()).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
+    let first = do_call_as_seen(node, a, route.id.clone(), given.clone(), Vec::new(), Some(route.write)).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
     let was_of = |n: &str| given.get(n).or(route.inputs.iter().find(|i| i.name == n).and_then(|i| i.default.as_ref())).cloned();
     for (name, value) in &tries {
         let was = was_of(name).unwrap_or_default();
@@ -1202,7 +1264,7 @@ async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &Hash
                 other.insert(i.name.clone(), value.clone());
             }
         }
-        let second = do_call_fields(node, a, route.id.clone(), other.clone(), Vec::new()).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
+        let second = do_call_as_seen(node, a, route.id.clone(), other.clone(), Vec::new(), Some(route.write)).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
         let says_it = second["data"].to_string().to_lowercase().contains(&value.to_lowercase());
         let stale = answers_the_walk(route, &other, &second["data"]);
         if !(stale || (!says_it && same_answer(&first["data"], &second["data"], &[&was, value]))) {
@@ -1793,8 +1855,9 @@ pub(super) fn first_call_judged(route_id: &str, url: &str, why: Option<&str>) {
 }
 
 /// The reply to a learn whose only reader of the answer is the page's own code, on a machine that runs none
-/// (`Unlearned::Runtime`): no route, from the sandbox's reader (`sandbox.too_old`, `sandbox.no_runtime`), with what the
-/// owner can do and what answers meanwhile: the page in the node's browser, whose own code reads it.
+/// (`Unlearned::Runtime`): no route, from the sandbox's reader (`sandbox.no_runtime`, `sandbox.lacks`,
+/// `sandbox.not_confined`), with what the owner can do and what answers meanwhile: the page in the node's browser,
+/// whose own code reads it.
 pub(super) fn unheld(why: &str, url: &str) -> Value {
     unheld_with(why, url, unbrowse_learn::sandbox::unheld())
 }
@@ -1802,10 +1865,10 @@ pub(super) fn unheld(why: &str, url: &str) -> Value {
 /// [`unheld`], with the sandbox's reader's answer given.
 pub(super) fn unheld_with(why: &str, url: &str, u: Option<unbrowse_learn::sandbox::Unheld>) -> Value {
     let mut v = json!({ "how": "unheld", "why": why });
-    if let Some(u) = u {
+    if let Some(u) = &u {
         v["held_back"] = crate::outcome::held_back_with(u, "the page's own code runs in the node's browser: open the page with unbrowse_browse and read it there");
     }
-    let from = u.map(crate::outcome::unheld_from).unwrap_or("sandbox.unheld");
+    let from = u.as_ref().map(crate::outcome::unheld_from).unwrap_or("sandbox.unheld");
     Said::new(Outcome::NoRoute, from).then("unbrowse_browse", json!({ "do": ["open", url] })).put(&mut v);
     v
 }

@@ -62,8 +62,8 @@ there is none (\`unbrowse-node$x browser install\` does it now). Everything else
     ./unbrowse-node$x agent new my-agent   # an agent key; prints its setup once
     ./unb$x connect                         # registers agent 0 with Claude Code
 
-Or make the key in the window (Wallet, New agent key). Any MCP client can use \`http://127.0.0.1:7788/mcp\` with the
-agent's token as a bearer token.
+Or make the key in the window (Wallet, New agent key). Any MCP client can start \`unb mcp\`, with the agent's token in
+UNBROWSE_AGENT_TOKEN: it signs each request with the token, which never goes over the wire.
 
 ## Updates
 

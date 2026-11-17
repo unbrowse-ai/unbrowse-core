@@ -247,11 +247,15 @@ pub(crate) fn outcome_of(tool: &str, v: &Value) -> Said {
     }
 }
 
-/// The sandbox's reader (`sandbox::unheld`) as a reply names it in `outcome_from`.
-pub(crate) fn unheld_from(u: unbrowse_learn::sandbox::Unheld) -> &'static str {
+/// The sandbox's reader (`sandbox::unheld`) as a reply names it in `outcome_from`: no runtime at all; a runtime that
+/// lacks what its own layer needs (`Lacks`, what the probe found missing); or a layer the node relies on that did not
+/// hold on this machine (`NotConfined`, as the probe said it).
+pub(crate) fn unheld_from(u: &unbrowse_learn::sandbox::Unheld) -> &'static str {
+    use unbrowse_learn::sandbox::Unheld;
     match u {
-        unbrowse_learn::sandbox::Unheld::NoRuntime => "sandbox.no_runtime",
-        unbrowse_learn::sandbox::Unheld::TooOld => "sandbox.too_old",
+        Unheld::NoRuntime => "sandbox.no_runtime",
+        Unheld::Lacks(_) => "sandbox.lacks",
+        Unheld::NotConfined(_) => "sandbox.not_confined",
     }
 }
 
@@ -259,23 +263,28 @@ pub(crate) fn unheld_from(u: unbrowse_learn::sandbox::Unheld) -> &'static str {
 fn repeated_from(result: &Value) -> Option<&'static str> {
     use unbrowse_learn::sandbox::Unheld;
     let said = result["outcome_from"].as_str()?;
-    [Unheld::NoRuntime, Unheld::TooOld].into_iter().map(unheld_from).find(|f| *f == said)
+    [Unheld::NoRuntime, Unheld::Lacks(String::new()), Unheld::NotConfined(String::new())].iter().map(unheld_from).find(|f| *f == said)
 }
 
 /// What a call's reply says when the sandbox ran none of the page's code (`sandbox::unheld`): which reader said so,
 /// the fact as the sandbox says it, what the owner can do, and what answers meanwhile. A call that failed for it
 /// names it as its outcome's reader too (`unheld_said`).
-pub(crate) fn held_back(u: unbrowse_learn::sandbox::Unheld) -> Value {
+pub(crate) fn held_back(u: &unbrowse_learn::sandbox::Unheld) -> Value {
     held_back_with(u, "the browser runs what the page's code would: unbrowse_do on the page with browser \"auto\" answers through it, slower")
 }
 
 /// [`held_back`], with what answers meanwhile said for where it is said (a call; a learn, whose page is the browser's
 /// to read).
-pub(crate) fn held_back_with(u: unbrowse_learn::sandbox::Unheld, meanwhile: &str) -> Value {
+///
+/// What the owner can do is what the probe reads (`sandbox::confined`, run once per runtime while the node runs): the
+/// runtime is `SIGNING_PROGRAM`, else the `node` first on the node's PATH; its own layer needs a permission model, a
+/// realm of its own and modules; the operating system's layer and the empty environment are the machine's.
+pub(crate) fn held_back_with(u: &unbrowse_learn::sandbox::Unheld, meanwhile: &str) -> Value {
     use unbrowse_learn::sandbox::Unheld;
     let owner_can = match u {
-        Unheld::NoRuntime => "install Node 25 or later on the node's PATH (or set SIGNING_PROGRAM to it), then restart the node",
-        Unheld::TooOld => "install Node 25 or later and put it first on the node's PATH (or set SIGNING_PROGRAM to it), then restart the node",
+        Unheld::NoRuntime => "install Node on the node's PATH (or set SIGNING_PROGRAM to a JavaScript runtime), then restart the node",
+        Unheld::Lacks(_) => "put a Node that has what the fact says it lacks first on the node's PATH (or set SIGNING_PROGRAM to it), then restart the node",
+        Unheld::NotConfined(_) => "no setting turns it on: a layer the node relies on to hold the page's code did not hold on this machine (the fact says which). Where it is the runtime's own layer, another runtime first on the node's PATH (or in SIGNING_PROGRAM) may hold; the node probes again when it restarts",
     };
     json!({
         "outcome_from": unheld_from(u),
@@ -286,7 +295,7 @@ pub(crate) fn held_back_with(u: unbrowse_learn::sandbox::Unheld, meanwhile: &str
 }
 
 /// A call that failed where the sandbox ran none of the page's code: a failed call, the sandbox's reader its cause.
-pub(crate) fn unheld_said(u: unbrowse_learn::sandbox::Unheld) -> Said {
+pub(crate) fn unheld_said(u: &unbrowse_learn::sandbox::Unheld) -> Said {
     Said::new(Outcome::CallFailed, unheld_from(u))
 }
 
@@ -419,9 +428,9 @@ mod unheld_tests {
 
     fn reply_of(u: Unheld, ok: bool) -> Value {
         let mut out = json!({ "ok": ok, "data": null });
-        out["held_back"] = held_back(u);
+        out["held_back"] = held_back(&u);
         if !ok {
-            unheld_said(u).put(&mut out);
+            unheld_said(&u).put(&mut out);
         }
         stamp_ok(&mut out);
         out
@@ -443,22 +452,37 @@ mod unheld_tests {
         let held = &failed["held_back"];
         assert_eq!(held["outcome_from"], "sandbox.no_runtime");
         assert_eq!(held["fact"], Unheld::NoRuntime.said());
-        assert!(held["owner_can"].as_str().unwrap().contains("Node 25 or later"), "{held}");
+        assert!(held["owner_can"].as_str().unwrap().contains("install Node on the node's PATH"), "{held}");
         assert!(held["meanwhile"].as_str().unwrap().contains("browser"), "{held}");
         let done = outcome_of("unbrowse_do", &json!({ "how": "called", "result": failed }));
         assert_eq!((done.outcome, done.from), (Outcome::CallFailed, "sandbox.no_runtime"));
     }
 
-    /// A runtime too old to be held (rung 2 needs Node 25 or later): told apart from none, never "no runtime". A call
-    /// that still answered (the browser did the page's code) is answered, and says the fact beside it.
+    /// A runtime that lacks what its own layer needs, as the probe found it: told apart from none, never "no runtime",
+    /// and no version of a runtime named that the probe doesn't check. A call that still answered (the browser did the
+    /// page's code) is answered, and says the fact beside it. A layer that did not hold here is a third reader: its fact
+    /// is the probe's words, and its owner step installs nothing.
     #[test]
-    fn a_runtime_too_old_is_said_apart_from_none_and_an_answer_still_stands() {
-        let failed = reply_of(Unheld::TooOld, false);
-        assert_eq!(failed["outcome_from"], "sandbox.too_old", "{failed}");
+    fn a_runtime_that_cannot_be_held_is_said_apart_from_none_and_an_answer_still_stands() {
+        let lacks = || Unheld::Lacks("has no permission model (process.permission); a newer Node has it".into());
+        let failed = reply_of(lacks(), false);
+        assert_eq!((failed["outcome"].as_str(), failed["outcome_from"].as_str()), (Some("call_failed"), Some("sandbox.lacks")), "{failed}");
         assert!(!failed["held_back"]["fact"].as_str().unwrap().contains("no JavaScript runtime"));
+        assert!(failed["held_back"]["fact"].as_str().unwrap().contains("has no permission model"));
         assert!(failed["held_back"]["owner_can"].as_str().unwrap().contains("first on the node's PATH"));
-        let answered = reply_of(Unheld::TooOld, true);
+        let answered = reply_of(lacks(), true);
         assert_eq!(answered["outcome"], "answered", "{answered}");
-        assert_eq!(answered["held_back"]["outcome_from"], "sandbox.too_old");
+        assert_eq!(answered["held_back"]["outcome_from"], "sandbox.lacks");
+        let layer = Unheld::NotConfined("this platform has no operating-system layer that can be shown to hold by itself".into());
+        let failed = reply_of(layer.clone(), false);
+        assert_eq!(failed["outcome_from"], "sandbox.not_confined", "{failed}");
+        assert_eq!(failed["held_back"]["fact"], layer.said());
+        assert!(failed["held_back"]["owner_can"].as_str().unwrap().starts_with("no setting turns it on"));
+        let done = outcome_of("unbrowse_do", &json!({ "how": "called", "result": failed }));
+        assert_eq!((done.outcome, done.from), (Outcome::CallFailed, "sandbox.not_confined"));
+        for u in [Unheld::NoRuntime, lacks(), layer] {
+            let said = held_back(&u).to_string();
+            assert!(!said.contains("Node 2"), "no runtime version the probe doesn't check: {said}");
+        }
     }
 }

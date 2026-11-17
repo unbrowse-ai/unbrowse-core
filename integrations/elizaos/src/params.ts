@@ -106,7 +106,8 @@ ${tags.join("\n")}
 /**
  * The parameters for an action. Values the planner already gave (`content.actionParams`, as other plugins take them)
  * are used as they are; otherwise the model reads them off the conversation. A number the model reads off the
- * conversation (an amount to stake) is kept only when the conversation says that number: it's never invented.
+ * conversation (a bounty's id, a click's place) is kept only when the conversation says that number: it's never
+ * invented.
  */
 export async function extract(runtime: IAgentRuntime, message: Memory, state: State | undefined, action: string, description: string, params: Param[]): Promise<Values> {
   const given = (message.content as { actionParams?: unknown; actionInput?: unknown }).actionParams ?? (message.content as { actionInput?: unknown }).actionInput;

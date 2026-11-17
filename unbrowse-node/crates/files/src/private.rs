@@ -109,9 +109,39 @@ pub fn open(path: &Path, append: bool) -> std::io::Result<std::fs::File> {
     o.open(path)
 }
 
+/// The node's own scratch folder, for what it writes and reads back while it works (a walk's capture, a throwaway
+/// profile, a command's output): under the node's home, its owner's alone (0700), never the machine's shared temporary
+/// folder, where another local user could make a name first and have the node read their file or write through their
+/// link.
+pub fn scratch() -> std::io::Result<PathBuf> {
+    scratch_in(&home())
+}
+
+/// [`scratch`], under `home`.
+pub fn scratch_in(home: &Path) -> std::io::Result<PathBuf> {
+    let dir = home.join("tmp");
+    dir_at(&dir)?;
+    narrow(&dir)?;
+    Ok(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scratch folder sits in the node's home and is its owner's alone, a looser one narrowed.
+    #[test]
+    #[cfg(unix)]
+    fn the_scratch_folder_is_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = scratch("tmp");
+        std::fs::create_dir_all(home.join("tmp")).unwrap();
+        std::fs::set_permissions(home.join("tmp"), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let dir = scratch_in(&home).unwrap();
+        assert!(dir.starts_with(&home));
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(home);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("unbrowse-files-private-{name}-{}", std::process::id()));

@@ -3,6 +3,9 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { nodeProof, tokenKey } from "unbrowse";
+// The node's signed door, as the SDK's own fake nodes have it.
+import { signing } from "../../../unbrowse-sdk/typescript/test/signed-fixture.mjs";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -19,6 +22,14 @@ delete process.env.UNBROWSE_NODE;
 delete process.env.UNBROWSE_AGENT_TOKEN;
 
 const TOKEN = "agent-token";
+
+/** The node's answer to `/v1/node/proof`: the proof for TOKEN when the asker names its key. */
+function proofAnswer(url, port) {
+  const u = new URL(url, "http://x");
+  if (u.pathname !== "/v1/node/proof") return undefined;
+  const challenge = Uint8Array.from(u.searchParams.get("challenge")?.match(/../g) ?? [], (b) => parseInt(b, 16));
+  return { agents: u.searchParams.get("key") === tokenKey(TOKEN) ? [nodeProof(TOKEN, port, challenge)] : [] };
+}
 const seen = [];
 let server;
 let base;
@@ -48,17 +59,23 @@ function answer(req, body) {
 }
 
 before(async () => {
-  server = http.createServer((req, res) => {
+  server = http.createServer(signing((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       const body = raw ? JSON.parse(raw) : undefined;
+      // The SDK asks the node to prove it holds the token before the token goes: not a request the plugin made.
+      const proof = proofAnswer(req.url, server.address().port);
+      if (proof) {
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify(proof));
+      }
       seen.push({ method: req.method, url: req.url, headers: req.headers, body });
       const [status, json] = answer(req, body);
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(json));
     });
-  });
+  }, () => [TOKEN]));
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -161,24 +178,24 @@ test("search, call and whoami reach the node's paths", async () => {
   assert.equal(me.details.agent, "openclaw");
 });
 
-test("the node and token come from the environment when the config leaves them out", async () => {
+test("a process-wide token cannot substitute for this agent's configured key", async () => {
   process.env.UNBROWSE_NODE = base;
   process.env.UNBROWSE_AGENT_TOKEN = TOKEN;
   try {
+    const before = seen.length;
     const r = await load({}).get("unbrowse_whoami").tool.execute("1", {});
-    assert.equal(r.details.agent, "openclaw");
-    assert.equal(last().headers.authorization, `Bearer ${TOKEN}`);
+    assert.equal(r.details.code, "unauthorized");
+    assert.equal(seen.length, before, "no request borrowed the process-wide key");
   } finally {
     delete process.env.UNBROWSE_NODE;
     delete process.env.UNBROWSE_AGENT_TOKEN;
   }
 });
 
-test("without a token nothing is sent, and the reply says so", async () => {
+test("without this agent's token the plugin sends no authorization header", async () => {
   const before = seen.length;
   const r = await load({ node: base }).get("unbrowse_whoami").tool.execute("1", {});
   assert.equal(r.details.code, "unauthorized");
-  assert.match(r.details.error, /UNBROWSE_AGENT_TOKEN/);
   assert.equal(seen.length, before);
 });
 
@@ -193,16 +210,13 @@ test("the manifest's config schema takes the node and token, and nothing else", 
   assert.equal(manifest.uiHints.agentToken.sensitive, true);
 });
 
-test("the skill ships with the plugin, gated on the agent token", () => {
+test("the skill ships with the plugin and directs the owner to configure an agent key", () => {
   const [dir] = manifest.skills;
   const skill = readFileSync(join(root, dir, "unbrowse", "SKILL.md"), "utf8");
   const front = skill.match(/^---\n([\s\S]*?)\n---\n/)[1];
   assert.match(front, /^name: unbrowse$/m);
   assert.match(front, /^description: .{80,}$/m);
-  // metadata is JSON5 in the frontmatter: trailing commas aside, it is JSON.
-  const meta = JSON.parse(front.slice(front.indexOf("metadata:") + 9).replace(/,(\s*[}\]])/g, "$1"));
-  assert.deepEqual(meta.openclaw.requires.env, ["UNBROWSE_AGENT_TOKEN"]);
-  assert.equal(meta.openclaw.primaryEnv, "UNBROWSE_AGENT_TOKEN");
+  assert.doesNotMatch(front, /UNBROWSE_AGENT_TOKEN/, "the skill does not advertise a process-wide token fallback");
   assert.doesNotMatch(skill, /signs? in to (Unbrowse|the node)|Wallet, New agent key/);
 });
 

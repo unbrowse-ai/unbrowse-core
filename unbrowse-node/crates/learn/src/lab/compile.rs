@@ -662,7 +662,7 @@ pub fn body_by_example_stored(first: &Trace, page: &str, others: &[&Trace], is_t
     Ok(ByExample { body, graph })
 }
 
-/// The line a learn says when it runs no page's code (no runtime, or one too old to hold: `sandbox::Unheld`) and so searched the sending script neither for the
+/// The line a learn says when it runs no page's code (no runtime, or one that can't be held: `sandbox::Unheld`) and so searched the sending script neither for the
 /// constants a digest is made over ([`crate::slice::literals`]) nor for a function to cut and run
 /// ([`crate::lab::synth::Lab::program`]): a header the script makes stays open, and the line names which. None when
 /// nothing was left open, so a machine with a runtime, or one with no such header, says nothing.
@@ -835,9 +835,9 @@ mod tests {
         assert!(line.contains("no JavaScript runtime"), "it says why: {line}");
         assert!(line.contains("constants or functions"), "it says what was not searched: {line}");
         assert!(line.contains("x-sig"), "it names the place left open: {line}");
-        // A runtime there but too old to hold is not said to be none.
-        let old = no_runtime_note(&[route::Place::Header("x-sig".into())], Unheld::TooOld).expect("a header left open says so");
-        assert!(old.contains("Node 25 or later") && !old.contains("no JavaScript runtime"), "{old}");
+        // A runtime there but unable to be held is not said to be none: it is said as the probe found it.
+        let old = no_runtime_note(&[route::Place::Header("x-sig".into())], Unheld::Lacks("has no permission model (process.permission); a newer Node has it".into())).expect("a header left open says so");
+        assert!(old.contains("has no permission model") && !old.contains("no JavaScript runtime"), "{old}");
     }
 
     /// The plan's page holds each word it was asked as that slot's `{name}`, in the query, the path and the fragment;
