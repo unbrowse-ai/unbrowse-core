@@ -3,7 +3,7 @@
   "name": "unbrowse",
   "displayName": "Unbrowse",
   "version": "0.2.0",
-  "description": "Use websites through the Unbrowse node on this machine: say what you want and get the site's own JSON back, with no browser once a route is learned. WebFetch is answered from the node's routes when it has one, and each node answer shows a receipt.",
+  "description": "Use websites through the Unbrowse node on this machine: the site's own JSON, with no browser once a route is learned. WebFetch is answered from the node's routes, each node answer shows what it cost and the tokens it saved, and learned routes become tools.",
   "author": {
     "name": "Unbrowse",
     "url": "https://unbrowse.ai"
@@ -42,6 +42,36 @@
         "off"
       ],
       "default": "routes"
+    },
+    "savings": {
+      "type": "string",
+      "title": "Tokens saved",
+      "description": "measure (the default): after a node answer, fetch the page it stood for once, so the receipt and the ledger can say how many tokens Claude did not read (page against answer, about four characters a token). off: no fetch, no savings figure.",
+      "options": [
+        "measure",
+        "off"
+      ],
+      "default": "measure"
+    },
+    "route_tools": {
+      "type": "string",
+      "title": "Route tools",
+      "description": "on (the default): each of the node's local read routes becomes a tool Claude can call (route_<site>_<what>, found with ToolSearch), and the system prompt names the sites they cover. off: neither.",
+      "options": [
+        "on",
+        "off"
+      ],
+      "default": "on"
+    },
+    "heal": {
+      "type": "string",
+      "title": "Heal routes",
+      "description": "on: when a route fails, the node learns the page afresh in the background (it may open its browser; it pays nothing) and a toast says how it went. off (the default): Claude decides.",
+      "options": [
+        "off",
+        "on"
+      ],
+      "default": "off"
     }
   },
   "types": "./types/index.d.ts"
