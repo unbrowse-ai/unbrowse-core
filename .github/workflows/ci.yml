@@ -263,6 +263,11 @@ jobs:
       # token on a command line (scripts/connect-e2e.sh).
       - name: Connect, end to end
         run: cargo build --locked -p unbrowse-node-app --bins && sh scripts/connect-e2e.sh target/debug/unbrowse-node target/debug/unb
+      # The MCP entries an older Unbrowse wrote (`npx -y unbrowse mcp`, `… dist/cli.js mcp --account x`), run against
+      # this build through the npm command: they list the node's tools at its default address, and the old hosted
+      # sign-in is left byte-identical (scripts/legacy-mcp-e2e.sh).
+      - name: Old MCP entries, end to end
+        run: (cd ../unbrowse-sdk/typescript && npm ci --ignore-scripts && npm run build) && sh scripts/legacy-mcp-e2e.sh target/debug/unbrowse-node target/debug/unb ../unbrowse-sdk/typescript/dist/cli.js
 
   # The node, the browser and the window build on Linux and Windows as they are released there, and the node finds
   # the machine's browsers the way that system keeps them.
