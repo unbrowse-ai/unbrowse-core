@@ -150,6 +150,9 @@ all), and came back a week on.
 weeks. `arms` judges the site's hero test on the first good call: per arm (a tag ending in `-<one letter>`, so `hn-e`
 is arm `e`), installs, how many got a first good call within 7 days, and the same for `settled` installs, first seen 7
 or more days ago, whose window is over.
+`install` is the one question that takes a value: `GET /v1/stats/install?id=<install id>` (32 hex, checked, then bound
+as a value, never written into the SQL) answers one install's first and last seen hour, first source tag, first tool
+call, first good call, and its call counts. The site's `/admin` Journey reads it for a node whose owner signed in.
 
 ### Turning on bug reports
 
