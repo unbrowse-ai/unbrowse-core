@@ -43,6 +43,8 @@ jobs:
   version:
     permissions:
       contents: read
+      # The promotion gate reads the coverage and task-bank artifacts CI kept for the tree it ships.
+      actions: read
     name: Version
     # A CI run that passed for a push to staging or a release branch (not one for a pull request from a branch of that
     # name, nor a push from a fork), a release tag pushed, or a run by hand; release-version.sh refuses any other ref.
@@ -90,6 +92,26 @@ jobs:
             echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           else
             node .github/scripts/npm-preflight.mjs "$VERSION"
+          fi
+      # Public only with the bar met (UNB-208, AGENTS.md "Tests, requirements and the merge scorecard"): 98% line
+      # coverage in every gated part, and the whole task bank on this tree with no task lost from the last promotion,
+      # no confident wrong answer and no fewer passes than the floor. A tag stops here when it isn't met, each rule
+      # named. A dry run reads the gate and goes on; staging and release branches don't reach public, so they skip it.
+      - name: The promotion gate
+        if: steps.next.outputs.version != '' && (steps.next.outputs.channel == 'production' || inputs.dry_run == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ steps.next.outputs.channel }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          status=0
+          sh .github/scripts/promotion-gate.sh "$(git rev-parse 'HEAD^{tree}')" "$RUNNER_TEMP/promotion" || status=$?
+          cat "$RUNNER_TEMP/promotion/verdict.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          if [ "$status" != 0 ]; then
+            if [ "$CHANNEL" = production ] && [ "$DRY_RUN" != true ]; then
+              echo "::error::the promotion gate refuses this release (above)"; exit 1
+            fi
+            echo "::warning::the promotion gate would refuse this ref (a dry run, or not a public release)"
           fi
 
   # The programs for each machine, built on it: the node, `unb`, the browser and the window. A Mac's are Unbrowse.app;
