@@ -2232,3 +2232,177 @@ test "the vault's live sessions show 25 to a page" {
     try std.testing.expectEqual(@as(usize, 1), a.sessions_page);
     try std.testing.expect(t.hasText("host-25.example") and !t.hasText("host-00.example"));
 }
+
+/// The window's narrowest: main.zig's min_width.
+const narrowest: f32 = 860;
+
+/// Every screen's wide tables with rows in them: contributors and the network's routes on the Leaderboard, logins,
+/// cards with their limits and sessions in the Vault, and each route's sharing on My routes.
+fn loadTables(a: *App) void {
+    load(a);
+    a.store.put(.board, "[{\"contributor\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"entries\":3,\"lines\":1200,\"earned\":12.5,\"sites\":2}," ++
+        "{\"contributor\":\"0x1111111111111111111111111111111111111111\",\"entries\":1,\"lines\":40,\"earned\":0.4,\"sites\":1}]");
+    a.store.put(.entries, "[{\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"default\":\"e1\",\"entries\":[" ++
+        "{\"id\":\"0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1\",\"contributor\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"fee\":0.002,\"yours\":true,\"default\":true,\"unverified\":false,\"counted_uses\":42,\"pass_rate\":0.97}," ++
+        "{\"id\":\"0xe2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2\",\"contributor\":\"0x1111111111111111111111111111111111111111\",\"fee\":0.001,\"unverified\":true,\"unavailable\":true,\"counted_uses\":3,\"pass_rate\":0.5}]}]");
+    a.store.put(.vault_list, "[{\"site\":\"github.com\",\"account\":\"ada.lovelace@example.com\",\"kind\":\"stored\",\"counter\":0,\"created\":1,\"code\":true}," ++
+        "{\"site\":\"shop.example\",\"account\":\"me\",\"kind\":\"derived\",\"counter\":2,\"created\":1}]");
+    a.store.put(.vault_cards, cards_two);
+    a.store.put(.card_limits, "[{\"card\":\"visa\",\"site\":\"shop.example\",\"per_payment\":20,\"per_day\":50,\"day\":1,\"spent\":12.5}]");
+    a.store.put(.sessions, "[{\"host\":\"github.com\",\"cookies\":12,\"updated\":1}]");
+    a.store.put(.share_status, "{\"mode\":\"used\",\"per_day\":5,\"listed_today\":1,\"blocked\":null,\"routes\":[" ++
+        "{\"id\":\"r1\",\"why\":\"listed\"},{\"id\":\"r2\",\"why\":\"below_threshold\",\"days\":1,\"runs\":1,\"days_needed\":3,\"runs_needed\":5}]}");
+}
+
+/// The furthest right anything in the last frame reaches, and what it is when it is text.
+fn reach(t: *ui.Tester) struct { x: f32, what: []const u8 } {
+    var worst: f32 = 0;
+    var what: []const u8 = "";
+    for (t.ctx.nodes.items) |n| if (n.rect.x + n.rect.w > worst) {
+        worst = n.rect.x + n.rect.w;
+        what = switch (n.content) {
+            .text => |tx| tx.str,
+            else => "",
+        };
+    };
+    return .{ .x = worst, .what = what };
+}
+
+/// Nothing in the last frame reaches past the window's right edge, and each of `shown` is on screen whole.
+fn fits(t: *ui.Tester, w: f32, name: []const u8, shown: []const []const u8) !void {
+    const r = reach(t);
+    if (r.x > w + 0.5) std.debug.print("{s} at {d}: reaches {d} (\"{s}\")\n", .{ name, w, r.x, r.what });
+    try std.testing.expect(r.x <= w + 0.5);
+    for (shown) |s| {
+        const at = t.findText(s) orelse {
+            std.debug.print("{s} at {d}: \"{s}\" isn't drawn\n", .{ name, w, s });
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expect(at.w > 0 and at.x >= 0 and at.x + at.w <= w + 0.5);
+    }
+}
+
+test "My routes fits the window at every width, the route's name always readable" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    loadTables(a);
+    for ([_]f32{ narrowest, 1000, 1180, 1700 }) |w| {
+        var t: ui.Tester = undefined;
+        try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = w, .height = 1400 });
+        defer t.deinit();
+        a.go(.routes);
+        t.settle(2);
+        // The route's own name keeps its room: never squeezed to a sliver beside the other columns.
+        try std.testing.expect(t.findText("search Rust crates").?.w > 100);
+        try fits(&t, w, "My routes", &.{ "search Rust crates", "Calls", "State", "Try it", "Delete", "Shared", "Not yet" });
+        // The last call and the sharing are still said at every width, under the calls and the state when narrow.
+        try std.testing.expect(t.containsText("ms,") or t.hasText("Last call"));
+        try std.testing.expect(t.containsText("1 day, 1 run so far"));
+        var buf: [64]u8 = undefined;
+        snap(&t, std.fmt.bufPrint(&buf, "routes-{d}", .{@as(u32, @intFromFloat(w))}) catch unreachable);
+    }
+}
+
+/// The widths a screen is checked at: the narrowest, either side of where a table changes its columns, and wide.
+const widths = [_]f32{ narrowest, 1000, 1180, 1280, 1700 };
+
+test "the Leaderboard fits the window at every width: narrow, rank, contributor, paid fetches and earned; each entry under its route" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    loadTables(a);
+    for (widths) |w| {
+        var t: ui.Tester = undefined;
+        try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = w, .height = 1400 });
+        defer t.deinit();
+        a.go(.board);
+        t.settle(2);
+        try fits(&t, w, "Leaderboard", &.{ "Rank", "Contributor", "Paid fetches", "Earned", "$12.500", "search Rust crates", "Counted uses", "Fee", "Default", "Unavailable" });
+        if (w == narrowest) {
+            // Entries listed and sites drop out; the pass rate is still said, under the counted uses.
+            try std.testing.expect(!t.hasText("Entries listed") and !t.hasText("Pass rate"));
+            try std.testing.expect(t.hasText("97% passed"));
+            snap(&t, "board-narrow");
+        }
+        if (w == 1700) try std.testing.expect(t.hasText("Entries listed") and t.hasText("Sites") and t.hasText("Pass rate") and t.hasText("97%"));
+    }
+}
+
+test "the Vault fits the window at every width: each login, card and session with its buttons on screen" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    loadTables(a);
+    for (widths) |w| {
+        var t: ui.Tester = undefined;
+        try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = w, .height = 1800 });
+        defer t.deinit();
+        a.go(.vault);
+        t.settle(2);
+        try fits(&t, w, "Vault", &.{
+            "github.com",                   "ada.lovelace@example.com",              "Stored in Keychain",     "Derived, version 3", "Two-step code: kept",
+            "Hidden",                       "Show",                                  "Replace code key",       "Rotate",             "Remove",
+            "visa",                         "\u{2022}\u{2022}\u{2022}\u{2022} 4242", "Kept",                   "Not kept",           "Set limit",
+            "None: every payment asks you", "Remove limit",                          "Sign out of github.com",
+        });
+        try std.testing.expect(t.containsText("20 a payment, 50 a day, 12.5 today"));
+        if (w == narrowest) {
+            // A login in one column, a card with its ending and code in one column.
+            try std.testing.expect(t.hasText("Login") and !t.hasText("Account") and !t.hasText("Ending"));
+            snap(&t, "vault-narrow");
+        }
+        if (w == 1700) try std.testing.expect(t.hasText("Account") and t.hasText("Kind") and t.hasText("Ending") and t.hasText("Security code"));
+    }
+}
+
+test "Settings fits the window at every width: narrow, each section's words above its controls" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    loadTables(a);
+    for (widths) |w| {
+        var t: ui.Tester = undefined;
+        try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = w, .height = 4000 });
+        defer t.deinit();
+        a.go(.settings);
+        t.settle(2);
+        try fits(&t, w, "Settings", &.{ "Agents and the network", "Paused", "Share routes I learn", "Delist every route", "Exclude" });
+        // Narrow, a section's title is above its controls; wide, beside them.
+        const title = t.findText("Agents and the network").?;
+        const control = t.findText("Paused").?;
+        if (w == narrowest) {
+            try std.testing.expect(control.y > title.y + title.h);
+            snap(&t, "settings-narrow");
+        }
+        if (w == 1700) try std.testing.expect(control.x > title.x + title.w);
+    }
+}
+
+test "no screen reaches past the narrowest window" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    loadTables(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = narrowest, .height = 900 });
+    defer t.deinit();
+    var over: usize = 0;
+    for (std.enums.values(@import("app.zig").Screen)) |s| {
+        a.go(s);
+        t.settle(2);
+        const r = reach(&t);
+        if (r.x > narrowest + 0.5) {
+            std.debug.print("{s} reaches {d} (\"{s}\")\n", .{ @tagName(s), r.x, r.what });
+            over += 1;
+        }
+        var buf: [64]u8 = undefined;
+        snap(&t, std.fmt.bufPrint(&buf, "narrow-{s}", .{@tagName(s)}) catch unreachable);
+    }
+    try std.testing.expectEqual(@as(usize, 0), over);
+}
