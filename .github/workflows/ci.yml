@@ -99,6 +99,20 @@ jobs:
         working-directory: integrations/hermes
         run: python3 -m unittest discover -s tests -v
 
+  xray:
+    permissions:
+      contents: read
+    # The route x-ray (scripts/xray): it reads a route by shape and writes no value, keeps its pages out of a
+    # repository, and every function of the engine it names is still in the source. Standard library only; no site
+    # is asked.
+    name: Route x-ray
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I -m unittest discover -s scripts/xray -p 'test_*.py' -v
+
   sdk-python:
     permissions:
       contents: read

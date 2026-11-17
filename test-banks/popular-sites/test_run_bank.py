@@ -2025,6 +2025,17 @@ class ScratchScriptGuardTests(unittest.TestCase):
         self.assertIn("PROGRAM_RAN --session browse_shop_test open", self.ran(folder))
         self.assertIn("CHROME_RAN --headless", self.ran(folder))
 
+    def test_the_script_leaves_no_copy_of_itself_behind_the_node(self):
+        # The node it started runs on; the script that started it does not. A copy left waiting per node started was the
+        # `scratch-node.sh` shells a day of restarts left behind.
+        _, run = self.start()
+        self.node_env(run)
+        left = subprocess.run(["ps", "-A", "-o", "command="], capture_output=True, text=True).stdout
+        self.assertEqual([l for l in left.splitlines() if "scratch-node.sh" in l and str(run) in l], [])
+        node = (run / "node.pid").read_text().strip()
+        parent = subprocess.run(["ps", "-o", "command=", "-p", subprocess.run(["ps", "-o", "ppid=", "-p", node], capture_output=True, text=True).stdout.strip()], capture_output=True, text=True).stdout
+        self.assertNotIn("scratch-node.sh", parent, "the node's parent is no copy of the script")
+
     def test_a_node_nobody_named_a_model_for_gets_no_clef_key(self):
         _, run = self.start()
         env = self.node_env(run)

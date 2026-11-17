@@ -219,6 +219,10 @@ pub(super) fn of_the_address(url: &str, in_path: &[(String, String)], asked_in_q
     if in_path.is_empty() || in_path.len() + asked_in_query.len().min(1) < 2 {
         return Vec::new();
     }
+    // Held, nothing is concluded: every piece stays the caller's.
+    if own_asks::held_at(own_asks::Ask::Nonsense, "learn::trial::of_the_address") {
+        return Vec::new();
+    }
     let mut gone_at = |value: &String| experiment::for_another_word(url, std::slice::from_ref(value), NOBODYS_WORD).and_then(|other| status_of(&other)).map(|status| matches!(status, 404 | 410));
     let gone: Vec<(String, Option<bool>)> = in_path.iter().map(|(_, value)| (value.clone(), gone_at(value))).collect();
     // The page for another value in its query, asked only when the path's own pieces do not already show one staying.
@@ -229,11 +233,14 @@ pub(super) fn of_the_address(url: &str, in_path: &[(String, String)], asked_in_q
     gone.into_iter().filter(|(_, g)| *g == Some(true)).map(|(value, _)| value).collect()
 }
 
-/// `in_path` without the pieces the site says are its address (`of_the_address`), asked over plain HTTP. A value that
-/// was named for its place (`part1`) because the word before it was taken for a value too is named for that word.
-pub(super) fn callers_own(url: &str, in_path: Vec<(String, String)>) -> Vec<(String, String)> {
+/// `in_path` without the pieces the site says are its address (`of_the_address`), asked over plain HTTP by the
+/// browser the walk presented (`client::presenting`: the site's fingerprint sample, else `walked`, the walk's own user
+/// agent), as the route's own calls will be. A value that was named for its place (`part1`) because the word before
+/// it was taken for a value too is named for that word.
+pub(super) fn callers_own(url: &str, in_path: Vec<(String, String)>, walked: Option<&str>) -> Vec<(String, String)> {
+    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from));
     let mut status_of = |address: &str| -> Option<u16> {
-        let mut transport = unbrowse_learn::http::ChromeFetch::new().ok()?;
+        let mut transport = unbrowse_learn::client::presenting(host.as_deref(), &store::jars_dir(), unbrowse_learn::egress::Egress::Own, walked).ok()?;
         let req = unbrowse_learn::replay::Request { method: "GET".into(), url: address.parse().ok()?, exchange: 0, headers: Vec::new(), body: None };
         unbrowse_learn::replay::Fetch::fetch(&mut transport, &req).ok().map(|got| got.status)
     };
@@ -285,6 +292,19 @@ pub(super) fn says_back(route: &Route, asked: &[String], word: &str, answers: &m
     Some(said_lines(&answer, &[]).iter().filter(|line| line.contains(&said)).count() >= 2)
 }
 
+/// `says_back` where it asks the site for the second walk's word (`with_another_word`): that is the second look's
+/// made-up second word, held with it (`UNBROWSE_NO_SECOND_LOOK`). Held, the site is asked nothing and nothing is
+/// concluded (None). The pure comparison a confirming browse makes is not this: it reads an answer already in hand.
+pub(super) fn says_the_second_word_back(route: &Route, asked: &[String], word: &str, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Option<bool> {
+    let mut held_or_asked = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+        if own_asks::held_at(own_asks::Ask::SecondLook, "learn::trial::with_another_word") {
+            return None;
+        }
+        answers(g, i)
+    };
+    says_back(route, asked, word, &mut held_or_asked)
+}
+
 /// The site's answer to a route, over plain HTTP with the session the walk left.
 pub(super) fn asks_the_site(graph: &unbrowse_learn::Graph, inputs: &HashMap<String, String>) -> Option<serde_json::Value> {
     let mut client = unbrowse_learn::RouteClient::new(graph.clone()).with_chrome_transport().with_session_store(store::jars_dir());
@@ -320,13 +340,31 @@ pub(super) fn second_walk(walks: &Walks, first: &str, url: &str, goal: &str, id:
     let asked: Vec<String> = walk_inputs(url, in_path, &[]).into_iter().map(|i| i.value).collect();
     let walked = walks.0.locked().get(first)?.trace.clone();
     let held = unbrowse_learn::provenance::session_values(&walked);
+    // Where a call of the walk sends an asked value in a format of the site's (a date written another way), the walk
+    // says what to ask next: a value of the same kind, chosen so that the readings one walk leaves standing part on it
+    // (a day above twelve, where the day and the month could each be the other). The page then says which; nothing is
+    // guessed, and no proposer is asked for a word where the walk already names the value.
+    let pairs: Vec<(String, String)> = asked.iter().map(|v| ("asked".to_string(), v.clone())).collect();
+    if let Some((was, next)) = unbrowse_learn::lab::forms::next_value(&walked.exchanges, &pairs) {
+        eprintln!("   [trial] a call sends \"{was}\" in a form of the site's: the page is walked for \"{next}\", which tells its readings apart");
+        if let Some(found) = walk_for(walks, &walked, url, id, who, in_path, &asked, next, Some(was), None) {
+            return Some(found);
+        }
+    }
     let offered: Vec<String> = another_word(&walked, url, &asked).into_iter().collect();
     let (word, named, called) = proposed_word_and_place(url, goal, &asked, &offered, &held).or_else(|| offered.first().cloned().map(|w| (w, None, None)))?;
+    walk_for(walks, &walked, url, id, who, in_path, &asked, word, named, called)
+}
+
+/// The page of `url` walked for `word` in place of each reading of which asked value it replaces (`named` first, at
+/// most two), the first walk that asked the same page kept as the second.
+#[allow(clippy::too_many_arguments)]
+fn walk_for(walks: &Walks, walked: &Trace, url: &str, id: &str, who: &str, in_path: &[(String, String)], asked: &[String], word: String, named: Option<String>, called: Option<String>) -> Option<Second> {
     let mut elsewhere = false;
     // Which of the asked values is the word is not in one walk: each reading is walked, at most two, and kept only
     // where the page it led to made a call of the first's.
     let mut tried: Vec<String> = Vec::new();
-    for moved in places_to_move(url, &asked, named.as_ref()) {
+    for moved in places_to_move(url, asked, named.as_ref()) {
         let Some(other) = experiment::for_another_word(url, &moved, &word) else { continue };
         if tried.contains(&other) || tried.len() == 2 {
             continue;
@@ -334,7 +372,7 @@ pub(super) fn second_walk(walks: &Walks, first: &str, url: &str, goal: &str, id:
         tried.push(other.clone());
         match walk_as(walks, &other, &format!("{id}c"), who, &|_| {}) {
             Ok(view) => {
-                let same = walks.0.locked().get(&view.walk).is_some_and(|w| asked_the_same_page(&walked, &w.trace, &moved, &word));
+                let same = walks.0.locked().get(&view.walk).is_some_and(|w| asked_the_same_page(walked, &w.trace, &moved, &word));
                 if same {
                     let by_name = named.as_ref().is_some_and(|n| moved.len() == 1 && moved[0] == *n);
                     let address = the_address_left(in_path, &moved, by_name, elsewhere && moved.len() < asked.len());
@@ -348,7 +386,7 @@ pub(super) fn second_walk(walks: &Walks, first: &str, url: &str, goal: &str, id:
                 eprintln!("   [trial] walked for \"{word}\" in place of {moved:?}: the page made none of the calls that carried them, so it is another page");
             }
             Err(why) => {
-                eprintln!("   [trial] the page was not walked for \"{word}\": {why}");
+                eprintln!("   [trial] the page was not walked for \"{word}\" ({other}): {why}");
                 return None;
             }
         }
@@ -405,7 +443,7 @@ pub(super) fn with_another_word(walks: &Walks, mut route: Route, url: &str, goal
     let asked: Vec<String> = walk_inputs(url, in_path, &[]).into_iter().map(|i| i.value).collect();
     let Some(second) = second else { return (route, false) };
     let word = second.word.clone();
-    match says_back(&route, &asked, &word, &mut asks_the_site) {
+    match says_the_second_word_back(&route, &asked, &word, &mut asks_the_site) {
         None => (route, false),
         Some(true) => {
             eprintln!("   [trial] {} {} answers \"{word}\" too", route.method, route.site);
@@ -670,6 +708,7 @@ mod tests {
     /// that answers the same for both, or does not answer, says nothing.
     #[test]
     fn a_piece_whose_replacement_is_no_page_is_the_address() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let url = "https://shop.example/search/iphone%2015/";
         let in_path = vec![("part0".to_string(), "search".to_string()), ("part1".to_string(), "iphone 15".to_string())];
         let mut site = |address: &str| Some(if address.contains("/search/") { 200 } else { 404 });
@@ -721,6 +760,34 @@ mod tests {
         assert_eq!(answer_in(r#"{"answer": "b:9"}"#), None, "a call of the second walk is not one the learn can keep");
         assert_eq!(answer_in(r#"{"answer": "GET shop.example/api"}"#), None);
         assert_eq!(answer_in("the search call"), None);
+    }
+
+    /// The second look held, the route is not asked the second walk's word: the site hears nothing, nothing is
+    /// concluded, and the hold is said once.
+    #[test]
+    fn a_held_second_look_sends_no_made_up_word() {
+        let _old = crate::learn::own_asks::as_the_old_node();
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/search?q={q}", "needs_browser": false,
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamp", "optional": false }] }]
+        }))
+        .unwrap();
+        let route = Route::from_graph("r".into(), "search".into(), "https://shop.example/".into(), graph).unwrap();
+        let asked = vec!["lamp".to_string()];
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut hears = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+            let word = i.get("q").cloned().unwrap_or_default();
+            sent.borrow_mut().push(word.clone());
+            Some(serde_json::json!({ "results": [{ "title": format!("Brass {word} one") }, { "title": format!("Glass {word} two") }] }))
+        };
+        assert_eq!(says_the_second_word_back(&route, &asked, "kettle", &mut hears), Some(true), "unheld, the site is asked the word");
+        assert_eq!(*sent.borrow(), ["kettle"]);
+        sent.borrow_mut().clear();
+        let (heard, said) = own_asks::holding(own_asks::Ask::SecondLook, || says_the_second_word_back(&route, &asked, "kettle", &mut hears));
+        assert_eq!(heard, None, "held, nothing is concluded");
+        assert!(sent.borrow().is_empty(), "held, the site is sent no made-up word");
+        assert_eq!(said, vec!["   [own-ask] held: second-look at learn::trial::with_another_word".to_string()]);
     }
 
     /// A route answers a word when its answer says the word back; a strip that answers the same for any word does

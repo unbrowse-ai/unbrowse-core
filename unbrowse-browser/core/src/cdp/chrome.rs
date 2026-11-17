@@ -89,6 +89,7 @@ impl PreparedNssHome {
 
 impl ChromeProcess {
     pub fn kill(&mut self) {
+        super::launched::closed(self.child.id());
         let _ = self.child.kill();
         // On Unix, kill the entire process group to ensure Chrome helper
         // processes (GPU, renderer, utility, crashpad) are also terminated.
@@ -830,6 +831,7 @@ fn run_certutil(args: &[&str], action: &str) -> Result<(), String> {
 }
 
 fn terminate_launched_chrome(child: &mut Child) {
+    super::launched::closed(child.id());
     let _ = child.kill();
     #[cfg(unix)]
     unsafe {
@@ -1407,6 +1409,8 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
         cleanup_temp_dir(&temp_user_data_dir);
         format!("Failed to launch Chrome at {:?}: {}", chrome_path, e)
     })?;
+    // Noted at once, before it answers: a launch whose process stops while the browser starts leaves it too.
+    super::launched::opened(child.id(), &user_data_dir);
 
     // A runtime-dir Chrome may be reattached by a later daemon; record which
     // process it is so that daemon can tell it from whatever else answers on

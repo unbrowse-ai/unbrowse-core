@@ -4078,6 +4078,16 @@ fn main() {
     passkey::announce();
     autolist::announce();
     terms::announce();
+    // The browsers a node of this home launched itself (walks, tries, a bridge's visit) close with it. A node that died
+    // never closed those it had open, and nothing else will: they go before this one launches any.
+    let reaped = agent_browser_core::cdp::launched::keep_records_in(&store::home().join("browsers-launched"));
+    if reaped > 0 {
+        eprintln!("unbrowse-node: closed {reaped} browsers a node of this home left running when it stopped");
+    }
+    let reaped = unbrowse_learn::mint::close_program_sessions(&store::home());
+    if reaped > 0 {
+        eprintln!("unbrowse-node: closed {reaped} browser program sessions a node of this home left running when it stopped");
+    }
     // The browsers outlive a restart, and so do the pages that hold a secret and the tabs scripts ran in.
     browse::restore_holds();
     // While a card sits in a checkout of a site, nothing the node sends reaches that site (`unbrowse_learn::hold`).
@@ -4221,16 +4231,32 @@ fn main() {
                 if let Err(e) = served {
                     eprintln!("agent API: {e}");
                     peers::leave(&node).await;
+                    close_own_browsers();
                     std::process::exit(1);
                 }
             }
             why = stop_asked() => {
                 eprintln!("unbrowse-node: {why}: leaving the peer network and stopping");
                 peers::leave(&node).await;
+                close_own_browsers();
                 std::process::exit(0);
             }
         }
     });
+}
+
+/// Closes every browser this node launched itself and still has open, before it exits: an exit runs no other thread's
+/// close, so a walk or a try in flight would leave its browser running after the node.
+fn close_own_browsers() {
+    let closed = agent_browser_core::cdp::launched::close_all();
+    if closed > 0 {
+        eprintln!("unbrowse-node: closed the {closed} browsers its walks still had open");
+    }
+    // And the browser program's daemons its commands started, which outlive a command by design.
+    let closed = unbrowse_learn::mint::close_program_sessions(&store::home());
+    if closed > 0 {
+        eprintln!("unbrowse-node: closed the {closed} browser program sessions it had started");
+    }
 }
 
 /// Resolves when the owner or the system asks the node to stop, naming how.

@@ -10,6 +10,7 @@ use unbrowse_learn::screencast::FrameSink;
 use serde::Serialize;
 use unbrowse_learn::RouteClient;
 
+use crate::learn::own_asks;
 use crate::store::{self, Activity};
 
 #[derive(Serialize)]
@@ -60,6 +61,12 @@ pub struct CallResult {
     /// again from its plan, as a new route that took its place (`learn::learned_again`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learned_again: Option<String>,
+    /// How many records the answer holds where this route's records were seen (`Heard::records_at`), read on the
+    /// answer whole, as the site sent it and as a confirming browse read it, before the reply chose its fields or cut
+    /// it (`records_where_seen`): `Some(Some(0))` is the site finding nothing, `Some(None)` an answer without that
+    /// place, None a route with no place seen. The reply says it as `records`.
+    #[serde(skip)]
+    pub records: Option<Option<usize>>,
 }
 
 /// How much answer a reply carries. An answer over it is cut down, never silently: the reply's `truncated` says
@@ -177,7 +184,10 @@ pub(crate) fn asked_plainly(graph: &unbrowse_learn::Graph, values: &HashMap<Stri
 /// no page makes its call, and the site has shown it hears its caller (two values, two answers), so it is not a
 /// route that answers its walked request alone.
 fn stands_by_itself(route: &store::Route) -> bool {
-    !route.write && route.socket.is_none() && !route.browser_assisted && !route.graph.steps.iter().any(|s| s.is_page_signed()) && route.heard.probed && route.heard.deaf.is_empty()
+    // A route whose answer only the site's own code reads (a decoder on its body) cannot be asked plainly: a plain
+    // client has no body, so it would read the raw ciphered reply. Such a route is run with its body.
+    let decodes = route.body.as_ref().is_some_and(|b| b.answer.decode.is_some());
+    !route.write && route.socket.is_none() && !route.browser_assisted && !route.graph.steps.iter().any(|s| s.is_page_signed()) && route.heard.probed && route.heard.deaf.is_empty() && !decodes
 }
 
 /// Whether a failed call is the site saying, in its plainest way, that nothing is at the address this value made: a
@@ -209,7 +219,16 @@ fn found_nothing(route: &store::Route, values: &HashMap<String, String>, asks: &
     }
     let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     let another = walked.iter().any(|(name, was)| values.get(name).is_some_and(|now| now != was));
-    another && asks(&route.graph, &walked).is_some_and(|v| !unbrowse_learn::fields::frame_without_records(&v, &route.fields))
+    // Held, the node asks the site nothing of its own: the answer without its list fails as the site sent it.
+    another && !own_asks::held_at(own_asks::Ask::Recheck, "run::found_nothing") && asks(&route.graph, &walked).is_some_and(|v| !unbrowse_learn::fields::frame_without_records(&v, &route.fields))
+}
+
+/// Whether a plain ask's failure (`e`) is the call's answer, with nothing asked again: the site said nothing is at the
+/// address this value made (`says_nothing_is_there`), and asked once more it still answers the route's own value
+/// (`still_answers_its_own`). Where that ask is held (`own_asks::Ask::Recheck`), the node asks the site nothing of its
+/// own: the site's "not found" is the call's answer as it said it, and the call is not made again.
+fn the_failure_stands(route: &store::Route, e: &unbrowse_learn::ReplayError, asks: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> bool {
+    says_nothing_is_there(e) && (own_asks::held_at(own_asks::Ask::Recheck, "run::still_answers_its_own") || still_answers_its_own(route, asks))
 }
 
 fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String], node: Option<std::sync::Arc<crate::Node>>) -> Result<CallResult, String> {
@@ -327,7 +346,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                 Some((body, digest)) => client.with_owner_consent(body, digest),
                 None => client,
             };
-            client.with_held_inputs(filled.held.clone(), &route.site)
+            let client = client.with_held_inputs(filled.held.clone(), &route.site);
+            // Held, a failed call fails as it failed: nothing of the node's own mends it (`own_asks::Ask::Heal`).
+            if own_asks::held(own_asks::Ask::Heal) { client.holding_the_heal() } else { client }
         };
         let client = as_called(RouteClient::new(graph.clone()).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded));
         // A heal walks the route's root, in the root's own browser.
@@ -357,7 +378,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         if own && !route.write {
             let sends: Vec<&str> = route.graph.steps.iter().flat_map(|s| &s.fields).filter_map(|f| if let unbrowse_learn::Loc::Cookie(c) = &f.loc { Some(c.as_str()) } else { None }).collect();
             let jar: HashMap<String, String> = store::read_json(&store::jar_path(&root_host), &unbrowse_files::JAR);
-            if let Some(choice) = crate::setups::load(&site).into_iter().find(|s| s.lost_from(&sends, &|c| jar.contains_key(c))) {
+            if let Some(choice) = crate::setups::load(&site).into_iter().find(|s| s.lost_from(&sends, &|c| jar.contains_key(c))).filter(|_| !crate::learn::own_asks::held_at(crate::learn::own_asks::Ask::Setups, "run::setups::earn")) {
                 if let Some(earned) = crate::setups::earn(&choice, &root_host, &site, who, None) {
                     client.absorb(earned);
                     chose = true;
@@ -387,8 +408,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                     plain_answered = Some(plain);
                     (Ok(v), ledger)
                 }
-                (Err(e), ledger) if says_nothing_is_there(&e) && still_answers_its_own(&route, &mut asked_plainly) => {
-                    eprintln!("   [call] the site says there is nothing at this value's address, and still answers the route's own: not healed");
+                (Err(e), ledger) if the_failure_stands(&route, &e, &mut asked_plainly) => {
+                    eprintln!("   [call] the site says there is nothing at this value's address, and its word stands: not healed");
                     plain_answered = Some(plain);
                     (Err(e), ledger)
                 }
@@ -398,7 +419,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             client.call_with_ledger(&values)
         };
         // The site answered with the page that asks what the owner already chose: it is chosen again, and asked again.
-        if let Some(choice) = answer.as_ref().ok().filter(|_| own && !route.write).and_then(|v| crate::setups::load(&site).into_iter().find(|s| s.asked_by(v))) {
+        if let Some(choice) = answer.as_ref().ok().filter(|_| own && !route.write).and_then(|v| crate::setups::load(&site).into_iter().find(|s| s.asked_by(v))).filter(|_| !crate::learn::own_asks::held_at(crate::learn::own_asks::Ask::Setups, "run::setups::earn")) {
             if let Some(jar) = crate::setups::earn(&choice, &root_host, &site, who, None) {
                 client.absorb(jar);
                 chose = true;
@@ -461,6 +482,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
     let mut learned_fields = None;
     let mut more = None;
+    let mut records = None;
+    let mut whole_answer = None;
     // The frame of an answer with none of the records this route returns is not the answer: a page served without
     // the data its script would fetch says `200` and holds the request's key. A search that found nothing still has
     // its list, empty, and passes (`fields::frame_without_records`).
@@ -486,6 +509,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let (ok, data, error, whole) = match answer {
         Ok(v) => {
             let v = scrub.json(v);
+            records = records_where_seen(&route, &v);
+            whole_answer = Some(v.clone());
             more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
             // Results a call hands back drawn already, markup in a field, are read as a page is before the fields a
             // reply shows are chosen: what it lists is in that markup. A caller who names fields gets them as sent.
@@ -542,6 +567,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     };
     record(&route, socket_before, ok, ms, whole.clone(), learned_fields, healed);
     log_made(&CallMade::of(&route, ok, ms, &made, unbrowse_learn::judge::requests_made() - model_before));
+    // The sighting reads the answer whole, as the site sent it, as a later call for another value is read
+    // (`learn::confirm::by_its_call`), never the reply's view of it.
+    crate::learn::sighted::called(&route, &values, whole_answer.as_ref().or(data.as_ref()), ok, ms, made.reached as u8);
     if let Some(v) = variant.as_deref().filter(|_| !ok) {
         crate::report::note_failure(&route.id, v);
         if rewalked {
@@ -578,7 +606,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
     }
     let variant = variant.filter(|_| !ok);
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, browser: browser_used, fell_back, learned_again: None })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, browser: browser_used, fell_back, learned_again: None, records })
 }
 
 /// What the owner is asked before a route that came from another node runs: a write of it sends a value an earlier step
@@ -949,6 +977,7 @@ mod found_nothing_tests {
     /// records: the route stands, and the frame is what the site says when it finds nothing.
     #[test]
     fn an_answer_without_its_list_for_another_value_is_a_search_that_found_nothing() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
             "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "url": "https://papers.example/find?q={q}",
             "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "default": "antenna", "secret": false}]
@@ -971,6 +1000,36 @@ mod found_nothing_tests {
         // A route that writes is never asked again to find out.
         route.write = true;
         assert!(!found_nothing(&route, &said("zqxv"), &mut never));
+    }
+
+    /// Held (`own_asks::Ask::Recheck`), a call asks the site nothing of its own to tell "nothing found" from a route
+    /// gone: a "not found" for the caller's value is the call's answer as the site said it, and an answer without its
+    /// list fails as it came, with the route's own value never asked again. Each says so on the node's log.
+    #[test]
+    fn a_held_recheck_asks_the_site_nothing() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "url": "https://papers.example/find?q={q}",
+            "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "default": "antenna", "secret": false}]
+        }], "provisional": false}))
+        .unwrap();
+        let mut route = store::Route::from_graph("r".into(), "search papers".into(), "https://papers.example/find?q=antenna".into(), graph).unwrap();
+        route.write = false;
+        route.fields = vec!["records[].title".to_string()];
+        let said = |q: &str| HashMap::from([("q".to_string(), q.to_string())]);
+        let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked the route's own value") };
+        let failed = |status: u16| unbrowse_learn::ReplayError::Failed { step: 1, url: "https://papers.example/find?q=zqxv".into(), status, body: String::new() };
+        let (stands, held) = own_asks::holding(own_asks::Ask::Recheck, || the_failure_stands(&route, &failed(404), &mut never));
+        assert!(stands, "the site's not found is the call's answer, and the call is not made again");
+        assert_eq!(held, vec!["   [own-ask] held: recheck at run::still_answers_its_own".to_string()]);
+        let (nothing, held) = own_asks::holding(own_asks::Ask::Recheck, || found_nothing(&route, &said("zqxv"), &mut never));
+        assert!(!nothing, "an answer without its list fails as it came");
+        assert_eq!(held, vec!["   [own-ask] held: recheck at run::found_nothing".to_string()]);
+        // Only a not found is the site's word to stand on: anything else is not this family's, and nothing is said.
+        let (stands, held) = own_asks::holding(own_asks::Ask::Recheck, || the_failure_stands(&route, &failed(403), &mut never));
+        assert!(!stands && held.is_empty());
+        // Not held, the route's own value is asked, as before.
+        let mut lists = |_: &unbrowse_learn::Graph, v: &HashMap<String, String>| (v["q"] == "antenna").then(|| serde_json::json!({"records": [{"title": "An antenna"}]}));
+        assert!(the_failure_stands(&route, &failed(404), &mut lists));
     }
 }
 
@@ -1131,6 +1190,65 @@ fn fragment(url: &str) -> String {
         .max_by_key(|s| s.len())
         .unwrap_or_default()
         .to_string()
+}
+
+/// Whether `answer`, a call of `route` answered whole, holds records where a confirming browse saw the route's
+/// records (`Heard::records_at`), and how many: the one reading of it, made on the answer as the site sent it, before a
+/// reply chooses its fields (a feed's text without its type, a page's state projected to its names) or cuts it to
+/// `REPLY_BUDGET`. Read on the reply instead, a right answer whose view no longer holds the place reads as none, and a
+/// confirmed route is browsed for every value. None where the route has no place seen; `Some(None)` where the answer
+/// lacks it (`learn::confirm::lacks_its_records`).
+pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Value) -> Option<Option<usize>> {
+    let place = route.heard.records_at.as_deref()?;
+    Some((!crate::learn::confirm::lacks_its_records(route, answer)).then(|| crate::learn::confirm::count_at(answer, place).unwrap_or_default()))
+}
+
+/// An answer the browser got for `route`'s ask with `values` (a confirming browse's, `learn::confirm`), as a call of
+/// the route hands its answer back: the fields shown are the route's, else the ones its answer's own shape names for
+/// what was asked (`fields::defaults_on`), and an answer over `REPLY_BUDGET` is cut, saying so. Nothing is asked of
+/// the site; what the ask cost is written by `served_by_the_browser`.
+pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], v: serde_json::Value) -> serde_json::Value {
+    let all = unbrowse_learn::fields::paths(&v);
+    let held = !route.fields.is_empty() && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len() && !unbrowse_learn::fields::misses_the_records(&route.fields, &all);
+    let defaults = if held {
+        route.fields.clone()
+    } else {
+        let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
+        let d = unbrowse_learn::fields::defaults_on(&all, &route.what, &asked, &route.root);
+        unbrowse_learn::fields::page_defaults(&v, d, &asked)
+    };
+    let (v, shown) = unbrowse_learn::fields::shown(&v, &defaults, asked_for);
+    let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
+    let (v, cut) = fit_reply(v, REPLY_BUDGET);
+    let truncated = cut.map(|(kept_bytes, total_bytes, cuts, all)| {
+        let whole = keep_whole(&route.id, &all);
+        let note = format!(
+            "The answer is {} KB, over the {} KB a reply carries: each list and text in cuts keeps only its first kept items or characters.{}",
+            total_bytes / 1024,
+            REPLY_BUDGET / 1024,
+            whole.as_ref().map(|p| format!(" The whole answer is in {p} on the node's machine.")).unwrap_or_default()
+        );
+        Truncated { kept_bytes, total_bytes, cuts, whole, note }
+    });
+    serde_json::json!({ "ok": true, "data": v, "error": null, "truncated": truncated, "fields": shown, "answered_by": "the browser's walk for this value" })
+}
+
+/// Writes what an ask of `route` the browser served (a confirming browse, `learn::confirm`) cost, as a call's cost is
+/// written: a line of `made.jsonl` at the browser's rung, and the route's last call (`stats.last_at`, `last_ms`,
+/// `last_error`). It counts no call and no pass of the route: the browser answered, not the route, and a pass would
+/// lift a route nothing confirmed out of provisional (`RouteStats::sighted`). `ms` is the ask's time to its reply.
+pub(crate) fn served_by_the_browser(route: &store::Route, ok: bool, ms: u64, error: Option<String>) {
+    let mut made = unbrowse_learn::Made::default();
+    made.reach(unbrowse_learn::Rung::Browser);
+    if ok {
+        made.answered(vec![unbrowse_learn::Rung::Browser]);
+    }
+    log_made(&CallMade::of(route, ok, ms, &made, 0));
+    let _ = store::update_route(&route.id, |now| {
+        now.stats.last_ms = Some(ms);
+        now.stats.last_at = Some(store::now());
+        now.stats.last_error = error;
+    });
 }
 
 /// An answer as a reply carries it: whole when it fits `budget`, else cut down to about it, with what was cut. The
@@ -1519,7 +1637,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new(), learned_again: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new(), learned_again: None, records: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
@@ -1862,6 +1980,28 @@ mod tests {
         let (v, cut) = fit_reply(serde_json::json!({ "title": "post", "text": "y".repeat(300_000) }), REPLY_BUDGET);
         let (_, _, cuts, _) = cut.expect("cut");
         assert_eq!((v["title"].as_str(), cuts[0].at.as_str(), cuts[0].unit, cuts[0].total), (Some("post"), "/text", "chars", 300_000));
+    }
+
+    /// An ask the browser served for a route (a confirming browse) is a line of `made.jsonl` at the browser's rung,
+    /// and the route's last call, as a call is; it counts no call or pass of the route, which stays provisional.
+    #[test]
+    fn an_ask_the_browser_served_is_written_as_a_call_is() {
+        let home = store::scratch_home("run-browser-served");
+        let mut r = route();
+        r.provisional = true;
+        store::save_route(&r).unwrap();
+        served_by_the_browser(&r, true, 1234, None);
+        let lines = made_log_in(&home);
+        assert_eq!(lines.len(), 1, "one line for the ask");
+        assert_eq!((lines[0].route.as_str(), lines[0].ok, lines[0].ms, lines[0].browser), ("r1", true, 1234, true));
+        assert_eq!((lines[0].rung, lines[0].steps.clone()), (unbrowse_learn::Rung::Browser, vec![unbrowse_learn::Rung::Browser]));
+        let now = store::load_route("r1").unwrap();
+        assert_eq!((now.stats.last_ms, now.stats.calls, now.stats.passed), (Some(1234), 0, 0));
+        assert!(now.stats.last_at.is_some() && now.provisional);
+        served_by_the_browser(&r, false, 99, Some("the browser's walk for this value learned nothing".into()));
+        assert_eq!(made_log_in(&home).len(), 2);
+        assert!(made_log_in(&home)[1].steps.is_empty() && !made_log_in(&home)[1].ok);
+        assert!(store::load_route("r1").unwrap().stats.last_error.is_some());
     }
 
     #[test]

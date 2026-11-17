@@ -1802,6 +1802,77 @@ pub fn available() -> bool {
     runtime().is_some_and(|p| confined(&p).is_some())
 }
 
+/// Why this machine runs no page's code, where it runs none, as the confinement probe found it ([`confined`]): no
+/// runtime at all; a runtime that lacks what its own layer needs (a permission model, a realm of its own, modules, or
+/// any answer when started under them); or a layer that did not hold, named as the probe named it. What a learn's note
+/// and a call's fallback say, so neither tells an owner with a runtime that it has none, nor names a version the probe
+/// never checked. It reads the probe's refusal; what runs is decided by [`confined`] alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unheld {
+    NoRuntime,
+    /// The runtime lacks what its own layer needs: what the probe found missing.
+    Lacks(String),
+    /// A layer the node relies on did not hold here: which, and how, as the probe said ([`layers_hold`]).
+    NotConfined(String),
+}
+
+impl Unheld {
+    /// The reason, as a node says it to an agent and in its log.
+    pub fn said(&self) -> String {
+        match self {
+            Unheld::NoRuntime => "this machine has no JavaScript runtime to run the page's code in".to_string(),
+            Unheld::Lacks(what) => format!("this machine's JavaScript runtime can't be held to the page's code: it {what}"),
+            Unheld::NotConfined(why) => format!("this machine can't hold the page's code: {why}"),
+        }
+    }
+}
+
+/// Why no page's code is run here ([`Unheld`]), or None where it can be ([`available`]).
+pub fn unheld() -> Option<Unheld> {
+    unheld_for(runtime().as_deref())
+}
+
+fn unheld_for(runtime: Option<&str>) -> Option<Unheld> {
+    let Some(runtime) = runtime.filter(|r| resolve(r).is_some()) else { return Some(Unheld::NoRuntime) };
+    if confined(runtime).is_some() {
+        return None;
+    }
+    let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|r| r.get(runtime).cloned());
+    Some(refused.unwrap_or_else(|| Unheld::NotConfined("its confinement could not be shown".to_string())))
+}
+
+/// What the probe of each runtime refused it for, by the name it was probed under: read by [`unheld`], never by
+/// [`confined`].
+static REFUSED: std::sync::Mutex<Option<HashMap<String, Unheld>>> = std::sync::Mutex::new(None);
+
+/// The reason a probe's refusal ([`layers_hold`]) stands for, or None where every layer held. A runtime that answered
+/// under no layer it was started with, or whose answer lacks the permission model, a realm or modules, lacks what its
+/// own layer needs; anything else is a layer that did not hold, said as the probe said it.
+fn refusal_of(p: &Probed, held: &Result<(), String>) -> Option<Unheld> {
+    let why = held.as_ref().err()?;
+    let is = |v: &serde_json::Value, k: &str, want: &str| v.get(k).and_then(|x| x.as_str()) == Some(want);
+    let Some(all) = p.all.as_ref() else {
+        // Started under its own permission model alone it answered: what stopped it was the other layer.
+        if p.runtime_alone.is_some() {
+            return Some(Unheld::NotConfined(why.clone()));
+        }
+        return Some(Unheld::Lacks("gave no answer when started under its own permission model's flags".to_string()));
+    };
+    let lacks = if all.get("perm").and_then(|x| x.as_bool()) != Some(true) {
+        Some("has no permission model (process.permission)")
+    } else if !is(all, "realm", "symbol") {
+        Some("has no realm of its own (vm.constants.DONT_CONTEXTIFY)")
+    } else if !is(all, "modules", "function") {
+        Some("has no modules for a realm (vm.SourceTextModule)")
+    } else {
+        None
+    };
+    Some(match lacks {
+        Some(what) => Unheld::Lacks(format!("{what}; a newer Node has it")),
+        None => Unheld::NotConfined(why.clone()),
+    })
+}
+
 // ---- the confined runtime ----
 //
 // The page's code and a generated program are adversarial input, and so is everything they say back. They run in a
@@ -2179,6 +2250,9 @@ fn probe(program: &str) -> Option<Confined> {
     p.heard = heard;
     p.mach = Some(mach_probe(&c));
     let held = layers_hold(&p);
+    if let Some(why) = refusal_of(&p, &held) {
+        REFUSED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(program.to_string(), why);
+    }
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() || held.is_err() {
         eprintln!("   [sign] confinement probe of {}: all {:?}; os alone {:?}; runtime alone {:?}; mach {:?} -> {}", c.node.display(), p.all, p.os_alone, p.runtime_alone, p.mach, match &held {
             Ok(()) => "every layer held".to_string(),
@@ -4321,6 +4395,56 @@ mod tests {
         assert!(run.is_none(), "a run that said more than it may has no answer");
         assert!(answered < 16, "the node stopped reading at the budget: {answered} requests taken");
         assert!(began.elapsed() < std::time::Duration::from_secs(40), "cut at its budget, not its time: {:?}", began.elapsed());
+    }
+
+    /// A runtime that is there but can't be held is told apart from none, and is said as the probe found it: what the
+    /// runtime lacks, or the layer that did not hold, never a version nothing checked. A name that leads nowhere is no
+    /// runtime.
+    #[test]
+    fn a_runtime_that_cannot_be_held_is_not_said_to_be_none() {
+        assert_eq!(unheld_for(None), Some(Unheld::NoRuntime));
+        assert_eq!(unheld_for(Some("/nonexistent/unbrowse-no-such-runtime")), Some(Unheld::NoRuntime));
+        // A program that is there and answers no probe, under any layer, as a runtime that won't start under its own
+        // permission model's flags.
+        let refused = unheld_for(Some("/usr/bin/false")).expect("a program that answers no probe is not held");
+        assert_eq!(refused, Unheld::Lacks("gave no answer when started under its own permission model's flags".into()));
+        assert!(!refused.said().contains("no JavaScript runtime") && !refused.said().contains("Node 25"), "{}", refused.said());
+        assert!(Unheld::NoRuntime.said().contains("no JavaScript runtime"));
+    }
+
+    /// Each refusal the probe makes is read as what it found: the runtime's own lack by the capability missing, any
+    /// other layer by the probe's own words, and a probe that held everywhere as no refusal at all.
+    #[test]
+    fn a_refusal_is_read_as_what_the_probe_found() {
+        let read = |p: &Probed| refusal_of(p, &layers_hold(p));
+        assert_eq!(read(&held_everywhere()), None);
+        for (k, v, missing) in [("perm", serde_json::json!(false), "permission model"), ("realm", serde_json::json!("undefined"), "realm"), ("modules", serde_json::json!("undefined"), "modules")] {
+            let mut p = held_everywhere();
+            p.all.as_mut().unwrap()[k] = v;
+            match read(&p) {
+                Some(Unheld::Lacks(what)) => assert!(what.contains(missing) && what.contains("a newer Node has it"), "{what}"),
+                other => panic!("{k}: {other:?}"),
+            }
+        }
+        let mut p = held_everywhere();
+        p.all = None;
+        p.runtime_alone = None;
+        assert!(matches!(read(&p), Some(Unheld::Lacks(_))), "no answer under any layer");
+        let mut p = held_everywhere();
+        p.all = None;
+        assert!(matches!(read(&p), Some(Unheld::NotConfined(_))), "it answered under its own layer alone");
+        let mut p = held_everywhere();
+        p.os_alone = None;
+        match read(&p) {
+            Some(Unheld::NotConfined(why)) => assert!(why.contains("no operating-system layer"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let mut p = held_everywhere();
+        p.os_alone.as_mut().unwrap()["exec"] = "allowed".into();
+        match read(&p) {
+            Some(Unheld::NotConfined(why)) => assert!(why.contains("`exec`") && why.contains("operating system"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A page's fetch is held to its run's deadline: the node hands the deadline to the fetch with every request, a

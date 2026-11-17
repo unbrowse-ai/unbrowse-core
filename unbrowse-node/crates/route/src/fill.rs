@@ -99,7 +99,7 @@ pub fn start<'s>(step: &'s Step, world: &mut dyn World) -> Result<Draft<'s>, Stu
             match way.expr.eval(&mut Cx { world: &mut *world, host: host.as_deref(), sent: None }) {
                 Ok(Outcome::Is(value)) => {
                     values.push((hole.at.clone(), value));
-                    made.push((hole.at.clone(), way.rung));
+                    made.push((hole.at.clone(), way.rung.max(way.expr.least_rung())));
                 }
                 Ok(Outcome::Unset) => unset.push(&hole.at),
                 Ok(Outcome::Absent) => {}
@@ -170,7 +170,7 @@ impl Draft<'_> {
                             // A value made over the request and sent in its body would change what it was made over.
                             _ => return Err((Stuck { at: Some(hole.at.clone()), why: Why::Needs(5) }, built)),
                         }
-                        built.made.push((hole.at.clone(), way.rung));
+                        built.made.push((hole.at.clone(), way.rung.max(way.expr.least_rung())));
                     }
                     Ok(_) => {}
                     Err(why) => {
@@ -325,6 +325,19 @@ fn body(step: &Step, values: &[(Place, String)], unset: &[&Place]) -> Result<Opt
                 return Err(Stuck { at: Some(Place::Json(pointer)), why: Why::Gap });
             }
             Ok(Some(body.to_string()))
+        }
+        Some(Form::Wire { codec, template }) => {
+            let mut tree = template.clone();
+            for (place, v) in values {
+                if let Place::Json(p) = place {
+                    if let Some(leaf) = tree.pointer_mut(p) {
+                        *leaf = Value::String(v.clone());
+                    }
+                }
+            }
+            // Bytes that are no text are carried marked (`wire::carried`), and each transport sends the bytes.
+            let bytes = crate::wire::close(*codec, &tree).ok_or(Stuck { at: None, why: Why::Body })?;
+            Ok(Some(crate::wire::carried(&bytes)))
         }
         Some(Form::Multipart { boundary, parts }) => {
             let mut out = String::new();
