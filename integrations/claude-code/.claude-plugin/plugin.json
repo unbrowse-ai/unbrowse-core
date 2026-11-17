@@ -2,8 +2,8 @@
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "unbrowse",
   "displayName": "Unbrowse",
-  "version": "0.1.0",
-  "description": "Use websites through the Unbrowse node on this machine: say what you want and get the site's own JSON back, with no browser once a route is learned.",
+  "version": "0.2.0",
+  "description": "Use websites through the Unbrowse node on this machine: say what you want and get the site's own JSON back, with no browser once a route is learned. WebFetch is answered from the node's routes when it has one, and each node answer shows a receipt.",
   "author": {
     "name": "Unbrowse",
     "url": "https://unbrowse.ai"
@@ -32,6 +32,17 @@
       "title": "Node address",
       "description": "Where the Unbrowse node listens.",
       "default": "http://127.0.0.1:7788"
+    },
+    "web_fetch": {
+      "type": "string",
+      "title": "WebFetch",
+      "description": "routes (the default): when Claude fetches a page, the node answers first from a route it already has, with no browser and nothing paid, and Claude reads the site's own JSON; when it has none, WebFetch runs as usual. off: WebFetch always runs as usual.",
+      "options": [
+        "routes",
+        "off"
+      ],
+      "default": "routes"
     }
-  }
+  },
+  "types": "./types/index.d.ts"
 }
