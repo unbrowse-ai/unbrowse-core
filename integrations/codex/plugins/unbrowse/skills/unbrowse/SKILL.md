@@ -42,6 +42,14 @@ Codex's default sandbox gives shell commands no network, and the tools are calle
      called it. Every later `unbrowse_do` with the same goal skips the browser.
    - `browse`: loading the page isn't enough; it needs clicks or typing. The page is open in the node's browser and
      `page` is a snapshot of it. Go to step 2.
+   - `working` (`outcome: still_working`): the node is still learning or waiting for the site's browser, and the work
+     goes on. Call `unbrowse_do` again with only the reply's `ask` to collect the answer (`wait_ms` sets how long it
+     waits: 45 s unsaid, at most 300 s).
+
+   Every reply may carry an `outcome` (how it went: `answered`, `needs_hands`, `challenge`, `no_route`,
+   `browser_declined`, …) and a `next`, the exact call to make next (`{tool, args}`): make it. `browser: "never"` keeps
+   a call off the node's browser; if the goal needs it, the reply is `browser_declined` and `next` is the same call
+   with `browser` back at auto.
 2. **Drive the page when it needs hands.** `unbrowse_browse` (`click`, `fill`, `press`, `snapshot -i`), never another
    browser. The node learns from every step: the call your steps send becomes a route, named in the reply's
    `learned`. From then on, `unbrowse_do` with the same goal calls it. Your MCP session has its own tab in each
@@ -197,6 +205,9 @@ unbrowse_browse  do: ["open", "https://www.linkedin.com/messaging/"]
 unbrowse_browse  do: ["ask_owner", "sign in to LinkedIn so I can read your messages"]
 unbrowse_browse  do: ["ask_owner", "pass the check", "--timeout", "900"]   # wait longer (up to 1800 s)
 ```
+
+`unbrowse_whoami`'s `owner` says whether an ask can reach them: `watching` (a window is open), `can_open` (the node
+opens one) or `off` (kept off this node: an ask is refused at once, so tell the user what you need instead).
 
 The page shows in the Unbrowse app (Browser), where the owner clicks and types on a live picture of it. The call
 waits until they give it back, 5 minutes by default, and the reply's `owner` says how it went:

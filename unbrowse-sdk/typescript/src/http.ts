@@ -67,6 +67,10 @@ export class BrowserMissingError extends UnprocessableEntityError {
   get fetches(): boolean {
     return (this.body as { fetch?: unknown } | undefined)?.fetch === true;
   }
+  /** The call said `browser: "never"`: the browser was declined, not missing. Nothing to install; leave `browser` unset to allow it. */
+  get declined(): boolean {
+    return (this.body as { declined?: unknown } | undefined)?.declined === true;
+  }
 }
 /** 503: the node is paused by its owner, or waiting for Keychain access. */
 export class NodeUnavailableError extends UnbrowseError {}

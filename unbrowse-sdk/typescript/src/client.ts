@@ -3,7 +3,7 @@ import { CALL_WAIT_MS, primitiveRequest, type AgentPrimitives, type PrimitiveArg
 import type * as W from "./generated.js";
 import { DEFAULT_NODE, errorFor, env, keepOutOfLogs, proveNode, send, trimBase, type Line } from "./http.js";
 import type { StartOptions } from "./start.js";
-import type { LinkPreview, BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
+import type { LinkPreview, BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, Outcomed, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 
@@ -141,6 +141,16 @@ function browseCommand(next: unknown): string[] | null {
   const command = Array.isArray(next) ? next : call?.tool === "unbrowse_browse" ? call.args?.do : null;
   const words = Array.isArray(command) ? command.filter((x: unknown): x is string => typeof x === "string") : [];
   return words.length ? words : null;
+}
+
+/** What a reply says of how it went: its outcome, what it was read from, and the call to make next when it is one. */
+function outcomed(r: { outcome?: W.Outcome; outcome_from?: string; next?: unknown }): Outcomed {
+  const next = r.next as { tool?: unknown; args?: unknown } | null | undefined;
+  return {
+    ...(r.outcome && { outcome: r.outcome }),
+    ...(r.outcome_from && { outcomeFrom: r.outcome_from }),
+    ...(next && typeof next === "object" && !Array.isArray(next) && typeof next.tool === "string" && { nextCall: next as W.Next }),
+  };
 }
 
 function toLearned(r: W.LearnedRoute): LearnedRoute {
@@ -390,17 +400,18 @@ export class UnbrowseNode {
     while (opts.waitMs === undefined && r.how === "working" && r.ask && Date.now() < until) {
       r = await this.primitive("unbrowse_do", { ask: r.ask, session: this.session }, opts.signal);
     }
-    if (r.how === "working") return { how: "working", ask: r.ask ?? "", phase: r.phase ?? "" };
+    const o = outcomed(r);
+    if (r.how === "working") return { how: "working", ask: r.ask ?? "", phase: r.phase ?? "", ...o };
     // One url asked is never answered as several pages.
     if (r.how === "pages") throw errorFor("the node answered several pages to one", 0, "unsupported");
     const routeFailed = toFailure(r.route_failed);
-    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
+    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused), ...o };
     if (r.how === "network") {
       const e = r.entry;
       const entry = { id: String(e?.id ?? ""), contributor: e?.contributor ?? "", fee: Number(e?.fee ?? 0), listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" }, ...(e?.reputation && { reputation: toReputation(e.reputation) }) };
-      return { how: "network", entry, result: toCall<T>(r.result), routeFailed, ...(r.explored === true && { explored: true }) };
+      return { how: "network", entry, result: toCall<T>(r.result), routeFailed, ...(r.explored === true && { explored: true }), ...o };
     }
-    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
+    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused), ...o };
   }
 
   /**
@@ -581,6 +592,7 @@ export class UnbrowseNode {
       url: str(r.url),
       needsOwner: r.needs_owner === true,
       next: browseCommand(r.next),
+      ...outcomed(r),
     };
   }
 

@@ -122,7 +122,10 @@ pub const BrowseReply = struct {
     url: []const u8 = "",
     waited_s: f64 = 0,
     needs_owner: bool = false,
-    next: []const []const u8 = &.{},
+    outcome: Outcome = "",
+    outcome_from: []const u8 = "",
+    next: ?Next = null,
+    ask: []const u8 = "",
 };
 
 pub const BrowserFound = struct {
@@ -177,6 +180,10 @@ pub const CallResult = struct {
     records: ?f64 = null,
     bounties: ?BountyAsks = null,
     browser: bool = false,
+    outcome: Outcome = "",
+    outcome_from: []const u8 = "",
+    next: ?Next = null,
+    ask: []const u8 = "",
     network: ?Network = null,
 };
 
@@ -230,6 +237,10 @@ pub const ChallengeReply = struct {
     mime: []const u8 = "",
     said: []const []const u8 = &.{},
     note: []const u8 = "",
+    outcome: Outcome = "",
+    outcome_from: []const u8 = "",
+    next: ?Next = null,
+    ask: []const u8 = "",
 };
 
 pub const CoinDone = struct {
@@ -328,6 +339,7 @@ pub const Fields = struct {
     more_total: f64 = 0,
     whole: bool = false,
     add: []const u8 = "",
+    copies: []const []const u8 = &.{},
 };
 
 pub const FirstBuy = struct {
@@ -632,6 +644,12 @@ pub const NewAgent = struct {
     token: []const u8 = "",
 };
 
+pub const Next = struct {
+    pub const Tool = enum { unbrowse_do, unbrowse_call, unbrowse_browse, unbrowse_challenge, unbrowse_search };
+    tool: []const u8 = "",
+    args: std.json.Value = .null,
+};
+
 pub const NodeInfo = struct {
     name: []const u8 = "",
     version: []const u8 = "",
@@ -639,6 +657,9 @@ pub const NodeInfo = struct {
     dev: bool = false,
     terms_version: []const u8 = "",
 };
+
+pub const Outcome = []const u8;
+pub const OutcomeValue = enum { answered, answered_empty, answered_cut, still_working, needs_hands, needs_person, challenge, refused, gone, not_allowed, no_route, call_failed, browser_declined, browser_missing, owner_unavailable, budget_spent, paused, bad_request, stopped };
 
 pub const OwnerCallResult = struct {
     ok: bool = false,
@@ -671,8 +692,11 @@ pub const OwnerNodes = struct {
     keys: []const Keys = &.{},
 };
 
+pub const OwnerReach = []const u8;
+pub const OwnerReachValue = enum { watching, can_open, off };
+
 pub const PageAnswer = struct {
-    pub const How = enum { called, learned, network, browse, @"error" };
+    pub const How = enum { called, learned, network, browse, @"error", working };
     url: []const u8 = "",
     how: []const u8 = "",
     ms: f64 = 0,
@@ -683,8 +707,11 @@ pub const PageAnswer = struct {
     truncated: ?Truncated = null,
     fields: []const AnswerField = &.{},
     why: []const u8 = "",
-    next: []const u8 = "",
+    outcome: Outcome = "",
+    outcome_from: []const u8 = "",
+    next: ?Next = null,
     route_failed: RouteFailure = .null,
+    ask: []const u8 = "",
 };
 
 pub const Passkey = struct {
@@ -929,6 +956,8 @@ pub const Truncated = struct {
     total_bytes: f64 = 0,
     cuts: []const Cut = &.{},
     whole: ?[]const u8 = null,
+    left_out: []const []const u8 = &.{},
+    next_page: ?std.json.ArrayHashMap([]const u8) = null,
     note: []const u8 = "",
 };
 
@@ -1031,6 +1060,7 @@ pub const Whoami = struct {
     node: []const u8 = "",
     browser: BrowserState = "",
     browser_fetch: bool = false,
+    owner: OwnerReach = "",
 };
 
 pub const WrongPage = struct {
