@@ -53,22 +53,6 @@ pub const AnswerField = struct {
     example: []const u8 = "",
 };
 
-pub const Backed = struct {
-    route: []const u8 = "",
-    entries: []const []const u8 = &.{},
-    staked: f64 = 0,
-    counts: bool = false,
-    lapse: f64 = 0,
-    cooling: f64 = 0,
-    by_use: bool = false,
-};
-
-pub const Backing = struct {
-    budget: f64 = 0,
-    risk: []const u8 = "",
-    routes: []const Backed = &.{},
-};
-
 pub const BoardRow = struct {
     contributor: []const u8 = "",
     entries: f64 = 0,
@@ -79,10 +63,8 @@ pub const BoardRow = struct {
 
 pub const BountyAnswer = struct {
     pub const Answered = struct {
-        route_id: []const u8 = "",
-        intent_id: ?[]const u8 = null,
-        bounty: ?f64 = null,
-        report: ?f64 = null,
+        bounty: f64 = 0,
+        entry: []const u8 = "",
         does: bool = false,
     };
     answered: Answered = .{},
@@ -90,28 +72,14 @@ pub const BountyAnswer = struct {
 };
 
 pub const BountyAsks = struct {
-    pub const Judge = struct {
-        route_id: []const u8 = "",
-        intent_id: []const u8 = "",
-        intent: []const u8 = "",
-        open_unb: f64 = 0,
-    };
-    pub const Release = struct {
+    pub const Confirm = struct {
         bounty: f64 = 0,
-        report: f64 = 0,
-        intent: []const u8 = "",
-    };
-    pub const Owed = struct {
-        bounty: f64 = 0,
-        report: f64 = 0,
-        intent: []const u8 = "",
         entry: []const u8 = "",
-        answer_by: f64 = 0,
-        epochs_left: f64 = 0,
+        site: []const u8 = "",
+        amount_unb: f64 = 0,
+        limit_unb: ?f64 = null,
     };
-    judge: []const Judge = &.{},
-    release: []const Release = &.{},
-    owed: []const Owed = &.{},
+    confirm: []const Confirm = &.{},
     next: []const u8 = "",
 };
 
@@ -120,46 +88,27 @@ pub const BountyAuto = struct {
 };
 
 pub const BountyDone = struct {
-    pub const Did = enum { posted, reported, named, declined, withdraw_requested, withdrawn };
+    tx: []const u8 = "",
     id: f64 = 0,
-    did: []const u8 = "",
-    txs: []const []const u8 = &.{},
-    note: []const u8 = "",
-};
-
-pub const BountyReport = struct {
-    pub const Status = enum { live, declined, void, answered, released };
-    id: f64 = 0,
-    entry: []const u8 = "",
-    builder: []const u8 = "",
-    at: f64 = 0,
-    respond_by: f64 = 0,
-    status: []const u8 = "",
-    late: bool = false,
 };
 
 pub const BountyView = struct {
-    pub const State = enum { none, open, released, withdrawn, burned };
-    pub const Withdraw = enum { none, waiting, blocked, ready, closed };
+    pub const State = enum { open, @"to settle", confirmed, settled };
     id: f64 = 0,
-    intent: []const u8 = "",
-    intent_id: []const u8 = "",
     poster: []const u8 = "",
     mine: bool = false,
-    state: []const u8 = "",
+    site: []const u8 = "",
+    site_name: []const u8 = "",
     amount: f64 = 0,
-    open_on_intent: f64 = 0,
-    since: f64 = 0,
-    epoch: f64 = 0,
-    withdraw: []const u8 = "",
-    exit_at: f64 = 0,
-    unanswered: f64 = 0,
-    silence_deadline: ?f64 = null,
-    burnable: bool = false,
-    reports: []const BountyReport = &.{},
-    entry: ?[]const u8 = null,
-    route: ?[]const u8 = null,
-    builder: ?[]const u8 = null,
+    limit_price: f64 = 0,
+    posted_at: f64 = 0,
+    deadline: f64 = 0,
+    confirmed: bool = false,
+    settled: bool = false,
+    reserved: f64 = 0,
+    use_usdc: f64 = 0,
+    refundable: f64 = 0,
+    state: []const u8 = "",
 };
 
 pub const BrowseReply = struct {
@@ -222,35 +171,13 @@ pub const CallResult = struct {
     also_sends: []const RouteStep = &.{},
     notes: []const []const u8 = &.{},
     more: std.json.ArrayHashMap([]const u8) = .{},
+    /// How many records the answer holds where a confirming browse saw this route's records, read on the answer whole
+    /// before the reply chose its fields or cut it: 0 is the site finding nothing, null an answer without that place.
+    /// Absent where no place was seen.
+    records: ?f64 = null,
     bounties: ?BountyAsks = null,
     browser: bool = false,
     network: ?Network = null,
-};
-
-pub const Candidate = struct {
-    route: []const u8 = "",
-    entries: []const CandidateEntry = &.{},
-    counted: f64 = 0,
-    inflow: f64 = 0,
-    net_per_unb: f64 = 0,
-    check_price: f64 = 0,
-    staked: f64 = 0,
-    picked: bool = false,
-};
-
-pub const CandidateEntry = struct {
-    entry: []const u8 = "",
-    contributor: []const u8 = "",
-    fee: f64 = 0,
-};
-
-pub const Candidates = struct {
-    budget: f64 = 0,
-    stake: f64 = 0,
-    check_budget: f64 = 0,
-    check_spent: f64 = 0,
-    risk: []const u8 = "",
-    routes: []const Candidate = &.{},
 };
 
 pub const Card = struct {
@@ -287,6 +214,8 @@ pub const ChainStatus = struct {
     deployment: ?Deployment = null,
     settlement_missing: bool = false,
     payments: []const u8 = "",
+    second_rpc: []const u8 = "",
+    held_back: ?[]const u8 = null,
 };
 
 pub const ChallengeReply = struct {
@@ -297,16 +226,33 @@ pub const ChallengeReply = struct {
     asks: bool = false,
     w: f64 = 0,
     h: f64 = 0,
-    image: []const u8 = "",
+    image: ?[]const u8 = null,
     mime: []const u8 = "",
     said: []const []const u8 = &.{},
+    note: []const u8 = "",
 };
 
-pub const Checked = struct {
-    route: []const u8 = "",
+pub const CoinDone = struct {
+    tx: []const u8 = "",
+    coin: []const u8 = "",
     entry: []const u8 = "",
-    claim: ?[]const u8 = null,
-    stake: RouteStake = .{},
+    amount: ?f64 = null,
+};
+
+pub const CoinLot = struct {
+    delay: f64 = 0,
+    earning: f64 = 0,
+    pending: f64 = 0,
+    unstaking: f64 = 0,
+    ready_at: f64 = 0,
+};
+
+pub const Coins = struct {
+    route_coins: []const u8 = "",
+    route_coin_implementation: []const u8 = "",
+    coin_stakes: []const u8 = "",
+    coin_fetch: []const u8 = "",
+    coin_bounties: []const u8 = "",
 };
 
 pub const Cut = struct {
@@ -326,7 +272,7 @@ pub const Deployment = struct {
     dnssec: []const u8 = "",
     domains: []const u8 = "",
     escrow_wait: f64 = 0,
-    bounties: ?[]const u8 = null,
+    coins: Coins = .{},
     chain_id: f64 = 0,
     block: f64 = 0,
     code: []const u8 = "",
@@ -334,66 +280,25 @@ pub const Deployment = struct {
 
 pub const DoResult = std.json.Value;
 
-pub const DomainProof = struct {
-    domain: []const u8 = "",
-    wallet: []const u8 = "",
-    url: []const u8 = "",
-    file: []const u8 = "",
-    served: ?[]const u8 = null,
-    @"unreachable": ?[]const u8 = null,
-    deposit_usdc: f64 = 0,
-    request: ?f64 = null,
-    tx: ?[]const u8 = null,
-    next: []const u8 = "",
-};
-
-pub const DomainRound = struct {
-    pub const State = enum { waiting, drawn, done, none };
-    id: f64 = 0,
-    recheck: bool = false,
-    state: []const u8 = "",
-    witnesses: []const []const u8 = &.{},
-    committed: f64 = 0,
-    revealed: f64 = 0,
-    named: f64 = 0,
-    commit_end: f64 = 0,
-    reveal_end: f64 = 0,
-};
-
 pub const DomainStatus = struct {
-    pub const ProvenBy = enum { dnssec, http, none };
     domain: []const u8 = "",
     wallet: ?[]const u8 = null,
-    proven_by: []const u8 = "",
     release_at: ?f64 = null,
     escrow_usdc: f64 = 0,
-    backlog_usdc: f64 = 0,
-    checking: bool = false,
-    seasoned: bool = false,
-    round: ?DomainRound = null,
-};
-
-pub const Earning = struct {
-    budget_unb: f64 = 0,
-    risk: []const u8 = "",
+    note: ?[]const u8 = null,
 };
 
 pub const Earnings = struct {
-    routes: EarningsLine = .{},
-    serving: EarningsLine = .{},
-    verifying: EarningsLine = .{},
-    vesting: f64 = 0,
-    withdrawable: f64 = 0,
+    staking: EarningsLine = .{},
+    contributor: EarningsLine = .{},
+    routes_paid: f64 = 0,
+    to_claim: f64 = 0,
 };
 
 pub const EarningsLine = struct {
     earned: f64 = 0,
-    vesting: f64 = 0,
-    withdrawable: f64 = 0,
-    withdrawn: f64 = 0,
-    to_bond: f64 = 0,
-    uncollected: f64 = 0,
-    held: f64 = 0,
+    claimed: f64 = 0,
+    to_claim: f64 = 0,
 };
 
 pub const EntryStanding = struct {
@@ -425,9 +330,17 @@ pub const Fields = struct {
     add: []const u8 = "",
 };
 
-pub const FraudCommitted = struct {
-    tx: []const u8 = "",
-    pair: []const u8 = "",
+pub const FirstBuy = struct {
+    entry: []const u8 = "",
+    coin: []const u8 = "",
+    bps: f64 = 0,
+    unb: f64 = 0,
+    coins: f64 = 0,
+    units: []const u8 = "",
+    delay: f64 = 0,
+    launch_tx: ?[]const u8 = null,
+    stake_tx: ?[]const u8 = null,
+    at: f64 = 0,
 };
 
 pub const Funding = struct {
@@ -496,6 +409,30 @@ pub const HandsPage = struct {
     held: bool = false,
 };
 
+pub const Holding = struct {
+    pub const State = enum { trading, @"not launched" };
+    coin: []const u8 = "",
+    entry: []const u8 = "",
+    state: []const u8 = "",
+    held: f64 = 0,
+    lots: []const CoinLot = &.{},
+    owed_usdc: f64 = 0,
+    parked_usdc: f64 = 0,
+    checked: bool = false,
+    latest_passed: bool = false,
+    price: f64 = 0,
+    value_unb: f64 = 0,
+    value_usd: ?f64 = null,
+};
+
+pub const Holdings = struct {
+    wallet: []const u8 = "",
+    coins: []const Holding = &.{},
+    owed_as_contributor_usdc: f64 = 0,
+    fetch_delay: f64 = 0,
+    unb_usd: ?f64 = null,
+};
+
 pub const Identity = struct {
     address: []const u8 = "",
     created: bool = false,
@@ -531,6 +468,10 @@ pub const KeptRoute = struct {
         listed_at: f64 = 0,
         live: bool = false,
     };
+    pub const ReadBy = struct {
+        addresses: f64 = 0,
+        page_made: f64 = 0,
+    };
     id: []const u8 = "",
     site: []const u8 = "",
     what: []const u8 = "",
@@ -549,6 +490,11 @@ pub const KeptRoute = struct {
     socket: std.json.Value = .null,
     fetched: ?FetchedFrom = null,
     share: bool = false,
+    page_made: ?[]const []const u8 = null,
+    walk_without_fragment: bool = false,
+    read_by: ?ReadBy = null,
+    given: []const []const u8 = &.{},
+    session_gave: bool = false,
     graph: std.json.Value = .null,
 };
 
@@ -570,11 +516,6 @@ pub const LearnedRoute = struct {
     write: bool = false,
 };
 
-pub const LeftNetwork = struct {
-    tx: []const u8 = "",
-    back_at: f64 = 0,
-};
-
 pub const LinkMessage = struct {
     message: []const u8 = "",
     nonce: []const u8 = "",
@@ -589,6 +530,8 @@ pub const LinkPreview = struct {
     checked: bool = false,
     unavailable: []const u8 = "",
     next: []const u8 = "",
+    asked_network: bool = false,
+    not_asked: []const u8 = "",
 };
 
 pub const LinkStart = struct {
@@ -638,8 +581,6 @@ pub const Money = struct {
     };
     pub const MoneyEarnings = struct {
         available: []const u8 = "",
-        on_hold: []const u8 = "",
-        security_hold: []const u8 = "",
     };
     balance: []const u8 = "",
     available_to_spend: []const u8 = "",
@@ -649,6 +590,7 @@ pub const Money = struct {
     parts: Parts = .{},
     agents: []const Agents = &.{},
     earnings: MoneyEarnings = .{},
+    first_buys: []const FirstBuy = &.{},
 };
 
 pub const NetworkEntry = struct {
@@ -680,12 +622,14 @@ pub const NetworkSkipped = struct {
     };
     entries: []const Entries = &.{},
     max_fetch_usdc: f64 = 0,
+    budget_usdc: ?f64 = null,
     why: []const u8 = "",
 };
 
 pub const NewAgent = struct {
     agent: Agent = .{},
     setup: []const u8 = "",
+    token: []const u8 = "",
 };
 
 pub const NodeInfo = struct {
@@ -786,23 +730,6 @@ pub const Pricing = struct {
     lines: f64 = 0,
 };
 
-pub const ProofListing = struct {
-    routeId: []const u8 = "",
-    site: []const u8 = "",
-    contentId: []const u8 = "",
-    agentId: []const u8 = "",
-    version: f64 = 0,
-    supersedes: []const u8 = "",
-    terms: []const u8 = "",
-};
-
-pub const ProofListings = struct {
-    a: ProofListing = .{},
-    sig_a: []const u8 = "",
-    b: ProofListing = .{},
-    sig_b: []const u8 = "",
-};
-
 pub const ReportContents = struct {
     pub const Kind = enum { wrong_data, false_success, failed, slow, confusing, other };
     pub const Tool = enum { unbrowse_search, unbrowse_do, unbrowse_browse, unbrowse_logins, unbrowse_call, unbrowse_whoami };
@@ -830,7 +757,7 @@ pub const ReportLastError = struct {
 };
 
 pub const ReportResult = struct {
-    pub const Report = enum { sent, queued, already_sent, limited, off, refused };
+    pub const Report = enum { sent, queued, already_sent, limited, off, refused, waiting_for_owner };
     report: []const u8 = "",
     fingerprint: []const u8 = "",
     scrubbed: std.json.ArrayHashMap(f64) = .{},
@@ -859,6 +786,7 @@ pub const Reputation = struct {
     pass_rate: f64 = 0,
     unavailable: bool = false,
     version: f64 = 0,
+    rank_version: f64 = 0,
 };
 
 pub const Restored = struct {
@@ -877,12 +805,10 @@ pub const RouteChain = struct {
     live: bool = false,
     fee: f64 = 0,
     held: bool = false,
+    coin: ?[]const u8 = null,
     staked: f64 = 0,
-    stake_counts: bool = false,
-    pool_earned: f64 = 0,
-    last_check: f64 = 0,
-    lapse: f64 = 0,
-    cooling: f64 = 0,
+    held_coins: f64 = 0,
+    rank: f64 = 0,
 };
 
 pub const RouteEntries = struct {
@@ -905,18 +831,8 @@ pub const RouteInput = struct {
     secret: bool = false,
     kind: []const u8 = "",
     optional: bool = false,
+    supply: bool = false,
     options: []const Options = &.{},
-};
-
-pub const RouteStake = struct {
-    staked: f64 = 0,
-    counts: bool = false,
-    earned: f64 = 0,
-    last_check: f64 = 0,
-    lapse: f64 = 0,
-    checked: []const []const u8 = &.{},
-    cooling: f64 = 0,
-    cool_until: f64 = 0,
 };
 
 pub const RouteStep = struct {
@@ -950,6 +866,7 @@ pub const Settings = struct {
     terms_accepted: ?[]const u8 = null,
     peer_network: bool = false,
     light: bool = false,
+    serve_kept: bool = false,
     auto_update: bool = false,
     fetch_browser: bool = false,
     headless_only: bool = false,
@@ -959,13 +876,16 @@ pub const Settings = struct {
     chain: []const u8 = "",
     max_fetch_usdc: f64 = 0,
     deposit_floor_usdc: f64 = 0,
-    auto_stake_unb: f64 = 0,
-    check_budget_usdc: f64 = 0,
+    coin_dev_buy_bps: f64 = 0,
+    coin_complete_others: bool = false,
     gas_reserve_usdc: f64 = 0,
+    max_gas_price_gwei: f64 = 0,
+    gas_budget_usdc_per_day: f64 = 0,
+    check_rpc: ?[]const u8 = null,
     claim_gas_share: f64 = 0,
-    witness: bool = false,
     bounty_auto: bool = false,
     keep_card_codes: bool = false,
+    accept_bearer: bool = false,
 };
 
 pub const ShareBlocked = std.json.Value;
@@ -1023,6 +943,14 @@ pub const UpdateStatus = struct {
     @"error": ?[]const u8 = null,
     channel: ?[]const u8 = null,
     halted: ?[]const u8 = null,
+    update_root_warning: ?[]const u8 = null,
+};
+
+pub const VaultCard = struct {
+    label: []const u8 = "",
+    last4: []const u8 = "",
+    created: f64 = 0,
+    code: bool = false,
 };
 
 pub const VaultImport = struct {
@@ -1044,27 +972,13 @@ pub const VaultLogin = struct {
     counter: f64 = 0,
     created: f64 = 0,
     code: bool = false,
-};
-
-pub const Verified = struct {
-    route: []const u8 = "",
-    entry: []const u8 = "",
-    staked: f64 = 0,
-    stake_tx: ?[]const u8 = null,
-    check: std.json.Value = .null,
-    note: []const u8 = "",
-};
-
-pub const VoteCommitted = struct {
-    tx: []const u8 = "",
-    salt: []const u8 = "",
+    derivation: f64 = 0,
 };
 
 pub const Wallet = struct {
     pub const Earned = struct {
         entries: f64 = 0,
-        holding: f64 = 0,
-        pool: f64 = 0,
+        staking: f64 = 0,
         lines: f64 = 0,
         by_day: []const []const f64 = &.{},
     };
@@ -1081,15 +995,8 @@ pub const Wallet = struct {
     deposit: f64 = 0,
     pending_withdrawal: f64 = 0,
     withdraw_epoch: f64 = 0,
-    bond: f64 = 0,
-    bond_cooling: f64 = 0,
-    bond_free: f64 = 0,
-    bond_left: bool = false,
-    marked_until: f64 = 0,
-    marks: f64 = 0,
     earned: Earned = .{},
-    vesting: f64 = 0,
-    vested: f64 = 0,
+    to_claim: f64 = 0,
     fee: f64 = 0,
     pricing: Pricing = .{},
     split: Split = .{},
@@ -1142,54 +1049,59 @@ pub const Command = enum {
     agent_set_cap,
     agents_list,
     agents_spend,
-    backing,
     board,
     bounty_auto,
-    bounty_decline,
+    bounty_confirm,
     bounty_list,
     bounty_post,
-    bounty_report,
+    bounty_refund,
+    bounty_release,
+    bounty_settle,
     bounty_show,
-    bounty_verify,
-    bounty_withdraw,
     browsers,
     call_route,
     card_limit,
     card_limits,
+    chain_kept,
+    chain_kept_release,
     chain_status,
-    check_route,
+    checkout_holds,
+    checkout_release,
     choose_browser,
     claim_now,
+    coin_buy,
+    coin_claim,
+    coin_dev_buy,
+    coin_fetch_delay,
+    coin_holdings,
+    coin_launch,
+    coin_rank,
+    coin_sell,
+    coin_stake,
+    coin_unstake,
+    coin_withdraw,
     collect_earnings,
-    collect_pool,
     confirm,
     confirmations,
     delete_route,
     delist_all,
     delist_route,
     deposit,
-    domain_prove_http,
     domain_status,
     download_browser,
-    earn_from_use,
     earnings,
     entries,
     faucet,
     forget_session,
-    fraud_close,
-    fraud_commit,
-    fraud_reveal,
     funding,
     hands,
     hands_give_back,
     hands_input,
     hands_stop,
     hands_watch,
-    hold_route,
     identity,
     import_session,
     keep_card_codes,
-    leave,
     link_message,
     link_start,
     link_status,
@@ -1197,7 +1109,6 @@ pub const Command = enum {
     list_route,
     listing_sign,
     listings_to_sign,
-    mark_broken,
     money,
     node_info,
     open_link,
@@ -1208,8 +1119,9 @@ pub const Command = enum {
     passkey_use,
     passkeys,
     payment_approver,
-    register_backers,
-    release_route,
+    report_discard,
+    report_send,
+    reports_waiting,
     request_withdraw,
     restart,
     routes,
@@ -1222,22 +1134,20 @@ pub const Command = enum {
     share_route,
     share_status,
     sites,
-    stake_route,
     terms_text,
-    unbond,
     unlink,
-    unstake_route,
     update_now,
     update_status,
     vault_add,
+    vault_card_add,
+    vault_card_remove,
+    vault_cards,
     vault_code,
     vault_import,
     vault_list,
     vault_remove,
     vault_reveal,
     vault_rotate,
-    vote_commit,
-    vote_reveal,
     wallet,
     wallet_export,
     wallet_grant,
@@ -1247,7 +1157,6 @@ pub const Command = enum {
     wallet_restore,
     wallet_send,
     withdraw,
-    withdraw_vested,
 };
 
 /// What an owner command answers with: the type the node writes for it.
@@ -1262,54 +1171,59 @@ pub fn Returns(comptime c: Command) type {
         .agent_set_cap => Agent,
         .agents_list => []const Agent,
         .agents_spend => []const AgentSpend,
-        .backing => Backing,
         .board => []const BoardRow,
         .bounty_auto => BountyAuto,
-        .bounty_decline => BountyDone,
+        .bounty_confirm => BountyDone,
         .bounty_list => []const BountyView,
         .bounty_post => BountyDone,
-        .bounty_report => BountyDone,
+        .bounty_refund => BountyDone,
+        .bounty_release => BountyDone,
+        .bounty_settle => BountyDone,
         .bounty_show => BountyView,
-        .bounty_verify => BountyDone,
-        .bounty_withdraw => BountyDone,
         .browsers => Browsers,
         .call_route => OwnerCallResult,
         .card_limit => ?CardLimit,
         .card_limits => []const CardLimit,
+        .chain_kept => []const std.json.Value,
+        .chain_kept_release => std.json.Value,
         .chain_status => ChainStatus,
-        .check_route => Checked,
+        .checkout_holds => []const std.json.Value,
+        .checkout_release => f64,
         .choose_browser => Browsers,
         .claim_now => f64,
+        .coin_buy => CoinDone,
+        .coin_claim => CoinDone,
+        .coin_dev_buy => std.json.Value,
+        .coin_fetch_delay => std.json.Value,
+        .coin_holdings => Holdings,
+        .coin_launch => CoinDone,
+        .coin_rank => std.json.ArrayHashMap(std.json.Value),
+        .coin_sell => CoinDone,
+        .coin_stake => CoinDone,
+        .coin_unstake => CoinDone,
+        .coin_withdraw => CoinDone,
         .collect_earnings => []const []const u8,
-        .collect_pool => []const u8,
         .confirm => []const u8,
         .confirmations => []const std.json.Value,
         .delete_route => ?std.json.Value,
         .delist_all => []const []const u8,
         .delist_route => KeptRoute,
         .deposit => []const u8,
-        .domain_prove_http => DomainProof,
         .domain_status => DomainStatus,
         .download_browser => Browsers,
-        .earn_from_use => Earning,
         .earnings => Earnings,
         .entries => []const RouteEntries,
         .faucet => []const u8,
         .forget_session => ?std.json.Value,
-        .fraud_close => []const u8,
-        .fraud_commit => FraudCommitted,
-        .fraud_reveal => []const u8,
         .funding => Funding,
         .hands => Hands,
         .hands_give_back => std.json.Value,
         .hands_input => HandsPage,
         .hands_stop => std.json.Value,
         .hands_watch => HandsPage,
-        .hold_route => ?std.json.Value,
         .identity => Identity,
         .import_session => std.json.Value,
         .keep_card_codes => CardCodes,
-        .leave => LeftNetwork,
         .link_message => LinkMessage,
         .link_start => LinkStart,
         .link_status => OwnerLink,
@@ -1317,7 +1231,6 @@ pub fn Returns(comptime c: Command) type {
         .list_route => KeptRoute,
         .listing_sign => ListingSigned,
         .listings_to_sign => []const ListingToSign,
-        .mark_broken => []const u8,
         .money => Money,
         .node_info => NodeInfo,
         .open_link => LinkPreview,
@@ -1328,8 +1241,9 @@ pub fn Returns(comptime c: Command) type {
         .passkey_use => std.json.Value,
         .passkeys => Passkeys,
         .payment_approver => PaymentApprover,
-        .register_backers => f64,
-        .release_route => []const u8,
+        .report_discard => ?std.json.Value,
+        .report_send => ReportResult,
+        .reports_waiting => []const std.json.Value,
         .request_withdraw => []const u8,
         .restart => std.json.Value,
         .routes => []const KeptRoute,
@@ -1342,22 +1256,20 @@ pub fn Returns(comptime c: Command) type {
         .share_route => KeptRoute,
         .share_status => ShareStatus,
         .sites => []const Site,
-        .stake_route => []const u8,
         .terms_text => TermsText,
-        .unbond => []const u8,
         .unlink => std.json.Value,
-        .unstake_route => []const u8,
         .update_now => UpdateStatus,
         .update_status => UpdateStatus,
         .vault_add => VaultLogin,
+        .vault_card_add => VaultCard,
+        .vault_card_remove => ?std.json.Value,
+        .vault_cards => []const VaultCard,
         .vault_code => VaultLogin,
         .vault_import => VaultImport,
         .vault_list => []const VaultLogin,
         .vault_remove => ?std.json.Value,
         .vault_reveal => []const u8,
         .vault_rotate => VaultLogin,
-        .vote_commit => VoteCommitted,
-        .vote_reveal => []const u8,
         .wallet => Wallet,
         .wallet_export => KeyBackup,
         .wallet_grant => WalletGrant,
@@ -1367,7 +1279,6 @@ pub fn Returns(comptime c: Command) type {
         .wallet_restore => Restored,
         .wallet_send => []const u8,
         .withdraw => []const u8,
-        .withdraw_vested => []const u8,
     };
 }
 
@@ -1383,54 +1294,59 @@ pub fn Input(comptime c: Command) type {
         .agent_set_cap => struct { index: ?f64 = null, cap_usdc: ?f64 = null },
         .agents_list => struct {},
         .agents_spend => struct {},
-        .backing => struct {},
         .board => struct {},
         .bounty_auto => struct { on: ?bool = null },
-        .bounty_decline => struct { id: ?f64 = null, report: ?f64 = null },
+        .bounty_confirm => struct { id: ?f64 = null, entry: ?[]const u8 = null },
         .bounty_list => struct { mine: ?bool = null },
-        .bounty_post => struct { intent: ?[]const u8 = null, amount: ?f64 = null },
-        .bounty_report => struct { id: ?f64 = null, route: ?[]const u8 = null },
+        .bounty_post => struct { site: ?[]const u8 = null, amount: ?f64 = null, limit: ?f64 = null, days: ?f64 = null },
+        .bounty_refund => struct { id: ?f64 = null },
+        .bounty_release => struct { id: ?f64 = null, entry: ?[]const u8 = null },
+        .bounty_settle => struct { id: ?f64 = null },
         .bounty_show => struct { id: ?f64 = null },
-        .bounty_verify => struct { id: ?f64 = null, report: ?f64 = null },
-        .bounty_withdraw => struct { id: ?f64 = null },
         .browsers => struct {},
         .call_route => struct { id: ?[]const u8 = null, inputs: ?std.json.ArrayHashMap([]const u8) = null },
         .card_limit => struct { card: ?[]const u8 = null, site: ?[]const u8 = null, per_payment: ?f64 = null, per_day: ?f64 = null },
         .card_limits => struct {},
+        .chain_kept => struct {},
+        .chain_kept_release => struct { key: ?[]const u8 = null },
         .chain_status => struct {},
-        .check_route => struct { id: ?[]const u8 = null, inputs: ?std.json.ArrayHashMap([]const u8) = null },
+        .checkout_holds => struct {},
+        .checkout_release => struct { site: ?[]const u8 = null, how: ?[]const u8 = null },
         .choose_browser => struct { path: ?[]const u8 = null },
         .claim_now => struct {},
+        .coin_buy => struct { entry: ?[]const u8 = null, unb: ?f64 = null },
+        .coin_claim => struct { entry: ?[]const u8 = null },
+        .coin_dev_buy => struct { bps: ?f64 = null },
+        .coin_fetch_delay => struct { delay: ?f64 = null },
+        .coin_holdings => struct {},
+        .coin_launch => struct { entry: ?[]const u8 = null, unb: ?f64 = null },
+        .coin_rank => struct { entries: ?[]const []const u8 = null },
+        .coin_sell => struct { entry: ?[]const u8 = null, coins: ?f64 = null },
+        .coin_stake => struct { entry: ?[]const u8 = null, coins: ?f64 = null, delay: ?f64 = null },
+        .coin_unstake => struct { entry: ?[]const u8 = null, delay: ?f64 = null, coins: ?f64 = null },
+        .coin_withdraw => struct { entry: ?[]const u8 = null, delay: ?f64 = null },
         .collect_earnings => struct {},
-        .collect_pool => struct { id: ?[]const u8 = null },
         .confirm => struct { id: ?[]const u8 = null, passphrase: ?[]const u8 = null },
         .confirmations => struct {},
         .delete_route => struct { id: ?[]const u8 = null },
         .delist_all => struct {},
         .delist_route => struct { id: ?[]const u8 = null },
         .deposit => struct { amount: ?f64 = null },
-        .domain_prove_http => struct { domain: ?[]const u8 = null, send: ?bool = null },
         .domain_status => struct { domain: ?[]const u8 = null },
         .download_browser => struct {},
-        .earn_from_use => struct { on: ?bool = null, budget_unb: ?f64 = null },
         .earnings => struct {},
         .entries => struct { site: ?[]const u8 = null },
         .faucet => struct { amount: ?f64 = null },
         .forget_session => struct { host: ?[]const u8 = null },
-        .fraud_close => struct { pair: ?[]const u8 = null, id: ?[]const u8 = null },
-        .fraud_commit => struct { proof: ?ProofListings = null },
-        .fraud_reveal => struct { proof: ?ProofListings = null },
         .funding => struct {},
         .hands => struct {},
         .hands_give_back => struct { site: ?[]const u8 = null, done: ?bool = null, ask: ?[]const u8 = null, via: ?[]const u8 = null },
         .hands_input => struct {},
         .hands_stop => struct {},
         .hands_watch => struct { site: ?[]const u8 = null },
-        .hold_route => struct { id: ?[]const u8 = null, on: ?bool = null },
         .identity => struct {},
         .import_session => struct { host: ?[]const u8 = null },
         .keep_card_codes => struct { on: ?bool = null },
-        .leave => struct {},
         .link_message => struct { owner: ?[]const u8 = null },
         .link_start => struct {},
         .link_status => struct {},
@@ -1438,10 +1354,9 @@ pub fn Input(comptime c: Command) type {
         .list_route => struct { id: ?[]const u8 = null },
         .listing_sign => struct { id: ?[]const u8 = null, signature: ?[]const u8 = null },
         .listings_to_sign => struct {},
-        .mark_broken => struct { id: ?[]const u8 = null, version: ?f64 = null },
         .money => struct {},
         .node_info => struct {},
-        .open_link => struct { link: ?[]const u8 = null },
+        .open_link => struct { link: ?[]const u8 = null, ask_network: ?bool = null },
         .owner_nodes => struct {},
         .passkey_enrol => struct { site: ?[]const u8 = null, cdp: ?[]const u8 = null, minutes: ?f64 = null },
         .passkey_never => struct { site: ?[]const u8 = null, never: ?bool = null },
@@ -1449,8 +1364,9 @@ pub fn Input(comptime c: Command) type {
         .passkey_use => struct { site: ?[]const u8 = null, cdp: ?[]const u8 = null, minutes: ?f64 = null },
         .passkeys => struct {},
         .payment_approver => struct { approver: ?std.json.Value = null },
-        .register_backers => struct { id: ?[]const u8 = null },
-        .release_route => struct { id: ?[]const u8 = null },
+        .report_discard => struct { fingerprint: ?[]const u8 = null },
+        .report_send => struct { fingerprint: ?[]const u8 = null },
+        .reports_waiting => struct {},
         .request_withdraw => struct { amount: ?f64 = null },
         .restart => struct {},
         .routes => struct {},
@@ -1463,22 +1379,20 @@ pub fn Input(comptime c: Command) type {
         .share_route => struct { id: ?[]const u8 = null, on: ?bool = null },
         .share_status => struct {},
         .sites => struct {},
-        .stake_route => struct { id: ?[]const u8 = null, amount: ?f64 = null },
         .terms_text => struct {},
-        .unbond => struct {},
         .unlink => struct {},
-        .unstake_route => struct { id: ?[]const u8 = null, amount: ?f64 = null },
         .update_now => struct {},
         .update_status => struct {},
         .vault_add => struct { site: ?[]const u8 = null, account: ?[]const u8 = null, kind: ?[]const u8 = null, password: ?[]const u8 = null },
+        .vault_card_add => struct { label: ?[]const u8 = null, number: ?[]const u8 = null, expiry: ?[]const u8 = null, name: ?[]const u8 = null, cvv: ?[]const u8 = null },
+        .vault_card_remove => struct { card: ?[]const u8 = null },
+        .vault_cards => struct {},
         .vault_code => struct { site: ?[]const u8 = null, account: ?[]const u8 = null, key: ?[]const u8 = null },
         .vault_import => struct { csv: ?[]const u8 = null },
         .vault_list => struct {},
         .vault_remove => struct { site: ?[]const u8 = null, account: ?[]const u8 = null },
         .vault_reveal => struct { site: ?[]const u8 = null, account: ?[]const u8 = null },
         .vault_rotate => struct { site: ?[]const u8 = null, account: ?[]const u8 = null },
-        .vote_commit => struct { pair: ?[]const u8 = null, accidental: ?bool = null },
-        .vote_reveal => struct { pair: ?[]const u8 = null, accidental: ?bool = null, salt: ?[]const u8 = null },
         .wallet => struct {},
         .wallet_export => struct { passphrase: ?[]const u8 = null },
         .wallet_grant => struct {},
@@ -1488,6 +1402,5 @@ pub fn Input(comptime c: Command) type {
         .wallet_restore => struct { words: ?[]const u8 = null },
         .wallet_send => struct { to: ?[]const u8 = null, amount: ?f64 = null },
         .withdraw => struct {},
-        .withdraw_vested => struct {},
     };
 }
