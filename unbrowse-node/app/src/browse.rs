@@ -404,8 +404,9 @@ pub fn know_vault(site: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<(), 
     let unread = |e: String| format!("the vault's passwords for {site} can't be read ({e}), so the node can't hide them in what it shows of the site: it shows nothing of it until they can be");
     let keep = crate::vault_keep(Ok(keys)).map_err(unread)?;
     for r in logins {
-        let password = crate::vault::secret_for(&keep, keys, &r).map_err(unread)?;
-        know(site, &password, &r.name());
+        if let Some(password) = crate::vault::held_secret(&keep, keys, &r).map_err(unread)? {
+            know(site, &password, &r.name());
+        }
     }
     Ok(())
 }

@@ -4,6 +4,12 @@
 //! threads; nothing is printed of the owner's token or of any answer.
 const std = @import("std");
 
+/// A reply the window words itself, owned by `a` like one the node sent: whoever holds a reply wipes its body when done
+/// (it may hold a secret), and a body left in the program's constants can't be written.
+pub fn said(a: std.mem.Allocator, status: u16, text: []const u8) Reply {
+    return .{ .status = status, .body = a.dupe(u8, text) catch &.{} };
+}
+
 pub const Reply = struct {
     /// 0 when the node could not be reached, or its answer couldn't be read.
     status: u16,
@@ -130,15 +136,19 @@ pub const Net = struct {
         while (true) : (tries += 1) {
             const r = n.postOnce(a, cmd, body) catch |e| switch (e) {
                 error.Unreachable => {
-                    if (tries >= 40) return .{ .status = 0, .body = @constCast("Can't reach the node on this machine.") };
+                    if (tries >= 40) return said(a, 0, "Can't reach the node on this machine.");
                     if (tries == 0) n.readPort();
                     n.startNode();
                     n.io.sleep(.fromMilliseconds(250), .awake) catch {};
                     continue;
                 },
-                error.Failed => return .{ .status = 0, .unread = true, .body = @constCast("The node's answer couldn't be read.") },
+                error.Failed => {
+                    var r = said(a, 0, "The node's answer couldn't be read.");
+                    r.unread = true;
+                    return r;
+                },
                 // Something answered that the node didn't sign: nothing of it reaches the owner.
-                error.NotTheNodes => return .{ .status = 401, .body = @constCast(unproven_text) },
+                error.NotTheNodes => return said(a, 401, unproven_text),
             };
             n.up();
             return r;
@@ -154,7 +164,7 @@ pub const Net = struct {
             .ok => |t| t,
             .no_token, .unreached => return error.Unreachable,
             // Something answers that isn't the node: no command, and nothing of what it says, reaches the owner.
-            .unproven => return .{ .status = 401, .body = @constCast(unproven_text) },
+            .unproven => return said(a, 401, unproven_text),
         };
         return n.exchange(a, .POST, path, body, token);
     }
@@ -666,4 +676,14 @@ test "the window never follows a redirect to another address" {
         if (a.connect(io, .{ .mode = .stream })) |c| c.close(io) else |_| {}
     } else |_| {}
     listening.join();
+}
+
+test "a reply the window words itself can be wiped like one the node sent" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = said(arena.allocator(), 0, "Can't reach the node on this machine.");
+    try std.testing.expectEqualStrings("Can't reach the node on this machine.", r.body);
+    // What a finished job does to every reply; a body in the program's constants stops the window here.
+    std.crypto.secureZero(u8, r.body);
+    try std.testing.expect(std.mem.allEqual(u8, r.body, 0));
 }
