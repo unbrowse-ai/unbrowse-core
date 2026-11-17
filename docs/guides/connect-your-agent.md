@@ -106,6 +106,13 @@ connect`, or the setup line's `agent token`). While the node's root key is in th
 owner in the node's dialog, naming the agent, and each agent is asked about apart, the node's first key too: a process
 that has one agent's grant gets no other agent's token without the owner's yes. Revoking a key removes its grant.
 
+An entry an older Unbrowse (12.x) wrote, such as `npx -y unbrowse mcp` or `node …/dist/cli.js mcp --account x`, names no
+agent and carries no token. Run against this version it acts as the node's first agent, at `127.0.0.1:7788` unless
+`UNBROWSE_NODE` says otherwise, and its old flags are ignored. It never reads the hosted sign-in in `~/.config/unbrowse`
+and leaves it as it was, so going back to 12.5.0 still finds it. Until the owner lets the first agent in, the entry
+still starts: it lists one tool, `unbrowse_connect`, which says to run `unbrowse connect` once
+(`scripts/legacy-mcp-e2e.sh` checks both).
+
 What remains, by design: a grant is a file of this OS user's, 0600 in `~/.unbrowse/bridges`, so any program running as
 this user (an agent with a shell included) can read the grants the owner has given; it can't make a new one. A node whose
 root key is kept in a plain file (`~/.unbrowse/root.key`, a Linux machine with no keystore, or a dev build) asks nothing
