@@ -315,6 +315,12 @@ the node's own snake-case dicts, typed as TypedDicts in `unbrowse.wire`, so a re
 `owner.save_settings(dict(owner.settings(), paused=True))`. On top: `command(name, args)` (any command by name),
 `address()`, `set_max_fetch(usdc)`, `frame(walk)` (a walk's latest picture, as JPEG bytes) and `events()`.
 
+Answering an agent's ask from another device: `remote_answers(on=None, via=None)` reads or sets whether that is allowed
+(off by default; turning it on asks the owner in the node's dialog), and `via` names the device that is there
+("Telegram"), repeated within 30 seconds. With it on, `hands_answer(site, ask, text, submit=None, via=None)` types a
+two-step code into the page's code field as the owner's own typing (never logged or answered; a card payment is
+refused), then presses Enter unless `submit` is False. `ask` names the ask (`hands()` lists them).
+
 Route coins: `coin_holdings()` reads what the wallet holds, per coin (its entry, unstaked coins, each staked lot by exit
 delay, what its stake earned to claim, its price). `coin_launch(entry, unb)` launches the coin of an entry the wallet is
 credited with; `coin_buy(entry, unb)` and `coin_sell(entry, coins)` trade it; `coin_stake(entry, coins, delay=None)`

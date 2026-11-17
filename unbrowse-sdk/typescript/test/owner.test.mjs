@@ -44,6 +44,8 @@ const COMMANDS = {
   hands_watch: (a) => ({ site: a.site, url: "https://www.linkedin.com/login", walk: `hands:${a.site}`, width: 1280, height: 720, held: false }),
   hands_input: (a) => ({ site: a.site, url: "https://www.linkedin.com/login", walk: `hands:${a.site}`, width: 1280, height: 720, held: true }),
   hands_give_back: (a) => ({ site: a.site, answered: 1 }),
+  hands_answer: (a) => ({ site: a.site, answered: 1, field: "code" }),
+  remote_answers: (a) => ({ on: a.on ?? false }),
   hands_stop: () => ({}),
   claim_now: () => 2,
   deposit: () => "0xdeposit",
@@ -314,6 +316,16 @@ test("the owner takes over a site's page, drives it and gives it back", async ()
   assert.deepEqual(last().body, { site: "linkedin.com", done: true });
   await o.handsStop();
   assert.equal(last().url, "/owner/hands_stop");
+});
+
+test("an ask is answered from another device only once remote answers are on", async () => {
+  const o = owner();
+  assert.deepEqual(await o.remoteAnswers(), { on: false });
+  assert.equal((await o.remoteAnswers(true, "Telegram")).on, true);
+  assert.deepEqual(last().body, { on: true, via: "Telegram" });
+  const done = await o.handsAnswer("linkedin.com", "ask-1", "123456", false, "Telegram");
+  assert.deepEqual(done, { site: "linkedin.com", answered: 1, field: "code" });
+  assert.deepEqual(last().body, { site: "linkedin.com", ask: "ask-1", text: "123456", submit: false, via: "Telegram" });
 });
 
 test("settings go back as they came", async () => {
