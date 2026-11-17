@@ -329,6 +329,26 @@ impl<S: KeyStore> KeyStore for Remembered<S> {
     }
 }
 
+/// One store shared by everything in a process that reads the key: what one reader's first read holds, every other
+/// reader has.
+impl<S: KeyStore + ?Sized> KeyStore for std::sync::Arc<S> {
+    fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        (**self).get()
+    }
+
+    fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
+        (**self).set(secret)
+    }
+
+    fn seed(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        (**self).seed()
+    }
+
+    fn set_seed(&self, entropy: &[u8]) -> Result<(), KeystoreError> {
+        (**self).set_seed(entropy)
+    }
+}
+
 /// In-memory store for tests.
 #[derive(Default)]
 pub struct MemoryStore {
