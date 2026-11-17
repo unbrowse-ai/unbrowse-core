@@ -2804,6 +2804,7 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
                     Ok(said) => {
                         eprintln!("   [route] learned by example: {} (the classifier's reading of the same walks: {})", counted(&said), counted(&graph));
                         graph = said;
+                        the_sites_own_kept(&mut graph, walked, root);
                     }
                     Err(unsaid) => eprintln!("   [route] learned by example: {}, which a graph cannot say ({unsaid}); the classifier's graph is kept beside it", counted_body(&kept)),
                 }
@@ -3014,11 +3015,34 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     Ok(route)
 }
 
+/// A value the learner by example left open for want of a second sighting (`Unconfirmed`) that the site served whole
+/// before any of the walk's page code ran (the walk's first document and what it names that was fetched before then,
+/// [`sources_before_code`]) is the site's own constant: no page code made it, from the fragment or anything else. It is
+/// kept as the classifier keeps it, so the sharing boundary lists a route whose only open values are the site's
+/// (`recipe::compile_with`). A cookie or a header stays as it was: those are the session's, however the site wrote them.
+fn the_sites_own_kept(graph: &mut unbrowse_learn::Graph, walked: &Trace, root: &str) {
+    let Ok(mut bare) = url::Url::parse(root) else { return };
+    bare.set_fragment(None);
+    let (_, served) = sources_before_code(walked, &bare);
+    for f in graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+        if matches!(f.loc, unbrowse_learn::slots::Loc::Cookie(_) | unbrowse_learn::slots::Loc::Header(_)) {
+            continue;
+        }
+        if let unbrowse_learn::Class::Unconfirmed { value } = &f.class {
+            if !value.is_empty() && served.iter().any(|b| unbrowse_learn::trace::carries_whole(b, value)) {
+                f.class = unbrowse_learn::Class::Constant { value: value.clone(), origin: None };
+            }
+        }
+    }
+    graph.provisional = graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, unbrowse_learn::Class::Unconfirmed { .. }));
+}
+
 /// The version of what explains a constant ([`page_made`], [`sources_before_code`]). Bump it whenever that changes: a
 /// `page_made` judged by another version is never read as explained (`recipe::compile_with`). 1 read pairs in the
 /// walked address's own fragment; 2 any fragment of it, from the navigated document and what it names; 3 the walk's
-/// first document only, never one that came with a cookie or a later one.
-pub const PAGE_MADE_RULE: u32 = 3;
+/// first document only, never one that came with a cookie or a later one; 4 every walked value a field sends, one the
+/// learner left open (`Unconfirmed`) as much as a constant.
+pub const PAGE_MADE_RULE: u32 = 4;
 
 /// The texts the route carries that the walk wrote and that no source the page's own code couldn't have shaped explains,
 /// by where each goes (`step N <place>`). Read for every route; it decides listing for one whose walk was at an address
@@ -3060,7 +3084,10 @@ fn page_made(graph: &unbrowse_learn::Graph, trace: &Trace, root: &str) -> Option
             }
         }
         for f in &step.fields {
-            if let unbrowse_learn::Class::Constant { value, .. } = &f.class {
+            // Every value the walk sent that the route sends again, whichever learner made the graph and however it
+            // classed the value: a constant, or one left open for the caller to fill (`Unconfirmed`). A value the page
+            // made from the fragment is the owner's either way, and a route that asks for it isn't shared, even empty.
+            if let unbrowse_learn::Class::Constant { value, .. } | unbrowse_learn::Class::Unconfirmed { value } = &f.class {
                 if !matches!(f.loc, unbrowse_learn::slots::Loc::Cookie(_)) && !browsers_own(&f.loc, value) && !explained(value) {
                     made.push(at(f.loc.to_string()));
                 }
@@ -8996,6 +9023,32 @@ mod tests {
         // A later document that says it back is never a source either: the walk's page code ran before it.
         let later = walked("GET", "https://bank.example.com/callback", said_back, true);
         assert!(refused(&learned(Some(&callback_at), vec![later], None, shell)));
+    }
+
+    /// The fragment guard holds whichever learner made the graph: a code the page read from a callback's fragment and
+    /// posted is refused at the sharing boundary when the learner by example leaves it open for the caller
+    /// (`Unconfirmed`) as when the classifier keeps it as a constant. A route that takes a login callback's code as the
+    /// caller's input isn't shared, even with the value stripped.
+    #[test]
+    fn a_value_the_page_made_from_a_fragment_is_held_to_the_guard_however_it_was_learned() {
+        let start = "https://bank.example.com/start";
+        let shell = r#"<html><head><script src="/app.js"></script></head><body>sign in</body></html>"#;
+        let page = walked("GET", start, shell, true);
+        let mut app = walked("GET", "https://bank.example.com/app.js", "fetch('/api/exchange', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ v: code, mode: 'search' }) }).then((r) => r.results.map((x) => x.name));", false);
+        app.resource_type = Some("Script".into());
+        let mut call = walked("POST", "https://bank.example.com/api/exchange", r#"{"results":[{"name":"Lamps for reading"},{"name":"Desk lamps"}]}"#, false);
+        call.request_body = Some(r#"{"v":"7391","mode":"search"}"#.into());
+        call.request_headers.push(("content-type".into(), "application/json".into()));
+        let trace = Trace { exchanges: vec![page, app, call], inputs: Vec::new() };
+        let visited = [start.to_string(), "https://bank.example.com/callback#code=7391".to_string()];
+        for by_example in [true, false] {
+            let route = route_of_by(&trace, 2, "exchange the code", start, true, &[], &[], Some(&visited), by_example).unwrap();
+            let open = route.graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(&f.class, unbrowse_learn::Class::Unconfirmed { value } if value == "7391"));
+            assert!(!by_example || open, "the learner by example leaves the code open: the case this test is for");
+            assert!(route.page_made.as_ref().is_some_and(|m| m.iter().any(|w| w.contains("body /v"))), "by_example={by_example}: {:?}", route.page_made);
+            let compiled = crate::recipe::compile(&route);
+            assert!(compiled.as_ref().is_err_and(|why| why.contains("fragment")), "by_example={by_example}: {:?}", compiled.map(|r| serde_json::to_string(&r).unwrap()));
+        }
     }
 
     /// A walked address with a fragment of any shape keeps what the page made from it at home: a token in a path-style
