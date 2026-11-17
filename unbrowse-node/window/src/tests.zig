@@ -954,7 +954,7 @@ test "settings choose the browser; an import says what it kept and what to delet
         "{\"name\":\"Brave\",\"path\":\"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser\",\"downloaded\":false}],\"downloading\":false,\"download_error\":null}");
     var t: ui.Tester = undefined;
     // Tall enough for every section down to the browser's, sharing's included.
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1900 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
     defer t.deinit();
     a.store.put(.update_status, "{\"running\":\"13.1.0\",\"enabled\":true,\"latest\":\"13.2.0\",\"min_version\":\"13.0.0\",\"outdated\":false,\"checking\":false,\"ready\":\"13.2.0\",\"error\":null}");
     a.go(.settings);
