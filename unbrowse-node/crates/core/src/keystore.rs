@@ -276,6 +276,59 @@ fn write_file(path: &std::path::Path, secret: &[u8]) -> Result<(), KeystoreError
         .map_err(|e| KeystoreError::Unavailable(format!("{}: {e}", path.display())))
 }
 
+/// A store whose key is read once a run (`vault.unlock-once`): the first read that finds the key keeps it in memory,
+/// and every later read is answered from there, so the system's keystore asks the owner at most once a run however
+/// often the node signs, seals or opens. A write goes to the store first and then replaces what is held, so the node
+/// never holds a key the store doesn't. A read that finds nothing or fails keeps nothing, and the next one asks the
+/// store again. The seed words are read from the store each time: only the owner reads them, and rarely.
+///
+/// What is held is the key of this process. Another program that replaces the key in the store (a shell's `wallet
+/// restore`) does so only while no node runs here, so a running node never holds a key the store has replaced.
+pub struct Remembered<S> {
+    store: S,
+    held: Mutex<Option<Zeroizing<Vec<u8>>>>,
+}
+
+impl<S: KeyStore> Remembered<S> {
+    pub fn new(store: S) -> Self {
+        Self { store, held: Mutex::new(None) }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<Zeroizing<Vec<u8>>>> {
+        self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<S: KeyStore> KeyStore for Remembered<S> {
+    fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        // Held while the store is read: two reads at once ask the store once, not twice.
+        let mut held = self.held();
+        if let Some(key) = held.as_ref() {
+            return Ok(Some(key.clone()));
+        }
+        let read = self.store.get()?;
+        if let Some(key) = &read {
+            *held = Some(key.clone());
+        }
+        Ok(read)
+    }
+
+    fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
+        let mut held = self.held();
+        self.store.set(secret)?;
+        *held = Some(Zeroizing::new(secret.to_vec()));
+        Ok(())
+    }
+
+    fn seed(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        self.store.seed()
+    }
+
+    fn set_seed(&self, entropy: &[u8]) -> Result<(), KeystoreError> {
+        self.store.set_seed(entropy)
+    }
+}
+
 /// In-memory store for tests.
 #[derive(Default)]
 pub struct MemoryStore {
@@ -306,6 +359,76 @@ impl KeyStore for MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store that counts its reads and can be made to fail: the system's keystore, as `Remembered` sees it.
+    #[derive(Default)]
+    struct Counting {
+        inner: MemoryStore,
+        reads: std::sync::atomic::AtomicUsize,
+        refuse: std::sync::atomic::AtomicBool,
+    }
+
+    impl KeyStore for Counting {
+        fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(KeystoreError::Unavailable("User canceled the operation.".into()));
+            }
+            self.inner.get()
+        }
+        fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(KeystoreError::Unavailable("User canceled the operation.".into()));
+            }
+            self.inner.set(secret)
+        }
+        fn seed(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+            self.inner.seed()
+        }
+        fn set_seed(&self, entropy: &[u8]) -> Result<(), KeystoreError> {
+            self.inner.set_seed(entropy)
+        }
+    }
+
+    #[test]
+    fn the_key_is_read_from_the_store_once_a_run() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let store = Remembered::new(Counting::default());
+        // Nothing there yet: each read asks, and nothing is held.
+        assert!(store.get().unwrap().is_none());
+        assert!(store.get().unwrap().is_none());
+        assert_eq!(store.store.reads.load(SeqCst), 2);
+        store.store.inner.set(&[7; 32]).unwrap();
+        // The first read that finds the key keeps it; however many follow, the store is asked once.
+        for _ in 0..50 {
+            assert_eq!(store.get().unwrap().unwrap().as_slice(), &[7; 32]);
+        }
+        assert_eq!(store.store.reads.load(SeqCst), 3, "one read found the key; the rest were answered from memory");
+        // Held, the key reads even while the store would refuse: the owner isn't asked again.
+        store.store.refuse.store(true, SeqCst);
+        assert_eq!(store.get().unwrap().unwrap().as_slice(), &[7; 32]);
+        // A write the store refuses leaves the held key as it was: the node never holds a key the store doesn't.
+        assert!(store.set(&[9; 32]).is_err());
+        assert_eq!(store.get().unwrap().unwrap().as_slice(), &[7; 32]);
+        // A write the store takes replaces the held key.
+        store.store.refuse.store(false, SeqCst);
+        store.set(&[9; 32]).unwrap();
+        assert_eq!(store.get().unwrap().unwrap().as_slice(), &[9; 32]);
+        assert_eq!(store.store.inner.get().unwrap().unwrap().as_slice(), &[9; 32]);
+        assert_eq!(store.store.reads.load(SeqCst), 3);
+    }
+
+    #[test]
+    fn a_refused_read_holds_nothing_and_the_next_asks_again() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let store = Remembered::new(Counting::default());
+        store.store.inner.set(&[1; 32]).unwrap();
+        store.store.refuse.store(true, SeqCst);
+        assert!(store.get().is_err());
+        store.store.refuse.store(false, SeqCst);
+        assert_eq!(store.get().unwrap().unwrap().as_slice(), &[1; 32]);
+        assert_eq!(store.store.reads.load(SeqCst), 2);
+    }
 
     #[test]
     #[cfg(unix)]

@@ -170,7 +170,9 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     }
     // A folder of the node's own can't always reach the keystore: say what else it can do.
     let hint = if takes_keychain_key(&store::home(), &account_home()) { "" } else { " (a node in a folder of its own can keep its key in a file instead: UNBROWSE_ROOT_KEY_FILE=1)" };
-    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &root_account()).map_err(|e| format!("{e}{hint}"))?))
+    // Read once a run and held (`vault.unlock-once`): the system's keystore asks the owner at most once, not on every
+    // signature, seal or open.
+    Ok(Box::new(unbrowse_core::Remembered::new(KeychainStore::new(KEYCHAIN_SERVICE, &root_account()).map_err(|e| format!("{e}{hint}"))?)))
 }
 
 /// This node's keystore account (`keychain_account`), its folder made first: a folder is named as the system resolves
@@ -892,7 +894,7 @@ fn wallet_cli(args: &[String]) -> i32 {
         eprintln!("couldn't read the words from stdin: {e}");
         return 1;
     }
-    match root_store().and_then(|keys| restore_from_shell(keys.as_ref(), root_in_file(), &words)) {
+    match no_node_holds_the_key().and_then(|()| root_store()).and_then(|keys| restore_from_shell(keys.as_ref(), root_in_file(), &words)) {
         Ok(RestoreView { address, previous: Some(p) }) => {
             println!("restored {address}; the key for {p} is kept in the Keychain");
             0
@@ -971,6 +973,15 @@ fn shell_write_allowed(argv: &[&str]) -> Result<(), String> {
     shell_owner_yes(keys.as_ref(), root_in_file(), &question)
 }
 
+/// A shell replaces the node's key only while no node runs here: a running node holds its key from the first read of
+/// the run (`vault.unlock-once`), and would go on signing and sealing with the one replaced.
+fn no_node_holds_the_key() -> Result<(), String> {
+    if listening_here(store::api_port()) {
+        return Err("the node is running here, and holds its key until it stops: stop it first (quit the app, or stop its service), then run this again".into());
+    }
+    Ok(())
+}
+
 /// `wallet restore`, from a shell: the key the words make, in the node's key's place, on the owner's yes.
 fn restore_from_shell(keys: &dyn KeyStore, key_in_file: bool, words: &str) -> Result<RestoreView, String> {
     shell_owner_yes(keys, key_in_file, "Something on this computer is asking Unbrowse to replace this node's key with the one some recovery words make: the node would then earn and pay as that key. Allow it only if you ran `unbrowse-node wallet restore` yourself just now.")?;
@@ -1012,6 +1023,7 @@ fn backup_cli(export: bool, file: &str) -> i32 {
             log_key_event("Exported an encrypted backup of the node's key");
             Ok(format!("wrote an encrypted backup of {} to {file}: keep it, and its passphrase, off this machine", v.address))
         } else {
+            no_node_holds_the_key()?;
             let backup = std::fs::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
             Ok(match import_from_shell(keys.as_ref(), root_in_file(), &backup, pass)? {
                 RestoreView { address, previous: Some(p) } => format!("restored {address}; the key for {p} is kept beside it. Sign in again: a sign-in names the key it was made for"),
