@@ -104,9 +104,12 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
         if reply["ok"].as_bool() == Some(true) && a_check {
             reply["ok"] = json!(false);
             reply["error"] = json!("the site answered with a page that asks for a person, not the page asked for");
+            let page = json!({ "action": "look", "site": route.site, "url": route.root });
+            crate::outcome::Said::new(crate::outcome::Outcome::Challenge, "call.asks_a_person").then("unbrowse_challenge", page).put(reply);
         } else if reply["ok"].as_bool() == Some(true) && goal::answers_the_walk(&route, &asked, &reply["data"]) {
             reply["ok"] = json!(false);
             reply["error"] = json!("it answered what the route was learned on, not what this call asked: the value did not reach the site");
+            crate::outcome::Said::new(crate::outcome::Outcome::CallFailed, "call.answers_the_walk").put(reply);
         }
     }
     called
@@ -131,7 +134,7 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
 /// not the route that was chosen, and is not sent. The check is made on the very record the call runs.
 pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>, seen_write: Option<bool>) -> Result<Value, Fail> {
     if store::load_settings().paused {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+        return Err((StatusCode::SERVICE_UNAVAILABLE, crate::outcome::PAUSED.into()));
     }
     // The record loaded here is the one the vault is checked against and the call runs.
     let route = store::load_route(&id).or_else(|| is_network_entry(&id).then(|| share::cached(&id)).flatten());
@@ -154,6 +157,7 @@ pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inp
         return Err((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()));
     }
     let entry = entry_called(&id, route.as_ref());
+    let asked: Vec<String> = inputs.values().cloned().collect();
     let called = match route {
         // A body this node keeps runs free.
         // An agent's call runs the route without what the owner's own session gave it (`Route::usable_by_an_agent`): the
@@ -177,7 +181,7 @@ pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inp
                     Err((code, e)) => Err((code, said(Value::String(e)).as_str().unwrap_or_default().to_string())),
                 }
             };
-            let Some((e, bounty)) = due else { return named_now(finish(node, entry, free(inputs, fields).await), now.as_deref(), &id) };
+            let Some((e, bounty)) = due else { return named_now(finish(node, entry, free(inputs, fields).await), now.as_deref(), &id, &asked) };
             match call_entry(node, a, &format!("{e:#x}"), inputs.clone(), "", ForGoal::default(), fields.clone()).await {
                 // A paid try that couldn't start (the fee over the owner's maximum or the key's cap, no node serving the
                 // body, the chain unread) sent nothing: the call runs free, as it would have.
@@ -204,7 +208,7 @@ pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inp
         }
         None => call_entry(node, a, &id, inputs, "", ForGoal::default(), fields).await,
     };
-    named_now(finish(node, entry, called), now.as_deref(), &id)
+    named_now(finish(node, entry, called), now.as_deref(), &id, &asked)
 }
 
 /// A call's answer, once a use that ran and failed has demoted the entry in this node only (R5.4), as one a goal picked
@@ -219,7 +223,12 @@ fn finish(node: &Node, entry: Option<alloy::primitives::FixedBytes<32>>, called:
 }
 
 /// A call's answer under the route that took the place of the one asked for (`now`, `id` the one asked for), saying so.
-fn named_now(called: Result<Value, Fail>, now: Option<&str>, id: &str) -> Result<Value, Fail> {
+/// An answer that lists nothing for the values asked (`asked`) says so (`outcome::answered_with`).
+fn named_now(called: Result<Value, Fail>, now: Option<&str>, id: &str, asked: &[String]) -> Result<Value, Fail> {
+    let called = called.map(|mut answer| {
+        crate::outcome::answered_with(&mut answer, asked);
+        answer
+    });
     match (called, now) {
         (Ok(mut answer), Some(now)) => {
             if let Some(o) = answer.as_object_mut() {
@@ -596,7 +605,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     let frames = heal_frames(node, &id);
     let run = route.clone();
     let opener = node.clone();
-    let r = tokio::task::spawn_blocking(move || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener)))
+    // A call that heals by walking its page again ends that walk on its ask's stop flag.
+    let stop = super::mcp::ask_stop();
+    let r = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener))))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)));
@@ -710,6 +721,14 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     let notes: Vec<String> = notes.into_iter().chain(r.fell_back.iter().cloned()).collect();
     if !notes.is_empty() {
         out["notes"] = json!(notes);
+    }
+    // The sandbox ran none of the page's code: the reply names its reader, the fact and the next steps, typed; a call
+    // that failed for it says it as its outcome's cause.
+    if let Some(u) = &r.unheld {
+        out["held_back"] = crate::outcome::held_back(u);
+        if !r.ok {
+            crate::outcome::unheld_said(u).put(&mut out);
+        }
     }
     if let Some(f) = &route.fetched {
         out["network"] = json!({

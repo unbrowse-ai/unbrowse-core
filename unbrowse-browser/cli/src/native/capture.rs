@@ -75,6 +75,7 @@ pub fn flush(state: &mut DaemonState, all: bool) {
             unread.iter().for_each(|id| log.queue(id));
         }
     }
+    let pages = state.browser.as_ref().map(|b| b.pages_list()).unwrap_or_default();
     let Some(log) = state.capture.as_mut() else { return };
     let due = if all { log.drain_pending() } else { log.settled() };
     for request_id in due {
@@ -90,10 +91,23 @@ pub fn flush(state: &mut DaemonState, all: bool) {
         };
         let t = entry.seen_at;
         let resource_type = entry.resource_type.clone();
+        let tab = tab_of_session(&pages, entry.hop.session());
         if let Some(log) = state.capture.as_mut() {
-            log.write(json!({ "type": "exchange", "t": t, "resourceType": resource_type, "entry": har_entry_to_json(entry) }));
+            let mut line = json!({ "type": "exchange", "t": t, "resourceType": resource_type, "entry": har_entry_to_json(entry) });
+            if let Some(tab) = tab {
+                line["tab"] = json!(tab);
+            }
+            log.write(line);
         }
     }
+}
+
+/// The label of the tab whose page a request was seen on (its DevTools session is the page's own), so a reader can
+/// tell one tab's requests from another's in a log the site's tabs share. None for a frame's or a worker's session, a
+/// tab with no label, or a session not known.
+pub(crate) fn tab_of_session(pages: &[super::browser::PageInfo], session: Option<&str>) -> Option<String> {
+    let session = session?;
+    pages.iter().find(|p| p.session_id == session).and_then(|p| p.label.clone())
 }
 
 /// Logs a page-driving action, stamped with the moment before it runs. For typed text, also
@@ -475,6 +489,27 @@ mod unread_tests {
         let log = std::fs::read_to_string(dir.path().join("walk.jsonl")).unwrap();
         assert_eq!(log.lines().count(), 1, "{log}");
         assert!(log.contains("answered"), "{log}");
+    }
+
+    /// A request is written with the label of the tab whose page sent it: two tabs on one site share a log, and a
+    /// reader of one tab's step reads that tab's requests only. A frame's session, or a tab with no label, names none.
+    #[test]
+    fn a_request_names_the_tab_that_sent_it() {
+        let page = |label: Option<&str>, session: &str| super::super::browser::PageInfo {
+            tab_id: 1,
+            label: label.map(String::from),
+            target_id: format!("target-{session}"),
+            session_id: session.to_string(),
+            url: "https://shop.example/".into(),
+            title: String::new(),
+            target_type: "page".into(),
+        };
+        let pages = [page(Some("ua"), "s-a"), page(Some("ub"), "s-b"), page(None, "s-c")];
+        assert_eq!(tab_of_session(&pages, Some("s-a")).as_deref(), Some("ua"));
+        assert_eq!(tab_of_session(&pages, Some("s-b")).as_deref(), Some("ub"));
+        assert_eq!(tab_of_session(&pages, Some("s-c")), None, "no label");
+        assert_eq!(tab_of_session(&pages, Some("frame-session")), None, "a frame's own session");
+        assert_eq!(tab_of_session(&pages, None), None);
     }
 
     /// A call whose answer nobody read is written once it has waited, or as the session closes; one with no answer yet,

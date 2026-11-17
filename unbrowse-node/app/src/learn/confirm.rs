@@ -90,6 +90,15 @@ pub fn served_by_the_browser(route: &Route, given: &HashMap<String, String>) -> 
     !route.write && route.socket.is_none() && (stands_on_one_sighting(route) || route.heard.records_at.is_none()) && !moved(route, given).is_empty()
 }
 
+/// What the walk `trace` that taught `route` answered the ask with: the walk's own call of the route
+/// (`its_call`), read as the route reads its answer (`as_the_route_reads`) for the values asked (`given`). The first
+/// reply of a learn is this answer, the browser's for this value; the route's own first call confirms it behind the
+/// reply. None where the walk made no answered call of the route.
+pub fn walks_answer(route: &Route, trace: &Trace, given: &HashMap<String, String>) -> Option<serde_json::Value> {
+    let j = its_call(route, trace)?;
+    as_the_route_reads(route, &trace.exchanges[j], &asked_of(route, given))
+}
+
 /// The call of `trace` that is `route`'s target, answered: the last request the step would send, with a 2xx reply.
 fn its_call(route: &Route, trace: &Trace) -> Option<usize> {
     its_calls(route, trace).first().copied()
@@ -880,6 +889,17 @@ mod tests {
         HashMap::from([("q".to_string(), "glass".to_string())])
     }
 
+    /// A learn's first reply is the walk's own answer for the asked value, read as the route reads it: the records the
+    /// route's own first call would have answered (the walk's call is that call), from the walk's own call of the
+    /// route and never from another call of the page (the strip beside it). A walk that made no such call has none.
+    #[test]
+    fn a_learns_first_answer_is_the_walks_own_call_read_as_the_route_reads() {
+        let brass = HashMap::from([("q".to_string(), "brass".to_string())]);
+        assert_eq!(walks_answer(&route(), &walk("brass", true), &brass), Some(records("brass")));
+        assert_eq!(walks_answer(&route_with_its_pages(), &walk_and_its_next_page("brass"), &brass), Some(records("brass")), "the route's own call, not the page's next page");
+        assert_eq!(walks_answer(&route(), &walk("brass", false), &brass), None, "the walk made no call of the route");
+    }
+
     /// The route answers the new value with the records the browser's walk got for it: the two agree, and the route is
     /// confirmed. Its call failing is no agreement.
     #[test]
@@ -1428,7 +1448,7 @@ mod tests {
         let (whole, cut) = (records("glass"), serde_json::json!({ "query": "glass", "results": [records("glass")["results"][0]] }));
         let path = home.join("whole.json");
         std::fs::write(&path, serde_json::to_vec(&whole).unwrap()).unwrap();
-        let t = crate::run::Truncated { kept_bytes: 10, total_bytes: 100, cuts: Vec::new(), whole: Some(path.to_string_lossy().into_owned()), note: String::new() };
+        let t = crate::run::Truncated { kept_bytes: 10, total_bytes: 100, cuts: Vec::new(), whole: Some(path.to_string_lossy().into_owned()), left_out: Vec::new(), next_page: None, note: String::new() };
         assert_eq!(the_whole(Some(cut.clone()), Some(&t)), Some(whole.clone()));
         assert_eq!(the_whole(Some(cut.clone()), None), Some(cut.clone()));
         let gone = crate::run::Truncated { whole: None, ..t };
