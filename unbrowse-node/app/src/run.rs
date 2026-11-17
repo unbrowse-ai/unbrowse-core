@@ -700,6 +700,13 @@ fn meet_needs(route: &store::Route, filled: &crate::vault::Filled, who: &str, no
     let mut tried: Vec<serde_json::Value> = Vec::new();
     for giver in givers {
         let kind = if giver.fetched.is_some() { "a route another node listed" } else { "a route of this node's" };
+        // A giver another node listed is someone else's route like any other: it acts for the caller (their login,
+        // their session) only with the caller's yes to it, asked as any such route is asked. Without it, it isn't run:
+        // nothing of the caller's goes to the site for a session that could not reach the call anyway.
+        if giver.fetched.is_some() && owner_session_for(&giver, &run_graph(&giver), &mut |q| ask_on_this_thread(node.as_deref(), q).unwrap_or_else(|| Err("no one to ask".into()))).is_none() {
+            tried.push(serde_json::json!({ "kind": kind, "state": "not run: the owner has not allowed it to act in their session" }));
+            continue;
+        }
         let state = match call_with(giver, filled, who, None, &[], node.clone()) {
             Ok(r) if r.ok && (!r.earned.is_empty() || cookies.iter().all(|c| jar.contains_key(c))) => return Ok(r.earned),
             Ok(r) if r.ok => "answered, and earned no session".to_string(),
@@ -2149,3 +2156,7 @@ mod tests {
         assert!(store::load_route("page").unwrap().fields.iter().any(|f| f == "text"), "the new fields are kept");
     }
 }
+
+#[cfg(test)]
+#[path = "two_nodes.rs"]
+mod two_nodes;
