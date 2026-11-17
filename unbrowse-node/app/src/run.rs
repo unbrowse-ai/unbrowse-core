@@ -67,6 +67,10 @@ pub struct CallResult {
     /// place, None a route with no place seen. The reply says it as `records`.
     #[serde(skip)]
     pub records: Option<Option<usize>>,
+    /// The session a route that gives it earned for its caller, by cookie name (`RouteClient::session_earned`): handed
+    /// to the call that needed it, never said to the caller.
+    #[serde(skip)]
+    pub earned: HashMap<String, String>,
 }
 
 /// How much answer a reply carries. An answer over it is cut down, never silently: the reply's `truncated` says
@@ -296,6 +300,10 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // What the call costs the owner's machine (`learn.rung`), and the model requests made before it began.
     let mut made = unbrowse_learn::Made::default();
     let model_before = unbrowse_learn::judge::requests_made();
+    // What the route needs before any step is sent, met from the caller's own session or a route of the caller's that
+    // gives it, run first; a need nothing meets is one answer that names it (docs/ROUTE-GRAPH.md §4).
+    let given = meet_needs(&route, filled, who, node.clone())?;
+    let mut earned: HashMap<String, String> = HashMap::new();
     let mut fell_back: Vec<String> = Vec::new();
     // A failure comes back twice: as the caller is told it, and whole, for the owner's log; and a third time as its
     // variant and status alone (`failure_variant`), the only words of it a bug report may carry.
@@ -346,7 +354,12 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                 Some((body, digest)) => client.with_owner_consent(body, digest),
                 None => client,
             };
-            let client = client.with_held_inputs(filled.held.clone(), &route.site);
+            let client = client.with_held_inputs(filled.held.clone(), &route.site).with_given(given.clone());
+            #[cfg(test)]
+            let client = match TEST_WIRE.with(|w| w.get()) {
+                Some(wire) => client.with_wire(wire),
+                None => client,
+            };
             // Held, a failed call fails as it failed: nothing of the node's own mends it (`own_asks::Ask::Heal`).
             if own_asks::held(own_asks::Ask::Heal) { client.holding_the_heal() } else { client }
         };
@@ -435,6 +448,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             eprintln!("   [call] {}: ran {}", route.id, if answered_by.ran_body() { "the body it was learned as by example" } else { "its graph, the body beside it" });
         }
         browser_used = answered_by.used_browser();
+        if route.graph.gives.iter().any(|g| g.thing == unbrowse_learn::graph::Thing::Session) {
+            earned = answered_by.session_earned();
+        }
         fell_back = answered_by.fell_back();
         made = answered_by.made().clone();
         // A choice made again on the page, or a sign-in, was the browser's work for this call.
@@ -606,7 +622,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
     }
     let variant = variant.filter(|_| !ok);
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, browser: browser_used, fell_back, learned_again: None, records })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, browser: browser_used, fell_back, learned_again: None, records, earned })
 }
 
 /// What the owner is asked before a route that came from another node runs: a write of it sends a value an earlier step
@@ -644,6 +660,57 @@ pub fn session_reads_in_writes(route: &store::Route) -> Option<String> {
 
 /// The graph a call of `route` runs: the route's, its page origin filled in for a route learned before graphs said it
 /// (the page goes out from the page it was learned on all the same).
+/// A test's site in place of the wire, for the calls this thread makes (`two_nodes`).
+#[cfg(test)]
+thread_local! {
+    pub static TEST_WIRE: std::cell::Cell<Option<fn() -> Box<dyn unbrowse_learn::replay::Fetch>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The cookies `graph` sends from the caller's session, by name: what its need for the session stands for.
+fn session_cookies(graph: &unbrowse_learn::Graph) -> Vec<String> {
+    let mut names: Vec<String> = graph.steps.iter().flat_map(|s| &s.fields).filter_map(|f| match (&f.loc, &f.class) {
+        (unbrowse_learn::Loc::Cookie(n), unbrowse_learn::graph::Class::Minted { .. }) => Some(n.clone()),
+        _ => None,
+    }).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The needs pass: for each thing `route` needs, nothing when the caller's own session already holds it, else the
+/// routes of the caller's that give it for the same site (the giver index: by site and thing, never a route id), the
+/// node's own first, each run as a call of its own under the caller's session and every rule a call is held to. What
+/// the first that answers earned is handed to the call. None that does is one typed answer naming the need and what was
+/// tried, never a value: the browser doing the agent's own request is then the only fallback, and the node starts no
+/// walk of its own to meet it.
+fn meet_needs(route: &store::Route, filled: &crate::vault::Filled, who: &str, node: Option<std::sync::Arc<crate::Node>>) -> Result<HashMap<String, String>, String> {
+    if !route.graph.needs.contains(&unbrowse_learn::graph::Thing::Session) {
+        return Ok(HashMap::new());
+    }
+    let cookies = session_cookies(&route.graph);
+    let jar: HashMap<String, String> = unbrowse_learn::client::jar_name(&route.graph).map(|h| store::read_json(&store::jar_path(&h), &unbrowse_files::JAR)).unwrap_or_default();
+    if !cookies.is_empty() && cookies.iter().all(|c| jar.contains_key(c)) {
+        return Ok(HashMap::new());
+    }
+    let mut givers: Vec<store::Route> = store::load_routes()
+        .into_iter()
+        .filter(|g| g.id != route.id && g.site == route.site && g.graph.needs.is_empty() && g.graph.gives.iter().any(|x| x.thing == unbrowse_learn::graph::Thing::Session))
+        .collect();
+    givers.sort_by_key(|g| g.fetched.is_some());
+    let mut tried: Vec<serde_json::Value> = Vec::new();
+    for giver in givers {
+        let kind = if giver.fetched.is_some() { "a route another node listed" } else { "a route of this node's" };
+        let state = match call_with(giver, filled, who, None, &[], node.clone()) {
+            Ok(r) if r.ok && (!r.earned.is_empty() || cookies.iter().all(|c| jar.contains_key(c))) => return Ok(r.earned),
+            Ok(r) if r.ok => "answered, and earned no session".to_string(),
+            Ok(r) => r.variant.unwrap_or_else(|| "failed".into()),
+            Err(_) => "refused before anything was sent".into(),
+        };
+        tried.push(serde_json::json!({ "kind": kind, "state": state }));
+    }
+    Err(format!("needs {}", serde_json::json!({ "thing": "session", "site": route.site, "givers": tried })))
+}
+
 fn run_graph(route: &store::Route) -> unbrowse_learn::Graph {
     let mut graph = route.graph.clone();
     graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
@@ -1637,7 +1704,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new(), learned_again: None, records: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new(), learned_again: None, records: None, earned: HashMap::new() };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);

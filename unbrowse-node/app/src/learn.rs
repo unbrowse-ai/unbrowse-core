@@ -2895,6 +2895,22 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
             unbrowse_learn::paging::place_optional(step, &unbrowse_learn::Loc::Query(key.clone()), key, Some("2"));
         }
     }
+    // A sign-in the rest of the walk sends the cookies of is learned once, as its own route that gives the session, and
+    // this route needs the session instead of carrying it (docs/ROUTE-GRAPH.md §5). A cycle of needs is said and the
+    // steps stay inline.
+    let mut giver = None;
+    match unbrowse_learn::graph::split_at_session(&graph) {
+        Ok(Some(split)) => {
+            let at = split.giver.steps.last().map(|s| format!("{} {}", s.method, s.url)).unwrap_or_default();
+            let gid = hex::encode(&Keccak256::digest(format!("gives session {at}").as_bytes())[..8]);
+            giver = Route::from_graph(gid, format!("sign in to {}", target.url.host_str().unwrap_or_default()), root.to_string(), split.giver);
+            if giver.is_some() {
+                graph = split.taker;
+            }
+        }
+        Ok(None) => {}
+        Err(why) => eprintln!("   [learn] the walk's sign-in stays in the route: {why}"),
+    }
     let mut route = Route::from_graph(id, what, root.to_string(), graph).ok_or_else(|| "the route has no target step".to_string())?;
     route.body = body;
     route.offer_the_bodys_slots();
@@ -3012,6 +3028,13 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     route.walk_without_fragment = walk_without_fragment(root, visited, walked);
     // Both judged now, by this build's rules: a route judged by others is read as unjudged.
     route.read_by = Some(store::ReadBy::current());
+    if let Some(mut g) = giver {
+        g.page_made = page_made(&g.graph, walked, root);
+        g.walk_without_fragment = route.walk_without_fragment;
+        g.read_by = route.read_by;
+        withhold_secrets(&mut g, &trace.inputs)?;
+        route.giver = Some(Box::new(g));
+    }
     Ok(route)
 }
 

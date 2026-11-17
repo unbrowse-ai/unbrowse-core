@@ -472,6 +472,10 @@ pub struct Route {
     /// and what shrinking left out. The node's own record, for a later look to read; never shared, stripped as the body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<Checked>,
+    /// The route the same walk's sign-in became (`graph::split_at_session`): it gives the session this route needs, and
+    /// is saved beside it, as a route of its own. Never written into this route's file.
+    #[serde(skip)]
+    pub giver: Option<Box<Route>>,
     pub graph: Graph,
 }
 
@@ -1006,6 +1010,10 @@ fn write_route(route: &Route) -> Result<(), String> {
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn save_route(route: &Route) -> Result<(), String> {
+    // The sign-in the walk's route needs is a route of its own, kept with it: learned once, needed by the rest.
+    if let Some(giver) = &route.giver {
+        save_route(giver)?;
+    }
     let _held = routes_held();
     write_route(route)
 }

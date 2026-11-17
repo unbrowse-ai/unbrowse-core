@@ -79,3 +79,7 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "ve
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# The two-node test calls through the node's own call path over a fake site (`RouteClient::with_wire`).
+unbrowse-learn = { path = "../crates/learn", features = ["test-wire"] }
