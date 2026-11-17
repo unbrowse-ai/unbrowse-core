@@ -114,6 +114,19 @@ So to ship a release:
 
 4. Watch it (`gh run watch`), then check the release page and `npm view unbrowse version`.
 
+**The promotion gate (UNB-208).** A tag publishes only when the tree it ships has 98% line coverage or more in each of
+`unbrowse-node`, `unbrowse-browser/core`, `unbrowse-browser/cli` and both SDKs, and its whole task bank lost no task the
+last promoted build had right, holds no confident wrong answer, and passes at least as many tasks as that build did
+(`test-banks/gate/promoted.json`, the floor). release.yml's `version` job runs it before anything is built
+(`.github/scripts/promotion-gate.sh`), reading the artifacts CI kept for that tree when the release branch was pushed:
+`coverage-summary-<tree>` (coverage.yml) and `gate-bank-full-<tree>` (gate-bank.yml, the whole bank, a few hours on
+macOS). A pull request into `main` shows the same verdict (promotion-gate.yml). When it refuses it names each rule
+unmet; nothing ships until the release branch meets them. A changed task verdict is re-read by hand, one site at a
+time, and recorded in `test-banks/gate/rereads.json` before it is called a regression or cleared. After a release goes
+out, record its bank run as the new floor in a pull request: `python3 .github/scripts/promotion_gate.py record
+--bank-results results.jsonl --build vX.Y.Z --out test-banks/gate/promoted.json`. Exclusions from the coverage count
+are in `docs/COVERAGE-EXCLUSIONS.md`, each approved by Lewis.
+
 To release a ref again (a new run, so a new prerelease number), run it by hand on that ref:
 `gh workflow run release.yml --repo unbrowse-ai/unbrowse-core --ref release/X.Y`.
 
@@ -589,6 +602,9 @@ jobs that can't.
 | `ci.yml` (CI) | push to `main`, `staging` or `release/**`, pull requests, by hand | `sdk-typescript`, `sdk-python` (3.9, 3.13), `ui`, `telemetry`, `settlement` on `blacksmith-2vcpu-ubuntu-2404`; `engine` on `blacksmith-4vcpu-ubuntu-2404`; `node` and `window` on `blacksmith-6vcpu-macos-latest`; `elsewhere` on `blacksmith-4vcpu-ubuntu-2204` and `blacksmith-4vcpu-windows-2025` |
 | `release.yml` (Release) | CI passing on a push to `staging` or `release/**`, a pushed `vX.Y.Z` tag, by hand | §2 |
 | `main-source-guard.yml` | pull requests into `main` or `release/**` | fails one into `main` from anything but `release/*`, and one into a release branch not titled `fix:` |
+| `coverage.yml` (Coverage) | pull requests into `staging`, `release/**` or `main`; pushes to `staging` and `release/**`; by hand | line coverage per part: `rust-node` on `blacksmith-8vcpu-ubuntu-2404`, `rust-browser` on `blacksmith-4vcpu-ubuntu-2404`, the SDKs and the contracts (reported apart) on `blacksmith-2vcpu-ubuntu-2404`; posts one comment on a pull request and never blocks it; keeps `coverage-summary-<tree>` for the promotion gate |
+| `gate-bank.yml` (Gate bank) | push to `staging` (the six-task slice), nightly on staging and every push to `release/**` (the whole bank), by hand | the task gate's bank through a scratch node's MCP, a model as client and judge, on `blacksmith-6vcpu-macos-latest`; no pull request starts it (it holds a model credential); keeps `gate-bank-<scope>-<tree>` |
+| `promotion-gate.yml` (Promotion gate) | pull requests, pushes to `staging` and `release/**` | the gate's own tests and its refusal of staging as measured on 17 Nov 2026; on a pull request into `main`, the gate's verdict on the release branch's tree |
 | `qa.yml` | nightly on staging, by hand | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
 | `claude.yml`, `claude-review.yml` | `@claude` mentions, pull requests | `blacksmith-2vcpu-ubuntu-2404` |
 

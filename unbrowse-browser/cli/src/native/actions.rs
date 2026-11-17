@@ -174,6 +174,13 @@ pub struct HarHop {
     answered_at: Option<f64>,
 }
 
+impl HarHop {
+    /// The DevTools session the request was seen on, when known.
+    pub(crate) fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+}
+
 /// Unbrowse fork: the `Network.*ExtraInfo` reports waiting for the hop they belong to. They name only the chain, and
 /// Chrome sends them as a stream of their own beside the main events: measured on Chrome 155, a three-hop redirect gives
 /// all three `requestWillBeSent` first and all three pairs of reports after, or the other way round. Within a chain they
@@ -2099,6 +2106,10 @@ impl DaemonState {
                 }
             }
             self.fetch_pending_post_bodies().await;
+            super::capture::flush(self, false);
+        } else if self.capture.as_ref().is_some_and(|log| log.has_pending()) {
+            // Nothing new finished, but what finished before may have settled since: a page gone quiet after its last
+            // call writes that call now, not when something else happens on it.
             super::capture::flush(self, false);
         }
 
@@ -15325,6 +15336,23 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 
 #[cfg(test)]
 mod tests {
+    /// A request that finished and then the page went quiet: no event after it, no command. It is written once its
+    /// settle has passed, by the next tick, not left waiting for something else to finish (an eval's own fetch on a
+    /// quiet page, or a click's last call before the page goes still, were written only by the agent's next command).
+    #[tokio::test]
+    async fn a_settled_request_is_written_on_a_quiet_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = super::DaemonState::new();
+        state.capture = crate::native::capture::CaptureLog::open_in(dir.path(), "quiet");
+        state.har_recording = true;
+        state.har_entries.push(super::test_har_entry("last-call", Some(200)));
+        state.capture.as_mut().unwrap().queue("last-call");
+        tokio::time::sleep(crate::native::capture::SETTLE + std::time::Duration::from_millis(50)).await;
+        state.apply_drained_events(super::DrainedEvents::default()).await.unwrap();
+        let log = std::fs::read_to_string(dir.path().join("quiet.jsonl")).unwrap_or_default();
+        assert!(log.contains("last-call"), "{log}");
+    }
+
     /// Unbrowse fork: what `diff snapshot` compares with (`snapshot_baseline`).
     mod diff_baseline {
         use super::super::{

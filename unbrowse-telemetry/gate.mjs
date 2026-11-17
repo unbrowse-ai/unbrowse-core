@@ -73,6 +73,12 @@ for (const name of ["funnel", "funnel_by_from", "arms"]) {
   check(q.status === 200 && Array.isArray(q.body.rows), `the ${name} question answers (got ${q.status})`);
 }
 
+// One install by its id, as the site's /admin Journey asks it: the gate's own, which just made a good call.
+const one = await stat(`install?id=${GATE}`);
+const row = one.body.rows?.[0];
+check(one.status === 200 && row?.install_id === GATE && row.first_good_call !== null && row.from_tag === "internal", `the install question answers the gate's install with its tag and first good call (got ${one.status} ${JSON.stringify(row ?? null)})`);
+check((await stat("install?id=not-an-install")).status === 400, "the install question refuses an id off its shape");
+
 let installs = 0;
 const inst = await stat("installs");
 check(inst.status === 200, `the installs question answers (got ${inst.status})`);
@@ -83,4 +89,4 @@ if (fails.length) {
   for (const f of fails) console.log(`FAIL ${f}`);
   process.exit(1);
 }
-console.log(`TELEMETRY_GATE_OK url=${base} kept=+2 from=ok installs=${installs}${real ? " real=yes" : ""}`);
+console.log(`TELEMETRY_GATE_OK url=${base} kept=+2 from=ok install=ok installs=${installs}${real ? " real=yes" : ""}`);

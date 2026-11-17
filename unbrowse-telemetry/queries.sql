@@ -131,3 +131,22 @@ SELECT arm,
        SUM(settled) AS settled,
        SUM(settled AND good_7d) AS settled_good_call_7d
 FROM armed GROUP BY arm ORDER BY arm;
+
+-- name: install
+-- One install, by its install id: GET /v1/stats/install?id=<32 hex>. The id is checked against its shape and bound as
+-- a value (src/sql.js PARAMS), never written into the SQL. When it was first and last seen, its first source tag, its
+-- first tool call and its first good call (Unix seconds, the hour each arrived), and how many calls and good calls it
+-- made. No row for an install with no events. The site's /admin Journey reads it for a signed-in node (UNB-179).
+SELECT install_id,
+       MIN(received_hour) AS first_seen,
+       substr(MIN(CASE WHEN from_tag IS NOT NULL THEN printf('%012d|%s', received_hour, from_tag) END), 14) AS from_tag,
+       MIN(CASE WHEN event = 'tool_call' THEN received_hour END) AS first_call,
+       MIN(CASE WHEN event = 'tool_call' AND outcome = 'ok'
+                 AND tool IN ('unbrowse_do', 'unbrowse_call', '/v1/do', '/v1/routes/{id}/call', '/v1/remote/call/{id}')
+                THEN received_hour END) AS first_good_call,
+       MAX(received_hour) AS last_seen,
+       SUM(event = 'tool_call') AS calls,
+       SUM(event = 'tool_call' AND outcome = 'ok'
+           AND tool IN ('unbrowse_do', 'unbrowse_call', '/v1/do', '/v1/routes/{id}/call', '/v1/remote/call/{id}')) AS good_calls
+FROM events WHERE install_id = ?
+GROUP BY install_id;
