@@ -13,8 +13,10 @@ import { checkBatch, MAX_BODY_BYTES } from "./schema.js";
 import * as report from "./report.js";
 import { namedQueries } from "./sql.js";
 
-const COLUMNS = ["event", "version", "os", "install_id", "tool", "outcome", "duration_ms", "error_class"];
-const INSERT = `INSERT INTO events (received_hour, ${COLUMNS.join(", ")}) VALUES (?, ${COLUMNS.map(() => "?").join(", ")})`;
+// Each event field and the column it is kept in: `from` is a word SQL keeps for itself, so its column is from_tag.
+const COLUMNS = { event: "event", version: "version", os: "os", install_id: "install_id", tool: "tool", outcome: "outcome", duration_ms: "duration_ms", error_class: "error_class", from: "from_tag" };
+const FIELDS_KEPT = Object.keys(COLUMNS);
+const INSERT = `INSERT INTO events (received_hour, ${Object.values(COLUMNS).join(", ")}) VALUES (?, ${FIELDS_KEPT.map(() => "?").join(", ")})`;
 
 function answer(status, body) {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -81,7 +83,7 @@ export async function handle(request, env, now = Date.now(), fetcher = (url, ini
   const hour = hourOf(now);
   const insert = env.TELEMETRY_DB.prepare(INSERT);
   try {
-    await env.TELEMETRY_DB.batch(events.map((e) => insert.bind(hour, ...COLUMNS.map((c) => e[c] ?? null))));
+    await env.TELEMETRY_DB.batch(events.map((e) => insert.bind(hour, ...FIELDS_KEPT.map((f) => e[f] ?? null))));
   } catch {
     return answer(503, { error: "not kept; the node drops it" });
   }
