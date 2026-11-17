@@ -261,6 +261,17 @@ pub async fn reach_owner(watchers: impl Fn() -> usize, open: impl FnOnce() -> Re
     ))
 }
 
+/// Whether an ask can reach the owner, as an agent is told before it asks (`unbrowse_whoami`): a window of theirs is
+/// `watching`; none is, and the node opens one at the ask (`can_open`); or the owner keeps windows off this node
+/// (`off`), where [`reach_owner`] refuses every ask at once. Said up front so an agent doesn't find out by asking.
+pub fn owner_reach(watchers: usize, windows_off: bool) -> &'static str {
+    match (watchers > 0, windows_off) {
+        (true, _) => "watching",
+        (false, false) => "can_open",
+        (false, true) => "off",
+    }
+}
+
 /// Opens the owner's window, `unbrowse-window`: the one beside this program, else the one on the PATH. The window is
 /// the owner's, not the node's: it runs in its own process group (and, under a service manager, its own scope), so
 /// stopping or restarting the node leaves it open, and it isn't told it runs under the node's service.
@@ -1105,6 +1116,16 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(150), "it waited the whole time");
         assert!(!asks().iter().any(|a| a.site == "late.example"), "a lapsed ask leaves the list");
         assert!(busy("late.example").is_none(), "and the page is the agents' again");
+    }
+
+    /// An agent is told before it asks whether an ask can reach the owner: a window watching takes it whatever the
+    /// setting, none watching is opened at the ask, and with windows kept off the ask would only be refused.
+    #[test]
+    fn an_agent_is_told_before_it_asks_whether_the_owner_can_be_asked() {
+        assert_eq!(owner_reach(1, false), "watching");
+        assert_eq!(owner_reach(2, true), "watching");
+        assert_eq!(owner_reach(0, false), "can_open");
+        assert_eq!(owner_reach(0, true), "off");
     }
 
     /// An ask reaches the owner or says at once that it can't: a window already watching takes it; with none, the

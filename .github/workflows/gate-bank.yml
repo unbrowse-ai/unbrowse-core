@@ -1,0 +1,199 @@
+# The task gate's bank (UNB-208): the fixed tasks in test-banks/gate run through a scratch node's MCP, with a real
+# model as the client and as the judge (test-banks/gate/run_gate.py; AGENTS.md, "The task gate and the 13 November
+# rule").
+#
+#   push to staging       the slice (test-banks/gate/slice.json): six tasks right on staging on 17 Nov 2026. Red on a
+#                         confident wrong answer, or on a slice task right on the reference that is not right now
+#                         ("changed" until a person re-reads that site by hand)
+#   nightly, on staging   the whole bank: a number to read, and the floor's early warning
+#   push to release/**    the whole bank on the candidate: the run the promotion gate (release.yml, promotion-gate.yml)
+#                         reads, kept as the artifact `gate-bank-full-<tree>`
+#   by hand               either, on any branch
+#
+# No pull request starts it: a workflow that holds a model's credential takes no pull_request trigger
+# (.github/scripts/test/test_workflow_security.py). promotion-gate.yml checks the gate itself on every pull request.
+#
+# The model's credential sits only on the two steps that run the model, and they run nothing of this repository's but
+# the node's own MCP program, which the client starts: the locked Claude CLI is run on argument files a step without
+# the credential wrote (run_gate.py prepare and judges), and a step without it reads the results. The scratch nodes are
+# started before, without it. The agent gets only the node's tools: no shell, no web or files of its own.
+# Live sites change on their own: a red run is read, site by site, before anything is called a regression.
+name: Gate bank
+
+on:
+  push:
+    branches: [staging, "release/**"]
+  schedule:
+    - cron: '47 18 * * *'
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: slice or full
+        type: choice
+        options: [slice, full]
+        default: slice
+
+concurrency:
+  group: gate-bank-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  bank:
+    if: github.event_name != 'schedule' || github.ref == 'refs/heads/staging'
+    name: Gate bank (${{ (inputs.scope == 'slice' || github.ref == 'refs/heads/staging' && github.event_name == 'push') && 'slice' || 'full' }})
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    env:
+      SCOPE: ${{ (inputs.scope == 'slice' || github.ref == 'refs/heads/staging' && github.event_name == 'push') && 'slice' || 'full' }}
+      CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: echo "GATE=$RUNNER_TEMP/gate" >> "$GITHUB_ENV"
+      # The Claude CLI the bank runs: the locked one, its lifecycle scripts off, in a step with no secret.
+      - name: Install the pinned Claude CLI
+        run: npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+      - name: Pick the Claude credential that answers
+        id: credential
+        env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      # Restored, and saved straight after the build, before any node or model runs: a cache this job saves holds only
+      # what the build made. Its own key: no other workflow restores it.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: build-cache
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            unbrowse-node/target
+            unbrowse-browser/cli/target
+          key: gate-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}
+          restore-keys: gate-${{ runner.os }}-rust-1.99.1-
+      - name: Build the node and its browser
+        run: |
+          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
+      - name: Save the build's folders before anything else runs
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            unbrowse-node/target
+            unbrowse-browser/cli/target
+          key: gate-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}
+
+      # One fresh scratch node per round of twelve tasks, all started now, each stopped when its round ends: on 17 Nov
+      # 2026 one debug node grew from 57 MB to 3.6 GB in 13 minutes of bank tasks (programme 887958, BASELINE.md §4),
+      # and a node that big times tasks out.
+      - name: Start the scratch nodes and write the clients' runs
+        run: |
+          mkdir -p "$GATE"
+          if [ "$SCOPE" = slice ]; then pick="--slice test-banks/gate/slice.json"; per=6; else pick=""; per=12; fi
+          left=$(python3 -I test-banks/gate/run_gate.py left --out "$GATE/none.jsonl" $pick)
+          rounds=$(( (left + per - 1) / per ))
+          mcps=""
+          r=0
+          while [ "$r" -lt "$rounds" ]; do
+            dir="$RUNNER_TEMP/n$r"
+            PORT=$((17810 + r)) sh test-banks/popular-sites/scratch-node.sh "$dir" > "$GATE/node-$r.log" 2>&1 || { cat "$GATE/node-$r.log"; exit 1; }
+            token=$(cat "$dir/token")
+            echo "::add-mask::$token"
+            jq -n --arg unb "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" --arg token "$token" --arg node "http://127.0.0.1:$((17810 + r))" \
+              '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: $node, UNBROWSE_AGENT_TOKEN: $token}}}}' > "$dir/mcp.json"
+            rm -f "$dir/token"
+            mcps="$mcps --mcp $dir/mcp.json"
+            r=$((r + 1))
+          done
+          python3 -I test-banks/gate/run_gate.py prepare --dir "$GATE/runs" $mcps --per "$per" $pick \
+            --claude "$CLAUDE_BIN" --build "$GITHUB_SHA debug"
+          echo "$left task(s) in $rounds round(s)"
+
+      # The credential is here and in the judges' step alone. Each run is the locked CLI on its argument file, three at
+      # a time, under an alarm (20 minutes a task, as the unbrowse6 harness gives); a round's node stops when it ends.
+      - name: The clients
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          r=0
+          while [ -d "$GATE/runs/round-$r" ]; do
+            for f in "$GATE/runs/round-$r"/*.args; do
+              while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 2; done
+              perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
+                1200 "$CLAUDE_BIN" "$f" < /dev/null > "${f%.args}.out" 2> "${f%.args}.err" &
+            done
+            wait
+            kill "$(cat "$RUNNER_TEMP/n$r/node.pid")" 2>/dev/null || true
+            echo "round $r done"
+            r=$((r + 1))
+          done
+
+      - name: Write the judges' runs
+        run: |
+          n=$(python3 -I test-banks/gate/run_gate.py judges --dir "$GATE/runs" --claude "$CLAUDE_BIN")
+          echo "$n answer(s) to judge"
+
+      - name: The judges
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          for f in "$GATE/runs/judge"/*.args; do
+            [ -e "$f" ] || continue
+            while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 2; done
+            perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
+              300 "$CLAUDE_BIN" "$f" < /dev/null > "${f%.args}.out" 2> "${f%.args}.err" &
+          done
+          wait
+
+      - name: The gate's verdict
+        id: verdict
+        if: ${{ !cancelled() }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          [ "$SCOPE" = slice ] && pick="--slice test-banks/gate/slice.json" || pick=""
+          python3 -I test-banks/gate/run_gate.py collect --dir "$GATE/runs" --out "$GATE/results.jsonl"
+          python3 -I test-banks/gate/run_gate.py score --out "$GATE/results.jsonl" $pick --md "$GATE/score.md" > /dev/null
+          status=0
+          python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$GATE/results.jsonl" $pick --md "$GATE/verdict.md" || status=$?
+          { echo "### Gate bank ($SCOPE), tree \`$tree\`"; cat "$GATE/verdict.md"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
+          # The slice's verdict is this run's; the whole bank's is the promotion gate's to give, so here it is read.
+          [ "$SCOPE" = full ] || exit "$status"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-bank-${{ env.SCOPE }}-${{ steps.verdict.outputs.tree || github.sha }}
+          path: |
+            ${{ env.GATE }}/results.jsonl
+            ${{ env.GATE }}/score.md
+            ${{ env.GATE }}/verdict.md
+          if-no-files-found: ignore
+          retention-days: 90

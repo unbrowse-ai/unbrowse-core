@@ -362,9 +362,29 @@ pub fn called(route: &crate::store::Route, given: &HashMap<String, String>, data
     let asked = asked(route, given);
     let since_load = since_load(&route.root, &asked);
     let values: Vec<String> = route.inputs.iter().filter(|i| !i.secret).filter_map(|i| given.get(&i.name).or(i.default.as_ref())).map(|v| v.trim().to_lowercase()).filter(|v| v.chars().count() >= 2).collect();
-    let answer = data.map(|d| Held { named: Some(super::confirm::lines_said(d).iter().any(|l| values.iter().any(|v| l.contains(v.as_str())))), ..held(route, d) });
+    let answer = data.map(|d| Held { named: Some(names_its_value(d, &values)), ..held(route, d) });
     let s = Sighting { at_ms: now_ms(), how: How::Call, asked, sent: Vec::new(), answer, walked: None, compared: None, ok, ms, rung, since_load };
     keep(&route.id, &s);
+}
+
+/// Whether an answer names one of the values it was asked (`values`, lowercased): a line of its text holds one, or one of
+/// its own values is one, whole, in any case: a thing named by a short id or a number (`"sku": "7731"`) is named, though
+/// no line of text holds it.
+fn names_its_value(data: &serde_json::Value, values: &[String]) -> bool {
+    if super::confirm::lines_said(data).iter().any(|l| values.iter().any(|v| l.contains(v.as_str()))) {
+        return true;
+    }
+    fn holds(v: &serde_json::Value, values: &[String], depth: usize) -> bool {
+        match v {
+            _ if depth > 32 => false,
+            serde_json::Value::String(s) => values.iter().any(|x| s.trim().to_lowercase() == *x),
+            serde_json::Value::Number(n) => values.iter().any(|x| n.to_string() == *x),
+            serde_json::Value::Array(items) => items.iter().any(|i| holds(i, values, depth + 1)),
+            serde_json::Value::Object(o) => o.values().any(|i| holds(i, values, depth + 1)),
+            _ => false,
+        }
+    }
+    holds(&super::confirm::as_records(data), values, 0)
 }
 
 /// The browser's walk `second` served the ask; `route` was called beside it and answered `answer`.
@@ -390,6 +410,19 @@ mod tests {
         assert_eq!(a.len(), 12);
         assert!(!a.contains("4f9c2b"));
         assert_ne!(a, mark_with(&[8u8; 32], "4f9c2b7d0e1a83f6c5d2"), "another node's key marks otherwise");
+    }
+
+    /// An answer that names its thing only by a short id or a number (no line of text holds it) still names it: a lookup
+    /// of item 7731 answered `{"item": {"sku": "7731", ...}}` said its value, and was read as saying none, so the next
+    /// item's own call could never stand.
+    #[test]
+    fn an_answer_that_names_its_thing_by_a_short_id_names_it() {
+        let item = serde_json::json!({ "item": { "sku": "7731", "name": "brass desk lamp", "price": 40 } });
+        assert!(names_its_value(&item, &["7731".to_string()]));
+        assert!(names_its_value(&serde_json::json!({ "count": 7731 }), &["7731".to_string()]), "a number");
+        assert!(!names_its_value(&item, &["8842".to_string()]));
+        assert!(names_its_value(&serde_json::json!({ "code": "Rt5Wn8Kd" }), &["rt5wn8kd".to_string()]), "in any case");
+        assert!(names_its_value(&serde_json::json!({ "title": "The brass desk lamp guide" }), &["brass desk lamp".to_string()]), "a line holding it, as before");
     }
 
     /// A request's parts are read as places, with the cookie header read as its cookies, by name.

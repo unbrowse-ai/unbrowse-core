@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
-import { handle } from "../src/index.js";
+import { handle, KEEP_DAYS } from "../src/index.js";
 import { client, migrate, namedQueries } from "../src/sql.js";
 import { fakeStore, sqlExec } from "./d1.mjs";
 
@@ -24,6 +24,7 @@ const post = (events) =>
   new Request("https://t/v1/events", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ events }) });
 const get = (name, token = TOKEN, method = "GET") =>
   new Request(`https://t/v1/stats/${name}`, { method, headers: token === null ? {} : { authorization: `Bearer ${token}` } });
+const install = (id) => get(`install${id === undefined ? "" : `?id=${encodeURIComponent(id)}`}`);
 
 test("a batch through the store is kept, one row per event, and a missing field is kept as null", async () => {
   const { db, env } = store();
@@ -36,6 +37,17 @@ test("a batch through the store is kept, one row per event, and a missing field 
   ]);
 });
 
+test("a kept batch deletes every event past KEEP_DAYS from the hour it arrived, and keeps the rest", async () => {
+  const { db, env } = store();
+  const day = 86_400_000;
+  const now = Date.UTC(2026, 10, 16, 3, 40);
+  await handle(post([event({ duration_ms: 1 })]), env, now - (KEEP_DAYS + 1) * day);
+  await handle(post([event({ duration_ms: 2 })]), env, now - KEEP_DAYS * day + 3_600_000);
+  const r = await handle(post([event({ duration_ms: 3 })]), env, now);
+  assert.equal(r.status, 204);
+  assert.deepEqual(db.prepare("SELECT duration_ms FROM events ORDER BY id").all().map((x) => x.duration_ms), [2, 3]);
+});
+
 test("a batch the store can't take is refused whole, and nothing is half kept", async () => {
   let n = 0;
   const { db, env } = store({ failOn: () => ++n === 2 });
@@ -46,11 +58,11 @@ test("a batch the store can't take is refused whole, and nothing is half kept", 
 
 test("queries.sql names its questions, and every one runs on the schema", async () => {
   const q = namedQueries(QUERIES);
-  assert.deepEqual(Object.keys(q), ["installs", "calls", "breaks", "times", "versions", "gate", "funnel", "funnel_by_from", "arms"]);
+  assert.deepEqual(Object.keys(q), ["installs", "calls", "breaks", "times", "versions", "gate", "funnel", "funnel_by_from", "arms", "install"]);
   const { env } = store();
   await handle(post([event(), event({ outcome: "failed", error_class: "site" })]), env);
   for (const name of Object.keys(q)) {
-    const r = await handle(get(name), env);
+    const r = await handle(name === "install" ? install(ID) : get(name), env);
     assert.equal(r.status, 200, name);
     assert.ok(Array.isArray((await r.json()).rows), name);
   }
@@ -200,4 +212,49 @@ test("arms counts a first good call within 7 days per one-letter arm, and settle
     { arm: "d", installs: 1, good_call_7d: 0, settled: 1, settled_good_call_7d: 0 },
     { arm: "e", installs: 3, good_call_7d: 2, settled: 2, settled_good_call_7d: 1 },
   ]);
+});
+
+test("install answers one install's first seen, tag, first call, first good call and last seen, by its id", async () => {
+  const { env } = store();
+  const t0 = Math.floor(Date.now() / 1000 / H) * H - 3 * D;
+  const [a, b] = ["a", "b"].map((x) => x.repeat(32));
+  await postAt(env, [
+    ...at(a, t0, [
+      [0, { ...START, from: "hn-e" }],
+      [1, { tool: "unbrowse_search" }],
+      [2, { tool: "unbrowse_do", outcome: "failed", error_class: "site" }],
+      [3, { tool: "unbrowse_do" }],
+      [4, { tool: "/v1/do" }],
+      [30, { ...START, from: "reddit" }],
+    ]),
+    ...at(b, t0, [[0, START], [1, { tool: "unbrowse_do" }]]),
+  ]);
+  const { rows } = await (await handle(install(a), env)).json();
+  assert.deepEqual(rows.map((r) => ({ ...r })), [{
+    install_id: a, first_seen: t0, from_tag: "hn-e", first_call: t0 + 1 * H, first_good_call: t0 + 3 * H,
+    last_seen: t0 + 30 * H, calls: 4, good_calls: 2,
+  }], "the first tag stays; a failed call and a search are calls, not good calls");
+  const other = (await (await handle(install(b), env)).json()).rows[0];
+  assert.equal(other.from_tag, null, "an install that sent no tag has none");
+  assert.equal(other.first_good_call, t0 + 1 * H);
+  assert.deepEqual((await (await handle(install("c".repeat(32)), env)).json()).rows, [], "an unknown install has no row");
+});
+
+test("install binds its id only after the id's shape is checked, and asks nothing of the store otherwise", async () => {
+  // A store that fails every question: a refused id must be refused before the store is asked (400, never 503).
+  const { env } = store({ fails: true });
+  for (const id of [undefined, "", "' OR 1=1 --", "A".repeat(32), "a".repeat(31), "a".repeat(33), `${"a".repeat(32)}' OR '1'='1`]) {
+    const r = await handle(install(id), env);
+    assert.equal(r.status, 400, String(id));
+  }
+  assert.equal((await (await handle(install(undefined), env)).json()).error, "install needs ?id=", "a missing id is said as missing");
+  assert.equal((await (await handle(install("' OR 1=1 --"), env)).json()).error, "id is not an allowed value");
+  // The token still guards it: a wrong one is the same 404 as anywhere on the door.
+  assert.equal((await handle(new Request(`https://t/v1/stats/install?id=${ID}`, { headers: { authorization: "Bearer wrong-token-of-a-length" } }), env)).status, 404);
+  // A value sent to a question that takes none is not bound into it.
+  const ok = store();
+  await handle(post([event()]), ok.env);
+  const r = await handle(get(`installs?id=${encodeURIComponent("x') UNION SELECT 1 --")}`), ok.env);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).rows[0].installs, 1);
 });
