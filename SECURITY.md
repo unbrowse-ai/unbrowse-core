@@ -107,6 +107,21 @@ takes the owner's yes too (below).
   read a file-kept root key. Nothing else moves off the dialog: the recovery phrase, vault passwords, spending caps and
   wallets still wait on it. `vault card approver dialog` turns it off with no question.
 
+- **Sign-in and code asks answered away from the machine (opt-in, UNB-147).** An agent's `ask_owner` (a two-step
+  code, a sign-in) waits on the owner's window by default, and is refused at once when no window can be reached. The
+  owner may let a device of theirs answer instead: the owner command `remote_answers` with `on: true`, which waits on
+  their yes in this dialog. The choice is kept in `~/.unbrowse/owner.remote-answers`, mode 0600, sealed with HMAC-SHA256
+  under a key derived from the root key, like the payment approver; a record the node's key didn't seal reads as off.
+  With it on, a program holding the owner token that calls `remote_answers` with `via` every few seconds counts as
+  reaching the owner (30 s), and `hands_answer` types the code it sends into the page's code field as the owner's own
+  typing: kept out of the walk record before Enter can send it, said as `[typed by the owner]` in anything the browser
+  returns to an agent, never logged and never in the command's answer. It is refused for an ask that no longer waits, for
+  a card payment's ask, for a page an agent's script ran in, and for a page with no field the node can find for a code.
+  The daemon hub's Telegram bot uses it behind its own flag (`UNBROWSE_SIGNIN_ANSWERS`, off by default): the owner
+  replies to its message with the code, and the bot deletes that message. **Limit:** with it on, any program running as
+  the owner's OS user that reads `owner.token` can answer an ask that waits, as it could already type into the page with
+  `hands_input`. `remote_answers` with `on: false` turns it off with no question.
+
 - **With a screen**, the node opens a native dialog itself (osascript on macOS, zenity or kdialog on Linux, a
   MessageBox on Windows).
   - Whether there is a screen is read from the node's own session before anything starts: on macOS whether the
@@ -262,7 +277,7 @@ owner's own account.
   writes through any property of any interface it has (an HTML or SVG link, an animated string's `baseVal`, a form's
   `action`, a refresh's content, an animation's values) or through `setAttribute`, and a value is made text once, so the
   text checked is the text written; it refuses a `script` element, an `on…` attribute, attribute nodes, HTML parsed
-  from a string (`innerHTML`, `outerHTML`, a shadow root's or a template's, `insertAdjacentHTML`, `setHTMLUnsafe`, `parseHTMLUnsafe`, `document.write`, `createContextualFragment`, `DOMParser`), markup for a frame (`srcdoc`, attribute or property), `document.open`, a worklet's module, a `blob:` address of its own making, XSLT and `execCommand`; and it may not change a script element (its type, text, source or address, or the text in it) nor insert, move, clone, import or adopt one or anything holding one, so a page's own inert, empty or template script can't be given the agent's code. Allowed, each for a reason measured in this browser (`e2e_no_markup_or_code_sink_reaches_the_pages_world`): the sanitizing `setHTML` and `Document.parseHTML` (they drop code); a `data:` document in a frame, an object or an embed (an origin of its own: it reads neither the page nor its cookie); an `about:srcdoc` frame (empty); and a blank frame's `eval`, an imported `data:` module, a timer's string and `Function` (they run in the agent's own world, where the cookie reads `{session}`). And neither the agent's script
+  from a string (every method or setter of any interface whose name holds `HTML`, found at run time rather than listed, so a new one is refused the day a browser ships it: `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `setHTMLUnsafe`, `parseHTMLUnsafe`, Chrome 157's `appendHTMLUnsafe`, `prependHTMLUnsafe`, `beforeHTMLUnsafe` and `afterHTMLUnsafe`, and the sanitizing `setHTML` and `Document.parseHTML` too; only `get…`, `is…` and `createHTMLDocument` stay open; `document.write`, `createContextualFragment`, `DOMParser`), markup for a frame (`srcdoc`, attribute or property), `document.open`, a worklet's module, a `blob:` address of its own making, XSLT and `execCommand`; and it may not change a script element (its type, text, source or address, or the text in it) nor insert, move, clone, import or adopt one or anything holding one, so a page's own inert, empty or template script can't be given the agent's code. Allowed, each for a reason measured in this browser (`e2e_no_markup_or_code_sink_reaches_the_pages_world`): a `data:` document in a frame, an object or an embed (an origin of its own: it reads neither the page nor its cookie); an `about:srcdoc` frame (empty); and a blank frame's `eval`, an imported `data:` module, a timer's string and `Function` (they run in the agent's own world, where the cookie reads `{session}`). And neither the agent's script
   (an element's `click()`, an event it dispatches, a form it submits) nor any command the browser takes (`click`,
   `dblclick`, `check`, `uncheck`, `press` on the focused element, a newline `type`d into a field) activates an element
   when anything that activation could reach is a script address the page holds, unless that address is a literal

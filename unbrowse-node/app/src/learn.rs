@@ -255,8 +255,13 @@ pub fn keep_candidate(walks: &Walks, walk: &str, index: usize, what: &str, who: 
 
 /// The walk, for `who`, reporting what the browser sees to `eye` as it goes.
 pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result<WalkView, String> {
+    walk_read(walks, url, id, who, eye).map_err(|why| why.to_string())
+}
+
+/// The same, a walk that failed said as what stood in its way (`walk_failed`).
+fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result<WalkView, Unlearned> {
     if let Some(why) = unwalkable(url, &store::load_settings().excluded) {
-        return Err(why);
+        return Err(why.into());
     }
     let parsed: url::Url = url.trim().parse().map_err(|e| format!("not a URL: {e}"))?;
     let host = parsed.host_str().ok_or("the URL has no host")?.to_string();
@@ -264,7 +269,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     // refuses makes it surer of the next, and a walk asks in up to four browsers.
     if let Some(left) = REFUSED.locked().get(&site_of(&host)).and_then(|at| rest_left(at.elapsed())) {
         let door = store::known_door(&site_of(&host)).map(|d| format!("; the door is {}", d.said())).unwrap_or_default();
-        return Err(format!("the walk failed: {host}'s door refused this node's browser a moment ago, and asking again at once makes a door surer: it is rested for another {} s{door}", left.as_secs()));
+        return Err(Unlearned::Door(format!("the walk failed: {host}'s door refused this node's browser a moment ago, and asking again at once makes a door surer: it is rested for another {} s{door}", left.as_secs()), "learn.rested"));
     }
     crate::browsers::apply();
     let id = id.to_string();
@@ -329,10 +334,9 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         // caller hears which one instead of only "refused". The refusal is in the capture the walk wrote before it
         // stopped; a site this node met before keeps its door when this capture says nothing.
         let walked = site_of(&host);
-        let door = trace_from_walk(&capture_dir, &session)
-            .and_then(|t| unbrowse_learn::graph::Door::met(&t, &walked))
-            .or_else(|| store::known_door(&walked));
-        match door {
+        let capture = trace_from_walk(&capture_dir, &session);
+        let door = capture.as_ref().and_then(|t| unbrowse_learn::graph::Door::met(t, &walked)).or_else(|| store::known_door(&walked));
+        let why = match door {
             Some(d) => {
                 store::note_door(&walked, &d);
                 // A site that has rested is forgotten as the next is noted: the list holds only sites still resting.
@@ -348,7 +352,8 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
                 format!("the walk failed: {e}; the door is {}", d.said())
             }
             None => format!("the walk failed: {e}"),
-        }
+        };
+        walk_failed(&e.to_string(), why, capture.as_ref(), url)
     })?;
     // The site let this walk through: whatever it refused before, it is no longer resting.
     REFUSED.locked().remove(&site_of(&host));
@@ -4308,14 +4313,17 @@ fn page_turned_away(trace: &Trace, url: &str) -> Option<String> {
     if trace.exchanges.iter().skip(landed_at + 1).any(sends) {
         return None;
     }
-    Some(format!("the site sent the page for {} to {} instead, which carries none of it: it has nothing for that value", values.join(", "), last.url.path()))
+    Some(format!("the site sent the browser to another page ({}) instead of the page for {}, and that page carries none of it: the site has nothing for that value. No answer page came back at all, which is not an answer that lists nothing", last.url.path(), values.join(", ")))
 }
 
 /// Why a walk didn't reach the page asked for, as what comes next: a page the site says isn't there has nothing to
 /// drive, a sign-in or a wall it was sent to is what hands are for, and a value the site turned away to another page
 /// is one it has nothing for.
 fn page_unreached(trace: &Trace, url: &str) -> Option<Unlearned> {
-    page_gone(trace).map(Unlearned::Gone).or_else(|| page_detoured(trace, url).map(Unlearned::Hands)).or_else(|| page_turned_away(trace, url).map(Unlearned::Elsewhere))
+    page_gone(trace)
+        .map(Unlearned::Gone)
+        .or_else(|| page_detoured(trace, url).map(|why| stood_in_the_way(trace, url, Unlearned::Hands(why))))
+        .or_else(|| page_turned_away(trace, url).map(Unlearned::Elsewhere))
 }
 
 /// The page a walk landed on, when the site answered its address with another (a redirect): the first page it loaded.
@@ -4898,9 +4906,15 @@ pub enum Unlearned {
     /// Loading the page sends no call that answers the goal: it is driven from here. The one kind a warm browser may
     /// still answer.
     Loading,
-    /// Something stood between the walk and an answer (a wall, a sign-in, a browser the site kept challenging):
-    /// someone on the page may pass it.
+    /// Something stood between the walk and an answer that no reader of the walk named: someone on the page may pass it.
     Hands(String),
+    /// The site's door refused the walk and held to its end (`Trace::door`), or refused the page's own ask. Each of
+    /// these three carries what it says and the reader that read it.
+    Door(String, &'static str),
+    /// The site sent the page to a sign-in: only someone with an account gets further.
+    SignIn(String, &'static str),
+    /// The walk's last page asks for a person: a check someone on the page may pass.
+    Check(String, &'static str),
     /// The address is never walked, whoever asks: not a page, or the owner excluded it.
     Unwalkable(String),
     /// The site answered that the page isn't there, to a browser holding the site's session.
@@ -4921,8 +4935,107 @@ impl std::fmt::Display for Unlearned {
         f.write_str(match self {
             Unlearned::Loading => NEEDS_HANDS,
             Unlearned::Hands(why) | Unlearned::Unwalkable(why) | Unlearned::Gone(why) | Unlearned::Elsewhere(why) | Unlearned::Runtime(why) => why,
+            Unlearned::Door(why, _) | Unlearned::SignIn(why, _) | Unlearned::Check(why, _) => why,
             Unlearned::Nothing(why) => why,
         })
+    }
+}
+
+impl Unlearned {
+    /// What the reply says it came to, and the reader that said so.
+    pub fn outcome(&self) -> (crate::outcome::Outcome, &'static str) {
+        use crate::outcome::Outcome;
+        match self {
+            Unlearned::Loading => (Outcome::NeedsHands, "learn.loading"),
+            Unlearned::Hands(_) => (Outcome::NeedsHands, "unread"),
+            Unlearned::Door(_, by) => (Outcome::Refused, by),
+            Unlearned::SignIn(_, by) => (Outcome::NeedsPerson, by),
+            Unlearned::Check(_, by) => (Outcome::Challenge, by),
+            Unlearned::Unwalkable(_) => (Outcome::NotAllowed, "learn.unwalkable"),
+            Unlearned::Gone(_) => (Outcome::Gone, "learn.gone"),
+            // The site turned the value away: an answer, of nothing for that value.
+            Unlearned::Elsewhere(_) => (Outcome::AnsweredEmpty, "learn.elsewhere"),
+            // The walk's own answer lists nothing for the value: the site answered, with nothing for it.
+            Unlearned::Nothing(_) => (Outcome::AnsweredEmpty, "learn.nothing"),
+            // Only the page's own code reads the answer, and this machine runs none: the sandbox's reader says which
+            // (no runtime, or one too old), asked again rather than read back from the words.
+            Unlearned::Runtime(_) => (Outcome::NoRoute, unbrowse_learn::sandbox::unheld().as_ref().map(crate::outcome::unheld_from).unwrap_or("sandbox.unheld")),
+        }
+    }
+
+    /// The same kind, with more said after what it says. A page that needed hands, told more, still needs them.
+    pub fn and(self, more: &str) -> Unlearned {
+        let said = |why: String| format!("{why}; {more}");
+        match self {
+            Unlearned::Loading => Unlearned::Hands(said(NEEDS_HANDS.to_string())),
+            Unlearned::Hands(why) => Unlearned::Hands(said(why)),
+            Unlearned::Door(why, by) => Unlearned::Door(said(why), by),
+            Unlearned::SignIn(why, by) => Unlearned::SignIn(said(why), by),
+            Unlearned::Check(why, by) => Unlearned::Check(said(why), by),
+            other => other,
+        }
+    }
+
+    /// Whether it is a page someone on it may get further on: what hands, a person or a check are for.
+    pub fn for_hands(&self) -> bool {
+        !matches!(self, Unlearned::Unwalkable(_) | Unlearned::Gone(_) | Unlearned::Elsewhere(_) | Unlearned::Nothing(_) | Unlearned::Runtime(_))
+    }
+}
+
+/// What stood in a walk's way, read from the walk once it ended: a page left with no reader's name for its cause
+/// (`Hands`, `Loading`, or a door) is said as what the walk shows. The walk's last page asks for a person
+/// (`challenge::asks_a_person`): a check. It was sent to a sign-in (`answer::sent_to_sign_in`, or the page a sign-in the
+/// node knows starts on, `sign_in_asked`): a sign-in. The door held to the walk's end (`Trace::door`, its last main
+/// document still inside it): a door. Else it stays what it was. What it says is kept as said.
+pub(crate) fn stood_in_the_way(trace: &Trace, url: &str, why: Unlearned) -> Unlearned {
+    if !matches!(why, Unlearned::Hands(_) | Unlearned::Loading | Unlearned::Door(..)) {
+        return why;
+    }
+    let site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)).unwrap_or_default();
+    let words = |why: &Unlearned| why.to_string();
+    let last = trace.exchanges.iter().rev().find(|e| e.is_main_document() && e.main_frame != Some(false) && e.response_body.is_some());
+    if last.is_some_and(|e| unbrowse_learn::challenge::asks_a_person(e.response_body.as_deref().unwrap_or_default(), &e.url)) {
+        return Unlearned::Check(words(&why), "challenge.asks_a_person");
+    }
+    if matches!(why, Unlearned::Door(..)) {
+        return why;
+    }
+    let asked = url::Url::parse(url).ok();
+    if last.zip(asked.as_ref()).is_some_and(|(e, asked)| unbrowse_learn::answer::sent_to_sign_in(asked, e)) {
+        return Unlearned::SignIn(words(&why), "answer.sent_to_sign_in");
+    }
+    if sign_in_asked(trace, url, &site).is_some() {
+        return Unlearned::SignIn(words(&why), "learn.sign_in_asked");
+    }
+    let own = |e: &Exchange| e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, &site));
+    let ended = trace.exchanges.iter().rposition(|e| e.is_main_document() && (own(e) || e.main_frame == Some(true)));
+    if ended.is_some_and(|i| trace.door(&site).contains(&i)) {
+        return Unlearned::Door(words(&why), "trace.door");
+    }
+    why
+}
+
+/// A walk whose browser gave up, said as what stood in its way: the engine's own word that the site kept challenging
+/// it, else what its capture shows (`stood_in_the_way`). Reading the engine's words is a stopgap until the engine
+/// hands its state over typed: they are its own fixed text (`mint unresolved (challenge)`, the mint's "kept
+/// challenging"), never a site's.
+/// A walk its ask stopped says what its capture shows it stood at, so the stop hides nothing.
+pub(crate) fn walk_failed(engine: &str, why: String, capture: Option<&Trace>, url: &str) -> Unlearned {
+    if engine.contains("mint unresolved (challenge)") || engine.contains("the site kept challenging the browser") {
+        return Unlearned::Check(why, "mint.state");
+    }
+    let read = match capture {
+        Some(trace) => stood_in_the_way(trace, url, Unlearned::Hands(why)),
+        None => Unlearned::Hands(why),
+    };
+    if engine != agent_browser_core::session::STOPPED {
+        return read;
+    }
+    match read {
+        Unlearned::Check(why, by) => Unlearned::Check(format!("{why}, on a page that asks for a person"), by),
+        Unlearned::SignIn(why, by) => Unlearned::SignIn(format!("{why}, on the sign-in the site sent the page to"), by),
+        Unlearned::Door(why, by) => Unlearned::Door(format!("{why}, at the site's door, which had refused the page"), by),
+        other => other,
     }
 }
 
@@ -5119,6 +5232,14 @@ fn heard_after(first: &store::Heard, second: &store::Heard) -> store::Heard {
         _ if second.probed => second.clone(),
         _ => first.clone(),
     }
+}
+
+/// What the walk `id` that taught `route` answered the ask with, for the values `given` (`confirm::walks_answer`):
+/// None where the walk is gone or made no answered call of the route.
+pub fn walks_answer(walks: &Walks, id: &str, route: &Route, given: &HashMap<String, String>) -> Option<serde_json::Value> {
+    let guard = walks.0.locked();
+    let walk = guard.get(id)?;
+    confirm::walks_answer(route, &walk.trace, given)
 }
 
 pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, first: &Route, node: Option<&crate::Node>) {
@@ -5356,6 +5477,11 @@ fn learn_goal_from(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, n
     if matches!(r, Err(Unlearned::Loading)) && unbrowse_learn::goal::only_reads(goal) && !asked_values(url, &[]).is_empty() && !own_asks::held_at(own_asks::Ask::Rewalk, "learn::learn_goal_from") {
         r = pick_and_keep(walks, url, goal, who, &id, eye, node, false);
     }
+    // What stood in the way, read once from the walk itself where nothing on the way named it.
+    let r = r.map_err(|why| match walks.0.locked().get(&id) {
+        Some(w) => stood_in_the_way(&w.trace, url, why),
+        None => why,
+    });
     if let Err(e) = &r {
         eye(Eye::Failed { walk: id, error: e.to_string() });
     }
@@ -5536,7 +5662,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     if let Some(why) = unwalkable(url, &store::load_settings().excluded) {
         return Err(Unlearned::Unwalkable(why));
     }
-    let mut view = if experiment { view(walks, id).ok_or(Unlearned::Loading)? } else { walk_as(walks, url, id, who, eye)? };
+    let mut view = if experiment { view(walks, id).ok_or(Unlearned::Loading)? } else { walk_read(walks, url, id, who, eye)? };
     // One reading for this learn: a reply no standard reader reads, that the page's own code unpacked, reads as what
     // it was turned into, everywhere recognition and the build ask `own_json` (`trace::DecodedGuard`). Computed once
     // from the walk's recording; empty when no reply needs it.
@@ -5566,7 +5692,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     };
     if let Some(setup) = asked.filter(|_| !own_asks::held_at(own_asks::Ask::Setups, "learn::setups::run")) {
         let done = crate::setups::run(&setup, &site, who, node);
-        let again = done.is_ok().then(|| walk_as(walks, url, id, who, eye));
+        let again = done.is_ok().then(|| walk_read(walks, url, id, who, eye));
         crate::browse::heal_done(&site);
         if let Some(again) = again {
             view = again?;
@@ -5576,6 +5702,21 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             drop(guard);
             if !asks {
                 crate::setups::took(&site);
+            }
+        }
+    }
+    // Still sent to a sign-in: the owner's own browser on this machine may be signed in to the site. Its session is
+    // taken in and the page walked again, so the owner isn't asked for what their browser already holds.
+    if !experiment && node.is_some() {
+        let sent = walks.0.locked().get(&view.walk).and_then(|w| page_detoured(&w.trace, url));
+        if let Some(why) = sent {
+            match crate::import::when_signed_out(&host) {
+                Some(Ok(kept)) => {
+                    eprintln!("   [learn] {why}; took in the owner's browser session for {} ({} cookies) and walked the page again", kept.host, kept.cookies);
+                    view = walk_as(walks, url, id, who, eye)?;
+                }
+                Some(Err(none)) => eprintln!("   [learn] {why}; the owner's browser holds no session for it: {none}"),
+                None => {}
             }
         }
     }
@@ -5593,13 +5734,14 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     if checked {
         let why = "the site sent the page to its check for a person, so the walk read no answer: someone on the page may pass it".to_string();
         eprintln!("   [learn] {why}");
-        return Err(Unlearned::Hands(why));
+        return Err(Unlearned::Check(why, "learn.fails_goal"));
     }
-    // The site refused the page's own ask on this walk: nothing else the page fetched is that answer.
-    let refused = walks.0.locked().get(&view.walk).and_then(|w| the_pages_ask_was_refused(&w.trace, url, &site));
-    if let Some(why) = refused {
+    // The site refused the page's own ask on this walk: nothing else the page fetched is that answer. Refused, unless
+    // the walk was sent on to a check.
+    let refused = walks.0.locked().get(&view.walk).and_then(|w| the_pages_ask_was_refused(&w.trace, url, &site).map(|why| (why.clone(), stood_in_the_way(&w.trace, url, Unlearned::Door(why, "learn.the_pages_ask_was_refused")))));
+    if let Some((why, refused)) = refused {
         eprintln!("   [learn] {why}");
-        return Err(Unlearned::Hands(why));
+        return Err(refused);
     }
     // The calls the site showed deaf to the caller on this walk, with the inputs they ignore, and the one that stands
     // when none of the rest hears.
@@ -5912,7 +6054,8 @@ fn page_tried(route: &mut Route, trace: Option<&Trace>, now: u64) {
 fn try_the_page_later(route: &Route, at: &str) {
     if !cfg!(test) && page_try_starts(route, store::now(), at) {
         let id = route.id.clone();
-        std::thread::spawn(move || try_the_page(&id));
+        // Work of the ask that learned or called the route, behind its reply, and ending on its stop flag.
+        crate::api::asks::spawn_behind("page_try", move || try_the_page(&id));
     }
 }
 
@@ -10293,6 +10436,56 @@ mod tests {
         assert_eq!(next_page_linked(&page(r#"<a href="/-/en/s?k=flask&amp;page=2&amp;qid=17">Next</a>"#)).as_deref(), Some("page"), "under the site's language prefix");
         assert_eq!(next_page_linked(&page(r#"<a href="/search/?k=flask&#038;search_page=2">Go to next page</a>"#)).as_deref(), Some("search_page"), "from the site's search page, carrying the ask");
         assert_eq!(next_page_linked(&page(r#"<a href="/s?k=flask&amp;page=2">Next</a><a href="/s?k=flask&amp;size=2">Size 2</a>"#)), None, "two keys say 2: nothing to choose by");
+    }
+
+    /// What stood between a walk and an answer is read from the walk once it ends, by the readers there are: the last
+    /// page asks for a person (a check), the site sent the page to one that asks for a password (a sign-in), the door
+    /// refused the page and held to the walk's end (a door). A walk none of them reads stays a page for hands, unread.
+    #[test]
+    fn hands_says_whether_a_door_a_sign_in_or_a_check_stood_in_the_way() {
+        use crate::outcome::Outcome;
+        let url = "https://shop.example/items?q=lamp";
+        let at = |status: u16, e: Exchange| Exchange { status, ..e };
+        let walk = |exchanges: Vec<Exchange>| Trace { exchanges, inputs: Vec::new() };
+        let unread = || Unlearned::Hands("no call of the walk answers the goal".into());
+        let read = |exchanges: Vec<Exchange>| stood_in_the_way(&walk(exchanges), url, unread());
+        let check = walked("GET", "https://shop.example/items?q=lamp", "<html><head><script src=\"/check.js\"></script></head><body><p>One moment.</p></body></html>", true);
+        let widget = walked("GET", "https://shop.example/items?q=lamp", "<html><body><h1>Lamps</h1><p>Before we go on, a quick check.</p><div class=\"box\" data-sitekey=\"k\"></div></body></html>", true);
+        let sign_in = walked("GET", "https://shop.example/login", "<html><body><form><input name=\"email\"><input type=\"password\" name=\"password\"></form></body></html>", true);
+        let refused = at(403, walked("GET", "https://shop.example/items?q=lamp", "<html><body><h1>Access denied</h1><p>This request was refused.</p></body></html>", true));
+        let page = walked("GET", "https://shop.example/items?q=lamp", "<html><body><h1>Lamps</h1><a href=\"/a\">a</a><p>Four lamps</p></body></html>", true);
+        let kind = |u: &Unlearned| (u.outcome().0, std::mem::discriminant(u));
+        for (exchanges, want, from) in [
+            (vec![check.clone()], Outcome::Challenge, "challenge.asks_a_person"),
+            (vec![page.clone(), widget], Outcome::Challenge, "challenge.asks_a_person"),
+            (vec![sign_in.clone()], Outcome::NeedsPerson, "answer.sent_to_sign_in"),
+            (vec![refused.clone()], Outcome::Refused, "trace.door"),
+            (vec![page.clone()], Outcome::NeedsHands, "unread"),
+        ] {
+            let u = read(exchanges);
+            assert_eq!(u.outcome(), (want, from), "{u}");
+            assert_eq!(u.to_string(), "no call of the walk answers the goal", "what it says is kept as said");
+        }
+        // A door the walk got through is no longer in the way.
+        assert!(matches!(read(vec![refused.clone(), page.clone()]), Unlearned::Hands(_)));
+        // Loading the page answered nothing, and the walk ended at the door: the door, saying what loading said.
+        let door = stood_in_the_way(&walk(vec![refused.clone()]), url, Unlearned::Loading);
+        assert_eq!(kind(&door).0, Outcome::Refused);
+        assert_eq!(door.to_string(), NEEDS_HANDS);
+        assert!(matches!(stood_in_the_way(&walk(vec![page.clone()]), url, Unlearned::Loading), Unlearned::Loading), "nothing read, nothing changed");
+        // The page's own ask refused is a door, unless the walk was sent on to a check.
+        let asked = Unlearned::Door("the site refused the page's own call for \"lamp\": it was asked too often (429)".into(), "learn.the_pages_ask_was_refused");
+        assert_eq!(stood_in_the_way(&walk(vec![page.clone()]), url, asked.clone()).outcome(), (Outcome::Refused, "learn.the_pages_ask_was_refused"));
+        assert_eq!(stood_in_the_way(&walk(vec![page.clone(), check.clone()]), url, asked).outcome().0, Outcome::Challenge);
+        // A page sent to a sign-in naming it to come back to is that sign-in; to an empty page, still unread.
+        let sent = walked("GET", "https://shop.example/login?next=/items", "<html><body><form><input name=\"email\"><input type=\"password\" name=\"password\"></form></body></html>", true);
+        assert_eq!(page_unreached(&walk(vec![sent]), url).map(|u| u.outcome().0), Some(Outcome::NeedsPerson));
+        let bare = walked("GET", "https://shop.example/login?next=/items", "<html></html>", true);
+        assert!(matches!(page_unreached(&walk(vec![bare]), url), Some(Unlearned::Hands(_))));
+        // The engine's own word that the site kept challenging the browser is a check, whatever the capture holds.
+        assert_eq!(walk_failed("mint unresolved (challenge); attached browser left open for verification", "the walk failed: …".into(), None, url).outcome(), (Outcome::Challenge, "mint.state"));
+        assert_eq!(walk_failed("running the browser: the site kept challenging the browser", "the walk failed: …".into(), Some(&walk(vec![page.clone()])), url).outcome().0, Outcome::Challenge);
+        assert!(matches!(walk_failed("the page never loaded", "the walk failed: the page never loaded".into(), Some(&walk(vec![page])), url), Unlearned::Hands(_)));
     }
 
     /// The walk that exposed it: a page for members, asked as a guest. The site sent the browser to its sign-in page,

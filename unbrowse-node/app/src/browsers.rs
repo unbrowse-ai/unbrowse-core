@@ -551,6 +551,9 @@ pub enum Need {
     Walk,
     /// Browsing by hand: the browser program, driving a Chromium.
     Hands,
+    /// A walk that serves a value a route learned from one sighting was not learned on, the route compared beside it
+    /// (`learn::confirm`): a route answers the page, and the browser confirms it. A walk's parts.
+    Confirm,
 }
 
 /// The parts `need` lacks now: `program`, `chromium`.
@@ -615,10 +618,13 @@ pub const INSTALL: &str = "unbrowse browser install";
 #[derive(Clone, Debug, PartialEq)]
 pub struct Missing {
     pub message: String,
-    /// The parts it lacked (`program`, `chromium`); empty when the call said `browser: never` with the browser here.
+    /// The parts it lacked (`program`, `chromium`); none for a call that ruled the browser out (`declined`).
     pub lacking: Vec<&'static str>,
     /// The browser's [`state`] when it was answered.
     pub state: &'static str,
+    /// The call said `browser: never`, and only the browser could do what it asked: nothing is lacking that an
+    /// install would bring, whatever the browser's state.
+    pub declined: bool,
 }
 
 /// The error code `Missing` goes by.
@@ -647,21 +653,31 @@ impl Missing {
             (false, Some(e)) => format!("this needs the node's browser: {what}, and fetching it failed ({e}). To get it, {how}"),
             (false, None) => format!("this needs the node's browser: {what}. To get it, {how}"),
         };
-        Missing { message, lacking, state: if running { "installing" } else { state() } }
+        Missing { message, lacking, state: if running { "installing" } else { state() }, declined: false }
     }
 
-    /// The call said `browser: never`, and the goal needs the browser. The refusal ends with how to let this one call
+    /// The call said `browser: never`, and the goal needs the browser: what was declined, and how to let this one call
     /// use it (UNB-148: agents told only "let the call use the browser" sent it again unchanged, or gave up).
-    fn declined(need: Need) -> Missing {
+    pub fn declined(need: Need) -> Missing {
+        let what = match need {
+            Need::Walk => "no route answers it, and the page has to be walked in the node's browser to learn the call that does",
+            Need::Hands => "the page needs clicks or typing in the node's browser",
+            Need::Confirm => "a route answers this page, learned from one sighting, and a value it was not learned on is served by the node's browser with the route compared beside it, so a route that answers another value's records is never handed over as this one's",
+        };
         Missing {
-            message: "this needs the node's browser, and the call said browser: never. Call a route that does it (unbrowse_search), or let this one call use the browser: send it again with browser: \"auto\" (or leave browser out)".into(),
-            lacking: lacking(need),
+            message: format!("this needs the node's browser, and the call said browser: never, so the node opened none: {what}. To let this one call use the browser, send it again with browser: \"auto\" (or leave browser out)"),
+            lacking: Vec::new(),
             state: state(),
+            declined: true,
         }
     }
 
-    /// The answer an agent gets.
+    /// The answer an agent gets: what the browser lacks and how to get it, or for a call that ruled it out, that it
+    /// was declined, with nothing to install.
     pub fn body(&self) -> Value {
+        if self.declined {
+            return serde_json::json!({ "error": self.message, "code": CODE, "browser": self.state, "declined": true });
+        }
         serde_json::json!({ "error": self.message, "code": CODE, "browser": self.state, "missing": self.lacking, "install": INSTALL, "fetch": fetch_allowed() })
     }
 }
@@ -790,7 +806,7 @@ mod addon_tests {
     /// The answer an agent gets says what's missing and how to get it, under its own code.
     #[test]
     fn browser_missing_says_what_and_how() {
-        let m = Missing { message: "no browser".into(), lacking: vec!["program", "chromium"], state: "missing" };
+        let m = Missing { message: "no browser".into(), lacking: vec!["program", "chromium"], state: "missing", declined: false };
         let b = m.body();
         assert_eq!(b["code"], CODE);
         assert_eq!(b["browser"], "missing");
@@ -975,6 +991,19 @@ mod tests {
 
 #[cfg(test)]
 mod profile_tests {
+    /// The run that exposed it: a page whose route was learned from one sighting, asked a new value with
+    /// `browser: never`, was told "no route answers it, and the page has to be walked to learn the call": a route
+    /// did answer it. A declined confirming walk says a route answers the page and why the browser was wanted.
+    #[test]
+    fn a_declined_confirm_says_a_route_answers_the_page() {
+        use super::{lacking, Missing, Need};
+        let confirm = Missing::declined(Need::Confirm).message;
+        assert!(confirm.contains("a route answers this page") && confirm.contains("browser: \"auto\""), "{confirm}");
+        assert!(!confirm.contains("no route answers it"), "{confirm}");
+        assert!(Missing::declined(Need::Walk).message.contains("no route answers it"));
+        assert_eq!(lacking(Need::Confirm), lacking(Need::Walk), "a walk's parts");
+    }
+
 
     /// A panic in a fetch is a failed fetch: the window says so, and it can be tried again.
     #[test]

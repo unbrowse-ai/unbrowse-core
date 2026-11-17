@@ -350,3 +350,61 @@ mod tests {
         assert!(!held_here(Ask::SecondLook), "the hold ends with the closure");
     }
 }
+
+/// This thread's old-node setting (`as_the_old_node`, `asking`), carried to the task or thread an ask's work runs in:
+/// a test holds it on its own thread, and the work behind a reply runs elsewhere. Outside tests there is nothing to
+/// carry, and it does nothing.
+#[derive(Clone, Default)]
+pub struct Carried {
+    #[cfg(test)]
+    asked: std::collections::HashSet<Ask>,
+    #[cfg(test)]
+    off: bool,
+}
+
+/// This thread's setting, to carry.
+pub fn carried() -> Carried {
+    #[cfg(test)]
+    {
+        Carried { asked: ASKED.with(|h| h.borrow().clone()), off: CONFIRM_OFF.with(std::cell::Cell::get) }
+    }
+    #[cfg(not(test))]
+    Carried::default()
+}
+
+impl Carried {
+    /// Runs `f` with this setting on the current thread, and puts back the thread's own after.
+    pub fn over<T>(&self, f: impl FnOnce() -> T) -> T {
+        #[cfg(test)]
+        {
+            let asked = ASKED.with(|h| std::mem::replace(&mut *h.borrow_mut(), self.asked.clone()));
+            let off = CONFIRM_OFF.with(|c| c.replace(self.off));
+            let out = f();
+            ASKED.with(|h| *h.borrow_mut() = asked);
+            CONFIRM_OFF.with(|c| c.set(off));
+            out
+        }
+        #[cfg(not(test))]
+        f()
+    }
+
+    /// `f` with this setting on whichever thread polls it, each time it is polled.
+    pub fn carry<F: std::future::Future>(self, f: F) -> Carry<F> {
+        Carry { f: Box::pin(f), with: self }
+    }
+}
+
+/// A future polled with a carried setting ([`Carried::carry`]).
+pub struct Carry<F> {
+    f: std::pin::Pin<Box<F>>,
+    with: Carried,
+}
+
+impl<F: std::future::Future> std::future::Future for Carry<F> {
+    type Output = F::Output;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<F::Output> {
+        let this = &mut *self;
+        let (f, with) = (&mut this.f, &this.with);
+        with.over(|| f.as_mut().poll(cx))
+    }
+}
