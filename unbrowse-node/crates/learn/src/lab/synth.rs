@@ -1233,10 +1233,14 @@ impl<'a> Lab<'a> {
                 // One sighting, and nothing it shows makes the value: sent as walked, and open, since one walk cannot
                 // tell the site's own text from the session's or a value made anew for each call. A header the
                 // session keeps, as the classifier reads one from one walk, is the jar's.
-                // A piece of the path is the address's own: the call is known by it.
-                match self.a_session_header(&seen, &slot.loc, values[0]) {
+                // A piece of the path is the address's own: the call is known by it. So is the request's content type,
+                // as the classifier reads it: it says how the body is written, not a value the page makes (left open,
+                // every page whose scripts name the header, a jQuery or a fetch wrapper, read as making it, and the
+                // route went to the browser). A multipart boundary is made anew for each call, and stays open.
+                let content_type = matches!(&slot.loc, Loc::Header(h) if h.eq_ignore_ascii_case("content-type")) && !values[0].to_ascii_lowercase().contains("boundary=");
+                match self.a_session_header(&seen, &slot.loc, values[0]).filter(|_| !content_type) {
                     Some(name) => out.push(hole(Kind::Session, vec![way(Expr::Cookie { name, here: false })], None)),
-                    None if matches!(slot.loc, Loc::Path(_)) => out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], None)),
+                    None if matches!(slot.loc, Loc::Path(_)) || content_type => out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], None)),
                     None => out.push(hole(Kind::Open, vec![way(Expr::text(values[0]))], None)),
                 }
             } else if let Some(expr) = kept(self.digest(&seen, &slot.loc, &values).into_iter().collect()) {
@@ -1438,6 +1442,22 @@ pub(crate) mod tests {
         assert_eq!((token.kind, the_way(token)), (Kind::Session, &Expr::Cookie { name: "authorization".into(), here: false }));
         assert_eq!(at(&holes, &Loc::Header("x-client".into())).kind, Kind::Fixed);
         assert_eq!(at(&holes, &Loc::Header("x-nonce".into())).kind, Kind::Fixed, "an earlier answer handed it over");
+    }
+
+    /// One walk cannot say where a header came from, so it is open; a request's content type is not, since it says how
+    /// the body is written (ieeexplore.ieee.org: open, jQuery's own `"Content-Type"` read as its producer, and every
+    /// call went to the browser). A multipart boundary is made for each call, and is not fixed.
+    #[test]
+    fn a_content_type_seen_once_is_fixed_and_a_multipart_boundary_is_not() {
+        let json = trace(vec![call("POST", "https://shop.example/rest/search", &[("content-type", "application/json"), ("x-app-width", "1280")], Some(r#"{"q":"lamp"}"#), "{}")]);
+        let walks = [walk(&json, &[("q", "lamp")])];
+        let holes = Lab::new(&walks).holes(0);
+        let kind = at(&holes, &Loc::Header("content-type".into()));
+        assert_eq!((kind.kind, the_way(kind)), (Kind::Fixed, &Expr::text("application/json")));
+        assert_ne!(at(&holes, &Loc::Header("x-app-width".into())).kind, Kind::Fixed, "no other header one walk shows is fixed by it");
+        let form = trace(vec![call("POST", "https://shop.example/rest/upload", &[("content-type", "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxk")], Some("------WebKitFormBoundary7MA4YWxk--"), "{}")]);
+        let walks = [walk(&form, &[])];
+        assert_ne!(at(&Lab::new(&walks).holes(0), &Loc::Header("content-type".into())).kind, Kind::Fixed, "a boundary is no fixed text");
     }
 
     #[test]
