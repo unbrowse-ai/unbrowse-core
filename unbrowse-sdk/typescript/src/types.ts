@@ -250,7 +250,23 @@ export type PaymentRefused = { entryId: string; error: string; why: string };
 /** The other contributor's entry a `network` answer used: its words are the lister's, unchecked. */
 export type NetworkEntry = { id: string; contributor: string; fee: number; listedAs: { site: string; what: string }; reputation?: Reputation };
 
-export type DoResult<T = Json> =
+/** How a call or step went, in the node's one vocabulary (`answered`, `still_working`, `needs_hands`, `challenge`, `browser_declined` …). */
+export type Outcome = W.Outcome;
+
+/** The call the node says to make next: a tool and its arguments, as the tool takes them. */
+export type NextCall = W.Next;
+
+/** What every reply may say of how it went: absent from a node from before it did. */
+export type Outcomed = {
+  outcome?: Outcome;
+  /** What the outcome was read from. */
+  outcomeFrom?: string;
+  /** The call to make next, whole (`{ tool: "unbrowse_challenge", args: {...} }`). */
+  nextCall?: NextCall;
+};
+
+export type DoResult<T = Json> = Outcomed &
+  (
   /**
    * A route did it: one the node already had (`called`), or one it learned from the page just now (`learned`).
    * `result` is the call's, as `call` gives it.
@@ -302,7 +318,7 @@ export type DoResult<T = Json> =
       how: "working";
       ask: string;
       phase: string;
-    };
+    });
 
 /** A route that browsing has learned, as a browse reply names it. */
 export type LearnedRoute = {
@@ -313,7 +329,7 @@ export type LearnedRoute = {
   write: boolean;
 };
 
-export type BrowseReply = {
+export type BrowseReply = Outcomed & {
   /** The site the command ran on: one browser per site, in the site's own profile. */
   site: string;
   /** What the browser printed: a snapshot, a value, a confirmation. */

@@ -105,7 +105,14 @@ node.do("search Hacker News stories", inputs={"q": "tauri"})
 node's browser: `"auto"` (the default: when the goal needs it, fetched first if the node lacks it and its owner lets
 it), `"if_present"` (only a browser the node has already) or `"never"` (only a route, another contributor's route or a
 plain request). A goal that needs a browser it can't use raises `BrowserMissingError`. A node from before the option
-can't keep a call off its browser, so `"never"` raises `unsupported` there before anything is sent.
+can't keep a call off its browser, so `"never"` raises `unsupported` there before anything is sent. A call that said
+`browser="never"` and needed one is declined, not missing: `BrowserMissingError.declined` is `True`, with nothing to
+install.
+
+Every answer may carry `outcome` (how it went, in the node's one vocabulary: `answered`, `still_working`,
+`needs_hands`, `challenge`, `browser_declined`, `no_route`, …), `outcome_from` (what it was read from) and `next_call`
+(the whole call to make next, `{"tool": ..., "args": {...}}`, e.g. the `unbrowse_do` with `browser` back at auto after
+a decline). They are `None` from a node from before it said.
 
 | `how` | What the node did |
 |---|---|
@@ -198,8 +205,10 @@ headless; a window appears in the Unbrowse app only when a check needs a person.
 | `close()` | close the site's browser |
 
 `t` is a ref from `snapshot()` (`@e3`) or a CSS selector. Every method returns a `BrowseReply`
-(`site`, `output`, `learned`, `route_for_goal`, `note`, and from `ask_owner`, `owner` and `url`). What the owner
-types never comes back. The `Browser` also keeps `site`, `goal`, every route it
+(`site`, `output`, `learned`, `route_for_goal`, `note`, `outcome`, `next_call`, and from `ask_owner`, `owner` and
+`url`). `outcome` says how the step went in the node's one vocabulary (`gone`, `challenge`, `needs_hands`, …) and
+`next_call` is the whole call the node says to make next (`{"tool": "unbrowse_challenge", "args": {...}}`); `next`
+stays the browse command inside it. What the owner types never comes back. The `Browser` also keeps `site`, `goal`, every route it
 has `learned`, and the latest `route_for_goal`.
 
 The node takes page-driving commands only. It refuses flags that would pick another browser, profile or session.

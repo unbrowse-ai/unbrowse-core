@@ -114,6 +114,12 @@ class BrowserMissingError(UnprocessableEntityError):
         """Whether the node fetches the browser itself the first time a goal needs it."""
         return self._field("fetch") is True
 
+    @property
+    def declined(self) -> bool:
+        """The call said ``browser="never"``: the browser was declined, not missing. Nothing to install; leave
+        ``browser`` unset to allow it."""
+        return self._field("declined") is True
+
 
 class NodeUnavailableError(UnbrowseError):
     """503: the node is paused by its owner, or waiting for Keychain access."""

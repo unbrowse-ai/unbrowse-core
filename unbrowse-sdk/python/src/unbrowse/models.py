@@ -434,6 +434,19 @@ class PagesResult:
         )
 
 
+def _outcome(d: Any) -> Optional[str]:
+    o = d.get("outcome")
+    return o if isinstance(o, str) and o else None
+
+
+def _next_call(nxt: object) -> Optional[Dict[str, Any]]:
+    """The call a reply's ``next`` names, when it is one (``{"tool": ..., "args": {...}}``); a bare command from an older
+    node is not a call."""
+    if isinstance(nxt, dict) and isinstance(nxt.get("tool"), str):
+        return {"tool": nxt["tool"], "args": dict(nxt.get("args") or {})}
+    return None
+
+
 @dataclass
 class DoResult:
     """What ``do`` did, in ``how``:
@@ -477,8 +490,24 @@ class DoResult:
         """Whether the node answered before its work ended: collect the answer by ``ask``."""
         return self.how == "working"
 
+    outcome: Optional[str] = None
+    """How the call went, in the node's one vocabulary (``answered``, ``still_working``, ``needs_hands``, ``challenge``,
+    ``browser_declined``, ``no_route`` …). ``None`` from a node from before it said."""
+    outcome_from: Optional[str] = None
+    """What the outcome was read from."""
+    next_call: Optional[Dict[str, Any]] = None
+    """The call the node says to make next: ``{"tool": "unbrowse_browse", "args": {...}}``. ``None`` when it names none."""
+
     @classmethod
     def of(cls, d: wire.DoResult) -> "DoResult":
+        r = cls._of(d)
+        r.outcome = _outcome(d)
+        r.outcome_from = d.get("outcome_from") if isinstance(d.get("outcome_from"), str) else None
+        r.next_call = _next_call(d.get("next"))
+        return r
+
+    @classmethod
+    def _of(cls, d: wire.DoResult) -> "DoResult":
         f = d.get("route_failed")
         # A network entry that failed is named by its entry; the public shape has one id for either.
         failed = RouteFailure(route_id=str(f.get("route_id", f.get("entry_id", ""))), error=f.get("error") if isinstance(f.get("error"), str) else None) if f else None
@@ -555,6 +584,10 @@ class BrowseReply:
     """The step didn't do what was asked and the page needs the owner: a click that changed nothing, or a page that
     landed on a sign-in instead of the one asked for. ``next`` is the command to send (``["ask_owner", …]``)."""
     next: Optional[List[str]] = None
+    outcome: Optional[str] = None
+    """How the step went, in the node's one vocabulary (``gone``, ``challenge``, ``needs_hands`` …); ``None`` when it says none."""
+    next_call: Optional[Dict[str, Any]] = None
+    """The call the node says to make next, whole: ``{"tool": "unbrowse_challenge", "args": {...}}``. ``next`` is its browse command."""
 
     @classmethod
     def of(cls, d: wire.BrowseReply) -> "BrowseReply":
@@ -569,6 +602,8 @@ class BrowseReply:
             url=d.get("url") if isinstance(d.get("url"), str) else None,
             needs_owner=d.get("needs_owner") is True,
             next=_browse_command(d.get("next")),
+            outcome=_outcome(d),
+            next_call=_next_call(d.get("next")),
         )
 
 
