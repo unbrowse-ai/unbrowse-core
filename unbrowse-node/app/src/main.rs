@@ -44,6 +44,8 @@ mod peers;
 mod primitives;
 mod rank;
 mod recipe;
+#[cfg(test)]
+mod recipe_refusals;
 mod report;
 mod reserve;
 mod routelink;
