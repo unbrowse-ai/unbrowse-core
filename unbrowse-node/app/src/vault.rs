@@ -1,5 +1,5 @@
-//! The vault (PRD US-011, US-012, FR-14, FR-18c): logins kept on this machine. A stored password lives in the
-//! Keychain; a derived one is computed from the vault key, the site, the account and a counter and never stored. `vault.json`
+//! The vault (PRD US-011, US-012, FR-14, FR-18c): logins kept on this machine. A stored password is sealed under the
+//! vault key (below); a derived one is computed from the vault key, the site, the account and a counter and never stored. `vault.json`
 //! is the index (site, account, kind, counter) and holds no secret. Agents only ever get a reference.
 //!
 //! A reference is `vault:<site>:<account>`. An agent fills one into a page through the node's browser
@@ -12,9 +12,12 @@
 //! the code: the node makes it from the key when it types it, so an agent gets past both steps holding neither the
 //! key nor a code. A code an agent could read is one it could be talked into handing over.
 //!
-//! Secrets are kept beside the root key ([`Keep`]): in the system's keystore when the root key is there, or sealed
-//! under the root key in `vault.sealed.json` when the node keeps its root key in a file (a dev build, or a Linux
-//! machine with no desktop session and so no Secret Service). A headless node can then import and use logins too.
+//! Secrets are sealed under the vault key the root key derives ([`Keep`], `vault.unlock-once`): the system's keystore
+//! holds the root key alone, read once a run, so the vault opens with it and never asks the owner again for a secret.
+//! A node whose root key is in a file (a dev build, or a Linux machine with no desktop session) seals them in
+//! `vault.sealed.json`; one whose root key is in the system's keystore, in `vault.sealed.keychain.json`, since a dev
+//! build and a release build share this folder but not a root key. A secret an older build kept as a keystore item
+//! of its own is read there once and sealed; the item is left as it was, for an older build to go on reading.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -101,26 +104,36 @@ impl Slot {
     }
 }
 
-/// Where the vault keeps a login's secrets: beside the root key. A node whose root key is in the system's keystore
-/// keeps each secret there as an item of its own; a node that keeps its root key in a file (a dev build, or a Linux
-/// machine with no desktop session) seals each one under that key in `vault.sealed.json`, bound to its login, so the
-/// file holds no secret in the clear and a record moved onto another login doesn't open. Reading looks in the sealed
-/// file first and then the keystore, so a login kept before still reads.
+/// Where the vault keeps a login's secrets: sealed under the vault key the root key derives, each bound to its login,
+/// so the file holds no secret in the clear and a record moved onto another login doesn't open (`vault.unlock-once`).
+/// Reading looks in the sealed file first and then in the system's keystore, where an older build kept each secret as
+/// an item of its own: one found there is sealed from then on.
 pub struct Keep {
     dev: bool,
+    /// The sealer and the file it seals into. `None` only in a test of how an older build kept its secrets.
     sealed: Option<(Sealer, PathBuf)>,
 }
 
 impl Keep {
-    /// Secrets in the system's keystore: the Keychain, Windows' Credential Manager or the Secret Service.
-    pub fn keychain(dev: bool) -> Keep {
-        Keep { dev, sealed: None }
-    }
-
     /// Secrets sealed under the root key in `dir`, for a node that keeps its root key in a file.
     pub fn sealed(dev: bool, keys: &dyn KeyStore, dir: &Path) -> Result<Keep, String> {
+        Self::sealed_in(dev, keys, sealed_file(dir, false))
+    }
+
+    /// Secrets sealed under the root key in `dir`, for a node that keeps its root key in the system's keystore.
+    pub fn sealed_beside_keystore(dev: bool, keys: &dyn KeyStore, dir: &Path) -> Result<Keep, String> {
+        Self::sealed_in(dev, keys, sealed_file(dir, true))
+    }
+
+    fn sealed_in(dev: bool, keys: &dyn KeyStore, file: PathBuf) -> Result<Keep, String> {
         let root = RootKey::load(keys).map_err(|e| format!("the vault seals its secrets under this node's key, and it doesn't read ({e}): start the node once first"))?;
-        Ok(Keep { dev, sealed: Some((Sealer::from_root(&root, "vault"), dir.to_path_buf())) })
+        Ok(Keep { dev, sealed: Some((Sealer::from_root(&root, "vault"), file)) })
+    }
+
+    /// Secrets in the system's keystore, an item each: how a build before `vault.unlock-once` kept them.
+    #[cfg(test)]
+    fn keychain(dev: bool) -> Keep {
+        Keep { dev, sealed: None }
     }
 
     /// Whether secrets are sealed in a file rather than kept in the system's keystore.
@@ -147,16 +160,16 @@ impl Keep {
     }
 
     fn put(&self, slot: Slot, site: &str, account: &str, secret: &str) -> Result<(), String> {
-        let Some((sealer, dir)) = &self.sealed else {
+        let Some((sealer, file)) = &self.sealed else {
             let item = self.keystore(slot, site, account)?;
             return keystore::retrying(|| item.set_password(secret)).map_err(|e| e.to_string());
         };
         let name = sealed_name(slot, site, account);
         let sealed = sealer.seal(sealed_about(&name).as_bytes(), secret.as_bytes()).map_err(|e| e.to_string())?;
-        let _held = store::hold_file(&sealed_file(dir))?;
-        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED);
+        let _held = store::hold_file(file)?;
+        let mut all: BTreeMap<String, String> = store::read_json(file, &unbrowse_files::VAULT_SEALED);
         all.insert(name, base64::engine::general_purpose::STANDARD.encode(sealed));
-        store::write_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED, &all)
+        store::write_json(file, &unbrowse_files::VAULT_SEALED, &all)
     }
 
     /// The secret as the vault holds it: wiped from memory when dropped (as every secret `get`, `secret_for` and
@@ -168,43 +181,54 @@ impl Keep {
     /// The secret, `None` when there is none: what `get` can't say, which is the difference between nothing kept and
     /// something kept that didn't read.
     fn find(&self, slot: Slot, site: &str, account: &str) -> Result<Option<Zeroizing<String>>, String> {
-        if let Some((sealer, dir)) = &self.sealed {
+        self.find_with(slot, site, account, |other| {
+            let item = if other { self.other_build(slot, site, account)? } else { self.keystore(slot, site, account)? };
+            match keystore::retrying(|| item.get_password()) {
+                Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+    }
+
+    /// [`find`](Self::find), with the keystore item an older build kept read by `item` (this build's name, or with
+    /// `true` the other build's): what a test stands in for the system's keystore with.
+    fn find_with(&self, slot: Slot, site: &str, account: &str, item: impl Fn(bool) -> Result<Option<Zeroizing<String>>, String>) -> Result<Option<Zeroizing<String>>, String> {
+        if let Some((sealer, file)) = &self.sealed {
             let name = sealed_name(slot, site, account);
-            if let Some(b64) = store::read_json::<BTreeMap<String, String>>(&sealed_file(dir), &unbrowse_files::VAULT_SEALED).get(&name) {
+            if let Some(b64) = store::read_json::<BTreeMap<String, String>>(file, &unbrowse_files::VAULT_SEALED).get(&name) {
                 let damaged = || format!("the vault's {} for {account} on {site} is damaged", slot.label());
                 let sealed = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| damaged())?;
                 let plain = sealer.open(sealed_about(&name).as_bytes(), &sealed).map_err(|_| damaged())?;
                 return String::from_utf8(plain.to_vec()).map(|p| Some(Zeroizing::new(p))).map_err(|_| damaged());
             }
         }
-        let item = self.keystore(slot, site, account)?;
-        match keystore::retrying(|| item.get_password()) {
-            Err(keyring::Error::NoEntry) => {
-                // A login imported by the other build is listed here with its secret under that build's name: read it there.
-                let other = self.other_build(slot, site, account)?;
-                let secret = match keystore::retrying(|| other.get_password()) {
-                    Ok(secret) => Zeroizing::new(secret),
-                    Err(keyring::Error::NoEntry) => return Ok(None),
-                    Err(e) => return Err(e.to_string()),
-                };
-                // Kept where this build keeps its own from now on: macOS asks the owner each time a binary it hasn't
-                // seen (a rebuilt node) reads another program's Keychain item, so it should ask once, not every build.
-                let _ = self.put(slot, site, account, &secret);
-                Ok(Some(secret))
-            }
-            got => got.map(|p| Some(Zeroizing::new(p))).map_err(|e| e.to_string()),
+        // Kept by an older build as a keystore item of its own, under this build's name or, for a login the other
+        // build imported, under that one's.
+        let (secret, other) = match item(false)? {
+            Some(secret) => (secret, false),
+            None => match item(true)? {
+                Some(secret) => (secret, true),
+                None => return Ok(None),
+            },
+        };
+        // Read once and kept where this build keeps its own from then on (`vault.unlock-once`): sealed, the next read
+        // asks nothing of the system's keystore. The item is left for the build that kept it to go on reading.
+        if self.sealed.is_some() || other {
+            let _ = self.put(slot, site, account, &secret);
         }
+        Ok(Some(secret))
     }
 
     fn delete(&self, slot: Slot, site: &str, account: &str) {
         // Rewritten only under its lock: the file holds every login's secret, and a rewrite without it could drop one
         // another process sealed meanwhile. Without the lock the secret is left: the index no longer names the login,
         // so it opens nothing, and it is written over if the login comes back.
-        if let Some((_, dir)) = &self.sealed {
-            if let Ok(_held) = store::hold_file(&sealed_file(dir)) {
-                let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED);
+        if let Some((_, file)) = &self.sealed {
+            if let Ok(_held) = store::hold_file(file) {
+                let mut all: BTreeMap<String, String> = store::read_json(file, &unbrowse_files::VAULT_SEALED);
                 if all.remove(&sealed_name(slot, site, account)).is_some() {
-                    let _ = store::write_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED, &all);
+                    let _ = store::write_json(file, &unbrowse_files::VAULT_SEALED, &all);
                 }
             }
         }
@@ -214,13 +238,41 @@ impl Keep {
     }
 }
 
-fn sealed_file(dir: &Path) -> PathBuf {
-    dir.join("vault.sealed.json")
+/// The file a node seals its secrets into: one per place its root key is kept, since a dev build (its root key in a
+/// file) and a release build (in the system's keystore) share this folder but not a root key.
+fn sealed_file(dir: &Path, root_in_keystore: bool) -> PathBuf {
+    dir.join(if root_in_keystore { "vault.sealed.keychain.json" } else { "vault.sealed.json" })
 }
 
-/// How many secrets are sealed under the root key in this home: none where the system's keystore keeps them.
-pub fn sealed_count() -> usize {
-    store::read_json::<BTreeMap<String, String>>(&sealed_file(&store::home()), &unbrowse_files::VAULT_SEALED).len()
+/// How many secrets are sealed under this node's root key in this home.
+pub fn sealed_count(root_in_keystore: bool) -> usize {
+    store::read_json::<BTreeMap<String, String>>(&sealed_file(&store::home(), root_in_keystore), &unbrowse_files::VAULT_SEALED).len()
+}
+
+/// Reads every secret the index names, so one an older build kept as a keystore item is sealed now, all at once, once
+/// the node has its key (`vault.unlock-once`), rather than one at a time as calls first need them. What can't be read
+/// is left where it is and said, by login, never by value; the next read of it tries again.
+pub fn seal_all(keep: &Keep) -> Vec<String> {
+    let mut unread = Vec::new();
+    let mut read = |slot: Slot, site: &str, account: &str| {
+        if let Err(e) = keep.find(slot, site, account) {
+            unread.push(format!("{} for {account} on {site}: {e}", slot.label()));
+        }
+    };
+    for l in list() {
+        if l.kind != "derived" {
+            read(Slot::Password, &l.site, &l.account);
+        }
+        if l.code {
+            read(Slot::Code, &l.site, &l.account);
+        }
+    }
+    for c in cards() {
+        read(Slot::Card, CARDS, &c.label);
+    }
+    // The owner's limits on cards, kept as the vault keeps a card.
+    read(Slot::Card, CARDS, LIMITS);
+    unread
 }
 
 /// A sealed secret's name in `vault.sealed.json`: which secret, of which login.
@@ -1468,7 +1520,7 @@ mod tests {
         assert!(take_from_limit(&keep, "visa", "shop.example", Some(40.0), now).is_err(), "the day's room is counted");
         assert_eq!(take_from_limit(&keep, "visa", "other.example", Some(1.0), now), Err(None), "another site has its own");
         assert_eq!(take_from_limit(&keep, "amex", "shop.example", Some(1.0), now), Err(None), "another card has its own");
-        let file = std::fs::read_to_string(sealed_file(&home)).unwrap();
+        let file = std::fs::read_to_string(sealed_file(&home, false)).unwrap();
         assert!(!file.contains("per_payment") && !file.contains("shop.example\\\"") , "the limits are sealed, not in the clear");
         set_card_limit(&keep, "visa", "shop.example", 0.0, 0.0, "You").unwrap();
         assert_eq!(take_from_limit(&keep, "visa", "shop.example", Some(1.0), now), Err(None), "a limit taken away asks again");
@@ -1634,6 +1686,62 @@ mod tests {
         assert!(app_of("android://@").is_none() && app_of("androidapp://nodots").is_none() && app_of("https://ride.example").is_none());
     }
 
+    /// `vault.unlock-once`: a secret an older build kept as a keystore item of its own is read from the keystore once,
+    /// and sealed; every read after is the sealed file's and asks nothing of the keystore, however many calls need it.
+    #[test]
+    fn an_older_builds_item_is_read_from_the_keystore_once_and_sealed() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-vault-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let keep = Keep::sealed_beside_keystore(false, &keys, &dir).unwrap();
+        let asked = std::cell::Cell::new(0);
+        let keystore = |other: bool| {
+            asked.set(asked.get() + 1);
+            Ok((!other).then(|| Zeroizing::new("correct horse".to_string())))
+        };
+        for _ in 0..20 {
+            let got = keep.find_with(Slot::Password, "shop.example", "me", keystore).unwrap().unwrap();
+            assert_eq!(got.as_str(), "correct horse");
+        }
+        assert_eq!(asked.get(), 1, "the keystore was asked once; the other nineteen reads were the sealed file's");
+        let disk = std::fs::read_to_string(dir.join("vault.sealed.keychain.json")).unwrap();
+        assert!(!disk.contains("correct horse"), "{disk}");
+        // One the keystore refuses (the owner said no to the dialog) is said, holds nothing, and is asked again next time.
+        let refused = keep.find_with(Slot::Password, "other.example", "me", |_| Err("User canceled the operation.".into()));
+        assert!(refused.is_err());
+        let asked = std::cell::Cell::new(0);
+        let later = keep.find_with(Slot::Password, "other.example", "me", |other| {
+            asked.set(asked.get() + 1);
+            Ok((!other).then(|| Zeroizing::new("battery staple".to_string())))
+        });
+        assert_eq!(later.unwrap().unwrap().as_str(), "battery staple");
+        assert_eq!(asked.get(), 1);
+        // Nothing kept anywhere: nothing read, nothing sealed.
+        assert!(keep.find_with(Slot::Password, "none.example", "me", |_| Ok(None)).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dev build (its root key in a file) and a release build (in the system's keystore) share a folder but not a
+    /// root key: each seals into a file of its own, so neither's secrets are written over by, or fail to open for,
+    /// the other.
+    #[test]
+    fn a_dev_build_and_a_release_build_seal_apart() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-vault-apart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (dev_keys, release_keys) = (unbrowse_core::MemoryStore::default(), unbrowse_core::MemoryStore::default());
+        unbrowse_core::load_or_create(&dev_keys).unwrap();
+        unbrowse_core::load_or_create(&release_keys).unwrap();
+        let dev = Keep::sealed(true, &dev_keys, &dir).unwrap();
+        let release = Keep::sealed_beside_keystore(false, &release_keys, &dir).unwrap();
+        dev.put(Slot::Password, "shop.example", "me", "dev secret").unwrap();
+        release.put(Slot::Password, "shop.example", "me", "release secret").unwrap();
+        assert_eq!(dev.get(Slot::Password, "shop.example", "me").unwrap().as_str(), "dev secret");
+        assert_eq!(release.get(Slot::Password, "shop.example", "me").unwrap().as_str(), "release secret");
+        assert!(dir.join("vault.sealed.json").exists() && dir.join("vault.sealed.keychain.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A node with its root key in a file seals each secret under that key: the file holds no secret in the clear, a
     /// record opens only as the secret it was sealed for, and removing a login removes its secrets.
     #[test]
@@ -1648,14 +1756,14 @@ mod tests {
         keep.put(Slot::Code, "github.com", "me", "GEZDGNBV").unwrap();
         assert_eq!(keep.get(Slot::Password, "github.com", "me").unwrap().as_str(), "correct horse");
         assert_eq!(keep.get(Slot::Code, "github.com", "me").unwrap().as_str(), "GEZDGNBV");
-        let disk = std::fs::read_to_string(sealed_file(&dir)).unwrap();
+        let disk = std::fs::read_to_string(sealed_file(&dir, false)).unwrap();
         assert!(!disk.contains("correct horse") && !disk.contains("GEZDGNBV"), "{disk}");
 
         // A record moved onto another login doesn't open.
-        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(&dir), &unbrowse_files::VAULT_SEALED);
+        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(&dir, false), &unbrowse_files::VAULT_SEALED);
         let moved = all[&sealed_name(Slot::Password, "github.com", "me")].clone();
         all.insert(sealed_name(Slot::Password, "github.com", "you"), moved);
-        store::write_json(&sealed_file(&dir), &unbrowse_files::VAULT_SEALED, &all).unwrap();
+        store::write_json(&sealed_file(&dir, false), &unbrowse_files::VAULT_SEALED, &all).unwrap();
         assert!(keep.get(Slot::Password, "github.com", "you").unwrap_err().contains("damaged"));
 
         // Another node's key opens nothing.
@@ -1665,7 +1773,7 @@ mod tests {
 
         keep.delete(Slot::Password, "github.com", "me");
         keep.delete(Slot::Code, "github.com", "me");
-        let left: BTreeMap<String, String> = store::read_json(&sealed_file(&dir), &unbrowse_files::VAULT_SEALED);
+        let left: BTreeMap<String, String> = store::read_json(&sealed_file(&dir, false), &unbrowse_files::VAULT_SEALED);
         assert!(!left.keys().any(|k| k.ends_with("|github.com|me")), "{left:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1900,7 +2008,7 @@ mod tests {
         let (_keys, keep) = with_card();
         assert_eq!(cards().iter().map(|c| (c.label.as_str(), c.last4.as_str())).collect::<Vec<_>>(), [("visa", "4242")]);
         let index = std::fs::read_to_string(cards_path()).unwrap();
-        let sealed = std::fs::read_to_string(sealed_file(&store::home())).unwrap();
+        let sealed = std::fs::read_to_string(sealed_file(&store::home(), false)).unwrap();
         for disk in [&index, &sealed] {
             assert!(!disk.contains("4242424242424242") && !disk.contains("12/28") && !disk.contains("Ada"), "{disk}");
         }
