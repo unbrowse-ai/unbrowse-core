@@ -367,7 +367,24 @@ def read_answer(data):
     records = largest_records(data)
     if records:
         return {"kind": "records", "lines": [record_line(r) or json.dumps(r, sort_keys=True, ensure_ascii=False)[:200] for r in records], "head": json.dumps(data, ensure_ascii=False)[:600], "count": len(records)}
+    if isinstance(data, list):
+        # Lists of lists with no object in them (Google Maps' `/search?tbm=map`: places as nested arrays): what it says is
+        # its strings, one line each. Read as one line it was 200 characters of its first place, and every right answer
+        # read as one that names nothing (UNB-165).
+        return {"kind": "object", "lines": list(dict.fromkeys(s.strip() for s in strings_in(data) if says_words(s))), "head": json.dumps(data, ensure_ascii=False)[:600], "count": None}
     return {"kind": "object", "lines": [f"{k}: {str(v)[:120]}" for k, v in data.items()] if isinstance(data, dict) else [str(data)[:200]], "head": json.dumps(data, ensure_ascii=False)[:600], "count": None}
+
+
+def strings_in(value):
+    """Every string in `value`, in the order it holds them."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for v in value:
+            yield from strings_in(v)
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from strings_in(v)
 
 
 def door_in(head):
