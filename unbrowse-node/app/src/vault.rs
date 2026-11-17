@@ -495,7 +495,8 @@ pub fn add_card(keep: &Keep, label: &str, card: &unbrowse_core::Card, codes: boo
     Ok(info)
 }
 
-pub fn remove_card(keep: &Keep, label: &str) -> Result<(), String> {
+/// Removes the card `label`, with its limits. Only the owner removes one, and they are asked first (`commands::asks_the_owner`).
+pub fn remove_card(keep: &Keep, label: &str, who: &str) -> Result<(), String> {
     // A card added later under this label is another card: it starts with no limit.
     {
         let _held = LIMITS_HELD.locked();
@@ -514,6 +515,18 @@ pub fn remove_card(keep: &Keep, label: &str) -> Result<(), String> {
     // The index first, as `remove` does.
     store::write_json(&cards_path(), &unbrowse_files::CARDS, &all)?;
     keep.delete(Slot::Card, CARDS, label);
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: who.into(),
+        site: String::new(),
+        what: format!("Removed the card {label}"),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
     Ok(())
 }
 
@@ -1430,7 +1443,7 @@ mod tests {
         set_card_limit(&keep, "visa", "shop.example", 0.0, 0.0, "You").unwrap();
         assert_eq!(take_from_limit(&keep, "visa", "shop.example", Some(1.0), now), Err(None), "a limit taken away asks again");
         set_card_limit(&keep, "visa", "shop.example", 5.0, 5.0, "You").unwrap();
-        let _ = remove_card(&keep, "visa");
+        let _ = remove_card(&keep, "visa", "You");
         assert!(card_limits(&keep).is_empty(), "a card removed takes its limits with it");
     }
 
@@ -1911,7 +1924,7 @@ mod tests {
         let again = unbrowse_core::Card::read("5555 5555 5555 4444", "01/30", Some("999"), "").unwrap();
         assert!(add_card(&keep, "visa", &again, false, "You").is_err(), "one card per label");
         assert!(add_card(&keep, "my card", &again, false, "You").is_err(), "a label reads one way only");
-        remove_card(&keep, "visa").unwrap();
+        remove_card(&keep, "visa", "You").unwrap();
         assert!(cards().is_empty());
         assert!(card_value(&keep, &card_ref("vault:card:visa:number"), false).is_err());
     }

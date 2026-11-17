@@ -360,6 +360,7 @@ pub const Res = enum {
     routes_on_chain,
     sessions,
     vault_list,
+    vault_cards,
     card_limits,
     board,
     entries,
@@ -390,6 +391,7 @@ pub const Res = enum {
             .routes_on_chain => []const RouteChain,
             .sessions => []const Session,
             .vault_list => []const Login,
+            .vault_cards => []const Card,
             .card_limits => []const CardLimit,
             .board => []const BoardRow,
             .entries => []const RouteEntries,
@@ -411,6 +413,10 @@ pub const Res = enum {
         return if (r == .activity) "{\"limit\":500}" else "{}";
     }
 };
+
+/// A payment card in the vault, as `vault_cards` lists it: never its number, expiry, name or code. `code` is whether it
+/// is kept with its security code.
+pub const Card = struct { label: []const u8 = "", last4: []const u8 = "", created: f64 = 0, code: bool = false };
 
 /// What agents may pay with a card on a site without asking the owner (spec §103).
 pub const CardLimit = struct {
