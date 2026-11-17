@@ -7,7 +7,8 @@
 //
 // A batch is kept whole or refused whole (400): every event must hold the allowed fields only, each value from its
 // list or of its shape (./schema.js). Nothing else about the request is kept: not the caller's IP address, its
-// headers, its country or the exact time. An event's row holds its own fields and the hour it arrived.
+// headers, its country or the exact time. An event's row holds its own fields and the hour it arrived, and is deleted
+// KEEP_DAYS after that hour: each batch that is kept deletes, in the same transaction, every row past that age.
 
 import { checkBatch, MAX_BODY_BYTES } from "./schema.js";
 import * as report from "./report.js";
@@ -16,6 +17,9 @@ import { bindings, namedQueries } from "./sql.js";
 // Each event field and the column it is kept in: `from` is a word SQL keeps for itself, so its column is from_tag.
 const COLUMNS = { event: "event", version: "version", os: "os", install_id: "install_id", tool: "tool", outcome: "outcome", duration_ms: "duration_ms", error_class: "error_class", from: "from_tag" };
 const FIELDS_KEPT = Object.keys(COLUMNS);
+/** How long an event's row is kept, in days from the hour it arrived. PRIVACY.md says the same. */
+export const KEEP_DAYS = 400;
+const EXPIRE = "DELETE FROM events WHERE received_hour < ?";
 const INSERT = `INSERT INTO events (received_hour, ${Object.values(COLUMNS).join(", ")}) VALUES (?, ${FIELDS_KEPT.map(() => "?").join(", ")})`;
 
 function answer(status, body) {
@@ -83,7 +87,10 @@ export async function handle(request, env, now = Date.now(), fetcher = (url, ini
   const hour = hourOf(now);
   const insert = env.TELEMETRY_DB.prepare(INSERT);
   try {
-    await env.TELEMETRY_DB.batch(events.map((e) => insert.bind(hour, ...FIELDS_KEPT.map((f) => e[f] ?? null))));
+    await env.TELEMETRY_DB.batch([
+      ...events.map((e) => insert.bind(hour, ...FIELDS_KEPT.map((f) => e[f] ?? null))),
+      env.TELEMETRY_DB.prepare(EXPIRE).bind(hour - KEEP_DAYS * 86400),
+    ]);
   } catch {
     return answer(503, { error: "not kept; the node drops it" });
   }
