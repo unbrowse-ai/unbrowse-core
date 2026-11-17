@@ -561,7 +561,7 @@ mod tests {
     #[test]
     #[ignore = "touches this machine's real OS keystore"]
     fn reports_this_machines_keystore_round_trip() {
-        let service = if cfg!(debug_assertions) { "network.unbrowse.node.dev" } else { "network.unbrowse.node" };
-        println!("OS keystore round-trips a secret: {}", KeychainStore::reliable(service));
+        // A service of the test's own, never the node's: the probe writes and removes an item under it.
+        println!("OS keystore round-trips a secret: {}", KeychainStore::reliable("network.unbrowse.node.test"));
     }
 }
