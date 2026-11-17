@@ -726,11 +726,6 @@ pub fn ensure(node: &Arc<crate::Node>, need: Need, how: Use) -> Result<(), Missi
     Err(Missing::now(need))
 }
 
-/// The name of the browser at `exe`, as `found` lists it.
-pub fn name_of(exe: &str) -> Option<String> {
-    found().into_iter().find(|f| f.path == exe).map(|f| f.name)
-}
-
 /// The default profile directory (Chromium's `--user-data-dir`) of the browser at `exe`: where it keeps `Local State`
 /// and `Default/Cookies`, the standard place for the browser's family on this OS. `None` when the family isn't one
 /// whose place the node knows, or the directory isn't there. Read from the program's path, never a list of brands:
