@@ -125,11 +125,16 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
                 }
                 Some(why) => {
                     // An answer that lacks only what the goal asks of each result, for another value than the route's
-                    // own, from a route that still gives it for its own: a search that found nothing. It is the
-                    // site's answer to this value, and the page is not walked again to learn from its empty page.
+                    // own, from a route that still gives it for its own, where the page asked for shows nothing for
+                    // it either: a search that found nothing. It is the site's answer to this value, and the page is
+                    // not walked again to learn from its empty page.
                     if !reworded && why.as_str() == Some(LACKS_THE_GOAL) {
-                        let (held, given, wanted) = (route.clone(), asked.clone(), goal.clone());
-                        let nothing = tokio::task::spawn_blocking(move || found_nothing_of_the_goal(&held, &given, &wanted, &mut crate::run::asked_plainly)).await.unwrap_or(false);
+                        let (held, given, wanted, page) = (route.clone(), asked.clone(), goal.clone(), url.clone());
+                        let nothing = tokio::task::spawn_blocking(move || {
+                            found_nothing_of_the_goal(&held, &given, &wanted, &mut crate::run::asked_plainly, &mut |values: &[String]| crate::learn::page_lists(&page, &wanted, values))
+                        })
+                        .await
+                        .unwrap_or(false);
                         if nothing {
                             eprintln!("   [goal] {} {} found nothing for this value: its answer lacks only what the goal asks of each result, and the site still gives that for the value the route was learned on", route.method, route.site);
                             return Ok(json!({ "how": "called", "route": route_json(&route), "result": own_records(r, &subject, &body.fields) }));
@@ -444,14 +449,24 @@ pub(super) fn its_own_value(route: &store::Route, given: &HashMap<String, String
 /// own value (`its_own_value`) and, asked once more for that value, the site's answer holds what the goal asks
 /// (`asks`). A route whose own answer has lost it too is the one at fault, and the failure stands. As
 /// `run::found_nothing` reads an answer that left its list out. One plain ask, made only for such an answer.
+///
+/// And the page the caller named must not say otherwise (`page_lists`, one plain request for it, made last): a call
+/// that answers only some of a page's results (Carousell's strip of certified products beside its listings) is empty
+/// for a value the page lists dozens of. Its empty answer is the call's, not the site's, and taking it answered every
+/// such search `ok` with nothing (UNB-165); the page is learned again, as it was before this shortcut.
 pub(super) fn found_nothing_of_the_goal(
     route: &store::Route,
     given: &HashMap<String, String>,
     goal: &str,
     asks: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<Value>,
+    page_lists: &mut impl FnMut(&[String]) -> bool,
 ) -> bool {
     let Some(walked) = its_own_value(route, given) else { return false };
-    asks(&route.graph, &walked).is_some_and(|own| holds_goal(&own, goal))
+    if !asks(&route.graph, &walked).is_some_and(|own| holds_goal(&own, goal)) {
+        return false;
+    }
+    let asked: Vec<String> = given.iter().filter(|(name, now)| walked.get(*name).is_some_and(|was| was != *now)).map(|(_, now)| now.clone()).collect();
+    !page_lists(&asked)
 }
 
 /// What `unanswered` says of an answer without what the goal asks for.
