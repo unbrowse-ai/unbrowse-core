@@ -224,6 +224,10 @@ weird deterministic code".
   the finding. Its pages and snapshots name sites and stay outside the repository.
 - **A helper sends one call.** A small script that sends one tool call, or prints one route or one stretch of the
   node's log, is fine. One that decides what to ask next, or whether an answer is right, is not.
+- **The release task gate is the one exception, and only for the release.** It is not a way to investigate a site; see
+  "Tests, requirements and the merge scorecard" below for how it keeps this section's rules (the agent calls and
+  judges; a changed verdict is re-read by hand, one site at a time). Amended 17 November 2026 (UNB-208), pending
+  Lewis's OK.
 - **Comparing two builds** is the same thing twice: the same site, by hand, on each build, one after the other. A
   difference is checked again by hand before it is called a regression: a site's door moves between two asks.
 - **A wait is for one thing.** Waiting for one learn's background check is fine. Parking a turn on a run over many
@@ -235,6 +239,50 @@ weird deterministic code".
   to say what it knows. The proof is a fresh learn on a fresh node where the agent types only the ask and the calls
   that read the result, and then the same build on a site that did not expose the gap. Driving by hand finds a gap
   and judges a result; it never closes one.
+
+## Tests, requirements and the merge scorecard
+
+Lewis, 17 November 2026: "full test and task coverage on staging; don't cut to public without it hitting 98%" (UNB-208),
+and "prep our codebase agents md to encourage this sort of behaviour in the future". He named deconflicted merges as
+what broke staging that day.
+
+- **A behaviour Lewis asks for is a row and a test, in the same PR.** Add one row to the requirements ledger
+  (`docs/REQUIREMENTS.md`: his words, the date, the source, and the test that holds it) and the test that fails when
+  the behaviour is gone. A change with no row, or a row with no test, is not finished. A row Lewis later replaces is
+  marked SUPERSEDED, never deleted.
+- **Red first.** stif, 17 November 2026. A test for a known bug runs on staging and fails there before the fix goes in;
+  the red output is pasted in the PR. A coverage test for code that already works is shown failing once, by breaking
+  the code on purpose, and the PR says what was broken. A test that passes whatever the code does does not count, and
+  neither does one that asserts nothing or exists only to touch lines.
+- **Experiments are short and behind a flag.** Branch from staging, put the change behind a flag, and merge or delete
+  it within a week. No long-lived experiment branches: a branch that drifts for weeks is a deconflicted merge waiting
+  to happen.
+- **One area per PR, one agent per area.** Never several agents editing the same files at once. If two changes need
+  the same files, the second waits for the first to merge and then branches from staging.
+- **The merge scorecard.** No PR to staging merges if any of these is worse than staging: line coverage; the task
+  gate; node memory on a fixed learn; first-learn time. Paste the scorecard in the PR: each number on staging and on
+  the branch, with the commit and the date. A number that was not measured is written UNMEASURED and counts as worse.
+- **A deconflicted merge re-runs the whole scorecard.** Lewis, 17 November 2026, named deconflicted merges as what
+  broke staging. After any conflict resolution (a merge or rebase that needed hands), run every item of the scorecard
+  again on the result before merging. The scorecard from before the conflict is void.
+- **Staging is promoted to public only at 98% or more.** Line coverage at or above 98% and the task gate at or above
+  98% (UNB-208). Coverage is the Rust workspaces and both SDKs. Every exclusion (generated code, code built only on
+  another OS) is listed in one file, `docs/COVERAGE-EXCLUSIONS.md`, with a reason, and Lewis approves that file.
+  Never exclude silently to reach the number.
+
+**The task gate and the 13 November rule.** The gate is a fixed bank of real tasks run through the MCP, scored against
+each task's own check. It runs before a promotion and on a PR's scorecard. It keeps "Testing against sites" intact:
+
+- **The agent is the caller and the judge.** A model is the client: it calls the node's tools as an agent would and
+  reads each answer against the task's check. No script counts words or scores an answer. A script may start the
+  agent on each task and write down its verdict; it never decides what is right.
+- **A site that blocks the task is set aside, never passed.** A wall or an outage is counted separately. A task that
+  needs clicks counts only if the agent finishes it. A confident wrong answer is its own number and is 0.
+- **A changed verdict is read by hand before it is a regression.** If a task's verdict differs between two builds,
+  take that site alone, on each build, one after the other, and read the data, as "Testing against sites" says. Until
+  then it is "changed", not "regressed" and not "fixed".
+- **The gate is not how a site is investigated.** To find out why a site fails, drive it one call at a time. A bank run
+  started to see what falls out is still not allowed.
 
 ## Branching rules (mandatory)
 
@@ -279,3 +327,6 @@ The papers repo's `AGENTS.md` says the same.
 - Trusting what a peer says about itself, or a listing because a peer sent it.
 - Testing sites in a batch, or with a script that scores answers, instead of driving one site at a time and
   reading what it answers.
+- A test written after the fix that never failed, or one that passes whatever the code does.
+- Merging a conflict resolution on the strength of a scorecard taken before it.
+- Excluding code from the coverage count to reach 98%, or calling a task the site blocked a pass.

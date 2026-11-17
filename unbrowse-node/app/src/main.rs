@@ -3951,20 +3951,36 @@ const NODE_COMMAND_WORDS: [&str; 27] = [
     "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
+/// Whether the words after the program's name start the node, and the source tag they give: `Some(None)` for no
+/// words, `Some(Some(tag))` for `--from <tag>` or `--from=<tag>` alone, `None` for anything else (a command, help, a
+/// word it doesn't know). A `--from` with nothing after it still starts the node, with an empty tag for the start's
+/// warning to name (`telemetry::offered_from`): a wrong tag is never fatal.
+fn start_words(words: &[String]) -> Option<Option<String>> {
+    match words {
+        [] => Some(None),
+        [flag] if flag == "--from" => Some(Some(String::new())),
+        [flag, tag] if flag == "--from" => Some(Some(tag.clone())),
+        [one] => one.strip_prefix("--from=").map(|t| Some(t.to_string())),
+        _ => None,
+    }
+}
+
 fn main() {
     // Registers the harness's assertion catalog before anything can reach an assertion.
     #[cfg(feature = "antithesis")]
     antithesis_sdk::antithesis_init();
     let args: Vec<String> = std::env::args().collect();
+    // `--from <tag>` alone runs the node, as no words do (`unbrowse start --from <tag>`): it is a start, not a command.
+    let start = start_words(&args[1..]);
     // A shell's write the window's command would ask about is asked the same way, before it runs: an agent can reach a
     // shell, and the owner's yes is what the window's path asks for.
     if let Err(e) = shell_write_allowed(&args.iter().skip(1).map(String::as_str).collect::<Vec<_>>()) {
         eprintln!("{e}");
         std::process::exit(1);
     }
-    // Any word makes this a shell's command, never the node: each settings write it makes that the window's
-    // `save_settings` would ask about is asked about the same way, whichever command makes it.
-    if args.len() > 1 {
+    // Any word but a start's `--from` makes this a shell's command, never the node: each settings write it makes that
+    // the window's `save_settings` would ask about is asked about the same way, whichever command makes it.
+    if start.is_none() {
         store::ask_before_shell_writes(shell_settings_yes);
     }
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("new") {
@@ -4054,12 +4070,12 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("agent-user") {
         std::process::exit(agent_user_cli(&args[2..]));
     }
-    // Started with no words, it runs the node. Anything else is a command it doesn't have, or a request for help:
-    // neither starts a node (a second one, behind the one already serving, fights it for the port).
-    if let Some(word) = args.get(1) {
+    // Started with no words, or `--from <tag>` alone, it runs the node. Anything else is a command it doesn't have, or a
+    // request for help: neither starts a node (a second one, behind the one already serving, fights it for the port).
+    if let (None, Some(word)) = (&start, args.get(1)) {
         let help = matches!(word.as_str(), "--help" | "-h" | "help");
         let out = format!(
-            "usage: unbrowse-node            run the node (the app starts it)\n       unbrowse-node <command> …  one of: {}\n",
+            "usage: unbrowse-node [--from <tag>]  run the node (the app starts it); the tag says where the install came from\n       unbrowse-node <command> …       one of: {}\n",
             NODE_COMMAND_WORDS.join(", ")
         );
         if help {
@@ -4232,7 +4248,7 @@ fn main() {
             .await;
         });
         eprintln!("unbrowse-node: agents and the window reach this node at 127.0.0.1:{port}");
-        telemetry::start(&node.info.version, DEV);
+        telemetry::start(&node.info.version, DEV, start.as_ref().and_then(|f| f.as_deref()));
         report::start(&node.info.version, DEV, &node.info.name);
         // A stop the owner or the system asks for (SIGTERM from a service stop or a logout, SIGINT from the terminal,
         // SIGHUP when it closes) is a clean one: the node tells its peers it is leaving before it goes, so it drops
@@ -4302,6 +4318,21 @@ async fn stop_asked() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `unbrowse start --from <tag>` reaches the node as `--from <tag>`: that alone starts it, with the tag, as no words
+    /// do. A wrong or missing tag still starts it (the warning is telemetry's); anything more is a command, not a start.
+    #[test]
+    fn from_alone_starts_the_node() {
+        let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(start_words(&w(&[])), Some(None));
+        assert_eq!(start_words(&w(&["--from", "hn-e"])), Some(Some("hn-e".into())));
+        assert_eq!(start_words(&w(&["--from=hn-e"])), Some(Some("hn-e".into())));
+        assert_eq!(start_words(&w(&["--from", "Not A Tag"])), Some(Some("Not A Tag".into())), "a wrong tag still starts it");
+        assert_eq!(start_words(&w(&["--from"])), Some(Some(String::new())), "no tag still starts it");
+        for not_a_start in [&["telemetry"][..], &["--help"], &["--from", "hn", "wallet"], &["wallet", "--from", "hn"], &["--frm", "hn"], &["start"]] {
+            assert_eq!(start_words(&w(not_a_start)), None, "{not_a_start:?}");
+        }
+    }
 
     /// While the root key is in the OS keystore, an agent's token leaves it only on the owner's yes, asked apart for each
     /// agent, the node's first key included: a no leaves nothing behind, a yes is kept as that agent's grant and isn't
