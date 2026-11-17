@@ -137,7 +137,24 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         // (`learn::confirm`). The reply is what the walk's own call answered for the value, never the first route's
         // answer nor a call of the route that stands, which is noted beside it. A walk that learns nothing passes the
         // route over.
-        if learn::own_asks::confirms_by_use() && !url.is_empty() && (browsed || learn::confirm::served_by_the_browser(&route, &inputs)) {
+        // First the agent's own call of the route for its value: an answer that shows the call hears its caller,
+        // beside the first walk's (`confirm::by_its_own_answer`), confirms the route in place, its id kept, and is the
+        // reply, with no browser (UNB-97). Else the browser confirms it, as below.
+        let mut own_call = None;
+        if learn::own_asks::confirms_by_use() && !url.is_empty() && !browsed && learn::own_asks::confirms_by_answer() && learn::confirm::served_by_the_browser(&route, &inputs) {
+            let called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
+            let heard = match called.as_ref().ok().filter(|r| r.get("ok").and_then(Value::as_bool) == Some(true)).and_then(whole_answer) {
+                Some(answer) => {
+                    let (n, page, first, given) = (node.clone(), url.clone(), route.clone(), inputs.clone());
+                    tokio::task::spawn_blocking(move || learn::confirm::by_its_own_answer(&n.walks, &page, &first, &given, &answer)).await.unwrap_or(false)
+                }
+                None => false,
+            };
+            if heard {
+                own_call = Some(called);
+            }
+        }
+        if own_call.is_none() && learn::own_asks::confirms_by_use() && !url.is_empty() && (browsed || learn::confirm::served_by_the_browser(&route, &inputs)) {
             ready(node, crate::browsers::Need::Walk, browser).await?;
             let began = std::time::Instant::now();
             let (n, who, page, wanted, first, given) = (node.clone(), a.name.clone(), url.clone(), goal.clone(), route.clone(), inputs.clone());
@@ -186,7 +203,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             }
         }
         let asked = inputs.clone();
-        let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
+        let mut called = match own_call {
+            Some(called) => called,
+            None => do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await,
+        };
         if came_back_empty(&called, &route, &url) && !learn::own_asks::held_at(learn::own_asks::Ask::Again, "api::goal::came_back_empty") {
             called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
         }
@@ -534,6 +554,13 @@ pub(super) struct Asked<'a> {
     pub(super) sibling: bool,
     /// The inputs the call was given.
     pub(super) given: &'a HashMap<String, String>,
+}
+
+/// A call reply's whole answer: the answer kept whole on the node's machine where the reply was cut to its budget
+/// (`run::Truncated::whole`), else the reply's `data`.
+fn whole_answer(reply: &Value) -> Option<Value> {
+    let whole = reply.pointer("/truncated/whole").and_then(Value::as_str).and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
+    whole.or_else(|| reply.get("data").filter(|d| !d.is_null()).cloned())
 }
 
 /// Whether a read is worth one more call before anything else is tried: a page's own state sometimes ships without its
