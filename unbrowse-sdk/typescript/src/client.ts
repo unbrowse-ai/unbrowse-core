@@ -129,6 +129,7 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
       ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
       : null,
     ...(r.bounties && { bounties: r.bounties }),
+    ...(r.records !== undefined && { records: r.records }),
   };
 }
 

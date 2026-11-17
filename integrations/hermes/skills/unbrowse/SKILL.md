@@ -48,7 +48,9 @@ app (Money, Add agent).
    a value). Pass the paths you want as `fields` on your next `unbrowse_do` or `unbrowse_call`, or `["*"]` for the
    whole answer. Ask only for what you need: every field costs tokens.
 4. **Check the answer against your goal, and say what you saw.** `ok: true` means the site answered, not that it
-   answered your goal. You can tell what the node can't: an empty list where the page shows results, suggestions
+   answered your goal. Where the node saw the route's records it also sends `records`, how many the whole answer
+   held before fields or a cut: `0` is the site finding nothing, whatever `ok` says. You can tell what the node
+   can't: an empty list where the page shows results, suggestions
    instead of listings, the wrong tab, another item. When `data` isn't what you asked for on this page,
    `unbrowse_judge` the route (`route.id`) with verdict `wrong`, the `url` and `why`, then ask `unbrowse_do` again:
    the node passes that route over for the page and learns it afresh, or opens it for your hands (drive it to what you

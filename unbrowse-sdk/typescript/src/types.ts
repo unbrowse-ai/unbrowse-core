@@ -121,6 +121,12 @@ export type CallResult<T = Json> = {
    * `answerBounty`. Absent when it asks nothing.
    */
   bounties?: BountyAsks;
+  /**
+   * How many records the answer holds, where a confirming browse saw this route's records, counted on the whole answer
+   * before the reply chose its fields or cut it. `0` is the site finding nothing; `null` is an answer without that
+   * place. Absent where no place was seen (and from a node from before it).
+   */
+  records?: number | null;
 };
 
 /** What a call's result asks about bounties (spec ch. 8), as the node sends it. */

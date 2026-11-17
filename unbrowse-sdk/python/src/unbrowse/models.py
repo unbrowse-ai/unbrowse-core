@@ -259,6 +259,10 @@ class CallResult:
     bounties: Optional[Dict[str, Any]] = None
     """What the node asks about your owner's bounties beside a passed call (spec ch. 8): ``confirm``, the entries you
     called that may do one, with ``next``; answer each with ``answer_bounty``. None when it asks nothing."""
+    records: Optional[int] = None
+    """How many records the answer holds, where a confirming browse saw this route's records, counted on the whole
+    answer before the reply chose its fields or cut it. ``0`` is the site finding nothing. None is an answer without
+    that place, or no place seen (or a node from before it)."""
 
     @property
     def paid_unb(self) -> Optional[float]:
@@ -284,6 +288,7 @@ class CallResult:
             truncated=Truncated.of(d.get("truncated")),
             fields=AnswerFields.of(d.get("fields")),
             bounties=d.get("bounties") if isinstance(d.get("bounties"), dict) else None,
+            records=d["records"] if isinstance(d.get("records"), int) and not isinstance(d.get("records"), bool) else None,
         )
 
 
