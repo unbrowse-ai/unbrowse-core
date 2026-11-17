@@ -1254,6 +1254,10 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: Hands;
   };
+  hands_answer: {
+    args: { site: string; ask: string; text: string; submit?: boolean | null; via?: string | null };
+    result: { site: string; answered: number; field: string };
+  };
   hands_give_back: {
     args: { site: string; done?: boolean | null; ask?: string | null; via?: string | null };
     result: { site: string; answered: number };
@@ -1349,6 +1353,10 @@ export interface OwnerCommandTypes {
   payment_approver: {
     args: { approver?: "dialog" | "sdk" | null };
     result: PaymentApprover;
+  };
+  remote_answers: {
+    args: { on?: boolean | null; via?: string | null };
+    result: { on: boolean; since?: number };
   };
   report_discard: {
     args: { fingerprint: string };
@@ -1838,6 +1846,11 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"hands">>("hands");
   }
 
+  /** Answers an agent's ask with what the owner sent from another device (`remote_answers` on): `text`, a two-step code, is typed into the page's code field as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then Enter is pressed (`submit` false skips it) and the page is given back with done. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered. */
+  handsAnswer(site: string, ask: string, text: string, submit?: boolean | null, via?: string | null): Promise<{ site: string; answered: number; field: string }> {
+    return this.command<OwnerResult<"hands_answer">>("hands_answer", { site, ask, text, submit, via });
+  }
+
   /** Gives a page back to the agents, telling the one that asked whether the owner did what it needed. `ask` names the ask answered (`hands` lists them): refused when that ask no longer waits, and, with `payment_approver` set to sdk, what lets done approve that ask's card payment without the node's dialog. `via` says where the owner answered ("Telegram"), for the activity they read. */
   handsGiveBack(site: string, done?: boolean | null, ask?: string | null, via?: string | null): Promise<{ site: string; answered: number }> {
     return this.command<OwnerResult<"hands_give_back">>("hands_give_back", { site, done, ask, via });
@@ -1956,6 +1969,11 @@ export abstract class OwnerCommands {
   /** Who approves a card payment an agent waits on: `dialog` (the default: the owner's yes in the node's dialog, or by passphrase) or `sdk` (`hands_give_back` naming the ask approves it with no dialog, for an owner who answers on another device, such as the daemon hub's Telegram bot). Card payments only: the recovery phrase, vault passwords, spend caps and wallets still wait on the dialog. Turning `sdk` on asks the owner first, in the dialog; `dialog` asks nothing. `approver` sets it; null only reads it. */
   paymentApprover(approver?: "dialog" | "sdk" | null): Promise<PaymentApprover> {
     return this.command<OwnerResult<"payment_approver">>("payment_approver", { approver });
+  }
+
+  /** Whether an agent's ask for the owner (a sign-in, a two-step code) may be answered from another device through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner while such a device keeps calling this command with `via` (within 30 s), though no window is open on the machine, and `hands_answer` types the code they send into the page. Turning it on asks the owner first, in the node's dialog; off asks nothing. `on` sets it; null only reads it. `via` names the device that is there ("Telegram"). */
+  remoteAnswers(on?: boolean | null, via?: string | null): Promise<{ on: boolean; since?: number }> {
+    return this.command<OwnerResult<"remote_answers">>("remote_answers", { on, via });
   }
 
   /** Drops an agent's waiting bug report unsent. */
