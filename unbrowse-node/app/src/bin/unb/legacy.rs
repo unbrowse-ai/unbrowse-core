@@ -355,6 +355,30 @@ fn claude_code(m: &Machine, s: &mut Scan) {
     }
 }
 
+/// A plugin's `.mcp.json` with its `${NAME}` and `${NAME:-default}` filled in as Claude Code fills them: from the
+/// environment, else the default. The old plugin ships `"url": "${UNBROWSE_MCP_URL:-https://unbrowse.ai/mcp}"`.
+fn expand(v: &Value) -> Value {
+    match v {
+        Value::String(s) => {
+            let mut out = String::new();
+            let mut rest = s.as_str();
+            while let Some(at) = rest.find("${") {
+                let Some(end) = rest[at..].find('}') else { break };
+                out.push_str(&rest[..at]);
+                let inner = &rest[at + 2..at + end];
+                let (name, default) = inner.split_once(":-").unwrap_or((inner, ""));
+                out.push_str(&std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string()));
+                rest = &rest[at + end + 1..];
+            }
+            out.push_str(rest);
+            Value::String(out)
+        }
+        Value::Array(a) => Value::Array(a.iter().map(expand).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), expand(v))).collect()),
+        other => other.clone(),
+    }
+}
+
 /// The Claude plugin `unbrowse@<marketplace>`: Legacy when the MCP entry it ships calls the hosted service.
 fn claude_plugins(m: &Machine, s: &mut Scan) {
     let file = m.plugins_json();
@@ -371,7 +395,7 @@ fn claude_plugins(m: &Machine, s: &mut Scan) {
             };
             let shipped = install.get("installPath").and_then(Value::as_str).map(|p| Path::new(p).join(".mcp.json")).and_then(|p| read_json(&p));
             let servers = shipped.as_ref().map(|v| v.get("mcpServers").unwrap_or(v)).and_then(Value::as_object);
-            let kinds: Vec<Kind> = servers.into_iter().flatten().map(|(_, e)| classify(e, &m.node)).collect();
+            let kinds: Vec<Kind> = servers.into_iter().flatten().map(|(_, e)| classify(&expand(e), &m.node)).collect();
             let kind = if kinds.contains(&Kind::Legacy) {
                 Kind::Legacy
             } else if kinds.contains(&Kind::Core) {
@@ -536,7 +560,8 @@ pub(crate) mod tests {
         let h = home("p3");
         let old = h.0.join(".claude/plugins/cache/unbrowse/unbrowse/12.5.0");
         let new = h.0.join(".claude/plugins/cache/unbrowse/unbrowse/13.0.0");
-        write(&old.join(".mcp.json"), &json!({ "mcpServers": { "unbrowse": { "type": "http", "url": "https://unbrowse.ai/mcp" } } }).to_string());
+        // The `.mcp.json` the old marketplace's plugin 12.5.0 really ships (unbrowse-ai/unbrowse 0b9123a8).
+        write(&old.join(".mcp.json"), &json!({ "mcpServers": { "unbrowse": { "type": "http", "url": "${UNBROWSE_MCP_URL:-https://unbrowse.ai/mcp}", "headersHelper": "${CLAUDE_PLUGIN_ROOT}/scripts/headers.sh" } } }).to_string());
         write(&new.join(".mcp.json"), &json!({ "unbrowse": { "command": "unbrowse", "args": ["mcp", "--agent", "first"] } }).to_string());
         let installs = |path: &Path| json!({ "version": 2, "plugins": { "unbrowse@unbrowse": [{ "scope": "user", "installPath": path, "version": "x" }], "octopus@octopus": [{ "scope": "user", "installPath": "/x" }] } });
         write(&h.0.join(".claude/plugins/installed_plugins.json"), &installs(&old).to_string());
