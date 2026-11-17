@@ -13,12 +13,41 @@ export type Receipt = {
   /** Whether the node's browser was used */
   browser: boolean
   ok: boolean
-  /** webfetch: a WebFetch the plugin answered from the node; tool: Claude's own unbrowse_do */
+  /** webfetch: a WebFetch the plugin answered; tool: Claude's own unbrowse_do or a route tool */
   via: 'webfetch' | 'tool'
+  /** Characters of the site's answer Claude read */
+  answerChars: number
+  /** Characters of the page itself, when measured (savings: measure); null until then or when off */
+  pageChars: number | null
 }
+
+/** Running totals: this session in state, all time in the plugin's store. */
+export type Ledger = {
+  calls: number
+  browserless: number
+  paidUsdc: number
+  answerChars: number
+  /** Characters of the measured pages, and of the answers that stood for them */
+  measuredPageChars: number
+  measuredAnswerChars: number
+  since: number
+}
+
+/** One line of the node's activity log (~/.unbrowse/activity.jsonl), as the pane shows it. */
+export type Activity = { at: number; who: string; site: string; what: string; kind: string; result: string; ms: number | null; note: string }
+
+/** The node's local routes, as the band, the prompt section and the route tools read them. */
+export type RouteIndex = { count: number; sites: { site: string; whats: string[] }[] }
 
 declare module 'claude-code' {
   interface PluginState {
-    unbrowse: { receipts: Shaped<Record<string, Receipt>> }
+    unbrowse: {
+      receipts: Shaped<Record<string, Receipt>>
+      session: Shaped<Ledger>
+      allTime: Shaped<Ledger | null>
+      activity: Shaped<Activity[]>
+      routes: Shaped<RouteIndex | null>
+      demand: Shaped<Record<string, number>>
+    }
   }
 }

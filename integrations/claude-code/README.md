@@ -5,8 +5,10 @@ A Claude Code plugin that connects Claude to the Unbrowse node on your machine. 
 - the node's MCP server, through `unbrowse mcp`: every agent tool the node serves (`unbrowse_do`, `unbrowse_browse`,
   `unbrowse_search`, `unbrowse_call`, `unbrowse_logins`, `unbrowse_judge`, `unbrowse_report` and the rest, as
   [CLI.md §5](../../docs/CLI.md#5-the-agent-api-and-mcp-tools) lists them)
-- a hooks module ([`hooks/register.tsx`](hooks/register.tsx)) that sends Claude's `WebFetch` calls to the node first
-  and puts a receipt under each node answer (below)
+- a hooks module ([`hooks/register.tsx`](hooks/register.tsx)) that makes the node part of Claude Code: `WebFetch`
+  goes to the node first, every node answer carries a receipt (cost, and the tokens Claude did not read), running
+  totals sit above the prompt, the node's routes become tools, and `/unb` opens a pane with the ledger, the routes,
+  the node's live activity and the sites Claude wanted (all below)
 - the skill [`unbrowse`](../../skills/unbrowse/SKILL.md), linked from the repository's `skills/` so there is one copy
   (`unbrowse-map` isn't included: it works only from a checkout of this repository)
 
@@ -31,6 +33,9 @@ Claude Code asks for these values when the plugin is enabled:
 | Agent | Which agent key Claude uses: `first` (the default, the key the node made on its first run) or a key's number (`unbrowse agent new <name>` prints it; the window shows it under Money, Agents). Let it in once with `unbrowse grant first` (or `unbrowse grant <number>`): the node asks you, and `unbrowse mcp` reads that grant as it starts. No token is asked for here or kept in any config |
 | Node address | Where the node listens. Defaults to `http://127.0.0.1:7788` |
 | WebFetch | `routes` (the default) answers Claude's `WebFetch` from the node's routes when it has one; `off` leaves `WebFetch` alone |
+| Tokens saved | `measure` (the default) fetches the page a node answer stood for once, to count the tokens Claude did not read; `off` doesn't |
+| Route tools | `on` (the default) makes each local read route a tool, and names the sites in the system prompt; `off` doesn't |
+| Heal routes | `on` learns a failed route afresh in the background; `off` (the default) leaves it to Claude |
 
 Change them later in `/config`, or with `/plugin` on the plugin's page.
 
@@ -76,16 +81,47 @@ Continuing a long page (`offset`) always goes to `WebFetch`. Set the plugin's We
 Claude can still ask the node for anything with `unbrowse_do`, including a page it has to learn or a route that
 costs a fee.
 
-## Receipts
+## Receipts, payments and tokens saved
 
-Under each node answer, the plugin draws one line: how it went (`called`, `network`, `learned`, `browse`), the site,
-the route, the call's own time as the node measured it, whether the browser was used, and what was paid, e.g.
+Under each node answer (a `WebFetch` the node answered, Claude's own `unbrowse_do`, a route tool) the plugin draws one
+line from the node's reply: how it went (`called`, `network`, `learned`, `browse`), the site, the route, the call's
+own time as the node measured it, whether the browser was used, what was paid, and the tokens Claude did not read:
 
 ```
-  ▌ unbrowse called · hn.algolia.com · hn-search · 84 ms · no browser · in place of WebFetch
+  ▌ unbrowse called · hn.algolia.com · hn-search · 84 ms · no browser · free · ≈96k tokens not read · in place of WebFetch
 ```
 
-It reads only what the node's reply says.
+Tokens not read is the page against the answer that stood for it, at about four characters a token: the plugin
+fetches the page once after the answer (cached per address for the session) and counts its characters. It's a
+measure of what reading the page would have cost, not of what any one tool would have sent Claude. Set Tokens saved
+to `off` to skip the fetch; the figure is then left out.
+
+Above the prompt, this session's totals, and the node's route count:
+
+```
+▌ unb · 12 calls · 11 no browser · paid $0.004 · ≈248k tokens not read · 286 routes
+```
+
+`/unb` opens a pane with the ledger for this session and all time (kept in the plugin's store), the node's routes by
+site, the node's live activity read from its own log (`~/.unbrowse/activity.jsonl`, every agent's learns and calls),
+and the sites Claude fetched that had no route yet, most wanted first. That list stays on this machine.
+
+## Routes as tools
+
+At the start of a session the plugin lists the node's local routes (`unbrowse_search` with an empty query) and makes
+each read route a tool: `route_<site>_<what>`, its inputs the route's own (secret inputs left out), each optional
+with the value the route was learned with. They are deferred tools, so Claude sees their names and loads one with
+ToolSearch when it needs it. A call runs `unbrowse_call` with the route's id. Write routes and other contributors'
+routes are left out: those stay with `unbrowse_do` and `unbrowse_call`, where the node asks for what it must.
+
+A short section of the system prompt names the sites the node has routes for, so Claude reaches for a route before
+`WebFetch` or a browser.
+
+## Pages that need hands, and failed routes
+
+When the node says a page needs clicks or typing (`how: browse`), a toast says so with the node's reason. When a
+route fails and Heal routes is `on`, the node learns the page afresh in the background with its browser allowed and
+nothing paid, and a toast says whether it works again.
 
 ## Files
 
@@ -94,8 +130,8 @@ It reads only what the node's reply says.
 | `.claude-plugin/plugin.json` | The manifest, and the two values Claude Code asks for |
 | `.mcp.json` | The node's MCP server: `unbrowse mcp`, given the node address and the agent token in its environment |
 | `skills/unbrowse` | A link to `skills/unbrowse` at the repository root |
-| `hooks/hooks.json`, `hooks/register.tsx` | The hooks module: WebFetch through the node, and the receipts |
-| `types/index.d.ts` | The module's state contract |
+| `hooks/hooks.json`, `hooks/register.tsx` | The hooks module: WebFetch through the node, receipts, the ledger, route tools, the `/unb` pane |
+| `types/index.d.ts` | The module's state contract: receipts, ledgers, activity, routes, sites wanted |
 | `tests/` | `claude plugin test ./integrations/claude-code` runs them |
 
 The marketplace is [`.claude-plugin/marketplace.json`](../../.claude-plugin/marketplace.json) at the repository root.

@@ -1,37 +1,56 @@
-// The Unbrowse plugin's hooks module.
+// The Unbrowse plugin's hooks module: the node, native in Claude Code.
 //
-// 1. WebFetch goes to the node first. The node is asked with browser: "never" and budget_usdc: 0, so this only
-//    replays a route the node already has (or a free one another contributor lists, or a plain request) and never
-//    opens a browser or pays. When the node answers with the site's data, Claude reads that JSON as WebFetch's result;
-//    otherwise WebFetch runs as it always does. Switch it off with the plugin's `web_fetch` option.
-// 2. Each node answer gets a receipt under its tool row: how it went, the route, the time, what was paid.
+// - WebFetch goes to the node first (browser "never", budget_usdc 0): the site's JSON when a route answers, else
+//   WebFetch as always. Option `web_fetch`.
+// - Every node answer (that WebFetch, Claude's own unbrowse_do, a route tool) gets a receipt under its row: how, site,
+//   route, the node's ms, browser or not, what was paid, and the tokens Claude did not read: the page's size against
+//   the answer's, measured by fetching the page once (option `savings`), at about four characters a token.
+// - Running totals, this session and all time, in a band above the prompt and the /unb pane.
+// - The node's local routes become tools Claude can call (`route_<site>_<what>`, deferred: Claude finds them with
+//   ToolSearch), and a short section of the system prompt names the sites they cover. Option `route_tools`.
+// - The /unb pane also shows the node's live activity (its own log) and the sites Claude wanted that had no route.
+// - A route that fails is learned afresh in the background when option `heal` is on; a page that needs hands says so.
 //
-// Every call goes through the plugin's own MCP server (`unbrowse mcp`), which signs it with the agent's token, as
-// Claude's own calls are: the module never sees or sends the token.
+// Every call goes through the plugin's own MCP server (`unbrowse mcp`), which signs it with the agent's token: the
+// module never sees or sends the token. The module names no site.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Receipt } from '../types'
+import type { Activity, Ledger, Receipt, RouteIndex } from '../types'
 
 const BLUE = '#1F5EFF'
 const FIELD = '#7AA2FF'
+const PAPER = '#F4F6FB'
 const MUTE = '#5B6680'
 const GREEN = '#4ADE80'
 const AMBER = '#FBBF24'
+const SIGNAL = '#22D3EE'
 
-/** The plugin's MCP server, by its key in .mcp.json. */
+const PLUGIN = 'unbrowse'
 const SERVER_KEY = 'unbrowse'
-/** How long a WebFetch waits on the node before it fetches the page itself. */
+const PANE = 'unb'
 const NODE_WAIT_MS = 15_000
-/** The most of the site's answer Claude reads in one WebFetch result. */
+const HEAL_WAIT_MS = 300_000
 const MAX_CHARS = 60_000
 const KEEP_RECEIPTS = 200
+const MAX_ROUTE_TOOLS = 150
+const ACTIVITY_MS = 5_000
+const ACTIVITY_KEEP = 40
+const CHARS_PER_TOKEN = 4
 
-const receipts = atom({ plugin: 'unbrowse', key: 'receipts' } as const, {}, { shape: 'receipts-1' })
+const EMPTY: Ledger = { calls: 0, browserless: 0, paidUsdc: 0, answerChars: 0, measuredPageChars: 0, measuredAnswerChars: 0, since: 0 }
 
-// ── reading the node's answers (pure, tested) ───────────────────────────
+const receipts = atom({ plugin: 'unbrowse', key: 'receipts' } as const, {}, { shape: 'receipts-2' })
+const sessionLedger = atom({ plugin: 'unbrowse', key: 'session' } as const, EMPTY, { shape: 'ledger-1' })
+const allTimeLedger = atom({ plugin: 'unbrowse', key: 'allTime' } as const, null, { shape: 'ledger-1' })
+const activityAtom = atom({ plugin: 'unbrowse', key: 'activity' } as const, [], { shape: 'activity-1' })
+const routesAtom = atom({ plugin: 'unbrowse', key: 'routes' } as const, null, { shape: 'routes-1' })
+const demandAtom = atom({ plugin: 'unbrowse', key: 'demand' } as const, {}, { shape: 'demand-1' })
+
+// ── reading the node (pure, tested) ─────────────────────────────────────
 type J = Record<string, unknown>
 const obj = (v: unknown): J => (v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as J) : {})
+const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
 const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null)
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null)
 
@@ -44,7 +63,7 @@ export function host(url: string | null | undefined): string {
   }
 }
 
-/** An MCP tool's output, as a tool row or $.mcp.call hands it over, read as the node's JSON reply. */
+/** An MCP tool's output, as a tool row, a tool call or $.mcp.call hands it over, read as the node's JSON reply. */
 export function parseOutput(out: unknown): unknown {
   if (typeof out === 'string') {
     try {
@@ -59,10 +78,13 @@ export function parseOutput(out: unknown): unknown {
   }
   const o = obj(out)
   if (Array.isArray(o.content)) return parseOutput(o.content)
-  if (typeof o.how === 'string') return o
+  if (typeof o.how === 'string' || typeof o.ok === 'boolean') return o
   if (typeof o.text === 'string') return parseOutput(o.text)
+  if (o.result !== undefined) return parseOutput(o.result)
   return null
 }
+
+const sizeOf = (v: unknown): number => (v === null || v === undefined ? 0 : JSON.stringify(v).length)
 
 /** The receipt for an unbrowse_do reply (DoResult in unbrowse-node/agent-api.json), or null for anything else. */
 export function receiptFrom(reply: unknown, url: string | null, via: Receipt['via']): Receipt | null {
@@ -72,7 +94,7 @@ export function receiptFrom(reply: unknown, url: string | null, via: Receipt['vi
   const result = obj(r.result)
   const route = obj(r.route)
   const entry = obj(r.entry)
-  const site = host(str(route.url) ?? str(route.page) ?? url) || str(r.site) || str(route.site) || host(url)
+  const site = host(str(route.url) ?? str(route.page) ?? url) || str(r.site) || siteOf(route) || host(url)
   return {
     how,
     site,
@@ -80,9 +102,16 @@ export function receiptFrom(reply: unknown, url: string | null, via: Receipt['vi
     ms: num(result.ms) ?? num(r.ms),
     paidUsdc: num(result.paid_usdc),
     browser: result.browser === true || how === 'browse',
-    ok: how === 'browse' || how === 'pages' ? how === 'pages' : result.ok === true,
+    ok: how === 'browse' ? false : how === 'pages' ? true : result.ok === true,
     via,
+    answerChars: how === 'pages' ? sizeOf(r.pages) : sizeOf(result.data),
+    pageChars: null,
   }
+}
+
+/** A route call's answer (CallResult) read as a reply, so a route tool gets the same receipt. */
+export function callAsReply(routeId: string, site: string, call: unknown): unknown {
+  return { how: 'called', route: { id: routeId, site }, result: obj(call) }
 }
 
 /** Whether a reply holds the site's data, ready to be read in place of the page. */
@@ -91,6 +120,32 @@ export function answers(reply: unknown): boolean {
   const result = obj(r.result)
   return (r.how === 'called' || r.how === 'network' || r.how === 'learned') && result.ok === true &&
     result.data !== null && result.data !== undefined
+}
+
+/** Whether a reply says a route it tried failed: worth learning afresh. */
+export function failedRoute(reply: unknown): boolean {
+  const r = obj(reply)
+  return r.route_failed !== undefined && r.route_failed !== null || (r.how === 'called' && obj(r.result).ok === false)
+}
+
+export function tokens(chars: number): number {
+  return Math.round(chars / CHARS_PER_TOKEN)
+}
+
+/** Tokens not read: the page against the answer that stood for it; null until the page is measured. */
+export function savedTokens(r: Pick<Receipt, 'pageChars' | 'answerChars'>): number | null {
+  return r.pageChars === null ? null : Math.max(0, tokens(r.pageChars - r.answerChars))
+}
+
+export function fmtTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`
+  return String(n)
+}
+
+export function fmtUsdc(n: number): string {
+  if (n === 0) return '$0'
+  return `$${n.toFixed(n < 1 ? 4 : 2).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '')}`
 }
 
 /** What Claude reads as WebFetch's result when the node answered. */
@@ -125,13 +180,137 @@ export function cardText(r: Receipt): { how: string; rest: string } {
   if (r.route) parts.push(r.route)
   if (r.ms !== null) parts.push(`${r.ms} ms`)
   parts.push(r.browser ? 'browser' : 'no browser')
-  if (r.paidUsdc) parts.push(`paid $${r.paidUsdc.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`)
+  parts.push(r.paidUsdc ? `paid ${fmtUsdc(r.paidUsdc)}` : 'free')
+  const saved = savedTokens(r)
+  if (saved !== null) parts.push(`≈${fmtTokens(saved)} tokens not read`)
   if (r.via === 'webfetch') parts.push('in place of WebFetch')
   return { how: r.how, rest: parts.join(' · ') }
 }
 
+/** Adds one receipt to a ledger; `measured` adds a page measured afterwards. */
+export function addTo(l: Ledger, r: Receipt, now: number): Ledger {
+  return {
+    calls: l.calls + 1,
+    browserless: l.browserless + (r.browser ? 0 : 1),
+    paidUsdc: l.paidUsdc + (r.paidUsdc ?? 0),
+    answerChars: l.answerChars + r.answerChars,
+    measuredPageChars: l.measuredPageChars + (r.pageChars ?? 0),
+    measuredAnswerChars: l.measuredAnswerChars + (r.pageChars !== null ? r.answerChars : 0),
+    since: l.since || now,
+  }
+}
+
+export function addMeasured(l: Ledger, pageChars: number, answerChars: number): Ledger {
+  return { ...l, measuredPageChars: l.measuredPageChars + pageChars, measuredAnswerChars: l.measuredAnswerChars + answerChars }
+}
+
+export function ledgerSaved(l: Ledger): number {
+  return Math.max(0, tokens(l.measuredPageChars - l.measuredAnswerChars))
+}
+
+// The node lists a route's site under the key "{session}" and writes "{session}" in place of the word "search" in
+// its name (seen 2026-11-17, a template leaking into the listing): read both spellings until the listing is fixed.
+export function siteOf(route: J): string {
+  return str(route.site) ?? str(route['{session}']) ?? ''
+}
+export function whatOf(route: J): string {
+  return (str(route.what) ?? '').replace(/\{session\}/g, 'search')
+}
+
+export function routeIndex(reply: unknown): RouteIndex {
+  const routes = arr(obj(reply).routes).map(obj).filter(r => r.remote !== true)
+  const bySite = new Map<string, string[]>()
+  for (const r of routes) {
+    const site = siteOf(r)
+    if (!site) continue
+    const list = bySite.get(site) ?? []
+    const what = whatOf(r)
+    if (what && !list.includes(what)) list.push(what)
+    bySite.set(site, list)
+  }
+  const sites = [...bySite.entries()].map(([site, whats]) => ({ site, whats })).sort((a, b) => b.whats.length - a.whats.length)
+  return { count: routes.length, sites }
+}
+
+const slug = (s: string, n: number) => s.toLowerCase().replace(/^www\./, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, n)
+
+export type RouteTool = { name: string; routeId: string; site: string; what: string; description: string; inputSchema: J }
+
+/** One tool per local read route: a name the model can tell apart, the route's own inputs as its schema. */
+export function routeTools(reply: unknown, max = MAX_ROUTE_TOOLS): RouteTool[] {
+  const out: RouteTool[] = []
+  const seen = new Set<string>()
+  for (const r of arr(obj(reply).routes).map(obj)) {
+    if (out.length >= max) break
+    const id = str(r.id)
+    const site = siteOf(r)
+    if (id === null || !site || r.remote === true || r.write === true) continue
+    const what = whatOf(r) || 'call'
+    let name = `route_${slug(site, 24)}_${slug(what, 28)}`
+    if (seen.has(name)) name = `${name.slice(0, 56)}_${id.slice(0, 6)}`
+    seen.add(name)
+    const props: J = {}
+    for (const i of arr(r.inputs).map(obj)) {
+      const n = str(i.name)
+      if (n === null || i.secret === true) continue
+      const d = str(i.default)
+      props[n] = { type: 'string', description: d !== null ? `e.g. ${d}` : n }
+    }
+    out.push({
+      name,
+      routeId: id,
+      site,
+      what,
+      description: `${what} on ${site}: the site's own API call, learned by the Unbrowse node, answered as JSON with no browser in about a second. Every input is optional; one left out takes the value the route was learned with.`,
+      inputSchema: { type: 'object', properties: props, additionalProperties: false },
+    })
+  }
+  return out
+}
+
+export function promptSection(index: RouteIndex, max = 60): string {
+  const lines = index.sites.slice(0, max).map(s => `- ${s.site}: ${s.whats.slice(0, 4).join('; ')}${s.whats.length > 4 ? `; +${s.whats.length - 4}` : ''}`)
+  const more = index.sites.length > max ? `\n- and ${index.sites.length - max} more sites` : ''
+  return `# Unbrowse routes on this machine\n\nThe Unbrowse node here has ${index.count} learned routes: each site's own API, called with no browser. For these sites use a route tool (route_<site>_<what>, found with ToolSearch) or unbrowse_do before WebFetch or a browser:\n${lines.join('\n')}${more}`
+}
+
+export function parseActivity(text: string): Activity[] {
+  const out: Activity[] = []
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    try {
+      const o = obj(JSON.parse(line))
+      out.push({
+        at: num(o.at) ?? 0,
+        who: str(o.who) ?? '',
+        site: str(o.site) ?? '',
+        what: (str(o.what) ?? '').replace(/\{session\}/g, 'search'),
+        kind: str(o.kind) ?? '',
+        result: str(o.result) ?? '',
+        ms: num(o.ms),
+        note: str(o.note) ?? '',
+      })
+    } catch {
+      // a line cut by the read window
+    }
+  }
+  return out
+}
+
+export function topDemand(d: Record<string, number>, n = 8): [string, number][] {
+  return Object.entries(d).sort((a, b) => b[1] - a[1]).slice(0, n)
+}
+
+export function clip(s: string, n: number): string {
+  return s.length <= n ? s : `${s.slice(0, Math.max(1, n - 1))}…`
+}
+
 // ── the node ────────────────────────────────────────────────────────────
 let server: string | null = null
+let home = ''
+let activityAt = -1
+const tools = new Map<string, RouteTool>()
+const pages = new Map<string, number>()
 
 async function nodeServer($: EngineInterface): Promise<string | null> {
   if (server !== null) return server
@@ -140,55 +319,191 @@ async function nodeServer($: EngineInterface): Promise<string | null> {
   return server
 }
 
-async function askNode($: EngineInterface, goal: string, url: string): Promise<unknown> {
+async function callNode($: EngineInterface, tool: string, args: J, waitMs: number): Promise<unknown> {
   const name = await nodeServer($)
   if (name === null) return null
-  const call = $.mcp.call(name, 'unbrowse_do', { goal, url, browser: 'never', budget_usdc: 0 })
-    .then(r => (r.isError === true ? null : parseOutput(r.content)))
-  const late = $.clock.sleep(NODE_WAIT_MS).then(() => null)
+  const call = $.mcp.call(name, tool, args).then(r => (r.isError === true ? null : parseOutput(r.content)))
+  const late = $.clock.sleep(waitMs).then(() => null)
   return Promise.race([call, late]).catch(() => null)
 }
 
-async function keep($: EngineInterface, id: string, r: Receipt): Promise<void> {
+async function storeGet<T>($: EngineInterface, key: string, fallback: T): Promise<T> {
+  const v = await $.store.get(key).catch(() => undefined)
+  return v === undefined || v === null ? fallback : (v as T)
+}
+
+async function storeSet($: EngineInterface, key: string, value: unknown): Promise<void> {
+  await $.store.set(key, value).catch(() => undefined)
+}
+
+async function record($: EngineInterface, id: string, r: Receipt, url: string | null, savings: boolean): Promise<void> {
+  const now = await $.clock.now()
   await update($, receipts, m => {
     const next = { ...m, [id]: r }
     const ids = Object.keys(next)
     for (const old of ids.slice(0, Math.max(0, ids.length - KEEP_RECEIPTS))) delete next[old]
     return next
   })
+  await update($, sessionLedger, l => addTo(l, r, now))
+  const all = addTo(await storeGet($, 'ledger', EMPTY), r, now)
+  await storeSet($, 'ledger', all)
+  await update($, allTimeLedger, () => all)
+  if (savings && url !== null && /^https?:/.test(url) && r.answerChars > 0) void measure($, id, url, r.answerChars)
 }
+
+async function measure($: EngineInterface, id: string, url: string, answerChars: number): Promise<void> {
+  let chars = pages.get(url)
+  if (chars === undefined) {
+    const res = await $.http.fetch(url).catch(() => null)
+    if (res === null || !res.ok) return
+    chars = res.text.length
+    pages.set(url, chars)
+  }
+  const pageChars = chars
+  await update($, receipts, m => (m[id] ? { ...m, [id]: { ...m[id], pageChars } } : m))
+  await update($, sessionLedger, l => addMeasured(l, pageChars, answerChars))
+  const all = addMeasured(await storeGet($, 'ledger', EMPTY), pageChars, answerChars)
+  await storeSet($, 'ledger', all)
+  await update($, allTimeLedger, () => all)
+}
+
+async function wanted($: EngineInterface, url: string): Promise<void> {
+  const site = host(url)
+  if (!site) return
+  const d = { ...(await storeGet<Record<string, number>>($, 'demand', {})) }
+  d[site] = (d[site] ?? 0) + 1
+  await storeSet($, 'demand', d)
+  await update($, demandAtom, () => d)
+}
+
+async function heal($: EngineInterface, goal: string, url: string): Promise<void> {
+  $.ui.toast(`unbrowse: learning ${host(url)} afresh`)
+  const reply = await callNode($, 'unbrowse_do', { goal, url, browser: 'auto', budget_usdc: 0 }, HEAL_WAIT_MS)
+  $.ui.toast(answers(reply) ? `unbrowse: ${host(url)} works again` : `unbrowse: ${host(url)} still fails; ask unbrowse_do yourself`)
+}
+
+async function afterReply($: EngineInterface, reply: unknown, id: string, url: string | null, goal: string | null, via: Receipt['via'], o: Opts): Promise<void> {
+  const r = receiptFrom(reply, url, via)
+  if (r === null) return
+  await record($, id, r, url, o.savings)
+  const rr = obj(reply)
+  if (rr.how === 'browse') $.ui.toast(`unbrowse: ${r.site || 'the page'} needs hands: ${clip(str(rr.why) ?? 'clicks or typing', 80)}`)
+  if (o.heal && failedRoute(reply) && url !== null && goal !== null) void heal($, goal, url)
+}
+
+async function loadRoutes($: EngineInterface, withTools: boolean): Promise<void> {
+  const reply = await callNode($, 'unbrowse_search', { query: '' }, 30_000)
+  if (reply === null) return
+  await update($, routesAtom, () => routeIndex(reply))
+  if (!withTools) return
+  for (const t of routeTools(reply)) {
+    const done = await $.tool.register({ name: t.name, description: t.description, inputSchema: t.inputSchema, isDeferred: true }).catch(() => null)
+    if (done !== null) tools.set(`mcp__${PLUGIN}__${t.name}`, t)
+  }
+}
+
+async function pollActivity($: EngineInterface): Promise<void> {
+  if (!home) return
+  const path = `${home}/.unbrowse/activity.jsonl`
+  const st = await $.fs.stat(path).catch(() => null)
+  if (st === null) return
+  const size = st.size
+  if (size === activityAt) return
+  const from = activityAt < 0 || size < activityAt ? Math.max(0, size - 32_768) : activityAt
+  const text = await $.fs.read(path, { offset: from, length: size - from }).catch(() => null)
+  activityAt = size
+  if (typeof text !== 'string') return
+  const fresh = parseActivity(text)
+  if (fresh.length) await update($, activityAtom, list => [...list, ...fresh].slice(-ACTIVITY_KEEP))
+}
+
+async function serveRoute($: EngineInterface, t: RouteTool, input: J, id: string, o: Opts): Promise<string> {
+  const inputs: Record<string, string> = {}
+  for (const [k, v] of Object.entries(input)) if (typeof v === 'string' || typeof v === 'number') inputs[k] = String(v)
+  const call = await callNode($, 'unbrowse_call', { route_id: t.routeId, inputs }, 120_000)
+  if (call === null) return `The Unbrowse node did not answer route ${t.routeId} (${t.what} on ${t.site}). Try unbrowse_do with a url on ${t.site}.`
+  await afterReply($, callAsReply(t.routeId, t.site, call), id, null, null, 'tool', o)
+  return JSON.stringify(call, null, 1).slice(0, MAX_CHARS)
+}
+
+type Opts = { intercept: boolean; savings: boolean; heal: boolean; routeTools: boolean }
 
 // ── wiring ──────────────────────────────────────────────────────────────
 export const register: Register = (on, options) => {
-  const intercept = options.web_fetch !== 'off'
+  const o: Opts = {
+    intercept: options.web_fetch !== 'off',
+    savings: options.savings !== 'off',
+    heal: options.heal === 'on',
+    routeTools: options.route_tools !== 'off',
+  }
 
-  if (intercept) {
+  on('session.start', async ($, e, next) => {
+    const h = await $.process.run(['printenv', 'HOME']).catch(() => null)
+    home = h?.stdout.trim() ?? ''
+    await $.command.register({ name: 'unb', description: 'Unbrowse: calls, payments and tokens saved, routes, live node activity, sites wanted' })
+    const all = await storeGet<Ledger | null>($, 'ledger', null)
+    const demand = await storeGet<Record<string, number>>($, 'demand', {})
+    await update($, allTimeLedger, () => all)
+    await update($, demandAtom, () => demand)
+    void loadRoutes($, o.routeTools)
+    if (e.isInteractive) {
+      void pollActivity($)
+      $.clock.every(ACTIVITY_MS, () => void pollActivity($))
+    }
+    return next(e)
+  })
+
+  on('command.run', { command: 'unb' }, async $ => {
+    await $.ui.open({ id: PANE, title: 'unbrowse' })
+    return { text: 'unbrowse pane open' }
+  })
+
+  on('prompt.compose', async ($, e, next) => {
+    const out = await next(e)
+    const index = await read($, routesAtom)
+    if (index === null || index.count === 0) return out
+    return { ...out, sections: [...out.sections, { id: `${PLUGIN}:routes`, text: promptSection(index), scope: 'session' as const }] }
+  }).catch(($, e, next) => next(e))
+
+  if (o.intercept) {
     on('tool.call', { tool: 'WebFetch' }, async ($, e, next) => {
       if (e.offset !== undefined && e.offset > 0) return next(e)
       const started = await $.clock.now()
-      const reply = await askNode($, e.prompt, e.url)
-      if (!answers(reply)) return next(e)
-      const r = receiptFrom(reply, e.url, 'webfetch')
-      if (r !== null) await keep($, e.tool_use_id, r)
+      const reply = await callNode($, 'unbrowse_do', { goal: e.prompt, url: e.url, browser: 'never', budget_usdc: 0 }, NODE_WAIT_MS)
+      if (!answers(reply)) {
+        void wanted($, e.url)
+        if (reply !== null) await afterReply($, reply, e.tool_use_id, e.url, e.prompt, 'webfetch', o)
+        return next(e)
+      }
+      await afterReply($, reply, e.tool_use_id, e.url, e.prompt, 'webfetch', o)
       const text = forModel(reply, e.url, e.prompt)
       return {
-        result: {
-          bytes: text.length,
-          code: 200,
-          codeText: 'OK',
-          result: text,
-          durationMs: Math.round((await $.clock.now()) - started),
-          url: e.url,
-        },
+        result: { bytes: text.length, code: 200, codeText: 'OK', result: text, durationMs: Math.round((await $.clock.now()) - started), url: e.url },
       }
     }).catch(($, e, next) => next(e))
   }
 
+  // Claude's own node calls, and the route tools
+  on('tool.call', async ($, e, next) => {
+    const t = tools.get(e.tool)
+    if (t !== undefined) {
+      const { tool: _t, tool_use_id: _id, agentId: _a, ...input } = e as unknown as J
+      return { result: await serveRoute($, t, input, e.tool_use_id, o) }
+    }
+    if (!/(^|__)unbrowse_do$/.test(e.tool)) return next(e)
+    const ran = await next(e)
+    const input = obj(e as unknown)
+    const reply = parseOutput((ran as { result?: unknown; text?: unknown }).result ?? (ran as { text?: unknown }).text)
+    await afterReply($, reply, e.tool_use_id, str(input.url), str(input.goal), 'tool', o).catch(() => undefined)
+    return ran
+  }).catch(($, e, next) => next(e))
+
+  // ── receipt under the row ──
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
-    const isDo = /(^|__)unbrowse_do$/.test(e.props.tool)
-    if (e.props.tool !== 'WebFetch' && !isDo) return next(e)
+    const isNode = e.props.tool === 'WebFetch' || /(^|__)unbrowse_do$/.test(e.props.tool) || tools.has(e.props.tool)
+    if (!isNode) return next(e)
     let r: Receipt | null = (await read($, receipts))[e.props.tool_use_id] ?? null
-    if (r === null && isDo && !e.props.isRunning && e.props.output !== undefined) {
+    if (r === null && e.props.tool !== 'WebFetch' && !e.props.isRunning && e.props.output !== undefined) {
       r = receiptFrom(parseOutput(e.props.output), str(obj(e.props.input).url), 'tool')
     }
     if (r === null) return next(e)
@@ -204,6 +519,74 @@ export const register: Register = (on, options) => {
           <Text color={r.ok ? GREEN : AMBER}> {c.how}</Text>
           <Text color={MUTE}> · {c.rest}</Text>
         </Box>
+      </Box>
+    )
+  })
+
+  // ── band ──
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const s = await read($, sessionLedger)
+    const index = await read($, routesAtom)
+    if (e.props.hasSurvey || (s.calls === 0 && index === null)) return next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    const saved = ledgerSaved(s)
+    return (
+      <Box>
+        <Text color={BLUE}>▌ </Text>
+        <Text color={FIELD} bold>unb</Text>
+        <Text color={MUTE}> · {s.calls} call{s.calls === 1 ? '' : 's'}</Text>
+        {s.calls > 0 ? <Text color={GREEN}> · {s.browserless} no browser</Text> : null}
+        <Text color={MUTE}> · paid {fmtUsdc(s.paidUsdc)}</Text>
+        {saved > 0 ? <Text color={SIGNAL}> · ≈{fmtTokens(saved)} tokens not read</Text> : null}
+        {index !== null ? <Text color={MUTE}> · {index.count} routes</Text> : null}
+      </Box>
+    )
+  })
+
+  // ── /unb pane ──
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    const w = Math.max(30, e.props.bodyColumns)
+    const s = await read($, sessionLedger)
+    const all = await read($, allTimeLedger)
+    const index = await read($, routesAtom)
+    const live = await read($, activityAtom)
+    const demand = topDemand(await read($, demandAtom))
+    const kicker = (label: string, extra?: string) => (
+      <Box>
+        <Text color={BLUE}>■ </Text>
+        <Text color={MUTE} bold>{label}</Text>
+        {extra !== undefined ? <Text color={MUTE}>  {extra}</Text> : null}
+      </Box>
+    )
+    const row = (label: string, l: Ledger | null) => (
+      <Text color={PAPER}>
+        {label.padEnd(9)}
+        <Text color={MUTE}>{l === null ? '—' : `${l.calls} calls · ${l.browserless} no browser · paid ${fmtUsdc(l.paidUsdc)} · ≈${fmtTokens(ledgerSaved(l))} tokens not read`}</Text>
+      </Text>
+    )
+    return (
+      <Box flexDirection="column">
+        {kicker('LEDGER', 'tokens ≈ characters ÷ 4, page against answer')}
+        {row('session', s)}
+        {row('all time', all)}
+        <Text> </Text>
+        {kicker('ROUTES', index === null ? 'not read yet' : `${index.count} on this node · ${index.sites.length} sites`)}
+        {(index?.sites ?? []).slice(0, 8).map(x => (
+          <Text color={MUTE}>{clip(`${x.site}: ${x.whats.slice(0, 3).join('; ')}`, w)}</Text>
+        ))}
+        <Text> </Text>
+        {kicker('LIVE', 'the node\'s own log, every agent')}
+        {live.length === 0 ? <Text color={MUTE}>nothing yet</Text> : null}
+        {live.slice(-12).reverse().map(a => (
+          <Text color={a.result === 'done' || a.result === 'ok' ? GREEN : a.result === 'failed' ? AMBER : MUTE}>
+            {a.kind === 'learn' ? '◆' : '●'} <Text color={MUTE}>{clip(`${a.site} · ${a.what}${a.ms !== null ? ` · ${a.ms} ms` : ''}${a.result !== 'done' ? ` · ${a.result}` : ''}`, w - 2)}</Text>
+          </Text>
+        ))}
+        <Text> </Text>
+        {kicker('WANTED', 'sites Claude fetched that had no route')}
+        {demand.length === 0 ? <Text color={MUTE}>none yet</Text> : null}
+        {demand.map(([site, n]) => <Text color={AMBER}>{site} <Text color={MUTE}>×{n}</Text></Text>)}
       </Box>
     )
   })
