@@ -207,7 +207,7 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             said("account"),
             said("site")
         )),
-        // A shell's own command: the window removes a card through no command of its own.
+        // What can't be brought back, asked as `vault_remove` is, from the window or a shell.
         "vault_card_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the saved card {}: it can't be brought back. {only}", said("card"))),
         "passkey_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the passkey {}: it can't be brought back, and the site may then not let you in without another. {only}", said("id"))),
         "import_session" => Some(match a.get("from").and_then(Value::as_str) {
@@ -699,6 +699,45 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "vaultImport",
         sdk_py: "vault_import",
         run: |node, a| Box::pin(async move { out(vault_import(node, arg(a, "csv")?).await?) }),
+    },
+    OwnerCommand {
+        name: "vault_cards",
+        description: "The payment cards in the vault: each one's label, its last four digits, when it was added and whether it is kept with its security code. Never its number, expiry, name or code.",
+        input: none,
+        returns: || list(r("VaultCard")),
+        sdk_ts: "vaultCards",
+        sdk_py: "vault_cards",
+        run: |_, _| Box::pin(async move { out(vault::cards()) }),
+    },
+    OwnerCommand {
+        name: "vault_card_add",
+        description: "Keeps a payment card the owner entered under a label (letters, digits and dashes) that agents' references name it by, vault:card:<label>:<field>. The expiry is MM/YY. Its security code is kept only while the vault keeps card security codes (keep_card_codes); otherwise none is, whatever is sent. Answers the card as vault_cards lists it, never its number, expiry, name or code.",
+        input: || args(json!({ "label": s(), "number": s(), "expiry": s(), "name": s(), "cvv": { "type": ["string", "null"] } }), &["label", "number", "expiry", "name"]),
+        returns: || r("VaultCard"),
+        sdk_ts: "vaultCardAdd",
+        sdk_py: "vault_card_add",
+        run: |node, a| {
+            Box::pin(async move {
+                let label = arg::<String>(a, "label")?;
+                let (number, expiry, name) = (needed_secret(a, "number")?, needed_secret(a, "expiry")?, needed_secret(a, "name")?);
+                let cvv = secret_arg(a, "cvv")?;
+                out(vault_card_add(node, &label, &number, &expiry, cvv.as_ref().map(|c| c.as_str()), &name)?)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "vault_card_remove",
+        description: "Removes a payment card from the vault, with its limits; it can't be brought back.",
+        input: || args(json!({ "card": s() }), &["card"]),
+        returns: nothing,
+        sdk_ts: "vaultCardRemove",
+        sdk_py: "vault_card_remove",
+        run: |node, a| {
+            Box::pin(async move {
+                let card = arg::<String>(a, "card")?;
+                out(vault::remove_card(&node_vault(node)?, &card, "You")?)
+            })
+        },
     },
     // ---- passkeys ----
     OwnerCommand {
@@ -1546,7 +1585,7 @@ mod tests {
         asked.sort_unstable();
         let want = [
             "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_dev_buy", "import_session", "link_wallet", "passkey_remove", "report_send",
-            "save_settings", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
+            "save_settings", "vault_card_remove", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];
         assert_eq!(asked, want, "the commands the node asks the owner about");
         // Turning bounty steps on, or raising the listing's first buy past its default, is asked about; turning either
@@ -1812,6 +1851,10 @@ mod tests {
             ("vault_code", json!({ "site": "a.example", "account": "me", "key": "JBSWY3DPEHPK3PXP" })),
             ("vault_import", json!({ "csv": "url,username,password\nhttps://c.example/login,you,pw\nnot a row\n" })),
             ("vault_remove", json!({ "site": "b.example", "account": "me" })),
+            ("vault_card_add", json!({ "label": "visa", "number": "4242 4242 4242 4242", "expiry": "01/30", "name": "Ada Lovelace", "cvv": null })),
+            ("vault_card_add", json!({ "label": "mc", "number": "5555555555554444", "expiry": "02/31", "name": "Ada Lovelace", "cvv": "123" })),
+            ("vault_cards", json!({})),
+            ("vault_card_remove", json!({ "card": "mc" })),
             ("passkeys", json!({})),
             ("passkey_never", json!({ "site": "a.example" })),
             ("wallet_phrase", json!({})),
@@ -1908,6 +1951,66 @@ mod tests {
         }
         // Commands that hand out nothing the node can't take back ask nothing.
         assert!(asks_the_owner("vault_list", &json!({})).is_none());
+    }
+
+    /// The window adds a card with `vault_card_add`. Its answer, the card list and the activity log carry the label and
+    /// the last four digits, never the number, expiry, name or code, and a card that doesn't read is refused without what
+    /// was sent said back. The code is kept only while the vault keeps codes, whatever was sent. Removing one waits on
+    /// the owner's yes.
+    #[test]
+    fn a_card_the_window_adds_is_kept_and_none_of_it_is_said_back() {
+        let home = store::scratch_home("owner-card-add");
+        let (rt, node) = scratch_node(&home);
+        let run = |cmd: &str, a: Value| match rt.block_on(owner(&node, cmd, a)) {
+            Ok(v) => Ok(v),
+            Err(OwnerError::Failed(m)) => Err(m),
+            Err(OwnerError::Unknown) => panic!("{cmd} is unknown"),
+        };
+        let secrets = ["4242", "01/30", "Ada Lovelace", "987"];
+        let said_none = |v: &str| {
+            for s in &secrets[1..] {
+                assert!(!v.contains(s), "{v} says {s}");
+            }
+            assert!(!v.contains("4242 4242") && !v.contains("42424242"), "{v} says the number");
+        };
+        let visa = json!({ "label": "Visa", "number": "4242 4242 4242 4242", "expiry": "01/30", "name": "Ada Lovelace", "cvv": "987" });
+        let info = run("vault_card_add", visa.clone()).unwrap();
+        assert_eq!((info["label"].as_str(), info["last4"].as_str(), info["code"].as_bool()), (Some("visa"), Some("4242"), Some(false)), "{info}");
+        said_none(&info.to_string().replace("\"last4\":\"4242\"", ""));
+        let field = |card: &str, f: &str| vault::card_value(&node_vault(&node).unwrap(), &vault::CardRef::parse(&format!("vault:card:{card}:{f}")).unwrap(), true);
+        assert_eq!(field("visa", "number").unwrap().as_str(), "4242424242424242");
+        assert!(field("visa", "cvv").is_err(), "the vault keeps no code while it keeps none, whatever was sent");
+        let listed = run("vault_cards", json!({})).unwrap();
+        assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+        assert!(run("vault_card_add", visa).unwrap_err().contains("already"), "one label, one card");
+        // Kept codes on, a card added keeps the code it was given.
+        vault::set_keep_codes(&node_vault(&node).unwrap(), Some(true), "You").unwrap();
+        let mc = run("vault_card_add", json!({ "label": "mc", "number": "5555555555554444", "expiry": "02/31", "name": "Ada Lovelace", "cvv": "987" })).unwrap();
+        assert_eq!(mc["code"], json!(true), "{mc}");
+        assert_eq!(field("mc", "cvv").unwrap().as_str(), "987");
+        // Refused, and nothing sent is said back: a number that isn't one, one sent as a number, a missing name.
+        for bad in [
+            json!({ "label": "amex", "number": "4242 4242 4242 4241", "expiry": "01/30", "name": "Ada Lovelace" }),
+            json!({ "label": "amex", "number": 4242424242424242u64, "expiry": "01/30", "name": "Ada Lovelace" }),
+            json!({ "label": "amex", "number": "4242424242424242", "expiry": "13/30", "name": "Ada Lovelace" }),
+            json!({ "label": "amex", "number": "4242424242424242", "expiry": "01/30", "name": "Ada Lovelace", "cvv": 987 }),
+        ] {
+            let m = run("vault_card_add", bad.clone()).unwrap_err();
+            said_none(&m);
+            assert!(!m.contains("4241") && !m.contains("13/30"), "{bad}: {m}");
+        }
+        assert_eq!(vault::cards().len(), 2, "nothing refused was kept");
+        let log: String = store::read_activity(50).iter().map(|a| format!("{} {}\n", a.what, a.note.clone().unwrap_or_default())).collect();
+        assert!(log.contains("Added the card visa, ending 4242"), "{log}");
+        said_none(&log.replace("ending 4242", ""));
+        // Removing a card is asked: no yes, and it stays.
+        crate::owner_dialog::answer_in_test(Some(false));
+        assert!(run("vault_card_remove", json!({ "card": "visa" })).is_err());
+        assert_eq!(vault::cards().len(), 2);
+        crate::owner_dialog::answer_in_test(Some(true));
+        run("vault_card_remove", json!({ "card": "visa" })).unwrap();
+        assert_eq!(vault::cards().iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["mc"]);
+        assert!(crate::owner_dialog::asked_in_test().iter().any(|q| q.contains("saved card visa")));
     }
 
     /// External security review round 2, 2026-11-04, item 4. Replacing the node's key, from words or a backup, and

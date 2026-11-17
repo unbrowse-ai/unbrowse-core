@@ -1311,35 +1311,153 @@ test "a link shows what it names in its lister's words, and offers nothing but C
     a.close();
 }
 
-test "card limits show what went out, and a new limit goes to the node to confirm" {
+const code_hint = "Kept beside the card, so agents can pay where a checkout asks for it.";
+const cards_two = "[{\"label\":\"visa\",\"last4\":\"4242\",\"created\":1,\"code\":false},{\"label\":\"work-amex\",\"last4\":\"0005\",\"created\":2,\"code\":true}]";
+
+test "the vault lists its cards, each with its ending, its code and its own limits, set from its row" {
     var t: ui.Tester = undefined;
-    const a = try liveApp(1280, 1500, &t);
+    const a = try liveApp(1400, 1600, &t);
     defer freeApp(a);
     defer t.deinit();
+    a.store.put(.vault_list, "[]");
+    a.store.put(.sessions, "[]");
     a.go(.vault);
     t.settle(1);
-    try std.testing.expect(t.hasText("Add card limit"));
-    try std.testing.expect(t.containsText("Every card payment asks you first"));
+    try std.testing.expect(t.hasText("Add card"));
+    try std.testing.expect(!t.containsText("Add card limit"));
+    try std.testing.expect(t.containsText("No cards yet."));
+    a.store.put(.vault_cards, cards_two);
     a.store.put(.card_limits, "[{\"card\":\"visa\",\"site\":\"shop.example\",\"per_payment\":20,\"per_day\":50,\"day\":1,\"spent\":12.5}]");
     t.settle(1);
-    try std.testing.expect(t.hasText("shop.example"));
-    try std.testing.expect(t.hasText("12.5"));
-    try std.testing.expect(!t.hasText("No limits. Every card payment asks you first. Add a limit and only what costs more than it asks."));
-
+    try std.testing.expect(t.hasText("visa") and t.hasText("work-amex"));
+    try std.testing.expect(t.hasText("\u{2022}\u{2022}\u{2022}\u{2022} 4242") and t.hasText("\u{2022}\u{2022}\u{2022}\u{2022} 0005"));
+    try std.testing.expect(t.hasText("Kept") and t.hasText("Not kept"));
+    // A card's limits sit in its own row; a card with none says every payment asks.
+    try std.testing.expect(t.hasText("shop.example: 20 a payment, 50 a day, 12.5 today"));
+    try std.testing.expect(t.hasText("None: every payment asks you"));
+    snap(&t, "test-vault-cards");
+    try t.clickText("Remove limit");
+    try std.testing.expectEqualStrings("card_limit {\"card\":\"visa\",\"site\":\"shop.example\",\"per_payment\":0,\"per_day\":0}", a.store.lastLog());
+    a.store.running_n = 0;
+    // Set limit on the second card: the dialog is for that card, and the limit goes to the node to confirm.
     a.open(.card_limit);
+    a.target.set("work-amex");
     t.settle(1);
+    try std.testing.expect(t.hasText("Set a limit for work-amex"));
     try std.testing.expect(t.containsText("can't see what a checkout really charges"));
-    a.fields[0].set("visa");
-    a.fields[1].set("other.example");
-    a.fields[2].set("10");
-    a.fields[3].set("30");
+    a.fields[0].set("other.example");
+    a.fields[1].set("10");
+    a.fields[2].set("30");
     t.settle(1);
-    try t.clickText("Add limit");
+    try t.clickText("Save limit");
     t.settle(1);
-    const line = a.store.lastLog();
-    try std.testing.expect(std.mem.indexOf(u8, line, "card_limit") != null);
-    try std.testing.expect(std.mem.indexOf(u8, line, "other.example") != null);
+    try std.testing.expectEqualStrings("card_limit {\"card\":\"work-amex\",\"site\":\"other.example\",\"per_payment\":10,\"per_day\":30}", a.store.lastLog());
     a.close();
+}
+
+test "a card's Set limit opens the limit for that card" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1400, 1600, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    a.store.put(.vault_list, "[]");
+    a.store.put(.sessions, "[]");
+    a.store.put(.vault_cards, cards_two);
+    a.go(.vault);
+    t.settle(1);
+    try t.clickText("Set limit");
+    t.settle(1);
+    try std.testing.expect(a.dialog == .card_limit);
+    try std.testing.expectEqualStrings("visa", a.target.get());
+    try std.testing.expect(t.hasText("Set a limit for visa"));
+}
+
+test "Add card sends the card to the node once and wipes its fields; the security code is asked only while the vault keeps codes" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1400, 1600, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    a.store.put(.vault_list, "[]");
+    a.store.put(.sessions, "[]");
+    a.go(.vault);
+    t.settle(1);
+    try t.clickText("Add card");
+    t.settle(1);
+    try std.testing.expect(a.dialog == .add_card);
+    try std.testing.expect(!t.containsText(code_hint));
+    try std.testing.expect(t.containsText("The vault keeps no security code"));
+    inline for (.{ .{ "4242 4242 4242 4242", "4242 4242 4242 4242" }, .{ "MM/YY", "01/30" }, .{ "Ada Lovelace", "Ada Lovelace" }, .{ "visa", "visa" } }) |typed| {
+        try t.clickText(typed[0]); // the field's placeholder
+        t.typeText(typed[1]);
+    }
+    t.settle(1);
+    try t.clickText("Save card");
+    try std.testing.expectEqualStrings("vault_card_add {\"label\":\"visa\",\"number\":\"4242 4242 4242 4242\",\"expiry\":\"01/30\",\"name\":\"Ada Lovelace\",\"cvv\":null}", a.store.lastLog());
+    // Pressed again while it is on its way: nothing more is sent.
+    const sent = a.store.log.items.len;
+    try t.clickText("Save card");
+    try std.testing.expectEqual(sent, a.store.log.items.len);
+    a.done(.{ .tag = .close, .label = "addcard", .ok = true, .text = "{\"label\":\"visa\",\"last4\":\"4242\",\"created\":1,\"code\":false}", .arena = arena.allocator() });
+    a.store.running_n = 0;
+    t.settle(1);
+    try std.testing.expect(!a.dialog_open);
+    for (a.fields) |f| try std.testing.expect(f.len == 0 and std.mem.allEqual(u8, f.buf[0..32], 0));
+
+    // Kept codes on: the dialog asks for the code, masked, and sends it.
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"keep_card_codes\":true}");
+    a.open(.add_card);
+    t.settle(1);
+    try std.testing.expect(t.containsText(code_hint));
+    a.fields[0].set("mc");
+    a.fields[1].set("5555555555554444");
+    a.fields[2].set("02/31");
+    a.fields[3].set("Ada Lovelace");
+    try t.clickText("123");
+    t.typeText("987");
+    t.settle(1);
+    try std.testing.expect(!t.containsText("987"));
+    try t.clickText("Save card");
+    try std.testing.expectEqualStrings("vault_card_add {\"label\":\"mc\",\"number\":\"5555555555554444\",\"expiry\":\"02/31\",\"name\":\"Ada Lovelace\",\"cvv\":\"987\"}", a.store.lastLog());
+    a.store.running_n = 0;
+
+    // Shut by Escape or a click outside, not Cancel: the fields are wiped all the same.
+    a.open(.add_card);
+    a.fields[1].set("4242424242424242");
+    t.settle(1);
+    a.dialog_open = false;
+    t.settle(1);
+    try std.testing.expect(a.fields[1].len == 0 and std.mem.allEqual(u8, a.fields[1].buf[0..16], 0));
+    // Cancel wipes them too.
+    a.open(.add_card);
+    a.fields[1].set("4242424242424242");
+    t.settle(1);
+    try t.clickText("Cancel");
+    try std.testing.expect(a.fields[1].len == 0 and std.mem.allEqual(u8, a.fields[1].buf[0..16], 0));
+}
+
+test "Remove on a card asks first, then sends only its label" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1400, 1600, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    a.store.put(.vault_list, "[]");
+    a.store.put(.sessions, "[]");
+    a.store.put(.vault_cards, cards_two);
+    a.go(.vault);
+    t.settle(1);
+    try t.clickText("Remove");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Remove the card visa, ending 4242?"));
+    try std.testing.expectEqualStrings("", a.store.lastLog());
+    try t.clickText("Keep it");
+    t.settle(1);
+    try std.testing.expectEqualStrings("", a.store.lastLog());
+    try t.clickText("Remove");
+    t.settle(1);
+    try t.clickText("Remove card");
+    try std.testing.expectEqualStrings("vault_card_remove {\"card\":\"visa\"}", a.store.lastLog());
 }
 
 test "a payment ask shows the card and the site it goes to, and Approve answers it" {
@@ -1945,4 +2063,130 @@ test "the sign-in screens in every state, at the window's size (snapped with UNB
     try signInShotAt("settings-link-waiting", false, W, H, S.settingsWaiting, "Linked wallet");
     try signInShotAt("settings-link-failed", false, W, H, S.settingsFailed, "Linked wallet");
     try signInShotAt("settings-linked", false, W, H, S.settingsLinked, "Linked wallet");
+}
+
+/// `n` logins as the node lists them: "site-00.example" on, the even ones for "ann", the odd ones for "bob".
+fn manyLogins(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, '[');
+    for (0..n) |i| {
+        if (i > 0) try out.append(gpa, ',');
+        try out.print(gpa, "{{\"site\":\"site-{d:0>2}.example\",\"account\":\"{s}\",\"kind\":\"derived\",\"counter\":0,\"created\":1,\"code\":false}}", .{ i, if (i % 2 == 0) "ann" else "bob" });
+    }
+    try out.append(gpa, ']');
+    return out.toOwnedSlice(gpa);
+}
+
+/// `n` live sessions as the node lists them: "host-00.example" on.
+fn manySessions(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, '[');
+    for (0..n) |i| {
+        if (i > 0) try out.append(gpa, ',');
+        try out.print(gpa, "{{\"host\":\"host-{d:0>2}.example\",\"cookies\":3,\"updated\":1}}", .{i});
+    }
+    try out.append(gpa, ']');
+    return out.toOwnedSlice(gpa);
+}
+
+const logins_hint = "Search logins by site or account";
+
+test "the vault shows 25 logins to a page, and the pager moves through the rest" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const thirty = try manyLogins(std.testing.allocator, 30);
+    defer std.testing.allocator.free(thirty);
+    a.store.put(.vault_list, thirty);
+    a.store.put(.sessions, "[]");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 3200 });
+    defer t.deinit();
+    a.go(.vault);
+    t.settle(1);
+    try std.testing.expect(t.hasText("site-00.example") and t.hasText("site-24.example"));
+    try std.testing.expect(!t.hasText("site-25.example"));
+    try std.testing.expect(t.hasText("Showing 1\u{2013}25 of 30"));
+    snap(&t, "test-vault-page-1");
+    try t.clickText("2");
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 1), a.logins_page);
+    try std.testing.expect(!t.hasText("site-00.example"));
+    try std.testing.expect(t.hasText("site-25.example") and t.hasText("site-29.example"));
+    try std.testing.expect(t.hasText("Showing 26\u{2013}30 of 30"));
+    // Logins removed from under the second page: the last page there is shows, and one page needs no pager.
+    const ten = try manyLogins(std.testing.allocator, 10);
+    defer std.testing.allocator.free(ten);
+    a.store.put(.vault_list, ten);
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 0), a.logins_page);
+    try std.testing.expect(t.hasText("site-09.example"));
+    try std.testing.expect(!t.containsText("Showing"));
+}
+
+test "a search of the vault's logins finds a site or an account, starts again on the first page, and says when nothing matches" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const thirty = try manyLogins(std.testing.allocator, 30);
+    defer std.testing.allocator.free(thirty);
+    a.store.put(.vault_list, thirty);
+    a.store.put(.sessions, "[]");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 3200 });
+    defer t.deinit();
+    a.go(.vault);
+    t.settle(1);
+    try t.clickText("2");
+    t.settle(1);
+    try t.clickText(logins_hint);
+    t.typeText("BOB");
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 0), a.logins_page);
+    try std.testing.expect(t.hasText("site-01.example") and t.hasText("site-29.example"));
+    try std.testing.expect(!t.hasText("site-00.example"));
+    try std.testing.expect(t.hasText("15 of 30"));
+    try std.testing.expect(!t.containsText("Showing"));
+    t.typeText(" site-13");
+    t.settle(1);
+    try std.testing.expect(t.hasText("site-13.example") and !t.hasText("site-01.example"));
+    try std.testing.expect(t.hasText("1 of 30"));
+    try t.clickText("Clear");
+    t.settle(1);
+    try std.testing.expect(t.hasText("site-00.example") and t.hasText("Showing 1\u{2013}25 of 30"));
+    try t.clickText(logins_hint);
+    t.typeText("nobody");
+    t.settle(1);
+    try std.testing.expect(t.hasText("No login matches \u{201C}nobody\u{201D}."));
+    try std.testing.expect(t.hasText("0 of 30"));
+}
+
+test "the vault's live sessions show 25 to a page" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.vault_list, "[]");
+    const thirty = try manySessions(std.testing.allocator, 30);
+    defer std.testing.allocator.free(thirty);
+    a.store.put(.sessions, thirty);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 3200 });
+    defer t.deinit();
+    a.go(.vault);
+    t.settle(1);
+    try std.testing.expect(t.hasText("host-00.example") and t.hasText("host-24.example"));
+    try std.testing.expect(!t.hasText("host-25.example"));
+    try std.testing.expect(t.hasText("Showing 1\u{2013}25 of 30"));
+    try t.clickText("2");
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 1), a.sessions_page);
+    try std.testing.expect(t.hasText("host-25.example") and !t.hasText("host-00.example"));
 }
