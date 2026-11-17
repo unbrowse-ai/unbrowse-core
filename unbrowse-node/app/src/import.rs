@@ -1,7 +1,8 @@
 //! Importing a site's session: its cookies, kept as the node's session for that host (`jars/<host>.json`, which calls
 //! send) and put in the node's browser profile for the site (`profiles/<host>`, which browsing opens), so the first
 //! call and the first page are both already signed in, instead of walking the login page. One site at a time, on the
-//! owner's word, from one of two sources:
+//! owner's word, or by the node itself when a page it walks sends it to the site's sign-in ([`when_signed_out`]),
+//! from one of two sources:
 //!
 //! - **The owner's browsers on this machine** ([`session`]). The node copies each real browser's cookie store into a
 //!   throwaway profile, opens it headless in that same browser, and asks the browser (over DevTools) for the cookies it
@@ -174,6 +175,31 @@ fn dedupe_sources(found: Vec<browsers::Found>, profile_dir: impl Fn(&str) -> Opt
     out
 }
 
+/// How long after the node last reached for the owner's browser session for a site it waits to reach for it again by
+/// itself: the owner may sign in there meanwhile, but a browser that holds no session for the site isn't opened
+/// headless on every page of it.
+const SIGNED_OUT_AGAIN: Duration = Duration::from_secs(10 * 60);
+
+/// The owner's browser session for `host`, imported by the node itself because a page of the site sent the node to its
+/// sign-in: the owner is signed in there in their own browser, so the node is too, with no window to click. At most
+/// once per site in [`SIGNED_OUT_AGAIN`] (`None` when it was reached for within that), whatever the import answered,
+/// so a site the owner isn't signed in to costs one headless open of their browser, not one per page.
+pub fn when_signed_out(host: &str) -> Option<Result<Kept, String>> {
+    static TRIED: std::sync::Mutex<BTreeMap<String, std::time::Instant>> = std::sync::Mutex::new(BTreeMap::new());
+    let mut tried = TRIED.lock().unwrap_or_else(|p| p.into_inner());
+    reach_again(&mut tried, &site_of(host), std::time::Instant::now()).then(|| session(host))
+}
+
+/// Whether the node reaches for `site`'s session now, `tried` holding when it last did for each site: not within
+/// [`SIGNED_OUT_AGAIN`] of the last time. A yes is noted as the last time.
+fn reach_again(tried: &mut BTreeMap<String, std::time::Instant>, site: &str, now: std::time::Instant) -> bool {
+    if tried.get(site).is_some_and(|at| now.saturating_duration_since(*at) < SIGNED_OUT_AGAIN) {
+        return false;
+    }
+    tried.insert(site.to_string(), now);
+    true
+}
+
 /// Takes away the copies of a cookie store an import that was killed left behind: each is named for the process that made
 /// it, and holds the owner's whole cookie database. Only this process's own may still be in use, as far as one node goes.
 fn leave_no_copies(import: &Path, pid: u32) {
@@ -283,15 +309,7 @@ fn copy_cookie_store(profile: &Path, into: &Path) -> Result<bool, String> {
 /// browser itself (`Storage.getCookies`): the browser CLI's `cookies get` asks the page, which holds only what the page
 /// it shows can send, and nothing is open here.
 fn read_cookies(exe: &str, work: &Path) -> Result<Vec<Cookie>, String> {
-    let options = agent_browser_core::cdp::chrome::LaunchOptions {
-        headless: true,
-        executable_path: Some(exe.to_string()),
-        profile: Some(work.join("profile").display().to_string()),
-        // It loads no page, but it is a browser on the owner's profile all the same: it runs inside the egress rule
-        // like every browser the node launches, or not at all.
-        args: unbrowse_learn::proxy::switches()?,
-        ..Default::default()
-    };
+    let options = reading(exe, work, unbrowse_learn::proxy::switches()?);
     let mut chrome = agent_browser_core::cdp::chrome::launch_chrome(&options).map_err(|e| format!("the node's browser didn't open: {e}"))?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     let read = rt.block_on(async {
@@ -305,6 +323,22 @@ fn read_cookies(exe: &str, work: &Path) -> Result<Vec<Cookie>, String> {
 }
 
 // ---- reading cookie files ----
+
+/// How the owner's browser is opened on the copy of its cookie store. It loads no page, but it is a browser on the
+/// owner's profile all the same: it runs inside the egress rule (`switches`) like every browser the node launches. It
+/// keeps the system keychain: the owner's cookies are sealed under the key their browser keeps there (on macOS, its
+/// "Safe Storage" item), and a browser given a stand-in keychain can't open them, so it drops every one and the
+/// import finds no session where the owner is signed in.
+fn reading(exe: &str, work: &Path, switches: Vec<String>) -> agent_browser_core::cdp::chrome::LaunchOptions {
+    agent_browser_core::cdp::chrome::LaunchOptions {
+        headless: true,
+        executable_path: Some(exe.to_string()),
+        profile: Some(work.join("profile").display().to_string()),
+        args: switches,
+        use_real_keychain: true,
+        ..Default::default()
+    }
+}
 
 /// The cookies in a file the owner exported. The format is read from the text: JSON (a list of cookies, or an object
 /// holding one under `cookies`), a Netscape `cookies.txt`, or a `Cookie:` header. A header's cookies have no domain of
@@ -599,6 +633,27 @@ mod tests {
         });
         assert_eq!((took, through_the_browser), (Ok(2), 1));
         assert!(each_profile(None, false, vec![a.clone()], |_| Err("locked".into())).unwrap_err().contains("locked"));
+    }
+
+    /// The owner's browser reads its own cookie store with its own keychain: given a stand-in one, it can't open the
+    /// sealed cookies, drops them all, and an owner signed in to the site imports no session (seen with every site on
+    /// macOS, where the import said "no cookies" for a site the browser held a live sign-in for).
+    #[test]
+    fn the_owners_browser_reads_its_cookies_with_its_own_keychain() {
+        let options = reading("/Applications/Browser.app/Contents/MacOS/Browser", Path::new("/tmp/work"), Vec::new());
+        assert!(options.use_real_keychain && options.headless);
+        assert_eq!(options.profile.as_deref(), Some("/tmp/work/profile"));
+    }
+
+    /// A site the node found itself signed out of is reached for in the owner's browser once, not on every page of it:
+    /// a browser holding no session for the site is opened headless once in ten minutes, and another site is its own.
+    #[test]
+    fn a_signed_out_site_is_reached_for_once_in_a_while() {
+        let (mut tried, at) = (BTreeMap::new(), std::time::Instant::now());
+        assert!(reach_again(&mut tried, "x.com", at));
+        assert!(!reach_again(&mut tried, "x.com", at + Duration::from_secs(60)), "not again on the next page");
+        assert!(reach_again(&mut tried, "github.com", at), "another site is its own");
+        assert!(reach_again(&mut tried, "x.com", at + SIGNED_OUT_AGAIN), "and again once the wait is over");
     }
 
     /// A copy of the owner's whole cookie store left by a killed import goes at the next one.
