@@ -47,6 +47,8 @@ COMMANDS = {
     "claim_now": lambda a: 2,
     "hands_input": lambda a: {"site": a["site"], "url": "https://www.linkedin.com/login", "walk": f"hands:{a['site']}", "width": 1280, "height": 720, "held": True},
     "hands_give_back": lambda a: {"site": a["site"], "answered": 1},
+    "hands_answer": lambda a: {"site": a["site"], "answered": 1, "field": "code"},
+    "remote_answers": lambda a: {"on": a.get("on", False)},
     "passkey_never": lambda a: a["site"],
     "set_pricing": lambda a: {"auto": a["auto"], "floor": a["floor"], "ceiling": a["ceiling"], "epoch": 3, "block": 120, "lines": 0},
     "money": lambda a: {"balance": "12.50", "available_to_spend": "11.75", "needed_to_start": "0.00", "add_funds_url": "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", "payments": "open", "parts": {"at_address": "0.75", "kept_for_fees": "0.25", "deposit": "11.75", "account_deposit": None, "signed": "0.00"}, "agents": [{"index": 0, "name": "Your agents", "daily_limit": "5.00", "spent_today": "0.03", "pays_from": "node"}], "earnings": {"available": "1.10"}},
@@ -294,6 +296,15 @@ class OwnerTest(unittest.TestCase):
         self.assertTrue(page["held"])
         self.assertEqual(o.hands_give_back("linkedin.com", done=False), {"site": "linkedin.com", "answered": 1})
         self.assertEqual(last()["body"], {"site": "linkedin.com", "done": False})
+
+    def test_an_ask_is_answered_from_another_device_only_once_remote_answers_are_on(self):
+        o = self.owner()
+        self.assertEqual(o.remote_answers(), {"on": False})
+        self.assertTrue(o.remote_answers(True, via="Telegram")["on"])
+        self.assertEqual(last()["body"], {"on": True, "via": "Telegram"})
+        done = o.hands_answer("linkedin.com", "ask-1", "123456", submit=False, via="Telegram")
+        self.assertEqual(done, {"site": "linkedin.com", "answered": 1, "field": "code"})
+        self.assertEqual(last()["body"], {"site": "linkedin.com", "ask": "ask-1", "text": "123456", "submit": False, "via": "Telegram"})
 
     def test_settings_go_back_as_they_came_and_carry_the_per_fetch_maximum(self):
         o = self.owner()
