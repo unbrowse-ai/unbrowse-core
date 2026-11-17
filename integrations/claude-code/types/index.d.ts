@@ -39,6 +39,37 @@ export type Activity = { at: number; who: string; site: string; what: string; ki
 /** The node's local routes, as the band, the prompt section and the route tools read them. */
 export type RouteIndex = { count: number; sites: { site: string; whats: string[] }[] }
 
+// ── watches (hooks/watch.ts) ──
+export type WatchOp = '>' | '<' | '>=' | '<=' | '==' | '!=' | 'contains'
+
+export type WatchWhen =
+  | { kind: 'changed'; path?: string }
+  | { kind: 'threshold'; path: string; op: WatchOp; value: string | number }
+  | { kind: 'new_items'; path: string; key?: string }
+
+export type WatchThen = 'toast' | 'wake' | 'suggest' | 'agent' | 'phone'
+
+export type Watch = {
+  id: string
+  routeId: string
+  site: string
+  what: string
+  inputs: Record<string, string>
+  everyS: number
+  when: WatchWhen
+  then: WatchThen[]
+  /** What to do when it fires, in the person's words; a woken turn or an agent is given it */
+  note: string
+  createdAt: number
+  lastAt: number | null
+  /** What the last check left to compare with: a hash, the condition's last truth, or the keys seen */
+  last: string | boolean | string[] | null
+  fires: number
+  lastError: string | null
+}
+
+export type WatchFire = { watchId: string; at: number; what: string; site: string; summary: string }
+
 declare module 'claude-code' {
   interface PluginState {
     unbrowse: {
@@ -48,6 +79,8 @@ declare module 'claude-code' {
       activity: Shaped<Activity[]>
       routes: Shaped<RouteIndex | null>
       demand: Shaped<Record<string, number>>
+      watches: Shaped<Watch[]>
+      fires: Shaped<WatchFire[]>
     }
   }
 }

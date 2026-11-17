@@ -17,6 +17,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Activity, Ledger, Receipt, RouteIndex } from '../types'
+import { describeWhen, evaluate, firePrompt, fmtEvery, isDue, parseEvery, parseThen, parseWhen } from './watch'
+import type { Watch, WatchFire } from './watch'
 
 const BLUE = '#1F5EFF'
 const FIELD = '#7AA2FF'
@@ -46,6 +48,8 @@ const allTimeLedger = atom({ plugin: 'unbrowse', key: 'allTime' } as const, null
 const activityAtom = atom({ plugin: 'unbrowse', key: 'activity' } as const, [], { shape: 'activity-1' })
 const routesAtom = atom({ plugin: 'unbrowse', key: 'routes' } as const, null, { shape: 'routes-1' })
 const demandAtom = atom({ plugin: 'unbrowse', key: 'demand' } as const, {}, { shape: 'demand-1' })
+const watchesAtom = atom({ plugin: 'unbrowse', key: 'watches' } as const, [], { shape: 'watches-1' })
+const firesAtom = atom({ plugin: 'unbrowse', key: 'fires' } as const, [], { shape: 'fires-1' })
 
 // ── reading the node (pure, tested) ─────────────────────────────────────
 type J = Record<string, unknown>
@@ -311,6 +315,7 @@ let home = ''
 let activityAt = -1
 const tools = new Map<string, RouteTool>()
 const pages = new Map<string, number>()
+const routeById = new Map<string, { site: string; what: string }>()
 
 async function nodeServer($: EngineInterface): Promise<string | null> {
   if (server !== null) return server
@@ -411,6 +416,10 @@ async function loadRoutes($: EngineInterface, withTools: boolean): Promise<void>
   const reply = await callNode($, 'unbrowse_search', { query: '' }, 30_000)
   if (reply === null) return
   await update($, routesAtom, () => routeIndex(reply))
+  for (const r of arr(obj(reply).routes).map(obj)) {
+    const id = str(r.id)
+    if (id !== null) routeById.set(id, { site: siteOf(r), what: whatOf(r) })
+  }
   if (!withTools) return
   for (const t of routeTools(reply)) {
     const done = await $.tool.register({ name: t.name, description: t.description, inputSchema: t.inputSchema, isDeferred: true }).catch(() => null)
@@ -444,6 +453,168 @@ async function serveRoute($: EngineInterface, t: RouteTool, input: J, id: string
 
 type Opts = { intercept: boolean; savings: boolean; heal: boolean; routeTools: boolean }
 
+// ── watches: a webhook for any site ─────────────────────────────────────
+// Stored in the plugin's store, so every session sees the same watches; one open session checks them at a time
+// (a lease it renews each tick), and they wait while no session is open.
+const LEASE_MS = 90_000
+const TICK_MS = 30_000
+const KEEP_FIRES = 30
+const HUB_SERVERS = ['deck-daemon-hub-mcp', 'daemon-hub-mcp', 'daemon-hub', 'jarvis-daemon-hub-mcp']
+let me = ''
+let ticking = false
+
+async function holdLease($: EngineInterface): Promise<boolean> {
+  const now = await $.clock.now()
+  const lease = await storeGet<{ id: string; at: number } | null>($, 'watch-lease', null)
+  if (lease !== null && lease.id !== me && now - lease.at < LEASE_MS) return false
+  await storeSet($, 'watch-lease', { id: me, at: now })
+  return true
+}
+
+async function saveWatches($: EngineInterface, list: Watch[]): Promise<void> {
+  await storeSet($, 'watches', list)
+  await update($, watchesAtom, () => list)
+}
+
+async function callRoute($: EngineInterface, routeId: string, inputs: Record<string, string>): Promise<J> {
+  return obj(await callNode($, 'unbrowse_call', { route_id: routeId, inputs }, 60_000))
+}
+
+async function watchTick($: EngineInterface): Promise<void> {
+  if (ticking) return
+  ticking = true
+  try {
+    const list = await storeGet<Watch[]>($, 'watches', [])
+    await update($, watchesAtom, () => list)
+    const fired = await storeGet<WatchFire[]>($, 'watch-fires', [])
+    await update($, firesAtom, () => fired)
+    if (list.length === 0 || !(await holdLease($))) return
+    const now = await $.clock.now()
+    const checked = new Map<string, Watch>()
+    for (const w of list) {
+      if (!isDue(w, now)) continue
+      const c = await callRoute($, w.routeId, w.inputs)
+      if (c.ok !== true) {
+        checked.set(w.id, { ...w, lastAt: now, lastError: str(c.error) ?? 'the node did not answer' })
+        continue
+      }
+      const v = evaluate(w, c.data)
+      const done: Watch = { ...w, lastAt: now, last: v.next, lastError: null, fires: w.fires + (v.fired ? 1 : 0) }
+      checked.set(w.id, done)
+      if (v.fired) await fire($, done, v.summary, now)
+    }
+    if (checked.size) {
+      // a watch added or removed while this tick ran stays as stored
+      const stored = await storeGet<Watch[]>($, 'watches', [])
+      await saveWatches($, stored.map(s => checked.get(s.id) ?? s))
+    }
+  } finally {
+    ticking = false
+  }
+}
+
+async function fire($: EngineInterface, w: Watch, summary: string, now: number): Promise<void> {
+  const fires = [...(await storeGet<WatchFire[]>($, 'watch-fires', [])), { watchId: w.id, at: now, what: w.what, site: w.site, summary }].slice(-KEEP_FIRES)
+  await storeSet($, 'watch-fires', fires)
+  await update($, firesAtom, () => fires)
+  const text = firePrompt(w, summary)
+  for (const t of w.then) {
+    if (t === 'toast') $.ui.toast(`unbrowse watch · ${w.what}: ${clip(summary, 90)}`)
+    else if (t === 'wake') void $.prompt.submit({ text }).catch(() => undefined)
+    else if (t === 'suggest') void $.prompt.suggest({ text }).catch(() => undefined)
+    else if (t === 'agent') void $.agent.spawn({ prompt: text, description: `watch: ${clip(w.what, 30)}`, subagentType: 'general-purpose' }).catch(() => undefined)
+    else if (t === 'phone') void phone($, `Unbrowse watch: ${w.what} on ${w.site}. ${summary}`)
+  }
+}
+
+async function phone($: EngineInterface, text: string): Promise<void> {
+  for (const s of HUB_SERVERS) {
+    const r = await $.mcp.call(s, 'notify_send', { args: { text, title: 'Unbrowse watch' } }).catch(() => null)
+    if (r !== null && r.isError !== true) return
+  }
+  $.ui.toast('unbrowse watch: no daemon hub connected to send the phone message')
+}
+
+async function addWatch($: EngineInterface, input: J): Promise<string> {
+  let routeId = str(input.route_id) ?? str(input.route)
+  if (routeId !== null) {
+    const t = tools.get(routeId) ?? tools.get(`mcp__${PLUGIN}__${routeId}`)
+    if (t !== undefined) routeId = t.routeId
+  }
+  const url = str(input.url)
+  if (routeId === null && url !== null) {
+    const reply = obj(await callNode($, 'unbrowse_do', { goal: str(input.goal) ?? 'read this page', url, browser: 'auto', budget_usdc: 0 }, 300_000))
+    routeId = str(obj(reply.route).id)
+    if (routeId === null) return `The node could not make a route for ${url} (${str(reply.how) ?? 'no answer'}), so there is nothing to watch yet. Try unbrowse_do on it first.`
+  }
+  if (routeId === null) return 'Give route_id (a route id, or a route_<site>_<what> tool name), or url and goal for the node to learn.'
+  const when = parseWhen(input.when ?? { kind: 'changed' })
+  if (typeof when === 'string') return `when: ${when}`
+  const inputs: Record<string, string> = {}
+  for (const [k, v] of Object.entries(obj(input.inputs))) if (typeof v === 'string' || typeof v === 'number') inputs[k] = String(v)
+  const meta = routeById.get(routeId)
+  const now = await $.clock.now()
+  const w: Watch = {
+    id: `w${Math.floor(now).toString(36)}`,
+    routeId,
+    site: meta?.site ?? (host(url) || 'the site'),
+    what: str(input.name) ?? meta?.what ?? routeId,
+    inputs,
+    everyS: parseEvery(input.every),
+    when,
+    then: parseThen(input.then),
+    note: str(input.note) ?? '',
+    createdAt: now,
+    lastAt: null,
+    last: null,
+    fires: 0,
+    lastError: null,
+  }
+  const c = await callRoute($, routeId, inputs)
+  if (c.ok !== true) return `The route didn't answer (${str(c.error) ?? 'no answer'}), so the watch was not set.`
+  const v = evaluate(w, c.data)
+  const set: Watch = { ...w, lastAt: now, last: v.next }
+  await saveWatches($, [...(await storeGet<Watch[]>($, 'watches', [])), set])
+  return `Watching ${set.what} on ${set.site} every ${fmtEvery(set.everyS)}: it fires when ${describeWhen(when)}, then ${set.then.join(', ')}. Watch id ${set.id}. Now: ${v.summary}. It checks while a Claude Code session is open.`
+}
+
+async function removeWatch($: EngineInterface, id: string): Promise<string> {
+  const list = await storeGet<Watch[]>($, 'watches', [])
+  const left = list.filter(w => w.id !== id)
+  if (left.length === list.length) return `No watch ${id}. The watches tool lists them.`
+  await saveWatches($, left)
+  return `Stopped watch ${id}.`
+}
+
+async function listWatches($: EngineInterface): Promise<string> {
+  const list = await storeGet<Watch[]>($, 'watches', [])
+  if (list.length === 0) return 'No watches. Set one with the watch tool.'
+  return list.map(w => `${w.id}: ${w.what} on ${w.site}, every ${fmtEvery(w.everyS)}, when ${describeWhen(w.when)}, then ${w.then.join(', ')}; fired ${w.fires}×${w.lastError ? `; last check failed: ${w.lastError}` : ''}${w.note ? `; note: ${w.note}` : ''}`).join('\n')
+}
+
+const WATCH_TOOLS = [
+  {
+    name: 'watch',
+    description: `Watch a site through the Unbrowse node: a webhook for any site, even one that offers none. The node replays one of its routes (the site's own API, no browser) on a timer and the watch fires when the answer changes the way you say. when: {"kind":"changed","path"?} (anything, or the value at path, changed), {"kind":"threshold","path","op":">|<|>=|<=|==|!=|contains","value"} (fires when it becomes true), or {"kind":"new_items","path","key"?} (the list at path gained items; key names the field that tells items apart). Paths read the route's data: "hits", "items[0].price", "stats.downloads". then (any of): toast (the default), wake (starts a Claude turn here with note), suggest (puts a prompt in the box), agent (a background agent does note), phone (a message through the daemon hub). note is what to do when it fires, in the person's words. Give route_id (an id from unbrowse_search, or a route_<site>_<what> tool name) with its inputs, or a url and goal for the node to learn first. every: "5m" (the default), "30s" is raised to a minute, "2h". The first check is the baseline and never fires. Watches run while a Claude Code session is open.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        route_id: { type: 'string' },
+        inputs: { type: 'object', additionalProperties: { type: 'string' } },
+        url: { type: 'string' },
+        goal: { type: 'string' },
+        name: { type: 'string', description: 'A few words for the watch; the route\'s name otherwise' },
+        every: { type: 'string' },
+        when: { type: 'object' },
+        then: { type: 'array', items: { type: 'string', enum: ['toast', 'wake', 'suggest', 'agent', 'phone'] } },
+        note: { type: 'string' },
+      },
+    },
+  },
+  { name: 'unwatch', description: 'Stop an Unbrowse watch by its id (the watches tool lists them).', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
+  { name: 'watches', description: 'List the Unbrowse watches: what each watches, how often, when it fires, what it then does, and how often it has fired.', inputSchema: { type: 'object', properties: {} } },
+]
+
 // ── wiring ──────────────────────────────────────────────────────────────
 export const register: Register = (on, options) => {
   const o: Opts = {
@@ -462,9 +633,15 @@ export const register: Register = (on, options) => {
     await update($, allTimeLedger, () => all)
     await update($, demandAtom, () => demand)
     void loadRoutes($, o.routeTools)
+    me = await $.session.id().catch(() => String(Math.random()))
+    for (const t of WATCH_TOOLS) await $.tool.register(t).catch(() => null)
+    const watching = await storeGet<Watch[]>($, 'watches', [])
+    await update($, watchesAtom, () => watching)
     if (e.isInteractive) {
       void pollActivity($)
       $.clock.every(ACTIVITY_MS, () => void pollActivity($))
+      void watchTick($)
+      $.clock.every(TICK_MS, () => void watchTick($))
     }
     return next(e)
   })
@@ -506,6 +683,12 @@ export const register: Register = (on, options) => {
       const { tool: _t, tool_use_id: _id, agentId: _a, ...input } = e as unknown as J
       return { result: await serveRoute($, t, input, e.tool_use_id, o) }
     }
+    if (e.tool === `mcp__${PLUGIN}__watch` || e.tool === `mcp__${PLUGIN}__unwatch` || e.tool === `mcp__${PLUGIN}__watches`) {
+      const { tool: _t, tool_use_id: _id, agentId: _a, ...input } = e as unknown as J
+      const which = e.tool.slice(`mcp__${PLUGIN}__`.length)
+      const text = which === 'watch' ? await addWatch($, input) : which === 'unwatch' ? await removeWatch($, str(input.id) ?? '') : await listWatches($)
+      return { result: text }
+    }
     if (!/(^|__)unbrowse_do$/.test(e.tool)) return next(e)
     const ran = await next(e)
     const input = obj(e as unknown)
@@ -543,9 +726,12 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const s = await read($, sessionLedger)
     const index = await read($, routesAtom)
-    if (e.props.hasSurvey || (s.calls === 0 && index === null)) return next(e)
+    const watching = await read($, watchesAtom)
+    const lastFire = (await read($, firesAtom)).at(-1)
+    if (e.props.hasSurvey || (s.calls === 0 && index === null && watching.length === 0)) return next(e)
     const { Box, Text } = $.ui.resolve(e)
     const saved = ledgerSaved(s)
+    const recent = lastFire !== undefined && (await $.clock.now()) - lastFire.at < 15 * 60_000 ? lastFire : undefined
     return (
       <Box>
         <Text color={BLUE}>▌ </Text>
@@ -555,6 +741,8 @@ export const register: Register = (on, options) => {
         <Text color={MUTE}> · paid {fmtUsdc(s.paidUsdc)}</Text>
         {saved > 0 ? <Text color={SIGNAL}> · ≈{fmtTokens(saved)} tokens not read</Text> : null}
         {index !== null ? <Text color={MUTE}> · {index.count} routes</Text> : null}
+        {watching.length > 0 ? <Text color={FIELD}> · {watching.length} watching</Text> : null}
+        {recent !== undefined ? <Text color={AMBER} bold> · fired: {clip(recent.what, 30)}</Text> : null}
       </Box>
     )
   })
@@ -568,6 +756,10 @@ export const register: Register = (on, options) => {
     const index = await read($, routesAtom)
     const live = await read($, activityAtom)
     const demand = topDemand(await read($, demandAtom))
+    const watching = await read($, watchesAtom)
+    const fires = await read($, firesAtom)
+    const nowMs = await $.clock.now()
+    const ago = (at: number | null) => (at === null ? 'not yet' : `${Math.max(0, Math.round((nowMs - at) / 60_000))}m ago`)
     const kicker = (label: string, extra?: string) => (
       <Box>
         <Text color={BLUE}>■ </Text>
@@ -586,6 +778,19 @@ export const register: Register = (on, options) => {
         {kicker('LEDGER', 'tokens ≈ characters ÷ 4, page against answer')}
         {row('session', s)}
         {row('all time', all)}
+        <Text> </Text>
+        {kicker('WATCHES', watching.length === 0 ? 'ask Claude to watch a site' : `${watching.length} · checked while a session is open`)}
+        {watching.map(x => (
+          <Box flexDirection="column">
+            <Text color={x.lastError ? AMBER : PAPER}>
+              ◉ {clip(`${x.what} · ${x.site}`, w - 30)} <Text color={MUTE}>every {fmtEvery(x.everyS)} · {ago(x.lastAt)} · fired {x.fires}×</Text>
+            </Text>
+            <Text color={MUTE}>    when {clip(describeWhen(x.when), w - 30)} → {x.then.join(', ')}{x.lastError ? ` · ${clip(x.lastError, 40)}` : ''}</Text>
+          </Box>
+        ))}
+        {fires.slice(-5).reverse().map(f => (
+          <Text color={AMBER}>⚡ <Text color={MUTE}>{clip(`${ago(f.at)} · ${f.what}: ${f.summary}`, w - 2)}</Text></Text>
+        ))}
         <Text> </Text>
         {kicker('ROUTES', index === null ? 'not read yet' : `${index.count} on this node · ${index.sites.length} sites`)}
         {(index?.sites ?? []).slice(0, 8).map(x => (
