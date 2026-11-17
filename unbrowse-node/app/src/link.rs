@@ -1064,6 +1064,10 @@ mod tests {
         assert_eq!(by.to_checksum(None).to_lowercase(), me.to_lowercase(), "both inside what the node's key signed");
         assert_eq!(body["link"]["nonce"], nonce, "with the owner's link, by which the site finds its record of the sign-in");
 
+        // A link file another program wrote with a visitor id off the site's shape: it isn't sent.
+        store::write_json(&path(), &unbrowse_files::LINK, &Link { vid: Some("v_not-the-sites".into()), ..link.clone() }).unwrap();
+        let e: Value = serde_json::from_str(super::signed(&node, "node_started", &install).unwrap().unwrap()["e"].as_str().unwrap()).unwrap();
+        assert!(e.get("vid").is_none(), "{e}");
         // A link made without the site (the owner's own wallet) names no visitor; an old link file reads the same.
         store::write_json(&path(), &unbrowse_files::LINK, &Link { vid: None, ..link }).unwrap();
         let e: Value = serde_json::from_str(super::signed(&node, "node_started", &install).unwrap().unwrap()["e"].as_str().unwrap()).unwrap();
