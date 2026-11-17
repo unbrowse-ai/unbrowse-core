@@ -284,8 +284,9 @@ pub fn outcome(r: &Result<Value, (StatusCode, String)>) -> (&'static str, Option
 
 // ---- the owner's choice ----
 
-/// What `telemetry.json` keeps: whether it's on, and a random id for this install that is drawn once and tied to
-/// nothing else (not the identity, the wallet, the machine or its name).
+/// What `telemetry.json` keeps: whether it's on, and a random id for this install that is drawn once and names no
+/// person, machine or name. Linking a wallet sends it with that wallet on the node's signed events to the site
+/// (`link::tell`), which joins this install's counts to the wallet; the telemetry events themselves never carry one.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Saved {
     pub on: bool,
@@ -374,7 +375,7 @@ pub fn load_or_create(path: &std::path::Path) -> (Saved, bool) {
     }
 }
 
-/// This install's random id, made on first use (bug reports use it for the relay's daily count, never to name you).
+/// This install's random id, made on first use. Bug reports use it for the relay's daily count; a linked node's events to the site (`link::tell`) carry it, so the owner's sign-in joins it to their wallet (UNB-179).
 pub fn install_id() -> String {
     load_or_create(&path()).0.install_id
 }
@@ -417,10 +418,11 @@ pub fn decide(env: Option<bool>, saved_on: bool, dev: bool) -> bool {
 }
 
 /// What's sent, in one line, for the first-run notice and `unbrowse-node telemetry`.
-pub const WHAT: &str = "which agent tool ran, whether it worked, how long it took, how a route call or a paid fetch failed (its kind of \
-failure alone), the node's version and OS, a random install id, and on start the source tag the node was first started \
-with (`--from`), if any. \
-Never a URL, site, page, request or answer, cookie, password, passkey, vault entry, name or IP address";
+pub const WHAT: &str = "which agent tool ran, whether it worked, how long it took, how a route call or a paid fetch failed (its kind \
+of failure alone), the node's version and OS, a random install id drawn once that names no person (though \
+linking a wallet sends it with that wallet to the website, joining this install's counts to that wallet), and \
+on start the source tag the node was first started with (`--from`), if any. Never a URL, site, page, request \
+or answer, cookie, password, passkey, vault entry, name or IP address";
 pub const HOW_TO_STOP: &str = "turn it off with `unbrowse-node telemetry off` or UNBROWSE_TELEMETRY=0";
 
 /// `unbrowse-node telemetry [on|off]`.
