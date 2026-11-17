@@ -322,9 +322,25 @@ async function nodeServer($: EngineInterface): Promise<string | null> {
 async function callNode($: EngineInterface, tool: string, args: J, waitMs: number): Promise<unknown> {
   const name = await nodeServer($)
   if (name === null) return null
-  const call = $.mcp.call(name, tool, args).then(r => (r.isError === true ? null : parseOutput(r.content)))
+  const call = $.mcp.call(name, tool, args).then(r => (r.isError === true ? null : readReply($, r.content)))
   const late = $.clock.sleep(waitMs).then(() => null)
   return Promise.race([call, late]).catch(() => null)
+}
+
+/** A reply too large to hand over inline is saved to a file and the text names it: read it from there. */
+export function persistedPath(content: unknown): string | null {
+  const text = arr(content).map(obj).find(b => b.type === 'text')?.text
+  if (typeof text !== 'string' || text.trimStart().startsWith('{')) return null
+  return /(\/[^\s"'<>]+\/tool-results\/[^\s"'<>]+?\.(?:txt|json))/.exec(text)?.[1] ?? null
+}
+
+async function readReply($: EngineInterface, content: unknown): Promise<unknown> {
+  const direct = parseOutput(content)
+  if (direct !== null) return direct
+  const path = persistedPath(content)
+  if (path === null) return null
+  const text = await $.fs.read(path).catch(() => null)
+  return typeof text === 'string' ? parseOutput(text) : null
 }
 
 async function storeGet<T>($: EngineInterface, key: string, fallback: T): Promise<T> {
