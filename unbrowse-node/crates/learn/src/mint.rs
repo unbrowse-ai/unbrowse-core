@@ -192,13 +192,14 @@ pub fn downloaded_chromium() -> Option<std::path::PathBuf> {
 /// started with (its `AGENT_BROWSER_*` variables, a config file in the user's home or the folder it runs in) choose
 /// which browser a session attaches to, what it goes through or what it loads. The CLI reads a config file the node
 /// writes, holding nothing, runs in the node's own folder, and keeps any browser started without a profile in a
-/// folder of the node's.
+/// folder of the node's. Its daemon, and the browser under it, close after [`PROGRAM_IDLE`] without a command.
 pub fn on_its_own(cmd: &mut Command, home: &std::path::Path) -> Result<(), String> {
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
             cmd.env_remove(&key);
         }
     }
+    cmd.env("AGENT_BROWSER_IDLE_TIMEOUT_MS", PROGRAM_IDLE.as_millis().to_string());
     let _ = std::fs::create_dir_all(home);
     let config = home.join("browser-config.json");
     if std::fs::read_to_string(&config).ok().as_deref() != Some("{}") {
@@ -207,6 +208,119 @@ pub fn on_its_own(cmd: &mut Command, home: &std::path::Path) -> Result<(), Strin
     }
     cmd.current_dir(home).env("AGENT_BROWSER_RUNTIME_DIR", home.join("browser-runtime")).arg("--config").arg(&config);
     Ok(())
+}
+
+/// A session of the browser program the node gave a command in: the program, the session, and the folder the program
+/// keeps the session's files in (`sockets`; None: the program's own default for the node's environment). The program's
+/// daemon outlives the command by design, until idle for [`PROGRAM_IDLE`], and the node's record of the browsers it
+/// launched itself (`agent_browser_core::cdp::launched`) holds none of the program's: so these are noted apart, and
+/// closed with the node ([`close_program_sessions`]). Kept on disk as well, beside that record, for a node that died.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ProgramSession {
+    pub program: String,
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sockets: Option<std::path::PathBuf>,
+}
+
+static PROGRAM_SESSIONS: std::sync::Mutex<std::collections::BTreeSet<ProgramSession>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Where the program-session records of a home are kept: beside the record of the browsers the node launched.
+fn program_sessions_dir(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("browsers-launched")
+}
+
+fn program_session_file(home: &std::path::Path, s: &ProgramSession) -> std::path::PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    program_sessions_dir(home).join(format!("program-{:016x}.session", h.finish()))
+}
+
+/// Notes a session of the browser program the node gives a command in (`sockets`: the folder it names for the
+/// program's files, if it names one), once.
+pub fn noted_program_session(program: &str, session: &str, sockets: Option<&std::path::Path>) {
+    let s = ProgramSession { program: program.to_string(), session: session.to_string(), sockets: sockets.map(std::path::Path::to_path_buf) };
+    let new = PROGRAM_SESSIONS.lock().map(|mut all| all.insert(s.clone())).unwrap_or(false);
+    if new {
+        let home = unbrowse_files::private::home();
+        let _ = std::fs::create_dir_all(program_sessions_dir(&home));
+        if let Ok(text) = serde_json::to_string(&s) {
+            let _ = std::fs::write(program_session_file(&home, &s), text);
+        }
+    }
+}
+
+/// The folder the program keeps a session's files in: the one the node named, else the program's default for this
+/// environment (as `connection::get_socket_dir` reads it: a runtime folder, else the home's `.agent-browser`).
+fn program_files_of(s: &ProgramSession) -> Option<std::path::PathBuf> {
+    s.sockets.clone().or_else(|| {
+        std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(|d| std::path::PathBuf::from(d).join("agent-browser")).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".agent-browser")))
+    })
+}
+
+/// Closes every session of the browser program the node noted (in this process, and on disk by a node of this home
+/// that died) whose daemon is still there (its pid file in the session's folder), by the program's own `close`: it
+/// reaches only the daemon listening for that session, which closes its browser and exits. A session with no daemon
+/// left is not asked, so no daemon is started to be closed. Every record is removed. Answers how many it closed.
+pub fn close_program_sessions(home: &std::path::Path) -> usize {
+    let mut all: std::collections::BTreeSet<ProgramSession> = PROGRAM_SESSIONS.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default();
+    let dir = program_sessions_dir(home);
+    for f in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|x| x == "session")) {
+        if let Some(s) = std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str::<ProgramSession>(&t).ok()) {
+            all.insert(s);
+        }
+        let _ = std::fs::remove_file(&f);
+    }
+    let mut closed = 0;
+    for s in &all {
+        let _ = std::fs::remove_file(program_session_file(home, s));
+        if !program_files_of(s).is_some_and(|d| d.join(format!("{}.pid", s.session)).exists()) {
+            continue;
+        }
+        let mut cmd = Command::new(&s.program);
+        if on_its_own(&mut cmd, home).is_err() {
+            continue;
+        }
+        if let Some(d) = &s.sockets {
+            cmd.env("AGENT_BROWSER_SOCKET_DIR", d);
+        }
+        cmd.args(["--session", &s.session, "close"]);
+        if ran(cmd, std::time::Duration::from_secs(10)).is_ok_and(|o| o.status.success()) {
+            closed += 1;
+        }
+    }
+    closed
+}
+
+/// How long a browser the node starts through the browser program stays open without a command before its daemon
+/// closes it: the browse sessions' own idle time (a tab idle this long is closed), so a session nobody drives, or one
+/// whose node ended without closing it (a test process, a crash), never holds a browser for good. Stated to the
+/// program on every command; left unstated, the program's own default waited an hour and never closed one it took for
+/// a person's.
+pub const PROGRAM_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+thread_local! {
+    /// The stop flag of the ask this thread works for ([`stops_with`]), handed to each walk it starts.
+    static STOP: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `work` for an ask that can give up: each walk `work` starts on this thread ends when `stop` is set (the
+/// engine's `MintOptions::stop`), and [`asked_to_stop`] says so to whatever waits on its behalf.
+pub fn stops_with<T>(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STOP.with(|s| *s.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(STOP.with(|s| s.borrow_mut().replace(stop)));
+    work()
+}
+
+/// Whether the ask this thread works for has given up.
+pub fn asked_to_stop() -> bool {
+    STOP.with(|s| s.borrow().as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 /// How long one bridge command may take. A browser or a daemon that has stopped answering ends the bridge's answer
@@ -301,6 +415,7 @@ fn cli(browser: &str, session: &str, profile: Option<&str>) -> Result<Command, M
 /// proxy's among them, on every command alike, so whichever command starts the browser starts it inside the rule. When
 /// the proxy can't be started, no command is made: an error, and nothing is launched.
 fn cli_at(browser: &str, session: &str, profile: Option<&str>, cdp: Option<&str>) -> Result<Command, MintError> {
+    noted_program_session(browser, session, None);
     let mut cmd = Command::new(browser);
     cmd.args(["--session", session]);
     if cdp.is_none() {
@@ -446,6 +561,14 @@ pub(crate) fn live_endpoint_of(profile: &str) -> Option<String> {
     .flatten()
 }
 
+/// The lock a session's page visits take, one per session name ([`BrowserMint::signed_page`]).
+fn one_visit_at_a_time(session: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static VISITS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+    let all = VISITS.get_or_init(Default::default);
+    let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
+    all.entry(session.to_string()).or_default().clone()
+}
+
 impl BrowserMint {
     /// Closes the browser this mint's session opened through the program, once nothing more will run in it.
     pub(crate) fn close(&self) {
@@ -475,6 +598,11 @@ impl BrowserMint {
         // that records nothing is tried once more in a browser of the bridge's own, whose profile nobody else holds.
         let first = (self.cdp_endpoint.as_deref(), self.profile.as_deref());
         let own = (None, None);
+        // One visit at a time in a session: a visit clears the session's request log, opens its page and reads every
+        // request logged, so two at once in one session read each other's pages, and one value's call takes another
+        // value's request (two calls of a page-signed route, a value's and the route's first, ran at once live).
+        let lock = one_visit_at_a_time(&self.session);
+        let _visiting = lock.lock().unwrap_or_else(|e| e.into_inner());
         for (cdp, profile) in [first, own] {
             let made = self.visit(page_url, cdp, profile);
             if !made.is_empty() {
@@ -578,7 +706,7 @@ impl BrowserMint {
     /// made that `wanted` names (by method and address) and that the site answered 2xx, with the body the browser
     /// holds for it. A site that refuses a copy of the page's request sent from anywhere else has still answered
     /// the page, and that answer is the call's. None when the page made no such call, or its answer is not text.
-    pub fn answered_on_page(&self, wanted: &dyn Fn(&str, &str) -> bool) -> Option<crate::trace::Exchange> {
+    pub fn answered_on_page(&self, wanted: &dyn Fn(&str, &str, Option<&str>) -> bool) -> Option<crate::trace::Exchange> {
         let ab = |args: &[&str]| -> Option<serde_json::Value> {
             let mut cmd = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref()).ok()?;
             cmd.args(args);
@@ -588,12 +716,13 @@ impl BrowserMint {
         let listed = ab(&["--json", "network", "requests"])?;
         let made = listed.pointer("/data/requests")?.as_array()?;
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-            let named: Vec<&serde_json::Value> = made.iter().filter(|r| r.get("method").and_then(|m| m.as_str()).zip(r.get("url").and_then(|u| u.as_str())).is_some_and(|(m, u)| wanted(m, u))).collect();
+            let named: Vec<&serde_json::Value> = made.iter().filter(|r| r.get("method").and_then(|m| m.as_str()).zip(r.get("url").and_then(|u| u.as_str())).is_some_and(|(m, u)| wanted(m, u, r.get("postData").and_then(|b| b.as_str())))).collect();
             eprintln!("   [mint] the open page lists {} requests, {} of them the call asked for, with statuses {:?}", made.len(), named.len(), named.iter().map(|r| r.get("status").cloned().unwrap_or_default()).collect::<Vec<_>>());
         }
         let (id, entry) = made.iter().rev().find_map(|r| {
             let (method, url, status) = (r.get("method")?.as_str()?, r.get("url")?.as_str()?, r.get("status")?.as_i64()?);
-            ((200..300).contains(&status) && wanted(method, url)).then(|| Some((r.get("requestId")?.as_str()?.to_string(), r.clone())))?
+            // The request's own body says which operation it asked, where many share one address.
+            ((200..300).contains(&status) && wanted(method, url, r.get("postData").and_then(|b| b.as_str()))).then(|| Some((r.get("requestId")?.as_str()?.to_string(), r.clone())))?
         })?;
         let detail = ab(&["--json", "network", "request", &id])?;
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
@@ -1219,6 +1348,7 @@ impl BrowserMint {
             intercept: false,
             executable_path: chromium(),
             cookies: self.seed.clone(),
+            stop: STOP.with(|s| s.borrow().clone()),
         };
         // A retry needs the settings once they have been handed to the engine.
         let retry = opts.clone();
@@ -1230,6 +1360,10 @@ impl BrowserMint {
                 // the CLI and discarding the evidence. The engine has said what
                 // happened, and the CLI would only ask the same question again.
                 if e.starts_with("mint unresolved (") {
+                    return Err(MintError::Browser(e));
+                }
+                // Stopped because its ask gave up: nobody waits for another walk either, so none is started.
+                if e == agent_browser_core::session::STOPPED {
                     return Err(MintError::Browser(e));
                 }
                 // The site's profile is open in a browser already — this node's own signing browser, left open for the
@@ -1592,6 +1726,9 @@ impl Mint for BrowserMint {
 impl BrowserMint {
     /// The mint through the browser program, for a machine where the engine can't launch Chrome.
     fn mint_by_program(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
+        if asked_to_stop() {
+            return Err(MintError::Browser(agent_browser_core::session::STOPPED.to_string()));
+        }
         let _ = std::fs::remove_dir_all(&self.capture_dir);
         let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {
@@ -1657,6 +1794,63 @@ mod tests {
         assert!(cmd.get_envs().any(|(k, v)| k == "AGENT_BROWSER_CDP" && v.is_some_and(|v| v == secret)));
     }
     use super::*;
+
+    /// An ask's stop flag reaches what its thread does, and is gone once the ask's work ends: the next ask a pooled
+    /// thread works for never inherits it.
+    /// A session of the browser program the node gave a command in is closed with the node, by the program's own
+    /// `close`, where its daemon is still there (its pid file): one whose daemon already went is not asked, and every
+    /// record goes, in this process and on disk.
+    #[test]
+    #[cfg(unix)]
+    fn the_programs_sessions_close_with_the_node_where_their_daemon_is_still_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("unbrowse-program-sessions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let sockets = home.join("browser");
+        std::fs::create_dir_all(&sockets).unwrap();
+        let said = home.join("said.txt");
+        let program = home.join("program.sh");
+        std::fs::write(&program, format!("#!/bin/sh\necho \"$*\" >> {}\n", said.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(sockets.join("live.pid"), "4242").unwrap();
+        let p = program.to_string_lossy().into_owned();
+        for session in ["live", "gone"] {
+            let s = ProgramSession { program: p.clone(), session: session.into(), sockets: Some(sockets.clone()) };
+            std::fs::create_dir_all(program_sessions_dir(&home)).unwrap();
+            std::fs::write(program_session_file(&home, &s), serde_json::to_string(&s).unwrap()).unwrap();
+        }
+        assert_eq!(close_program_sessions(&home), 1);
+        let asked = std::fs::read_to_string(&said).unwrap_or_default();
+        assert!(asked.contains("--session live close"), "{asked}");
+        assert!(!asked.contains("gone"), "a session whose daemon went is not asked: {asked}");
+        assert_eq!(std::fs::read_dir(program_sessions_dir(&home)).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|x| x == "session")).count(), 0);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_stop_flag_holds_for_its_asks_work_alone() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        assert!(!asked_to_stop());
+        stops_with(stop.clone(), || {
+            assert!(!asked_to_stop());
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(asked_to_stop(), "the ask gave up");
+        });
+        assert!(!asked_to_stop(), "the next work on this thread is not stopped");
+    }
+
+    /// Every command of the browser program states the idle time after which its daemon closes the browser it holds,
+    /// whatever this process was started with: a session nobody drives never keeps a browser for good.
+    #[test]
+    fn a_browser_the_program_holds_closes_once_idle() {
+        let home = std::env::temp_dir().join(format!("unbrowse-idle-{}", std::process::id()));
+        let mut cmd = Command::new("true");
+        on_its_own(&mut cmd, &home).unwrap();
+        let idle = cmd.get_envs().find(|(k, _)| *k == "AGENT_BROWSER_IDLE_TIMEOUT_MS").and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned());
+        assert_eq!(idle.as_deref(), Some(PROGRAM_IDLE.as_millis().to_string().as_str()), "the program is told when to close an idle browser");
+        assert!(PROGRAM_IDLE > std::time::Duration::ZERO, "0 would mean never");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     /// The browser program starts a daemon that outlives the command and can hold what the command writes to (on
     /// Windows, by inheriting it: issue #545). The command ends when the program does, with what it said, never when

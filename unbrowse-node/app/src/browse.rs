@@ -73,7 +73,7 @@ static TABS: Mutex<Vec<Held>> = Mutex::new(Vec::new());
 
 /// How long a session's tab may sit unused before the node closes it: a client that went away without closing its
 /// tab (an MCP session, an SDK client) leaves no page open for good.
-const TAB_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+pub(crate) const TAB_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// The most sessions' tabs one site's browser holds. A new session past it takes the place of the one that has gone
 /// longest without acting.
@@ -2346,6 +2346,7 @@ fn cli(site: &str, tab: Option<&str>) -> Result<Command, String> {
     unbrowse_learn::mint::on_its_own(&mut cmd, &store::home())?;
     cmd.env("UNBROWSE_CAPTURE_DIR", &dir).env("AGENT_BROWSER_SOCKET_DIR", &sockets).env("AGENT_BROWSER_EXECUTABLE_PATH", chromium);
     in_tab(&mut cmd, tab);
+    unbrowse_learn::mint::noted_program_session(&cmd.get_program().to_string_lossy(), &session_of(site), Some(&sockets));
     cmd.args(["--session", &session_of(site)]).args(launch(&sockets, &store::profiles_dir(), site)?);
     Ok(cmd)
 }
@@ -2369,6 +2370,9 @@ const LONG_TURN: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long the first command of a site's browser waits for a walk already working in the site's profile to end.
 const PROFILE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How often a wait for a profile looks whether its ask has given up.
+const STOP_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// One lock per name: a site's browser (`site:<site>`), a profile (`profile:<path>`).
 fn gate(name: &str) -> std::sync::Arc<Mutex<()>> {
@@ -2516,11 +2520,16 @@ pub fn hold_profile(profile: &Path, what: &str) -> ProfileHeld {
             eprintln!("   [profile] {what} waits for {holder} ({} s so far) to give the profile back", held_since.elapsed().as_secs());
             said = true;
         }
+        // An ask that has given up waits no more: its walk will stop at once, and the profile is not its to take.
+        if unbrowse_learn::mint::asked_to_stop() {
+            eprintln!("   [profile] {what} stops waiting after {} s: its ask gave up", since.elapsed().as_secs());
+            return ProfileHeld(None);
+        }
         let Some(left) = PROFILE_WAIT.checked_sub(since.elapsed()) else {
             eprintln!("   [profile] {what} waited {} s and goes ahead without it: {holder} still holds the profile", since.elapsed().as_secs());
             return ProfileHeld(None);
         };
-        held = PROFILE_FREED.wait_timeout(held, left).unwrap_or_else(|p| p.into_inner()).0;
+        held = PROFILE_FREED.wait_timeout(held, left.min(STOP_LOOK)).unwrap_or_else(|p| p.into_inner()).0;
     }
     if said {
         eprintln!("   [profile] {what} has the profile after {} s", since.elapsed().as_secs());
@@ -3361,6 +3370,28 @@ mod tests {
         second.join().unwrap();
         let other = super::hold_profile(&profile.join("other"), "a walk");
         assert!(other.0.is_some(), "another profile is never held up");
+    }
+
+    /// An ask waiting for a profile that gives up stops waiting at once, rather than at the end of `PROFILE_WAIT`
+    /// behind a walk nobody waits for; an ask that hasn't given up still waits.
+    #[test]
+    fn a_wait_for_a_profile_ends_when_its_ask_gives_up() {
+        let profile = std::env::temp_dir().join(format!("unbrowse-profile-giveup-{}", std::process::id()));
+        let first = super::hold_profile(&profile, "a walk nobody waits for");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p2, s2) = (profile.clone(), stop.clone());
+        let second = std::thread::spawn(move || {
+            let held = unbrowse_learn::mint::stops_with(s2, || super::hold_profile(&p2, "a retry"));
+            tx.send(held.0.is_some()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(400)).is_err(), "the retry waits while its ask stands");
+        let gave_up = std::time::Instant::now();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)), Ok(false), "it stops waiting, and takes nothing");
+        assert!(gave_up.elapsed() <= super::STOP_LOOK * 3, "within a look or two of its ask giving up: {:?}", gave_up.elapsed());
+        second.join().unwrap();
+        drop(first);
     }
 
     /// A browser already running in a profile is found by the address it wrote there, and only when the browser

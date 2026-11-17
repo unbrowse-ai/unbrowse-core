@@ -302,6 +302,20 @@ pub(crate) mod tests {
         Walk { trace, asked: asked.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), session: 1 }
     }
 
+    /// A value of several words written into a path with a mark for each space (`desk-lamp`, `red_sofa`) is the
+    /// value: the two walks' calls are one call. What the first walk's piece is decides; the other walk's piece is
+    /// whatever its page was asked.
+    #[test]
+    fn a_value_written_into_a_path_with_a_mark_for_each_space_is_the_value() {
+        let first = trace(vec![call("GET", "https://shop.example/find/desk-lamp/all", &[], None, "{}")]);
+        for piece in ["red-sofa", "red_sofa", "Red-Sofa"] {
+            let second = trace(vec![call("GET", &format!("https://shop.example/find/{piece}/all"), &[], None, "{}")]);
+            assert_eq!(sightings(&[walk(&first, &[("q", "desk lamp")]), walk(&second, &[("q", "red sofa")])], 0), [Some(0), Some(0)], "{piece}");
+        }
+        let other = trace(vec![call("GET", "https://shop.example/find/sofas-red/all", &[], None, "{}")]);
+        assert_eq!(sightings(&[walk(&first, &[("q", "desk lamp")]), walk(&other, &[("q", "red sofa")])], 0), [Some(0), Some(0)], "the first walk's piece is its word, whatever the second's is");
+    }
+
     /// The same call is found again in a walk for another value, though its path holds the value and another
     /// operation shares its address.
     #[test]

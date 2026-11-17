@@ -285,6 +285,280 @@ pub fn text_answer(content_type: &str, body: &str) -> Option<Value> {
     text.then(|| serde_json::json!({ "content_type": if ct.is_empty() { "text/plain".to_string() } else { ct.clone() }, "text": body }))
 }
 
+/// The records of a markup text a site serves as data (a feed, an XML list): its repeated element, the one that
+/// holds elements of its own and occurs most (the outermost of equals), each occurrence read as its child elements'
+/// texts by name (an empty child's `href`, as a link written as an attribute). A text of one line reads as one of many
+/// lines. `{"records": [...]}`; None where no element with children repeats.
+pub fn markup_records(text: &str) -> Option<Value> {
+    let tags = markup_tags(text);
+    // (name, start of each occurrence's content, end), for elements that open and close.
+    let mut spans: std::collections::BTreeMap<String, Vec<(usize, usize, usize)>> = Default::default();
+    let mut open: Vec<(String, usize, usize)> = Vec::new();
+    for t in &tags {
+        match t.kind {
+            Tag::Open => open.push((t.name.clone(), t.end, t.start)),
+            Tag::Close => {
+                if let Some(at) = open.iter().rposition(|(n, _, _)| *n == t.name) {
+                    let (name, from, first) = open.remove(at);
+                    open.truncate(at);
+                    spans.entry(name).or_default().push((from, t.start, first));
+                }
+            }
+            Tag::Empty => {}
+        }
+    }
+    let holds = |&(from, to, _): &(usize, usize, usize)| tags.iter().any(|t| t.start >= from && t.end <= to && t.kind != Tag::Close);
+    let (_, list) = spans.iter().filter(|(_, v)| v.len() >= 2 && v.iter().all(holds)).max_by_key(|(_, v)| (v.len(), std::cmp::Reverse(v.iter().map(|s| s.2).min().unwrap_or(0))))?;
+    let records: Vec<Value> = list
+        .iter()
+        .map(|&(from, to, _)| {
+            let inner = &text[from..to];
+            let mut o = serde_json::Map::new();
+            for t in markup_tags(inner) {
+                let value = match t.kind {
+                    Tag::Open => inner[t.end..].find(&format!("</{}", t.name)).map(|e| markup_text(&inner[t.end..t.end + e])),
+                    Tag::Empty => t.href.clone(),
+                    Tag::Close => None,
+                };
+                if let Some(v) = value.filter(|v| !v.is_empty() && !v.contains('<')) {
+                    o.entry(t.name.clone()).or_insert(Value::String(v));
+                }
+            }
+            Value::Object(o)
+        })
+        .collect();
+    Some(serde_json::json!({ "records": records }))
+}
+
+#[derive(PartialEq)]
+enum Tag {
+    Open,
+    Close,
+    Empty,
+}
+
+struct MarkupTag {
+    name: String,
+    kind: Tag,
+    start: usize,
+    end: usize,
+    href: Option<String>,
+}
+
+/// The element tags of a markup text, in order: declarations, comments and character data are no tags.
+fn markup_tags(text: &str) -> Vec<MarkupTag> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = text[at..].find('<').map(|i| at + i) {
+        if text[i..].starts_with("<![CDATA[") {
+            at = text[i..].find("]]>").map_or(text.len(), |e| i + e + 3);
+            continue;
+        }
+        let Some(e) = text[i..].find('>').map(|e| i + e) else { break };
+        let inside = &text[i + 1..e];
+        at = e + 1;
+        if inside.starts_with('?') || inside.starts_with('!') {
+            continue;
+        }
+        let (kind, body) = if let Some(b) = inside.strip_prefix('/') { (Tag::Close, b) } else if let Some(b) = inside.strip_suffix('/') { (Tag::Empty, b) } else { (Tag::Open, inside) };
+        let name = body.split(|c: char| c.is_whitespace()).next().unwrap_or_default().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let href = body.split("href=").nth(1).and_then(|h| h.trim_start_matches(['"', '\'']).split(['"', '\'']).next()).map(String::from);
+        out.push(MarkupTag { name, kind, start: i, end: e + 1, href });
+    }
+    out
+}
+
+/// An element's text: character data unwrapped, the five standard entities read.
+fn markup_text(inner: &str) -> String {
+    let t = inner.trim();
+    let t = t.strip_prefix("<![CDATA[").and_then(|x| x.strip_suffix("]]>")).unwrap_or(t);
+    t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&amp;", "&").trim().to_string()
+}
+
+/// A reply that is no page, as a route's call hands it back: its own JSON however the site wrapped it, read in the
+/// shape the route recorded (`like`, [`Exchange::json_body_like`]), else the text a site serves as data
+/// ([`text_answer`]). The call reads its live target here, and a reader that holds a walk's record of the same call
+/// reads the record here too, so the two are compared by what each said, never by two readings of it. None for a
+/// reply that reads as neither.
+pub fn data_of(e: &Exchange, like: Option<&Value>) -> Option<Value> {
+    if let Some(v) = e.json_body_like(like) {
+        return Some(v);
+    }
+    text_answer(e.response_header("content-type").unwrap_or(&e.response_mime), e.response_body.as_deref().unwrap_or_default())
+}
+
+/// Whether an answer lists nothing: the site answered and has nothing for the value. A page read as the answer
+/// (`page::read`: its title, state, text and links) that links nowhere and whose state holds no records; or JSON
+/// (`own_json`'s) with a list and every list in it empty, that says nothing else but the values asked (`asked`, the
+/// request echoed back), counts and flags. An answer with no list says nothing of having one to fill. The one reader
+/// of an empty answer: the agent's outcome (`answered_empty`) and a confirming browse (`learn::confirm`) both ask it.
+pub fn lists_nothing(data: &Value, asked: &[&str]) -> bool {
+    lists_nothing_beside(data, asked, None)
+}
+
+/// [`lists_nothing`], held beside another answer of the same page (`beside`: the same call for another value). A page's
+/// links that the other answer carries too are the page's frame (its menus, the same whatever was asked), not results:
+/// a page whose every link is frame links nowhere, where the other answer links somewhere of its own (two links or
+/// more). Two answers alike link alike, and say nothing of being empty: that is a call deaf to its caller.
+pub fn lists_nothing_beside(data: &Value, asked: &[&str], beside: Option<&Value>) -> bool {
+    lists_nothing_walked(data, asked, beside, None)
+}
+
+/// What a walk holds to judge one of its answers by alone, where no other answer stands beside it (a first learn):
+/// the values the answered request sent (`slots::slots`, its address, body and headers), what the walked page showed
+/// (`shown`), and the page's own document where the answer is the page read.
+#[derive(Clone, Debug, Default)]
+pub struct Walked<'a> {
+    pub sent: Vec<String>,
+    pub shown: Option<&'a crate::shown::Shown>,
+    pub document: Option<&'a str>,
+}
+
+impl<'a> Walked<'a> {
+    /// The walk's record `e` of the answered request, and what the walked page showed.
+    pub fn of(e: &'a Exchange, shown: Option<&'a crate::shown::Shown>) -> Walked<'a> {
+        let body = e.response_body.as_deref().unwrap_or_default();
+        let markup = crate::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), body) && serde_json::from_str::<Value>(body).is_err();
+        let mut sent: Vec<String> = crate::slots::slots(e).into_iter().map(|s| s.value).collect();
+        sent.push(e.url.as_str().to_string());
+        // The request's headers as the browser sent them (its user agent among them): a site's account of the request
+        // says them back too.
+        sent.extend(e.request_headers.iter().map(|(_, v)| v.clone()));
+        Walked { sent, shown, document: markup.then_some(body) }
+    }
+}
+
+/// [`lists_nothing_beside`], with what the walk holds (`walked`) to judge the answer by on its own, the site's page the
+/// judge. A page read lists nothing, too, when its document says nothing but the ask back (`page::says_only_the_ask`:
+/// headings and the value named, no link of a record's) and its state lists nothing. JSON lists nothing, too, when it
+/// holds a list and no list of records (none holds an object or a list), says back what the request sent, and holds
+/// nothing of its own besides: no phrase, no text naming a value asked beside more, and nothing the page showed
+/// (`Shown::says_of`, where the page shows enough to judge by). What is left is the request said back and the site's
+/// bookkeeping (cache names, buckets, flags, placeholders in brackets), which an empty answer carries as readily as a
+/// full one.
+pub fn lists_nothing_walked(data: &Value, asked: &[&str], beside: Option<&Value>, walked: Option<&Walked>) -> bool {
+    let read_page = |d: &Value| d.as_object().is_some_and(|o| o.contains_key("links") && o.contains_key("text") && o.keys().all(|k| matches!(k.as_str(), "title" | "state" | "text" | "links")));
+    if read_page(data) {
+        let urls = |d: &Value| d["links"].as_array().map(|l| l.iter().filter_map(|x| x["url"].as_str().map(str::to_string)).collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
+        let own = urls(data);
+        let frame = beside.filter(|b| read_page(b)).map(urls).filter(|theirs| theirs.difference(&own).count() >= 2).unwrap_or_default();
+        let links_nowhere = data["links"].as_array().is_some_and(|l| l.iter().all(|x| x["url"].as_str().is_some_and(|u| frame.contains(u))));
+        let says_only_the_ask = || walked.and_then(|w| w.document).is_some_and(|d| crate::page::says_only_the_ask(d, asked));
+        return (links_nowhere || says_only_the_ask()) && (data["state"].is_null() || lists_nothing_walked(&data["state"], asked, None, walked.map(|w| Walked { document: None, ..w.clone() }).as_ref()));
+    }
+    lists_nothing_json(data, asked) || walked.is_some_and(|w| holds_nothing_of_its_own(data, asked, w))
+}
+
+/// How many values of its own an object outside the request's account holds to be one record
+/// ([`holds_nothing_of_its_own`]): more than the one or two notes a server leaves beside its account of a request.
+const RECORD_FIELDS: usize = 3;
+
+/// Whether JSON holds a list and no list of records, says back what its request sent (`walked.sent`, or a value
+/// asked), and holds nothing of its own besides ([`lists_nothing_walked`]).
+fn holds_nothing_of_its_own(data: &Value, asked: &[&str], walked: &Walked) -> bool {
+    let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    // Said back whole, or with a mark of the site's beside it (`<user agent>:ua`): a value it was sent, of a length
+    // no chance makes, inside a longer text.
+    let within = |v: &str, s: &str| v.trim().chars().count() >= 12 && s.to_lowercase().contains(&v.trim().to_lowercase());
+    let sent = |s: &str| walked.sent.iter().any(|v| same(v, s) || within(v, s)) || asked.iter().any(|v| same(v, s));
+    // A text wholly in brackets stands where a value would: `(redacted)`, `(none)`, a note in place of one.
+    let placeholder = |s: &str| {
+        let t = s.trim();
+        [('(', ')'), ('[', ']'), ('<', '>'), ('{', '}')].iter().any(|(o, c)| t.starts_with(*o) && t.ends_with(*c) && t[1..t.len() - 1].chars().all(|x| x != *o && x != *c))
+    };
+    let asked: Vec<String> = asked.iter().map(|a| a.trim().to_lowercase()).filter(|a| a.chars().count() >= 3).collect();
+    let (mut lists, mut records, mut echoed) = (0usize, false, false);
+    let mut own: Vec<Value> = Vec::new();
+    fn walk(v: &Value, depth: usize, f: &mut dyn FnMut(&Value)) {
+        if depth > 32 {
+            return;
+        }
+        f(v);
+        match v {
+            Value::Array(items) => items.iter().for_each(|x| walk(x, depth + 1, f)),
+            Value::Object(o) => o.values().for_each(|x| walk(x, depth + 1, f)),
+            _ => {}
+        }
+    }
+    walk(data, 0, &mut |v| match v {
+        Value::Array(items) => {
+            lists += 1;
+            records |= items.iter().any(|x| x.is_object() || x.is_array());
+        }
+        Value::String(s) if sent(s) => echoed = true,
+        Value::String(s) if !crate::goal::link(s.trim()) && !placeholder(s) => own.push(v.clone()),
+        Value::Number(_) => own.push(v.clone()),
+        _ => {}
+    });
+    if lists == 0 || records || !echoed {
+        return false;
+    }
+    // One record is an answer, list or none. An empty answer's bookkeeping, as its walk shows it, is the site's account
+    // of the request: each object of it says back something the request sent (the query, the page's address, the
+    // browser's own user agent), in it or below it, or holds a placeholder where a value would be (a parameter as
+    // received and as finalized, the client as characterized, the routing that found no index), and the server's notes
+    // beside it come one or two to an object (a cache's name and bucket, a query's time). A record says back nothing of
+    // the request: an object, no part of it the request's account, holding RECORD_FIELDS values of its own or more
+    // (texts and counts the request did not send, no link), as an item's own details are (an invite's inviter, its
+    // server, its channel, each with an id, a name, counts).
+    fn of_the_request(v: &Value, depth: usize, marks: &dyn Fn(&str) -> bool) -> bool {
+        match v {
+            _ if depth > 32 => false,
+            Value::String(s) => marks(s),
+            Value::Object(o) => o.values().any(|x| of_the_request(x, depth + 1, marks)),
+            Value::Array(items) => items.iter().any(|x| of_the_request(x, depth + 1, marks)),
+            _ => false,
+        }
+    }
+    fn a_record(v: &Value, depth: usize, own: &dyn Fn(&Value) -> bool, marks: &dyn Fn(&str) -> bool) -> bool {
+        match v {
+            _ if depth > 32 => false,
+            Value::Object(o) => (o.values().filter(|x| own(x)).count() >= RECORD_FIELDS && !of_the_request(v, depth, marks)) || o.values().any(|x| a_record(x, depth + 1, own, marks)),
+            Value::Array(items) => items.iter().any(|x| a_record(x, depth + 1, own, marks)),
+            _ => false,
+        }
+    }
+    let own_value = |x: &Value| match x {
+        Value::String(s) => !s.trim().is_empty() && !sent(s) && !crate::goal::link(s.trim()) && !placeholder(s),
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        _ => false,
+    };
+    let marks = |s: &str| sent(s) || placeholder(s);
+    if a_record(data, 0, &own_value, &marks) {
+        return false;
+    }
+    let a_phrase = |t: &str| t.contains(' ') && t.chars().count() >= 4;
+    let names_the_ask = |t: &str| asked.iter().any(|a| t.contains(a.as_str()) && t.len() > a.len());
+    let telling = own.iter().filter_map(Value::as_str).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()).any(|t| a_phrase(&t) || names_the_ask(&t));
+    let shown = walked.shown.filter(|s| s.judges()).is_some_and(|s| s.says_of(&Value::Array(own.clone())));
+    !telling && !shown
+}
+
+/// [`lists_nothing`]'s JSON reading: a list, every list empty, nothing said besides the ask.
+fn lists_nothing_json(data: &Value, asked: &[&str]) -> bool {
+    // (lists seen, something said besides the ask)
+    fn walk(v: &Value, asked: &[&str], depth: usize, seen: &mut (usize, bool)) {
+        if depth > 32 || seen.1 {
+            return;
+        }
+        match v {
+            Value::Array(items) => {
+                seen.0 += 1;
+                seen.1 |= !items.is_empty();
+            }
+            Value::Object(o) => o.values().for_each(|x| walk(x, asked, depth + 1, seen)),
+            Value::String(s) => seen.1 |= !s.trim().is_empty() && !asked.iter().any(|a| a.trim().eq_ignore_ascii_case(s.trim())),
+            _ => {}
+        }
+    }
+    let mut seen = (0, false);
+    walk(data, asked, 0, &mut seen);
+    seen.0 > 0 && !seen.1
+}
+
 /// Why the target's answer to a replayed read isn't the answer, read against what the walk recorded for it: a
 /// refusal or an error the site said in its own words, a challenge, a 2xx of another kind than the walk saw (the
 /// site took the request and held the answer back), nothing where the walk saw an answer, or a detour to another
@@ -384,6 +658,46 @@ fn asks_for_a_password(got: &Exchange) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A page read as the answer that links nowhere and holds no records lists nothing; one that links to a result,
+    /// or whose state holds one, lists something. (The agent's outcome's own cases, 2346b1b2.)
+    #[test]
+    fn a_page_read_as_the_answer_says_when_it_lists_nothing() {
+        let page = |links: Value, state: Value| json!({ "title": "Search · shop.example", "state": state, "text": "Search\nNo results for \"zqxv\". Try another word.", "links": links });
+        assert!(lists_nothing(&page(json!([]), Value::Null), &[]));
+        assert!(lists_nothing(&page(json!([]), json!({ "search": { "q": "zqxv", "hits": [] } })), &["zqxv"]));
+        assert!(!lists_nothing(&page(json!([{ "text": "Brass desk lamp", "url": "https://shop.example/p/1" }]), Value::Null), &[]));
+        assert!(!lists_nothing(&page(json!([]), json!({ "hits": [{ "name": "Brass desk lamp" }] })), &[]));
+    }
+
+    /// JSON that only says back what was asked, beside a list with nothing in it, is the site's empty answer for the
+    /// value; a list with a record, or words of the site's own beside it, is not. (2346b1b2's cases.)
+    #[test]
+    fn an_answer_echoing_the_query_beside_an_empty_list_is_empty() {
+        let asked = ["zqxv"];
+        assert!(lists_nothing(&json!({ "query": "zqxv", "results": [], "total": 0, "page": 1, "exact": true }), &asked));
+        assert!(lists_nothing(&json!({ "data": { "search": { "term": "ZQXV", "items": [] } } }), &asked));
+        assert!(lists_nothing(&json!([]), &[]));
+        assert!(!lists_nothing(&json!({ "query": "zqxv", "results": [{ "name": "Brass desk lamp" }] }), &asked));
+        assert!(!lists_nothing(&json!({ "query": "zqxv", "results": [], "message": "the search is down for a moment" }), &asked));
+        assert!(!lists_nothing(&json!({ "query": "zqxv", "total": 0 }), &asked), "no list, nothing said of one");
+        assert!(!lists_nothing(&json!({ "query": "zqxv", "results": [] }), &[]), "an echo is only one of what was asked");
+    }
+
+    /// Beside the same page for a value with results, a page whose only links are the ones both carry (the site's
+    /// menus) lists nothing; one with a link of its own lists something; and two pages alike are not called empty.
+    #[test]
+    fn a_page_whose_every_link_is_the_frame_beside_one_with_results_lists_nothing() {
+        let link = |u: &str| json!({ "text": u, "url": format!("https://books.example{u}") });
+        let page = |links: Vec<Value>| json!({ "title": "Book search", "state": Value::Null, "text": "Search\nBooks\nGroups", "links": links });
+        let found = page(vec![link("/import"), link("/groups"), link("/book/1"), link("/book/2"), link("/book/3")]);
+        let none = page(vec![link("/import")]);
+        assert!(!lists_nothing(&none, &[]), "alone, a link is a link");
+        assert!(lists_nothing_beside(&none, &[], Some(&found)), "beside results, the menus alone link nowhere");
+        assert!(!lists_nothing_beside(&page(vec![link("/import"), link("/book/9")]), &[], Some(&found)), "a result of its own");
+        assert!(!lists_nothing_beside(&found, &[], Some(&found)), "two answers alike are deaf, not empty");
+        assert!(!lists_nothing_beside(&none, &[], Some(&page(vec![link("/import"), link("/book/1")]))), "beside one link of its own, too little to call a frame");
+    }
+
 
     /// The walk that exposed it: a shop's page asks its own address for the results, and on a walled run the site
     /// answered that call with two codes and the address of its check. One code closes with the word where the
@@ -444,6 +758,120 @@ mod tests {
         assert!(said_failure(&failed).is_some_and(|m| m.contains("Internal Server Error")));
         let partly = json!({ "errors": [{ "message": "one field failed" }], "data": { "search": { "results": [{ "name": "Riverside" }] } } });
         assert!(said_failure(&partly).is_none());
+    }
+
+    /// The walk that exposed it, as a first learn: a library's search answered a value it has nothing for with its
+    /// envelope alone, the request said back (the value, the page's address) beside its cache's bookkeeping and a list
+    /// of the cache's names, and no records place at all. Alone, that read as something said; held to what its
+    /// request sent and what the page showed, it lists nothing. The same call with its records, a list of names that
+    /// name the value, a notice in words, or a record that holds no list, each says something.
+    #[test]
+    fn an_answer_holding_only_the_ask_said_back_and_its_bookkeeping_lists_nothing() {
+        let call = "https://lib.example/services/search/page?user_query=qzxv&hits_per_page=50&client_url=https%3A%2F%2Flib.example%2Fsearch%3Fquery%3Dqzxv";
+        let envelope = json!({ "request": { "client_request_parameters": { "client_url": "https://lib.example/search?query=qzxv", "user_query": "qzxv" } },
+            "caching": { "search": { "name": "PX-1x7o:XX-T:sr-Q:9ad9ba12+CS:some", "acceptable_names": ["PX-1x7o:XX-T:std-Q:9ad9ba12+CS:some"], "statsd_bucket": "search.cache.metadata.search_results", "utilization": { "hit": true, "miss": false } } } });
+        let e = ex("GET", call, 200, &envelope.to_string());
+        let walked = Walked::of(&e, None);
+        let asked = ["qzxv"];
+        assert!(!lists_nothing(&envelope, &asked), "alone, the cache's names are something said");
+        assert!(lists_nothing_walked(&envelope, &asked, None, Some(&walked)), "the ask said back and the site's bookkeeping list nothing");
+        let mut found = envelope.clone();
+        found["response"] = json!({ "hits": { "hits": [{ "title": "Qzxv and the sea", "identifier": "qzxv-1" }] } });
+        assert!(!lists_nothing_walked(&found, &asked, None, Some(&walked)), "a list of records");
+        let named = json!({ "query": "lamp", "suggestions": ["lamp-shade", "lamp-oil"] });
+        assert!(!lists_nothing_walked(&named, &["lamp"], None, Some(&Walked::of(&ex("GET", "https://shop.example/suggest?query=lamp", 200, &named.to_string()), None))), "names that name the value");
+        let notice = json!({ "user_query": "qzxv", "notices": ["the search is down for a moment"] });
+        assert!(!lists_nothing_walked(&notice, &asked, None, Some(&walked)), "words of the site's own");
+        let record = json!({ "user_query": "qzxv", "status": "SHIPPED" });
+        assert!(!lists_nothing_walked(&record, &asked, None, Some(&walked)), "no list: nothing said of one to fill");
+        // As the site sends it: its account of the request beside the empty records place, with the request's own
+        // user agent said back with a mark, and notes in brackets where values would be.
+        let agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
+        let mut sent = ex("GET", call, 200, "");
+        sent.request_headers = vec![("User-Agent".into(), agent.into())];
+        let mut whole = envelope.clone();
+        whole["session_context"] = json!({ "username": "(guest user)", "client_characterization": { "client_useragent": format!("{agent}:sua"), "client_ip": "203.0.113.7:sra" } });
+        whole["response"] = json!({ "header": { "succeeded": true, "query_time": 328, "forensics": { "routing": { "index_addressed": "(cannot determine without hits)" } } }, "body": { "hits": { "total": 0, "returned": 0, "hits": [] } }, "hit_schema": [] });
+        sent.response_body = Some(whole.to_string());
+        assert!(lists_nothing_walked(&whole, &asked, None, Some(&Walked::of(&sent, None))), "the request said back with a mark, and notes in brackets, are no answer");
+        let mut titled = whole.clone();
+        titled["response"]["body"]["note"] = json!("Try a shorter word, or browse our collections");
+        assert!(!lists_nothing_walked(&titled, &asked, None, Some(&Walked::of(&sent, None))), "words of the site's own beside the empty place");
+        let unasked = json!({ "names": ["PX-1x7o"], "bucket": "search.cache" });
+        assert!(!lists_nothing_walked(&unasked, &asked, None, Some(&walked)), "a call that says nothing of the ask answers something else");
+    }
+
+    /// An answer that is one record, an object and no list of records, is an answer: an invite asked by its code says
+    /// the code back and holds its inviter, its server, its channel, each with an id, a name and counts of its own,
+    /// beside empty lists of the server's traits. Read as an empty answer's bookkeeping it was said `answered_empty`
+    /// (a live invite, read as nothing). The empty answer's bookkeeping stays nothing: a cache's name beside its bucket,
+    /// a query's time beside its flags, one or two values of their own to an object.
+    #[test]
+    fn an_answer_that_is_one_record_is_an_answer() {
+        let url = "https://chat.example/api/invites/Qx7Lm2Pa?with_counts=true";
+        let invite = json!({ "type": 0, "code": "Qx7Lm2Pa", "expires_at": null,
+            "inviter": { "id": "281937465019283746", "username": "harbour", "avatar": "9f8e7d6c5b4a39281706f5e4d3c2b1a0", "public_flags": 0 },
+            "guild": { "id": "1029384756102938475", "name": "Kilns", "icon": "0a1b2c3d4e5f60718293a4b5c6d7e8f9", "features": ["GUILD_ONBOARDING_EVER_ENABLED"], "verification_level": 1, "nsfw": false },
+            "channel": { "id": "1029384756102938476", "type": 0, "name": "welcome" },
+            "profile": { "id": "1029384756102938475", "name": "Kilns", "member_count": 4211, "online_count": 389, "traits": [], "features": [] },
+            "approximate_member_count": 4211, "approximate_presence_count": 389 });
+        let e = ex("GET", url, 200, &invite.to_string());
+        assert!(!lists_nothing_walked(&invite, &["Qx7Lm2Pa"], None, Some(&Walked::of(&e, None))), "one record, with values of its own");
+        // Its fields all sent back, or placeholders, or zero: no record of its own.
+        let bare = json!({ "code": "Qx7Lm2Pa", "guild": { "id": "Qx7Lm2Pa", "name": "(unknown)", "count": 0 }, "traits": [] });
+        assert!(lists_nothing_walked(&bare, &["Qx7Lm2Pa"], None, Some(&Walked::of(&ex("GET", url, 200, &bare.to_string()), None))), "nothing of its own");
+        // A search's empty envelope, as the live one is built: its account of the request holds many values of its own
+        // to an object (a session, the client characterized, the parameters as finalized), each object saying back
+        // what the request sent, in it or below it, or a placeholder. That is the request's account, never a record.
+        let call = "https://lib.example/services/search/page?user_query=qzxv&hits_per_page=100&page=1&uid=R:8f2a01c4be93d77e0a51-S:1c9e44b0a7d2f3e58b16-P:1-K:h-T:1794700000000";
+        let agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
+        let uid = "R:8f2a01c4be93d77e0a51-S:1c9e44b0a7d2f3e58b16-P:1-K:h-T:1794700000000";
+        let envelope = json!({ "uid": uid, "version": "beta", "elapsed_secs": 0.48,
+            "session_context": { "session_key": "anon1", "created": "2026-11-16T00:00:00Z", "username": "(guest user)", "authentication_method": "cookie",
+                "client_characterization": { "characterized_by": "via_forwarded_for_header_chain", "client_ip": "203.0.113.7:sra", "client_useragent": format!("{agent}:sua"), "client_id": "203.0.113.7:sra:cid" } },
+            "request": { "client_request_parameters": { "client": "lib_search_client_pilot_web", "user_query": "qzxv", "hits_per_page": 100, "page": 1, "uid": uid },
+                "backend_requests": { "search": { "finalized_parameters": { "client": "lib_search_client_pilot_web", "user_query": "(redacted)", "hits_per_page": 100, "page": 1, "uid": uid, "page_type": "search_results", "aggregations_size": 10, "service_backend": "fts_main", "scope": "metadata", "service": "search__fulltext__main_backend" } } } },
+            "response": { "header": { "succeeded": true, "query_time": 328, "forensics": { "routing": { "backend": "fts-main-clusterserving-metadata", "backend_server": "fts-main-node-7-14", "index_addressed": "(cannot determine without hits)" } } },
+                "body": { "hits": { "total": 0, "returned": 0, "hits": [] } }, "hit_schema": [] } });
+        let mut sent = ex("GET", call, 200, &envelope.to_string());
+        sent.request_headers = vec![("User-Agent".into(), agent.into())];
+        assert!(lists_nothing_walked(&envelope, &["qzxv"], None, Some(&Walked::of(&sent, None))), "the request's account lists nothing");
+    }
+
+    /// The walk that exposed it, as a first learn: a search page rendered on the server for a value it has nothing for
+    /// says so under its headings, and links only from its frame: a heading's word (`Filter by category`), its
+    /// sponsors after the main part, its footer. Read alone, those links were the answer's records. Judged by how the
+    /// page is built, it lists nothing; the same page with results, even one, or with lines naming the value, or with
+    /// picks of its own, lists something.
+    #[test]
+    fn a_page_that_says_only_the_ask_back_under_its_headings_lists_nothing() {
+        let page = |q: &str, found: &str| {
+            format!(
+                "<!doctype html><html><head><title>Search</title></head><body><a href=\"#content\">Skip to main content</a><header><nav><a href=\"/\">Home</a></nav></header>\
+                 <main id=\"content\"><div class=\"panel\"><h2>Filter by <a href=\"/categories/\">category</a></h2><form><ul><li><input type=\"checkbox\" id=\"c1\"><label for=\"c1\">Lamps</label></li><li><input type=\"checkbox\" id=\"c2\"><label for=\"c2\">Rugs</label></li></ul><button>Apply</button></form></div>\
+                 <div><h2>Search results</h2><form action=\"/search/\"><p><strong>{n}</strong> items for \"{q}\"</p><label for=\"o\">Order by</label><select id=\"o\"><option>Relevance</option></select></form>{found}</div></main>\
+                 <footer><a href=\"/help/\">Help</a></footer><div class=\"sponsors\"><a href=\"https://sponsor-one.example/\"><span>Sponsor One</span><span>Gold sponsor</span></a><a href=\"https://sponsor-two.example/\"><span>Sponsor Two</span></a></div><a href=\"/sitemap/\">Site map</a></body></html>",
+                n = if found.is_empty() { 0 } else { 4 }
+            )
+        };
+        let read = |body: &str, q: &str| {
+            let url = format!("https://shop.example/search/?q={q}");
+            let e = Exchange { response_mime: "text/html".into(), ..ex("GET", &url, 200, body) };
+            let data = crate::page::read(body, &e.url);
+            let nothing = lists_nothing_walked(&data, &[q], None, Some(&Walked::of(&e, None)));
+            (lists_nothing(&data, &[q]), nothing)
+        };
+        let none = page("qzxv", "<div class=\"callout\"><p>We found nothing for 'qzxv'</p></div>");
+        assert_eq!(read(&none, "qzxv"), (false, true), "alone its frame's links were records; built as it is, it lists nothing");
+        let card = |name: &str| format!("<a class=\"card\" href=\"/item/{name}/\"><h3><span>{name}</span><span>Nov 2026</span></h3><p>A {name} for the reading corner.</p></a>");
+        let four: String = ["brass-lamp", "desk-lamp", "floor-lamp", "lamp-shade"].iter().map(|n| card(n)).collect();
+        assert!(!read(&page("lamp", &four), "lamp").1, "results");
+        assert!(!read(&page("lamp", &card("brass-lamp")), "lamp").1, "one result is a result");
+        let lines = "<ul><li>lamp oil, 1 l</li><li>lamp wick, cotton</li><li>lamp glass, clear</li></ul>";
+        assert!(!read(&page("lamp", lines), "lamp").1, "lines that name the value, at three places");
+        let picks = "<div class=\"callout\"><p>We found nothing for 'qzxv'</p></div><ul><li><a href=\"/item/rug/\">A wool rug</a></li></ul>";
+        assert!(!read(&page("qzxv", picks), "qzxv").1, "picks of its own are things it lists");
+        assert!(!read(&none, "").1, "a page asked no value says nothing back");
     }
 
     fn ex(method: &str, url: &str, status: u16, body: &str) -> Exchange {
@@ -630,5 +1058,24 @@ mod tests {
         let mut moved = ex("GET", "https://shop.example/new-home", 200, "<html><body><h1>Lamps</h1></body></html>");
         moved.response_mime = "text/html".into();
         assert_eq!(replayed_not_an_answer(&step("GET", 200), &asked, &moved), None, "a page that moved is still the page");
+    }
+
+    /// A feed served as one line of XML reads as its items, each by its children's texts: RSS's items, Atom's entries
+    /// (a link written as an attribute read by its href), and any list of repeated elements with children. A text
+    /// with no repeated element of its own reads as no records.
+    #[test]
+    fn a_feed_is_read_by_its_items() {
+        let rss = r#"<?xml version="1.0"?><rss><channel><title>zig - News</title><item><title>Zig 0.14 released</title><link>https://a.example/1</link><pubDate>Mon</pubDate></item><item><title>Why we chose Zig</title><link>https://b.example/2</link></item><item><title><![CDATA[Zig &amp; C]]></title></item></channel></rss>"#;
+        let r = markup_records(rss).expect("records");
+        let titles: Vec<&str> = r["records"].as_array().unwrap().iter().filter_map(|x| x["title"].as_str()).collect();
+        assert_eq!(titles, ["Zig 0.14 released", "Why we chose Zig", "Zig & C"]);
+        assert_eq!(r["records"][0]["link"], "https://a.example/1");
+        let atom = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>t</title>\n<entry><title>One rust post</title><link href=\"https://c.example/1\"/><author><name>A</name></author></entry>\n<entry><title>Two rust posts</title><link href=\"https://c.example/2\"/><author><name>B</name></author></entry></feed>";
+        let a = markup_records(atom).expect("records");
+        assert_eq!(a["records"].as_array().unwrap().len(), 2);
+        assert_eq!((a["records"][1]["title"].as_str(), a["records"][1]["link"].as_str()), (Some("Two rust posts"), Some("https://c.example/2")));
+        let list = "<results><row><name>lamp</name></row><row><name>jar</name></row></results>";
+        assert_eq!(markup_records(list).unwrap()["records"][1]["name"], "jar");
+        assert!(markup_records(r#"<?xml version="1.0"?><rss><channel><title>nothing - News</title></channel></rss>"#).is_none());
     }
 }

@@ -129,7 +129,7 @@ fn sort_of(gate: bool, mime: &str, status: u16, reports: bool) -> &'static str {
         "gate"
     } else if reports || status == 204 {
         "noise"
-    } else if mime.contains("json") {
+    } else if mime.contains("json") || unbrowse_learn::route::wire::named(mime).is_some() {
         "data"
     } else if mime.contains("html") {
         "page"
@@ -383,7 +383,20 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
     let probes = unbrowse_learn::walk::probes_from_walk(&capture_dir, &session);
-    let recording = unbrowse_learn::recording::Recording::read(&capture_dir, &session);
+    let mut recording = unbrowse_learn::recording::Recording::read(&capture_dir, &session);
+    // The recording keeps what the page stored as the walk ended, for the page's own origin, where its capture did not:
+    // a value a call sends that the page held there is learned as the storage's (`lab::compile::storage_when_called`).
+    if let (Some(rec), Ok(page)) = (recording.as_mut(), url::Url::parse(url)) {
+        let origin = page.origin().ascii_serialization();
+        if (!stored.local.is_empty() || !stored.session.is_empty()) && rec.storage_at("end", &origin).is_none() {
+            rec.storage.push(unbrowse_learn::recording::StorageSnapshot {
+                at: "end".into(),
+                origin,
+                local: stored.local.clone().into_iter().collect(),
+                session: stored.session.clone().into_iter().collect(),
+            });
+        }
+    }
     let site = walked_site(&trace.exchanges, &host);
     let view = view_of(&id, url, &site, &trace, jar.cookies.len());
     store::log_activity(&Activity {
@@ -673,6 +686,68 @@ fn reports_an_event(e: &Exchange, site: &str) -> bool {
 /// A call that gates access (a puzzle, an interstitial) or that reports the page rather than answering it (an
 /// analytics beacon, a consent check) is not the page's data however much it answers with: the first is what the
 /// site asked the browser to solve, the second is about the page and not for the reader.
+/// The reading of the walk's ciphered or obfuscated replies: for each call of the walk's own site whose reply no
+/// standard reader reads (`own_json` is None) and whose sender the recording names (a script of the page read it),
+/// the raw reply body mapped to the JSON the page's own code unpacks it into (`slice::assemble_decoder`,
+/// `generated::decode`). A property of the walk: the call's own sender, run over the call's own reply. Empty when the
+/// walk kept no recording, no runtime is on the machine, or no reply needs it — a walk with none pays nothing beyond
+/// one `own_json` a call. The decoder is kept on the route only where two walks bear it out (`lab::Lab::decoder`);
+/// this reading is what lets recognition see the ciphered call as an answer at all, on one walk.
+fn decoded_overlay_of(trace: &Trace, recording: Option<&unbrowse_learn::recording::Recording>, site: &str) -> Vec<String> {
+    let mut programs: Vec<String> = Vec::new();
+    let Some(rec) = recording.filter(|_| unbrowse_learn::sandbox::available()) else { return programs };
+    let mut seen_scripts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for e in &trace.exchanges {
+        let Some(body) = e.response_body.as_deref().filter(|b| !b.trim().is_empty()) else { continue };
+        if !unbrowse_learn::identity::on_site(e.url.host_str().unwrap_or_default(), site) {
+            continue;
+        }
+        // Only a reply no standard reader reads, that a page script sent (and so read): a page or a plain JSON answer
+        // is read as it stands, and a reply nothing in the page fetched is not the page's to decode.
+        if unbrowse_learn::trace::reads_by_a_standard_reader(body) || unbrowse_learn::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), body) {
+            continue;
+        }
+        let Some((script, _)) = rec.sent_by_value(&e.method, e.url.as_str()) else { continue };
+        if !seen_scripts.insert(script.url.clone()) {
+            continue;
+        }
+        // The one script that sent (and so read) the call is run, not the page's whole bundle (a browser-internal
+        // script among the rest would throw and take the decoder with it): its own code holds the decoder.
+        let Some(body_js) = script.sha256.as_deref().and_then(|sha| rec.body(sha)) else { continue };
+        if let Some(prog) = unbrowse_learn::slice::assemble_decoder(&[(script.url.as_str(), &String::from_utf8_lossy(body_js))]) {
+            programs.push(prog);
+        }
+    }
+    programs
+}
+
+/// Whether the walk holds a reply only the page's own code reads, left unread because this machine runs no page code
+/// (`sandbox::unheld`): a call of the walk's own site whose reply no standard reader reads, not a page, that a script of
+/// the page sent and so read (the same calls `decoded_overlay_of` decodes where a runtime can be held). Why such a
+/// learn found no answer is the runtime, not the page needing hands.
+fn left_to_page_code(trace: &Trace, recording: Option<&unbrowse_learn::recording::Recording>, site: &str) -> Option<unbrowse_learn::sandbox::Unheld> {
+    left_to_page_code_for(trace, recording, site, unbrowse_learn::sandbox::unheld())
+}
+
+/// [`left_to_page_code`], with why this machine runs no page code given (`unheld`: None where it runs it).
+fn left_to_page_code_for(trace: &Trace, recording: Option<&unbrowse_learn::recording::Recording>, site: &str, unheld: Option<unbrowse_learn::sandbox::Unheld>) -> Option<unbrowse_learn::sandbox::Unheld> {
+    let why = unheld?;
+    let rec = recording?;
+    trace
+        .exchanges
+        .iter()
+        .any(|e| {
+            e.response_body.as_deref().is_some_and(|body| {
+                !body.trim().is_empty()
+                    && unbrowse_learn::identity::on_site(e.url.host_str().unwrap_or_default(), site)
+                    && !unbrowse_learn::trace::reads_by_a_standard_reader(body)
+                    && !unbrowse_learn::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), body)
+                    && rec.sent_by_value(&e.method, e.url.as_str()).is_some()
+            })
+        })
+        .then_some(why)
+}
+
 fn is_candidate(e: &Exchange, site: &str) -> bool {
     let host = e.url.host_str().unwrap_or_default();
     // A refusal, a redirect, nothing, or an error said in the site's words answers nothing (`answer::not_an_answer`).
@@ -1098,6 +1173,66 @@ fn history_of(walks: &HashMap<String, Walk>, id: &str, url: &str) -> Vec<(Trace,
     found.into_iter().map(|w| (w.trace.clone(), w.probes.clone())).collect()
 }
 
+/// Carries the site's own decoder for a reply no standard reader reads onto `route`, so a call reads the answer as the
+/// page did: the answer step's reply is the site's to decode when it is not JSON, a page, a stream or base64-of-JSON
+/// and the script that sent the call (which read the reply) turns it into JSON that says the walked word back. The
+/// decoder is cut from that one script (`slice::assemble_decoder`) and set on the route's body (`Answer::decode`,
+/// built from the graph where the route had none), with the script's SHA on the answer step's test. Does nothing
+/// when the walk kept no recording, no runtime is on the machine, or the reply reads as it stands — most routes.
+fn attach_a_decoder(route: &mut Route, trace: &Trace, recording: Option<&unbrowse_learn::recording::Recording>) {
+    let Some(rec) = recording.filter(|_| unbrowse_learn::sandbox::available()) else { return };
+    let Some(answer_step) = route.graph.steps.last() else { return };
+    // The answer step's exchange in this trace, by its call (the graph's own `exchange` indexes the lean trace the
+    // route was built from, not the walk's full trace): the last matching call the walk made, with a reply.
+    let want = url::Url::parse(answer_step.url.split('?').next().unwrap_or_default()).ok();
+    let Some(e) = trace.exchanges.iter().rev().find(|e| {
+        e.method.eq_ignore_ascii_case(&answer_step.method)
+            && want.as_ref().is_some_and(|w| e.url.host_str() == w.host_str() && e.url.path() == w.path())
+            && e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty())
+    }) else { return };
+    let Some(body) = e.response_body.as_deref().filter(|b| !b.trim().is_empty()) else { return };
+    // Read as it stands by some standard reader, or a page: not the site's to decode.
+    if unbrowse_learn::trace::reads_by_a_standard_reader(body) || unbrowse_learn::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), body) {
+        return;
+    }
+    let Some((script, _)) = rec.sent_by_value(&e.method, e.url.as_str()) else { return };
+    let Some(body_js) = script.sha256.as_deref().and_then(|sha| rec.body(sha)) else { return };
+    let Some(program) = unbrowse_learn::slice::assemble_decoder(&[(script.url.as_str(), &String::from_utf8_lossy(body_js))]) else { return };
+    let Some(out) = unbrowse_learn::generated::decode(&program, body, &unbrowse_learn::generated::Environment::default()) else { return };
+    // It must read as JSON, and say the walked word back (what the page showed): a decoder that answers nonsense or a
+    // constant is no reading of this reply.
+    let Ok(decoded) = serde_json::from_str::<serde_json::Value>(&out) else { return };
+    let walked: Vec<String> = route.inputs.iter().filter_map(|i| i.default.clone()).filter(|d| d.chars().count() >= 3).collect();
+    let low = out.to_lowercase();
+    if walked.is_empty() || !walked.iter().all(|w| low.contains(&w.to_lowercase())) {
+        return;
+    }
+    let _ = decoded;
+    let evidence = unbrowse_learn::generated::Evidence {
+        header: String::new(),
+        sightings: 1,
+        producer: None,
+        proposed_by: "the reply's own script".into(),
+        evidence_hash: String::new(),
+        exact: true,
+        scripts: Vec::new(),
+    };
+    let decode = unbrowse_learn::route::Decode { source: program, evidence: serde_json::to_value(evidence).ok() };
+    let mut body = route.body.take().unwrap_or_else(|| unbrowse_learn::body::from_graph(&route.graph, &route.site));
+    // The decoder is a reason the body runs (a graph has none): `to_graph` refuses it, so the classifier graph stands
+    // beside the body and the body runs (`client::with_body`).
+    body.answer.decode = Some(decode);
+    if let Some(sha) = script.sha256.clone() {
+        if let Some(test) = body.tests.iter_mut().find(|t| t.step == body.answer.step) {
+            if !test.over_scripts.contains(&sha) {
+                test.over_scripts.push(sha);
+            }
+        }
+    }
+    route.body = Some(body);
+    eprintln!("   [route] the answer is one only the site's own code reads: a decoder cut from {} is carried on the route", script.url);
+}
+
 fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)], who: &str, live: bool) -> Result<Route, String> {
     let guard = walks.0.locked();
     let w = guard.get(walk).ok_or("that walk has expired; walk the page again")?;
@@ -1107,7 +1242,13 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     let history = history_of(&guard, walk, &w.url);
     // A learn by example reads the sender script's constants from this walk's recording (`the_sender_script`): set
     // for the route build, cleared after, so no other build reads a walk's recording that is not its own.
-    let mut route = with_the_recording(w.recording.clone(), || route_of(&trace, index, what, &w.url, true, &w.probes, &history, w.addresses.as_deref()))?;
+    let stored = stored_of_others(&guard, walk, &w.url);
+    let mut route = with_the_recording(w.recording.clone(), || with_the_others_stored(stored, || route_of(&trace, index, what, &w.url, true, &w.probes, &history, w.addresses.as_deref())))?;
+    // The answer is one only the site's own code reads (a ciphered or obfuscated reply): the decoder the page uses is
+    // cut from the script that read it and carried on the route, so the call reads the answer as the page did. Built
+    // from the one walk here (the site is the judge at call time); a second walk, where the learn gets one, holds it
+    // to every reply (`lab::Lab::decoder`).
+    attach_a_decoder(&mut route, &trace, w.recording.as_ref());
     // The values a caller named for the walk through the API: a shared route carries none of them as a default, but they
     // are the caller's own word, not what the owner's browsing gave a page, so `session_gave` stays false.
     route.given = extra.iter().map(|(name, _)| name.trim().to_string()).filter(|n| !n.is_empty()).collect();
@@ -1197,7 +1338,10 @@ fn mint_if_the_site_answers(route: Route, walked: &Trace) -> Route {
             Err(_) => false,
         }
     };
-    mint_trial_as_walked(route, walked, &mut answers, &mut as_walked)
+    let before = route.graph.clone();
+    let tried = mint_trial_as_walked(route, walked, &mut answers, &mut as_walked);
+    own_asks::say_left_out(&before, &tried.graph);
+    tried
 }
 
 /// Whether a list the walk's answer filled is empty in this one, or gone to null: the same question, asked again,
@@ -1419,9 +1563,28 @@ fn mint_trial_as_walked(
             }
         }
     }
+    // With the switch on, a call runs the graph with the stored body laid over it (`body::overlay`). Where the body
+    // makes plainly each value the graph leaves to the page (the caller's date in the site's format, which no class of
+    // a graph says), the call is plain by the body: it is not handed to the browser, and the site's four tests put to
+    // the body (`checked`) are its trial.
+    if learns_by_example() && !produced.is_empty() {
+        if let Some(body) = route.body.as_ref() {
+            let laid = unbrowse_learn::body::overlay(&route.graph, Some(body));
+            let plain = laid.body.steps.iter().all(|s| !s.page && s.holes.iter().all(|h| h.ways.first().is_some_and(|w| w.rung < 3)));
+            if plain && !laid.laid.is_empty() {
+                eprintln!("   [route] the body learned by example makes the {} value(s) the graph leaves to the page: the call is plain by the body", produced.len());
+                route.browser_assisted = false;
+                return route;
+            }
+        }
+    }
     // An optional input the walk never set (a filter, the next page) is simply not sent: only a value the caller
     // must give, and the walk has none of, leaves no call to try.
     if route.inputs.iter().any(|i| i.default.is_none() && !i.optional) {
+        return route;
+    }
+    // Held, the route is the chain the walk made: nothing is tried shorter or plainer, and the site is asked nothing.
+    if own_asks::held_at(own_asks::Ask::Shrink, "learn::mint_trial_as_walked") {
         return route;
     }
     // The trial asks what the walk did not: a value the request sends moves, so a header bound to the body is wrong.
@@ -1697,6 +1860,10 @@ fn spaced_with(mut route: Route, walked: &str, answers: &mut impl FnMut(&unbrows
     if route.write || route.socket.is_some() || route.graph.steps.iter().any(|s| s.is_page_signed()) {
         return route;
     }
+    // Held, the route is left as learned, as it is when the site answers no writing.
+    if own_asks::held_at(own_asks::Ask::Nonsense, "learn::spaced_with") {
+        return route;
+    }
     let Some(step) = route.graph.steps.len().checked_sub(1) else { return route };
     // The route as it was learned: what comes back unless the site answers another writing.
     let learned = route.clone();
@@ -1790,6 +1957,10 @@ fn held_where_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::G
     if route.write || route.socket.is_some() || route.graph.steps.iter().any(|s| s.is_page_signed()) {
         return route;
     }
+    // Held, nothing is proposed: the route is as it would be had the site not answered.
+    if own_asks::held_at(own_asks::Ask::Nonsense, "learn::held_where_with") {
+        return route;
+    }
     let Some(step) = route.graph.steps.len().checked_sub(1) else { return route };
     let words: Vec<(String, String)> = route
         .inputs
@@ -1859,7 +2030,18 @@ fn spares(route: &Route, asks: u64) -> bool {
 /// say which is the count. Learn time only.
 /// With a second word the page was walked for, where there is one: where the walk's own word lists too little to
 /// have a next page, the question is asked with that one (`asked_where_it_lists`).
-pub(crate) fn read_on_by_trial_for(mut route: Route, other_word: Option<&str>, second_look_to_come: bool) -> Route {
+pub(crate) fn read_on_by_trial_for(route: Route, other_word: Option<&str>, second_look_to_come: bool) -> Route {
+    let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+        let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
+        client.call_with_ledger(i).0.ok()
+    };
+    read_on_by_trial_with(route, other_word, second_look_to_come, &mut answers)
+}
+
+/// `read_on_by_trial_for`, the site's answers given by `answers`. Held (`UNBROWSE_NO_PAGING`), the site is asked
+/// nothing and the route reads on only as its walk or the page's own next link said when it was built
+/// (`offered_by`, `next_page_linked`).
+fn read_on_by_trial_with(mut route: Route, other_word: Option<&str>, second_look_to_come: bool, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Route {
     // Whether it reads on is a question the route can do without, on a site that has said it has few asks left. And
     // it gives way to the second look where that is still to come: two walks settle what the route's values are,
     // which every call depends on, and the second look asks about paging again once it has.
@@ -1868,23 +2050,19 @@ pub(crate) fn read_on_by_trial_for(mut route: Route, other_word: Option<&str>, s
         eprintln!("   [route] not asked whether it reads on: the site says it has few asks left");
         return route;
     }
+    // A route the trial never asks about (`read_on_with`) is not counted as held.
+    if !(route.write || route.socket.is_some() || route.graph.steps.iter().any(|s| s.is_page_signed())) && own_asks::held_at(own_asks::Ask::Paging, "learn::read_on_by_trial_for") {
+        return route;
+    }
     // The word is lent to the question only: what the site was heard to say back stays as it was found.
     let heard = route.heard.said_back.clone();
     if heard.is_none() {
         route.heard.said_back = other_word.map(String::from);
-        let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
-            let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
-            client.call_with_ledger(i).0.ok()
-        };
-        let mut read = read_on_with(route, &mut answers);
+        let mut read = read_on_with(route, answers);
         read.heard.said_back = heard;
         return read;
     }
-    let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
-        let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
-        client.call_with_ledger(i).0.ok()
-    };
-    read_on_with(route, &mut answers)
+    read_on_with(route, answers)
 }
 
 /// The lengths of the lists an answer holds, longest first.
@@ -2160,6 +2338,9 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
     if probed.is_empty() {
         return Hears::Unasked("none of its inputs is a word the page was asked");
     }
+    if own_asks::held_at(own_asks::Ask::Nonsense, "learn::hears_with") {
+        return Hears::Unasked("the node asks no made-up value (UNBROWSE_NO_NONSENSE)");
+    }
     let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
     let Some(first) = answers(&route.graph, &walked) else { return Hears::Unasked("it did not answer as the walk asked it") };
     let walked_words: Vec<&str> = probed.iter().filter_map(|i| i.default.as_deref()).collect();
@@ -2215,6 +2396,10 @@ fn the_calls_address_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_l
     use unbrowse_learn::graph::Class;
     use unbrowse_learn::Loc;
     if route.write || route.socket.is_some() || route.graph.steps.iter().any(|s| s.is_page_signed()) {
+        return route;
+    }
+    // Held, nothing is concluded: every piece stays the caller's, as when both fail or both answer.
+    if own_asks::held_at(own_asks::Ask::Nonsense, "learn::the_calls_address_with") {
         return route;
     }
     let Some(target) = route.graph.steps.last() else { return route };
@@ -2283,6 +2468,41 @@ fn words_of(asked: &[String]) -> Vec<String> {
 /// puts another word in place of.
 fn words_asked<'r>(route: &'r Route, asked: &[String]) -> Vec<&'r store::RouteInput> {
     route.inputs.iter().filter(|i| !i.secret && !i.file).filter(|i| i.default.as_deref().is_some_and(|d| a_word(d) && asked.iter().any(|a| a.eq_ignore_ascii_case(d)))).collect()
+}
+
+/// Whether an answer holds a list of named records near its top: two or more objects, each with a word among its
+/// values (a name, a symbol), not just figures. A search that found nothing (an empty list, a frame of counts) holds
+/// none, however often it says the ask back. The one reader of "it holds records" for an answer a reply hands back
+/// (`api::pages`) and for a confirming browse (`confirm::compared`).
+pub(crate) fn holds_records(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    fn named(x: &Value) -> bool {
+        x.as_object().is_some_and(|o| o.values().any(|v| v.as_str().is_some_and(|s| s.chars().any(char::is_alphabetic))))
+    }
+    fn at(v: &Value, depth: usize) -> bool {
+        match v {
+            Value::Array(a) => a.iter().filter(|x| named(x)).count() >= 2 || (depth < 4 && a.iter().any(|x| at(x, depth + 1))),
+            Value::Object(o) => depth < 4 && o.values().any(|x| at(x, depth + 1)),
+            _ => false,
+        }
+    }
+    at(v, 0)
+}
+
+/// Whether `walk` and `other`, another walk of the page, part on records where the page answered its ask: a call of
+/// `walk` that is the call a pair of them would settle on (`at`), or one that sends a value `walk` was asked, answered
+/// as data with records (`holds_records`) on one walk and with none on the other, the same call there
+/// (`graph::the_same_call_there`). A walk whose ask found nothing is no sighting of the answer: paired with one that
+/// found records, the build settles on whatever answers alike when there is nothing to find (a frame of counts), or
+/// takes the empty answer as the call's. A reply that is no data (a page, a script) is not judged here.
+fn parts_on_records(walk: &Trace, at: Option<usize>, other: &Trace) -> bool {
+    let asked: Vec<String> = walk.inputs.iter().filter(|i| !i.secret && i.value.trim().chars().count() >= 2).map(|i| i.value.to_lowercase()).collect();
+    let sends = |e: &Exchange| unbrowse_learn::slots::slots(e).iter().any(|s| asked.iter().any(|v| s.value.to_lowercase().contains(v.as_str())));
+    let holds = |e: &Exchange| if (200..300).contains(&e.status) { e.own_json().map(|v| holds_records(&v)) } else { None };
+    (0..walk.exchanges.len())
+        .filter(|&i| Some(i) == at || (!walk.exchanges[i].is_asset() && sends(&walk.exchanges[i])))
+        .filter_map(|i| Some((i, holds(&walk.exchanges[i])?)))
+        .any(|(i, here)| unbrowse_learn::graph::the_same_call_there(walk, i, other, &[], None).and_then(|j| holds(&other.exchanges[j])).is_some_and(|there| there != here))
 }
 
 /// An answer with fewer lines than this says too little to tell two answers apart.
@@ -2376,11 +2596,38 @@ fn environment_of(graph: &unbrowse_learn::graph::Graph, walk: &Trace, root: &str
 }
 
 /// Whether a learn writes its route by example where it has two walks of the page (`docs/REBUILD.md`), and a call of a
-/// route that keeps the body it was learned as runs that body (`run`): off unless `UNBROWSE_LEARN_BY_EXAMPLE` is set,
-/// read once.
+/// route that keeps the body it was learned as runs that body (`run`): the default since the A/B of 15 November (the
+/// matrix 25 of 25 by example, 16 of 25 by the classifier); `UNBROWSE_LEARN_BY_EXAMPLE=0` learns by the classifier
+/// alone, kept for one release. Read once.
 pub(crate) fn learns_by_example() -> bool {
+    #[cfg(test)]
+    if BY_THE_CLASSIFIER.with(std::cell::Cell::get) {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("UNBROWSE_LEARN_BY_EXAMPLE").is_some())
+    *ON.get_or_init(|| std::env::var("UNBROWSE_LEARN_BY_EXAMPLE").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static BY_THE_CLASSIFIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Holds this thread to the classifier's learn (`UNBROWSE_LEARN_BY_EXAMPLE=0`) while it lives: a test of what the
+/// classifier keeps takes it on its first line.
+#[cfg(test)]
+pub(crate) struct ByTheClassifier(bool);
+
+#[cfg(test)]
+impl Drop for ByTheClassifier {
+    fn drop(&mut self) {
+        BY_THE_CLASSIFIER.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn by_the_classifier() -> ByTheClassifier {
+    ByTheClassifier(BY_THE_CLASSIFIER.with(|c| c.replace(true)))
 }
 
 /// Candidate `index` of a trace, as a route rooted at `root`: the dependency graph from the page to that call, with
@@ -2396,6 +2643,35 @@ thread_local! {
     /// The recording of the walk the route being built is of, set by `keep_as` around the build: `body_by_example`
     /// reads the sender script's constants from it. None for every other build.
     static THE_RECORDING: std::cell::RefCell<Option<unbrowse_learn::recording::Recording>> = const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// What each other walk of the page kept in its storage, by the walk it is of (`walked_as`), set by `keep_as`
+    /// around the build beside `THE_RECORDING`: a function of the sending script that reads the page's storage is held
+    /// to each walk with its own. Empty for every other build.
+    static THE_OTHERS_STORED: std::cell::RefCell<Vec<(String, unbrowse_learn::sandbox::Storage)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Which walk a trace is, as `THE_OTHERS_STORED` keys it: the page its main frame went to and how many calls it holds.
+fn walked_as(trace: &Trace) -> String {
+    format!("{}#{}", trace.exchanges.iter().find(|e| e.is_main_document()).map(|e| e.url.as_str()).unwrap_or_default(), trace.exchanges.len())
+}
+
+/// What each other walk of the page in memory kept in its storage, by `walked_as`, where its recording held any.
+fn stored_of_others(walks: &HashMap<String, Walk>, id: &str, url: &str) -> Vec<(String, unbrowse_learn::sandbox::Storage)> {
+    walks
+        .iter()
+        .filter(|(k, _)| k.as_str() != id)
+        .filter_map(|(_, w)| Some((walked_as(&w.trace), unbrowse_learn::lab::compile::storage_when_called(w.recording.as_ref()?, url)?)))
+        .collect()
+}
+
+/// `f`, with `stored` the other walks' storage for the build it runs (`THE_OTHERS_STORED`), restored after.
+fn with_the_others_stored<T>(stored: Vec<(String, unbrowse_learn::sandbox::Storage)>, f: impl FnOnce() -> T) -> T {
+    let was = THE_OTHERS_STORED.with(|r| r.replace(stored));
+    let out = f();
+    THE_OTHERS_STORED.with(|r| *r.borrow_mut() = was);
+    out
 }
 
 /// `f`, with `recording` the walk's for the build it runs (`THE_RECORDING`), restored after.
@@ -2472,7 +2748,21 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     // Made this call: the same call by the one reader for that (`graph::the_same_call_there`), never just some call
     // at its address. A walk that met a door made the page's other calls and not this one.
     let here = trace.exchanges.iter().position(|e| e.method == target.method && e.url == target.url && e.request_body == target.request_body);
-    let again = history.iter().map(|(t, _)| t).find(|t| here.and_then(|i| unbrowse_learn::graph::the_same_call_there(trace, i, t, &[], None)).is_some_and(|j| (200..300).contains(&t.exchanges[j].status)));
+    // A walk whose ask found nothing where this one found records, or found records where this one found nothing, is
+    // no sighting of the answer (`parts_on_records`): the next walk is the second sighting, else this walk stands alone.
+    // The signer still reads every walk (`signing::discover`): a header is sent alike whatever the ask found.
+    let sighted: Vec<&Trace> = history
+        .iter()
+        .map(|(t, _)| t)
+        .filter(|t| {
+            let parted = parts_on_records(trace, here, t);
+            if parted {
+                eprintln!("   [route] a walk of the page whose ask found nothing is no sighting of the answer: passed over");
+            }
+            !parted
+        })
+        .collect();
+    let again = sighted.iter().copied().find(|t| here.and_then(|i| unbrowse_learn::graph::the_same_call_there(trace, i, t, &[], None)).is_some_and(|j| (200..300).contains(&t.exchanges[j].status)));
     let sightings: Vec<Trace> = std::iter::once(trace.clone()).chain(again.cloned()).collect();
     if again.is_some() && std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         eprintln!("   [route] built from two walks of the page: the second settles what the first left unexplained");
@@ -2481,13 +2771,16 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     let mut graph = unbrowse_learn::build(&sightings, is_target).map_err(|e| format!("couldn't build the route: {e}"))?;
     // By example: the same two walks, read by the learner by example, write the graph in the classifier's place. Where
     // it writes none, the classifier's stands, and says why. The body it writes is kept beside whichever graph stands.
+    // One walk is enough to write one: what one sighting can say (`compile::body_by_example`), so the first ask, and a
+    // page whose door refused the second walk, are answered from the body too.
     let mut body = None;
-    if again.is_some() && by_example {
-        use unbrowse_learn::lab::compile::{body_by_example, counted, counted_body};
+    if by_example {
+        use unbrowse_learn::lab::compile::{body_by_example_stored, counted, counted_body};
         // Every walk of the page in hand that made the call, not the newest alone.
         let made_it = |t: &&Trace| t.exchanges.iter().any(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status));
-        let others: Vec<&Trace> = history.iter().map(|(t, _)| t).filter(made_it).collect();
-        let learned = THE_RECORDING.with(|rec| body_by_example(trace, root, &others, is_target, rec.borrow().as_ref()));
+        let others: Vec<&Trace> = sighted.iter().copied().filter(made_it).collect();
+        let others_stored: Vec<Option<unbrowse_learn::sandbox::Storage>> = THE_OTHERS_STORED.with(|s| others.iter().map(|t| s.borrow().iter().find(|(k, _)| *k == walked_as(t)).map(|(_, v)| v.clone())).collect());
+        let learned = THE_RECORDING.with(|rec| body_by_example_stored(trace, root, &others, is_target, rec.borrow().as_ref(), &others_stored));
         match learned {
             Ok(learned) => {
                 // Where a graph says the body, the graph is the body, and every later pass edits it. The body is kept
@@ -2511,6 +2804,7 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
                     Ok(said) => {
                         eprintln!("   [route] learned by example: {} (the classifier's reading of the same walks: {})", counted(&said), counted(&graph));
                         graph = said;
+                        the_sites_own_kept(&mut graph, walked, root);
                     }
                     Err(unsaid) => eprintln!("   [route] learned by example: {}, which a graph cannot say ({unsaid}); the classifier's graph is kept beside it", counted_body(&kept)),
                 }
@@ -2721,11 +3015,34 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     Ok(route)
 }
 
+/// A value the learner by example left open for want of a second sighting (`Unconfirmed`) that the site served whole
+/// before any of the walk's page code ran (the walk's first document and what it names that was fetched before then,
+/// [`sources_before_code`]) is the site's own constant: no page code made it, from the fragment or anything else. It is
+/// kept as the classifier keeps it, so the sharing boundary lists a route whose only open values are the site's
+/// (`recipe::compile_with`). A cookie or a header stays as it was: those are the session's, however the site wrote them.
+fn the_sites_own_kept(graph: &mut unbrowse_learn::Graph, walked: &Trace, root: &str) {
+    let Ok(mut bare) = url::Url::parse(root) else { return };
+    bare.set_fragment(None);
+    let (_, served) = sources_before_code(walked, &bare);
+    for f in graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+        if matches!(f.loc, unbrowse_learn::slots::Loc::Cookie(_) | unbrowse_learn::slots::Loc::Header(_)) {
+            continue;
+        }
+        if let unbrowse_learn::Class::Unconfirmed { value } = &f.class {
+            if !value.is_empty() && served.iter().any(|b| unbrowse_learn::trace::carries_whole(b, value)) {
+                f.class = unbrowse_learn::Class::Constant { value: value.clone(), origin: None };
+            }
+        }
+    }
+    graph.provisional = graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, unbrowse_learn::Class::Unconfirmed { .. }));
+}
+
 /// The version of what explains a constant ([`page_made`], [`sources_before_code`]). Bump it whenever that changes: a
 /// `page_made` judged by another version is never read as explained (`recipe::compile_with`). 1 read pairs in the
 /// walked address's own fragment; 2 any fragment of it, from the navigated document and what it names; 3 the walk's
-/// first document only, never one that came with a cookie or a later one.
-pub const PAGE_MADE_RULE: u32 = 3;
+/// first document only, never one that came with a cookie or a later one; 4 every walked value a field sends, one the
+/// learner left open (`Unconfirmed`) as much as a constant.
+pub const PAGE_MADE_RULE: u32 = 4;
 
 /// The texts the route carries that the walk wrote and that no source the page's own code couldn't have shaped explains,
 /// by where each goes (`step N <place>`). Read for every route; it decides listing for one whose walk was at an address
@@ -2767,7 +3084,10 @@ fn page_made(graph: &unbrowse_learn::Graph, trace: &Trace, root: &str) -> Option
             }
         }
         for f in &step.fields {
-            if let unbrowse_learn::Class::Constant { value, .. } = &f.class {
+            // Every value the walk sent that the route sends again, whichever learner made the graph and however it
+            // classed the value: a constant, or one left open for the caller to fill (`Unconfirmed`). A value the page
+            // made from the fragment is the owner's either way, and a route that asks for it isn't shared, even empty.
+            if let unbrowse_learn::Class::Constant { value, .. } | unbrowse_learn::Class::Unconfirmed { value } = &f.class {
                 if !matches!(f.loc, unbrowse_learn::slots::Loc::Cookie(_)) && !browsers_own(&f.loc, value) && !explained(value) {
                     made.push(at(f.loc.to_string()));
                 }
@@ -3290,6 +3610,8 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         query_values.iter().any(|v| !v.is_empty() && said.contains(&v.to_lowercase()))
     };
     let data_asks = view.candidates.iter().any(|c| !c.page && query_values.iter().any(|v| sends_its_own_ask(&trace.exchanges[c.index], v, page.as_deref())));
+    // What the page showed the person (`unbrowse_learn::shown`): the judge of whether an answer holds what was asked.
+    let shown = page_shown(&trace.exchanges, &view.url, &read);
     let mut out = Vec::new();
     for c in &view.candidates {
         let e = &trace.exchanges[c.index];
@@ -3331,7 +3653,10 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
                 score += 3.0;
                 in_path.push(w.clone());
             }
-            if keys.iter().any(|k| k.starts_with(w.as_str())) {
+            // A key named for a goal word is the answer's when the answer says what the page showed: a name alone is
+            // a word match (an address template under `<word>_url`), not data of that kind. Where the page shows too
+            // little to judge by, the name counts as before.
+            if keys.iter().any(|k| k.starts_with(w.as_str())) && (!shown.judges() || shown.says(e)) {
                 score += 2.0;
                 in_keys.push(w.clone());
             }
@@ -3531,6 +3856,10 @@ fn sends_value(e: &Exchange, value: &str) -> bool {
         || e.url.query_pairs().any(|(_, q)| has(&q))
         || has(body)
         || url::form_urlencoded::parse(body.as_bytes()).any(|(k, b)| has(&k) || has(&b))
+        // A binary body's fields, where a codec opens it: its bytes are no text to look in.
+        || unbrowse_learn::slots::wire_texts(e).iter().any(|t| has(t))
+        // An asked date, time or number the call sends in the site's own written form (`14/03/2026` for `2026-03-14`).
+        || unbrowse_learn::lab::forms::sent_in_a_format(e, value)
 }
 
 /// Whether a call sends `value` as an ask of its own, never counting what the page's own address brings with it. A
@@ -3553,7 +3882,14 @@ fn asks_by_value(e: &Exchange, value: &str) -> bool {
     let has = |t: &str| t.to_lowercase().contains(&v);
     let body = e.request_body.as_deref().unwrap_or_default();
     let last = e.url.path_segments().and_then(|mut p| p.rfind(|s| !s.is_empty()).map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().to_lowercase()));
-    last.as_deref() == Some(v.as_str()) || e.url.query_pairs().any(|(_, q)| has(&q)) || has(body) || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| has(&b))
+    last.as_deref() == Some(v.as_str())
+        || e.url.query_pairs().any(|(_, q)| has(&q))
+        || has(body)
+        || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| has(&b))
+        // A binary body's fields, where a codec opens it.
+        || unbrowse_learn::slots::wire_texts(e).iter().any(|t| has(t))
+        // An asked date, time or number the call sends in the site's own written form asks by it all the same.
+        || unbrowse_learn::lab::forms::sent_in_a_format(e, value)
 }
 
 /// Whether a call's answer says `value` back.
@@ -3692,14 +4028,21 @@ fn shows_nothing(e: &Exchange, shown: &unbrowse_learn::shown::Shown, site: &str,
         }
     });
     // A call the page's own script spells (`Shown::asks_for`) is the page filling itself: what it showed as served is
-    // its frame, not the answer.
-    if sends_asked || shown.says(e) || (own && shown.asks_for(e)) {
+    // its frame, not the answer. A page whose own document lists records of the value asked (`Shown::lists`) showed
+    // its answer: a call to another site that sends that value asks that site about the page's subject (its
+    // repository, its ads for it), did not make what the page showed, and answers only by saying it. A page that is a
+    // shell lists none, its records come from elsewhere, and a call that sends its value may be what fills it.
+    let foreign = !own && !crate::sitepolicy::declares(site, &e.url);
+    let answered_by_the_page = foreign && shown.lists(asked);
+    // Where the page showed its answer, a call about its subject says something only beyond naming what was asked.
+    let says = if answered_by_the_page { shown.says_besides(e, asked) } else { shown.says(e) };
+    if (sends_asked && !answered_by_the_page) || says || (own && shown.asks_for(e)) {
         return None;
     }
     if shown.judges() {
         return Some("its answer says none of what the page showed".into());
     }
-    if !own && !crate::sitepolicy::declares(site, &e.url) {
+    if foreign {
         return Some(format!("it goes to {host}, a host the page's site doesn't own or declare, and its answer says none of what the page showed"));
     }
     None
@@ -3710,6 +4053,14 @@ fn shows_nothing(e: &Exchange, shown: &unbrowse_learn::shown::Shown, site: &str,
 /// the goal asks for that has a look of its own (a price, a link, a day), and names what it is about, the thing the
 /// page names for a goal for one thing, or every name a goal for a list spells in capitals. A call that fails is never
 /// kept for the goal, or every later call for it would answer something else.
+/// Whether `e` is the page `page` itself: the walk's main document at the page's own address (its host and path), as a
+/// page that is its own data is walked. A route's call that is the page is read the same way at call time
+/// (`api::goal::calls_the_page_itself`).
+fn is_the_page_itself(e: &Exchange, page: &str) -> bool {
+    let Ok(page) = url::Url::parse(page) else { return false };
+    e.is_main_document() && e.url.host_str() == page.host_str() && e.url.path().trim_end_matches('/') == page.path().trim_end_matches('/')
+}
+
 fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &str, trace: &Trace) -> Option<String> {
     // A page that says it wants a person is the site's check, wherever the walk's browser was sent to meet it: never
     // the page that was asked for, and never a route. Only a short page: a long one that mentions the word among its
@@ -3757,11 +4108,9 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
         if carries_page && !sends_as_its_own(e, v) {
             return false;
         }
-        if list {
-            asks_by_value(e, v)
-        } else {
-            sends_value(e, v)
-        }
+        (if list { asks_by_value(e, v) } else { sends_value(e, v) })
+        // The page turned the caller's word into the site's code by a table its own script ships: the call sends it.
+        || unbrowse_learn::slice::sent_by_a_shipped_table(trace, e, v)
     };
     if !asked.is_empty() && !e.is_main_document() && !asked.iter().any(sends) {
         // A goal for one thing may be answered by a list that holds it (every coin, for one coin's page): such a call
@@ -3836,8 +4185,10 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
         return Some(format!("its answer never names {}", subject.join(" or ")));
     }
     // A list answers a page for one thing only when one of its records is that thing: a ranking of others that names
-    // it elsewhere (a heading, a tag) is about something else.
-    if !subject.is_empty() && h.records >= 2 && e.json_body().is_some_and(|v| lists_others(&v, &subject)) {
+    // it elsewhere (a heading, a tag) is about something else. A page that is its own data (the document at the
+    // page's own address answered with JSON) is no page for one thing answered by a list: its list is the page
+    // (a package's downloads by day, named once at its head).
+    if !subject.is_empty() && h.records >= 2 && !is_the_page_itself(e, page) && e.json_body().is_some_and(|v| lists_others(&v, &subject)) {
         return Some(format!("its records never name {}", subject.join(" or ")));
     }
     None
@@ -3879,7 +4230,7 @@ fn lists_others(v: &serde_json::Value, subject: &[String]) -> bool {
 /// 410, and nothing after it), or sent the page to another that names it to come back to (a sign-in, a wall, a check).
 /// Whatever that page loads is that page's, so no call of the walk answers the one asked for.
 fn not_the_page(trace: &Trace, url: &str) -> Option<String> {
-    page_gone(trace).or_else(|| page_detoured(trace, url))
+    page_gone(trace).or_else(|| page_detoured(trace, url)).or_else(|| page_turned_away(trace, url))
 }
 
 /// The walk's main documents, as the browser loaded them: the redirects on the way are not pages.
@@ -3911,10 +4262,42 @@ fn page_detoured(trace: &Trace, url: &str) -> Option<String> {
     unbrowse_learn::answer::sent_to_sign_in(&asked, last).then(|| format!("the site sent the page to {} instead, which asks for a password: the page is for someone signed in. Sign in first (drive that page, or call the route that signs in), then ask again", last.url.path()))
 }
 
+/// Where the site turned the value asked away: the walk ended on another page than the one asked, whose address
+/// carries none of the values the asked address did (`asked_values`), and which says none of them back (`said_lines`,
+/// on two lines, as a confirm holds an answer to saying a new value back). A page that moved keeps the value
+/// (`/search?q=phone` to `/find?q=phone`); a front page or an error page a site sends a value it cannot place to keeps
+/// none of it, whatever marker of its own it adds. Whatever that page loads answers another page, never the value.
+fn page_turned_away(trace: &Trace, url: &str) -> Option<String> {
+    let asked = url::Url::parse(url).ok()?;
+    let values = asked_values(url, &[]);
+    if values.is_empty() {
+        return None;
+    }
+    let last = main_pages(trace).into_iter().rfind(|e| (200..300).contains(&e.status))?;
+    let page = |u: &url::Url| format!("{}{}", u.host_str().unwrap_or_default(), u.path().trim_end_matches('/'));
+    if page(&last.url) == page(&asked) || values.iter().any(|v| unbrowse_learn::trace::carries_text(last.url.as_str(), v)) {
+        return None;
+    }
+    let read = unbrowse_learn::page::read(last.response_body.as_deref().unwrap_or_default(), &last.url);
+    let lines = said_lines(&read, &[]);
+    if values.iter().any(|v| lines.iter().filter(|l| l.contains(&v.to_lowercase())).count() >= 2) {
+        return None;
+    }
+    // Nor did the page it landed on ask for the value by a call of its own: a site that moves its search to another
+    // page, whose script then searches, kept the value. A value turned away is gone from everything after the landing.
+    let landed_at = trace.exchanges.iter().position(|e| std::ptr::eq(e, last)).unwrap_or(0);
+    let sends = |e: &Exchange| values.iter().any(|v| unbrowse_learn::trace::carries_text(e.url.as_str(), v) || e.request_body.as_deref().is_some_and(|b| unbrowse_learn::trace::carries_text(b, v)));
+    if trace.exchanges.iter().skip(landed_at + 1).any(sends) {
+        return None;
+    }
+    Some(format!("the site sent the page for {} to {} instead, which carries none of it: it has nothing for that value", values.join(", "), last.url.path()))
+}
+
 /// Why a walk didn't reach the page asked for, as what comes next: a page the site says isn't there has nothing to
-/// drive, and a sign-in or a wall it was sent to is what hands are for.
+/// drive, a sign-in or a wall it was sent to is what hands are for, and a value the site turned away to another page
+/// is one it has nothing for.
 fn page_unreached(trace: &Trace, url: &str) -> Option<Unlearned> {
-    page_gone(trace).map(Unlearned::Gone).or_else(|| page_detoured(trace, url).map(Unlearned::Hands))
+    page_gone(trace).map(Unlearned::Gone).or_else(|| page_detoured(trace, url).map(Unlearned::Hands)).or_else(|| page_turned_away(trace, url).map(Unlearned::Elsewhere))
 }
 
 /// The page a walk landed on, when the site answered its address with another (a redirect): the first page it loaded.
@@ -4500,13 +4883,23 @@ pub enum Unlearned {
     Unwalkable(String),
     /// The site answered that the page isn't there, to a browser holding the site's session.
     Gone(String),
+    /// The site turned the value asked away to another page (`page_turned_away`): it has nothing for that value, and
+    /// what that page loads is no answer to it.
+    Elsewhere(String),
+    /// The walk's answer lists nothing for the value the page was asked (`the_walk_found_nothing`, by the one reader of
+    /// an empty answer): the site answered and has nothing for it. No route is kept from a walk that saw no record.
+    Nothing(String),
+    /// The page's answer is read only by the page's own code, and this machine runs none (`sandbox::Unheld`: no runtime,
+    /// or one that can't be held): what a held runtime would read, the browser still can.
+    Runtime(String),
 }
 
 impl std::fmt::Display for Unlearned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Unlearned::Loading => NEEDS_HANDS,
-            Unlearned::Hands(why) | Unlearned::Unwalkable(why) | Unlearned::Gone(why) => why,
+            Unlearned::Hands(why) | Unlearned::Unwalkable(why) | Unlearned::Gone(why) | Unlearned::Elsewhere(why) | Unlearned::Runtime(why) => why,
+            Unlearned::Nothing(why) => why,
         })
     }
 }
@@ -4541,6 +4934,8 @@ pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink,
 pub fn learn_goal_walked(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str, String), Unlearned> {
     let id = walk_id(url);
     let r = learn_goal_from(walks, url, goal, who, eye, node, &id);
+    // The site's page was loaded in the browser now, for the values its address holds: what a call made after it reads.
+    sighted::page_loaded(url);
     r.map(|(route, by)| (route, by, id))
 }
 
@@ -4642,8 +5037,12 @@ fn learn_the_page_again(page: &str, goal: &str, who: &str, node: Option<&crate::
     let own = Walks::default();
     let walks = node.map(|n| &n.walks).unwrap_or(&own);
     let (first, _, walk) = learn_goal_walked(walks, page, goal, who, &|_| {}, node).map_err(|e| e.to_string())?;
-    verification_begins(page);
-    verify_learned(walks, page, goal, who, &walk, &first, node);
+    // A held second look keeps the relearn and skips the walk it is held to; the site is never marked as verifying,
+    // so no ask waits for a verdict that never comes.
+    if !own_asks::held_at(own_asks::Ask::SecondLook, "learn::learn_the_page_again") {
+        verification_begins(page);
+        verify_learned(walks, page, goal, who, &walk, &first, node);
+    }
     store::load_route(&first.id).or_else(|| store::took_the_place_of(&first.id)).ok_or_else(|| "the route its second look stood by was let go".to_string())
 }
 
@@ -4712,12 +5111,27 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
         }
     }
     let _over = Over(url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)));
+    // A held second look walks nothing; the site's mark goes with `_over`, as the end of a look clears it, for a caller
+    // that marked it before asking.
+    if own_asks::held_at(own_asks::Ask::SecondLook, "learn::verify_learned") {
+        return;
+    }
     // A second look walks the page again and asks the site several times more. On a site that has said it has few
     // asks left, those are the caller's: the route stands as first learned, already held to the site once.
     if !spares(first, SECOND_LOOK_ASKS) {
         eprintln!("   [verify] {} {} stands as first learned: the site says it has few asks left, and a second look would spend them", first.method, first.site);
         return;
     }
+    // The reading that lets a ciphered answer read as what the page showed is held over the whole second look, so the
+    // four tests (`checked_by_the_site`, real calls whose replies are byte-identical to the walk's) read the answer as
+    // the page did (`trace::DecodedGuard`). Computed from the walk's recording; empty when no reply needs it.
+    let _decoded = {
+        let guard = walks.0.locked();
+        guard.get(id).map(|w| {
+            let site = url::Url::parse(&w.url).ok().and_then(|u| u.host_str().map(site_of)).unwrap_or_default();
+            unbrowse_learn::trace::DecodedGuard::set(decoded_overlay_of(&w.trace, w.recording.as_ref(), &site))
+        })
+    };
     let verdict = pick_and_keep(walks, url, goal, who, id, &|_| {}, node, true);
     // Another call named in the first's place is held against it by what each lists. The first already answers,
     // plain, and whoever named the other read two walks and not how much each answer holds: a suggestions call
@@ -4792,7 +5206,11 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
             let (agent, offered) = match walks.0.locked().get(id) {
                 Some(w) => {
                     let asked: Vec<String> = route.inputs.iter().filter_map(|i| i.default.clone()).collect();
-                    (w.trace.exchanges.iter().find_map(|e| e.request_header("user-agent").map(String::from)), trial::offered_words(&w.trace, url, &asked))
+                    // A slot whose kind the body says (a date, one of the site's listed words) is asked another value
+                    // of that kind first: the page's own words are words, and a date slot takes none of them.
+                    let of_its_kind = route.body.as_ref().map(unbrowse_learn::lab::meaning::other_values).unwrap_or_default();
+                    let offered: Vec<String> = of_its_kind.into_iter().chain(trial::offered_words(&w.trace, url, &asked)).collect();
+                    (w.trace.exchanges.iter().find_map(|e| e.request_header("user-agent").map(String::from)), offered)
                 }
                 None => (None, Vec::new()),
             };
@@ -4895,7 +5313,16 @@ fn walked_text(walks: &Walks, walk: &str, site: &str) -> String {
 
 /// Whether a route runs only with the page: a step of it is the page's own to make.
 fn needs_the_page(route: &Route) -> bool {
-    route.browser_assisted || route.graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed())
+    let graph_needs = route.browser_assisted || route.graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed());
+    if !graph_needs || route.browser_assisted || !learns_by_example() {
+        return graph_needs;
+    }
+    // What a call runs with the switch on is the graph with the stored body laid over it (`body::overlay`): where the
+    // body makes plainly every value the graph left to the page (the caller's date in the site's format, which no
+    // class of a graph says), no step of it needs the page.
+    let Some(body) = route.body.as_ref() else { return true };
+    let laid = unbrowse_learn::body::overlay(&route.graph, Some(body)).body;
+    laid.steps.iter().any(|s| s.page || s.holes.iter().any(|h| h.ways.first().is_none_or(|w| w.rung >= 3)))
 }
 
 fn learn_goal_from(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>, id: &str) -> Result<(Route, &'static str), Unlearned> {
@@ -4904,7 +5331,7 @@ fn learn_goal_from(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, n
     let mut r = pick_and_keep(walks, url, goal, who, &id, eye, node, false);
     // A cold browser can end its walk before the page's script asks for anything. The page is walked once more, warm,
     // before it is handed over: what it asked for may have been a moment away.
-    if matches!(r, Err(Unlearned::Loading)) && unbrowse_learn::goal::only_reads(goal) && !asked_values(url, &[]).is_empty() {
+    if matches!(r, Err(Unlearned::Loading)) && unbrowse_learn::goal::only_reads(goal) && !asked_values(url, &[]).is_empty() && !own_asks::held_at(own_asks::Ask::Rewalk, "learn::learn_goal_from") {
         r = pick_and_keep(walks, url, goal, who, &id, eye, node, false);
     }
     if let Err(e) = &r {
@@ -5086,6 +5513,20 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         return Err(Unlearned::Unwalkable(why));
     }
     let mut view = if experiment { view(walks, id).ok_or(Unlearned::Loading)? } else { walk_as(walks, url, id, who, eye)? };
+    // One reading for this learn: a reply no standard reader reads, that the page's own code unpacked, reads as what
+    // it was turned into, everywhere recognition and the build ask `own_json` (`trace::DecodedGuard`). Computed once
+    // from the walk's recording; empty when no reply needs it.
+    let _decoded = {
+        let guard = walks.0.locked();
+        guard.get(&view.walk).map(|w| unbrowse_learn::trace::DecodedGuard::set(decoded_overlay_of(&w.trace, w.recording.as_ref(), &view.site)))
+    };
+    // The candidates were gathered before the reading was set (the walk had to run first to hold its recording): with
+    // the reading in hand, gather them again, so a call whose reply only the page's own code reads is a candidate.
+    if _decoded.as_ref().is_some_and(|g| !g.is_empty()) {
+        if let Some(again) = crate::learn::view(walks, &view.walk) {
+            view = WalkView { cookies: view.cookies, ..again };
+        }
+    }
     if by_loading(goal).is_err() {
         return Err(Unlearned::Loading);
     }
@@ -5099,7 +5540,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         let guard = walks.0.locked();
         guard.get(&view.walk).and_then(|w| choice_asked(&w.trace, &site).or_else(|| node.and_then(|_| sign_in_asked(&w.trace, url, &site))))
     };
-    if let Some(setup) = asked {
+    if let Some(setup) = asked.filter(|_| !own_asks::held_at(own_asks::Ask::Setups, "learn::setups::run")) {
         let done = crate::setups::run(&setup, &site, who, node);
         let again = done.is_ok().then(|| walk_as(walks, url, id, who, eye));
         crate::browse::heal_done(&site);
@@ -5145,8 +5586,8 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // The pieces of the page's path that are the caller's, on the site's word (`trial::callers_own`): asked once,
     // before anything is probed with them, so no probe replaces a word of the address.
     let read_path = || {
-        let read = walks.0.locked().get(&view.walk).map(|w| path_inputs(url, goal, &w.trace));
-        read.map(|(in_path, by)| (if node.is_some() { trial::callers_own(url, in_path) } else { in_path }, by))
+        let read = walks.0.locked().get(&view.walk).map(|w| (path_inputs(url, goal, &w.trace), w.trace.exchanges.iter().find_map(|e| e.request_header("user-agent").map(String::from))));
+        read.map(|((in_path, by), walked)| (if node.is_some() { trial::callers_own(url, in_path, walked.as_deref()) } else { in_path }, by))
     };
     let mut callers_path = read_path();
     let (mut walk_deaf, deaf_names) = if second_walk() { deaf_on_a_second_walk(walks, &view, url, callers_path.as_ref().map(|(p, _)| p.as_slice()).unwrap_or_default(), id, who) } else { Default::default() };
@@ -5255,7 +5696,12 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                         stands_deaf = true;
                         continue;
                     }
-                    None => return Err(Unlearned::Loading),
+                    // No call answers. Where the walk holds a reply only the page's own code reads and this machine runs
+                    // none, that is why: said so, not as a page that needs hands.
+                    None => {
+                        let unread = guard.get(&view.walk).and_then(|w| left_to_page_code(&w.trace, w.recording.as_ref(), &view.site));
+                        return Err(unread.map_or(Unlearned::Loading, |why| Unlearned::Runtime(format!("the page's answer is read only by the page's own code: {}", why.said()))));
+                    }
                 },
             }
         };
@@ -5265,6 +5711,14 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             eye(Eye::Picked { walk: id.to_string(), index, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), by, reasons });
         }
         let mut route = keep_as(walks, &view.walk, index, goal, &in_path, who, node.is_some())?;
+        // The site has nothing for the value the page was asked: the walk's answer lists nothing, judged by the walk's
+        // own page. A walk that saw no record teaches no route.
+        let nothing = walks.0.locked().get(&view.walk).and_then(|w| the_walk_found_nothing(&w.trace, index, &route, url, &query_values));
+        if let Some(why) = nothing {
+            eprintln!("   [learn] {why}");
+            let _ = store::delete_route(&route.id);
+            return Err(Unlearned::Nothing(why));
+        }
         // The pick is a proposal read from one walk; the site says whether it hears the caller (`hears`). A call that
         // answers the same for a word nobody searches for gives way to the next, twice at most, and when none hears, the
         // first stands marked deaf: it answers this page, and an ask for another value walks that page.
@@ -5341,8 +5795,50 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         });
         break (route, by);
     };
-    try_the_page_later(&route);
+    try_the_page_later(&route, "learn::pick_and_keep");
     Ok((route, by))
+}
+
+/// Why the walk's answer to its call `index`, kept as `route`, lists nothing for the values the page `url` was asked
+/// (`asked`): read as the route reads it, by the one reader of an empty answer, with what the walk holds to judge it by
+/// alone (`answer::Walked`: what the request sent, what the page showed, the page's own document). None where the
+/// page was asked no value: an answer for nothing in particular is not judged empty here.
+pub(crate) fn the_walk_found_nothing(trace: &Trace, index: usize, route: &Route, url: &str, asked: &[String]) -> Option<String> {
+    if asked.is_empty() {
+        return None;
+    }
+    let e = trace.exchanges.get(index)?;
+    if saw_records_for(trace, asked) {
+        return None;
+    }
+    let read = confirm::as_the_route_reads(route, e, asked)?;
+    let shown = page_shown(&trace.exchanges, url, &[]);
+    let values: Vec<&str> = asked.iter().map(String::as_str).collect();
+    let walked = unbrowse_learn::answer::Walked::of(e, Some(&shown));
+    unbrowse_learn::answer::lists_nothing_walked(&read, &values, None, Some(&walked)).then(|| {
+        format!("the site answered the page's ask for {} and lists nothing for it: a walk that saw no record teaches no route", values.iter().map(|v| format!("\"{v}\"")).collect::<Vec<_>>().join(", "))
+    })
+}
+
+/// Whether the walk saw records for a value it was asked (`asked`): one of its calls sends the value (a piece of its
+/// address, a key of its query, its body) and answered, 2xx, with a list of records (two objects or more). Such a walk
+/// did not find nothing, whichever of its calls was picked: a page that draws its charts from calls carrying its own
+/// address's word reads as its headings alone, and the calls hold the records.
+fn saw_records_for(trace: &Trace, asked: &[String]) -> bool {
+    fn lists_records(v: &serde_json::Value, depth: usize) -> bool {
+        match v {
+            _ if depth > 32 => false,
+            serde_json::Value::Array(items) => items.iter().filter(|x| x.is_object()).count() >= 2 || items.iter().any(|x| lists_records(x, depth + 1)),
+            serde_json::Value::Object(o) => o.values().any(|x| lists_records(x, depth + 1)),
+            _ => false,
+        }
+    }
+    let asked: Vec<String> = asked.iter().map(|a| a.trim().to_lowercase()).filter(|a| a.chars().count() >= 3).collect();
+    trace.exchanges.iter().any(|e| {
+        (200..300).contains(&e.status)
+            && unbrowse_learn::slots::slots(e).iter().any(|s| asked.iter().any(|a| s.value.trim().eq_ignore_ascii_case(a)))
+            && e.own_json().is_some_and(|v| lists_records(&v, 0))
+    })
 }
 
 /// Whether loading a page can do `goal`. A walk only loads the page, and loading changes nothing, so a goal that opens
@@ -5387,12 +5883,19 @@ fn page_tried(route: &mut Route, trace: Option<&Trace>, now: u64) {
     }
 }
 
-/// Tries the route's page in the background, so the reply isn't held for it: the next call has what it found.
-fn try_the_page_later(route: &Route) {
-    if !cfg!(test) && page_try_due(route, store::now()) {
+/// Tries the route's page in the background, so the reply isn't held for it: the next call has what it found. `at` is
+/// the function that asked for the try, as a held try says it.
+fn try_the_page_later(route: &Route, at: &str) {
+    if !cfg!(test) && page_try_starts(route, store::now(), at) {
         let id = route.id.clone();
         std::thread::spawn(move || try_the_page(&id));
     }
+}
+
+/// Whether a try of `route`'s page starts now: it is due (`page_try_due`), and tries are not held
+/// (`UNBROWSE_NO_TRY`). Only a try that was due is said as held.
+fn page_try_starts(route: &Route, now: u64, at: &str) -> bool {
+    page_try_due(route, now) && !own_asks::held_at(own_asks::Ask::Try, at)
 }
 
 /// A call of `route` passed: a route in use whose page a try didn't read is worth trying again, within the same bounds. A
@@ -5400,7 +5903,7 @@ fn try_the_page_later(route: &Route) {
 /// start browsers for every old route at once.
 pub(crate) fn try_the_page_again(route: &Route) {
     if route.page_tries.at > 0 {
-        try_the_page_later(route);
+        try_the_page_later(route, "run::call (learn::try_the_page_again)");
     }
 }
 
@@ -5969,7 +6472,7 @@ fn keep_browsed(mut route: Route, site: &str, who: &str, id: &str, eye: Sink) ->
         steps: route.steps,
         inputs: route.inputs.iter().map(|i| i.name.clone()).collect(),
     });
-    try_the_page_later(&route);
+    try_the_page_later(&route, "learn::keep_browsed");
     Ok(route)
 }
 
@@ -6630,7 +7133,10 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 }
 
 mod checked;
+pub(crate) mod confirm;
+pub(crate) mod sighted;
 mod experiment;
+pub(crate) mod own_asks;
 mod trial;
 
 #[cfg(test)]
@@ -6687,6 +7193,7 @@ mod tests {
     /// the trial sends the route's own fields, and an answer drops the producers, the scripts and the page.
     #[test]
     fn a_page_signed_step_the_site_answers_without_is_made_plain() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "page": "https://shop.example/search",
@@ -6725,6 +7232,7 @@ mod tests {
     /// with its lists emptied was given nothing: the page's values stay.
     #[test]
     fn a_call_answered_with_its_lists_emptied_was_not_answered() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let was = serde_json::json!({ "data": { "search": { "videos": { "edges": [{ "node": { "title": "a" } }], "pageInfo": { "hasNextPage": true } } } } });
         let emptied = serde_json::json!({ "data": { "search": { "videos": { "edges": [], "pageInfo": { "hasNextPage": false } } } } });
         let gone = serde_json::json!({ "data": { "search": { "videos": { "edges": null } } } });
@@ -6767,6 +7275,7 @@ mod tests {
     /// refusal or nothing found is the site hearing the word. A route the page signs, or one that writes, is not asked.
     #[test]
     fn the_site_says_whether_a_route_hears_its_caller() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let route = |signed: bool| {
             let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
                 "provisional": false,
@@ -6833,6 +7342,7 @@ mod tests {
     /// trial still runs. A search whose page writes only a tracing header went to the browser on every call for it.
     #[test]
     fn an_optional_input_the_walk_never_set_does_not_stop_the_trial() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "page": "https://shop.example/search?q={q}",
@@ -6869,6 +7379,7 @@ mod tests {
     /// The same header with no call in the walk that issued it (a key the page kept) is still the session's.
     #[test]
     fn a_value_a_call_issued_during_the_visit_is_never_kept_as_the_sessions() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let token = "03AFcWeA7mG2kq9vXtR5nB8yLpZ1dQ4sU6wJ0hC3eK";
         let route = || {
             let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
@@ -6902,6 +7413,7 @@ mod tests {
     /// left out and the rest are tried as the walk sent them: the session keeps what the site answered to.
     #[test]
     fn a_value_issued_this_visit_is_left_out_and_the_rest_are_tried() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let visitor = "3B95790B58A541D9AE4A2EF3A549214A";
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
@@ -7113,6 +7625,7 @@ mod tests {
     /// not the page signs it.
     #[test]
     fn a_chain_that_does_not_answer_is_tried_shorter_though_no_page_signs_it() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "steps": [
@@ -7163,6 +7676,7 @@ mod tests {
     /// it sent as the walk sent it: a site that answers needed the call, not the page.
     #[test]
     fn a_chain_is_tried_without_the_pages_it_reads() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "page": "https://stay.example/en/search/?query={query}",
@@ -7240,6 +7754,7 @@ mod tests {
     /// asked for a made-up query it still answers. The piece is where the call lives.
     #[test]
     fn a_path_piece_the_call_cannot_do_without_is_its_address() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "steps": [{
@@ -7286,6 +7801,7 @@ mod tests {
     /// the id keeps its chain.
     #[test]
     fn a_read_whose_headers_earlier_steps_filled_is_tried_alone() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let route = || {
             let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
                 "provisional": false,
@@ -7319,6 +7835,7 @@ mod tests {
     /// the site, asked the word twice over each way, answers only the dashed one with results of its own.
     #[test]
     fn two_words_go_into_the_address_the_way_the_site_answers_them() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         use unbrowse_learn::graph::Written;
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
@@ -7367,6 +7884,7 @@ mod tests {
     /// the run of letters was chance and the route is left alone.
     #[test]
     fn a_word_inside_a_packed_value_is_kept_where_the_site_hears_it() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "steps": [{
@@ -7828,6 +8346,155 @@ mod tests {
         assert_eq!(not_the_page(&recovered, url), None, "a page the site went on to serve");
     }
 
+    /// A page that is its own data, the document at the agent's own address answered with JSON, is the page whatever its
+    /// list holds: a package's downloads by day, named once at its head, are not a list of other things on a page about
+    /// the package (a live data address: its confirming browse learned nothing and a right route was marked failing).
+    /// The same list from another call, on a page for the package, still lists others.
+    #[test]
+    fn a_page_that_is_its_own_data_is_not_held_to_a_list_of_others() {
+        let url = "https://api.reg.example/downloads/range/2026-09-01:2026-09-30/kettlejs";
+        let days: Vec<serde_json::Value> = (1..=30).map(|d| serde_json::json!({ "day": format!("2026-09-{d:02}"), "downloads": 40_000 + d * 17 })).collect();
+        let body = serde_json::json!({ "start": "2026-09-01", "end": "2026-09-30", "package": "kettlejs", "downloads": days }).to_string();
+        let mut doc = main_page(200, url, &body);
+        doc.response_mime = "application/json".into();
+        doc.response_headers = vec![("content-type".into(), "application/json".into())];
+        let walk = Trace { exchanges: vec![doc.clone()], inputs: walk_inputs(url, &[], &[]) };
+        let goal = "get daily download counts for an npm package over a date range";
+        let asked = vec!["2026-09-01:2026-09-30".to_string(), "kettlejs".to_string()];
+        assert!(is_the_page_itself(&walk.exchanges[0], url));
+        assert_eq!(fails_goal(&walk.exchanges[0], goal, url, &asked, "", &walk), None);
+        let page = "https://reg.example/package/kettlejs";
+        let mut call = doc;
+        call.url = "https://api.reg.example/v1/trending?range=month".parse().unwrap();
+        call.main_frame = None;
+        call.resource_type = Some("XHR".into());
+        assert!(!is_the_page_itself(&call, page));
+    }
+
+    /// A page that draws its charts from calls carrying its own address's word reads as its headings alone, and its
+    /// calls hold the records: the walk saw records for the value and did not find nothing, whichever call was picked
+    /// (a live stats page answered `answered_empty` though its calls listed 24 and 7 records). A call carrying the
+    /// value that lists no records (names, a count) is no such sighting.
+    #[test]
+    fn a_walk_whose_calls_listed_records_for_the_value_did_not_find_nothing() {
+        let url = "https://chain.example/en/stats/miner";
+        let page = main_page(200, url, "<html><head><title>Miner stats</title></head><body><main><h1>Miner stats</h1><h2>Network power</h2><p>miner</p></main></body></html>");
+        let series: Vec<serde_json::Value> = (0..24).map(|n| serde_json::json!({ "height": 5_000_000 + n, "timestamp": 1_794_000_000 + n * 3600, "rewardPerByte": 0.000_12 })).collect();
+        let call = |at: &str, body: String| Exchange {
+            method: "GET".into(),
+            url: at.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(body),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let walk = Trace { exchanges: vec![page.clone(), call("https://chain.example/api/v1/stats/miner/reward-per-byte?duration=24h", serde_json::Value::Array(series).to_string())], inputs: walk_inputs(url, &[], &[]) };
+        let asked = vec!["miner".to_string()];
+        let route = route_of(&walk, 0, "get mining charts", url, true, &[], &[], None).expect("the page as a route");
+        assert_eq!(the_walk_found_nothing(&walk, 0, &route, url, &asked), None);
+        let names = Trace { exchanges: vec![page, call("https://chain.example/api/v1/stats/miner/names", r#"{"names":["f01","f02"],"count":2}"#.into())], inputs: walk_inputs(url, &[], &[]) };
+        assert!(!saw_records_for(&names, &asked), "names and a count are no records");
+        assert!(saw_records_for(&walk, &asked));
+    }
+
+    /// A value the site cannot place, turned away to another page (its front page, with a marker of its own and none of
+    /// the value): that page's own calls answer the front page, never the value, so nothing is kept and the site is
+    /// said to have nothing for it. A page that moved and kept the value, or one that says the value back from an
+    /// address that does not carry it, is the page.
+    #[test]
+    fn a_value_the_site_turned_away_to_another_page_keeps_nothing() {
+        let url = "https://stay.example/results?city=zqxvkjwpf";
+        let front = "https://stay.example/index.html?label=gen1&error_city_unknown=city";
+        let copy = r#"{"copy":{"title":"Find your next stay","search_label":"Where are you going?","deals":"Deals for the weekend"}}"#;
+        let xhr = |at: &str, body: &str| Exchange {
+            method: "GET".into(),
+            url: at.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(body.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let turned = Trace {
+            exchanges: vec![main_page(302, url, ""), main_page(200, front, "<html><head><title>Stays</title></head><body><h1>Find your next stay</h1><a href=\"/deals\">Deals</a></body></html>"), xhr("https://stay.example/api/copy?lang=en", copy)],
+            inputs: walk_inputs(url, &[], &[]),
+        };
+        let why = not_the_page(&turned, url).expect("a value turned away is not the page");
+        assert!(why.contains("/index.html") && why.contains("nothing for that value"), "{why}");
+        assert!(matches!(page_unreached(&turned, url), Some(Unlearned::Elsewhere(_))));
+        store::scratch_home("turned-away");
+        let learned = corpus::read(url, "search stays", turned, &[], None);
+        assert!(learned.call.is_empty() && learned.none.as_deref().is_some_and(|w| w.contains("nothing for that value")), "no route from the page it was sent to: {learned:?}");
+        // The page moved and kept the value: the page.
+        let kept = Trace { exchanges: vec![main_page(301, "https://stay.example/results?city=lisbon", ""), main_page(200, "https://stay.example/stays/lisbon", "<html><body>Stays</body></html>")], inputs: vec![] };
+        assert_eq!(not_the_page(&kept, "https://stay.example/results?city=lisbon"), None);
+        // Another page, whose own call then searches for the value: the page (the site moved its search there).
+        let moved_search = Trace {
+            exchanges: vec![
+                main_page(302, "https://www.db.example/search?q=replication", ""),
+                main_page(200, "https://search.vendor.example/db", "<html><body><div id=app></div></body></html>"),
+                xhr("https://search.vendor.example/api/db?q=replication&lang=en", r#"{"hits":[{"title":"Replication in depth"},{"title":"Replication howto"}]}"#),
+            ],
+            inputs: vec![],
+        };
+        assert_eq!(not_the_page(&moved_search, "https://www.db.example/search?q=replication"), None, "the page's own call searched for it");
+        // Another address, which says the value back: the page.
+        let said = "<html><body><h1>Stays in Lisbon</h1><ul><li>Lisbon Old Town flat</li><li>Alfama, Lisbon house</li></ul></body></html>";
+        let by_id = Trace { exchanges: vec![main_page(302, "https://stay.example/results?city=lisbon", ""), main_page(200, "https://stay.example/r/88120", said)], inputs: vec![] };
+        assert_eq!(not_the_page(&by_id, "https://stay.example/results?city=lisbon"), None);
+    }
+
+    /// A walk whose answer is a reply only the page's own code reads (ciphered, sent and read by a script of the page)
+    /// on a machine that runs no page code: why no call answers is the runtime, said as `sandbox::Unheld` says it, not
+    /// a page that needs hands. With a runtime, or for a reply a standard reader reads, nothing is said.
+    #[test]
+    fn a_reply_only_the_pages_code_reads_on_a_machine_that_runs_none_says_why() {
+        use unbrowse_learn::sandbox::Unheld;
+        let dir = std::env::temp_dir().join(format!("unbrowse-left-to-page-code-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = "function load(){ return fetch('/api/data').then(r => r.text()).then(unpack); }";
+        let ciphered = "Zx9#q!w-ciphered*answer~that*no*reader*reads";
+        let lines = [
+            serde_json::json!({"type": "exchange", "t": 3.0, "resourceType": "Fetch", "entry": {
+                "_initiator": {"type": "script", "frames": [{"scriptId": "7", "url": "https://shop.example/app.js", "function": "load", "line": 0, "column": 20}]},
+                "request": {"method": "GET", "url": "https://shop.example/api/data", "headers": []},
+                "response": {"status": 200, "headers": [], "content": {"mimeType": "text/plain", "text": ciphered}}}}),
+            serde_json::json!({"type": "script", "t": 1.0, "scriptId": "7", "url": "https://shop.example/app.js", "language": "js", "sha256": unbrowse_learn::blobs::sha256_hex(script.as_bytes()), "length": script.len(), "source": script}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(agent_browser_core::session::capture_path(&dir, "w"), text).unwrap();
+        let rec = unbrowse_learn::recording::Recording::read(&dir, "w").expect("a recording");
+        let reply = |body: &str| Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/api/data".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "text/plain".into())],
+            response_body: Some(body.into()),
+            response_mime: "text/plain".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        let walk = |body: &str| Trace { exchanges: vec![reply(body)], inputs: vec![] };
+        let lacks = || Unheld::Lacks("has no permission model (process.permission); a newer Node has it".into());
+        assert_eq!(left_to_page_code_for(&walk(ciphered), Some(&rec), "shop.example", Some(lacks())), Some(lacks()));
+        assert_eq!(left_to_page_code_for(&walk(ciphered), Some(&rec), "shop.example", None), None, "a runtime that can be held reads it");
+        assert_eq!(left_to_page_code_for(&walk(r#"{"items":[]}"#), Some(&rec), "shop.example", Some(lacks())), None, "a reply a standard reader reads");
+        assert_eq!(left_to_page_code_for(&walk(ciphered), None, "shop.example", Some(lacks())), None, "no recording, no sender");
+        let why = Unlearned::Runtime(format!("the page's answer is read only by the page's own code: {}", lacks().said())).to_string();
+        assert!(why.contains("has no permission model") && !why.contains("clicks or typing"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A walk the site sent to a check that names the page to come back to: what that check loads is the check's, so a
     /// call of its own is never the answer, whatever it says.
     #[test]
@@ -8053,6 +8720,7 @@ mod tests {
     /// from its accounts call, so the page names them and holds no option. A hidden token next to them is no choice.
     #[test]
     fn a_select_nobody_moved_is_still_the_callers_to_choose() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let form = r#"<html><body><form><input type=hidden name=token value=abc123456><input id=amount><select id=fromAccountId></select><select id=toAccountId></select></form></body></html>"#;
         let accounts = r#"[{"id":28329,"balance":100},{"id":28440,"balance":50}]"#;
         let done = r#"{"message":"Successfully transferred $1 from account #28329 to account #28440"}"#;
@@ -8135,6 +8803,50 @@ mod tests {
         let Outcome::Route { route, .. } = out else { panic!("the page itself answers") };
         assert_eq!((route.site.as_str(), route.method.as_str()), ("www.glassdoor.sg", "GET"), "{}", route.path);
         assert!(route.path.starts_with("/Reviews/"), "the page, not {}", route.path);
+    }
+
+    /// A package's page asked for its release history. The page's own document lists every release; the page also
+    /// calls another site's API about the package's code, sending the package's name, and that answer names releases
+    /// only in a key (`releases_url`, an address template). Sending the page's subject to another site asks that site
+    /// about it: it is held to what the page showed, and says none of it. A call to another site that does say what
+    /// the page showed (a search service the page draws its list from) still answers.
+    #[test]
+    fn a_call_to_another_site_about_the_pages_subject_is_not_the_pages_answer() {
+        let call = |url: &str, document: bool, answer: &str| Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(answer.into()),
+            response_mime: if document { "text/html" } else { "application/json" }.into(),
+            resource_type: Some(if document { "Document" } else { "XHR" }.into()),
+            main_frame: Some(true),
+        };
+        let rows: String = (0..24).map(|n| format!("<li><a href=\"/project/widget/3.{n}.0/\">widget 3.{n}.0 released on day {n} of the month</a></li>")).collect();
+        let page = call("https://pkgs.example/project/widget/", true, &format!("<html><body><h1>widget</h1><h2>Release history</h2><ul>{rows}</ul></body></html>"));
+        let shown = page_shown([&page], page.url.as_str(), &[]);
+        assert!(shown.judges(), "the fixture's page shows enough to judge by");
+        let asked = vec!["widget".to_string()];
+        assert!(shown.lists(&asked), "the page's own document lists the releases");
+        let goal = "release history of this package";
+        let repo = call("https://api.code.example/repos/acme/widget", false, r#"{"id":41,"full_name":"acme/widget","releases_url":"https://api.code.example/repos/acme/widget/releases{/id}","forks_url":"https://api.code.example/repos/acme/widget/forks","stargazers_count":5100}"#);
+        assert!(shows_nothing(&repo, &shown, "pkgs.example", &asked, goal).is_some(), "another site's record about the subject");
+        assert_eq!(shows_nothing(&page, &shown, "pkgs.example", &asked, goal), None, "the page itself");
+        let listed: Vec<serde_json::Value> = (0..24).map(|n| serde_json::json!({ "version": format!("3.{n}.0"), "note": format!("widget 3.{n}.0 released on day {n} of the month") })).collect();
+        let search = call("https://search-service.example/q?pkg=widget", false, &serde_json::json!({ "hits": listed }).to_string());
+        assert_eq!(shows_nothing(&search, &shown, "pkgs.example", &asked, goal), None, "another site that says what the page showed");
+        // As the live record has it: the record names the subject, as the page's address does. Naming what was asked
+        // says nothing the page showed.
+        let named = call("https://api.code.example/repos/acme/widget", false, r#"{"id":41,"name":"widget","full_name":"acme/widget","topics":["widget","python"],"releases_url":"https://api.code.example/repos/acme/widget/releases{/id}","stargazers_count":5100}"#);
+        assert!(shows_nothing(&named, &shown, "pkgs.example", &asked, goal).is_some(), "another site's record naming the subject");
+        // And sharing the subject's one line of summary, which the page shows above its listing.
+        let summed = call("https://pkgs.example/project/widget/", true, &format!("<html><body><h1>widget</h1><p>A small, sturdy widget for every workshop.</p><h2>Release history</h2><ul>{rows}</ul></body></html>"));
+        let shown = page_shown([&summed], summed.url.as_str(), &[]);
+        let about = call("https://api.code.example/repos/acme/widget", false, r#"{"id":41,"name":"widget","full_name":"acme/widget","description":"A small, sturdy widget for every workshop.","releases_url":"https://api.code.example/repos/acme/widget/releases{/id}"}"#);
+        assert!(shows_nothing(&about, &shown, "pkgs.example", &asked, goal).is_some(), "the subject's summary is not the page's listing");
+        assert_eq!(shows_nothing(&search, &shown, "pkgs.example", &asked, goal), None, "another site that says what the page lists still answers");
     }
 
     /// The walk that exposed it: a company's site searched for "5G". The page's search call posts the word as one
@@ -8311,6 +9023,32 @@ mod tests {
         // A later document that says it back is never a source either: the walk's page code ran before it.
         let later = walked("GET", "https://bank.example.com/callback", said_back, true);
         assert!(refused(&learned(Some(&callback_at), vec![later], None, shell)));
+    }
+
+    /// The fragment guard holds whichever learner made the graph: a code the page read from a callback's fragment and
+    /// posted is refused at the sharing boundary when the learner by example leaves it open for the caller
+    /// (`Unconfirmed`) as when the classifier keeps it as a constant. A route that takes a login callback's code as the
+    /// caller's input isn't shared, even with the value stripped.
+    #[test]
+    fn a_value_the_page_made_from_a_fragment_is_held_to_the_guard_however_it_was_learned() {
+        let start = "https://bank.example.com/start";
+        let shell = r#"<html><head><script src="/app.js"></script></head><body>sign in</body></html>"#;
+        let page = walked("GET", start, shell, true);
+        let mut app = walked("GET", "https://bank.example.com/app.js", "fetch('/api/exchange', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ v: code, mode: 'search' }) }).then((r) => r.results.map((x) => x.name));", false);
+        app.resource_type = Some("Script".into());
+        let mut call = walked("POST", "https://bank.example.com/api/exchange", r#"{"results":[{"name":"Lamps for reading"},{"name":"Desk lamps"}]}"#, false);
+        call.request_body = Some(r#"{"v":"7391","mode":"search"}"#.into());
+        call.request_headers.push(("content-type".into(), "application/json".into()));
+        let trace = Trace { exchanges: vec![page, app, call], inputs: Vec::new() };
+        let visited = [start.to_string(), "https://bank.example.com/callback#code=7391".to_string()];
+        for by_example in [true, false] {
+            let route = route_of_by(&trace, 2, "exchange the code", start, true, &[], &[], Some(&visited), by_example).unwrap();
+            let open = route.graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(&f.class, unbrowse_learn::Class::Unconfirmed { value } if value == "7391"));
+            assert!(!by_example || open, "the learner by example leaves the code open: the case this test is for");
+            assert!(route.page_made.as_ref().is_some_and(|m| m.iter().any(|w| w.contains("body /v"))), "by_example={by_example}: {:?}", route.page_made);
+            let compiled = crate::recipe::compile(&route);
+            assert!(compiled.as_ref().is_err_and(|why| why.contains("fragment")), "by_example={by_example}: {:?}", compiled.map(|r| serde_json::to_string(&r).unwrap()));
+        }
     }
 
     /// A walked address with a fragment of any shape keeps what the page made from it at home: a token in a path-style
@@ -8764,6 +9502,7 @@ mod tests {
     /// (aljazeera.com's `SearchQuery`, 2026-11-11).
     #[test]
     fn a_picked_call_that_carries_the_callers_word_is_a_route_of_its_own() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let root = "https://www.news.example/search/gaza";
         let page = walked("GET", root, "<html></html>", true);
         let variables = r#"{"query":"gaza","start":1,"sort":"relevance"}"#;
@@ -8784,8 +9523,10 @@ mod tests {
         // walk that did not — the one the stale route came from.
         let named = Trace { exchanges: vec![page.clone(), with_word, empty.clone()], inputs: vec![unbrowse_learn::trace::Input::new("search", "gaza")] };
         let unnamed = Trace { exchanges: vec![page, empty], inputs: Vec::new() };
-        let carried = route_of(&named, 1, "search the news", root, true, &[], &[], None).expect("the call that carries the word");
-        let stale = route_of(&unnamed, 1, "search the news", root, true, &[], &[], None).expect("the call that binds nothing");
+        // The classifier's graph says how the word rides (`UNBROWSE_LEARN_BY_EXAMPLE=0`); the twin below holds the
+        // default learner to the same behaviour.
+        let carried = route_of_by(&named, 1, "search the news", root, true, &[], &[], None, false).expect("the call that carries the word");
+        let stale = route_of_by(&unnamed, 1, "search the news", root, true, &[], &[], None, false).expect("the call that binds nothing");
         let step = carried.graph.steps.last().expect("a target");
         let held = step.held.iter().find(|h| h.sits == "gaza").unwrap_or_else(|| panic!("the word is held: {:?}", step.held));
         assert_eq!(held.written, unbrowse_learn::graph::Written::Json, "it rides inside the JSON");
@@ -8798,6 +9539,33 @@ mod tests {
         assert_ne!(carried.id, stale.id, "the call that carries the word is a route of its own");
         let stale_step = stale.graph.steps.last().expect("a target");
         assert!(stale_step.held.iter().all(|h| h.sits != "gaza"), "the one from the walk that never named the word binds nothing");
+        assert!(stale_step.url.contains("%7B%7D"), "and keeps the empty JSON: {}", stale_step.url);
+    }
+
+    /// [`a_picked_call_that_carries_the_callers_word_is_a_route_of_its_own`] on the default learner: the call that
+    /// carries the caller's word inside its JSON takes the word from the caller, and is a route of its own beside the
+    /// same endpoint asked with `variables={}`, which binds nothing and keeps its empty JSON.
+    #[test]
+    fn by_default_a_picked_call_that_carries_the_callers_word_is_a_route_of_its_own() {
+        let _old = crate::learn::own_asks::as_the_old_node();
+        let root = "https://www.news.example/search/gaza";
+        let page = walked("GET", root, "<html></html>", true);
+        let variables = r#"{"query":"gaza","start":1,"sort":"relevance"}"#;
+        let carried = format!(
+            "https://www.news.example/graphql?wp-site=aje&operationName=SearchQuery&variables={}&extensions=%7B%7D",
+            url::form_urlencoded::byte_serialize(variables.as_bytes()).collect::<String>()
+        );
+        let with_word = walked("GET", &carried, r#"{"data":{"searchPosts":[{"title":"gaza"}]}}"#, false);
+        let empty = walked("GET", "https://www.news.example/graphql?wp-site=aje&operationName=SearchQuery&variables=%7B%7D&extensions=%7B%7D", r#"{"data":{"searchPosts":[]}}"#, false);
+        let named = Trace { exchanges: vec![page.clone(), with_word, empty.clone()], inputs: vec![unbrowse_learn::trace::Input::new("search", "gaza")] };
+        let unnamed = Trace { exchanges: vec![page, empty], inputs: Vec::new() };
+        let carried = route_of(&named, 1, "search the news", root, true, &[], &[], None).expect("the call that carries the word");
+        let stale = route_of(&unnamed, 1, "search the news", root, true, &[], &[], None).expect("the call that binds nothing");
+        let takes_the_word = |r: &Route| r.inputs.iter().any(|i| i.default.as_deref().is_some_and(|d| d.contains("gaza")));
+        assert!(takes_the_word(&carried), "the word is the caller's: {:?}", carried.inputs);
+        assert_ne!(carried.id, stale.id, "the call that carries the word is a route of its own");
+        assert!(!takes_the_word(&stale), "the one from the walk that never named the word binds nothing: {:?}", stale.inputs);
+        let stale_step = stale.graph.steps.last().expect("a target");
         assert!(stale_step.url.contains("%7B%7D"), "and keeps the empty JSON: {}", stale_step.url);
     }
 
@@ -8816,6 +9584,53 @@ mod tests {
         }
     }
 
+    /// The walks that exposed it, each the first ask on a fresh node, made up: a value the site has nothing for. A
+    /// library's search page, a shell, whose own call answered its envelope alone (the ask said back, the cache's
+    /// bookkeeping, no records place), and a shop's search page rendered on the server that said under its headings
+    /// it found nothing and linked only from its frame. Each was learned into a route and its answer said as
+    /// answered. A walk that saw no record teaches no route, and says the site has nothing for the value; the same
+    /// walks for a value with records learn their call.
+    #[test]
+    fn a_first_walk_of_a_value_the_site_has_nothing_for_keeps_no_route() {
+        store::scratch_home("first-walk-nothing");
+        let goal = "items matching this search";
+        let shell = "<!doctype html><html><head><title>Search</title><script src=\"/app.js\"></script></head><body><app-root></app-root></body></html>";
+        let search = |q: &str, hits: serde_json::Value| {
+            let page = format!("https://lib.example/search?query={q}");
+            let mut answer = serde_json::json!({ "request": { "client_request_parameters": { "client_url": page, "user_query": q } },
+                "caching": { "search": { "name": "PX-1x7o:XX-T:sr-Q:9ad9ba12+CS:some", "acceptable_names": ["PX-1x7o:XX-T:std-Q:9ad9ba12+CS:some"], "statsd_bucket": "search.cache.metadata.search_results" } } });
+            if !hits.is_null() {
+                answer["response"] = serde_json::json!({ "body": { "hits": { "hits": hits } } });
+            }
+            let call = format!("https://lib.example/services/search/page?user_query={q}&hits_per_page=50&client_url=https%3A%2F%2Flib.example%2Fsearch%3Fquery%3D{q}");
+            let trace = Trace { exchanges: vec![walked("GET", &page, shell, true), walked("GET", &call, &answer.to_string(), false)], inputs: walk_inputs(&page, &[], &[]) };
+            corpus::read(&page, goal, trace, &[], None)
+        };
+        let none = search("qzxvkjw", serde_json::Value::Null);
+        assert!(none.call.is_empty() && none.none.as_deref().is_some_and(|w| w.contains("lists nothing")), "the envelope alone: {none:?}");
+        let hits: Vec<serde_json::Value> = ["The road goes ever on", "Letters from the hills", "Maps of the far west"].iter().map(|t| serde_json::json!({ "title": format!("Tolkien: {t}"), "identifier": t.replace(' ', "-") })).collect();
+        let found = search("tolkien", serde_json::json!(hits));
+        assert!(found.call.contains("/services/search/page"), "with records: {found:?}");
+
+        let rendered = |q: &str, found: &str| {
+            let page = format!("https://shop.example/search/?q={q}");
+            let body = format!(
+                "<!doctype html><html><head><title>Search</title></head><body><a href=\"#content\">Skip to main content</a><header><nav><a href=\"/\">Home</a><a href=\"/help/\">Help</a></nav></header>\
+                 <main id=\"content\"><div><h2>Filter by <a href=\"/categories/\">category</a></h2><form><ul><li><input type=\"checkbox\" id=\"c1\"><label for=\"c1\">Lamps</label></li></ul></form></div>\
+                 <div><h2>Search results</h2><p><strong>{n}</strong> items for \"{q}\"</p>{found}</div></main><footer><a href=\"/about/\">About</a></footer>\
+                 <div><a href=\"https://sponsor-one.example/\">Sponsor One, gold sponsor</a><a href=\"https://sponsor-two.example/\">Sponsor Two, silver sponsor</a><a href=\"/sitemap/\">Site map</a></div></body></html>",
+                n = if found.contains("card") { 3 } else { 0 }
+            );
+            let trace = Trace { exchanges: vec![walked("GET", &page, &body, true)], inputs: walk_inputs(&page, &[], &[]) };
+            corpus::read(&page, goal, trace, &[], None)
+        };
+        let none = rendered("qzxvkjw", "<div><p>There was nothing for 'qzxvkjw'</p></div>");
+        assert!(none.call.is_empty() && none.none.as_deref().is_some_and(|w| w.contains("lists nothing")), "the page's frame alone: {none:?}");
+        let cards: String = ["brass", "desk", "floor"].iter().map(|k| format!("<a class=\"card\" href=\"/item/{k}-lamp/\"><h3>{k} lamp</h3><p>A {k} lamp for the reading corner, in three finishes.</p></a>")).collect();
+        let found = rendered("lamp", &cards);
+        assert!(found.call.contains("/search/"), "with results, the page: {found:?}");
+    }
+
     /// Two walks of a shop's search for two words, as a learn has them: the page, an earlier call, and the search.
     fn walked_twice(earlier: &dyn Fn(&str) -> Exchange, search: &dyn Fn(&str) -> Exchange) -> (Trace, Vec<(Trace, Vec<unbrowse_learn::trace::Probe>)>) {
         let walk = |word: &str| {
@@ -8829,9 +9644,52 @@ mod tests {
         format!(r#"{{"results":[{}]}}"#, (0..6).map(|n| format!(r#"{{"id":"p{n}","name":"{word} number {n}"}}"#)).collect::<Vec<_>>().join(","))
     }
 
-    /// The route every caller of `route_of` gets, with the switch off: a test reads, and never sets, the switch.
+    /// A walk of a shop's search page for `word`, as a learn has it: the page, its results call (records, or an empty
+    /// list for a word nobody searches for), and a counts call at the same address that asks no results and answers a
+    /// frame of counts either way.
+    fn a_search_walk(word: &str, found: bool) -> Trace {
+        let root = format!("https://shop.example/search?q={word}");
+        let results = if found { records(word) } else { r#"{"results":[]}"#.to_string() };
+        let n = if found { 14 } else { 0 };
+        let counts = format!(r#"{{"query":"{word}","results":[],"counts":{{"lamps":{n},"jars":{}}}}}"#, n / 2);
+        Trace {
+            exchanges: vec![
+                walked("GET", &root, "<html><body>a shop</body></html>", true),
+                walked("GET", &format!("https://shop.example/api/find?q={word}&per=20"), &results, false),
+                walked("GET", &format!("https://shop.example/api/find?q={word}&per=0"), &counts, false),
+            ],
+            inputs: walk_inputs(&root, &[], &[]),
+        }
+    }
+
+    /// The page walked for a word nobody searches for found nothing: its results call answered an empty list where
+    /// this walk's answered records. It is no sighting of the answer: the learn passes it over for the next walk with
+    /// records, else the walk stands alone, as if it had never been walked. Learned from the walk that found nothing,
+    /// the walk with records is no sighting of its counts call either.
+    #[test]
+    fn a_walk_that_found_nothing_is_no_sighting_of_the_answer() {
+        let (now, nothing, kettle) = (a_search_walk("lantern", true), a_search_walk("qzxvorb", false), a_search_walk("kettle", true));
+        assert!(parts_on_records(&now, Some(1), &nothing), "the results call holds records here and none there");
+        assert!(parts_on_records(&now, Some(2), &nothing), "the counts call is settled on, and the page's own call for the word parts them");
+        assert!(!parts_on_records(&now, Some(1), &kettle), "two walks with records are two sightings");
+        assert!(parts_on_records(&nothing, Some(2), &kettle), "the walk that found nothing, learned with one that found records");
+        let root = "https://shop.example/search?q=lantern";
+        let graph = |history: &[&Trace], by_example: bool| {
+            let history: Vec<(Trace, Vec<unbrowse_learn::trace::Probe>)> = history.iter().map(|t| ((*t).clone(), Vec::new())).collect();
+            let route = route_of_by(&now, 1, "search the shop", root, true, &[], &history, None, by_example).unwrap();
+            (serde_json::to_string(&route.graph).unwrap(), route.body.map(|b| b.tests.iter().map(|t| t.sightings.len()).collect::<Vec<_>>()))
+        };
+        for by_example in [false, true] {
+            assert_eq!(graph(&[&nothing, &kettle], by_example), graph(&[&kettle], by_example), "the next walk with records is the second sighting (by example: {by_example})");
+            assert_eq!(graph(&[&nothing], by_example), graph(&[], by_example), "else the walk stands alone (by example: {by_example})");
+        }
+        assert_ne!(graph(&[&kettle], true).1, graph(&[], true).1, "a walk with records is a second sighting of the call");
+    }
+
+    /// The route `route_of` gives with the switch off (`UNBROWSE_LEARN_BY_EXAMPLE=0`, the classifier's), on this thread.
     fn as_every_caller_gets(trace: &Trace, index: usize, root: &str, history: &[(Trace, Vec<unbrowse_learn::trace::Probe>)]) -> Option<String> {
-        std::env::var_os("UNBROWSE_LEARN_BY_EXAMPLE").is_none().then(|| serde_json::to_string(&route_of(trace, index, "search the shop", root, true, &[], history, None).unwrap()).unwrap())
+        let _classifier = by_the_classifier();
+        Some(serde_json::to_string(&route_of(trace, index, "search the shop", root, true, &[], history, None).unwrap()).unwrap())
     }
 
     /// One walk ties a number the search sends to an advert's earlier reply that holds it; both walks send the same
@@ -8839,6 +9697,7 @@ mod tests {
     /// one `route_of` gives every caller.
     #[test]
     fn by_example_a_value_two_walks_send_the_same_is_the_calls_own_text() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let advert = |_: &str| walked("GET", "https://ads.shop.example/slot", r#"{"placement":"8842190117"}"#, false);
         let search = |word: &str| walked("GET", &format!("https://shop.example/api/search?q={word}&placement=8842190117"), &records(word), false);
         let (first, history) = walked_twice(&advert, &search);
@@ -8861,6 +9720,7 @@ mod tests {
     /// route: the same route by example as with the switch off, with the body it was learned as beside it.
     #[test]
     fn by_example_a_call_the_learner_cannot_say_as_a_graph_keeps_the_classifiers_route() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let token = |word: &str| walked("GET", "https://shop.example/api/token", &format!(r#"{{"token":"tok_{}"}}"#, if word == "lamp" { "9f8e7d6c5b4a" } else { "1a2b3c4d5e6f" }), false);
         let search = |word: &str| {
             let mut e = walked("POST", "https://shop.example/api/search", &records(word), false);
@@ -9025,6 +9885,30 @@ mod tests {
         assert!(sent.contains("page_handle=after-6") && sent.contains(&format!("q={}", twice("green chair"))), "the next page, through the body: {sent}");
     }
 
+    /// The first ask, learned from one walk: the body by example is written from that one sighting, and a pass after
+    /// the learn (reading on to the next page) edits the graph the body is laid over, so a call for the next page sends
+    /// the page's handle through the body, and the word as the page writes it.
+    #[test]
+    fn by_example_from_one_walk_a_call_for_the_next_page_sends_what_a_later_pass_opened() {
+        store::scratch_home("by-example-one-walk-next-page");
+        let (base, asked) = a_shop_on_this_machine();
+        let twice = |word: &str| url::form_urlencoded::byte_serialize(word.replace(' ', "+").as_bytes()).collect::<String>().replace('%', "%25");
+        let (first, _) = two_walks_of(&base, &|word| format!("{base}/api/search?q={}", twice(word)));
+        let root = format!("{base}/search?q=red+lamp");
+        let mut route = route_of_by(&first, 1, "search the shop", &root, true, &[], &[], None, true).unwrap();
+        assert!(route.body.is_some(), "one walk writes a body");
+        let step = route.graph.steps.last_mut().unwrap();
+        unbrowse_learn::paging::place_optional(step, &unbrowse_learn::Loc::Query("page_handle".into()), "page_handle", None);
+        route.inputs = Route::from_graph(route.id.clone(), route.what.clone(), route.root.clone(), route.graph.clone()).unwrap().inputs;
+        route.offer_the_bodys_slots();
+        store::save_route(&route).unwrap();
+        let next = HashMap::from([("q".to_string(), "green chair".to_string()), ("page_handle".to_string(), "after-6".to_string())]);
+        let called = crate::run::calling_the_body(true, || crate::run::call(&route.id, &next, "You")).unwrap();
+        assert!(called.ok, "{:?}", called.error);
+        let sent = last_search(&asked);
+        assert!(sent.contains("page_handle=after-6") && sent.contains(&format!("q={}", twice("green chair"))), "the next page, through the body: {sent}");
+    }
+
     /// A shop on this machine that answers each request as `answer` says (its status, type and body), and keeps the
     /// address of every request it is asked, as sent.
     fn a_site_on_this_machine(answer: impl Fn(&url::Url) -> (u16, &'static str, String) + Send + 'static) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
@@ -9091,6 +9975,7 @@ mod tests {
     /// and body untouched.
     #[test]
     fn a_route_whose_call_drifts_is_replaced_by_one_learned_from_its_plan_and_the_old_is_retired_not_edited() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         store::scratch_home("learned-again");
         let (base, asked) = a_site_on_this_machine(a_shop_whose_search_moved);
         let old = learned_by_example_on(&base, "/api/search");
@@ -9458,6 +10343,28 @@ mod tests {
     /// would turn the call's own `ajax=true` into an option nobody sends, and every call after into the page.
     #[test]
     fn trying_the_page_never_takes_the_page_for_a_repeat_of_its_data_call() {
+        let _old = crate::learn::own_asks::as_the_old_node();
+        let url = "https://shop.example/tag/lamp/?q=lamp";
+        let answer = serde_json::json!({ "mods": { "listItems": [{ "name": "desk lamp", "price": "9.99" }] } }).to_string();
+        let data = |page: &str| walked("GET", &format!("https://shop.example/tag/lamp/?ajax=true&page={page}&q=lamp"), &answer, false);
+        let learned = Trace { exchanges: vec![data("1")], inputs: walk_inputs(url, &[], &[]) };
+        // The classifier's graph (`UNBROWSE_LEARN_BY_EXAMPLE=0`) says the call's own `ajax=true` is its constant; the
+        // twin below holds the default learner to the same behaviour.
+        let mut route = route_of_by(&learned, 0, "search lamps", url, true, &[], &[], None, false).unwrap();
+        let tried = Trace { exchanges: vec![walked("GET", url, "<html><body>lamps</body></html>", true), data("1"), data("2")], inputs: Vec::new() };
+        what_the_page_took(&mut route, &tried);
+        let step = route.graph.steps.last().unwrap();
+        let ajax = step.fields.iter().find(|f| f.loc == unbrowse_learn::Loc::Query("ajax".into())).unwrap();
+        assert!(matches!(&ajax.class, unbrowse_learn::Class::Constant { value, .. } if value == "true"), "{:?}", ajax.class);
+        assert!(route.inputs.iter().all(|i| i.name != "ajax"), "{:?}", route.inputs);
+        assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Count { input: "page".into(), step: 1 }), "its own repeats still say what it does");
+    }
+
+    /// [`trying_the_page_never_takes_the_page_for_a_repeat_of_its_data_call`] on the default learner: after trying the
+    /// page, the call still sends its own `ajax=true`, nobody is asked for it, and its own repeats say how it pages.
+    #[test]
+    fn by_default_trying_the_page_never_takes_the_page_for_a_repeat_of_its_data_call() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let url = "https://shop.example/tag/lamp/?q=lamp";
         let answer = serde_json::json!({ "mods": { "listItems": [{ "name": "desk lamp", "price": "9.99" }] } }).to_string();
         let data = |page: &str| walked("GET", &format!("https://shop.example/tag/lamp/?ajax=true&page={page}&q=lamp"), &answer, false);
@@ -9466,8 +10373,12 @@ mod tests {
         let tried = Trace { exchanges: vec![walked("GET", url, "<html><body>lamps</body></html>", true), data("1"), data("2")], inputs: Vec::new() };
         what_the_page_took(&mut route, &tried);
         let step = route.graph.steps.last().unwrap();
-        let ajax = step.fields.iter().find(|f| f.loc == unbrowse_learn::Loc::Query("ajax".into())).unwrap();
-        assert!(matches!(&ajax.class, unbrowse_learn::Class::Constant { value, .. } if value == "true"), "{:?}", ajax.class);
+        // Its own value, whether the learner calls it the site's constant or, from one walk, a value sent as walked.
+        let sends_its_own = step.fields.iter().any(|f| {
+            f.loc == unbrowse_learn::Loc::Query("ajax".into())
+                && matches!(&f.class, unbrowse_learn::Class::Constant { value, .. } | unbrowse_learn::Class::Unconfirmed { value } if value == "true")
+        });
+        assert!(sends_its_own, "the call sends its own ajax=true: {} {:?}", step.url, step.fields);
         assert!(route.inputs.iter().all(|i| i.name != "ajax"), "{:?}", route.inputs);
         assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Count { input: "page".into(), step: 1 }), "its own repeats still say what it does");
     }
@@ -10962,6 +11873,7 @@ $(document).ready(function() {
     /// item's internal id the call sends is read from that page.
     #[test]
     fn what_was_sent_from_a_page_names_the_page_by_its_address() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let line = |t: f64, kind: &str, method: &str, url: &str, mime: &str, post: &str, body: &str| {
             let post = if post.is_empty() { String::new() } else { format!(r#","postData":{{"mimeType":"application/json","text":{}}}"#, serde_json::to_string(post).unwrap()) };
             format!(
@@ -11253,5 +12165,161 @@ mod mint_trial_tests {
             "exchange": 1, "method": "POST", "status": 200, "url": "https://shop.example/api/b", "needs_browser": false, "fields": []
         })).unwrap();
         assert_eq!(walked_value(&trace, &step, "w-payload-source"), Some("two".into()));
+    }
+}
+
+#[cfg(test)]
+mod own_ask_tests {
+    use super::own_asks::{holding, Ask};
+    use super::*;
+
+    /// A plain GET route on `site` that takes one word, `q`, in its query.
+    fn a_route_on(site: &str) -> Route {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("https://{site}/api/search?q={{q}}"), "needs_browser": false,
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "rust" }] }]
+        }))
+        .unwrap();
+        Route::from_graph("held".into(), "search".into(), format!("https://{site}/search?q=rust"), graph).unwrap()
+    }
+
+    /// A second look that is held walks nothing and asks nothing, says so once, and leaves no site waiting for its
+    /// verdict.
+    #[test]
+    fn a_held_second_look_walks_nothing() {
+        let url = "https://second-look-held.example/search?q=rust";
+        let route = a_route_on("second-look-held.example");
+        verification_begins(url);
+        assert!(verifying(url));
+        let ((), said) = holding(Ask::SecondLook, || verify_learned(&Walks::default(), url, "search", "You", "no-such-walk", &route, None));
+        assert_eq!(said, vec!["   [own-ask] held: second-look at learn::verify_learned".to_string()]);
+        assert!(!verifying(url), "no later ask waits for a verdict that never comes");
+    }
+
+    /// A held nonsense probe sends the site no made-up value, and each probe gives the answer it gives when it could
+    /// not tell: the route as learned, an unasked hearing, no piece of the address taken from the caller.
+    #[test]
+    fn a_held_nonsense_probe_asks_nothing_and_concludes_nothing() {
+        let route = a_route_on("nonsense-held.example");
+        let mut asked = 0;
+        let ((), said) = holding(Ask::Nonsense, || {
+            let mut answers = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+                asked += 1;
+                Some(serde_json::json!({ "items": ["one"] }))
+            };
+            assert!(matches!(hears_with(&route, &["rust".to_string()], &mut answers), Hears::Unasked(_)));
+            assert_eq!(serde_json::to_value(spaced_with(route.clone(), "", &mut answers)).unwrap(), serde_json::to_value(&route).unwrap());
+            assert_eq!(serde_json::to_value(held_where_with(route.clone(), &mut answers)).unwrap(), serde_json::to_value(&route).unwrap());
+            let mut answered = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+                asked += 1;
+                true
+            };
+            assert_eq!(serde_json::to_value(the_calls_address_with(route.clone(), &mut answered)).unwrap(), serde_json::to_value(&route).unwrap());
+            let mut status_of = |_: &str| {
+                asked += 1;
+                Some(404)
+            };
+            let in_path = vec![("part1".to_string(), "search".to_string()), ("part2".to_string(), "rust".to_string())];
+            assert!(trial::of_the_address("https://nonsense-held.example/search/rust", &in_path, &[], &mut status_of).is_empty());
+        });
+        assert_eq!(asked, 0, "no made-up value reached the site");
+        let at: Vec<&str> = said.iter().filter_map(|l| l.strip_prefix("   [own-ask] held: nonsense at ")).collect();
+        assert_eq!(at, ["learn::hears_with", "learn::spaced_with", "learn::held_where_with", "learn::the_calls_address_with", "learn::trial::of_the_address"]);
+    }
+
+    /// The site, failing any test that asks it anything.
+    struct Unasked;
+    impl unbrowse_learn::lab::site::Site for Unasked {
+        fn ask(&mut self, _: &unbrowse_learn::route::Step, _: &unbrowse_learn::route::Built) -> unbrowse_learn::lab::site::Said {
+            panic!("the site was asked")
+        }
+    }
+
+    /// Shrinking held, a route the page signs is not tried plain or shorter, and a route learned by example is not
+    /// put to the four tests and shrunk: it stands as walked, and the site is asked nothing.
+    #[test]
+    fn a_held_shrink_asks_the_site_nothing() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "page": "https://shrink-held.example/search",
+            "scripts": [{ "url": "https://shrink-held.example/app.js", "body": "headers['x-app']=1" }],
+            "steps": [{
+                "exchange": 0, "method": "POST", "status": 200, "url": "https://shrink-held.example/api/search", "needs_browser": true, "page_signed": true,
+                "page_producers": [{ "loc": { "in": "header", "key": "x-app" }, "producer": { "script": "https://shrink-held.example/app.js", "at": 1 } }],
+                "fields": [{ "loc": { "in": "header", "key": "content-type" }, "class": "constant", "value": "application/json" }]
+            }]
+        }))
+        .unwrap();
+        let mut route = Route::from_graph("r".into(), "search".into(), "https://shrink-held.example/".into(), graph).unwrap();
+        route.browser_assisted = true;
+        let plain = a_route_on("shrink-held.example");
+        let mut asked = 0;
+        let ((kept, checking), said) = holding(Ask::Shrink, || {
+            let mut answers = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+                asked += 1;
+                true
+            };
+            let kept = mint_trial_as_walked(route.clone(), &Trace { exchanges: vec![], inputs: vec![] }, &mut answers, &mut |_| true);
+            (kept, checked::checked_with(&plain, &[], &HashMap::new(), 0, &mut Unasked))
+        });
+        assert_eq!(asked, 0);
+        assert!(kept.graph.steps[0].is_page_signed() && kept.browser_assisted, "the step keeps what the page writes");
+        assert!(checking.route.checked.is_none() && checking.said.contains("shrinking is held"));
+        let at: Vec<&str> = said.iter().filter_map(|l| l.strip_prefix("   [own-ask] held: shrink at ")).collect();
+        assert_eq!(at, ["learn::mint_trial_as_walked", "learn::checked::checked_with"]);
+    }
+
+    /// A held paging trial asks the site nothing: a route the page's own next link said reads on by `page` keeps
+    /// that, unasked, where the trial would have asked the site for its first and next pages.
+    #[test]
+    fn a_held_paging_trial_asks_the_site_nothing() {
+        let _old = crate::learn::own_asks::as_the_old_node();
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://paging-held.example/api/search?q={q}&page={page}", "needs_browser": false,
+                "fields": [
+                    { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "rust" },
+                    { "loc": { "in": "query", "key": "page" }, "class": "input", "name": "page", "secret": false, "default": "1", "optional": true }
+                ] }]
+        }))
+        .unwrap();
+        let mut linked = Route::from_graph("held".into(), "search".into(), "https://paging-held.example/search?q=rust".into(), graph).unwrap();
+        linked.paging = Some(unbrowse_learn::paging::Paging::Count { input: "page".into(), step: 1 });
+        let mut asked = 0;
+        let mut answers = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+            asked += 1;
+            Some(serde_json::json!({ "items": ["one", "two", "three"] }))
+        };
+        let _ = read_on_by_trial_with(linked.clone(), None, false, &mut answers);
+        assert!(asked > 0, "unheld, the trial asks the site for the first and next pages");
+        asked = 0;
+        let (kept, said) = holding(Ask::Paging, || {
+            let mut answers = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+                asked += 1;
+                Some(serde_json::json!({ "items": ["one", "two", "three"] }))
+            };
+            read_on_by_trial_with(linked.clone(), Some("lamp"), false, &mut answers)
+        });
+        assert_eq!(asked, 0, "held, the site is asked nothing");
+        assert_eq!(serde_json::to_value(&kept).unwrap(), serde_json::to_value(&linked).unwrap(), "the route reads on as the page's link said");
+        assert_eq!(said, vec!["   [own-ask] held: paging at learn::read_on_by_trial_for".to_string()]);
+    }
+
+    /// A held try of the page starts no browser: a route whose try is due is not tried, and says so once; one whose
+    /// try is not due says nothing.
+    #[test]
+    fn a_held_try_starts_no_browser() {
+        let _old = crate::learn::own_asks::as_the_old_node();
+        let due = a_route_on("try-held.example");
+        let now = PAGE_TRY_GAP + 1;
+        assert!(page_try_starts(&due, now, "a test"), "unheld, the try is due and starts");
+        let (started, said) = holding(Ask::Try, || page_try_starts(&due, now, "a test"));
+        assert!(!started);
+        assert_eq!(said, vec!["   [own-ask] held: try at a test".to_string()]);
+        let mut tried = due.clone();
+        tried.tried_page = true;
+        let (started, said) = holding(Ask::Try, || page_try_starts(&tried, now, "a test"));
+        assert!(!started && said.is_empty(), "a try that was not due is not counted as held");
     }
 }
