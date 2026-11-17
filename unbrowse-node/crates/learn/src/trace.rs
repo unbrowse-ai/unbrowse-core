@@ -122,6 +122,12 @@ thread_local! {
     static DECODER_RUNS_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The decoders this thread's learn has set (`DecodedGuard`): what `own_json` reads a reply no standard reader reads
+/// through, so part of what any reading built on it depends on.
+pub fn decoders_in_force() -> std::rc::Rc<Vec<String>> {
+    DECODERS.with(|d| d.borrow().clone())
+}
+
 /// How many times a decoder has been run over a reply on this thread ([`decoded_overlay`]): each is one child process
 /// started in the sandbox (`generated::decode`).
 pub fn decoder_runs() -> usize {
