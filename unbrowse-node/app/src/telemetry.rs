@@ -374,7 +374,7 @@ pub fn load_or_create(path: &std::path::Path) -> (Saved, bool) {
     }
 }
 
-/// This install's random id, made on first use (bug reports use it for the relay's daily count, never to name you).
+/// This install's random id, made on first use. Bug reports use it for the relay's daily count; a linked node's events to the site (`link::tell`) carry it, so the owner's sign-in joins it to their wallet (UNB-179).
 pub fn install_id() -> String {
     load_or_create(&path()).0.install_id
 }
