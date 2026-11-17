@@ -501,6 +501,7 @@ pub fn misread(comptime V: type, comptime W: type, comptime path: []const u8) ?[
 fn nodeName(comptime name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "Route")) return "KeptRoute";
     if (std.mem.eql(u8, name, "Login")) return "VaultLogin";
+    if (std.mem.eql(u8, name, "Card")) return "VaultCard";
     return name;
 }
 
