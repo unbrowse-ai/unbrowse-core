@@ -268,15 +268,28 @@ def old_copy_at(to: Path) -> bool:
     return "SKILL.md" in now and all(h in OLD_SKILL_FILES.get(n, ()) for n, h in now.items())
 
 
+def kept_dir(to: Path) -> Path:
+    """Where a skill folder that isn't ours is kept: `unbrowse-kept` beside the skills folder (`~/.claude/unbrowse-kept`
+    for `~/.claude/skills/unbrowse`), not in it, so the agent doesn't load the old copy as a second skill."""
+    return to.parent.parent / "unbrowse-kept"
+
+
 def _move_aside(to: Path) -> Path:
-    """Moves what is at `to` to `<to>.before-unbrowse-<local time>` (`-<n>` added if that is taken)."""
+    """Moves what is at `to` to `kept_dir(to)/<name>.before-unbrowse-<local time>` (`-<n>` added if that is taken). A
+    link is kept as a link to the same place, its target made absolute so the move can't break it."""
     stamp = time.strftime("%Y%m%d%H%M%S")
-    kept = to.with_name(f"{to.name}.before-unbrowse-{stamp}")
+    where = kept_dir(to)
+    where.mkdir(parents=True, exist_ok=True)
+    kept = where / f"{to.name}.before-unbrowse-{stamp}"
     n = 0
     while os.path.lexists(kept):
         n += 1
-        kept = to.with_name(f"{to.name}.before-unbrowse-{stamp}-{n}")
-    os.rename(to, kept)
+        kept = where / f"{to.name}.before-unbrowse-{stamp}-{n}"
+    if to.is_symlink():
+        os.symlink(os.path.join(os.path.dirname(to), os.readlink(to)), kept)
+        os.unlink(to)
+    else:
+        os.rename(to, kept)
     return kept
 
 
