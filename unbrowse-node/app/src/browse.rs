@@ -799,6 +799,18 @@ pub(crate) fn may_picture(site: &str, tab: &str, shown: impl FnOnce() -> Option<
     Err(format!("this page holds a secret the node filled from the vault or the owner typed by hand, and the node can't say the secret is painted nowhere on it (a field showing it as text, the page saying it, a frame of the site's it can't read), so it takes no picture of it: a picture shows what is painted. Mask the field again (the page's own show/hide), or meet the check before the fill next time. {HOLD_RELEASES}"))
 }
 
+/// Whether a command only reads the page, and so goes on while the owner has it (`page_policy`): its address, its
+/// title, its text, a count, a box or a style, whether an element is visible, enabled or checked, a snapshot, a
+/// picture. Not a field's value, its markup or an attribute (the owner may be typing into that field), a `find` (it can
+/// click or fill), a wait, or a script.
+fn only_reads(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("snapshot" | "screenshot" | "is") => true,
+        Some("get") => matches!(args.get(1).map(String::as_str), Some("url" | "title" | "text" | "count" | "box" | "styles")),
+        _ => false,
+    }
+}
+
 /// Whether a command's answer says what is on the page: its fields, its markup, its text, or the address a form sent by
 /// GET leaves a value in. A count, a box or a style says nothing a field holds, and the node's own replay of a sign-in
 /// reads a count.
@@ -1574,11 +1586,14 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         let _ = std::fs::write(page_file(&site), u.as_str());
     }
     let closes = args.first().is_some_and(|v| v == "close");
+    // A read while the owner has the page (`page_policy` let it by) leaves their window as it is: no tab is closed
+    // under them, and the page they see stays in front.
+    let owners = crate::hands::busy(&site).is_some();
     let out = if closes {
         close(&site, &tab)?
     } else {
         // Tabs gone idle close, and a new one finds room, before this one acts.
-        if session != HEAL {
+        if session != HEAL && !owners {
             sweep(&site, Some(&tab));
         }
         let out = Said::of(run(&site, Some(&tab), &script_timeout_first(args))?);
@@ -1588,8 +1603,8 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
                 opened.push(site.clone());
             }
             drop(opened);
-            // The node's own heal is never the page the owner is shown.
-            if session != HEAL {
+            // The node's own heal is never the page the owner is shown, nor is an agent's read while they have it.
+            if session != HEAL && !owners {
                 in_front(&site, session);
             }
         }
@@ -2067,9 +2082,12 @@ pub(crate) fn page_policy(site: &str, session: &str, args: &[String]) -> Result<
     if let Some(why) = tab_taken_from(&tab, args) {
         return Err(why);
     }
-    // The owner has the page: it is theirs until they give it back.
+    // The owner has the page: it is theirs to change until they give it back. An agent still reads it (B04, Lewis, 18
+    // Nov 2026): a read changes nothing the owner sees, and the holds below still keep a secret out of what it reads.
     if let Some(why) = crate::hands::busy(site) {
-        return Err(why);
+        if !only_reads(args) {
+            return Err(why);
+        }
     }
     let settings = store::load_settings();
     if settings.paused {

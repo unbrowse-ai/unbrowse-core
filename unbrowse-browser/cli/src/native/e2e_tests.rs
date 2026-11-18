@@ -5762,7 +5762,7 @@ async fn e2e_click_reports_covering_overlay() {
     assert_eq!(resp["success"], false, "covered target should fail: {resp}");
     let error = resp["error"].as_str().unwrap_or_default();
     assert!(
-        error.contains("covered by <div#consent-banner>"),
+        error.contains("covered by <div#consent-banner (a cookie or consent banner), which holds button \"Dismiss\">"),
         "unexpected covered-click error: {}",
         error
     );
@@ -5883,7 +5883,7 @@ async fn e2e_a_part_of_the_targets_own_control_is_not_a_cover() {
     .await;
     assert_eq!(resp["success"], false, "a cover holding another control is a cover: {resp}");
     let error = resp["error"].as_str().unwrap_or_default();
-    assert!(error.contains("covered by <div#mask>"), "unexpected covered-click error: {error}");
+    assert!(error.contains("covered by <div#mask, which holds button \"Other\">"), "unexpected covered-click error: {error}");
     assert_eq!(text_of(&mut state, "#result").await, "menu open");
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
@@ -6052,7 +6052,8 @@ async fn e2e_a_fill_reaches_react_and_vue_inputs_and_an_empty_field_is_no_succes
 
 /// B06: a click is not refused as covered when what is drawn over the target is its own label (`for=`, or a label
 /// wrapping it) or a part of the target itself (an icon in a button). A label of another control over it still is a
-/// cover, and the refusal names it.
+/// cover, and the refusal names it. Each label sits beside a link ("I accept the terms"), so the wrapper holds another
+/// control and only the label makes the click the target's.
 #[tokio::test]
 #[ignore]
 async fn e2e_a_label_or_a_part_of_the_control_over_it_is_not_a_cover() {
@@ -6067,11 +6068,13 @@ async fn e2e_a_label_or_a_part_of_the_control_over_it_is_not_a_cover() {
                 <input id="terms" type="checkbox" style="position:absolute;inset:0;opacity:0;margin:0"
                     onchange="document.getElementById('result').textContent='terms:'+this.checked">
                 <label for="terms" style="position:absolute;inset:0;z-index:1"><span class="box" style="display:block;width:40px;height:24px"></span></label>
+                <a href="/terms" style="position:absolute;left:50px;top:0">the terms</a>
             </div>
             <label class="switch" style="position:relative;display:block;width:40px;height:24px;margin-top:16px">
                 <input id="wifi" type="checkbox" style="position:absolute;inset:0;opacity:0;margin:0"
                     onchange="document.getElementById('result').textContent='wifi:'+this.checked">
                 <span class="slider" style="position:absolute;inset:0;z-index:1"></span>
+                <a href="/wifi-help" style="position:absolute;left:50px;top:0">help</a>
             </label>
             <button id="star" style="position:relative;width:80px;height:30px;margin-top:16px"
                 onclick="document.getElementById('result').textContent='starred'"><span style="position:absolute;inset:0">&#9733;</span></button>
