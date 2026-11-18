@@ -298,7 +298,7 @@ pub fn set_active_frame(frame_id: Option<&str>) {
         .unwrap() = frame_id.map(String::from);
 }
 
-fn active_frame() -> Option<String> {
+pub(super) fn active_frame() -> Option<String> {
     ACTIVE_FRAME.get().and_then(|m| m.lock().unwrap().clone())
 }
 
@@ -336,6 +336,25 @@ pub(super) async fn frame_owner_object_id(
         .object
         .object_id
         .ok_or_else(|| format!("No objectId for the owner element of frame {}", frame_id))
+}
+
+/// The element that holds `frame_id` (its `<iframe>`), as the session its document is in and an object handle on it.
+/// It is looked for in the page's own session and in each other frame's, never in the frame's own session
+/// (`frame_session`, when it has one of its own): a frame never holds itself. Err when no document here holds it.
+pub(super) async fn frame_owner_in(
+    client: &CdpClient,
+    page_session: &str,
+    frame_session: &str,
+    frame_id: &str,
+    iframe_sessions: &HashMap<String, String>,
+) -> Result<(String, String), String> {
+    let others = iframe_sessions.values().map(String::as_str).filter(|s| *s != frame_session && *s != page_session);
+    for candidate in std::iter::once(page_session).chain(others) {
+        if let Ok(object) = frame_owner_object_id(client, candidate, frame_id).await {
+            return Ok((candidate.to_string(), object));
+        }
+    }
+    Err(format!("no document here holds frame {frame_id}"))
 }
 
 /// Find a selector inside a same-process iframe and return its center in

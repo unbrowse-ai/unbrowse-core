@@ -117,172 +117,31 @@ test('macOS ARM64 launcher keeps selecting the ARM64 executable', async (t) => {
   assert.deepEqual(result.stdout.trim().split('\n'), ['arm64-binary-ran', ...args]);
 });
 
-// The install, run for real against a fake network: `https.get` answers the binary as `plan` says, the release's
-// SHA256SUMS as `plan.sums` says (by default, listing the binary that works), and `npm prefix -g` names `prefix`. Each
-// address asked for is written to stderr as `GET <url>`.
-const BINARY = 'agent-browser-darwin-arm64';
-const WORKS = '#!/bin/sh\necho agent-browser\n';
-const sha256 = (text) => createHash('sha256').update(text).digest('hex');
-const SUMS = `${sha256('another file')}  agent-browser-linux-x64\n${sha256(WORKS)}  ${BINARY}\n`;
-const RELEASE = 'https://github.com/unbrowse-ai/unbrowse-core/releases/download/v0.0.1';
-
-async function packageAt(t, root) {
-  const top = await mkdtemp(join(tmpdir(), 'agent-browser-install-'));
-  t.after(() => rm(top, { recursive: true, force: true }));
-  const packageRoot = join(top, root);
+async function packageAt(t) {
+  const packageRoot = await mkdtemp(join(tmpdir(), 'agent-browser-install-'));
+  t.after(() => rm(packageRoot, { recursive: true, force: true }));
   await mkdir(join(packageRoot, 'scripts'), { recursive: true });
   await mkdir(join(packageRoot, 'bin'), { recursive: true });
   await writeFile(join(packageRoot, 'package.json'), '{"type":"module","version":"0.0.1"}\n');
-  await writeFile(join(packageRoot, 'bin', 'agent-browser.js'), '// the wrapper\n');
   await copyFile(postinstallPath, join(packageRoot, 'scripts', 'postinstall.js'));
-  return { top, packageRoot, binary: join(packageRoot, 'bin', BINARY) };
+  return packageRoot;
 }
 
-async function install({ packageRoot }, plan, prefix = join(packageRoot, 'no-global')) {
-  const bootstrapPath = join(packageRoot, 'bootstrap.mjs');
-  await writeFile(
-    bootstrapPath,
-    `import { createRequire, syncBuiltinESMExports } from 'node:module';
+test('postinstall_never_downloads_an_unsigned_github_release_binary', async (t) => {
+  const packageRoot = await packageAt(t);
+  const script = `import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
-import { PassThrough } from 'node:stream';
-
 const require = createRequire(import.meta.url);
-const os = require('node:os');
 const https = require('node:https');
-const childProcess = require('node:child_process');
-const whole = ${JSON.stringify(plan)};
-os.platform = () => 'darwin';
-os.arch = () => 'arm64';
-https.get = (url, answer) => {
-  const request = new EventEmitter();
-  process.stderr.write('GET ' + url + '\\n');
-  const sums = url.endsWith('/SHA256SUMS');
-  const plan = sums ? (whole.sums ?? { body: ${JSON.stringify(SUMS)} }) : whole;
-  setImmediate(() => {
-    if (plan.refuse || (sums && whole.refuse)) return request.emit('error', new Error(plan.refuse ?? whole.refuse));
-    const response = new PassThrough();
-    response.statusCode = plan.status ?? 200;
-    response.headers = plan.length === undefined ? {} : { 'content-length': String(plan.length) };
-    answer(response);
-    if (plan.cut) {
-      response.write(plan.body);
-      setImmediate(() => response.destroy(new Error('aborted')));
-    } else {
-      response.end(plan.body ?? '');
-    }
-  });
-  return request;
-};
-const execSync = childProcess.execSync;
-childProcess.execSync = (command, options) => (command === 'npm prefix -g' ? ${JSON.stringify(prefix)} + '\\n' : execSync(command, options));
+https.get = () => { process.stderr.write('unexpected network request\\n'); return new EventEmitter(); };
 syncBuiltinESMExports();
-
+process.argv[1] = new URL('./scripts/postinstall.js', import.meta.url).pathname;
 await import('./scripts/postinstall.js');
-`,
-  );
-  return spawnSync(process.execPath, [bootstrapPath], { cwd: packageRoot, encoding: 'utf8' });
-}
-
-/** A global `agent-browser` link in `prefix`, pointing where npm points it. */
-async function globalLink(prefix, target) {
-  await mkdir(join(prefix, 'bin'), { recursive: true });
-  const link = join(prefix, 'bin', 'agent-browser');
-  await symlink(target, link);
-  return link;
-}
-
-for (const [what, plan] of [
-  ['a refused download', { status: 404, body: 'Not Found' }],
-  ['a download the connection cut', { body: '#!/bin/sh\n', cut: true }],
-  ['a download shorter than it said', { body: '#!/bin/sh\n', length: 4096 }],
-  ['an answer that does not run', { body: '<html>a proxy page</html>' }],
-]) {
-  test(`${what} keeps no file, so the next install fetches it and never calls it ready`, async (t) => {
-    const p = await packageAt(t, 'pkg');
-    const failed = await install(p, plan);
-    assert.equal(existsSync(p.binary), false, failed.stdout + failed.stderr);
-    assert.doesNotMatch(failed.stdout, /Downloaded native binary/);
-
-    const next = await install(p, { body: WORKS });
-    assert.doesNotMatch(next.stdout, /Native binary ready/);
-    assert.match(next.stdout, /Downloaded native binary/);
-    assert.equal(readFileSync(p.binary, 'utf8'), WORKS);
-  });
-}
-
-const asked = (result) => result.stderr.split('\n').filter((l) => l.startsWith('GET ')).map((l) => l.slice(4));
-
-test("the binary and its checksums come from this repository's release of the package's version", async (t) => {
-  const p = await packageAt(t, 'pkg');
-  const result = await install(p, { body: WORKS });
-  assert.deepEqual(asked(result), [`${RELEASE}/SHA256SUMS`, `${RELEASE}/${BINARY}`], result.stdout);
-  assert.match(result.stdout, /SHA-256 checked/);
-  assert.equal(readFileSync(p.binary, 'utf8'), WORKS);
-});
-
-test("a download whose SHA-256 isn't the release's is refused and kept nowhere, even one that runs", async (t) => {
-  const p = await packageAt(t, 'pkg');
-  const swapped = '#!/bin/sh\necho something else\n';
-  const result = await install(p, { body: swapped });
-  assert.equal(existsSync(p.binary), false, result.stdout);
-  assert.equal(existsSync(`${p.binary}.download`), false);
-  assert.match(result.stdout, new RegExp(`Refused: its SHA-256 is ${sha256(swapped)}, and the release lists ${sha256(WORKS)}`));
-  assert.doesNotMatch(result.stdout, /Downloaded native binary/);
-});
-
-for (const [what, sums] of [
-  ['a release with no SHA256SUMS', { status: 404, body: 'Not Found' }],
-  ['a release whose SHA256SUMS lists no file for this machine', { body: `${sha256(WORKS)}  agent-browser-linux-x64\n` }],
-  ['a SHA256SUMS that cannot be fetched', { refuse: 'no network here' }],
-]) {
-  test(`${what} is skipped, and nothing unchecked is fetched`, async (t) => {
-    const p = await packageAt(t, 'pkg');
-    const result = await install(p, { body: WORKS, sums });
-    assert.deepEqual(asked(result), [`${RELEASE}/SHA256SUMS`], 'the binary itself is never asked for');
-    assert.equal(existsSync(p.binary), false);
-    assert.match(result.stdout, /Skipped the native binary: release v0\.0\.1 of unbrowse-ai\/unbrowse-core lists no SHA-256 for agent-browser-darwin-arm64/);
-    assert.match(result.stdout, /npm run build:native/);
-  });
-}
-
-test('a binary an old install left empty is fetched again, not called ready', async (t) => {
-  const p = await packageAt(t, 'pkg');
-  await writeFile(p.binary, '');
-  const result = await install(p, { body: WORKS });
-  assert.doesNotMatch(result.stdout, /Native binary ready/);
-  assert.equal(readFileSync(p.binary, 'utf8'), WORKS);
-});
-
-test('a binary that runs is ready, and nothing is fetched', async (t) => {
-  const p = await packageAt(t, 'pkg');
-  await writeFile(p.binary, WORKS);
-  const result = await install(p, { refuse: 'no network here' });
-  assert.match(result.stdout, /Native binary ready/);
-});
-
-test('a failed download leaves the global link on the wrapper, which says what went wrong', async (t) => {
-  const p = await packageAt(t, join('prefix', 'lib', 'node_modules', 'agent-browser'));
-  const prefix = join(p.top, 'prefix');
-  const wrapper = join('..', 'lib', 'node_modules', 'agent-browser', 'bin', 'agent-browser.js');
-  const link = await globalLink(prefix, wrapper);
-  await install(p, { status: 404, body: 'Not Found' }, prefix);
-  assert.equal(readlinkSync(link), wrapper);
-});
-
-test('a project install leaves the global link alone', async (t) => {
-  const p = await packageAt(t, join('project', 'node_modules', 'agent-browser'));
-  const prefix = join(p.top, 'prefix');
-  const wrapper = join('..', 'lib', 'node_modules', 'agent-browser', 'bin', 'agent-browser.js');
-  const link = await globalLink(prefix, wrapper);
-  await install(p, { body: WORKS }, prefix);
-  assert.equal(existsSync(p.binary), true);
-  assert.equal(readlinkSync(link), wrapper, "the global command doesn't move into one project's node_modules");
-});
-
-test('a global install that worked points the global link at the native binary', async (t) => {
-  const p = await packageAt(t, join('prefix', 'lib', 'node_modules', 'agent-browser'));
-  const prefix = join(p.top, 'prefix');
-  const link = await globalLink(prefix, join('..', 'lib', 'node_modules', 'agent-browser', 'bin', 'agent-browser.js'));
-  await install(p, { body: WORKS }, prefix);
-  assert.equal(readlinkSync(link), realpathSync(p.binary));
+`;
+  const bootstrap = join(packageRoot, 'bootstrap.mjs');
+  await writeFile(bootstrap, script);
+  const result = spawnSync(process.execPath, [bootstrap], { cwd: packageRoot, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout + result.stderr, /unexpected network request|github\.com\/.+releases/);
+  assert.match(result.stdout, /Install the signed @unbrowse\/browser-/);
 });

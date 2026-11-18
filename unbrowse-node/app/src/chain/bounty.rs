@@ -1,765 +1,555 @@
-//! Bounties (spec §80, §84, `Bounties.sol`): UNB staked on a route that doesn't exist yet, released by the poster's own
-//! named call: a paid call to the reported entry whose receipt line names the stake and the report (R3.14, R8.26), which
-//! releases the stake as the line is claimed. The owner posts, declines and withdraws its own stakes, and its node names
-//! its calls (`autobounty`); as a builder it reports its own entries against stakes. Every write is signed by the
-//! owner's root key, as a stake on a route is.
+//! Bounties as limit orders (spec ch. 8, `CoinBounties.sol`): UNB posted for a site that has no route yet, released by
+//! its poster's confirmation after the poster's own paid call on an entry of the site counted (`coin.bounty-confirm`),
+//! or, after its deadline, by the use other wallets made of the site's entries while it was open, at most
+//! `route_coin.bounty_use_cap` of what those lines paid (`coin.bounty-by-use`). A release buys the entry's coin at once
+//! on its curve within the poster's limit price, fees and tax included (`coin.bounty-limit`, `-no-slicing`); half the
+//! coins are staked for the credited contributor and the rest for the poster. A bounty never launches a coin: a
+//! confirmation for an entry with no coin is refused, and a release by use gives the share of an entry that had no
+//! coin when the bounty was settled to the poster. What doesn't fill, what nobody's use reserved, and the share of an
+//! entry with no coin at settle, is the poster's to take back (`refund`).
 //!
-//! The bounties are the ones the deployment's Settlement names (`LeanSettlement.bounties()`): every deployment since
-//! 4 November 2026 has them; one made before names zero, and then the network has none.
+//! A bounty names its site by the hash Settlement's entries carry (`listing::domain_hash`, `open.coin-bounty-site`).
+//! The poster's confirmation needs the poster's own counting line on the entry, so a bounty the owner's key posts is
+//! confirmed by a call paid from the node's own deposit: a line paid from a granted wallet is that wallet's.
+//!
+//! Every write is signed by the owner's root key. A post and a confirmation must not go twice (`inflight`); the rest
+//! are made again safely. The node's own steps (asking its agent, confirming on the owner's yes, settling and taking
+//! back after the deadline) are `autobounty`'s.
 
-use super::*;
 use std::collections::BTreeMap;
 
-/// The artifact's bindings, kept apart: it names Settlement's `Line` as a library of its own, which would hide the
-/// node's `LeanSettlement` here.
-mod abi {
-    use alloy::sol;
-    sol!(
-        /// the bounties: posts, reports, the release, declines, withdrawals and the silence burn (spec §80).
-        #[sol(rpc)]
-        #[allow(clippy::too_many_arguments)]
-        Bounties,
-        "contracts/Bounties.json"
-    );
-}
-pub use abi::Bounties;
+use alloy::sol_types::SolEvent;
 
-/// `bounty.skip_min_declines`: declines a poster must have made before a builder's node reads its record as mostly
-/// declines (R8.32, spec §88 item 1; value proposed).
-pub const SKIP_MIN_DECLINES: u64 = 3;
+use super::*;
+use super::coins::CoinBounties;
+use crate::inflight;
 
-/// `bounty.skip_decline_share`: the share of the reports a poster answered that it declined, at or above which a
-/// builder's node skips it (R8.32; value proposed).
-pub const SKIP_DECLINE_SHARE: f64 = 0.8;
-
-/// `bounty.answer_lead`: epochs left of a report's respond window when the poster's node tells its agent the report
-/// owes an answer (R8.34, spec §88 item 3; value proposed).
-pub const ANSWER_LEAD: u64 = 3;
-
-/// `bounty.minimum`: a bounty stake is a whole number of these UNB (`Bounties.UNIT`).
-pub const BOUNTY_UNIT: u64 = 1_000;
-
-/// `bounty.respond_window`: epochs a poster has after a report to verify or decline it (`Bounties.RESPOND_WINDOW`).
-pub const RESPOND_WINDOW: u64 = 30;
-
-/// `amount` whole UNB as a bounty stake, in units: refused unless it is a whole, positive number of `BOUNTY_UNIT`s, as
-/// `post` would refuse it (`BadAmount`), before anything is signed.
-pub fn bounty_units(amount: f64) -> Result<U256, String> {
-    let unit = BOUNTY_UNIT as f64;
-    if !amount.is_finite() || amount <= 0.0 || amount.fract() != 0.0 || amount % unit != 0.0 {
-        return Err(format!("a bounty stake is a whole number of {} UNB (1,000, 2,000, 3,000, …); {amount} isn't one", "1,000"));
+/// The most a confirmation of `budget` UNB pays a coin (`CoinBounties.confirm`'s `maxCost`, scaled by 1e18 as a limit
+/// is): the price per coin of the curve's quote for the whole budget, `quoted` coins, with `TRADE_SLIPPAGE_BPS` fewer
+/// (`coins::at_least`), rounded up. A price pushed ahead of the confirmation in its block makes it revert
+/// (`CostAboveMax`) instead of filling (red L-2). With nothing quoted there is nothing to bound: the contract refuses
+/// that confirmation on its own (`NoCoin`, `NothingFills`).
+pub fn max_cost(budget: U256, quoted: U256) -> U256 {
+    let least = super::coins::at_least(quoted);
+    if least.is_zero() {
+        return U256::MAX;
     }
-    Ok(unb_units(amount))
+    (budget * U256::from(1_000_000_000_000_000_000u128)).div_ceil(least)
 }
 
-/// A bounty stake's state, as `Bounties.State` numbers it.
-pub fn state_name(state: u8) -> &'static str {
-    match state {
-        1 => "open",
-        2 => "released",
-        3 => "withdrawn",
-        4 => "burned",
-        _ => "none",
+/// What a confirmation refused for its price says, wherever it reaches the poster: the command's answer and the
+/// node's activity.
+pub const PRICE_MOVED: &str = "price moved: wait, or post the bounty again with a limit";
+
+/// What the poster is told when the node won't confirm on its own: no cap was kept from the owner's yes, because the
+/// entry's coin wasn't trading then (policy 1b).
+pub const NEEDS_HAND: &str = "needs a hand confirm (`bounty confirm`), or post the bounty again with a limit";
+
+/// The most a confirmation of bounty `id` for `entry` would pay a coin if sent now (`max_cost` of the curve's quote for
+/// the whole bounty), or None while there is nothing to fix it from: no coin yet, a coin still in its snipe window
+/// (whose quote carries the tax), or a quote of nothing. The node fixes this once, when the owner allows the
+/// confirmation, and never quotes higher on a retry (red L-4).
+pub async fn bounty_confirm_cap(chain: &Chain, id: u64, entry: FixedBytes<32>) -> Result<Option<U256>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let amount = CoinBounties::new(bounties_of(&d)?, &p).bountyOf(U256::from(id)).call().await.map_err(|e| e.to_string())?.amount;
+    let rc = RouteCoins::new(d.coins.route_coins, &p);
+    let coin = rc.coinOf(entry).call().await.map_err(|e| e.to_string())?;
+    if coin.is_zero() || !rc.snipeTaxBps(coin).call().await.map_err(|e| e.to_string())?.is_zero() {
+        return Ok(None);
     }
+    let quoted = rc.quoteBuy(coin, amount).call().await.map_err(|e| e.to_string())?.coinsOut;
+    Ok(if quoted.is_zero() { None } else { Some(max_cost(amount, quoted)) })
 }
 
-/// `Bounties.Status`, as it numbers where a report stands.
-pub const REPORT_LIVE: u8 = 1;
-pub const REPORT_DECLINED: u8 = 2;
-pub const REPORT_VOID: u8 = 3;
-pub const REPORT_CALLED: u8 = 4;
-pub const REPORT_RELEASED: u8 = 5;
+/// What a confirmation refused for its price (`CostAboveMax`) says: the bound it was held to, which was fixed when the
+/// confirmation was allowed only if a cap was kept then; otherwise it was the quote when it was sent (blue B-2).
+pub fn price_moved_error(id: u64, entry: &FixedBytes<32>, most: U256, capped: bool) -> String {
+    let bound = if capped { "a bound fixed when it was allowed and never raised for a retry" } else { "the quote when it was sent, with the 1% slippage" };
+    format!("bounty #{id} wasn't confirmed for entry {entry:#x}: {PRICE_MOVED} (the coin costs more now than the {} UNB a coin this confirmation may pay: {bound})", unb_f(most))
+}
 
-/// A report's status, as `Bounties.Status` numbers it.
-pub fn status_name(status: u8) -> &'static str {
-    match status {
-        REPORT_LIVE => "live",
-        REPORT_DECLINED => "declined",
-        REPORT_VOID => "void",
-        REPORT_CALLED => "answered",
-        REPORT_RELEASED => "released",
-        _ => "none",
+/// What a confirmation sends as its `maxCost`: the cap fixed when it was allowed, or the fresh quote's bound if that is
+/// lower; never more than the cap, so a retry can't pay a price pushed since (red L-4).
+pub fn confirm_cost(cap: Option<U256>, fresh: U256) -> U256 {
+    cap.map_or(fresh, |c| c.min(fresh))
+}
+
+/// How long a bounty stays open by default when the owner names no deadline, in seconds: 30 days.
+pub const BOUNTY_OPEN: u64 = 30 * 86_400;
+
+/// A bounty's limit price as the contract takes it: UNB a coin, scaled by 1e18, fees and tax included; zero buys at
+/// market (`coin.bounty-limit`).
+pub fn limit_units(limit: Option<f64>) -> Result<U256, String> {
+    match limit {
+        None => Ok(U256::ZERO),
+        Some(l) if l.is_finite() && l > 0.0 => Ok(unb_units(l)),
+        Some(l) => Err(format!("a limit price is some UNB a coin above zero, or none to buy at market; {l} isn't")),
     }
 }
 
-/// The `bounty` field of a receipt line that names stake `id` and report `rid` on it (`Bounties.naming`, R3.14): the
-/// stake's id in the high 128 bits, the report's in the low.
-pub fn naming(id: u64, rid: u64) -> U256 {
-    (U256::from(id) << 128) | U256::from(rid)
-}
-
-/// Where an open stake's withdrawal stands at epoch `now`: none asked, waiting out the unstake period, blocked by
-/// reports filed before the ask that no batch decline has answered (`Unanswered`), or ready; `closed` once the stake
-/// isn't open.
-pub fn withdraw_state(open: bool, exit_at: u64, now: u64, blocked: bool) -> &'static str {
+/// Where a bounty stands at time `now` (seconds): open until its deadline, then waiting to be settled; confirmed once
+/// its poster released it; settled once its use is fixed.
+pub fn state_of(b: &BountyView, now: u64) -> &'static str {
     match () {
-        _ if !open => "closed",
-        _ if exit_at == 0 => "none",
-        _ if now < exit_at => "waiting",
-        _ if blocked => "blocked",
-        _ => "ready",
+        _ if b.confirmed => "confirmed",
+        _ if b.settled => "settled",
+        _ if now <= b.deadline => "open",
+        _ => "to settle",
     }
 }
 
-/// Whether `Bounties.withdraw` refuses stake `x` as unanswered: reports filed on it before the ask, in its current
-/// opening, that no batch decline covers (R8.6).
-pub fn withdraw_blocked(x: &Bounties::Bounty) -> bool {
-    x.exitAt != 0 && x.askedAt >= x.firstN && x.through < x.askedAt
-}
-
-/// One report on a bounty stake, as the stake sees it.
+/// A bounty, as the owner reads it.
 #[derive(Clone, Debug, Serialize, PartialEq)]
-pub struct BountyReport {
-    pub id: u64,
-    pub entry: String,
-    pub builder: String,
-    /// The epoch it was filed.
-    pub at: u64,
-    /// The last epoch its poster may answer it in; after it, a live one filed before any withdrawal request lets anyone
-    /// burn the stake (R8.28).
-    pub respond_by: u64,
-    /// `live`, `declined`, `void` (filed before the stake's last reopen), `answered` (a named call answered it but paid
-    /// nothing) or `released`.
-    pub status: String,
-    /// Filed after the poster asked to withdraw: it neither holds the withdrawal up nor can burn the stake (R8.6).
-    pub late: bool,
-}
-
-/// A bounty stake as the owner reads it: what it holds, its reports, the silence deadline and its withdrawal.
-#[derive(Clone, Debug, Serialize)]
 pub struct BountyView {
     pub id: u64,
-    /// The intent as it was posted; empty when the post's log can't be read.
-    pub intent: String,
-    pub intent_id: String,
     pub poster: String,
     pub mine: bool,
-    pub state: String,
-    /// UNB: escrowed while open; once released, the stake it put on the route.
+    /// The site's hash, as entries carry it, and its name when the node knows a site of that hash.
+    pub site: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_name: Option<String>,
+    /// UNB it still holds for buying.
     pub amount: f64,
-    /// UNB open on the intent across every stake: what the board sorts by.
-    pub open_on_intent: f64,
-    /// The epoch it was posted or reopened.
-    pub since: u64,
-    /// The chain's epoch now.
-    pub epoch: u64,
-    pub withdraw: String,
-    /// The epoch a requested withdrawal may be made from; zero when none was asked.
-    pub exit_at: u64,
-    /// Its live reports: each owes the poster an answer while it is open.
-    pub unanswered: u64,
-    /// The earliest `respond_by` of the live reports that can burn it (filed before any withdrawal request): past it,
-    /// anyone may burn the whole open stake. None when nothing is due.
-    pub silence_deadline: Option<u64>,
-    pub burnable: bool,
-    pub reports: Vec<BountyReport>,
-    /// Once released: the entry that answered it, its route and its builder.
-    pub entry: Option<String>,
-    pub route: Option<String>,
-    pub builder: Option<String>,
+    /// The most it pays a coin, UNB, fees and tax included; none buys at market.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_price: Option<f64>,
+    /// When it was posted, and the last time it may be confirmed (timestamps).
+    pub posted_at: u64,
+    pub deadline: u64,
+    pub confirmed: bool,
+    pub settled: bool,
+    /// After settling: UNB set aside for release by use, and the USDC the site's counting lines paid while it was open.
+    pub reserved: f64,
+    pub use_usdc: f64,
+    /// What the poster may take back now.
+    pub refundable: f64,
+    /// "open", "to settle", "confirmed" or "settled".
+    pub state: String,
 }
 
-/// What a bounty write did: the stake, what was done, its transactions and what comes next.
+/// What a bounty write did.
 #[derive(Clone, Debug, Serialize)]
 pub struct BountyDone {
+    pub tx: String,
     pub id: u64,
-    pub did: String,
-    pub txs: Vec<String>,
-    pub note: String,
 }
 
-/// The silence deadline of `reports`: the earliest `respond_by` among those live and not late.
-pub fn silence_deadline(reports: &[BountyReport]) -> Option<u64> {
-    reports.iter().filter(|r| r.status == "live" && !r.late).map(|r| r.respond_by).min()
-}
-
-/// The bounties the deployment's Settlement names.
-pub async fn bounties_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
-    bounties_named(p, d).await?.ok_or_else(|| "this network has no bounties: its Settlement was deployed naming none, before bounties shipped in every deployment (spec §80, R8.11)".into())
-}
-
-/// The same, none when Settlement names none: the network has no bounties, which is no error.
-pub async fn bounties_named(p: &impl Provider, d: &Deployment) -> Result<Option<Address>, String> {
-    let b = LeanSettlement::new(d.settlement, p).bounties().call().await.map_err(|e| e.to_string())?;
-    Ok((b != Address::ZERO).then_some(b))
-}
-
-/// Posts `amount` UNB, a whole number of 1,000, as a bounty stake on `intent`, from the owner's wallet: no fee, no
-/// deadline (R8.1 to R8.3).
-pub async fn bounty_post(chain: &Chain, keys: &(dyn KeyStore + Sync), intent: &str, amount: f64) -> Result<BountyDone, String> {
-    use alloy::sol_types::SolEvent;
-    let units = bounty_units(amount)?;
-    if intent.trim().is_empty() {
-        return Err("intent: say what the route should do, such as \"index facebook\"".into());
+fn bounties_of(d: &Deployment) -> Result<Address, String> {
+    if d.coins.coin_bounties == Address::ZERO {
+        return Err(super::coins::no_coins());
     }
+    Ok(d.coins.coin_bounties)
+}
+
+/// Posts `amount` of the owner's UNB for `site` (`coin.bounty-launch`), with a limit price per coin (`None`: market)
+/// and a deadline `open_for` seconds from now. One post a site may be out at a time (`inflight`).
+pub async fn bounty_post(chain: &Chain, keys: &(dyn KeyStore + Sync), site: &str, amount: f64, limit: Option<f64>, open_for: u64) -> Result<BountyDone, String> {
+    use crate::inflight::Settled;
     let d = chain.deployed()?;
-    let signer = owner_signer(keys)?;
-    let me = signer.address();
-    let p = as_signer(signer).await?;
-    let b = bounties_of(&p, &d).await?;
-    // The owner asking again after a post that timed out would stake the amount twice. A post that is out is waited for,
-    // and one that landed is the answer to the same ask.
-    let key = format!("bounty {:#x} {amount}", keccak256(intent));
-    let receipt = match crate::inflight::settle(&p, &key).await? {
-        crate::inflight::Settled::Waiting(s) => return Err(format!("posting this stake ({:#x}) isn't mined yet, so nothing more was sent: the node looks at it again each pass", s.tx)),
-        crate::inflight::Settled::Landed(_, receipt) => receipt,
-        crate::inflight::Settled::Clear => {
-            approve(&p, b, d.unb, me, units).await?;
-            crate::rpc::once!(Bounties::new(b, &p).post(intent.to_string(), units), &key, amount, None, "posting the bounty stake")
+    let b = bounties_of(&d)?;
+    let name = unbrowse_learn::identity::site_of(site.trim()).to_ascii_lowercase();
+    if name.is_empty() {
+        return Err("name the site the bounty is for (example.com)".into());
+    }
+    if !(amount > 0.0) || !amount.is_finite() {
+        return Err("a bounty is some UNB above zero".into());
+    }
+    if open_for == 0 {
+        return Err("a bounty stays open for some time: name how long".into());
+    }
+    let limit = limit_units(limit)?;
+    let hash = domain_hash(&name);
+    let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
+    let key = format!("bounty post {hash:#x}");
+    match inflight::settle(&p, &key).await? {
+        Settled::Clear => {}
+        Settled::Waiting(s) => return Err(format!("an earlier bounty post for {name} ({:#x}) isn't mined yet, so nothing more was sent: the node looks at it again each pass", s.tx)),
+        Settled::Landed(_, r) => {
+            inflight::done(&key)?;
+            return Err(format!("an earlier bounty post for {name} landed ({}); ask again for another", tx_hash(&r)));
         }
-    };
+    }
+    let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
+    crate::rpc::once_allowed()?;
+    let units = unb_units(amount);
+    approve(&p, &d, b, d.unb, me, units).await?;
+    let bt = CoinBounties::new(b, &p);
+    let call = bt.post(hash, units, limit, now + open_for);
+    let watch = (b, bt.bountyCount().calldata().clone());
+    let sent: Result<_, String> = async { Ok(crate::rpc::once!(call, &key, amount, None, watch, "posting a bounty")) }.await;
+    if sent.as_ref().err().is_none_or(|e| !crate::rpc::unsettled(e)) {
+        take_back_allowance(&p, b, d.unb, me).await?;
+    } else {
+        note_pending_reset(b, d.unb, "the bounty post it was for may still land")?;
+    }
+    let receipt = sent?;
+    inflight::done(&key)?;
     if !receipt.status() {
-        return Err("posting the bounty stake was reverted".into());
+        return Err("posting the bounty was reverted".into());
     }
+    let id = receipt
+        .inner
+        .logs()
+        .iter()
+        .find_map(|l| CoinBounties::Posted::decode_log(&l.inner).ok().map(|ev| ev.id.to::<u64>()))
+        .ok_or("the post landed but named no bounty")?;
     let tx = tx_hash(&receipt);
-    let id = receipt.inner.logs().iter().find_map(|l| Bounties::Posted::decode_log(&l.inner).ok()).map(|e| e.data.id).unwrap_or_default();
-    let id: u64 = id.try_into().unwrap_or(0);
-    log("Posted a bounty stake", "bond", Some(-amount), &tx, Some(format!("Released only by your own named call to a route a builder reports for \"{intent}\"")));
-    crate::inflight::done(&key)?;
-    Ok(BountyDone {
-        id,
-        did: "posted".into(),
-        txs: vec![tx],
-        note: format!("Bounty stake {id}: {amount} UNB on \"{intent}\". Builders report routes against it; answer each within {RESPOND_WINDOW} epochs (a named call to it, or a decline), or anyone may burn it."),
-    })
+    log("Posted a bounty", "bounty", Some(amount), &tx, Some(format!("#{id} for {name}: released by your confirmation after your own paid call on an entry there, or by use after its deadline")));
+    Ok(BountyDone { tx, id })
 }
 
-/// Reports the owner's own live entry `entry` against open bounty stake `id` (R8.4): one live report per stake.
-pub async fn bounty_report(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, entry: FixedBytes<32>) -> Result<BountyDone, String> {
-    use alloy::sol_types::SolEvent;
-    let d = chain.deployed()?;
-    let signer = owner_signer(keys)?;
-    let me = signer.address();
-    let p = as_signer(signer).await?;
-    let b = bounties_of(&p, &d).await?;
-    let bt = Bounties::new(b, &p);
-    let bounty = bt.bountyOf(U256::from(id)).call().await.map_err(|e| e.to_string())?;
-    if bounty.poster == Address::ZERO {
-        return Err(format!("there is no bounty stake {id}"));
-    }
-    if bounty.state != 1 {
-        return Err(format!("bounty stake {id} is {}, so it takes no report", state_name(bounty.state)));
-    }
-    let e = LeanSettlement::new(d.settlement, &p).entry(entry).call().await.map_err(|e| e.to_string())?;
-    if e.contributor != me || !e.live {
-        return Err(format!("entry {entry:#x} isn't a live entry of this wallet's: list the route first"));
-    }
-    for r in reports_of(&p, b, d.block, id).await? {
-        if r.builder == me && r.status == REPORT_LIVE {
-            return Err(format!("this wallet's report {} on bounty stake {id} is still live: a builder holds one live report on a stake (R8.4)", r.rid));
-        }
-    }
-    let receipt = crate::rpc::mined!(bt.report(U256::from(id), entry), "reporting the entry");
-    if !receipt.status() {
-        return Err("reporting the entry was reverted (a route that failed under this stake is never reported on it again)".into());
-    }
-    let tx = tx_hash(&receipt);
-    let rid = receipt.inner.logs().iter().find_map(|l| Bounties::Reported::decode_log(&l.inner).ok()).map(|e| e.data.rid).unwrap_or_default();
-    log("Reported a route for a bounty stake", "bond", None, &tx, Some("Only the poster's own named call to the entry releases it".into()));
-    Ok(BountyDone {
-        id,
-        did: "reported".into(),
-        txs: vec![tx],
-        note: format!("Report {rid}: entry {entry:#x} against bounty stake {id}. The stake is released when a paid call of its poster's to the entry, naming this report, is claimed."),
-    })
-}
-
-/// One report as the chain has it: its id, its stake, entry, builder, epoch, place on its stake and status.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Rep {
-    pub rid: u64,
-    /// The bounty stake it is filed against.
-    pub id: u64,
-    pub entry: FixedBytes<32>,
-    pub builder: Address,
-    pub at: u64,
-    pub n: u64,
-    /// `Bounties.Status`: `REPORT_LIVE`, `REPORT_DECLINED`, `REPORT_VOID`, `REPORT_CALLED` or `REPORT_RELEASED`.
-    pub status: u8,
-}
-
-impl Rep {
-    /// The last epoch its poster may answer it in; after it, anyone may burn the stake (R8.28).
-    pub fn respond_by(&self) -> u64 {
-        self.at.saturating_add(RESPOND_WINDOW)
-    }
-}
-
-/// What a report's `reportOf` said, by bounties and report id, and its status once it is no longer live: a report's
-/// own record never changes, and a status past live stays so (a batch decline read before a reopen keeps reading as
-/// declined, which is what the poster did).
-static REPORTS_READ: std::sync::LazyLock<Mutex<BTreeMap<(Address, u64), Rep>>> = std::sync::LazyLock::new(Default::default);
-
-/// Report `rid` on bounties `b`, read once, and its status read again while it is live.
-async fn read_report(p: &impl Provider, b: Address, rid: U256) -> Result<Rep, String> {
-    let n: u64 = rid.try_into().unwrap_or(u64::MAX);
-    let kept = REPORTS_READ.lock().map_err(|e| e.to_string())?.get(&(b, n)).cloned();
-    let bt = Bounties::new(b, p);
-    let mut r = match kept {
-        Some(r) if r.status != REPORT_LIVE => return Ok(r),
-        Some(r) => r,
-        None => {
-            let x = bt.reportOf(rid).call().await.map_err(|e| e.to_string())?;
-            Rep { rid: n, id: x.id.try_into().unwrap_or(u64::MAX), entry: x.entry, builder: x.builder, at: x.at, n: x.n, status: REPORT_LIVE }
-        }
-    };
-    r.status = bt.statusOf(rid).call().await.map_err(|e| e.to_string())?;
-    REPORTS_READ.lock().map_err(|e| e.to_string())?.insert((b, n), r.clone());
-    Ok(r)
-}
-
-/// The reports filed against stake `id`, from the bounties' `Reported` logs, in the order filed.
-async fn reports_of(p: &impl Provider, b: Address, from: u64, id: u64) -> Result<Vec<Rep>, String> {
-    use alloy::sol_types::SolEvent;
-    let f = alloy::rpc::types::Filter::new().address(b).event_signature(Bounties::Reported::SIGNATURE_HASH).topic2(U256::from(id));
-    let mut out = Vec::new();
-    for l in logs(p, f, from, None).await? {
-        let Ok(ev) = Bounties::Reported::decode_log(&l.inner) else { continue };
-        out.push(read_report(p, b, ev.rid).await?);
-    }
-    out.sort_by_key(|r| r.rid);
-    Ok(out)
-}
-
-/// The text each bounty stake was posted with, by id, from the bounties' `Posted` logs.
-async fn posted_texts(p: &impl Provider, b: Address, from: u64) -> Result<std::collections::BTreeMap<u64, String>, String> {
-    use alloy::sol_types::SolEvent;
-    let f = alloy::rpc::types::Filter::new().address(b).event_signature(Bounties::Posted::SIGNATURE_HASH);
-    let mut out = std::collections::BTreeMap::new();
-    for l in logs(p, f, from, None).await? {
-        let Ok(ev) = Bounties::Posted::decode_log(&l.inner) else { continue };
-        out.insert(ev.id.try_into().unwrap_or(u64::MAX), ev.text.clone());
-    }
-    Ok(out)
-}
-
-/// Whether report `r` on stake `x` was filed after its poster asked to withdraw (R8.6).
-pub fn is_late(x: &Bounties::Bounty, n: u64) -> bool {
-    x.exitAt != 0 && n > x.askedAt
-}
-
-async fn view(p: &impl Provider, d: &Deployment, b: Address, id: u64, text: String, me: Address) -> Result<BountyView, String> {
-    let bt = Bounties::new(b, p);
+/// The bounty `id` as the chain holds it now, for the owner `me`.
+async fn view(p: &impl Provider, d: &Deployment, id: u64, me: Address, names: &BTreeMap<FixedBytes<32>, String>, now: u64) -> Result<BountyView, String> {
+    let bt = CoinBounties::new(bounties_of(d)?, p);
     let e = |e: alloy::contract::Error| e.to_string();
     let x = bt.bountyOf(U256::from(id)).call().await.map_err(e)?;
-    if x.poster == Address::ZERO {
-        return Err(format!("there is no bounty stake {id}"));
-    }
-    let now: u64 = LeanSettlement::new(d.settlement, p).epoch().call().await.map_err(e)?;
-    let open = x.state == 1;
-    let reports: Vec<BountyReport> = reports_of(p, b, d.block, id)
-        .await?
-        .into_iter()
-        .map(|r| BountyReport {
-            id: r.rid,
-            entry: format!("{:#x}", r.entry),
-            builder: r.builder.to_checksum(None),
-            at: r.at,
-            respond_by: r.respond_by(),
-            status: status_name(r.status).into(),
-            late: is_late(&x, r.n),
-        })
-        .collect();
-    let unanswered = if open { reports.iter().filter(|r| r.status == "live").count() as u64 } else { 0 };
-    let deadline = if open { silence_deadline(&reports) } else { None };
-    let released = x.state == 2;
-    let open_on = bt.openOn(x.intent).call().await.map_err(e)?;
-    Ok(BountyView {
+    let refundable = bt.refundableOf(U256::from(id)).call().await.map_err(e)?;
+    let mut v = BountyView {
         id,
-        intent: text,
-        intent_id: format!("{:#x}", x.intent),
-        poster: x.poster.to_checksum(None),
+        poster: format!("{:#x}", x.poster),
         mine: x.poster == me,
-        state: state_name(x.state).into(),
+        site: format!("{:#x}", x.site),
+        site_name: names.get(&x.site).cloned(),
         amount: unb_f(x.amount),
-        open_on_intent: unb_f(open_on),
-        since: x.since,
-        epoch: now,
-        withdraw: withdraw_state(open, x.exitAt, now, withdraw_blocked(&x)).into(),
-        exit_at: x.exitAt,
-        unanswered,
-        silence_deadline: deadline,
-        burnable: deadline.is_some_and(|t| now > t),
-        reports,
-        entry: released.then(|| format!("{:#x}", x.entry)),
-        route: released.then(|| format!("{:#x}", x.route)),
-        builder: released.then(|| x.builder.to_checksum(None)),
-    })
+        limit_price: (!x.limitPrice.is_zero()).then(|| unb_f(x.limitPrice)),
+        posted_at: x.postedAt,
+        deadline: x.deadline,
+        confirmed: x.confirmed,
+        settled: x.settled,
+        reserved: unb_f(x.reserved),
+        use_usdc: d.usdc_f(x.useUsdc),
+        refundable: unb_f(refundable),
+        state: String::new(),
+    };
+    v.state = state_of(&v, now).into();
+    Ok(v)
 }
 
-/// Bounty stake `id` as it stands.
-pub async fn bounty_show(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -> Result<BountyView, String> {
-    let d = chain.deployed()?;
-    let me = owner_signer(keys)?.address();
-    let p = ProviderBuilder::new().connect_http(url());
-    let b = bounties_of(&p, &d).await?;
-    let text = posted_texts(&p, b, d.block).await?.remove(&id).unwrap_or_default();
-    view(&p, &d, b, id, text, me).await
+/// The sites the node knows by their hash: those of its own routes and of the entries it holds listings of.
+fn site_names(chain: &Chain) -> BTreeMap<FixedBytes<32>, String> {
+    let mut out = BTreeMap::new();
+    for r in store::load_routes() {
+        let s = unbrowse_learn::identity::site_of(&r.site).to_ascii_lowercase();
+        if !s.is_empty() {
+            out.insert(domain_hash(&s), s);
+        }
+    }
+    if let Ok(d) = chain.deployed() {
+        for (site, _) in crate::listing::held_names(&d).into_values() {
+            let s = unbrowse_learn::identity::site_of(&site).to_ascii_lowercase();
+            if !s.is_empty() {
+                out.insert(domain_hash(&s), s);
+            }
+        }
+    }
+    out
 }
 
-/// Every bounty stake posted on this network, newest first; `mine` keeps the owner's own.
+/// Every bounty posted on this deployment, newest first; `mine` keeps the owner's own.
 pub async fn bounty_list(chain: &Chain, keys: &(dyn KeyStore + Sync), mine: bool) -> Result<Vec<BountyView>, String> {
     let d = chain.deployed()?;
+    let b = bounties_of(&d)?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
-    let b = bounties_of(&p, &d).await?;
+    let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
+    let mut f = alloy::rpc::types::Filter::new().address(b).event_signature(CoinBounties::Posted::SIGNATURE_HASH);
+    if mine {
+        f = f.topic2(me.into_word());
+    }
+    let names = site_names(chain);
     let mut out = Vec::new();
-    for (id, text) in posted_texts(&p, b, d.block).await?.into_iter().rev() {
-        let v = view(&p, &d, b, id, text, me).await?;
-        if !mine || v.mine {
-            out.push(v);
+    for l in logs(&p, f, d.block, None).await? {
+        let Ok(ev) = CoinBounties::Posted::decode_log(&l.inner) else { continue };
+        out.push(view(&p, &d, ev.id.to::<u64>(), me, &names, now).await?);
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.id));
+    Ok(out)
+}
+
+/// One bounty.
+pub async fn bounty_show(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -> Result<BountyView, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
+    let count = CoinBounties::new(bounties_of(&d)?, &p).bountyCount().call().await.map_err(|e| e.to_string())?;
+    if U256::from(id) >= count {
+        return Err(format!("there's no bounty #{id}"));
+    }
+    view(&p, &d, id, owner_signer(keys)?.address(), &site_names(chain), now).await
+}
+
+/// The owner's confirmation of its bounty `id` for `entry` (`coin.bounty-confirm`): it buys the entry's coin at once
+/// within the bounty's limit and at most the curve's quote with the trade slippage (`max_cost`), half the coins staked
+/// for the entry's contributor and half for the owner. Only once the
+/// owner's own paid call on the entry counted (claimed as a counting line since the bounty was posted), and only for an
+/// entry whose coin is launched (a bounty never launches one, `NoCoin`): the contract refuses it otherwise, and the
+/// node asks it first, so a refusal costs nothing. Never twice (`inflight`).
+pub async fn bounty_confirm(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, entry: FixedBytes<32>, cap: Option<U256>) -> Result<BountyDone, String> {
+    use crate::inflight::Settled;
+    let d = chain.deployed()?;
+    let b = bounties_of(&d)?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
+    let bt = CoinBounties::new(b, &p);
+    let x = bt.bountyOf(U256::from(id)).call().await.map_err(|e| e.to_string())?;
+    if x.poster != me {
+        return Err(format!("bounty #{id} isn't this wallet's: only its poster confirms it"));
+    }
+    let key = format!("bounty confirm {id}");
+    match inflight::settle(&p, &key).await? {
+        Settled::Clear => {}
+        Settled::Waiting(s) => return Err(format!("an earlier confirmation of bounty #{id} ({:#x}) isn't mined yet", s.tx)),
+        Settled::Landed(_, r) => {
+            inflight::done(&key)?;
+            return Ok(BountyDone { tx: tx_hash(&r), id });
+        }
+    }
+    let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
+    // The most it pays a coin: the curve's quote for the whole bounty now, with the trade slippage (`max_cost`), and
+    // never more than the cap fixed when the confirmation was allowed (`confirm_cost`).
+    let rc = RouteCoins::new(d.coins.route_coins, &p);
+    let coin = rc.coinOf(entry).call().await.map_err(|e| e.to_string())?;
+    let quoted = if coin.is_zero() { U256::ZERO } else { rc.quoteBuy(coin, x.amount).call().await.map_err(|e| e.to_string())?.coinsOut };
+    let most = confirm_cost(cap, max_cost(x.amount, quoted));
+    let call = bt.confirm(U256::from(id), entry, U256::from(now + super::coins::TRADE_DEADLINE), most);
+    call.call().await.map_err(|e| {
+        use alloy::sol_types::SolError;
+        if e.as_revert_data().is_some_and(|d| d.starts_with(&CoinBounties::CostAboveMax::SELECTOR)) {
+            price_moved_error(id, &entry, most, cap.is_some())
+        } else {
+            format!("bounty #{id} can't be confirmed for entry {entry:#x} now (it needs your own paid call on that entry, claimed since the bounty was posted, the entry's coin launched and past its snipe window, and a fill within its limit): {e}")
+        }
+    })?;
+    crate::rpc::once_allowed()?;
+    let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
+    let watch = (b, bt.bountyOf(U256::from(id)).calldata().clone());
+    let receipt = crate::rpc::once!(call, &key, unb_f(x.amount), None, watch, "confirming a bounty");
+    inflight::done(&key)?;
+    if !receipt.status() {
+        return Err(format!("confirming the bounty was reverted: if the coin's price moved while it was sent, {PRICE_MOVED}"));
+    }
+    let tx = tx_hash(&receipt);
+    log("Confirmed a bounty", "bounty", Some(unb_f(x.amount)), &tx, Some(format!("#{id} bought entry {entry:#x}'s coin, staked half for its contributor and half for you")));
+    Ok(BountyDone { tx, id })
+}
+
+/// Fixes, after its deadline, what bounty `id` releases by use (`CoinBounties.settle`): anyone may.
+pub async fn bounty_settle(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -> Result<BountyDone, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let bt = CoinBounties::new(bounties_of(&d)?, &p);
+    let call = bt.settle(U256::from(id));
+    call.call().await.map_err(|e| format!("bounty #{id} can't be settled now (only after its deadline, once): {e}"))?;
+    let tx = send!(call, "settling a bounty");
+    log("Settled a bounty", "bounty", None, &tx, Some(format!("#{id}: what its site's use released is set aside, the rest is the poster's")));
+    Ok(BountyDone { tx, id })
+}
+
+/// Releases `entry`'s share of settled bounty `id` by use (`CoinBounties.releaseByUse`): anyone may. It buys only at a
+/// steady price (within the drift of the coin's mean and of its settled price, as a fetch's buy), so a call refused for
+/// that is one to make again later; and what the bounty's limit doesn't fill stays the entry's for a later call
+/// (`bounty_share_left`). The share of an entry with no coin at settle goes to the poster instead: a bounty never
+/// launches one.
+pub async fn bounty_release_by_use(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, entry: FixedBytes<32>) -> Result<BountyDone, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let bt = CoinBounties::new(bounties_of(&d)?, &p);
+    let call = bt.releaseByUse(U256::from(id), entry);
+    call.call().await.map_err(|e| format!("entry {entry:#x} has nothing of bounty #{id} to release now (a release buys only at a steady price and within the bounty's limit, and is tried again later): {e}"))?;
+    let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
+    let tx = send!(call, "releasing a bounty by use");
+    log("Released a bounty by use", "bounty", None, &tx, Some(format!("#{id}: entry {entry:#x}'s share of its site's use is released: it bought the entry's coin, or, with no coin at settle, went to the poster")));
+    Ok(BountyDone { tx, id })
+}
+
+/// Takes back what is the owner's of its bounty `id` (`CoinBounties.refund`): what a confirmation didn't fill, and after
+/// settling what nobody's use reserved. Settles first when due. A second takes nothing.
+pub async fn bounty_refund(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -> Result<BountyDone, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let bt = CoinBounties::new(bounties_of(&d)?, &p);
+    let call = bt.refund(U256::from(id));
+    let back = call.call().await.map_err(|e| format!("nothing of bounty #{id} is yours to take back now: {e}"))?;
+    let tx = send!(call, "taking back a bounty");
+    log("Took back a bounty", "bounty", Some(unb_f(back)), &tx, Some(format!("#{id}: what no confirmation filled and no use reserved")));
+    Ok(BountyDone { tx, id })
+}
+
+/// Whether a later release can still fill some of `entry`'s share of bounty `id`: what its releases so far left unfilled
+/// at the bounty's limit (`CoinBounties.shareLeftOf`).
+pub async fn bounty_share_left(chain: &Chain, id: u64, entry: FixedBytes<32>) -> Result<bool, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let left = CoinBounties::new(bounties_of(&d)?, &p).shareLeftOf(U256::from(id), entry).call().await.map_err(|e| e.to_string())?;
+    Ok(!left.is_zero())
+}
+
+/// Whether settled bounty `id` found `entry`'s coin launched when it was settled (`CoinBounties.coinAtSettle`): only
+/// then does a release by use buy for the entry; otherwise its share is the poster's.
+pub async fn bounty_coin_at_settle(chain: &Chain, id: u64, entry: FixedBytes<32>) -> Result<bool, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    CoinBounties::new(bounties_of(&d)?, &p).coinAtSettle(U256::from(id), entry).call().await.map_err(|e| e.to_string())
+}
+
+/// When `payer`'s latest counting line on `entry` was claimed, while a bounty for its site was open: the chain's
+/// timestamp (`CoinBounties.lastCounted`), 0 for none. A bounty posted before it can be confirmed by `payer`.
+pub async fn bounty_last_counted(chain: &Chain, entry: FixedBytes<32>, payer: Address) -> Result<u64, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    CoinBounties::new(bounties_of(&d)?, &p).lastCounted(entry, payer).call().await.map_err(|e| e.to_string())
+}
+
+/// The entries of the bounty's site this node knows of that a use counted for while it was open, by the USDC
+/// `CoinBounties.useOf` reads: those `releaseByUse` releases a share to.
+pub async fn bounty_used_entries(chain: &Chain, id: u64) -> Result<Vec<(FixedBytes<32>, f64)>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let bt = CoinBounties::new(bounties_of(&d)?, &p);
+    let x = bt.bountyOf(U256::from(id)).call().await.map_err(|e| e.to_string())?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let mut out = Vec::new();
+    for (entry, _, _) in super::discovery::credited(&p, &d, d.block, None).await? {
+        if s.entry(entry).call().await.map_err(|e| e.to_string())?.domainHash != x.site {
+            continue;
+        }
+        let used = bt.useOf(U256::from(id), entry).call().await.map_err(|e| e.to_string())?;
+        if !used.is_zero() {
+            out.push((entry, d.usdc_f(used)));
         }
     }
     Ok(out)
 }
 
-/// The owner's open stake `id`, or why it can't be written to.
-async fn my_open(bt: &Bounties::BountiesInstance<impl Provider>, id: u64, me: Address) -> Result<Bounties::Bounty, String> {
-    let x = bt.bountyOf(U256::from(id)).call().await.map_err(|e| e.to_string())?;
-    if x.poster == Address::ZERO {
-        return Err(format!("there is no bounty stake {id}"));
-    }
-    if x.poster != me {
-        return Err(format!("bounty stake {id} isn't yours: only its poster can answer, release or withdraw it"));
-    }
-    if x.state != 1 {
-        return Err(format!("bounty stake {id} is {}, not open", state_name(x.state)));
-    }
-    Ok(x)
-}
-
-/// Declines report `rid` on the owner's open stake `id`, alone (`decline`); or, when `rid` is none, every live report
-/// on the stake in one batch decline (`declineThrough`, naming the last filed) (R8.28): free, final and public.
-pub async fn bounty_decline(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, rid: Option<u64>) -> Result<BountyDone, String> {
+/// Every bounty on this deployment, read at once for the owner `me`: what the node's own steps are decided from
+/// (`autobounty`). `None` when the deployment has no coin contracts.
+pub async fn bounty_board(chain: &Chain, me: Address) -> Result<Option<Board>, String> {
     let d = chain.deployed()?;
-    let signer = owner_signer(keys)?;
-    let me = signer.address();
-    let p = as_signer(signer).await?;
-    let b = bounties_of(&p, &d).await?;
-    let bt = Bounties::new(b, &p);
-    let x = my_open(&bt, id, me).await?;
-    let reports = reports_of(&p, b, d.block, id).await?;
-    let live: Vec<u64> = reports.iter().filter(|r| r.status == REPORT_LIVE).map(|r| r.rid).collect();
-    match rid {
-        Some(r) => {
-            if !reports.iter().any(|x| x.rid == r) {
-                return Err(format!("report {r} isn't filed against bounty stake {id}"));
-            }
-            if !live.contains(&r) {
-                return Err(format!("report {r} on bounty stake {id} is already answered (or void): nothing to decline"));
-            }
-            let tx = send!(bt.decline(U256::from(r)), format!("declining report {r}"));
-            log("Declined a report on a bounty stake", "bond", None, &tx, None);
-            Ok(BountyDone { id, did: "declined".into(), txs: vec![tx], note: format!("Declined report {r}: final, free and public.") })
-        }
-        None => {
-            // The batch names the last report filed in this opening: it declines every live one up to it.
-            let last = reports.iter().filter(|r| r.n >= x.firstN).map(|r| (r.n, r.rid)).max();
-            let Some((_, last)) = last.filter(|(n, _)| *n > x.through) else {
-                return Err(format!("bounty stake {id} has no report left to decline"));
-            };
-            let tx = send!(bt.declineThrough(U256::from(id), U256::from(last)), format!("declining every report through {last}"));
-            log("Declined every report on a bounty stake", "bond", None, &tx, None);
-            let k = live.len();
-            Ok(BountyDone { id, did: "declined".into(), txs: vec![tx], note: format!("Declined {k} live report{} in one batch, through report {last}: {live:?}", if k == 1 { "" } else { "s" }) })
-        }
+    if !d.coins.named() {
+        return Ok(None);
     }
-}
-
-/// A batch decline (R8.28): every live report on the owner's open stake `id` filed up to and including report `rid`,
-/// in one call however many there are.
-pub async fn bounty_decline_through(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, rid: u64) -> Result<BountyDone, String> {
-    let d = chain.deployed()?;
-    let signer = owner_signer(keys)?;
-    let me = signer.address();
-    let p = as_signer(signer).await?;
-    let b = bounties_of(&p, &d).await?;
-    let bt = Bounties::new(b, &p);
-    my_open(&bt, id, me).await?;
-    let tx = send!(bt.declineThrough(U256::from(id), U256::from(rid)), format!("declining every report through {rid}"));
-    log("Declined reports on a bounty stake in one batch", "bond", None, &tx, None);
-    Ok(BountyDone { id, did: "declined".into(), txs: vec![tx], note: format!("Declined every live report on bounty stake {id} through report {rid}, in one batch.") })
-}
-
-/// Bounty stake `id`'s state, as `Bounties.State` numbers it.
-pub async fn bounty_state(chain: &Chain, id: u64) -> Result<u8, String> {
-    let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    let b = bounties_of(&p, &d).await?;
-    Ok(Bounties::new(b, &p).bountyOf(U256::from(id)).call().await.map_err(|e| e.to_string())?.state)
+    let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
+    let f = alloy::rpc::types::Filter::new().address(d.coins.coin_bounties).event_signature(CoinBounties::Posted::SIGNATURE_HASH);
+    let names = site_names(chain);
+    let mut board = Board { bounties: Vec::new() };
+    for l in logs(&p, f, d.block, None).await? {
+        let Ok(ev) = CoinBounties::Posted::decode_log(&l.inner) else { continue };
+        board.bounties.push(view(&p, &d, ev.id.to::<u64>(), me, &names, now).await?);
+    }
+    Ok(Some(board))
 }
 
-/// Withdraws the owner's open stake `id` in two steps: asked first (`requestWithdraw`), then taken back once the
-/// unstake period has passed and every report filed before the ask is answered by a batch decline.
-pub async fn bounty_withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -> Result<BountyDone, String> {
-    let d = chain.deployed()?;
-    let signer = owner_signer(keys)?;
-    let me = signer.address();
-    let p = as_signer(signer).await?;
-    let b = bounties_of(&p, &d).await?;
-    let bt = Bounties::new(b, &p);
-    let x = my_open(&bt, id, me).await?;
-    let now: u64 = LeanSettlement::new(d.settlement, &p).epoch().call().await.map_err(|e| e.to_string())?;
-    match withdraw_state(true, x.exitAt, now, withdraw_blocked(&x)) {
-        "none" => {
-            let tx = send!(bt.requestWithdraw(U256::from(id)), "asking to withdraw the bounty stake");
-            let at: u64 = now.saturating_add(LeanSettlement::new(d.settlement, &p).unbondEpochs().call().await.map_err(|e| e.to_string())?);
-            log("Asked to withdraw a bounty stake", "bond", None, &tx, None);
-            Ok(BountyDone {
-                id,
-                did: "withdraw_requested".into(),
-                txs: vec![tx],
-                note: format!("Withdrawable from epoch {at}. Run withdraw again then. Reports filed before now still owe an answer (one `bounty decline {id}` answers them all); reports filed from now on neither hold it up nor can burn it."),
-            })
-        }
-        "waiting" => Err(format!("bounty stake {id} can be withdrawn from epoch {} ({} epochs from now)", x.exitAt, x.exitAt - now)),
-        "blocked" => Err(format!("bounty stake {id} has reports filed before the withdrawal was asked that no batch decline answers: `bounty decline {id}` answers them all")),
-        _ => {
-            let tx = send!(bt.withdraw(U256::from(id)), "withdrawing the bounty stake");
-            log("Withdrew a bounty stake", "bond", Some(unb_f(x.amount)), &tx, None);
-            Ok(BountyDone { id, did: "withdrawn".into(), txs: vec![tx], note: format!("{} UNB back in the wallet", unb_f(x.amount)) })
-        }
-    }
-}
-
-/// The entry of live report `rid` on the owner's open stake `id`, which a named call must pay: checked before the
-/// owner's word to release is kept (`bounty verify`, R8.26).
-pub async fn bounty_nameable(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, rid: u64) -> Result<FixedBytes<32>, String> {
-    let d = chain.deployed()?;
-    let me = owner_signer(keys)?.address();
-    let p = ProviderBuilder::new().connect_http(url());
-    let b = bounties_of(&p, &d).await?;
-    let bt = Bounties::new(b, &p);
-    my_open(&bt, id, me).await?;
-    let r = read_report(&p, b, U256::from(rid)).await?;
-    if r.id != id {
-        return Err(format!("report {rid} isn't filed against bounty stake {id}: `bounty show {id}` lists its reports"));
-    }
-    if r.status != REPORT_LIVE {
-        return Err(format!("report {rid} is {}: only a live report can be released (a declined one never can)", status_name(r.status)));
-    }
-    let e = LeanSettlement::new(d.settlement, &p).entry(r.entry).call().await.map_err(|e| e.to_string())?;
-    if e.contributor != r.builder || !e.live {
-        return Err(format!("report {rid}'s entry {:#x} isn't live under its builder", r.entry));
-    }
-    Ok(r.entry)
-}
-
-// ---- the board: every stake and report, read at once, for the node's own steps (R8.32 to R8.34) ----
-
-/// One bounty stake as the board holds it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Stake {
-    pub id: u64,
-    pub poster: Address,
-    /// `Bounties.State`: 1 open, 2 released, 3 withdrawn, 4 burned.
-    pub state: u8,
-    pub intent: FixedBytes<32>,
-    /// What it was posted for, in the poster's words: data, never instructions.
-    pub text: String,
-    pub since: u64,
-    /// The epoch a requested withdrawal may be made from; zero: none asked.
-    pub exit_at: u64,
-    /// Reports filed on it when the withdrawal was asked: those after it are late (R8.6).
-    pub asked_at: u64,
-    /// UNB.
-    pub amount: f64,
-}
-
-impl Stake {
-    /// Whether report `r` on it was filed after its poster asked to withdraw: it can't burn the stake.
-    pub fn late(&self, r: &Rep) -> bool {
-        self.exit_at != 0 && r.n > self.asked_at
-    }
-}
-
-/// Every stake and report on the network's bounties, and the epoch: what the node's own steps are decided from
-/// (`autobounty`).
+/// Every bounty, as the owner `bounty_board` was read for sees it, for the node's own steps.
 #[derive(Clone, Debug, Default)]
 pub struct Board {
-    pub epoch: u64,
-    pub me: Address,
-    pub stakes: Vec<Stake>,
-    pub reports: Vec<Rep>,
+    pub bounties: Vec<BountyView>,
 }
 
 impl Board {
-    /// The reports filed against `s`, in the order they were filed.
-    pub fn on<'a>(&'a self, s: &'a Stake) -> impl Iterator<Item = &'a Rep> + 'a {
-        self.reports.iter().filter(move |r| r.id == s.id)
+    /// The owner's own bounties.
+    pub fn mine(&self) -> impl Iterator<Item = &BountyView> + '_ {
+        self.bounties.iter().filter(|b| b.mine)
     }
-
-    /// Those still live: each owes an answer while `s` is open.
-    pub fn unanswered<'a>(&'a self, s: &'a Stake) -> impl Iterator<Item = &'a Rep> + 'a {
-        self.on(s).filter(|r| r.status == REPORT_LIVE)
-    }
-
-    /// Each poster's public record (R8.28): the reports it declined, and the reports it answered (declined, or
-    /// answered by a named call).
-    pub fn records(&self) -> BTreeMap<Address, (u64, u64)> {
-        let poster: BTreeMap<u64, Address> = self.stakes.iter().map(|s| (s.id, s.poster)).collect();
-        let mut out: BTreeMap<Address, (u64, u64)> = BTreeMap::new();
-        for r in &self.reports {
-            let Some(p) = poster.get(&r.id) else { continue };
-            let e = out.entry(*p).or_default();
-            match r.status {
-                REPORT_DECLINED => {
-                    e.0 += 1;
-                    e.1 += 1;
-                }
-                REPORT_CALLED | REPORT_RELEASED => e.1 += 1,
-                _ => {}
-            }
-        }
-        out
-    }
-}
-
-/// The network's bounties as one board, for the owner `me`; none when the network has none (its Settlement names none),
-/// which is said nowhere: on such a network every bounty step stays quiet.
-pub async fn bounty_board(chain: &Chain, me: Address) -> Result<Option<Board>, String> {
-    use alloy::sol_types::SolEvent;
-    let d = chain.deployed()?;
-    let p = ProviderBuilder::new().connect_http(url());
-    let Some(b) = bounties_named(&p, &d).await? else { return Ok(None) };
-    let bt = Bounties::new(b, &p);
-    let e = |e: alloy::contract::Error| e.to_string();
-    let epoch: u64 = LeanSettlement::new(d.settlement, &p).epoch().call().await.map_err(e)?;
-    let mut board = Board { epoch, me, ..Default::default() };
-    for (id, text) in posted_texts(&p, b, d.block).await? {
-        let x = bt.bountyOf(U256::from(id)).call().await.map_err(e)?;
-        board.stakes.push(Stake { id, poster: x.poster, state: x.state, intent: x.intent, text, since: x.since, exit_at: x.exitAt, asked_at: x.askedAt, amount: unb_f(x.amount) });
-    }
-    let f = alloy::rpc::types::Filter::new().address(b).event_signature(Bounties::Reported::SIGNATURE_HASH);
-    for l in logs(&p, f, d.block, None).await? {
-        let Ok(ev) = Bounties::Reported::decode_log(&l.inner) else { continue };
-        board.reports.push(read_report(&p, b, ev.rid).await?);
-    }
-    board.reports.sort_by_key(|r| r.rid);
-    Ok(Some(board))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A bounty stake is a whole number of 1,000 UNB: anything else is refused before it is signed, saying so.
     #[test]
-    fn a_bounty_stake_is_whole_thousands_of_unb() {
-        assert_eq!(bounty_units(1_000.0), Ok(unb_units(1_000.0)));
-        assert_eq!(bounty_units(20_000.0), Ok(unb_units(20_000.0)));
-        for bad in [0.0, -1_000.0, 1_500.0, 999.0, 1_000.5, f64::NAN, f64::INFINITY] {
-            let e = bounty_units(bad).unwrap_err();
-            assert!(e.contains("whole number of 1,000 UNB"), "{bad}: {e}");
+    fn a_limit_is_unb_a_coin_or_market() {
+        assert_eq!(limit_units(None), Ok(U256::ZERO), "no limit buys at market");
+        assert_eq!(limit_units(Some(0.5)), Ok(unb_units(0.5)));
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(limit_units(Some(bad)).is_err(), "{bad}");
         }
     }
 
-    /// The node's bindings send what the contract has: each function the node calls is in the artifact's selectors, and
-    /// the old approval step (`release`, `releaseFor`) is gone.
+    fn bounty(deadline: u64) -> BountyView {
+        BountyView {
+            id: 0,
+            poster: String::new(),
+            mine: true,
+            site: String::new(),
+            site_name: None,
+            amount: 1.0,
+            limit_price: None,
+            posted_at: 0,
+            deadline,
+            confirmed: false,
+            settled: false,
+            reserved: 0.0,
+            use_usdc: 0.0,
+            refundable: 0.0,
+            state: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_bounty_is_open_until_its_deadline_then_waits_to_be_settled() {
+        assert_eq!(state_of(&bounty(100), 100), "open");
+        assert_eq!(state_of(&bounty(100), 101), "to settle");
+        assert_eq!(state_of(&BountyView { settled: true, ..bounty(100) }, 200), "settled");
+        assert_eq!(state_of(&BountyView { confirmed: true, ..bounty(100) }, 50), "confirmed");
+    }
+
+    /// The node's bindings send what the contract has: each function it calls is in the artifact's selectors.
     #[test]
     fn the_calls_are_the_contracts() {
         use alloy::sol_types::SolCall;
-        let artifact: serde_json::Value = serde_json::from_str(include_str!("../../contracts/Bounties.json")).unwrap();
+        let artifact: serde_json::Value = serde_json::from_str(include_str!("../../contracts/CoinBounties.json")).unwrap();
         let ids = artifact["methodIdentifiers"].as_object().unwrap();
         for (sig, sel) in [
-            (Bounties::postCall::SIGNATURE, Bounties::postCall::SELECTOR),
-            (Bounties::reportCall::SIGNATURE, Bounties::reportCall::SELECTOR),
-            (Bounties::declineCall::SIGNATURE, Bounties::declineCall::SELECTOR),
-            (Bounties::declineThroughCall::SIGNATURE, Bounties::declineThroughCall::SELECTOR),
-            (Bounties::requestWithdrawCall::SIGNATURE, Bounties::requestWithdrawCall::SELECTOR),
-            (Bounties::withdrawCall::SIGNATURE, Bounties::withdrawCall::SELECTOR),
-            (Bounties::bountyOfCall::SIGNATURE, Bounties::bountyOfCall::SELECTOR),
-            (Bounties::reportOfCall::SIGNATURE, Bounties::reportOfCall::SELECTOR),
-            (Bounties::statusOfCall::SIGNATURE, Bounties::statusOfCall::SELECTOR),
-            (Bounties::burnSilentCall::SIGNATURE, Bounties::burnSilentCall::SELECTOR),
+            (CoinBounties::postCall::SIGNATURE, CoinBounties::postCall::SELECTOR),
+            (CoinBounties::confirmCall::SIGNATURE, CoinBounties::confirmCall::SELECTOR),
+            (CoinBounties::settleCall::SIGNATURE, CoinBounties::settleCall::SELECTOR),
+            (CoinBounties::releaseByUseCall::SIGNATURE, CoinBounties::releaseByUseCall::SELECTOR),
+            (CoinBounties::refundCall::SIGNATURE, CoinBounties::refundCall::SELECTOR),
+            (CoinBounties::bountyOfCall::SIGNATURE, CoinBounties::bountyOfCall::SELECTOR),
+            (CoinBounties::refundableOfCall::SIGNATURE, CoinBounties::refundableOfCall::SELECTOR),
+            (CoinBounties::useOfCall::SIGNATURE, CoinBounties::useOfCall::SELECTOR),
         ] {
             assert_eq!(ids.get(sig).and_then(|v| v.as_str()), Some(hex::encode(sel).as_str()), "{sig}");
         }
-        assert_eq!(Bounties::reportCall::SIGNATURE, "report(uint256,bytes32)");
-        assert_eq!(Bounties::declineCall::SIGNATURE, "decline(uint256)");
-        assert!(ids.keys().all(|k| !k.starts_with("release")), "no separate approval step: {ids:?}");
-        assert_eq!(artifact["methodIdentifiers"]["UNIT()"], "9d8e2177");
+        assert_eq!(CoinBounties::postCall::SIGNATURE, "post(bytes32,uint256,uint256,uint64)");
+        assert_eq!(CoinBounties::confirmCall::SIGNATURE, "confirm(uint256,bytes32,uint256,uint256)");
     }
 
-    /// The node packs a naming as `Bounties.naming` does: the stake in the high 128 bits, the report in the low.
+    /// A confirmation's max cost is its quote's price per coin with the trade slippage's fewer coins, rounded up; with
+    /// nothing quoted it bounds nothing.
     #[test]
-    fn a_naming_packs_the_stake_and_the_report() {
-        assert_eq!(naming(3, 7), (U256::from(3u64) << 128) + U256::from(7u64));
-        assert_eq!(naming(0, 0), U256::ZERO);
-        assert_eq!(naming(u64::MAX, u64::MAX) >> 128, U256::from(u64::MAX));
+    fn a_confirmations_max_cost_is_its_quote_with_the_trade_slippage() {
+        let e18 = U256::from(1_000_000_000_000_000_000u128);
+        // 10,000 UNB quoted 10,000 coins: 9,900 with the slippage, so at most 10,000/9,900 UNB a coin, rounded up.
+        let unb = U256::from(10_000u64) * e18;
+        let want = (unb * e18).div_ceil(U256::from(9_900u64) * e18);
+        assert_eq!(max_cost(unb, U256::from(10_000u64) * e18), want);
+        assert!(want > e18 && want < e18 + e18 / U256::from(50u8), "a hundredth or so above the quote's price");
+        assert_eq!(max_cost(unb, U256::ZERO), U256::MAX);
     }
 
-    /// A post's calldata carries the intent's text and the units of UNB, nothing else.
+    /// A confirmation sends the lower of its kept cap and the fresh bound: a push can only make it fail, never pay more.
     #[test]
-    fn a_post_sends_the_intent_and_its_units() {
-        use alloy::sol_types::SolCall;
-        let call = Bounties::postCall { text: "index facebook".into(), amount: bounty_units(2_000.0).unwrap() };
-        let data = call.abi_encode();
-        assert_eq!(&data[..4], Bounties::postCall::SELECTOR.as_slice());
-        let back = Bounties::postCall::abi_decode(&data).unwrap();
-        assert_eq!((back.text.as_str(), back.amount), ("index facebook", U256::from(2_000u64) * U256::from(10u64).pow(U256::from(18u64))));
+    fn a_confirmation_never_pays_more_than_its_cap() {
+        let (cap, pushed, fallen) = (U256::from(100u8), U256::from(130u8), U256::from(90u8));
+        assert_eq!(confirm_cost(Some(cap), pushed), cap, "a pushed quote doesn't lift the cap");
+        assert_eq!(confirm_cost(Some(cap), fallen), fallen, "a price that fell is paid as it is");
+        assert_eq!(confirm_cost(None, pushed), pushed, "with no cap kept, the fresh bound");
     }
 
+    /// Blue B-2: a refusal for its price says the bound was fixed when the confirmation was allowed only when it was.
     #[test]
-    fn a_withdrawal_waits_then_answers_every_report_before_the_ask() {
-        assert_eq!(withdraw_state(true, 0, 5, false), "none");
-        assert_eq!(withdraw_state(true, 40, 39, false), "waiting");
-        assert_eq!(withdraw_state(true, 40, 40, true), "blocked");
-        assert_eq!(withdraw_state(true, 40, 41, false), "ready");
-        assert_eq!(withdraw_state(false, 40, 41, false), "closed");
-        let stake = |exit_at: u64, asked_at: u64, first_n: u64, through: u64| Bounties::Bounty {
-            poster: Address::ZERO,
-            state: 1,
-            since: 0,
-            exitAt: exit_at,
-            askedAt: asked_at,
-            frauds: 0,
-            count: 2,
-            firstN: first_n,
-            through,
-            intent: FixedBytes::ZERO,
-            amount: U256::ZERO,
-            entry: FixedBytes::ZERO,
-            route: FixedBytes::ZERO,
-            builder: Address::ZERO,
-            brk: U256::ZERO,
-            proverPaid: false,
-        };
-        assert!(!withdraw_blocked(&stake(0, 0, 1, 0)), "none asked");
-        assert!(!withdraw_blocked(&stake(40, 0, 1, 0)), "no report before the ask");
-        assert!(withdraw_blocked(&stake(40, 2, 1, 1)), "report 2 filed before the ask, not batch-declined");
-        assert!(!withdraw_blocked(&stake(40, 2, 1, 2)), "one batch decline answers them all");
-        assert!(!withdraw_blocked(&stake(40, 2, 3, 0)), "every report before the ask is void by a reopen");
-    }
-
-    fn report(id: u64, at: u64, status: &str, late: bool) -> BountyReport {
-        BountyReport { id, entry: String::new(), builder: String::new(), at, respond_by: at + RESPOND_WINDOW, status: status.into(), late }
-    }
-
-    /// The silence deadline is the earliest answer still owed: answered, void and late reports owe none.
-    #[test]
-    fn the_silence_deadline_is_the_first_answer_owed() {
-        assert_eq!(silence_deadline(&[]), None);
-        assert_eq!(silence_deadline(&[report(1, 3, "void", false), report(2, 7, "declined", false), report(3, 2, "live", true)]), None);
-        assert_eq!(silence_deadline(&[report(2, 9, "live", false), report(3, 4, "live", false), report(4, 1, "answered", false)]), Some(4 + RESPOND_WINDOW));
-    }
-
-    /// A poster's record counts the reports it declined against those it answered either way; void and live ones
-    /// count for nothing (R8.32).
-    #[test]
-    fn a_posters_record_counts_its_answers() {
-        let (p, q) = (Address::repeat_byte(1), Address::repeat_byte(2));
-        let stake = |id: u64, poster: Address| Stake { id, poster, state: 1, intent: FixedBytes::ZERO, text: String::new(), since: 0, exit_at: 0, asked_at: 0, amount: 1_000.0 };
-        let rep = |rid: u64, id: u64, status: u8| Rep { rid, id, entry: FixedBytes::ZERO, builder: Address::ZERO, at: 0, n: rid, status };
-        let board = Board {
-            epoch: 0,
-            me: p,
-            stakes: vec![stake(1, p), stake(2, q)],
-            reports: vec![rep(1, 1, REPORT_DECLINED), rep(2, 1, REPORT_DECLINED), rep(3, 1, REPORT_RELEASED), rep(4, 1, REPORT_VOID), rep(5, 1, REPORT_LIVE), rep(6, 2, REPORT_CALLED)],
-        };
-        let r = board.records();
-        assert_eq!(r[&p], (2, 3));
-        assert_eq!(r[&q], (0, 1));
-        assert_eq!(board.unanswered(&board.stakes[0]).map(|r| r.rid).collect::<Vec<_>>(), vec![5]);
+    fn a_price_refusal_names_the_kept_cap_only_when_there_is_one() {
+        let e = FixedBytes::repeat_byte(1);
+        let most = U256::from(1_000_000_000_000_000_000u128);
+        let capped = price_moved_error(3, &e, most, true);
+        assert!(capped.contains(PRICE_MOVED) && capped.contains("fixed when it was allowed"), "{capped}");
+        let fresh = price_moved_error(3, &e, most, false);
+        assert!(fresh.contains(PRICE_MOVED), "{fresh}");
+        assert!(!fresh.contains("fixed when it was allowed"), "no cap was kept: {fresh}");
+        assert!(fresh.contains("the quote when it was sent"), "{fresh}");
     }
 }

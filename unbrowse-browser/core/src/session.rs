@@ -26,6 +26,43 @@ pub struct MintedSession {
     /// for the walked host alone (host-only), and goes to that host and nowhere else.
     #[serde(default)]
     pub domains: HashMap<String, String>,
+    /// The page's `localStorage`, name -> value, as the walk left it: where a page's own code keeps a signing key, a
+    /// nonce it made up, or a flag it reads on the next visit. A signing bridge that boots the page's scripts again
+    /// needs what the page had in front of it.
+    #[serde(default)]
+    pub local_storage: HashMap<String, String>,
+    /// The page's `sessionStorage`, the same way.
+    #[serde(default)]
+    pub session_storage: HashMap<String, String>,
+    /// What the page's own code saw when it fingerprinted the browser: canvas output, WebGL parameters, screen and
+    /// navigator fields, timezone. A signing bridge puts this in front of the page's scripts, so a producer that
+    /// samples the environment computes the values the browser did, not a generic shim's.
+    #[serde(default)]
+    pub fingerprint: Option<serde_json::Value>,
+    /// Cookie name -> what the browser knew of it beyond its value and domain: the path it goes to and whether a page's
+    /// script may read it. A cookie with no entry here is one whose path and script access weren't seen: a caller sends
+    /// it as a root-path cookie and never shows it to a page's script.
+    #[serde(default)]
+    pub facts: HashMap<String, CookieFacts>,
+    /// The walk's browser was asked what it holds and `cookies` is its answer: a cookie it doesn't name is one it doesn't
+    /// hold, so a caller takes out what its jar held under such a name, even when the browser holds nothing at all.
+    #[serde(default)]
+    pub judged: bool,
+    /// The browser's own answer when asked which cookies it holds (`Network.getAllCookies`), as it gave it: a caller
+    /// reads the session's cookies from this, one per name with each one's own reach and facts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_answer: Option<serde_json::Value>,
+}
+
+/// What a browser knows of a cookie beyond its value: the path it is sent to and whether it is HttpOnly (sent with
+/// requests, never shown to a page's script).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CookieFacts {
+    pub path: String,
+    pub http_only: bool,
+    /// When it runs out, in Unix seconds; None for a cookie that lives as long as its session.
+    #[serde(default)]
+    pub expires: Option<f64>,
 }
 
 impl MintedSession {
@@ -36,9 +73,22 @@ impl MintedSession {
 
     /// Merge another session's values over this one.
     pub fn absorb(&mut self, other: MintedSession) {
+        // Each cookie comes with its own line's reach and facts, or none: a value never keeps what an older value of the
+        // name had.
+        for name in other.cookies.keys() {
+            match other.domains.get(name) {
+                Some(d) => self.domains.insert(name.clone(), d.clone()),
+                None => self.domains.remove(name),
+            };
+            match other.facts.get(name) {
+                Some(f) => self.facts.insert(name.clone(), f.clone()),
+                None => self.facts.remove(name),
+            };
+        }
         self.cookies.extend(other.cookies);
         self.tokens.extend(other.tokens);
-        self.domains.extend(other.domains);
+        self.local_storage.extend(other.local_storage);
+        self.session_storage.extend(other.session_storage);
     }
 }
 
@@ -68,6 +118,49 @@ mod tests {
     // session shape and the capture reader.
     use super::*;
 
+    /// A reply the page's script read whose bytes are no text is kept as those bytes, in base64, and the HAR says so;
+    /// bytes nobody's script read (an image) are kept as before, which is not at all, and so are bytes past the cap.
+    /// A line from before carries no encoding and reads as it did.
+    #[test]
+    fn a_binary_reply_the_pages_script_read_is_kept_as_its_bytes() {
+        use base64::Engine;
+        let packed = base64::engine::general_purpose::STANDARD.encode([0x81u8, 0xa1, b'q', 0xa6, b'k', b'e', b't', b't', b'l', b'e']);
+        let fetched = serde_json::json!({ "mimeType": "application/x-msgpack", "url": "https://x.example/api", "status": 200, "_resourceType": "Fetch" });
+        let image = serde_json::json!({ "mimeType": "image/png", "_resourceType": "Image" });
+        assert!(read_by_script(&fetched) && !read_by_script(&image));
+        let kept = bytes_kept(&packed, read_by_script(&fetched));
+        assert_eq!(kept, Body { text: packed.clone(), base64: true });
+        assert_eq!(bytes_kept(&packed, read_by_script(&image)), Body::default());
+        let line = body_line("1", &fetched, &kept);
+        assert_eq!((line["body"].as_str(), line["encoding"].as_str()), (Some(packed.as_str()), Some("base64")));
+        let past = "A".repeat((BYTES_BODY_CAP / 3 + 2) * 4);
+        assert_eq!(bytes_kept(&past, true), Body::default(), "bytes past the cap are kept as no body");
+        // A request's body of bytes is kept as its bytes, from the parts Chrome gives, and one of text as its text.
+        let posted = serde_json::json!({ "postData": "\u{fffd}\u{fffd}", "postDataEntries": [{ "bytes": base64::engine::general_purpose::STANDARD.encode([0x0a, 0x80, 0x01]) }] });
+        assert_eq!(post_data(&posted), (serde_json::json!(base64::engine::general_purpose::STANDARD.encode([0x0a, 0x80, 0x01])), serde_json::json!("base64")));
+        let typed = serde_json::json!({ "postData": "{}", "postDataEntries": [{ "bytes": base64::engine::general_purpose::STANDARD.encode(b"{}") }] });
+        assert_eq!(post_data(&typed), (serde_json::json!("{}"), serde_json::Value::Null));
+        assert_eq!(post_data(&serde_json::json!({ "postData": "a=1" })), (serde_json::json!("a=1"), serde_json::Value::Null), "a request from before reads as it did");
+        let text = body_line("2", &fetched, &Body { text: "{}".into(), base64: false });
+        assert!(text.get("encoding").is_none());
+        // The HAR the node reads says the body is base64, and a line from before says nothing.
+        let dir = std::env::temp_dir().join(format!("core-bytes-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = [
+            serde_json::json!({"type": "request", "requestId": "1", "method": "GET", "url": "https://x.example/api", "headers": {}}),
+            line,
+            serde_json::json!({"type": "request", "requestId": "2", "method": "GET", "url": "https://x.example/old", "headers": {}}),
+            serde_json::json!({"type": "response", "requestId": "2", "url": "https://x.example/old", "status": 200, "mimeType": "application/json", "headers": {}, "body": "{}"}),
+        ];
+        std::fs::write(capture_path(&dir, "b"), lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let har = walk_har(&dir, "b");
+        let entries = har["log"]["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["response"]["content"]["encoding"], "base64");
+        assert_eq!(entries[0]["response"]["content"]["text"], packed.as_str());
+        assert!(entries[1]["response"]["content"].get("encoding").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A JSON answer past a megabyte (a search API's page of results) is kept whole, so it still parses; a script that
     /// size is still cut, and a page keeps its own larger allowance.
     #[test]
@@ -76,8 +169,222 @@ mod tests {
         assert!(big.len() > BODY_CAP);
         let line = response_line("1", &serde_json::json!({ "mimeType": "application/json", "url": "https://x.example/api", "status": 200 }), &big);
         assert!(serde_json::from_str::<serde_json::Value>(line["body"].as_str().unwrap()).is_ok(), "the answer parses");
-        let js = response_line("2", &serde_json::json!({ "mimeType": "application/javascript" }), &big);
+        let script = format!("(function () {{ var d = {big}; }})();");
+        let js = response_line("2", &serde_json::json!({ "mimeType": "application/javascript" }), &script);
         assert_eq!(js["body"].as_str().unwrap().chars().count(), BODY_CAP);
+    }
+
+    /// A walk whose settle time is up waits on while the page is plainly still asking: a call that sends what its
+    /// address was asked and has no answer yet, an answer still arriving, a script not yet arrived, and a moment after
+    /// each ends. Another call on its way holds it a short while, as before, and nothing open ends it.
+    #[test]
+    fn a_walk_waits_while_the_page_is_still_asking() {
+        let sent = |id: &str, kind: &str, url: &str| serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": id, "type": kind, "request": {"url": url}}});
+        let said = |method: &str, id: &str| serde_json::json!({"method": method, "params": {"requestId": id}});
+        const PAGE: &str = "https://air.example/flights/showfarefirst?dcity=bjs&acity=sin&n=2";
+        let asked = asked_of(PAGE);
+        assert!(asked.contains(&"bjs".to_string()) && !asked.contains(&"2".to_string()), "{asked:?}");
+        let (secs, t0) = (std::time::Duration::from_secs, tokio::time::Instant::now());
+        let mut open = Open::default();
+        assert!(!open.holds(secs(0), t0), "nothing open");
+        // An ad's call, on its way: a short while.
+        open.note(&sent("ad", "XHR", "https://ads.example/bid?slot=top"), PAGE, &asked, t0);
+        assert!(open.holds(secs(4), t0) && !open.holds(secs(6), t0));
+        // The page asking for its answer: longer, and through the answer's arriving.
+        let body = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": "list", "type": "Fetch", "request": {"url": "https://air.example/api/FlightListSearch", "postData": "{\"dcity\":\"BJS\"}"}}});
+        open.note(&body, PAGE, &asked, t0);
+        assert!(open.holds(secs(12), t0));
+        open.note(&said("Network.responseReceived", "list"), PAGE, &asked, t0);
+        assert!(open.holds(secs(20), t0) && !open.holds(secs(26), t0), "bounded");
+        open.note(&said("Network.loadingFinished", "list"), PAGE, &asked, t0);
+        open.note(&said("Network.loadingFailed", "ad"), PAGE, &asked, t0);
+        assert!(open.holds(secs(12), t0), "a moment for the page to act on its answer");
+        assert!(!open.holds(secs(14), t0 + secs(2)), "then the page has been answered");
+        // A script still arriving: the page has not asked yet. One that never arrives is not waited for long, and one
+        // the page made itself is not waited for at all.
+        open.note(&sent("app", "Script", "https://cdn.example/app.js"), PAGE, &asked, t0);
+        open.note(&sent("made", "Script", "blob:https://air.example/3857b677"), PAGE, &asked, t0);
+        assert!(open.holds(secs(7), t0 + secs(2)) && !open.holds(secs(9), t0 + secs(2)));
+        // A report of the page carries what it was asked, inside its address: it is not the page asking.
+        let mut report = Open::default();
+        report.note(&sent("err", "Fetch", "https://errors.example/envelope?page=https%3A%2F%2Fair.example%2Fflights%2Fshowfarefirst%3Fdcity%3Dbjs%26acity%3Dsin%26n%3D2"), PAGE, &asked, t0);
+        assert!(!report.holds(secs(6), t0));
+        // A stream that has begun holds whatever it carries; a call that has not begun and carries nothing does not.
+        let mut other = Open::default();
+        other.note(&sent("feed", "Fetch", "https://air.example/api/feed"), PAGE, &asked, t0);
+        assert!(!other.holds(secs(6), t0));
+        other.note(&said("Network.responseReceived", "feed"), PAGE, &asked, t0);
+        assert!(other.holds(secs(6), t0));
+        assert!(carries_what_was_asked("https://air.example/s?q=tiny%20house", &["tiny house".to_string()]));
+    }
+
+    /// A nudge the page answers with nothing, in any of its contexts, ends the walk's browsing; one it answers with a
+    /// call, a script or a new document does not, nor does one whose answer is still arriving or just arrived. What the
+    /// page fetches to show (an image) is not the page reading on, and what the browser's own pages ask is not the page.
+    #[test]
+    fn a_nudge_the_page_does_nothing_with_ends_the_browsing() {
+        let sent = |id: &str, kind: &str, url: &str, doc: &str| serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": id, "type": kind, "documentURL": doc, "request": {"url": url}}});
+        let said = |method: &str, id: &str| serde_json::json!({"method": method, "params": {"requestId": id}});
+        const PAGE: &str = "https://shop.example/search/?q=router";
+        let (asked, t0, ms) = (asked_of(PAGE), tokio::time::Instant::now(), std::time::Duration::from_millis);
+        let mut open = Open::default();
+        open.note(&sent("list", "Fetch", "https://shop.example/api/search?q=router", PAGE), PAGE, &asked, t0);
+        open.note(&said("Network.loadingFinished", "list"), PAGE, &asked, t0 + ms(200));
+        let nudged = t0 + ms(1500);
+        assert!(open.did_nothing_since(nudged, nudged + ms(1500)), "the page was answered before the nudge and sent nothing after");
+        open.note(&sent("img", "Image", "https://img.example/a.jpg", PAGE), PAGE, &asked, nudged + ms(100));
+        open.note(&sent("bar", "XHR", "https://bar.example/rpc", "chrome://new-tab-page/"), PAGE, &asked, nudged + ms(100));
+        assert!(open.did_nothing_since(nudged, nudged + ms(1500)), "an image, and the browser's own page, are not the page reading on");
+        let mut worker = open.clone();
+        worker.note(&sent("w:more", "Fetch", "https://shop.example/api/search?q=router&page=2", PAGE), PAGE, &asked, nudged + ms(300));
+        assert!(!worker.did_nothing_since(nudged, nudged + ms(1500)), "a call after the nudge: the page read on");
+        worker.note(&said("Network.loadingFinished", "w:more"), PAGE, &asked, nudged + ms(1400));
+        assert!(!worker.did_nothing_since(nudged + ms(1500), nudged + ms(1600)), "just answered: the page is acting on it");
+        assert!(worker.did_nothing_since(nudged + ms(1500), nudged + ms(3000)), "the next nudge brought nothing");
+        let mut script = open.clone();
+        script.note(&sent("chunk", "Script", "https://shop.example/chunk.js", PAGE), PAGE, &asked, nudged + ms(100));
+        assert!(!script.did_nothing_since(nudged, nudged + ms(1500)), "a script still arriving");
+    }
+
+    /// The walks of two public pages that exposed it: the wait for the page polled every 400 ms, and each poll that
+    /// found the page still loading paused 1.5 s inside before it asked again, so a page ready 0.2 s later was read as
+    /// ready 1.5 s later. The loop's own read asks once and leaves the asking again to the loop.
+    #[tokio::test]
+    async fn the_wait_for_the_page_asks_its_state_once_per_look() {
+        use futures_util::{SinkExt, StreamExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = asked.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                let Ok(text) = msg.into_text() else { break };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answer = serde_json::json!({ "id": v["id"], "result": { "result": { "value": "loading" } } });
+                if ws.send(tokio_tungstenite::tungstenite::Message::Text(answer.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let client = crate::cdp::client::CdpClient::connect(&url).await.unwrap();
+        assert_eq!(page_state_once(&client, "s1").await, "loading");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "one look, one question");
+        assert_eq!(page_state(&client, "s1").await, "loading");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 5, "a one-off read still asks again, four times in all");
+        client.close().await;
+        server.abort();
+    }
+
+    /// The walks of two public pages that exposed it: each page was quiet within half a second of being ready, and the
+    /// walk still nudged at 1.5 s by the clock and ended at 3 s. The walk nudges once the page is quiet and ends once
+    /// the nudge has brought nothing for `QUIET`; a page still asking, receiving a script or acting on an answer is
+    /// waited on as before, and the clock stays the latest a nudge comes.
+    #[test]
+    fn the_walk_browses_at_the_pages_pace_not_the_clocks() {
+        let sent = |id: &str, kind: &str, url: &str| serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": id, "type": kind, "documentURL": PAGE, "request": {"url": url}}});
+        let said = |method: &str, id: &str| serde_json::json!({"method": method, "params": {"requestId": id}});
+        const PAGE: &str = "https://shop.example/search/?q=router";
+        let (asked, t0, ms) = (asked_of(PAGE), tokio::time::Instant::now(), std::time::Duration::from_millis);
+        // The document and its data answered by the time the page is ready.
+        let mut open = Open::default();
+        open.note(&sent("doc", "Document", PAGE), PAGE, &asked, t0);
+        open.note(&said("Network.loadingFinished", "doc"), PAGE, &asked, t0 + ms(100));
+        let ready = t0 + ms(150);
+        assert_eq!(browse_move(&open, ready, None, 0, ready + ms(300)), Move::Wait, "sent a moment ago");
+        // Watched from `ready` on: an empty tracker at the start is not a quiet page (what it sent loading arrives then).
+        assert_eq!(browse_move(&Open::default(), ready, None, 0, ready + ms(10)), Move::Wait, "not yet watched");
+        assert_eq!(browse_move(&open, ready, None, 0, ready + QUIET), Move::Nudge, "quiet: nudged well before 1.5 s");
+        let nudged = ready + QUIET;
+        assert_eq!(browse_move(&open, ready, Some(nudged), 1, nudged + ms(300)), Move::Wait);
+        assert_eq!(browse_move(&open, ready, Some(nudged), 1, nudged + QUIET), Move::End, "the nudge brought nothing: ended ~1.4 s after ready, not 3 s");
+        // A page still asking for its answer is never nudged early, nor ended; the clock still nudges it.
+        let mut asking = open.clone();
+        asking.note(&sent("list", "Fetch", "https://shop.example/api/search?q=router"), PAGE, &asked, ready + ms(50));
+        assert_eq!(browse_move(&asking, ready, None, 0, ready + ms(1000)), Move::Wait);
+        assert_eq!(browse_move(&asking, ready, None, 0, ready + NUDGE_EVERY), Move::Nudge);
+        assert_eq!(browse_move(&asking, ready, Some(ready + NUDGE_EVERY), 1, ready + NUDGE_EVERY + ms(800)), Move::Wait, "still asking");
+        // Just answered: the page acts on it before it is quiet.
+        asking.note(&said("Network.loadingFinished", "list"), PAGE, &asked, ready + ms(400));
+        assert_eq!(browse_move(&asking, ready, None, 0, ready + ms(900)), Move::Wait, "acting on the answer");
+        // A page view reported after the nudge (a call sending the page's own address), and its answer: not the page
+        // reading on, and nothing it acts on.
+        let mut reported = open.clone();
+        let view = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": "pv", "type": "Fetch", "documentURL": PAGE, "request": {"url": "https://stats.example/api/event", "postData": format!("{{\"n\":\"pageview\",\"u\":\"{PAGE}\"}}")}}});
+        reported.note(&view, PAGE, &asked, nudged + ms(100));
+        reported.note(&said("Network.responseReceived", "pv"), PAGE, &asked, nudged + ms(300));
+        reported.note(&said("Network.loadingFinished", "pv"), PAGE, &asked, nudged + ms(400));
+        assert_eq!(browse_move(&reported, ready, Some(nudged), 1, nudged + QUIET), Move::End, "a page view is no reading on");
+        // A call that sends the page's address and is answered with data (a search that names its page) is waited for
+        // on its way, and acted on once answered.
+        let mut answer = open.clone();
+        let call = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": "ans", "type": "Fetch", "documentURL": PAGE, "request": {"url": format!("https://shop.example/api/search?q=router&client_url={}", PAGE.replace(':', "%3A").replace('/', "%2F").replace('?', "%3F").replace('=', "%3D"))}}});
+        answer.note(&call, PAGE, &asked, ready + ms(50));
+        assert!(answer.holds(std::time::Duration::ZERO, ready + ms(800)), "on its way: waited for");
+        answer.note(&serde_json::json!({"method": "Network.loadingFinished", "params": {"requestId": "ans", "encodedDataLength": 40_000}}), PAGE, &asked, ready + ms(700));
+        assert_eq!(browse_move(&answer, ready, None, 0, ready + ms(900)), Move::Wait, "acting on its data");
+        // A nudge that set off a call: the page read on, the walk goes on.
+        let mut more = open.clone();
+        more.note(&sent("more", "Fetch", "https://shop.example/api/search?q=router&page=2"), PAGE, &asked, nudged + ms(200));
+        assert_ne!(browse_move(&more, ready, Some(nudged), 1, nudged + QUIET), Move::End);
+        assert_eq!(browse_move(&open, ready, Some(nudged), 4, nudged + QUIET), Move::Wait, "four nudges: browsing is done");
+    }
+
+    /// What the browser's own pages ask for (its new-tab page's bar: a call and a script that never come back) never
+    /// holds the walk past its settle time; the same requests made by the walked page do.
+    #[test]
+    fn the_browsers_own_pages_never_hold_the_walk() {
+        let sent = |id: &str, kind: &str, url: &str, doc: &str| serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": id, "type": kind, "documentURL": doc, "request": {"url": url}}});
+        const PAGE: &str = "https://shop.example/search/?q=router";
+        let (asked, t0) = (asked_of(PAGE), tokio::time::Instant::now());
+        let past = std::time::Duration::from_secs(1);
+        let mut open = Open::default();
+        open.note(&sent("bar", "XHR", "https://bar.example/rpc/GetData", "chrome-untrusted://new-tab-page/one-google-bar"), PAGE, &asked, t0);
+        open.note(&sent("og", "Script", "https://static.example/og.js", "chrome://new-tab-page/"), PAGE, &asked, t0);
+        assert!(!open.holds(past, t0), "the browser's own page asked: the walk does not wait");
+        open.note(&sent("x", "XHR", "https://bar.example/rpc/GetData", PAGE), PAGE, &asked, t0);
+        assert!(open.holds(past, t0), "the walked page asked: it waits, as before");
+    }
+
+    /// A request the page's code made is kept with the stack that made it: the frames at the send, innermost first,
+    /// then the frames that scheduled it. Code with no address names no script, and a request the parser made has
+    /// no stack at all.
+    #[test]
+    fn a_request_says_where_in_the_pages_code_it_was_sent() {
+        let event = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"initiator": {"type": "script", "stack": {
+            "callFrames": [
+                {"functionName": "send", "url": "https://cdn.example/http.js", "lineNumber": 0, "columnNumber": 4812},
+                {"functionName": "", "url": "", "lineNumber": 3, "columnNumber": 1},
+                {"functionName": "search", "url": "https://cdn.example/app.js", "lineNumber": 12, "columnNumber": 40},
+            ],
+            "parent": {"description": "await", "callFrames": [{"functionName": "onSubmit", "url": "https://cdn.example/app.js", "lineNumber": 80, "columnNumber": 2}]},
+        }}}});
+        let frames = sent_by(&event);
+        let said: Vec<(&str, u64, u64)> = frames.iter().map(|f| (f["function"].as_str().unwrap(), f["line"].as_u64().unwrap(), f["column"].as_u64().unwrap())).collect();
+        assert_eq!(said, vec![("send", 0, 4812), ("search", 12, 40), ("onSubmit", 80, 2)]);
+        assert_eq!(frames[0]["url"], "https://cdn.example/http.js");
+        let parsed = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"initiator": {"type": "parser", "url": "https://shop.example/"}}});
+        assert!(sent_by(&parsed).is_empty());
+    }
+
+    /// Data is data under any type: a stream's one long event, JSON behind a guard and JSON inside a callback are kept
+    /// whole like a JSON answer, since each cut short parses as nothing.
+    #[test]
+    fn an_answer_is_kept_whole_whatever_type_it_is_sent_as() {
+        let big = serde_json::json!({ "results": (0..60_000).map(|i| serde_json::json!({ "id": i, "title": format!("item {i}") })).collect::<Vec<_>>() }).to_string();
+        assert!(big.len() > BODY_CAP);
+        for (mime, body) in [
+            ("text/event-stream", format!("data:{big}\n\n")),
+            ("text/plain", format!("data: {big}\n\n")),
+            ("text/javascript", format!(")]}}'\n{big}")),
+            ("application/javascript", format!("cb7({big});")),
+            ("text/plain", big.clone()),
+        ] {
+            let line = response_line("1", &serde_json::json!({ "mimeType": mime, "url": "https://x.example/api?callback=cb7", "status": 200 }), &body);
+            assert_eq!(line["body"].as_str().unwrap().len(), body.len(), "{mime}: kept whole");
+        }
     }
 
     #[test]
@@ -147,13 +454,13 @@ mod tests {
     /// said.
     #[test]
     fn a_walk_starts_with_the_session_where_the_site_set_it() {
-        let host = SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None };
-        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()) };
+        let host = SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None, ..Default::default() };
+        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()), path: Some("/app".into()), http_only: Some(false) };
         assert_eq!(
             seed_params(&[host, site], "https://bank.site.example/overview.htm"),
             serde_json::json!({ "cookies": [
-                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/overview.htm", "path": "/" },
-                { "name": "pref", "value": "b2", "domain": ".site.example", "path": "/" },
+                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/overview.htm", "path": "/", "httpOnly": true },
+                { "name": "pref", "value": "b2", "domain": ".site.example", "path": "/app", "httpOnly": false },
             ] })
         );
     }
@@ -181,12 +488,13 @@ mod tests {
         assert_eq!(next_after_refusal(&MintOptions::default(), "refused"), Next::Person);
     }
 
-    /// The clean browser is asked only of a site that refused: what it finds decides who keeps the profile, and a page
-    /// that never answered (slow, unreachable, a browser that stopped talking) says nothing about the profile.
+    /// A page that never answered (slow, unreachable, a challenge vendor holding the document) says nothing about the
+    /// profile on its own, so the first ask is a window in the same profile. A page that then refuses may have set a
+    /// cookie it judges on the next ask, so the same profile is not asked a third time: the window carries nothing.
     #[test]
-    fn a_page_that_never_answered_is_not_asked_of_a_clean_browser() {
+    fn a_page_that_never_answered_is_asked_in_a_window_then_a_window_that_remembers_nothing() {
         let warm = MintOptions { profile: Some("/tmp/site-profile".into()), ..Default::default() };
-        assert_eq!(next_after_refusal(&warm, "loading"), Next::Window);
+        assert_eq!(next_after_refusal(&warm, "loading"), Next::WindowClean);
         assert_eq!(next_after_refusal(&MintOptions { windowless: true, ..warm.clone() }, "loading"), Next::Stop);
         // Past a real refusal the clean browser stands in for the remembered one, and it is that refusal it answers.
         let clean = MintOptions { adopt: Some("/tmp/site-profile".into()), ..warm };
@@ -461,6 +769,71 @@ mod tests {
         assert!(remembered.exists(), "a window in the remembered profile leaves it where it is");
     }
 
+    /// The walk holds a worker at its first line only until the worker's own network is on, and never a frame
+    /// (`learn.record`): a worker that called as it started called before its network was on, and the walk heard the
+    /// answer without the request (a matrix row, 2 runs in 10). The hold is the attaching task's, bounded, never the
+    /// walk loop's, so a walk slow to read its events never stalls the page; a frame held would (one took 14 s to turn
+    /// on). This changes the earlier rule that no target is ever held (e24bae06), whose test read this file the same way.
+    #[test]
+    fn the_walk_holds_only_a_worker_and_only_until_its_network_is_on() {
+        assert!(is_a_worker("worker") && is_a_worker("shared_worker") && is_a_worker("service_worker"));
+        assert!(!is_a_worker("iframe") && !is_a_worker("page") && !is_a_worker("other"));
+        assert!(HOLD_A_WORKER <= std::time::Duration::from_secs(1), "a held worker's page never stalls long");
+        let source = include_str!("session.rs");
+        // The code, not this test's own text: the last place each is written.
+        let release = source.rfind("tokio::time::timeout(HOLD_A_WORKER, turn_on)").expect("the hold is bounded");
+        assert!(source[release..release + 120].contains("run().await"), "a held worker is let run once its network is on, or the bound is up");
+        let frame = source.rfind("if !held {").expect("a frame is told apart");
+        assert!(source[frame..frame + 80].contains("run().await"), "a frame is let run before anything else");
+    }
+
+    /// A context slow to turn on never holds up the next (`learn.record`). A frame of the tab's start page took 14 s
+    /// to answer `Network.enable`; the worker the page started meanwhile waited behind it and made its call unseen,
+    /// and the walk said the page needs hands. Each is now turned on by itself. The slow one here answers only when
+    /// the test lets it, so no clock is read.
+    #[tokio::test]
+    async fn a_context_slow_to_turn_on_never_holds_up_the_next() {
+        let (said, mut turned_on) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        let mut each = EachByItself::default();
+        let (answer, answered) = tokio::sync::oneshot::channel::<()>();
+        let slow = said.clone();
+        each.start(async move {
+            let _ = answered.await;
+            let _ = slow.send("the slow frame");
+        });
+        let quick = said.clone();
+        each.start(async move {
+            let _ = quick.send("the worker");
+        });
+        assert_eq!(turned_on.recv().await, Some("the worker"), "the worker is on while the slow frame has not answered");
+        let _ = answer.send(());
+        assert_eq!(turned_on.recv().await, Some("the slow frame"));
+        // Dropped with the walk, what is still turning on stops.
+        let late = said.clone();
+        each.start(async move {
+            std::future::pending::<()>().await;
+            let _ = late.send("after the walk");
+        });
+        drop(each);
+        drop(said);
+        assert_eq!(turned_on.recv().await, None, "nothing runs on past the walk");
+    }
+
+    /// A body Chrome hands over encoded is text when its bytes are: an answer of one record a line comes that way,
+    /// because Chrome reads its type as no text. Bytes that are no text stay out.
+    #[test]
+    fn a_body_handed_over_encoded_is_text_when_its_bytes_are() {
+        use base64::Engine;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let lines = "{\"title\":\"kettle one\"}\n{\"title\":\"kettle two\"}\n";
+        assert_eq!(body_text(lines, false).as_deref(), Some(lines), "text handed over as text is itself");
+        assert_eq!(body_text(&b64(lines.as_bytes()), true).as_deref(), Some(lines), "text handed over encoded is decoded");
+        assert_eq!(body_text(&b64("caf\u{e9} \u{6c34}".as_bytes()), true).as_deref(), Some("caf\u{e9} \u{6c34}"));
+        assert_eq!(body_text(&b64(&[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]), true), None, "a compiled module is no text");
+        assert_eq!(body_text(&b64(&[0xff, 0xd8, 0xff, 0xe0]), true), None, "nor is an image");
+        assert_eq!(body_text("not base64 at all!", true), None);
+    }
+
     #[test]
     fn capture_lines_parse_and_bad_lines_skip() {
         let dir = std::env::temp_dir().join(format!("core-session-test-{}", std::process::id()));
@@ -470,6 +843,42 @@ mod tests {
         let lines = read_capture(&path);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["type"], "exchange");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request's initiator keeps the frames that sent it and each async hop they were scheduled from, and the HAR
+    /// entry carries it; a log from before initiators reads as before, with none.
+    #[test]
+    fn a_requests_initiator_keeps_its_stack_and_its_hops() {
+        let frame = |id: &str, f: &str| serde_json::json!({"scriptId": id, "url": "https://shop.example/app.js", "functionName": f, "lineNumber": 3, "columnNumber": 9});
+        let raw = serde_json::json!({"type": "script", "stack": {
+            "callFrames": [frame("12", "askForData")],
+            "parent": {"description": "await", "callFrames": [frame("12", "load")], "parent": {"description": "setTimeout", "callFrames": [frame("9", "")]}},
+        }});
+        let kept = initiator(&raw);
+        assert_eq!(kept["type"], "script");
+        assert_eq!(kept["frames"][0], serde_json::json!({"scriptId": "12", "url": "https://shop.example/app.js", "function": "askForData", "line": 3, "column": 9}));
+        assert_eq!(kept["parents"].as_array().unwrap().len(), 2);
+        assert_eq!(kept["parents"][0]["description"], "await");
+        assert_eq!(kept["parents"][1]["frames"][0]["scriptId"], "9");
+        let parser = initiator(&serde_json::json!({"type": "parser", "url": "https://shop.example/", "lineNumber": 4}));
+        assert_eq!(parser, serde_json::json!({"type": "parser", "url": "https://shop.example/", "line": 4}));
+
+        let dir = std::env::temp_dir().join(format!("core-initiator-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = [
+            serde_json::json!({"type": "request", "requestId": "1", "method": "GET", "url": "https://shop.example/api", "headers": {}, "initiator": kept}),
+            serde_json::json!({"type": "response", "requestId": "1", "url": "https://shop.example/api", "status": 200, "mimeType": "application/json", "headers": {}, "body": "{}"}),
+            serde_json::json!({"type": "request", "requestId": "2", "method": "GET", "url": "https://shop.example/old", "headers": {}}),
+            serde_json::json!({"type": "response", "requestId": "2", "url": "https://shop.example/old", "status": 200, "mimeType": "application/json", "headers": {}, "body": "{}"}),
+            serde_json::json!({"type": "script", "scriptId": "12", "url": "https://shop.example/app.js", "language": "js", "sha256": "00", "length": 0}),
+        ];
+        std::fs::write(capture_path(&dir, "i"), lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let har = walk_har(&dir, "i");
+        let entries = har["log"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "a script line is no exchange");
+        assert_eq!(entries[0]["_initiator"]["frames"][0]["function"], "askForData");
+        assert!(entries[1]["_initiator"].is_null());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -503,6 +912,33 @@ mod tests {
         let main: Vec<bool> = entries.iter().map(|e| e["_mainFrame"].as_bool().unwrap()).collect();
         assert_eq!(main, [true, true, false]);
         assert_eq!(walk_page(&dir, "w").map(|(_, _, body)| body).as_deref(), Some("<html>the page</html>"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The session's cookies travel as the browser sent them: `requestWillBeSent` omits `Cookie` (it is added at the
+    /// network layer), and the same request's extra info carries it. The walk keeps them, so a route's session values
+    /// are the ones the browser actually sent.
+    #[test]
+    fn a_requests_cookies_are_kept_as_sent() {
+        let dir = std::env::temp_dir().join(format!("core-cookies-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let walk = [
+            serde_json::json!({"type": "request", "requestId": "1", "method": "POST", "url": "https://sg.example/api/search", "headers": {"content-type": "application/json", "Accept": "application/json, text/plain, */*"}, "resourceType": "Fetch", "frameId": "MAIN"}),
+            serde_json::json!({"type": "request_extra", "requestId": "1", "headers": {"Cookie": "_RF1=abc; DUID=d-7", "Accept": "*/*"}}),
+            serde_json::json!({"type": "response", "requestId": "1", "url": "https://sg.example/api/search", "status": 200, "mimeType": "application/json", "headers": {}, "body": "{}"}),
+        ];
+        let text: String = walk.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(capture_path(&dir, "w"), text).unwrap();
+        let har = walk_har(&dir, "w");
+        let entry = &har["log"]["entries"][0]["request"]["headers"].as_array().unwrap();
+        let header = |name: &str| entry.iter().find(|h| h["name"] == name).map(|h| h["value"].as_str().unwrap().to_string());
+        assert_eq!(header("cookie").as_deref(), Some("_RF1=abc; DUID=d-7"), "the cookie as the browser sent it");
+        assert_eq!(header("accept").as_deref(), Some("*/*"), "and the rest of the extra info");
+        assert_eq!(header("content-type").as_deref(), Some("application/json"), "the request's own stay");
+        // The header the event announced and the one the extra info sent are one header, in the casing the wire uses: a
+        // browser sends `accept` once, and a route carrying both sent it twice.
+        let accepts = entry.iter().filter(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("accept"))).count();
+        assert_eq!(accepts, 1, "{entry:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -602,23 +1038,56 @@ pub struct MintOptions {
     /// page that needs it is walked signed in. A session cookie dies with the browser that got it, and the walk's
     /// browser is often a new one.
     pub cookies: Vec<SeedCookie>,
+    /// Set when whoever waits on the walk has given up on it (an agent's request cancelled, its connection dropped):
+    /// the walk ends at once, with [`STOPPED`], and its browser and profile go back. Nobody would read what it found.
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// What a walk stopped by its [`MintOptions::stop`] says.
+pub const STOPPED: &str = "stopped: whoever waited on this walk gave up on it";
+
+/// How often a walk that can be stopped looks whether it has been.
+const STOP_LOOKS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether the walk's [`MintOptions::stop`] has been set.
+fn asked_to_stop(opts: &MintOptions) -> bool {
+    opts.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// A cookie a walk starts with. With no `domain` it is the walked host's alone, as one the host set for itself is.
+/// It is set as the browser that earned it had it: on its `path` (the root when none was recorded), and kept from the
+/// page's script unless it is known not to be HttpOnly (`http_only` of `Some(false)`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeedCookie {
     pub name: String,
     pub value: String,
     pub domain: Option<String>,
+    pub path: Option<String>,
+    pub http_only: Option<bool>,
+}
+
+impl SeedCookie {
+    /// Whether a page's script may read it: only when it is known not to be HttpOnly.
+    pub fn shown_to_script(&self) -> bool {
+        self.http_only == Some(false)
+    }
+
+    /// The path it goes to: the one recorded, or the root.
+    pub fn path(&self) -> &str {
+        self.path.as_deref().filter(|p| p.starts_with('/')).unwrap_or("/")
+    }
 }
 
 /// The cookies as `Network.setCookies` takes them, for a walk of `url`.
 pub fn seed_params(cookies: &[SeedCookie], url: &str) -> serde_json::Value {
     let list: Vec<serde_json::Value> = cookies
         .iter()
-        .map(|c| match &c.domain {
-            Some(domain) => serde_json::json!({ "name": c.name, "value": c.value, "domain": domain, "path": "/" }),
-            None => serde_json::json!({ "name": c.name, "value": c.value, "url": url, "path": "/" }),
+        .map(|c| {
+            let http_only = !c.shown_to_script();
+            match &c.domain {
+                Some(domain) => serde_json::json!({ "name": c.name, "value": c.value, "domain": domain, "path": c.path(), "httpOnly": http_only }),
+                None => serde_json::json!({ "name": c.name, "value": c.value, "url": url, "path": c.path(), "httpOnly": http_only }),
+            }
         })
         .collect();
     serde_json::json!({ "cookies": list })
@@ -715,6 +1184,16 @@ fn try_control(tried: &[String], undo: Option<&str>, home: Option<&str>) -> Stri
 // A document the browser never received is not a page at all: Chrome answers an
 // address it could not reach with its own error page, which has a body and a
 // complete readyState, and nothing on it was written by the site.
+/// How many browsers one walk may ask the site in: the remembered one, one that remembers nothing, a window, and a
+/// window that remembers nothing. A site that refuses all four has answered in every browser the walk can be, and
+/// asking again is the loop the retries exist to end.
+const ASKS: u8 = 4;
+
+/// How long a challenge that is showing gets to clear itself: a page's settle is the walk's clock, but a door runs
+/// its own script and reloads when it passes, and a real browser (headed, with an accepted profile) often needs
+/// 15–20 s. Waiting the settle window instead harvests the challenge.
+const DOOR_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
 const PAGE_STATE: &str = r#"(() => {
   if (document.querySelector('#main-frame-error')) return 'loading';
   const nav = performance.getEntriesByType('navigation')[0];
@@ -725,7 +1204,14 @@ const PAGE_STATE: &str = r#"(() => {
   const verdict = /access denied|you have been blocked|request blocked|too many requests|forbidden/.test(title);
   // Words and scripts that ask for an act are a door on their own; a widget is
   // one only where the site is refusing, and only if a person could meet it.
-  const asks = !!window._cf_chl_opt
+  // Cloudflare's bot management puts `_cf_chl_opt` on every page it protects,
+  // passed or not, so its mere presence is not a challenge: the challenge
+  // config (`cType`, `cRay`, `cvId`) and the challenge's own DOM are. A passed
+  // page that carried the object was read as a door and never walked.
+  const chl = window._cf_chl_opt;
+  const cfConfig = !!chl && (typeof chl.cType === 'string' || typeof chl.cRay === 'string' || chl.cvId !== undefined);
+  const cfStage = !!document.querySelector('#challenge-stage, #challenge-running, #challenge-body-text, #cf-challenge-running, #cf-challenge-stage, .cf-browser-verification');
+  const asks = cfConfig || cfStage
     || /just a moment|human verification|performing security verification/.test(title)
     || /performing security verification|verify you are human|verify you’re a human/.test(text);
   if (asks) return 'challenge';
@@ -747,16 +1233,36 @@ const PAGE_STATE: &str = r#"(() => {
 })()"#;
 
 async fn page_state(client: &crate::cdp::client::CdpClient, session: &str) -> String {
-    client
-        .send_command(
-            "Runtime.evaluate",
-            Some(serde_json::json!({"expression": PAGE_STATE, "returnByValue": true})),
-            Some(session),
-        )
-        .await
-        .ok()
-        .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
-        .unwrap_or_else(|| "loading".to_string())
+    page_state_asked(client, session, 4).await
+}
+
+/// The page's state, asked once: for a loop that asks again itself (the walk's wait for the page, every 100 ms). A
+/// page still loading at one look is looked at again at the loop's next, not after `page_state`'s 1.5 s pause.
+async fn page_state_once(client: &crate::cdp::client::CdpClient, session: &str) -> String {
+    page_state_asked(client, session, 1).await
+}
+
+async fn page_state_asked(client: &crate::cdp::client::CdpClient, session: &str, times: u32) -> String {
+    // A page that did not say is asked again, a few times: one that has just been let through a door reloads, and
+    // one busy with its own scripts answers late. Either read as `loading`, and a page that had loaded and answered
+    // was given up as one that never did. Only a page that says it is loading, or never says, is.
+    for again in 0..times {
+        let said = client
+            .send_command(
+                "Runtime.evaluate",
+                Some(serde_json::json!({"expression": own(PAGE_STATE), "returnByValue": true})),
+                Some(session),
+            )
+            .await
+            .ok()
+            .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from));
+        match said {
+            Some(state) if state != "loading" || again + 1 == times => return state,
+            _ if again + 1 == times => break,
+            _ => tokio::time::sleep(std::time::Duration::from_millis(if cfg!(test) { 10 } else { 1500 })).await,
+        }
+    }
+    "loading".to_string()
 }
 
 /// Whether the page gave the site's answer against this browser. `loading` is every way of not getting one: a page
@@ -778,6 +1284,10 @@ enum Next {
     /// Ask with a window in this same profile. The page never answered, so what the browser remembers isn't in
     /// question and no other browser is owed its place; only the lack of a window is left to change.
     Window,
+    /// Ask with a window in a browser that remembers nothing. A page that never answered may still have set a cookie
+    /// it judges on the next ask (a challenge vendor's id): the same profile carries it into the window and is
+    /// refused again. This is the last ask: a window on a browser that carries nothing.
+    WindowClean,
     /// Nothing is left that may be asked: the last browser the walk can be has a window, and the owner keeps windows off.
     Stop,
 }
@@ -802,7 +1312,7 @@ fn next_after_refusal(opts: &MintOptions, state: &str) -> Next {
     let remembers = matches!(&opts.profile, Some(_)) && opts.adopt.is_none();
     match (remembers, site_refused(state), opts.windowless) {
         (true, true, _) => Next::Clean,
-        (true, false, false) => Next::Window,
+        (true, false, false) => Next::WindowClean,
         (false, _, false) => Next::Person,
         (_, _, true) => Next::Stop,
     }
@@ -1195,6 +1705,199 @@ fn write_synced(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 /// How long past its settle time a walk waits for the page's data calls already sent to answer.
 const IN_FLIGHT_GRACE: std::time::Duration = std::time::Duration::from_millis(5_000);
 
+/// How long past its settle time a walk waits for what the page is plainly still doing (`Open::still_asking`).
+const ASKING_GRACE: std::time::Duration = std::time::Duration::from_millis(25_000);
+
+/// How long past its settle time a walk waits for the page's scripts still arriving. Shorter: a script the network
+/// never delivers (a host that does not resolve) says nothing more by being waited for.
+const SCRIPT_GRACE: std::time::Duration = std::time::Duration::from_millis(8_000);
+
+/// How long after one of those ends the page is given to act on it: a script that has arrived runs and sends the
+/// page's calls, and an answer that has arrived may be followed by the next call.
+const ACT_ON_IT: std::time::Duration = std::time::Duration::from_millis(1_200);
+
+/// The least an answer to a call that reports the page (`reports`) carries for the page to act on it, in bytes: a page
+/// view answered with an empty 202 brings the page nothing; an answer call that also sends the page's address brings
+/// its data.
+const REPORT_ANSWER: u64 = 256;
+
+/// How long a page sends nothing before it reads as quiet (`Open::quiet`): what the walk waits after the page is ready
+/// before it nudges, and after a nudge before it reads the nudge as having brought nothing. The page's own pace, not a
+/// clock: a page still asking, receiving a script or acting on an answer is never quiet.
+const QUIET: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// The longest the walk browses before a nudge, whatever the page does: the clock the walk nudged by before it read
+/// the page's quiet.
+const NUDGE_EVERY: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// What the walk's browsing does next (`browse_move`).
+#[derive(Debug, PartialEq, Eq)]
+enum Move {
+    Wait,
+    Nudge,
+    End,
+}
+
+/// The browsing's next move at `now`, the page ready (and watched) since `ready`, nudged last at `nudged` (`nudges` so
+/// far, at most four): end once a nudge has brought nothing for `QUIET`; nudge once the page has been watched quiet for
+/// `QUIET`, or `NUDGE_EVERY` after the last move at the latest; otherwise wait.
+fn browse_move(open: &Open, ready: tokio::time::Instant, nudged: Option<tokio::time::Instant>, nudges: u32, now: tokio::time::Instant) -> Move {
+    if nudges >= 4 {
+        return Move::Wait;
+    }
+    if let Some(at) = nudged {
+        if now.duration_since(at) >= QUIET && open.did_nothing_since(at, now) {
+            return Move::End;
+        }
+    }
+    let since = nudged.unwrap_or(ready);
+    // The page's events are read from `ready` on: what it sent while it loaded arrives then, so it is quiet only once
+    // it has been watched for a whole `QUIET` and stayed so.
+    let watched_quiet = now.duration_since(ready) >= QUIET && open.quiet(now);
+    if now.duration_since(since) >= NUDGE_EVERY || (nudged.is_none() && watched_quiet) {
+        return Move::Nudge;
+    }
+    Move::Wait
+}
+
+/// What a walk still has open once its settle time is up, and so whether the page has been answered. A walk that
+/// ends on its clock alone learns from the page's shell on a slow load: the call that answers was sent and not yet
+/// answered, or its scripts had not all arrived and it was never sent.
+#[derive(Default, Clone)]
+struct Open {
+    /// Every data call sent and not yet finished.
+    calls: std::collections::HashSet<String>,
+    /// Of what is open, what says the page is still asking: a data call that sends what the page's address was asked
+    /// (the page asking for its answer), and a data call whose answer has begun and is still arriving (a stream). A
+    /// call that sends the page's whole address is reporting the page, not asking for it.
+    asking: std::collections::HashSet<String>,
+    /// The page's scripts still arriving over the network: it has not run them yet. A script the page made itself
+    /// (`blob:`) arrives from nowhere and is never reported as finished.
+    scripts: std::collections::HashSet<String>,
+    /// Of the calls on their way, those that send the walked page's own address (`reports`).
+    reporting: std::collections::HashSet<String>,
+    /// When the last of those ended.
+    last_done: Option<tokio::time::Instant>,
+    /// When the page, in any of its contexts (its frames, its workers), last sent something that can carry or fetch
+    /// data: a call, a script, a document. What it fetches to show (an image, a font) is not the page reading on.
+    last_sent: Option<tokio::time::Instant>,
+}
+
+impl Open {
+    /// Notes one of the browser's network events. `asked` is what the walked address holds (`asked_of`).
+    fn note(&mut self, v: &serde_json::Value, page: &str, asked: &[String], now: tokio::time::Instant) {
+        let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
+        // A request one of the browser's own pages made (its new-tab page, at `chrome://` or `chrome-untrusted://`) is
+        // not the walked page's: the page's answer never waits on it. A new-tab page's bar asked for its data and its
+        // scripts and never heard back, and the walk sat out the whole grace for them, 6 s of a 15 s walk.
+        let by_the_browser = v.pointer("/params/documentURL").and_then(|d| d.as_str()).is_some_and(|d| !d.starts_with("http"));
+        match v.get("method").and_then(|m| m.as_str()).unwrap_or_default() {
+            "Network.requestWillBeSent" if by_the_browser => {}
+            // A call that sends the walked page's own address may be reporting the page (a page view, a beacon): it is
+            // waited for while it is on its way, as any call, but sending it is not the page reading on, and an answer
+            // to it that carries nothing (`REPORT_ANSWER`) has the page acting on nothing.
+            "Network.requestWillBeSent" if reports(v, page) => {
+                self.calls.insert(id.clone());
+                self.reporting.insert(id);
+            }
+            "Network.requestWillBeSent" => {
+                let kind = v.pointer("/params/type").and_then(|t| t.as_str());
+                if matches!(kind, Some("XHR" | "Fetch" | "Script" | "Document" | "EventSource" | "WebSocket")) {
+                    self.last_sent = Some(now);
+                }
+                self.note_sent(v, kind, id, page, asked);
+            }
+            // An answer that has begun: until it ends, it is arriving.
+            "Network.responseReceived" if self.calls.contains(&id) && !self.reporting.contains(&id) => {
+                self.asking.insert(id);
+            }
+            "Network.loadingFinished" | "Network.loadingFailed" => {
+                self.calls.remove(&id);
+                let carried = v.pointer("/params/encodedDataLength").and_then(|n| n.as_f64()).unwrap_or(0.0) >= REPORT_ANSWER as f64;
+                if self.asking.remove(&id) | self.scripts.remove(&id) | (self.reporting.remove(&id) && carried) {
+                    self.last_done = Some(now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Notes a request the walked page sent, of Chrome's `kind`.
+    fn note_sent(&mut self, v: &serde_json::Value, kind: Option<&str>, id: String, page: &str, asked: &[String]) {
+        match kind {
+            Some("XHR" | "Fetch") => {
+                let sent = format!("{} {}", v.pointer("/params/request/url").and_then(|u| u.as_str()).unwrap_or_default(), v.pointer("/params/request/postData").and_then(|p| p.as_str()).unwrap_or_default());
+                if carries_what_was_asked(&sent, asked) && !reports_the_page(&sent, page) {
+                    self.asking.insert(id.clone());
+                }
+                self.calls.insert(id);
+            }
+            Some("Script") if v.pointer("/params/request/url").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("http")) => {
+                self.scripts.insert(id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the page is quiet at `now`: it has sent nothing that can carry or fetch data for `QUIET`, and nothing it
+    /// asked is open, still arriving or just answered. A reader looking at a page that has stopped moving.
+    fn quiet(&self, now: tokio::time::Instant) -> bool {
+        let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
+        self.last_sent.is_none_or(|at| now.duration_since(at) >= QUIET) && self.asking.is_empty() && self.scripts.is_empty() && !acting
+    }
+
+    /// Whether a nudge made at `nudged` left the page doing nothing: it sent nothing since, in any context, and nothing
+    /// it asked is still open or just answered. A reader who scrolls to the end and sees nothing come has read the page.
+    fn did_nothing_since(&self, nudged: tokio::time::Instant, now: tokio::time::Instant) -> bool {
+        let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
+        self.last_sent.is_none_or(|at| at < nudged) && self.asking.is_empty() && self.scripts.is_empty() && !acting
+    }
+
+    /// Whether the walk waits on, `past` its settle time: for what the page is still asking, and a moment after each
+    /// ends, up to `ASKING_GRACE`; for any other data call on its way, up to `IN_FLIGHT_GRACE`.
+    fn holds(&self, past: std::time::Duration, now: tokio::time::Instant) -> bool {
+        let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
+        ((!self.asking.is_empty() || acting) && past < ASKING_GRACE) || (!self.scripts.is_empty() && past < SCRIPT_GRACE) || (!self.calls.is_empty() && past < IN_FLIGHT_GRACE)
+    }
+}
+
+/// Whether a request event is a data call (XHR, fetch) that reports the walked page (`reports_the_page`): it sends the
+/// page's own address in its address or its body.
+fn reports(v: &serde_json::Value, page: &str) -> bool {
+    let kind = v.pointer("/params/type").and_then(|t| t.as_str());
+    let sent = format!("{} {}", v.pointer("/params/request/url").and_then(|u| u.as_str()).unwrap_or_default(), v.pointer("/params/request/postData").and_then(|p| p.as_str()).unwrap_or_default());
+    matches!(kind, Some("XHR" | "Fetch")) && reports_the_page(&sent, page)
+}
+
+/// What a page's address was asked: each value of its query and each piece of its path, of three characters or more.
+/// Shorter says nothing: any call may send a `2` or an `en`.
+fn asked_of(url: &str) -> Vec<String> {
+    let Ok(u) = url::Url::parse(url) else { return Vec::new() };
+    let pieces = u.path_segments().into_iter().flatten().map(|p| percent_decoded(p));
+    u.query_pairs().map(|(_, v)| v.into_owned()).chain(pieces).map(|v| v.to_lowercase()).filter(|v| v.chars().count() >= 3).collect()
+}
+
+fn percent_decoded(text: &str) -> String {
+    url::form_urlencoded::parse(format!("v={}", text.replace('+', "%2B")).as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
+}
+
+/// Whether a request sends the walked page's own address, as it is or encoded: an error report, a beacon, an ad
+/// request. It tells someone about the page; it does not ask for the page's answer.
+fn reports_the_page(sent: &str, page: &str) -> bool {
+    let Some((_, address)) = page.split_once("://") else { return false };
+    let address = address.to_lowercase();
+    let plain = sent.to_lowercase();
+    plain.contains(&address) || percent_decoded(&plain.replace('+', " ")).contains(&percent_decoded(&address))
+}
+
+/// Whether a request, as its address and its body, sends one of the values the page was asked, however it is
+/// written: as it is, or encoded for an address.
+fn carries_what_was_asked(sent: &str, asked: &[String]) -> bool {
+    let plain = sent.to_lowercase();
+    let decoded = percent_decoded(&plain.replace('+', " "));
+    asked.iter().any(|v| plain.contains(v.as_str()) || decoded.contains(v.as_str()))
+}
+
 /// Mint a session: walk one URL in a real browser and hand back everything the
 /// walk issued — cookies and widget tokens — for plain HTTP to carry.
 ///
@@ -1206,6 +1909,19 @@ const IN_FLIGHT_GRACE: std::time::Duration = std::time::Duration::from_millis(5_
 /// browser running forever; attached browsers are always
 /// left under their original owner's control.
 pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
+    // How many browsers one walk may ask the site in: the remembered one, one that remembers nothing, a window, and a
+    // window that remembers nothing. A site that refuses all four has answered in every browser the walk can be, and
+    // asking again is the loop the door wait and the retries exist to end.
+    // A walk whose caller has already given up launches nothing.
+    if asked_to_stop(&opts) {
+        return Err(STOPPED.to_string());
+    }
+    mint_at(opts, 0).await
+}
+
+/// [`mint`] with the asks it has already made: a recursive walk counts them, so a site that keeps refusing ends in an
+/// answer instead of a new browser.
+async fn mint_at(opts: MintOptions, asked: u8) -> Result<MintedSession, String> {
     use crate::cdp::chrome::{launch_chrome, LaunchOptions};
     use crate::cdp::client::CdpClient;
 
@@ -1319,7 +2035,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         return Err("no attachable page target".to_string());
     }
 
-    let walked = walk_tab(&client, &session_id, &mut chrome, &opts).await;
+    let walked = walk_tab(&client, &session_id, &mut chrome, &opts, asked).await;
     // The tab the walk opened in someone else's browser closes with the walk: a burst of walks must not leave a tab
     // each. Only a door left for a person to pass keeps its tab open: a plain refusal or a page that never answered
     // shows them nothing to do.
@@ -1331,12 +2047,84 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     walked
 }
 
+/// Runs before the page's own scripts: records what they fingerprint the browser with — a canvas drawn and read
+/// back, a WebGL parameter, the image data behind a canvas hash. A signing bridge replays these, so the page's
+/// producer sees the same sample the walk's browser showed it.
+const FINGERPRINT_PROBE: &str = r#"(() => {
+  const fp = (window.__unbrowse_fp = window.__unbrowse_fp || { canvas: [], webgl: {}, pixels: null });
+  const keep = (v) => { try { if (typeof v === 'string' && v.length && fp.canvas.length < 4 && fp.canvas.indexOf(v) < 0) fp.canvas.push(v); } catch (e) {} };
+  try { const t = HTMLCanvasElement.prototype.toDataURL; HTMLCanvasElement.prototype.toDataURL = function () { const v = t.apply(this, arguments); keep(v); return v; }; } catch (e) {}
+  try { const g = CanvasRenderingContext2D.prototype.getImageData; CanvasRenderingContext2D.prototype.getImageData = function () { const v = g.apply(this, arguments); try { if (!fp.pixels && v && v.data) { fp.pixels = Array.from(v.data.slice(0, 64)); fp.pixelsAt = [v.width, v.height]; } } catch (e) {} return v; }; } catch (e) {}
+  try { const p = WebGLRenderingContext.prototype.getParameter; WebGLRenderingContext.prototype.getParameter = function (n) { const v = p.call(this, n); try { fp.webgl[String(n)] = (v && v.length !== undefined) ? Array.from(v) : v; } catch (e) {} return v; }; } catch (e) {}
+  try { const p = WebGL2RenderingContext.prototype.getParameter; WebGL2RenderingContext.prototype.getParameter = function (n) { const v = p.call(this, n); try { fp.webgl[String(n)] = (v && v.length !== undefined) ? Array.from(v) : v; } catch (e) {} return v; }; } catch (e) {}
+})();"#;
+
+/// The sample the page left: what the probe recorded, and the fields every fingerprint script reads.
+/// The page's own signing, as it happens: for each request header its code sets, the last string it built (a producer
+/// hashes a joined tuple, and the page builds it with `concat`), the header, and the call. Bounded and narrow: only a
+/// header whose value reads like a signature (a hash, a token, a request id) and only strings holding a separator.
+/// `UNBROWSE_SIGN_PROBE=1` installs it for a walk; a route's recipe is fitted from it.
+const SIGN_PROBE: &str = r#"(() => {
+  try { window.__ub_sign = []; window.__ub_last = ''; } catch (e) {}
+  const worth = (k) => /(sig|sign|token|auth|req|nonce|payload|key|ts|time)/i.test(String(k));
+  const orig = String.prototype.concat;
+  String.prototype.concat = function (...args) {
+    const out = orig.apply(this, args);
+    try { if (typeof out === 'string' && out.length < 4096 && out.indexOf(';') >= 0) window.__ub_last = out; } catch (e) {}
+    return out;
+  };
+  // What a header's payload was before it was encoded: a base64 header (a packed blob) holds the string its code
+  // encoded, and that string is what a recipe would have to rebuild. Kept in order, so the one a header carries is
+  // found by containment.
+  try { window.__ub_b64 = []; } catch (e) {}
+  const btoaOrig = window.btoa;
+  window.btoa = function (v) {
+    const out = btoaOrig.apply(this, arguments);
+    try { if (window.__ub_b64.length < 400) window.__ub_b64.push([String(v), out]); } catch (e) {}
+    return out;
+  };
+  const inner = (v) => {
+    try {
+      const s = String(v);
+      for (let i = (window.__ub_b64 || []).length - 1; i >= 0; i--) {
+        const p = window.__ub_b64[i];
+        if (p[1] && s.indexOf(p[1]) >= 0) return p[0];
+      }
+    } catch (e) {}
+    return '';
+  };
+  const open = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (m, u) { try { this.__ub_url = String(u); } catch (e) {} return open.apply(this, arguments); };
+  const set = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
+    try { if (worth(k) && window.__ub_sign.length < 600) window.__ub_sign.push([String(k), String(v), this.__ub_url || '', window.__ub_last || '', inner(v)]); } catch (e) {}
+    return set.apply(this, arguments);
+  };
+  const f = window.fetch;
+  window.fetch = function (i, init) {
+    try {
+      const url = typeof i === 'string' ? i : (i && i.url) || '';
+      const hh = (init && init.headers) || (i && i.headers);
+      const put = (k, v) => { if (worth(k) && window.__ub_sign.length < 600) window.__ub_sign.push([String(k), String(v), String(url), window.__ub_last || '', inner(v)]); };
+      if (hh) {
+        if (typeof hh.forEach === 'function' && !Array.isArray(hh)) hh.forEach((v, k) => put(k, v));
+        else if (Array.isArray(hh)) hh.forEach(([k, v]) => put(k, v));
+        else Object.keys(hh).forEach((k) => put(k, hh[k]));
+      }
+    } catch (e) {}
+    return f.apply(this, arguments);
+  };
+})();"#;
+
+const FINGERPRINT_READ: &str = "JSON.stringify(Object.assign({}, window.__unbrowse_fp || {}, {screen: {width: screen.width, height: screen.height, availWidth: screen.availWidth, availHeight: screen.availHeight, colorDepth: screen.colorDepth, pixelDepth: screen.pixelDepth}, dpr: devicePixelRatio, lang: navigator.language, langs: navigator.languages, platform: navigator.platform, vendor: navigator.vendor, cores: navigator.hardwareConcurrency, touch: navigator.maxTouchPoints, tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''), ua: navigator.userAgent, uaData: (navigator.userAgentData ? { brands: (navigator.userAgentData.brands || []).map((b) => ({ brand: b.brand, version: b.version })), mobile: !!navigator.userAgentData.mobile, platform: navigator.userAgentData.platform } : null)}))";
+
 /// The walk itself, in the page session the mint chose.
 async fn walk_tab(
     client: &std::sync::Arc<crate::cdp::client::CdpClient>,
     session_id: &String,
     chrome: &mut Option<crate::cdp::chrome::ChromeProcess>,
     opts: &MintOptions,
+    asked: u8,
 ) -> Result<MintedSession, String> {
     // A walk with the network off would land with no calls and say nothing of why.
     client
@@ -1350,6 +2138,8 @@ async fn walk_tab(
     // itself, and a subscription made after the navigation misses it.
     let mut events = client.relay();
     let mut missed: u64 = 0;
+    // Whether the browser's line ended before the walk did: then the record is not whole.
+    let mut cut_off = false;
     client
         .send_command(
             "Page.enable",
@@ -1357,6 +2147,114 @@ async fn walk_tab(
             Some(&session_id),
         )
         .await?;
+    // Workers and out-of-process frames make calls of their own: attach to them as they start, so their traffic is
+    // in the walk too (a signed call made inside a worker is otherwise invisible). Flattened, so one connection
+    // carries every session's events.
+    //
+    // A task of its own turns each one's network on the moment it starts. The walk's loop reads events one at a time
+    // and waits on the browser between them, so a worker whose network were turned on from there would have made its
+    // first call before anyone was reading: the call a worker makes as it starts would not be in the walk.
+    //
+    // Even turned on at once, a worker that calls as it starts can call before its network is on: Chrome hears the
+    // answer and never the request, and the walk holds no call to learn (a matrix row failed 2 runs in 10 so, on a
+    // loaded machine). So a worker is held at its first line until its own network is on, then let run, by this task,
+    // never by the walk's loop, and for no longer than `HOLD_A_WORKER`, so a walk slow to read its events never stalls
+    // the page. A frame is never held: it is let run the moment it is announced, as before (a frame of a start page
+    // once took 14 s to turn on, and its page would have stalled that long). Once the walk ends, nothing new is held.
+    //
+    // Each context is turned on by itself ([`EachByItself`]): a frame whose network takes seconds to answer (a start
+    // page's own frame did, 14 s) never holds up the worker announced after it, whose first call would go by unseen.
+    //
+    // Each such session, and what Chrome says it is (`worker`, `iframe`, `service_worker`).
+    let contexts: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> = Default::default();
+    let _attaching = {
+        let (client, contexts, mut started) = (client.clone(), contexts.clone(), client.relay());
+        // Stopped with the walk, however it ends: nothing more is attached to for it, and what is being turned on
+        // stops with it.
+        StopsWithTheWalk(tokio::spawn(async move {
+            let mut each = EachByItself::default();
+            while let Some(next) = started.recv().await {
+                let Ok(msg) = next else { continue };
+                if !msg.text.contains("\"Target.attachedToTarget\"") {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) else { continue };
+                let Some(child) = v.pointer("/params/sessionId").and_then(|s| s.as_str()).map(String::from) else { continue };
+                let kind = v.pointer("/params/targetInfo/type").and_then(|t| t.as_str()).unwrap_or("other").to_string();
+                let held = is_a_worker(&kind);
+                if let Ok(mut known) = contexts.lock() {
+                    known.insert(child.clone(), kind);
+                }
+                let client = client.clone();
+                each.start(async move {
+                    let child = child.as_str();
+                    let run = || client.send_command("Runtime.runIfWaitingForDebugger", Some(serde_json::json!({})), Some(child));
+                    if !held {
+                        let _ = run().await;
+                    }
+                    let turn_on = async {
+                        let _ = client.send_command("Network.enable", Some(serde_json::json!({})), Some(child)).await;
+                        // Its code is read as the page's is (`learn.record`).
+                        read_the_pages_code(&client, child).await;
+                    };
+                    if held {
+                        let _ = tokio::time::timeout(HOLD_A_WORKER, turn_on).await;
+                        let _ = run().await;
+                    } else {
+                        turn_on.await;
+                    }
+                    // A worker may start a worker, held the same way.
+                    let _ = client
+                        .send_command(
+                            "Target.setAutoAttach",
+                            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })),
+                            Some(child),
+                        )
+                        .await;
+                });
+            }
+        }))
+    };
+    let context_of = |session: &str| contexts.lock().ok().and_then(|known| known.get(session).cloned());
+    if let Err(e) = client
+        .send_command(
+            "Target.setAutoAttach",
+            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })),
+            Some(&session_id),
+        )
+        .await
+    {
+        eprintln!("[mint] workers weren't attached: {e}");
+    }
+    // The probe goes in before any page script, so the page's own fingerprinting is what is recorded.
+    if let Err(e) = client
+        .send_command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            Some(serde_json::json!({ "source": own(FINGERPRINT_PROBE) })),
+            Some(&session_id),
+        )
+        .await
+    {
+        eprintln!("[mint] the fingerprint probe wasn't installed: {e}");
+    }
+    // What the page's own code built when it signed (`UNBROWSE_SIGN_PROBE=1`): the input of a signed header, so a
+    // route can carry the computation rather than the code.
+    if std::env::var_os("UNBROWSE_SIGN_PROBE").is_some() {
+        if let Err(e) = client
+            .send_command(
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(serde_json::json!({ "source": own(SIGN_PROBE) })),
+                Some(&session_id),
+            )
+            .await
+        {
+            eprintln!("[mint] the signing probe wasn't installed: {e}");
+        }
+    }
+    // The page's code, read the way DevTools reads it (`learn.record`): each script it parses, the stack behind each
+    // request, and its storage. The walk's own probes above go by the walk's name, so the script list leaves them out.
+    read_the_pages_code(client, session_id).await;
+    let _ = client.send_command("DOMStorage.enable", Some(serde_json::json!({})), Some(&session_id)).await;
 
     // The browser's own identity, before the page reads it: a launch mode is
     // not a product, and a page that can see the mode knows the session is
@@ -1431,70 +2329,126 @@ async fn walk_tab(
             "url": opts.url,
             "t": now_secs(),
         }));
+        // This capture records every address the walk's browser was at (`address` and `target` lines, below), and ends
+        // with a line that counts them (`addresses_end`): a reader takes the record as whole only with that line.
+        log.write(serde_json::json!({ "type": "addresses", "recorded": true, "t": now_secs() }));
     }
     // Wait for the door, not for the clock: a challenge page runs its own
     // script and reloads when it passes, so a fixed wait harvests the
     // challenge. Poll the document until it is no longer a challenge (or the
-    // caller's settle time runs out), and only then harvest.
-    let pass_deadline = tokio::time::Instant::now()
-        + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
+    // caller's settle time runs out), and only then harvest. A challenge gets
+    // a door's own budget: a non-interactive check that resolves on its own
+    // takes far longer than a page's settle (a headed browser often needs
+    // 15–20 s), and reading it at the settle window harvests the challenge.
+    // A refusal is the site's answer already, and waiting changes nothing.
+    let settled_at = tokio::time::Instant::now() + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
+    let door_deadline = tokio::time::Instant::now() + DOOR_WAIT;
+    let mut pass_deadline = settled_at;
     loop {
+        if asked_to_stop(opts) {
+            return Err(STOPPED.to_string());
+        }
         if tokio::time::Instant::now() >= pass_deadline || events.line_closed() {
             break;
         }
-        if page_state(&client, &session_id).await == "ready" {
-            break;
+        match page_state_once(&client, &session_id).await.as_str() {
+            "ready" => break,
+            "refused" => break,
+            "challenge" => pass_deadline = pass_deadline.max(door_deadline),
+            _ => {}
         }
         match cast.as_mut() {
             Some(c) => c.pump(&client, &session_id, std::time::Duration::from_millis(400)).await,
-            None => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
+            // The page's state is read every 100 ms: a page ready between two reads waits for the next.
+            None => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
         }
     }
     if let Some(c) = cast.as_mut() {
         c.stop_pumping();
     }
+    // What the page keeps in its storage once it has settled: a value a call sends can come from there.
+    if let Some(log) = log.as_mut() {
+        for line in storage_lines(client, session_id, "settle").await {
+            log.write(line);
+        }
+    }
 
     let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+    // How many address and target lines the walk wrote: its closing line says so.
+    let mut addresses_written: u64 = 0;
+    // The body text this walk keeps, in all (`WALK_BODIES_CAP`).
+    let mut kept_bodies = KeptBodies::default();
+    // The session each logged request came from: its body is read on that session, not the page's.
+    let mut request_sessions: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Anti-forgery tokens the page sent in its calls' headers (`csrf-token`, `x-xsrf-token`): session values like
     // its cookies, bound to them, and often handed to the page where no response shows them on their own. Each is
     // kept with the host its call went to, in the order sent, so only the walked host's are harvested.
     let mut header_tokens: Vec<(String, String, String)> = Vec::new();
+    // The hashes of the script bodies already written: a body is kept once per walk, however often it is parsed.
+    let mut kept_scripts: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
-    // Browsing: a nudge every 1.5 s, up to four, each giving the page time to answer before the walk ends.
-    let nudge_every = std::time::Duration::from_millis(1_500);
-    let mut next_nudge = tokio::time::Instant::now() + nudge_every;
-    let mut nudges = 0;
+    // Browsing: up to four nudges, each once the page is quiet (`browse_move`), each giving the page time to answer
+    // before the walk ends.
+    let browse_from = tokio::time::Instant::now();
+    let mut nudges = 0u32;
+    // When the last nudge was made: browsing ends at the next nudge's turn when that one made the page do nothing.
+    let mut nudged_at: Option<tokio::time::Instant> = None;
     // Trying the page's controls, once browsing is done: what has been tried, the one to put back, and the page's path.
     let (mut tried, mut undo, mut home): (Vec<String>, Option<String>, Option<String>) = (Vec::new(), None, None);
     let (mut tries, mut trying) = (0, opts.try_controls);
     let mut next_try = tokio::time::Instant::now();
     // The page's own data calls still on their way: the walk waits for them past its settle time, up to
     // `IN_FLIGHT_GRACE`, so a page that asks for its data a moment late is learned from its data, not its shell.
-    let mut in_flight: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let grace_until = deadline + IN_FLIGHT_GRACE;
+    // And for what the page is plainly still doing, longer (`Open`): the walk ends when the page has been answered.
+    let mut open = Open::default();
+    let page_asked = asked_of(&opts.url);
+    let settle_at = deadline;
     loop {
         let now = tokio::time::Instant::now();
+        if asked_to_stop(opts) {
+            return Err(STOPPED.to_string());
+        }
         if now >= deadline {
-            if !in_flight.is_empty() && now < grace_until {
-                deadline = (now + std::time::Duration::from_millis(250)).min(grace_until);
+            if open.holds(now.saturating_duration_since(settle_at), now) && !events.line_closed() {
+                deadline = now + std::time::Duration::from_millis(250);
                 continue;
             }
             break;
         }
-        if opts.browse && nudges < 4 && now >= next_nudge {
-            let _ = client
-                .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": NUDGE, "returnByValue": true })), Some(&session_id))
-                .await;
+        let next = if opts.browse { browse_move(&open, browse_from, nudged_at, nudges, now) } else { Move::Wait };
+        if next == Move::End {
+            // The last nudge made the page do nothing, in any of its contexts, and nothing it asked is still open: it
+            // has no more to give, and the walk ends here rather than at its fixed settle time and three nudges more.
+            if let Some(log) = log.as_mut() {
+                log.write(serde_json::json!({ "type": "walk_end", "t": now_secs(), "why": "the last nudge made the page do nothing" }));
+            }
+            nudges = 4;
+            if !trying {
+                deadline = now;
+            }
+            continue;
+        }
+        if next == Move::Nudge {
+            nudged_at = Some(now);
+            let did = client
+                .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": own(NUDGE), "returnByValue": true })), Some(&session_id))
+                .await
+                .ok()
+                .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_str()).map(String::from));
+            // What the walk did to the page, beside what the page then sent: a call made only after a nudge is the
+            // page reading on, and a nudge that did nothing says the page had no more to give.
+            if let Some(log) = log.as_mut() {
+                log.write(serde_json::json!({ "type": "nudge", "t": now_secs(), "did": did.unwrap_or_else(|| "nothing: the page did not answer".into()) }));
+            }
             nudges += 1;
-            next_nudge = now + nudge_every;
             deadline = deadline.max(now + std::time::Duration::from_millis(2_500));
             continue;
         }
         let browsing = opts.browse && nudges < 4;
         if trying && !browsing && now >= next_try {
             let said = client
-                .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": try_control(&tried, undo.as_deref(), home.as_deref()), "returnByValue": true })), Some(&session_id))
+                .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": own(&try_control(&tried, undo.as_deref(), home.as_deref())), "returnByValue": true })), Some(&session_id))
                 .await
                 .ok()
                 .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_str()).and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()))
@@ -1509,24 +2463,50 @@ async fn walk_tab(
             continue;
         }
         let wait_until = match (browsing, trying) {
-            (true, _) => deadline.min(next_nudge),
+            // Browsing reads the page's quiet (`browse_move`) every 100 ms, between its events.
+            (true, _) => deadline.min(now + std::time::Duration::from_millis(100)),
             (false, true) => deadline.min(next_try),
             _ => deadline,
         };
+        // A walk that can be stopped looks at its flag at least this often, however quiet the page.
+        let wait_until = if opts.stop.is_some() { wait_until.min(now + STOP_LOOKS_EVERY) } else { wait_until };
         match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Some(Ok(msg))) => {
+                // Which session the event is from: the page's, or a worker's/out-of-process frame's. Its requests
+                // are logged under the session's name so a same-numbered request on another session never pairs
+                // with the wrong answer.
+                let event_session = msg.session_id.clone().unwrap_or_else(|| session_id.clone());
+                // A message that doesn't read is an event the walk lost: it may have been a move to an address with a
+                // fragment, so it is counted with the events the relay dropped (`missed`), and the record's close says so.
+                if event_lost(&msg.text) {
+                    missed += 1;
+                    continue;
+                }
+                // A session attaching (its network and code are turned on by the walk's own task, `_attaching`): an
+                // out-of-process frame says where it navigates only once asked to, so every address the walk's browser
+                // was at is recorded, a frame's included. The target's own address as it attached, and whether its moves
+                // can be recorded: a frame or a page that can't be asked is said to be so, and a reader reads the walk as
+                // one that can't say where it was. A worker has no such domain.
+                if msg.text.contains("Target.attachedToTarget") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+                        if let Some(child) = v.pointer("/params/sessionId").and_then(|x| x.as_str()) {
+                            let info = v.pointer("/params/targetInfo").cloned().unwrap_or_default();
+                            let kind = info.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+                            let navigates = matches!(kind.as_str(), "iframe" | "page");
+                            let enabled = !navigates || client.send_command("Page.enable", Some(serde_json::json!({})), Some(child)).await.is_ok();
+                            if let Some(log) = log.as_mut() {
+                                log.write(serde_json::json!({ "type": "target", "t": now_secs(), "session": child, "kind": kind, "url": info.get("url").cloned().unwrap_or_default() }));
+                                addresses_written += 1;
+                                if !enabled {
+                                    log.write(serde_json::json!({ "type": "address_off", "t": now_secs(), "session": child }));
+                                }
+                            }
+                        }
+                    }
+                }
                 if msg.text.contains("\"Network.") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
-                        let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
-                        match v.get("method").and_then(|m| m.as_str()).unwrap_or_default() {
-                            "Network.requestWillBeSent" if matches!(v.pointer("/params/type").and_then(|t| t.as_str()), Some("XHR" | "Fetch")) => {
-                                in_flight.insert(id);
-                            }
-                            "Network.loadingFinished" | "Network.loadingFailed" => {
-                                in_flight.remove(&id);
-                            }
-                            _ => {}
-                        }
+                        open.note(&v, &opts.url, &page_asked, now);
                     }
                 }
                 if let Some(c) = cast.as_mut() {
@@ -1558,19 +2538,65 @@ async fn walk_tab(
                             .and_then(|r| r.as_str())
                             .unwrap_or_default()
                             .to_string();
+                        // A script the page (or one of its workers) parsed: listed once per parse, its body kept once
+                        // per hash. The walk's own reads of the page are not the page's code.
+                        if method == "Debugger.scriptParsed" {
+                            let params = v.get("params").cloned().unwrap_or_default();
+                            if params.get("url").and_then(|u| u.as_str()) != Some(WALK_SOURCE) {
+                                let context = context_of(&event_session);
+                                if let Some(line) = script_line(client, &event_session, &params, context, &mut kept_scripts).await {
+                                    log.write(line);
+                                }
+                            }
+                        }
+                        let log_id = if event_session == *session_id { request_id.clone() } else { format!("{event_session}:{request_id}") };
+                        if method == "Network.requestWillBeSent" {
+                            request_sessions.insert(log_id.clone(), event_session.clone());
+                        }
+                        // Every address the page itself was at, fragment and all: a navigation of the main frame
+                        // (its address and the fragment Chrome reports apart), and a move within the document (a
+                        // hash change, a history push). A request's own address never carries its fragment, so
+                        // these lines are the only record of what the page's code could read from `location.hash`.
+                        if let Some((url, frame)) = page_address(method, &v) {
+                            let from = (event_session != *session_id).then(|| event_session.clone());
+                            log.write(serde_json::json!({ "type": "address", "t": now_secs(), "url": url, "session": from, "frame": frame }));
+                            addresses_written += 1;
+                        }
                         if method == "Network.responseReceived" {
-                            let resp = v.pointer("/params/response").cloned().unwrap_or_default();
-                            awaiting_body.insert(request_id.clone(), resp);
+                            let mut resp = v.pointer("/params/response").cloned().unwrap_or_default();
+                            // Who asked for it, as Chrome names it: a reply the page's own script read is kept as its
+                            // bytes whatever its type (`response_body`).
+                            if let (Some(o), Some(kind)) = (resp.as_object_mut(), v.pointer("/params/type").cloned()) {
+                                o.insert("_resourceType".into(), kind);
+                            }
+                            awaiting_body.insert(log_id.clone(), resp);
                         }
                         if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
-                            if let Some(resp) = awaiting_body.remove(&request_id) {
+                            if let Some(resp) = awaiting_body.remove(&log_id) {
+                                let from = request_sessions.get(&log_id).cloned().unwrap_or_else(|| session_id.clone());
                                 let body = if method == "Network.loadingFinished" {
-                                    response_body(&client, &session_id, &request_id).await
+                                    response_body(client, &from, &request_id, read_by_script(&resp)).await
                                 } else {
-                                    String::new()
+                                    Body::default()
                                 };
-                                log.write(response_line(&request_id, &resp, &body));
+                                log.write(kept_bodies.body_line(&log_id, &resp, &body));
                             }
+                        }
+                        // The headers Chrome sent, which `requestWillBeSent` does not carry: a `Cookie` is added at
+                        // the network layer and reported here, in the same request's extra info. The walk keeps them,
+                        // so a route's session values are the ones the browser actually sent.
+                        if method == "Network.requestWillBeSentExtraInfo" {
+                            let headers: serde_json::Map<String, serde_json::Value> = v
+                                .pointer("/params/headers")
+                                .and_then(|h| h.as_object())
+                                .cloned()
+                                .unwrap_or_default();
+                            log.write(serde_json::json!({
+                                "type": "request_extra",
+                                "t": now_secs(),
+                                "requestId": log_id,
+                                "headers": headers,
+                            }));
                         }
                         if v.get("method").and_then(|m| m.as_str()) == Some("Network.requestWillBeSent") {
                             let req = v.pointer("/params/request").cloned().unwrap_or_default();
@@ -1586,16 +2612,27 @@ async fn walk_tab(
                             log.write(serde_json::json!({
                                 "type": "request",
                                 "t": now_secs(),
-                                "requestId": request_id,
+                                "requestId": log_id,
                                 "method": req.get("method").cloned().unwrap_or_default(),
                                 "url": req.get("url").cloned().unwrap_or_default(),
                                 "headers": headers,
-                                // A POST's body: the route needs it to know what the call sends.
-                                "postData": req.get("postData").cloned().unwrap_or_default(),
+                                // A POST's body: the route needs it to know what the call sends. Its bytes where they are no
+                                // text, in base64, said by `postDataEncoding` (`post_data`).
+                                "postData": post_data(&req).0,
+                                "postDataEncoding": post_data(&req).1,
                                 // What Chrome says the request is, and which frame made it: measured, not
                                 // guessed from the answer's type. The walk's first document is the main frame.
                                 "resourceType": v.pointer("/params/type").cloned().unwrap_or_default(),
                                 "frameId": v.pointer("/params/frameId").cloned().unwrap_or_default(),
+                                // Where in the page's code the request was made, when its code made it: the place a
+                                // search for what wrote the request's values starts.
+                                "sentBy": sent_by(&v),
+                                // What made the request when it wasn't the page itself: a worker, or a frame Chrome
+                                // runs apart from the page.
+                                "context": context_of(&event_session),
+                                // The code that sent it: Chrome's account of the initiator, with the stack (and the
+                                // stacks it was scheduled from) by script id, so the learner can find the function.
+                                "initiator": v.pointer("/params/initiator").map(initiator),
                             }));
                         }
                     }
@@ -1607,11 +2644,20 @@ async fn walk_tab(
                 missed += n;
                 continue;
             }
-            Ok(None) => break,
+            // The line to the browser closed before the walk was done with it (the browser went, or its connection
+            // broke): the walk didn't end its record itself, so the record says so.
+            Ok(None) => {
+                cut_off = true;
+                break;
+            }
             // The wait ran out: the walk's end, or the next nudge's turn.
             Err(_) => continue,
         }
     }
+    // The walk has ended: a worker the page starts from here on runs at once, as it would in a browser nobody walks.
+    let _ = client
+        .send_command("Target.setAutoAttach", Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })), Some(session_id))
+        .await;
     if missed > 0 {
         eprintln!("   [mint] {missed} of the browser's events came faster than the walk read them and weren't seen");
     }
@@ -1619,9 +2665,17 @@ async fn walk_tab(
     // Responses still loading when the walk ends: read what Chrome has, so a slow call still pairs with its request.
     if let Some(log) = log.as_mut() {
         for (request_id, resp) in awaiting_body.drain() {
-            let body = response_body(&client, &session_id, &request_id).await;
-            log.write(response_line(&request_id, &resp, &body));
+            let body = response_body(client, session_id, &request_id, read_by_script(&resp)).await;
+            log.write(kept_bodies.body_line(&request_id, &resp, &body));
         }
+        // What the storage holds when the walk ends: what the page wrote while it ran.
+        for line in storage_lines(client, session_id, "end").await {
+            log.write(line);
+        }
+        // The record of addresses closes with how many it holds, whether any line failed to reach the file, and how many
+        // of the browser's events the walk knows it lost (`missed`): a lost one may have been a move to an address with a
+        // fragment, so a reader takes a record that lost any as no record.
+        log.write(serde_json::json!({ "type": "addresses_end", "t": now_secs(), "written": addresses_written, "failed": log.failed(), "missed": missed, "cut_off": cut_off }));
     }
 
     if let Some(c) = cast.take() {
@@ -1657,6 +2711,10 @@ async fn walk_tab(
                         "a window is already open for a person at this site, so this browser is closed".to_string()
                     }
                 }
+            } else if asked >= ASKS {
+                // Every browser the walk can be has asked: this is the site's answer, not another question.
+                drop(c);
+                "the walk asked in every browser it can be and the site refused them all".to_string()
             } else {
                 drop(c);
                 match next_after_refusal(opts, &state) {
@@ -1675,7 +2733,7 @@ async fn walk_tab(
                         retry.profile = Some(clean.clone());
                         retry.adopt = Some(remembered);
                         let throwaway = Throwaway(Some(clean));
-                        let walked = Box::pin(mint(retry)).await;
+                        let walked = Box::pin(mint_at(retry, asked + 1)).await;
                         // This browser was refused and closed. Even when the
                         // walk goes on to leave a *headed* browser open for a
                         // person, that is another browser and another profile:
@@ -1707,7 +2765,7 @@ async fn walk_tab(
                             retry.profile = Some(clean.clone());
                             retry.adopt = Some(remembered);
                             let throwaway = Throwaway(Some(clean));
-                            let walked = Box::pin(mint(retry)).await;
+                            let walked = Box::pin(mint_at(retry, asked + 1)).await;
                             // A refusal that ends the walk left no memory worth
                             // keeping. One left open for a person is the
                             // handoff's to remove when its window closes
@@ -1717,9 +2775,26 @@ async fn walk_tab(
                             }
                             return walked;
                         }
-                        return Box::pin(mint(retry)).await;
+                        return Box::pin(mint_at(retry, asked + 1)).await;
                     }
-                    Next::Window => return Box::pin(mint(MintOptions { headed: true, ..opts.clone() })).await,
+                    Next::WindowClean => {
+                        let remembered = opts.adopt.clone().or_else(|| opts.profile.clone()).unwrap_or_default();
+                        // A window on a browser that carries nothing, opened beside the profile it may replace.
+                        let clean = fresh_beside(&remembered);
+                        let mut retry = opts.clone();
+                        retry.headed = true;
+                        retry.profile = Some(clean.clone());
+                        retry.adopt = opts.adopt.clone().or_else(|| opts.profile.clone());
+                        let throwaway = Throwaway(Some(clean));
+                        let walked = Box::pin(mint_at(retry, asked + 1)).await;
+                        // A refusal that ends the walk left no memory worth keeping; one left open for a person
+                        // keeps its profile for whatever they finish there.
+                        if !walked.as_ref().is_err_and(|e| !e.contains("browser left open")) {
+                            throwaway.keep();
+                        }
+                        return walked;
+                    }
+                    Next::Window => return Box::pin(mint_at(MintOptions { headed: true, ..opts.clone() }, asked + 1)).await,
                     Next::Stop if site_refused(&state) => "the browser is closed: only a window could ask again, and the owner keeps windows off".to_string(),
                     Next::Stop => "the page never answered, so the site refused nothing: the browser is closed and its profile stays as it was".to_string(),
                 }
@@ -1732,12 +2807,85 @@ async fn walk_tab(
         return Err(format!("mint unresolved ({state}); {handoff}"));
     }
 
+    // What the page kept for its own code: a signing key, a nonce it made up, a flag. A signing bridge that runs the
+    // page's scripts again boots them with this in front of it, or the bundle signs for a page it never saw.
+    let storage = client
+        .send_command(
+            "Runtime.evaluate",
+            Some(serde_json::json!({
+                "expression": "(()=>{const m=(s)=>{try{return Object.fromEntries(Object.entries(s).slice(0,200))}catch(_){return {}}};return JSON.stringify({local:m(localStorage),session:m(sessionStorage)})})()",
+                "returnByValue": true,
+            })),
+            Some(&session_id),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or_default();
+    // A bundle may write its whole state into storage: a route carries a bounded sample of it, the keys a signing
+    // script is likeliest to read (everything up to the cap, in page order).
+    const STORAGE_CAP: usize = 64 * 1024;
+    let pairs = |k: &str| -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let mut bytes = 0usize;
+        for (name, value) in storage.get(k).and_then(|m| m.as_object()).into_iter().flatten() {
+            let Some(value) = value.as_str() else { continue };
+            bytes += name.len() + value.len();
+            if bytes > STORAGE_CAP {
+                break;
+            }
+            out.insert(name.clone(), value.to_string());
+        }
+        out
+    };
+    let (local_storage, session_storage) = (pairs("local"), pairs("session"));
+    // What the page kept in the browser's storage by the end of the walk: a value a call sends may have been read
+    // from here, and the walk's log is where a reader of the walk looks for where a value came from.
+    if let Some(log) = log.as_mut() {
+        log.write(serde_json::json!({ "type": "storage", "t": now_secs(), "local": local_storage, "session": session_storage }));
+    }
+    // What the page's own code saw when it fingerprinted the browser, for a signing bridge to put back in front of
+    // it. A page that never looked leaves none.
+    let fingerprint = client
+        .send_command(
+            "Runtime.evaluate",
+            Some(serde_json::json!({ "expression": FINGERPRINT_READ, "returnByValue": true })),
+            Some(&session_id),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .filter(|v| v.as_object().is_some_and(|o| o.len() > 0));
+
+    // What the page's own code built when it signed: kept in the walk, so a recipe can be fitted from it.
+    if std::env::var_os("UNBROWSE_SIGN_PROBE").is_some() {
+        if let Some(log) = log.as_mut() {
+            let said = client
+                .send_command(
+                    "Runtime.evaluate",
+                    Some(serde_json::json!({ "expression": "JSON.stringify(window.__ub_sign || [])", "returnByValue": true })),
+                    Some(&session_id),
+                )
+                .await
+                .ok()
+                .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .unwrap_or_else(|| serde_json::json!([]));
+            log.write(serde_json::json!({ "type": "sign_probe", "t": now_secs(), "probes": said }));
+        }
+    }
+
     // Harvest: the cookies the browser would send are the session.
     let cookies = client
         .send_command("Network.getAllCookies", Some(serde_json::json!({})), Some(&session_id))
         .await
         .map_err(|e| format!("cookies: {e}"))?;
-    let mut session = MintedSession::default();
+    let mut session = MintedSession { browser_answer: Some(cookies.clone()), ..Default::default() };
+    session.local_storage = local_storage;
+    session.session_storage = session_storage;
+    session.fingerprint = fingerprint;
     // Only the cookies the browser would send to the walked page: the browser also holds every frame's and every
     // other site's, and sent along they swell the request past what the site accepts.
     let host = url::Url::parse(&opts.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
@@ -1893,16 +3041,343 @@ pub fn set_cookie_domain(raw: &str) -> Option<String> {
     None
 }
 
-/// The response's body while Chrome still holds it. Binary bodies come back base64-encoded; they are never a
-/// route's answer, so they are left out rather than decoded.
-async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str, request_id: &str) -> String {
-    client
-        .send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id))
+/// The longest a worker is held at its first line while its network is turned on: well past the few milliseconds that
+/// takes, and short enough that a browser slow to answer never stalls the page for long.
+const HOLD_A_WORKER: std::time::Duration = std::time::Duration::from_millis(1_000);
+
+/// Whether Chrome's kind of target is a worker: a context that runs the page's script with no document of its own, and
+/// can call as it starts. A frame (`iframe`, `page`) is not.
+fn is_a_worker(kind: &str) -> bool {
+    kind.ends_with("worker") || kind == "worklet"
+}
+
+/// The address a frame of the walk is at after a DevTools event, when the event moved it: `Page.frameNavigated` (its
+/// `url` and the `urlFragment` Chrome reports apart), or `Page.navigatedWithinDocument` (a hash change or a history push
+/// or replace, whose `url` is whole). Every frame counts, the page's own and every frame inside it: each is an address
+/// the walk's browser was at, and its own code can read its own fragment. With the address, the frame's id.
+pub fn page_address(method: &str, event: &serde_json::Value) -> Option<(String, String)> {
+    page_address_of(method, event)
+}
+
+/// Whether a message from the browser is one the walk can't read, and so lost: anything that isn't JSON, a frame that
+/// wasn't UTF-8 and was handed on with its bad bytes replaced included. A walk counts each with the events the relay
+/// dropped (`missed`).
+pub fn event_lost(text: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).is_err()
+}
+
+fn page_address_of(method: &str, event: &serde_json::Value) -> Option<(String, String)> {
+    match method {
+        "Page.frameNavigated" => {
+            let frame = event.pointer("/params/frame")?;
+            let url = frame.get("url").and_then(|u| u.as_str())?;
+            let fragment = frame.get("urlFragment").and_then(|f| f.as_str()).unwrap_or_default();
+            let id = frame.get("id").and_then(|i| i.as_str()).unwrap_or_default();
+            Some((format!("{url}{fragment}"), id.to_string()))
+        }
+        "Page.navigatedWithinDocument" => {
+            let url = event.pointer("/params/url").and_then(|u| u.as_str())?;
+            let id = event.pointer("/params/frameId").and_then(|i| i.as_str()).unwrap_or_default();
+            Some((url.to_string(), id.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// The response's body while Chrome still holds it, as text. Chrome hands a body over encoded when the type the
+/// site gave it is not one Chrome reads as text, and that says nothing of the bytes: an answer of one record a line,
+/// or data under a type of the site's own, is text all the same. So what a body is is read from its bytes
+/// ([`body_text`]), and only one that isn't text is left out.
+/// A task of the walk's, stopped when the walk is over, whichever way it ends.
+/// What turns on the contexts a page starts, each in a task of its own: one slow to answer never holds up the next.
+/// Dropped with the walk, it stops every one still running.
+#[derive(Default)]
+struct EachByItself(tokio::task::JoinSet<()>);
+
+impl EachByItself {
+    fn start(&mut self, turning_on: impl std::future::Future<Output = ()> + Send + 'static) {
+        while self.0.try_join_next().is_some() {}
+        self.0.spawn(turning_on);
+    }
+}
+
+struct StopsWithTheWalk(tokio::task::JoinHandle<()>);
+
+impl Drop for StopsWithTheWalk {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The name the walk's own reads of a page go by, so the script list leaves them out: what the walk evaluates to read
+/// the page's state is not the page's code. The name goes to DevTools, not to the page.
+const WALK_SOURCE: &str = "agent-browser:walk";
+
+/// One of the walk's own expressions, named so its parse is known as the walk's.
+fn own(expression: &str) -> String {
+    format!("{expression}\n//# sourceURL={WALK_SOURCE}")
+}
+
+/// How many async hops of a stack Chrome keeps for a request's initiator: a call a page signs after an `await` or a
+/// timer is sent from a stack whose signer is a hop or two back.
+const ASYNC_STACK_DEPTH: u64 = 32;
+
+/// Turns on what lets the walk read a session's code (`learn.record`): its parsed scripts, and stacks that reach back
+/// across async hops. Pauses are skipped, so a `debugger` statement in the page runs as it would with no one reading.
+/// Nothing is evaluated in the page and nothing is put on it.
+async fn read_the_pages_code(client: &crate::cdp::client::CdpClient, session_id: &str) {
+    let empty = Some(serde_json::json!({}));
+    let _ = client.send_command("Debugger.enable", empty.clone(), Some(session_id)).await;
+    let _ = client.send_command("Debugger.setSkipAllPauses", Some(serde_json::json!({ "skip": true })), Some(session_id)).await;
+    let _ = client
+        .send_command("Debugger.setAsyncCallStackDepth", Some(serde_json::json!({ "maxDepth": ASYNC_STACK_DEPTH })), Some(session_id))
+        .await;
+}
+
+/// A request's initiator as the capture keeps it: what kind of thing sent it (`parser`, `script`, `preflight`, ...),
+/// where (for a parser, the document and line), and, for a script, the stack: its own frames and those of each async
+/// hop it was scheduled from (`parents`), each frame by script id, url, function, line and column (zero-based).
+pub fn initiator(raw: &serde_json::Value) -> serde_json::Value {
+    fn frames(stack: &serde_json::Value) -> Vec<serde_json::Value> {
+        stack
+            .get("callFrames")
+            .and_then(|f| f.as_array())
+            .map(|fs| {
+                fs.iter()
+                    .map(|f| {
+                        serde_json::json!({
+                            "scriptId": f.get("scriptId").cloned().unwrap_or_default(),
+                            "url": f.get("url").cloned().unwrap_or_default(),
+                            "function": f.get("functionName").cloned().unwrap_or_default(),
+                            "line": f.get("lineNumber").cloned().unwrap_or_default(),
+                            "column": f.get("columnNumber").cloned().unwrap_or_default(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    let mut out = serde_json::json!({ "type": raw.get("type").cloned().unwrap_or_default() });
+    for (from, to) in [("url", "url"), ("lineNumber", "line"), ("columnNumber", "column"), ("requestId", "requestId")] {
+        if let Some(v) = raw.get(from) {
+            out[to] = v.clone();
+        }
+    }
+    if let Some(stack) = raw.get("stack") {
+        out["frames"] = serde_json::Value::Array(frames(stack));
+        let mut parents = Vec::new();
+        let mut next = stack.get("parent");
+        while let Some(hop) = next {
+            parents.push(serde_json::json!({
+                "description": hop.get("description").cloned().unwrap_or_default(),
+                "frames": frames(hop),
+            }));
+            next = hop.get("parent");
+        }
+        out["parents"] = serde_json::Value::Array(parents);
+    }
+    out
+}
+
+/// The hex sha256 of a body.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A parsed script as the capture lists it: its id in the session that parsed it, its url (empty for an inline or
+/// evaluated one), its language (`js` or `wasm`), the sha256 and length of its body, and the body itself the first
+/// time that hash is met in the walk: a script's text as `source`, a wasm module's bytes as `bytes` (base64). A body
+/// Chrome won't give is listed without its hash, so the list still says the script ran.
+async fn script_line(
+    client: &crate::cdp::client::CdpClient,
+    session_id: &str,
+    params: &serde_json::Value,
+    context: Option<String>,
+    kept: &mut std::collections::HashSet<String>,
+) -> Option<serde_json::Value> {
+    use base64::Engine;
+    let script_id = params.get("scriptId").and_then(|s| s.as_str())?;
+    let wasm = params.get("scriptLanguage").and_then(|l| l.as_str()) == Some("WebAssembly");
+    let got = client
+        .send_command("Debugger.getScriptSource", Some(serde_json::json!({ "scriptId": script_id })), Some(session_id))
         .await
-        .ok()
-        .filter(|b| !b.get("base64Encoded").and_then(|x| x.as_bool()).unwrap_or(false))
-        .and_then(|b| b.get("body").and_then(|x| x.as_str()).map(|s| s.to_string()))
-        .unwrap_or_default()
+        .ok();
+    let mut line = serde_json::json!({
+        "type": "script",
+        "t": now_secs(),
+        "scriptId": script_id,
+        "url": params.get("url").cloned().unwrap_or_default(),
+        "language": if wasm { "wasm" } else { "js" },
+        "module": params.get("isModule").cloned().unwrap_or(serde_json::Value::Bool(false)),
+        "context": context,
+    });
+    let body: Option<Vec<u8>> = if wasm {
+        let encoded = match got.as_ref().and_then(|g| g.get("bytecode")).and_then(|b| b.as_str()) {
+            Some(b) => Some(b.to_string()),
+            // An older Chrome hands a module's bytes over by their own command.
+            None => client
+                .send_command("Debugger.getWasmBytecode", Some(serde_json::json!({ "scriptId": script_id })), Some(session_id))
+                .await
+                .ok()
+                .and_then(|g| g.get("bytecode").and_then(|b| b.as_str()).map(String::from)),
+        };
+        encoded.and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+    } else {
+        got.as_ref().and_then(|g| g.get("scriptSource")).and_then(|s| s.as_str()).map(|s| s.as_bytes().to_vec())
+    };
+    if let Some(body) = body {
+        let sha = sha256_hex(&body);
+        line["sha256"] = serde_json::Value::String(sha.clone());
+        line["length"] = serde_json::json!(body.len());
+        if kept.insert(sha) {
+            if wasm {
+                line["bytes"] = serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(&body));
+            } else {
+                line["source"] = serde_json::Value::String(String::from_utf8_lossy(&body).into_owned());
+            }
+        }
+    }
+    Some(line)
+}
+
+/// The page's storage, one line per origin its frames are on: what local and session storage hold, read over
+/// DevTools at `at` (`settle` or `end`). An origin whose storage can't be read is left out.
+/// The lines are `origin_storage`: the walk's one `storage` line at its end is the walked page's alone, and its
+/// readers take the last of that name.
+async fn storage_lines(client: &crate::cdp::client::CdpClient, session_id: &str, at: &str) -> Vec<serde_json::Value> {
+    fn frames(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
+        if let Some(frame) = node.get("frame") {
+            let id = frame.get("id").and_then(|i| i.as_str()).unwrap_or_default();
+            let origin = frame.get("securityOrigin").and_then(|o| o.as_str()).unwrap_or_default();
+            if origin.starts_with("http") && !out.iter().any(|(_, o)| o == origin) {
+                out.push((id.to_string(), origin.to_string()));
+            }
+        }
+        for child in node.get("childFrames").and_then(|c| c.as_array()).into_iter().flatten() {
+            frames(child, out);
+        }
+    }
+    let Ok(tree) = client.send_command("Page.getFrameTree", Some(serde_json::json!({})), Some(session_id)).await else {
+        return Vec::new();
+    };
+    let mut origins = Vec::new();
+    if let Some(root) = tree.get("frameTree") {
+        frames(root, &mut origins);
+    }
+    let mut lines = Vec::new();
+    for (frame, origin) in origins {
+        let key = client
+            .send_command("Storage.getStorageKeyForFrame", Some(serde_json::json!({ "frameId": frame })), Some(session_id))
+            .await
+            .ok()
+            .and_then(|k| k.get("storageKey").and_then(|s| s.as_str()).map(String::from));
+        let mut line = serde_json::json!({ "type": "origin_storage", "t": now_secs(), "at": at, "origin": origin });
+        let mut read_any = false;
+        for (local, field) in [(true, "local"), (false, "session")] {
+            let id = match &key {
+                Some(key) => serde_json::json!({ "storageKey": key, "isLocalStorage": local }),
+                None => serde_json::json!({ "securityOrigin": origin, "isLocalStorage": local }),
+            };
+            let Ok(items) = client
+                .send_command("DOMStorage.getDOMStorageItems", Some(serde_json::json!({ "storageId": id })), Some(session_id))
+                .await
+            else {
+                continue;
+            };
+            let mut map = serde_json::Map::new();
+            for pair in items.get("entries").and_then(|e| e.as_array()).into_iter().flatten() {
+                if let (Some(k), Some(v)) = (pair.get(0).and_then(|k| k.as_str()), pair.get(1).and_then(|v| v.as_str())) {
+                    map.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+                }
+            }
+            line[field] = serde_json::Value::Object(map);
+            read_any = true;
+        }
+        if read_any {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// A request's body as the walk keeps it, from what Chrome says it sent (`request.postData`, and the bytes of each
+/// part in `postDataEntries`): its text where its bytes are text, else the bytes in base64, with `base64` as the second.
+/// Chrome's `postData` of bytes that are no text is not those bytes, so the parts are read where Chrome gives them.
+fn post_data(req: &serde_json::Value) -> (serde_json::Value, serde_json::Value) {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let parts: Option<Vec<u8>> = req.get("postDataEntries").and_then(|e| e.as_array()).filter(|e| !e.is_empty()).map(|entries| {
+        entries.iter().filter_map(|e| e.get("bytes").and_then(|b| b.as_str())).filter_map(|b| b64.decode(b).ok()).flatten().collect()
+    });
+    match parts {
+        Some(bytes) if !bytes.is_empty() => match String::from_utf8(bytes.clone()) {
+            Ok(text) if !text.contains('\0') => (serde_json::Value::String(text), serde_json::Value::Null),
+            _ => (serde_json::Value::String(b64.encode(&bytes)), serde_json::json!("base64")),
+        },
+        _ => (req.get("postData").cloned().unwrap_or_default(), serde_json::Value::Null),
+    }
+}
+
+/// A reply's body as the walk keeps it: its text, or, for bytes that are no text, those bytes in base64.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Body {
+    text: String,
+    /// `text` is the reply's bytes in base64.
+    base64: bool,
+}
+
+/// Whether a reply is one the page's own script asked for and read (a `fetch`, an XHR), as Chrome named its resource
+/// type when it answered: its body is the page's data whatever its type says.
+fn read_by_script(resp: &serde_json::Value) -> bool {
+    matches!(resp.get("_resourceType").and_then(|t| t.as_str()), Some("Fetch" | "XHR"))
+}
+
+/// The most bytes of a binary reply the walk keeps. A binary answer is cut short into nothing a reader opens, so one
+/// past this is kept with no body at all, and the walk says so.
+const BYTES_BODY_CAP: usize = 4_000_000;
+
+/// A reply's body as Chrome holds it: text as text; bytes that are no text kept in base64 where the page's script read
+/// them (`keep_bytes`), up to [`BYTES_BODY_CAP`], and otherwise nothing, as before.
+///
+/// What is bounded and what isn't: the walk keeps at most each body's own cap and [`WALK_BODIES_CAP`] in all
+/// ([`KeptBodies`]), so the capture written to disk and read back is bounded. The body asked for here is not: it comes
+/// whole from the browser, as large as whatever the browser itself kept of the answer, and is held in memory until
+/// `KeptBodies` cuts it. The walk passes the browser no buffer limit (`Network.enable`'s `maxResourceBufferSize`), so a
+/// single answer the browser already holds bounds this read, and the node does not.
+async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str, request_id: &str, keep_bytes: bool) -> Body {
+    let Some(b) = client.send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id)).await.ok() else { return Body::default() };
+    let raw = b.get("body").and_then(|x| x.as_str()).unwrap_or_default();
+    let encoded = b.get("base64Encoded").and_then(|x| x.as_bool()).unwrap_or(false);
+    if let Some(text) = body_text(raw, encoded) {
+        return Body { text, base64: false };
+    }
+    bytes_kept(raw, encoded && keep_bytes)
+}
+
+/// The base64 of a binary reply the walk keeps, within [`BYTES_BODY_CAP`]; one past the cap is kept as no body, said.
+fn bytes_kept(base64: &str, keep: bool) -> Body {
+    if !keep {
+        return Body::default();
+    }
+    let bytes = base64.len() / 4 * 3;
+    if bytes > BYTES_BODY_CAP {
+        eprintln!("   [mint] a reply the page's script read is {bytes} bytes, past the {BYTES_BODY_CAP} bytes the walk keeps of a binary reply: kept with no body");
+        return Body::default();
+    }
+    Body { text: base64.to_string(), base64: true }
+}
+
+/// A body as text: as it is when Chrome handed it over as text, and decoded when Chrome encoded it and its bytes are
+/// text (UTF-8, with nothing a text never holds: no NUL). Bytes that aren't text (an image, a compiled module) are no
+/// text, whatever their type says.
+fn body_text(body: &str, encoded: bool) -> Option<String> {
+    if !encoded {
+        return Some(body.to_string());
+    }
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
+    String::from_utf8(bytes).ok().filter(|text| !text.contains('\0'))
 }
 
 /// How much of a body the walk keeps. A server-rendered page carries the state its scripts are handed (and the
@@ -1914,15 +3389,108 @@ const PAGE_BODY_CAP: usize = 4_000_000;
 const DATA_BODY_CAP: usize = 16_000_000;
 const BODY_CAP: usize = 1_000_000;
 
+/// Whether a body is data a route may hand back, read from what it is and not only from what its type says: JSON by
+/// its type or its first character, a stream of events (`text/event-stream`, `data:` lines), JSON behind a guard
+/// (`)]}'`), or JSON inside a call of a short name (`cb({…})`). A site sends its answers under whatever type its
+/// framework sets, and one cut at a script's allowance parses as nothing: a flight search streamed as one event of
+/// more than a megabyte was dropped from the walk's candidates whenever the list ran long.
+fn is_data(mime: &str, body: &str) -> bool {
+    if mime.contains("json") || mime.contains("event-stream") {
+        return true;
+    }
+    let head: String = body.trim_start().chars().take(96).collect();
+    if head.starts_with(['{', '[']) || head.starts_with("data:") || head.starts_with("event:") || head.starts_with(")]}'") {
+        return true;
+    }
+    // A callback's name, then the JSON it is handed: `cb7({`, `jQuery1234_5678([`.
+    head.split_once('(').is_some_and(|(name, rest)| {
+        let name = name.trim();
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.')) && rest.trim_start().starts_with(['{', '['])
+    })
+}
+
+/// The most body text one walk keeps in all, in bytes, whatever each body's own cap allows: a page that draws answer
+/// after answer of data-sized bodies would otherwise grow the capture (and the memory that reads it back) without end.
+/// The same total the browser's own HAR recording keeps.
+pub const WALK_BODIES_CAP: usize = 128 * 1024 * 1024;
+
+/// What is left of a walk's [`WALK_BODIES_CAP`]: each body is kept up to its own cap (by what it is) and to no more
+/// than what is left, so however many answers a page draws, one walk's capture holds a bounded amount of body text.
+/// Once it is spent, a body is recorded empty; the request and its answer's status and headers still are.
+pub struct KeptBodies {
+    left: usize,
+}
+
+impl Default for KeptBodies {
+    fn default() -> Self {
+        Self::within(WALK_BODIES_CAP)
+    }
+}
+
+impl KeptBodies {
+    /// A walk's allowance of `total` bytes of body text.
+    pub fn within(total: usize) -> Self {
+        Self { left: total }
+    }
+
+    /// The bytes of body text the walk may still keep.
+    pub fn left(&self) -> usize {
+        self.left
+    }
+
+    /// The capture's line for an answer, its body kept within its own cap and what is left of the walk's.
+    pub fn line(&mut self, request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
+        let mime = resp.get("mimeType").and_then(|m| m.as_str()).unwrap_or_default();
+        let cap = if mime.starts_with("text/html") {
+            PAGE_BODY_CAP
+        } else if is_data(mime, body) {
+            DATA_BODY_CAP
+        } else {
+            BODY_CAP
+        };
+        let mut kept = String::new();
+        for c in body.chars().take(cap) {
+            if kept.len() + c.len_utf8() > self.left {
+                break;
+            }
+            kept.push(c);
+        }
+        self.left -= kept.len();
+        answer_line(request_id, resp, kept)
+    }
+
+    /// The capture's line for an answer read as [`Body`]: text kept as [`KeptBodies::line`] keeps it; bytes kept in
+    /// base64 whole or not at all (`bytes_kept`: base64 cut short opens as nothing), and only within what is left of the
+    /// walk's total, which they spend like text.
+    fn body_line(&mut self, request_id: &str, resp: &serde_json::Value, body: &Body) -> serde_json::Value {
+        if !body.base64 {
+            return self.line(request_id, resp, &body.text);
+        }
+        let mut line = answer_line(request_id, resp, String::new());
+        if body.text.len() > self.left {
+            eprintln!("   [mint] a reply the page's script read is past what is left of the walk's {WALK_BODIES_CAP} bytes of bodies: kept with no body");
+            return line;
+        }
+        self.left -= body.text.len();
+        line["body"] = serde_json::Value::String(body.text.clone());
+        line["encoding"] = serde_json::json!("base64");
+        line
+    }
+}
+
+/// An answer's line read as [`Body`], with no walk's total to keep to.
+#[cfg(test)]
+fn body_line(request_id: &str, resp: &serde_json::Value, body: &Body) -> serde_json::Value {
+    KeptBodies::within(usize::MAX).body_line(request_id, resp, body)
+}
+
+/// An answer's line with no walk's total to keep to: a body kept up to its own cap.
+#[cfg(test)]
 fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
-    let mime = resp.get("mimeType").and_then(|m| m.as_str()).unwrap_or_default();
-    let cap = if mime.starts_with("text/html") {
-        PAGE_BODY_CAP
-    } else if mime.contains("json") {
-        DATA_BODY_CAP
-    } else {
-        BODY_CAP
-    };
+    KeptBodies::within(usize::MAX).line(request_id, resp, body)
+}
+
+fn answer_line(request_id: &str, resp: &serde_json::Value, body: String) -> serde_json::Value {
     serde_json::json!({
         "type": "response",
         "t": now_secs(),
@@ -1931,7 +3499,7 @@ fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serd
         "status": resp.get("status").cloned().unwrap_or_default(),
         "mimeType": resp.pointer("/mimeType").cloned().unwrap_or_default(),
         "headers": resp.get("headers").cloned().unwrap_or_default(),
-        "body": body.chars().take(cap).collect::<String>(),
+        "body": body,
     })
 }
 
@@ -1939,11 +3507,48 @@ fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serd
 /// The walk as HAR 1.2: the capture's request/response lines paired into
 /// entries. This is the harness-level hand-off — a mint produces a trace that
 /// route learning can build a graph from, with no CLI and no daemon involved.
+/// Who sent a request, as the browser reports it with `Network.requestWillBeSent`: the frames of the stack when the
+/// page's own code made the call, innermost first, then the frames that scheduled it where the browser kept them
+/// (`parent`). Each is a script's address and a zero-based line and column in it. A request the parser made (a tag
+/// in the markup) has none, and a frame of code with no address (an `eval`, the console) names no script to read.
+fn sent_by(event: &serde_json::Value) -> Vec<serde_json::Value> {
+    /// A deep stack is a framework's own layers: the frames nearest the send are the ones that say who sent it.
+    const MOST: usize = 24;
+    let mut frames = Vec::new();
+    let mut stack = event.pointer("/params/initiator/stack");
+    while let Some(s) = stack {
+        for f in s.get("callFrames").and_then(|f| f.as_array()).into_iter().flatten() {
+            let url = f.get("url").and_then(|u| u.as_str()).unwrap_or_default();
+            if url.is_empty() || frames.len() >= MOST {
+                continue;
+            }
+            frames.push(serde_json::json!({
+                "url": url,
+                "line": f.get("lineNumber").and_then(|n| n.as_u64()).unwrap_or_default(),
+                "column": f.get("columnNumber").and_then(|n| n.as_u64()).unwrap_or_default(),
+                "function": f.get("functionName").and_then(|n| n.as_str()).unwrap_or_default(),
+            }));
+        }
+        stack = s.get("parent");
+    }
+    frames
+}
+
 pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
     let lines = read_capture(&capture_path(capture_dir, session));
     let mut pending: std::collections::HashMap<String, serde_json::Value> =
         std::collections::HashMap::new();
     let mut entries: Vec<serde_json::Value> = Vec::new();
+    // What Chrome sent on the wire, per request: `requestWillBeSent` omits the session's `Cookie`, which arrives in
+    // the same request's extra info. Merged into the request it belongs to, the walk shows the request as sent.
+    let mut extras: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+    for v in &lines {
+        if v.get("type").and_then(|t| t.as_str()) == Some("request_extra") {
+            if let Some(id) = v.get("requestId").and_then(|r| r.as_str()) {
+                extras.insert(id.to_string(), v.get("headers").cloned().unwrap_or_default());
+            }
+        }
+    }
     let main = main_frames(&lines);
     for v in lines {
         match v.get("type").and_then(|t| t.as_str()) {
@@ -1986,22 +3591,52 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                 } else {
                     "Other"
                 };
+                let mut sent = req.get("headers").cloned().unwrap_or_default();
+                if let (Some(sent), Some(extra)) = (sent.as_object_mut(), extras.get(v.get("requestId").and_then(|r| r.as_str()).unwrap_or_default()).and_then(|e| e.as_object())) {
+                    for (k, val) in extra {
+                        // Header names are case-insensitive, and the HAR's are Chrome's own (lowercase). The extra info is
+                        // the same request's headers as they went out, so it replaces what the event announced under any
+                        // casing: one entry per name, as a browser sends. Left both, a route carried `accept` and
+                        // `referer` twice and sent each twice — not a shape any browser has (ieeexplore, 2026-11-11).
+                        let lower = k.to_ascii_lowercase();
+                        let same: Vec<String> = sent.keys().filter(|n| n.eq_ignore_ascii_case(&lower)).cloned().collect();
+                        for n in same {
+                            sent.remove(&n);
+                        }
+                        sent.insert(lower, val.clone());
+                    }
+                }
                 entries.push(serde_json::json!({
                     "_resourceType": resource_type,
                     "_mainFrame": in_main_frame(&req, &main),
+                    // Which code sent it, as the walk recorded it (`initiator`); absent in logs from before.
+                    "_initiator": req.get("initiator").cloned().filter(|i| !i.is_null()),
                     "request": {
                         "method": req.get("method").cloned().unwrap_or_default(),
                         "url": url,
-                        "headers": pairs(req.get("headers")),
-                        "postData": req.get("postData").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).map(|text| serde_json::json!({
-                            "mimeType": req.pointer("/headers/Content-Type").or_else(|| req.pointer("/headers/content-type")).cloned().unwrap_or_default(),
-                            "text": text,
-                        })),
+                        "headers": pairs(Some(&sent)),
+                        "postData": req.get("postData").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).map(|text| {
+                            let mut post = serde_json::json!({
+                                "mimeType": req.pointer("/headers/Content-Type").or_else(|| req.pointer("/headers/content-type")).cloned().unwrap_or_default(),
+                                "text": text,
+                            });
+                            // Bytes that are no text, in base64: said as HAR says it of a reply. A line from before says
+                            // nothing, and reads as it did.
+                            if let Some(encoding) = req.get("postDataEncoding").and_then(|e| e.as_str()) {
+                                post["_encoding"] = serde_json::json!(encoding);
+                            }
+                            post
+                        }),
                     },
                     "response": {
                         "status": v.get("status").cloned().unwrap_or(serde_json::json!(200)),
                         "headers": pairs(v.get("headers")),
-                        "content": { "mimeType": mime, "text": v.get("body").cloned().unwrap_or_default() },
+                        // A body kept as bytes is base64 in the recording, and says so as HAR does; a line from before
+                        // carries no encoding, and reads as it always did.
+                        "content": match v.get("encoding").and_then(|e| e.as_str()) {
+                            Some(encoding) => serde_json::json!({ "mimeType": mime, "text": v.get("body").cloned().unwrap_or_default(), "encoding": encoding }),
+                            None => serde_json::json!({ "mimeType": mime, "text": v.get("body").cloned().unwrap_or_default() }),
+                        },
                     },
                 }));
             }

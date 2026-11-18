@@ -16,11 +16,11 @@ unbrowse agent new my-agent            # [limit] [days]: daily limit in $ (defau
 
 ```sh
 # Claude Code (MCP):
-claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
+claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:7788 -- unb mcp --agent first
 
 # Any other agent, or the unb CLI:
 export UNBROWSE_NODE=http://127.0.0.1:7788
-export UNBROWSE_AGENT_TOKEN=<token>
+export UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
 ```
 
 Keep it: the setup isn't shown again, and a lost one means a new key. Until the key can pay, it still works for free

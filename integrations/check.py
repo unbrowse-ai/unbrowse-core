@@ -109,8 +109,9 @@ for entry in claude_market.get("plugins", []):
                 fail(f"{rel(mcp_path)}: ${{user_config.{name}}} isn't in plugin.json's userConfig")
         servers = (load_json(mcp_path) or {}).get("mcpServers", {})
         for sname, server in servers.items():
-            if not str(server.get("url", "")).endswith("/mcp"):
-                fail(f"{rel(mcp_path)}: server {sname} should be the node's /mcp")
+            # The token goes through `unbrowse mcp`, which proves the node first; an HTTP entry hands it to the client.
+            if server.get("command") != "unbrowse" or (server.get("args") or [None])[0] != "mcp" or "--agent" not in (server.get("args") or []) or "UNBROWSE_AGENT_TOKEN" in json.dumps(server) or "url" in server or "headers" in server:
+                fail(f"{rel(mcp_path)}: server {sname} should start `unbrowse mcp`, never send the token itself")
     skills = plugin / "skills"
     if skills.is_dir():
         for skill in skills.iterdir():
@@ -139,8 +140,15 @@ for entry in codex_market.get("plugins", []):
         must_exist(skill / "SKILL.md", f"Codex plugin skill {skill.name}")
     servers = (load_json(plugin / manifest.get("mcpServers", ".mcp.json")) or {}).get("mcpServers", {})
     for sname, server in servers.items():
-        if server.get("bearer_token_env_var") != "UNBROWSE_AGENT_TOKEN":
-            fail(f"{src}: server {sname} should send UNBROWSE_AGENT_TOKEN as its bearer token")
+        if (
+            server.get("command") != "unbrowse"
+            or (server.get("args") or [None])[0] != "mcp"
+            or "--agent" not in (server.get("args") or [])
+            or "UNBROWSE_AGENT_TOKEN" in json.dumps(server)
+            or "url" in server
+            or "bearer_token_env_var" in server
+        ):
+            fail(f"{src}: server {sname} should start `unbrowse mcp --agent <which>`, naming the agent, never carrying or sending its token")
 
 # ---- the tools each plugin declares, against what the node serves ----
 
@@ -164,6 +172,11 @@ for skill in [REPO / "skills" / "unbrowse" / "SKILL.md", *HERE.glob("*/skills/un
     text = skill.read_text(encoding="utf-8") if skill.exists() else ""
     if not re.match(r"---\nname: unbrowse\ndescription: .{80,}\n", text):
         fail(f"{rel(skill)}: front matter should open with name: unbrowse and a description")
+    # A bounty is released or a report declined only on the owner's yes (`autobounty::answer`): the skill must never tell
+    # an agent its own word does it.
+    bounties = text.split("**Bounties**", 1)[1].split("\n\n", 1)[0] if "**Bounties**" in text else ""
+    if bounties and not ("your owner" in bounties and "their yes" in bounties):
+        fail(f"{rel(skill)}: the Bounties paragraph must say a release or a decline waits on the owner's yes")
 # The plugins' tool lists and the skill's copies are written by the generator, from agent-api.json and skills/unbrowse:
 # the same check CI's SDK job runs.
 r = subprocess.run([sys.executable, "-I", str(REPO / "unbrowse-sdk" / "codegen" / "generate.py"), "--check"], capture_output=True, text=True)

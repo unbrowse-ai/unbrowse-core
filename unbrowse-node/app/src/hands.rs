@@ -64,9 +64,9 @@ pub struct Ask {
     pub tab: Option<String>,
 }
 
-/// A payment with a card from the vault, as the owner is asked to approve it. The node can't read what a checkout
-/// costs, so the owner reads the amount where it is: on the page, which the window shows live, or, for a route call
-/// with no page, in the values the call sends.
+/// A payment with a card from the vault, as the owner is asked to approve it. The owner reads the checkout live for
+/// page fills. Route calls include their non-secret sent values; when the graph does not bind a charge amount and
+/// currency to those values, the owner must decide each time.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Pay {
     /// The card, as the owner knows it: its label and last four digits.
@@ -82,6 +82,10 @@ pub struct Pay {
     /// Why this one asks though the owner set a limit on this card and site: it is more than expected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub over: Option<String>,
+    /// What the agent says it costs, when it says: its word, not the site's. The page, or the values sent, are the
+    /// truth the owner checks it against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
 }
 
 /// How an ask ended.
@@ -160,6 +164,12 @@ pub fn asks() -> Vec<Ask> {
 /// The payment waiting on the owner's approval for `site`, if one is: a give-back that says done approves it.
 pub fn payment_waiting(site: &str) -> Option<Pay> {
     ASKS.locked().iter().find_map(|(a, _)| a.pay.clone().filter(|_| a.site == site))
+}
+
+/// The payment the ask `id` waits on at `site`, if that ask still waits and is one: what an approval from outside the
+/// node's dialog names, so a tap on one question never approves another that came after it on the same site.
+pub fn payment_asked(site: &str, id: &str) -> Option<Pay> {
+    ASKS.locked().iter().find_map(|(a, _)| a.pay.clone().filter(|_| a.site == site && a.id == id))
 }
 
 /// `["ask_owner", what…, "--timeout", seconds]`: what the agent needs and how long it waits.
@@ -249,6 +259,17 @@ pub async fn reach_owner(watchers: impl Fn() -> usize, open: impl FnOnce() -> Re
     Err(format!(
         "the owner can't see this: no Unbrowse window is open, and {why}. Nothing was asked. The owner can open the window (`unbrowse-window`, or `unbrowse app`) and you ask again; or tell the user what you need them to do."
     ))
+}
+
+/// Whether an ask can reach the owner, as an agent is told before it asks (`unbrowse_whoami`): a window of theirs is
+/// `watching`; none is, and the node opens one at the ask (`can_open`); or the owner keeps windows off this node
+/// (`off`), where [`reach_owner`] refuses every ask at once. Said up front so an agent doesn't find out by asking.
+pub fn owner_reach(watchers: usize, windows_off: bool) -> &'static str {
+    match (watchers > 0, windows_off) {
+        (true, _) => "watching",
+        (false, false) => "can_open",
+        (false, true) => "off",
+    }
 }
 
 /// Opens the owner's window, `unbrowse-window`: the one beside this program, else the one on the PATH. The window is
@@ -871,8 +892,9 @@ fn forget_failed(site: &str, why: &str) {
 pub fn payment_question(pay: &Pay) -> String {
     let what = pay.route.as_ref().map(|r| format!(" for \"{r}\"")).unwrap_or_default();
     let sent = if pay.inputs.is_empty() { String::new() } else { format!(" The call sends: {}.", pay.inputs.join(", ").chars().take(300).collect::<String>()) };
+    let amount = pay.amount.map(|x| format!(" The agent says it costs {x}: check that on the page.")).unwrap_or_default();
     let over = pay.over.as_ref().map(|o| format!(" It's over what you set: {}.", o.chars().take(160).collect::<String>())).unwrap_or_default();
-    format!("Something on this computer is asking Unbrowse to pay {} with {}{what}.{sent}{over} Allow it only if you asked for this yourself just now.", pay.merchant, pay.card)
+    format!("Something on this computer is asking Unbrowse to pay {} with {}{what}.{amount}{sent}{over} Allow it only if you asked for this yourself just now.", pay.merchant, pay.card)
 }
 
 /// Gives `site`'s page back. A give-back that says done approves a payment waiting there only when it is `approved`,
@@ -929,6 +951,128 @@ async fn give_back_inner(site: &str, how: Answer, approved: Option<&Pay>, events
     Ok(json!({ "site": site, "answered": answered }))
 }
 
+// ---- the owner answers from another device (UNB-147) ----
+
+/// When a device of the owner's that answers asks away from the machine (the daemon hub's Telegram bot) last said it
+/// was there (`remote_answers` with `via`).
+static AWAY_SEEN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long that device counts as there after it last said so: it says so every few seconds while it runs.
+pub const AWAY_FRESH: Duration = Duration::from_secs(30);
+
+/// A device of the owner's that answers asks away from the machine is there now.
+pub fn away_seen() {
+    *AWAY_SEEN.locked() = Some(Instant::now());
+}
+
+/// Whether such a device said it was there within [`AWAY_FRESH`]: then an ask reaches the owner with no window open.
+pub fn away_there() -> bool {
+    AWAY_SEEN.locked().is_some_and(|t| away_fresh(t, Instant::now()))
+}
+
+fn away_fresh(seen: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(seen) < AWAY_FRESH
+}
+
+/// The most a code from another device may be: a two-step code, a backup code, a short word.
+pub const CODE_MOST: usize = 64;
+
+/// Finds the page's field for a code and puts the focus in it: one marked `one-time-code`, else one named for a code
+/// (otp, 2fa, verification, passcode, pin, token), else a numeric one, else the field that has the focus. Through
+/// same-site frames. Answers which it found, never what it holds.
+pub const CODE_FIELD_JS: &str = r#"(() => {
+  const docs = [document];
+  for (const f of document.querySelectorAll("iframe,frame")) { try { if (f.contentDocument) docs.push(f.contentDocument); } catch (_) {} }
+  const seen = (e) => { const r = e.getBoundingClientRect(); const st = e.ownerDocument.defaultView.getComputedStyle(e); return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none"; };
+  const skip = /^(hidden|checkbox|radio|submit|button|file|image|reset|range|color|email|search|url|date|time|password)$/i;
+  const fields = docs.flatMap((d) => [...d.querySelectorAll("input")]).filter((e) => !e.disabled && !e.readOnly && !skip.test(e.type || "") && seen(e));
+  const words = (e) => [e.name, e.id, e.placeholder, e.getAttribute("aria-label"), e.className].join(" ").toLowerCase();
+  const score = (e) => {
+    if (String(e.autocomplete || "").toLowerCase() === "one-time-code") return 3;
+    if (/otp|totp|2fa|mfa|one.?time|verif|passcode|security.?code|sms.?code|\bcode\b|\bpin\b|token/.test(words(e))) return 2;
+    if (String(e.inputMode || "").toLowerCase() === "numeric" || e.type === "tel" || e.type === "number") return 1;
+    return 0;
+  };
+  let best = null, top = 0;
+  for (const e of fields) { const n = score(e); if (n > top) { top = n; best = e; } }
+  if (!best) { const a = document.activeElement; if (a && fields.includes(a)) best = a; }
+  if (!best) return { found: false, fields: fields.length };
+  best.focus();
+  if (best.select) best.select();
+  return { found: true, field: String(best.name || best.id || best.placeholder || best.type || "field").slice(0, 40), boxes: fields.filter((e) => e.maxLength === 1).length };
+})()"#;
+
+/// Whether a code from another device may be typed: printable, one line, up to [`CODE_MOST`] characters.
+pub fn code_ok(code: &str) -> bool {
+    let code = code.trim();
+    !code.is_empty() && code.chars().count() <= CODE_MOST && !code.chars().any(char::is_control)
+}
+
+/// Answers the ask `id` waiting at `site` with a code the owner sent from another device: typed into the page's code
+/// field as the owner's own typing (`input`), said as [typed by the owner] in anything the browser returns to an agent
+/// and kept out of the walk record before anything can send it, Enter pressed when `submit`, and the page given back
+/// with done, which tells the asking agent the owner did it, and nothing of what they typed. Refused, with nothing
+/// typed, when the ask no longer waits, is a card payment, or the page has no field for a code.
+pub async fn answer_code(site: &str, id: &str, code: &str, submit: bool, via: &str, events: &Events) -> Result<Value, String> {
+    if !code_ok(code) {
+        return Err(format!("a code is 1 to {CODE_MOST} printable characters on one line: nothing was typed"));
+    }
+    let code = code.trim();
+    let ask = asks().into_iter().find(|a| a.site == site && a.id == id).ok_or_else(|| {
+        format!("the ask {} on {site} isn't waiting any more (it was answered or it lapsed): nothing was typed", crate::owner_dialog::plain(id).chars().take(60).collect::<String>())
+    })?;
+    if ask.pay.is_some() {
+        return Err("that ask is a card payment: answer it with hands_give_back, which the payment approver decides on. Nothing was typed".into());
+    }
+    let w = match current(site) {
+        Some(w) => w,
+        None => {
+            watch(site, events).await?;
+            current(site).ok_or("the page went away: nothing was typed")?
+        }
+    };
+    let asked = w.client.send_command("Runtime.evaluate", Some(json!({ "expression": CODE_FIELD_JS, "returnByValue": true })), Some(&w.session));
+    let found = match tokio::time::timeout(Duration::from_secs(5), asked).await {
+        Ok(Ok(v)) => v.pointer("/result/value").cloned().unwrap_or(Value::Null),
+        _ => return Err(format!("{site}'s page didn't answer: nothing was typed")),
+    };
+    if found["found"] != true {
+        return Err(format!("{site}'s page has no field for a code that the node could find: nothing was typed. The owner can type it in the node's window"));
+    }
+    let field = found["field"].as_str().unwrap_or("field").to_string();
+    // A code split into one-character boxes takes one character at a time: the page moves the focus on after each,
+    // and a box that holds one character would keep only the first of the whole code.
+    if found["boxes"].as_u64().unwrap_or(0) > 1 {
+        for c in code.chars() {
+            input(site, &json!({ "kind": "text", "text": c.to_string() }), events).await?;
+        }
+    } else {
+        input(site, &json!({ "kind": "text", "text": code }), events).await?;
+    }
+    // A code field the page doesn't mark as one (no one-time-code) reads as plain to the window's own check: the code
+    // leaves the walk record here, before Enter can send it.
+    let page = w.url.locked().clone();
+    put_away(site, vec![code.to_string()], &page).await;
+    if submit {
+        input(site, &json!({ "kind": "key", "key": "Enter" }), events).await?;
+    }
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "You".into(),
+        site: site.to_string(),
+        what: format!("Typed a code from {via} into the page {} asked about", ask.agent),
+        kind: "hands".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    let mut given = give_back(site, Answer::Done, events).await?;
+    given["field"] = json!(field);
+    Ok(given)
+}
+
 /// The browsers the owner can take over (the sites agents have open), the asks waiting, and the site watched.
 pub async fn list() -> Value {
     let watching = WATCH.locked().as_ref().map(|w| (w.site.clone(), w.url.locked().clone()));
@@ -963,6 +1107,17 @@ pub async fn list() -> Value {
 mod tests {
     use super::*;
 
+    /// UNB-147: a device away from the machine counts as there for 30 s after it last said so, and a code it sends is
+    /// one printable line of up to 64 characters.
+    #[test]
+    fn an_away_device_counts_while_fresh_and_a_code_is_one_short_line() {
+        let now = Instant::now();
+        assert!(away_fresh(now, now + Duration::from_secs(29)));
+        assert!(!away_fresh(now, now + AWAY_FRESH));
+        assert!(code_ok("482913") && code_ok(" ABCD-1234 ") && code_ok(&"9".repeat(CODE_MOST)));
+        assert!(!code_ok("") && !code_ok("   ") && !code_ok("48\n29") && !code_ok(&"9".repeat(CODE_MOST + 1)));
+    }
+
     /// A window that went away without giving the page back ends its hold: one click no longer refuses every agent on
     /// the site until the node restarts. A window that still shows the page keeps it.
     #[test]
@@ -993,7 +1148,7 @@ mod tests {
     }
 
     fn asked(site: &str, card: Option<&str>) -> Ask {
-        let pay = card.map(|c| Pay { card: c.into(), merchant: site.into(), route: None, inputs: Vec::new(), over: None });
+        let pay = card.map(|c| Pay { card: c.into(), merchant: site.into(), route: None, inputs: Vec::new(), over: None, amount: None });
         Ask { id: "a".into(), site: site.into(), why: "".into(), agent: "a".into(), asked_at: 0, expires_at: 0, pay, tab: None }
     }
 
@@ -1096,6 +1251,16 @@ mod tests {
         assert!(busy("late.example").is_none(), "and the page is the agents' again");
     }
 
+    /// An agent is told before it asks whether an ask can reach the owner: a window watching takes it whatever the
+    /// setting, none watching is opened at the ask, and with windows kept off the ask would only be refused.
+    #[test]
+    fn an_agent_is_told_before_it_asks_whether_the_owner_can_be_asked() {
+        assert_eq!(owner_reach(1, false), "watching");
+        assert_eq!(owner_reach(2, true), "watching");
+        assert_eq!(owner_reach(0, false), "can_open");
+        assert_eq!(owner_reach(0, true), "off");
+    }
+
     /// An ask reaches the owner or says at once that it can't: a window already watching takes it; with none, the
     /// window is opened and the ask goes on once it connects; one that can't be opened, or never connects, refuses the
     /// ask saying why, instead of a wait nobody can answer.
@@ -1162,7 +1327,7 @@ mod tests {
     /// and an ordinary ask carries none of it.
     #[tokio::test]
     async fn a_payment_ask_shows_the_owner_what_they_approve() {
-        let pay = Pay { over: None, card: "visa (card ending 4242)".into(), merchant: "pay.example".into(), route: Some("buy tickets".into()), inputs: vec!["qty: 2".into()] };
+        let pay = Pay { over: None, card: "visa (card ending 4242)".into(), merchant: "pay.example".into(), route: Some("buy tickets".into()), inputs: vec!["qty: 2".into()], amount: None };
         let waiting = tokio::spawn(ask("pay.example", None, "approve paying", "agent", Duration::from_secs(30), Some(pay.clone()), |_| {}));
         while !asks().iter().any(|a| a.site == "pay.example") {
             tokio::time::sleep(Duration::from_millis(5)).await;

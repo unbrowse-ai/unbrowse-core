@@ -1,5 +1,5 @@
 //! An encrypted backup of the root key, under a passphrase the owner chooses (spec §76.1 item 1.4). The root key is
-//! the node's own wallet: the identity it registers, its deposit, its bond, what it earns and every agent key it
+//! the node's own wallet: the identity it registers, its deposit, its route coins, what it earns and every agent key it
 //! derives. The Keychain holds the only copy, so the owner can export it to a file and bring it back on a new machine.
 //!
 //! The file is an Ethereum keystore (Web3 Secret Storage, version 3): scrypt over the passphrase, the key under
