@@ -1,7 +1,8 @@
 # Line coverage of every part the promotion gate reads (UNB-208): the Rust workspaces and both SDKs, and the contracts
-# reported apart. On a pull request it posts the numbers (one comment, kept up to date) and never blocks the merge:
-# 98% is the bar for promoting staging to public (release.yml's promotion gate), not for a pull request. A pull
-# request's scorecard (AGENTS.md) compares its numbers with staging's.
+# reported apart. On a pull request it posts the numbers (one comment, kept up to date), and its ratchet job blocks the
+# merge when a gated part falls below staging or the lines the pull request adds or changes are under 98% covered
+# (Lewis, 18 Nov 2026: a hard block). 98% of a whole part is the bar for promoting staging to public (release.yml's
+# promotion gate), not for a pull request.
 #
 # Each part runs in a job of its own, beside CI rather than after it, so the wait for a pull request's checks is the
 # longest single job, not the sum. The summary of a push to staging or a release branch is kept as the artifact
@@ -73,6 +74,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cov"
           cargo llvm-cov --workspace --locked --no-fail-fast --no-report > "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::some node tests failed under coverage: see the log artifact"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-node.json"
+          cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-node.lcov"
           grep -E '^test result:' "$RUNNER_TEMP/cov/rust-node.log" | awk '{p+=$4; f+=$6; i+=$8} END {print "node tests under coverage: " p " passed, " f " failed, " i " ignored"}' | tee "$RUNNER_TEMP/cov/rust-node.tests"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -109,6 +111,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cov"
           cargo llvm-cov --locked --no-fail-fast --no-report > "$RUNNER_TEMP/cov/rust-browser-core.log" 2>&1 || echo "::warning::some engine tests failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-core.json"
+          cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-core.lcov"
       # ci.yml's three CLI runs: the rest, the timed tests one at a time, and the signed-in-page tests in a real browser.
       - name: CLI tests, measured
         working-directory: unbrowse-browser/cli
@@ -136,6 +139,7 @@ jobs:
             e2e_hostile_page_capture_listener_and_builtin_poisoning \
             e2e_same_origin_reflection_runs_site_code_and_records_cookie >> "$log" 2>&1 || echo "::warning::a signed-in-page CLI test failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-cli.json"
+          cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-cli.lcov"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cov-rust-browser
@@ -279,7 +283,7 @@ jobs:
             echo "<!-- unbrowse-coverage -->"
             echo "### Line coverage (UNB-208)"
             echo
-            echo "Commit \`${GITHUB_SHA::8}\`, tree \`${{ steps.tree.outputs.tree }}\`. Promotion to public needs 98% in every gated part; a pull request is not blocked by it."
+            echo "Commit \`${GITHUB_SHA::8}\`, tree \`${{ steps.tree.outputs.tree }}\`. Promotion to public needs 98% in every gated part. A pull request is blocked by the ratchet below: no gated part may fall below staging, and the lines it adds or changes in a gated part are 98% covered."
             echo
             cat "$s/table.md"
             echo
@@ -298,10 +302,76 @@ jobs:
           path: ${{ runner.temp }}/summary/
           retention-days: 90
 
-  comment:
-    # The table on the pull request: one comment, edited on every run. It reads the comment from the artifact as text
-    # and runs nothing from it. A fork's pull request has no write token here, and the step summary still has it.
+  ratchet:
+    # The check that blocks a pull request (UNB-208; Lewis, 18 Nov 2026: a hard block, not a report). It refuses when a
+    # gated part falls below staging, or when the lines the pull request adds or changes in a gated part are under 98%
+    # covered, and prints the part and the files. It runs whenever the report ran, even after a part's job failed or
+    # was skipped: that part is UNMEASURED, which refuses. "Coverage, ratchet" is a required check on staging once Lewis
+    # sets it in branch protection. It holds no secret and writes nothing; what it downloads (staging's summaries and
+    # this run's reports) is JSON and text, read by the checkout's own script.
     needs: report
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+      actions: read
+    name: Coverage, ratchet
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 50
+      # A report that is missing leaves its part UNMEASURED, which the ratchet refuses: so a failed download is not a
+      # failed step here.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: cov-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/cov
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: coverage-summary-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/summary
+      # The checkout is the merge of the pull request into its base: its first parent is staging as the pull request
+      # would land on it, and the diff between them is what the pull request adds or changes.
+      - name: Staging's numbers, and the lines this pull request adds or changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git diff --unified=0 --no-color --find-renames --src-prefix=a/ --dst-prefix=b/ HEAD^1 HEAD > "$RUNNER_TEMP/pr.diff"
+          sh .github/scripts/coverage-base.sh HEAD^1 "$RUNNER_TEMP/base" > "$RUNNER_TEMP/base.list"
+          cat "$RUNNER_TEMP/base.list"
+      - name: The ratchet
+        run: |
+          c="$RUNNER_TEMP/cov"
+          mkdir -p "$RUNNER_TEMP/ratchet"
+          set --
+          while read -r f; do set -- "$@" --base "$f"; done < "$RUNNER_TEMP/base.list"
+          status=0
+          python3 -I .github/scripts/promotion_gate.py ratchet --root "$GITHUB_WORKSPACE" \
+            --head "$RUNNER_TEMP/summary/coverage-summary.json" "$@" --diff "$RUNNER_TEMP/pr.diff" \
+            --lcov "rust:unbrowse-node=$c/rust-node.lcov" --lcov "rust:browser-core=$c/rust-browser-core.lcov" \
+            --lcov "rust:browser-cli=$c/rust-browser-cli.lcov" --istanbul "sdk:typescript=$c/sdk-typescript.json" \
+            --coveragepy "sdk:python=$c/sdk-python.json" --exclusions docs/COVERAGE-EXCLUSIONS.md \
+            --md "$RUNNER_TEMP/ratchet/ratchet.md" || status=$?
+          { echo "### Coverage ratchet"; echo; cat "$RUNNER_TEMP/ratchet/ratchet.md"; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" != 0 ]; then echo "::error::coverage ratchet refused: see the REFUSE lines above"; fi
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage-ratchet
+          path: ${{ runner.temp }}/ratchet/
+          retention-days: 14
+
+  comment:
+    # The table on the pull request: one comment, edited on every run, with the ratchet's verdict under it. It reads the
+    # comment from the artifacts as text and runs nothing from them. A fork's pull request has no write token here, and
+    # the step summary still has it.
+    needs: [report, ratchet]
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     permissions:
       pull-requests: write
@@ -311,14 +381,16 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: coverage-summary-*
+          pattern: coverage-*
           merge-multiple: true
           path: ${{ runner.temp }}/summary
       - env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
         run: |
-          body="$RUNNER_TEMP/summary/comment.md"
+          body="$RUNNER_TEMP/body.md"
+          cat "$RUNNER_TEMP/summary/comment.md" > "$body"
+          { echo; echo "Coverage ratchet (blocks the merge):"; echo; cat "$RUNNER_TEMP/summary/ratchet.md" 2>/dev/null || echo "UNMEASURED: the ratchet wrote no verdict"; } >> "$body"
           id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
             --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- unbrowse-coverage -->"))) | .id' | tail -n 1)
           if [ -n "$id" ]; then
