@@ -1213,9 +1213,10 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
                     // if the daemon's stderr pipe is broken (parent dropped it).
                     let _ = writeln!(
                         std::io::stderr(),
-                        "[chrome] Launch attempt {}/{} failed, retrying in 500ms...",
+                        "[chrome] Launch attempt {}/{} failed, retrying in 500ms: {}",
                         attempt,
-                        max_attempts
+                        max_attempts,
+                        last_err
                     );
                     std::thread::sleep(Duration::from_millis(500));
                 }

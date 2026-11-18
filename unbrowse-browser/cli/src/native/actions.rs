@@ -15650,6 +15650,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_input_mode_sets_session_default() {
+        let _runtime_browser = crate::test_utils::RUNTIME_BROWSER.lock().await;
         let mut state = super::DaemonState::new();
         let _ = super::execute_command(
             &serde_json::json!({
@@ -20311,16 +20312,14 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[tokio::test]
     async fn test_execute_unknown_command() {
+        let _runtime_browser = crate::test_utils::RUNTIME_BROWSER.lock().await;
         let mut state = DaemonState::new();
         let cmd = json!({ "action": "unknown_action_xyz", "id": "test-1" });
         let result = execute_command(&cmd, &mut state).await;
         assert_eq!(result["success"], false);
         let error_msg = result["error"].as_str().unwrap();
-        assert!(
-            error_msg.contains("Not yet implemented") || error_msg.contains("Auto-launch failed"),
-            "Unexpected error: {}",
-            error_msg
-        );
+        // Said of the action, not of a browser that didn't start (which the test once also took).
+        assert!(error_msg.contains("Not yet implemented"), "Unexpected error: {}", error_msg);
     }
 
     #[test]
@@ -20365,6 +20364,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[tokio::test]
     async fn test_navigate_without_browser() {
+        let _runtime_browser = crate::test_utils::RUNTIME_BROWSER.lock().await;
         let mut state = DaemonState::new();
         {
             let mut df = state.domain_filter.write().await;
@@ -20376,9 +20376,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "id": "test-4"
         });
         let result = execute_command(&cmd, &mut state).await;
-        // Will fail because auto-launch fails, but the domain filter won't block since
-        // auto-launch happens first
+        // The browser launches first, then the domain filter refuses the address. A browser that didn't start is
+        // also a failure, and was once all this test saw (UNB-208): it is told apart.
         assert_eq!(result["success"], false);
+        let error = result["error"].as_str().unwrap_or_default();
+        assert!(!error.starts_with("Auto-launch failed"), "the browser didn't start: {error}");
     }
 
     #[tokio::test]
