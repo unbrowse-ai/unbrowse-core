@@ -776,7 +776,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             } else {
                 route.fields.clone()
             };
-            let (v, s) = shown_of(&route, &v, &defaults, asked_for);
+            let (v, s) = shown_of_read(&route, &v, all, &defaults, asked_for);
             let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
             shown = Some(s);
             let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
@@ -1449,11 +1449,16 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
 /// shown as asked for. Else a default that says another field of its record again with markup added is left out and
 /// that field comes back in its place, whoever chose the defaults: the route's stored fields are not chosen again.
 fn shown_of(route: &store::Route, answer: &serde_json::Value, defaults: &[String], asked_for: &[String]) -> (serde_json::Value, unbrowse_learn::fields::Shown) {
+    shown_of_read(route, answer, unbrowse_learn::fields::paths(answer), defaults, asked_for)
+}
+
+/// [`shown_of`], with the answer's fields already read.
+fn shown_of_read(route: &store::Route, answer: &serde_json::Value, all: Vec<unbrowse_learn::fields::Field>, defaults: &[String], asked_for: &[String]) -> (serde_json::Value, unbrowse_learn::fields::Shown) {
     let shown_as: Vec<String> = match route.judged.fields {
         true => defaults.iter().chain(asked_for).cloned().collect(),
         false => asked_for.to_vec(),
     };
-    unbrowse_learn::fields::shown_for(answer, defaults, &shown_as, &route.what)
+    unbrowse_learn::fields::shown_for_read(answer, all, defaults, &shown_as, &route.what)
 }
 
 /// Writes what an ask of `route` the browser served (a confirming browse, `learn::confirm`) cost, as a call's cost is
