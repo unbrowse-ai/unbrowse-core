@@ -3133,6 +3133,25 @@ fn exchange_lines(lines: &str) -> impl Iterator<Item = (String, serde_json::Valu
     })
 }
 
+/// The file a step's own traffic downloaded, when it did: an answer the site sent as an attachment (`Content-Disposition:
+/// attachment`), named as the site named it, else by the last piece of its address. A click that sets one off leaves
+/// the page as it was, and is done, not a control that did nothing.
+pub fn downloaded_in(lines: &str) -> Option<String> {
+    exchange_lines(lines).find_map(|(_, v)| {
+        let headers = v["entry"]["response"]["headers"].as_array()?;
+        let disposition = headers.iter().find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("content-disposition")))?["value"].as_str()?.to_string();
+        if !disposition.trim_start().to_ascii_lowercase().starts_with("attachment") {
+            return None;
+        }
+        let named = disposition.split(';').map(str::trim).find_map(|p| p.strip_prefix("filename=").map(|f| f.trim_matches('"').to_string())).filter(|f| !f.is_empty());
+        let by_address = || {
+            let url = url::Url::parse(v["entry"]["request"]["url"].as_str()?).ok()?;
+            url.path_segments()?.next_back().filter(|s| !s.is_empty()).map(String::from)
+        };
+        Some(named.or_else(by_address).unwrap_or_else(|| "a file".into()))
+    })
+}
+
 /// The main document at `at` among a step's lines of the browsing log, the last one if it was loaded more than once:
 /// the page the step landed on, with its status and body. A frame's document at another address is not it.
 pub fn landed_in(lines: &str, at: &str) -> Option<unbrowse_learn::trace::Exchange> {
@@ -3377,6 +3396,21 @@ mod tests {
 
     /// The same rule on another site's walk: a registrar's control panel, opened signed out, landed on its sign-in on
     /// another host of the site, which names the panel by its path alone.
+    /// A click that downloads a file (Apple's "Download" for a new certificate) leaves the page as it was, and used to
+    /// read as a control that did nothing, needing a sign-in. A step's own traffic says it downloaded: an answer sent as
+    /// an attachment, named as the site named it, else by its address; an ordinary answer downloaded nothing.
+    #[test]
+    fn a_click_that_downloaded_a_file_did_something() {
+        let line = |url: &str, headers: serde_json::Value| format!("{}\n", serde_json::json!({ "type": "exchange", "resourceType": "Document", "entry": { "request": { "method": "GET", "url": url, "headers": [] }, "response": { "status": 200, "headers": headers, "content": { "mimeType": "application/octet-stream" } } } }));
+        let cert = line("https://developer.apple.example/services-account/download?type=cer", serde_json::json!([{ "name": "Content-Disposition", "value": "attachment; filename=\"developerID_application.cer\"" }]));
+        assert_eq!(downloaded_in(&cert).as_deref(), Some("developerID_application.cer"));
+        let unnamed = line("https://files.example/reports/q3.pdf", serde_json::json!([{ "name": "content-disposition", "value": "attachment" }]));
+        assert_eq!(downloaded_in(&unnamed).as_deref(), Some("q3.pdf"), "named by its address when the site names nothing");
+        let page = line("https://files.example/reports", serde_json::json!([{ "name": "Content-Disposition", "value": "inline" }]));
+        assert_eq!(downloaded_in(&page), None, "an answer shown in the page is no download");
+        assert_eq!(downloaded_in(&line("https://files.example/", serde_json::json!([]))), None);
+    }
+
     #[test]
     fn a_page_opened_onto_a_sign_in_that_names_it_needs_the_owner() {
         use super::{came_to, Came, Look};
