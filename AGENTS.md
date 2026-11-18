@@ -336,7 +336,7 @@ policy are in `.github/self-merge.json`.
   for this exact patch (`git patch-id`); the body's Verification and Scorecard sections; and no gate loosened without
   Lewis's countersign.
 - **What needs Lewis's countersign:** workflows and anything under `.github/`, AGENTS.md and CLAUDE.md, lint and
-  coverage configs, settlement, chain and contract code, the vault, logins, the macOS keychain, passkeys, cards and payment holds,
+  coverage configs, settlement, chain and contract code, the vault, the root key's keystore, logins, the macOS keychain, passkeys, cards and payment holds,
   `.deploy/`, the requirements ledger and the coverage exclusions, and any added line that switches a check off
   (`#[ignore`, `.skip(`, `continue-on-error: true`, `#[allow(`, …). He countersigns in his own terminal:
   `CONTRACT_HUMAN=1 pr-gate countersign --pr N`.
