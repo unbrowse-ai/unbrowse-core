@@ -5585,6 +5585,15 @@ fn learn_goal_from(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, n
     let id = id.to_string();
     eye(Eye::Started { walk: id.clone(), url: url.to_string(), goal: goal.to_string(), agent: who.to_string() });
     let mut r = pick_and_keep(walks, url, goal, who, &id, eye, node, false);
+    // A walk the site bounced to a sign-in or a wall is already read from this walk (`stood_in_the_way` → the detour):
+    // it won't be helped by a warm rewalk (the site bounces it again), and it must not be surfaced as "the page needs
+    // clicks". Read it now, before the rewalk below would mask it with a second Loading on a trace that no longer holds
+    // the bounce.
+    if matches!(r, Err(Unlearned::Loading)) {
+        if let Some(read) = walks.0.locked().get(&id).map(|w| stood_in_the_way(&w.trace, url, Unlearned::Loading)).filter(|u| !matches!(u, Unlearned::Loading)) {
+            r = Err(read);
+        }
+    }
     // A cold browser can end its walk before the page's script asks for anything. The page is walked once more, warm,
     // before it is handed over: what it asked for may have been a moment away.
     if matches!(r, Err(Unlearned::Loading)) && unbrowse_learn::goal::only_reads(goal) && !asked_values(url, &[]).is_empty() && !own_asks::held_at(own_asks::Ask::Rewalk, "learn::learn_goal_from") {
