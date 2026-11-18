@@ -1,0 +1,149 @@
+//! Unbrowse's RPC gateway (`unbrowse-rpc`, `rpc.unbrowse.ai`): Arc's JSON-RPC for the nodes of owners signed in on
+//! unbrowse.ai with Privy, relayed to the provider Unbrowse pays for. Arc's public endpoints can't carry a node (one rate
+//! limit an address, no block filters); a member node reads the chain here, and keeps the network's public RPC as its
+//! second (`rpc::second_url`), which the gateway's operator isn't.
+//!
+//! The running node holds a pass its own key signed (`hold`, before its chain starts and again each day): the gateway
+//! takes the pass in the path and relays only for members. A node that isn't one is refused once, and from then on it
+//! reads the network's public RPC (`refuse`). `UNBROWSE_RPC` named by hand wins over both; `UNBROWSE_GATEWAY` names
+//! another gateway (a staging one), and `off` turns it off.
+
+use std::sync::RwLock;
+
+use crate::sync::Shared;
+
+/// The gateway every build points at.
+pub const DEFAULT: &str = "https://rpc.unbrowse.ai";
+/// How long a pass runs: a day, renewed every half (`RENEW`), well inside the two days the gateway takes.
+pub const PASS_LIFE_S: u64 = 24 * 3600;
+pub const RENEW: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
+
+/// The pass the running node holds: the network it is for and the pass itself (`<node>.<expiry>.<signature>`).
+static PASS: RwLock<Option<(String, String)>> = RwLock::new(None);
+/// Why the gateway refused this node, once it has: the node reads the network's public RPC from then on.
+static REFUSED: RwLock<Option<String>> = RwLock::new(None);
+
+/// The gateway's base address: `UNBROWSE_GATEWAY` when it names one (`off` or empty turns the gateway off), else
+/// `DEFAULT`.
+pub fn base() -> Option<String> {
+    base_from(std::env::var("UNBROWSE_GATEWAY").ok().as_deref())
+}
+
+fn base_from(env: Option<&str>) -> Option<String> {
+    match env.map(str::trim) {
+        Some("") | Some("off") => None,
+        Some(named) => Some(named.trim_end_matches('/').to_string()),
+        None => Some(DEFAULT.to_string()),
+    }
+}
+
+/// The message a node signs for its pass (EIP-191). The gateway reads the same text (`unbrowse-rpc/src/gate.js`
+/// `passMessage`): the two must never drift apart.
+pub fn pass_message(network: &str, expiry: u64) -> String {
+    format!("Unbrowse RPC pass\nnetwork: {network}\nexpires: {expiry}")
+}
+
+/// A pass for `network`, signed by the node's own key, good until `expiry`.
+pub fn sign(keys: &(dyn unbrowse_core::KeyStore + Sync), network: &str, expiry: u64) -> Result<String, String> {
+    use alloy::signers::SignerSync;
+    let signer = crate::chain::owner_signer(keys)?;
+    let sig = signer.sign_message_sync(pass_message(network, expiry).as_bytes()).map_err(|e| e.to_string())?;
+    Ok(format!("{:#x}.{expiry}.0x{}", signer.address(), hex::encode(sig.as_bytes())))
+}
+
+/// Signs and holds a pass for `network` for the running node, good for a day from now.
+pub fn hold(keys: &(dyn unbrowse_core::KeyStore + Sync), network: &str) -> Result<(), String> {
+    let pass = sign(keys, network, crate::store::now() + PASS_LIFE_S)?;
+    *PASS.writing() = Some((network.to_string(), pass));
+    Ok(())
+}
+
+/// The gateway's address for `network` with the pass the node holds, unless the gateway is off, the node holds no pass
+/// for that network, or the gateway has refused it.
+pub fn url_for(network: &str) -> Option<String> {
+    if REFUSED.reading().is_some() {
+        return None;
+    }
+    let base = base()?;
+    let held = PASS.reading().clone()?;
+    (held.0 == network).then(|| format!("{base}/{network}/{}", held.1))
+}
+
+/// Whether `url` is the gateway's (any pass, any network).
+pub fn is_gateway(url: &str) -> bool {
+    base().is_some_and(|b| url.trim_end_matches('/').starts_with(&format!("{b}/")))
+}
+
+/// `url` as it may be shown or logged: the gateway's with its pass left out (a pass lets whoever holds it read through
+/// the gateway as this node until it runs out), any other as it is.
+pub fn shown(url: &str) -> String {
+    match base() {
+        Some(b) if url.starts_with(&format!("{b}/")) => {
+            let rest = &url[b.len() + 1..];
+            let network = rest.split('/').next().unwrap_or_default();
+            format!("{b}/{network}/<pass>")
+        }
+        _ => url.to_string(),
+    }
+}
+
+/// Whether an RPC error is the gateway saying this node isn't one it serves: not a member, or a pass it won't take.
+pub fn refusal(error: &str) -> bool {
+    error.contains("-32001") || error.contains("isn't a member") || error.contains("not a member's pass")
+}
+
+/// The gateway refused this node, for `why`: from now on it reads the network's public RPC.
+pub fn refuse(why: &str) {
+    *REFUSED.writing() = Some(why.to_string());
+}
+
+/// Why the gateway refused this node, if it has.
+pub fn refused() -> Option<String> {
+    REFUSED.reading().clone()
+}
+
+/// What the owner is told once when the gateway refuses the node.
+pub fn refused_note(why: &str) -> String {
+    let at = base().unwrap_or_else(|| DEFAULT.to_string());
+    format!(
+        "Unbrowse's RPC ({at}) didn't take this node ({why}): it serves the nodes of owners signed in on unbrowse.ai. Sign in (`unbrowse-node sign-in`) to use it; until then the node reads the network's public RPC, which limits how often it can ask"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pass the node signs is the one the gateway reads: the same message, and a signature that recovers to the
+    /// node's address (the gateway's own test reads a pass `cast wallet sign` made the same way).
+    #[test]
+    fn a_pass_is_signed_by_the_node_for_its_network_and_day() {
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let me = crate::chain::owner_signer(&keys).unwrap().address();
+        let pass = sign(&keys, "arc-testnet", 1_900_000_000).unwrap();
+        let parts: Vec<&str> = pass.split('.').collect();
+        assert_eq!(parts.len(), 3, "{pass}");
+        assert_eq!(parts[0].parse::<alloy::primitives::Address>().unwrap(), me);
+        assert_eq!(parts[1], "1900000000");
+        let signer = crate::link::signer_of(&pass_message("arc-testnet", 1_900_000_000), parts[2]).unwrap();
+        assert_eq!(signer, me, "the signature recovers to the node");
+        assert_ne!(crate::link::signer_of(&pass_message("arc-mainnet", 1_900_000_000), parts[2]).ok(), Some(me), "and only for its network");
+    }
+
+    #[test]
+    fn the_gateway_is_on_by_default_and_named_or_turned_off_by_hand() {
+        assert_eq!(base_from(None).as_deref(), Some(DEFAULT));
+        assert_eq!(base_from(Some("https://unbrowse-rpc-staging.example.dev/")).as_deref(), Some("https://unbrowse-rpc-staging.example.dev"));
+        assert_eq!(base_from(Some("off")), None);
+        assert_eq!(base_from(Some(" ")), None);
+    }
+
+    #[test]
+    fn the_gateways_refusals_are_told_apart_from_other_errors() {
+        assert!(refusal(r#"server returned an error response: error code -32001: this node isn't a member: its owner signs in with Privy on unbrowse.ai first"#));
+        assert!(refusal("not a member's pass: the pass ran out: the node signs a new one"));
+        assert!(!refusal(r#"error code -32005: rate limit exceeded"#));
+        assert!(!refusal("error sending request for url"));
+    }
+}

@@ -9,6 +9,8 @@ scratch node's MCP with a real model as the client and as the judge.
 | `bank.json` | The 88 tasks: 75 from the unbrowse6 coverage bank (unbrowse6 8b7ff88, not deferred, a deterministic check, passed at least once, no wall expected) and one per site of the Lundy nightly set (13). The pick rule is in `pick_rule`; Lewis approves the bank. |
 | `prompt.md`, `judge.md` | What the client is asked (the unbrowse6 harness prompt) and what the judge is asked. |
 | `run_gate.py` | Starts the two model runs per task and writes down what they said; it decides nothing. `run` does it all in one process (a person's machine); `prepare`, `judges` and `collect` split it for CI, where the model's credential sits in steps that run no script of this repository. `score` prints a table; `left` counts what is not run yet. |
+| `deck-slice.sh` | The slice on a pull request into staging, run on the Deck by its hub on the Deck's own Claude login (no model key in a pull_request workflow): it builds the head, runs the slice with this folder's harness taken from staging (never the pull request's) and posts the commit status `unb-208/task-slice`. |
+| `fixtures/hand-audits-2026-11-18.json` | The seven answers the checks called confidently wrong on 17-18 Nov, with what a person found on each site; the bank's checks must agree with them (`test_run_gate.py`). |
 | `slice.json` | The six tasks the short run takes, with the verdict each had on the reference build. |
 | `promoted.json` | The last promoted build's verdict per task and its pass count: the floor. Empty until the first promotion under the gate; `promotion_gate.py record` writes it, in a pull request Lewis approves. |
 | `rereads.json` | Hand re-reads: `{"id", "answer_sha", "finding", "by", "date", "note"}`, finding one of `not_a_regression`, `regression`, `check_fault`, `confirmed_wrong`. A re-read clears or confirms exactly one answer (its `answer_sha`, from `promotion_gate.py`). |
@@ -23,6 +25,8 @@ Where it runs:
 - `.github/workflows/gate-bank.yml`: the slice on every push to staging, the whole bank nightly and on every push to a
   release branch (the run the promotion gate reads, artifact `gate-bank-full-<tree>`), either by hand. No pull request
   starts it, because a workflow that holds a model's credential takes no pull-request trigger.
+- The Deck's hub (routine "UNB-208 task slice"): `deck-slice.sh` on each new head of a pull request into staging, the
+  status `unb-208/task-slice`. Making that status required in branch protection is Lewis's call.
 - `.github/workflows/promotion-gate.yml`: on every pull request, the gate's tests and its refusal of the 17 November
   baseline; on a pull request into main, the gate's verdict on the release branch's tree.
 - `.github/workflows/release.yml`: the gate before a `vX.Y.Z` tag publishes (`.github/scripts/promotion-gate.sh`).

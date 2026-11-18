@@ -42,6 +42,12 @@
 //!   unb mcp [--agent <index|first>]         the node's MCP server over stdio, for an agent host to start: the agent's
 //!                                           token is read from its grant (`unb grant`), never a command line or
 //!                                           config, and each message goes to the node signed with it
+//!   unb mcp --peer <peer id> --addr <multiaddr> [--addr …]
+//!                                           the same, to a node on another machine over the peer network, with no
+//!                                           gateway between (graph `gateway.direct`): each message goes over
+//!                                           `/unbrowse/mcp/1`, signed with the agent's token for that node alone. The
+//!                                           node's addresses: `unbrowse-node network addrs` on its machine, or
+//!                                           UNBROWSE_NODE_ADDRS
 //!
 //! Every request is signed with the agent's token (`unbrowse_core::signed`): the token never goes over the wire, and an
 //! answer is used only when the node signed it.
@@ -67,6 +73,17 @@ fn main() -> ExitCode {
         return grant(args.get(1).map(String::as_str));
     }
     if args.first().map(String::as_str) == Some("mcp") {
+        let over = match peer_args(&args[1..]) {
+            Ok(o) => o,
+            Err(usage) => {
+                eprintln!("{usage}");
+                return ExitCode::from(2);
+            }
+        };
+        let mcp = |base: &str, token: &str| match &over {
+            Some((peer, addrs)) => mcp_peer(*peer, addrs.clone(), token),
+            None => mcp(base, token),
+        };
         let token = match mcp_agent(&args[1..]) {
             // The owner's grant for that agent, and nothing else: `unb mcp` never asks the keystore itself.
             Ok(Some(index)) => granted_token(&unbrowse_files::private::home(), index),
@@ -139,6 +156,134 @@ fn ask(base: &str, token: &str, req: Req) -> Result<Value, String> {
         refused => refused.to_string(),
     })?;
     serde_json::from_slice(&answer.body).map_err(|_| not_json(base, answer.status, &String::from_utf8_lossy(&answer.body)))
+}
+
+/// `--peer <peer id>` and its `--addr`s (else UNBROWSE_NODE_ADDRS, split on commas and spaces): the node `unb mcp` speaks
+/// to over the peer network, or none for the node at UNBROWSE_NODE.
+fn peer_args(args: &[String]) -> Result<Option<(unbrowse_net::PeerId, Vec<unbrowse_net::Multiaddr>)>, String> {
+    let usage = || "usage: unb mcp --peer <peer id> --addr <multiaddr> [--addr <multiaddr> …] (on the node's machine, `unbrowse-node network addrs` prints them)".to_string();
+    let value = |i: usize| args.get(i + 1).cloned().ok_or_else(usage);
+    let (mut peer, mut addrs) = (None, Vec::new());
+    for (i, a) in args.iter().enumerate() {
+        match a.as_str() {
+            "--peer" => peer = Some(value(i)?),
+            "--addr" => addrs.push(value(i)?),
+            a if a.starts_with("--peer=") => peer = Some(a["--peer=".len()..].to_string()),
+            a if a.starts_with("--addr=") => addrs.push(a["--addr=".len()..].to_string()),
+            _ => {}
+        }
+    }
+    let Some(peer) = peer else {
+        return if addrs.is_empty() { Ok(None) } else { Err(usage()) };
+    };
+    let peer: unbrowse_net::PeerId = peer.parse().map_err(|_| format!("{peer} isn't a peer ID"))?;
+    if addrs.is_empty() {
+        addrs = std::env::var("UNBROWSE_NODE_ADDRS").unwrap_or_default().split([',', ' ']).filter(|s| !s.is_empty()).map(String::from).collect();
+    }
+    if addrs.is_empty() {
+        return Err(format!("say where the node is: {}", usage()));
+    }
+    let addrs = addrs.iter().map(|a| a.parse::<unbrowse_net::Multiaddr>().map_err(|_| format!("{a} isn't a multiaddr"))).collect::<Result<Vec<_>, _>>()?;
+    Ok(Some((peer, addrs)))
+}
+
+/// `unb mcp --peer`: the node's MCP server over stdio, as `mcp`, each message sent to the node over the peer network
+/// (`/unbrowse/mcp/1`) and signed with the token for that node's own authority (`<peer id>.p2p`). An answer goes to
+/// the agent only when the node signed it; the connection itself is encrypted to the peer ID asked for, so no node
+/// proof is needed first. The node answers each message whole, in JSON: progress isn't heard this way.
+fn mcp_peer(peer: unbrowse_net::PeerId, addrs: Vec<unbrowse_net::Multiaddr>, token: &str) -> ExitCode {
+    use std::io::{BufRead, Write};
+    use std::sync::{Arc, Mutex};
+    let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("couldn't start: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match rt.block_on(async { unbrowse_net::McpClient::start() }) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("couldn't start the peer network client: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let session: Arc<Mutex<Option<String>>> = Arc::default();
+    let mut running = Vec::new();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message: Value = match serde_json::from_str(&line) {
+            Ok(m) => m,
+            Err(_) => {
+                say(&out, &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "not JSON" } }));
+                continue;
+            }
+        };
+        let opens = message.get("method").and_then(Value::as_str) == Some("initialize");
+        let (client, addrs, token, out, session) = (client.clone(), addrs.clone(), token.to_string(), out.clone(), session.clone());
+        let relay = async move {
+            if let Some(answer) = mcp_peer_one(&client, peer, addrs, &token, &message, &session).await {
+                say(&out, &answer);
+            }
+        };
+        // `initialize` is waited for: the session the node opens there goes with every message after it.
+        if opens {
+            rt.block_on(relay);
+        } else {
+            running.push(rt.spawn(relay));
+        }
+    }
+    for r in running {
+        let _ = rt.block_on(r);
+    }
+    let _ = std::io::stdout().flush();
+    ExitCode::SUCCESS
+}
+
+/// One MCP message to the node over the peer network: its signed answer, the agent told why when there is none, or
+/// nothing for a notification.
+async fn mcp_peer_one(
+    client: &unbrowse_net::McpClient,
+    peer: unbrowse_net::PeerId,
+    addrs: Vec<unbrowse_net::Multiaddr>,
+    token: &str,
+    message: &Value,
+    session: &std::sync::Mutex<Option<String>>,
+) -> Option<Value> {
+    let id = message.get("id").cloned().filter(|i| !i.is_null());
+    let refuse = |why: String| id.clone().map(|id| json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32001, "message": why } }));
+    let body = serde_json::to_vec(message).ok()?;
+    let signature = signed_client::sign(token, "POST", &unbrowse_net::mcp_authority(&peer), "/mcp", &body);
+    let mut headers: Vec<(String, String)> = signature.headers.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    headers.push(("content-type".into(), "application/json".into()));
+    if let Some(s) = session.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        headers.push(("mcp-session-id".into(), s));
+    }
+    let ask = unbrowse_net::McpAsk { method: "POST".into(), target: "/mcp".into(), headers, body };
+    let answer = match client.ask(peer, addrs, ask).await {
+        Ok(a) => a,
+        Err(e) => return refuse(format!("couldn't reach the node {peer} over the peer network: {e}")),
+    };
+    if !signed_client::the_nodes(token, answer.status, answer.header("x-unbrowse-reply").unwrap_or_default(), &answer.body, &signature.nonce) {
+        if (200..300).contains(&answer.status) {
+            return refuse(format!("what answered as {peer} didn't sign its answer as the node this token is for does: nothing it said is used or shown"));
+        }
+        return refuse(signed_client::unsigned_refusal(answer.status));
+    }
+    if message.get("method").and_then(Value::as_str) == Some("initialize") {
+        if let Some(s) = answer.header("mcp-session-id") {
+            *session.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.to_string());
+        }
+    }
+    id.as_ref()?;
+    match serde_json::from_slice::<Value>(&answer.body) {
+        Ok(v) if !v.is_null() => Some(v),
+        _ => refuse(format!("the node answered {} with nothing to read", answer.status)),
+    }
 }
 
 /// `unb mcp`: the node's MCP server (`/mcp`) over stdio, one JSON-RPC message a line, for an agent that starts its MCP

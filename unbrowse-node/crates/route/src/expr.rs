@@ -462,6 +462,15 @@ fn stands_in(value: &str, part: &str) -> Vec<usize> {
     value.match_indices(part).map(|(at, _)| at).filter(|&at| !word(value[..at].chars().next_back()) && !word(value[at + part.len()..].chars().next())).collect()
 }
 
+/// Whether `part` stands whole somewhere in `value` as a word of its own: no letter, digit or `_` against either end,
+/// so `search` stands in `{"q":"search"}` and in `search params`, never in the key `search_params`. A learner asks this
+/// before it takes a longer literal for a caller's value spliced into fixed text: a value that only turns up inside a
+/// longer word (a key name, an identifier) is a coincidence of letters, not where the caller's value goes.
+pub fn stands_as_a_word(value: &str, part: &str) -> bool {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    !part.is_empty() && value.match_indices(part).any(|(at, _)| !word(value[..at].chars().next_back()) && !word(value[at + part.len()..].chars().next()))
+}
+
 /// `value` with `now` wherever `part` stands whole. A part that stands whole nowhere but occurs once is that one
 /// occurrence: a word a learner placed and the site bore out.
 pub fn swapped(value: &str, part: &str, now: &str) -> String {
