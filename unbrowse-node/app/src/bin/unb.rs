@@ -246,8 +246,9 @@ fn mcp_peer(peer: unbrowse_net::PeerId, addrs: Vec<unbrowse_net::Multiaddr>, tok
 
 /// One MCP message to the node over the peer network: its signed answer, the agent told why when there is none, or
 /// nothing for a notification.
-/// What both relays ask the node for: one JSON answer a message, which the node signs whole and the relay checks. A
-/// progress token never turns it into an event stream, which no signature covers (UNB-221).
+/// What the relay asks the node for: one JSON answer a message, which the node signs whole and the relay checks. A
+/// progress token never turns it into an event stream, which this relay doesn't read (UNB-221). The peer relay names
+/// no accept, which the node answers in JSON too.
 const RELAY_ACCEPT: (&str, &str) = ("accept", "application/json");
 
 async fn mcp_peer_one(
@@ -264,7 +265,6 @@ async fn mcp_peer_one(
     let signature = signed_client::sign(token, "POST", &unbrowse_net::mcp_authority(&peer), "/mcp", &body);
     let mut headers: Vec<(String, String)> = signature.headers.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     headers.push(("content-type".into(), "application/json".into()));
-    headers.push((RELAY_ACCEPT.0.into(), RELAY_ACCEPT.1.into()));
     if let Some(s) = session.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         headers.push(("mcp-session-id".into(), s));
     }
@@ -1203,11 +1203,11 @@ mod tests {
                     let asked: Value = serde_json::from_slice(&body).unwrap();
                     let answer = json!({ "jsonrpc": "2.0", "id": asked["id"], "result": { "content": [{ "type": "text", "text": "done" }] } }).to_string();
                     let nonce = headers.get(signed::NONCE).unwrap();
-                    if accept == "application/json" {
-                        ("application/json", answer.clone(), Some(hex::encode(signed::reply_mac(token, 200, &signed::body_hash(answer.as_bytes()), nonce))))
-                    } else {
-                        ("text/event-stream", format!("data: {answer}\n\n"), Some(hex::encode(signed::reply_mac(token, 200, signed::STREAM, nonce))))
-                    }
+                    // JSON to a client asking for JSON alone, else a stream, as the node did for `*/*` before UNB-221.
+                    let json = accept == "application/json";
+                    let (kind, reply) = if json { ("application/json", answer.clone()) } else { ("text/event-stream", format!("data: {answer}\n\n")) };
+                    let hash = if json { signed::body_hash(answer.as_bytes()) } else { signed::STREAM.to_string() };
+                    (kind, reply, Some(hex::encode(signed::reply_mac(token, 200, &hash, nonce))))
                 };
                 let mac = mac.map(|m| format!("{}: {m}\r\n", signed::REPLY)).unwrap_or_default();
                 let mut conn = conn;
