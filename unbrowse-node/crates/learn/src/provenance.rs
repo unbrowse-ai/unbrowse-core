@@ -103,6 +103,17 @@ pub fn session_values(trace: &Trace) -> Vec<String> {
     out
 }
 
+/// Whether `v` is only a site's address: a host name (`www.shop.example`) or an origin (`https://www.shop.example`, a
+/// port or a closing `/` allowed), nothing after it. A value that carries more (a path, a query, a token) is not.
+fn an_address(v: &str) -> bool {
+    let host = v.strip_prefix("https://").or_else(|| v.strip_prefix("http://")).unwrap_or(v).trim_end_matches('/');
+    let host = host.rsplit_once(':').filter(|(_, port)| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|l| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !l.starts_with('-'))
+        && labels.last().is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
 /// A text as read, not as escaped: a page's address the way a beacon sends it back, read back to plain text.
 fn percent_decode(s: &str) -> String {
     percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()
@@ -172,9 +183,10 @@ fn session_values_read(trace: &Trace) -> Vec<String> {
         .collect();
     index_text(trace, &searched.iter().map(String::as_str).collect::<Vec<_>>());
     let mut out: Vec<String> = Vec::new();
+    // A site's address (an origin, a bare host name) names a place and signs no one in, wherever a request sends it.
     let mut put = |v: &str| {
         let v = v.trim();
-        if !v.is_empty() && !out.iter().any(|o| o == v) {
+        if !v.is_empty() && !an_address(v) && !out.iter().any(|o| o == v) {
             out.push(v.to_string());
         }
     };
@@ -1045,16 +1057,17 @@ mod tests {
     #[test]
     fn what_a_request_reporting_the_page_sends_back_is_not_the_session() {
         let title = "Find tickets for lamps at Shop.example";
-        let mut page = exchange("GET", "https://www.shop.example/search?q=lamps", &[], None, &format!(r#"<html><head><title>{title}</title><link rel="canonical" href="https://www.shop.example/search?q=lamps"><meta property="og:site" content="https://www.shop.example"></head><body data-token="hnd0ver77Kq2">x</body></html>"#));
+        let mut page = exchange("GET", "https://www.shop.example/search?q=lamps", &[], None, &format!(r#"<html><head><title>{title}</title><link rel="canonical" href="https://www.shop.example/search?q=lamps"><meta property="og:site" content="https://www.shop.example"><meta name="host" content="www.shop.example"></head><body data-token="hnd0ver77Kq2">x</body></html>"#));
         page.response_mime = "text/html".into();
         page.resource_type = Some("Document".into());
         let beacon = exchange("GET", &format!("https://metrics.example/hit?dl={}&dt={}", "https%3A%2F%2Fwww.shop.example%2Fsearch%3Fq%3Dlamps", title.replace(' ', "%20")), &[], None, "{}");
         let api = exchange("GET", "https://www.shop.example/api/cart", &[("x-token", "hnd0ver77Kq2"), ("Referer", "https://www.shop.example/search?q=lamps"), ("Origin", "https://www.shop.example")], None, "{}");
-        let trace = Trace { exchanges: vec![page, beacon, api], inputs: vec![crate::trace::Input::new("q", "lamps")] };
+        let consent = exchange("POST", "https://consent.example/check", &[], Some(r#"{"site":"https://www.shop.example","host":"www.shop.example"}"#), "{}");
+        let trace = Trace { exchanges: vec![page, beacon, api, consent], inputs: vec![crate::trace::Input::new("q", "lamps")] };
         assert!(trace.exchanges[0].is_main_document(), "the walked page");
         let held = session_values(&trace);
         assert!(held.iter().any(|h| h == "hnd0ver77Kq2"), "a handed-over token an API call sent back: {held:?}");
-        for said in ["https://www.shop.example/search?q=lamps", "https://www.shop.example", title] {
+        for said in ["https://www.shop.example/search?q=lamps", "https://www.shop.example", "www.shop.example", title] {
             assert!(!held.iter().any(|h| h == said), "{said} is the page's, not the session's: {held:?}");
         }
     }
