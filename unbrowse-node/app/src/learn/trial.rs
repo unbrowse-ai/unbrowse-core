@@ -1054,7 +1054,7 @@ mod tests {
         let (other_url, second) = page_with_search("held.example", "kettle");
         let site = site_of("held.example");
         let again = Second { word: "kettle".into(), url: other_url.clone(), view: view_of("two", &other_url, &site, &second, 0), address: Vec::new(), called: None };
-        let page = format!("http://127.0.0.1:1/s?q=lamp");
+        let page = "http://127.0.0.1:1/s?q=lamp".to_string();
         let hears = a_site(says_the_word);
         let route = search_route(hears, "/api/search", "q");
         let (stood, said) = with_another_word(&walks, route.clone(), &page, "search", "You", &[], None, false, false);
