@@ -643,7 +643,7 @@ mod tests {
         let after = Expr::Nothing { after: Some("x0".into()) };
         let city = step_of("x1", "https://shop.example/api/city", vec![hole("id", pick), hole("late", after)], None);
         let body = body_of(vec![list, city]);
-        let mut site = routed(|built| if built.url.path().ends_with("/cities") { r#"{"items":[{"name":"Oslo","id":"7"},{"name":"Lisbon","id":"9"}]}"#.to_string() } else { FOUND.to_string() });
+        let mut site = routed(|built| if built.url.path().rsplit('/').next() == Some("cities") { r#"{"items":[{"name":"Oslo","id":"7"},{"name":"Lisbon","id":"9"}]}"#.to_string() } else { FOUND.to_string() });
         let called = call(&body, &asked("Lisbon"), &HashMap::new(), 0, &mut site).expect("called");
         assert_eq!(called.heard.len(), 2);
         let sent = &site.asked[1];
