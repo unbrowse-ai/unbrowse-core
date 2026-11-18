@@ -216,6 +216,24 @@ fn reach_again(tried: &mut BTreeMap<String, std::time::Instant>, site: &str, now
     true
 }
 
+/// What follows a page sent to `host`'s sign-in (`sent` says how; None when it wasn't): the owner's browser session for
+/// the site is taken in by `take_in` ([`when_signed_out`] on a node), and once some was, the page is gone over again by
+/// `again`, whose answer is returned. None, and the page as it was, when it wasn't sent, the site was reached for within
+/// [`SIGNED_OUT_AGAIN`], or the owner's browser holds no session for it. `who` names the caller in the log.
+pub fn again_signed_in<T>(who: &str, sent: Option<&str>, host: &str, take_in: impl FnOnce(&str) -> Option<Result<Kept, String>>, again: impl FnOnce() -> T) -> Option<T> {
+    let why = sent?;
+    match take_in(host)? {
+        Ok(kept) => {
+            eprintln!("   [{who}] {why}; took in the owner's browser session for {} ({} cookies) and went over the page again", kept.host, kept.cookies);
+            Some(again())
+        }
+        Err(none) => {
+            eprintln!("   [{who}] {why}; the owner's browser holds no session for it: {none}");
+            None
+        }
+    }
+}
+
 /// Reading a Chromium-family browser's cookie store on macOS without the browser: the store is SQLite (read with the
 /// system's `sqlite3`, read-only, as the file stands), and each value is sealed `v10`: AES-128-CBC under a key
 /// PBKDF2-derived from the browser's "Safe Storage" keychain password. A store at schema 24 and up puts the SHA-256 of
@@ -842,6 +860,30 @@ mod tests {
         assert!(!reach_again(&mut tried, "x.com", at + Duration::from_secs(60)), "not again on the next page");
         assert!(reach_again(&mut tried, "github.com", at), "another site is its own");
         assert!(reach_again(&mut tried, "x.com", at + SIGNED_OUT_AGAIN), "and again once the wait is over");
+    }
+
+    /// A page sent to the site's sign-in takes in the owner's browser session and is gone over again, once: signed in
+    /// there, the owner isn't asked for what their browser holds. A browser holding no session, or a site reached for
+    /// a moment ago, leaves the page as it was, and a page that wasn't sent to a sign-in never opens the owner's browser.
+    #[test]
+    fn a_page_sent_to_a_sign_in_is_gone_over_again_with_the_owners_session() {
+        let kept = || Kept { host: "x.com".into(), cookies: 3, profiles: 1, profile_error: None };
+        let (mut asked, mut walked) = (Vec::new(), 0);
+        let again = again_signed_in("learn", Some("x.com sent the page to /login"), "x.com", |h| {
+            asked.push(h.to_string());
+            Some(Ok(kept()))
+        }, || {
+            walked += 1;
+            "signed in"
+        });
+        assert_eq!((again, walked), (Some("signed in"), 1), "walked again once, and that walk is the answer");
+        assert_eq!(asked, ["x.com"], "the session is reached for on the page's own host");
+        let none = again_signed_in("learn", Some("sent to /login"), "x.com", |_| Some(Err("no cookies for x.com".into())), || -> &str { unreachable!("no session, no second walk") });
+        assert_eq!(none, None);
+        let rested = again_signed_in("learn", Some("sent to /login"), "x.com", |_| None, || -> &str { unreachable!("reached for a moment ago") });
+        assert_eq!(rested, None);
+        let not_sent = again_signed_in("learn", None, "x.com", |_| -> Option<Result<Kept, String>> { unreachable!("a page not sent to a sign-in opens no browser of the owner's") }, || "x");
+        assert_eq!(not_sent, None);
     }
 
     /// A copy of the owner's whole cookie store left by a killed import goes at the next one.
