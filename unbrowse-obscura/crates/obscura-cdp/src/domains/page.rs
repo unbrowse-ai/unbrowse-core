@@ -936,6 +936,9 @@ pub fn emit_navigation_events(
             params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": cdp_request(net_event), "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
             session_id: es.clone(),
         });
+        if let Some(params) = cdp_extra_info(rid, net_event) {
+            ctx.pending_events.push(CdpEvent { method: "Network.requestWillBeSentExtraInfo".into(), params, session_id: es.clone() });
+        }
         }
         if !net_event.intercepted && fetch_pause_matches(ctx, &net_event.url) {
             ctx.pending_events.push(CdpEvent {
@@ -1021,6 +1024,9 @@ pub fn emit_navigation_events(
                 params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": cdp_request(net_event), "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
                 session_id: es.clone(),
             });
+            if let Some(params) = cdp_extra_info(rid, net_event) {
+                ctx.pending_events.push(CdpEvent { method: "Network.requestWillBeSentExtraInfo".into(), params, session_id: es.clone() });
+            }
         }
         if let Some(error_text) = &net_event.error_text {
             ctx.pending_events.push(network_loading_failed(net_event, rid, es.clone(), error_text));
@@ -1149,7 +1155,8 @@ fn fan_out_network_events(
         for index in event_start..event_end {
             let event = &ctx.pending_events[index];
             if matches!(event.method.as_str(),
-                "Network.requestWillBeSent" | "Network.responseReceived" | "Network.loadingFinished" | "Network.loadingFailed")
+                "Network.requestWillBeSent" | "Network.requestWillBeSentExtraInfo" | "Network.responseReceived"
+                    | "Network.loadingFinished" | "Network.loadingFailed")
             {
                 let copy = CdpEvent {
                     method: event.method.clone(),
@@ -1217,6 +1224,13 @@ pub(crate) fn emit_runtime_network_events(
                 }),
                 session_id: session_id.clone(),
             });
+            if let Some(params) = cdp_extra_info(request_id, &network_event) {
+                ctx.pending_events.push(CdpEvent {
+                    method: "Network.requestWillBeSentExtraInfo".into(),
+                    params,
+                    session_id: session_id.clone(),
+                });
+            }
         }
         if let Some(error_text) = &network_event.error_text {
             ctx.pending_events.push(network_loading_failed(network_event, request_id, session_id.clone(), error_text));
@@ -1284,7 +1298,14 @@ pub(crate) fn emit_navigation_failure(
 /// A request as CDP's `Network.Request` carries it: with the body it was sent with, as text (`postData`) and as
 /// bytes (`postDataEntries`), the way Chrome reports one.
 fn cdp_request(event: &obscura_browser::NetworkEvent) -> serde_json::Value {
-    let mut request = json!({"url": event.url, "method": event.method, "headers": event.headers});
+    // Cookie goes out in requestWillBeSentExtraInfo only, as Chrome reports it.
+    let headers: serde_json::Map<String, serde_json::Value> = event
+        .headers
+        .iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("cookie"))
+        .map(|(name, value)| (name.clone(), json!(value)))
+        .collect();
+    let mut request = json!({"url": event.url, "method": event.method, "headers": headers});
     if let Some(body) = event.post_data.as_deref().filter(|b| !b.is_empty()) {
         use base64::Engine as _;
         request["hasPostData"] = json!(true);
@@ -1292,6 +1313,19 @@ fn cdp_request(event: &obscura_browser::NetworkEvent) -> serde_json::Value {
         request["postDataEntries"] = json!([{"bytes": base64::engine::general_purpose::STANDARD.encode(body)}]);
     }
     request
+}
+
+/// `Network.requestWillBeSentExtraInfo` for a request the engine knows the sent headers of: every header on the
+/// wire, Cookie included. None for a request it recorded no headers for.
+fn cdp_extra_info(request_id: &str, event: &obscura_browser::NetworkEvent) -> Option<serde_json::Value> {
+    (!event.headers.is_empty()).then(|| {
+        json!({
+            "requestId": request_id,
+            "associatedCookies": [],
+            "headers": event.headers,
+            "connectTiming": {"requestTime": event.timestamp},
+        })
+    })
 }
 
 pub(crate) fn emit_aborted_navigation(
