@@ -23,6 +23,7 @@ mod erc8004;
 #[cfg(test)]
 mod formats;
 mod frames;
+mod gateway;
 mod hands;
 mod health;
 mod import;
@@ -1219,7 +1220,7 @@ fn chain_status(node: St) -> ChainStatus {
             // On a live network the chain can be up with no Settlement to use yet: that is why the money is down.
             settlement_missing = error.is_none() && d.is_none();
             error = error.or_else(|| node.chain.deployed().err());
-            (net.name.to_string(), chain::url().to_string())
+            (net.name.to_string(), crate::gateway::shown(chain::url().as_str()))
         }
         None => (chain::DEVNET.to_string(), "Local devnet (Anvil)".into()),
     };
@@ -3706,9 +3707,56 @@ fn backoff(wait: &mut std::time::Duration) -> std::time::Duration {
     now
 }
 
+/// How long the chain's start waits for the node's key to open before it reads the network's public RPC instead.
+const GATEWAY_KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Signs and holds the running node's pass for Unbrowse's RPC gateway on the network it runs on (`gateway`), before its
+/// chain starts, and again every `gateway::RENEW`: the chain reads through the gateway while it takes the node, and the
+/// network's public RPC otherwise. Nothing on the devnet, and nothing while `UNBROWSE_RPC` names an RPC by hand.
+async fn hold_gateway_pass(n: &Arc<Node>) {
+    let Ok(chain::Mode::Live(l)) = chain::chosen() else { return };
+    if std::env::var("UNBROWSE_RPC").is_ok_and(|v| !v.trim().is_empty()) || crate::gateway::base().is_none() {
+        return;
+    }
+    // The key opens beside the chain's start (the identity is read in parallel): wait for it a little, so a node whose
+    // key opens a moment later still reads through the gateway, and say so when it never opens.
+    let waited = std::time::Instant::now();
+    let keys = loop {
+        match n.key() {
+            Ok(k) => break k,
+            Err(e) if waited.elapsed() >= GATEWAY_KEY_WAIT => {
+                eprintln!("rpc: no pass for Unbrowse's RPC, the node's key isn't open ({e}): the node reads the network's public RPC until it starts again");
+                return;
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+        }
+    };
+    if let Err(e) = crate::gateway::hold(keys, l.net.name) {
+        eprintln!("rpc: no pass for Unbrowse's RPC ({e}): the node reads the network's public RPC");
+        return;
+    }
+    let node = n.clone();
+    let network = l.net.name;
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(crate::gateway::RENEW).await;
+            if crate::gateway::refused().is_some() {
+                return;
+            }
+            let renewed = node.key().and_then(|k| crate::gateway::hold(k, network));
+            match (renewed, crate::gateway::url_for(network)) {
+                (Ok(()), Some(url)) => chain::use_rpc(&url),
+                (Err(e), _) => eprintln!("rpc: couldn't renew the pass for Unbrowse's RPC: {e}"),
+                _ => {}
+            }
+        }
+    });
+}
+
 /// Starts the chain, trying again until it starts: an RPC that doesn't answer yet, or a devnet that can't start yet,
 /// is said in the chain's status meanwhile.
 async fn start_chain(n: &Arc<Node>) {
+    hold_gateway_pass(n).await;
     let mut wait = BOOT_RETRY;
     loop {
         match n.chain.start().await {
@@ -3716,7 +3764,7 @@ async fn start_chain(n: &Arc<Node>) {
                 *n.chain_error.locked() = None;
                 if let Some(net) = n.chain.network() {
                     let settlement = d.map(|d| format!("Settlement {:#x}", d.settlement)).or_else(|| n.chain.deployed().err()).unwrap_or_default();
-                    eprintln!("chain: {} at {}; {settlement}", net.name, chain::url());
+                    eprintln!("chain: {} at {}; {settlement}", net.name, crate::gateway::shown(chain::url().as_str()));
                 }
                 n.events.emit("chain", ());
                 return;

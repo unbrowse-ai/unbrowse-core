@@ -569,9 +569,10 @@ pub fn halted() -> Option<String> {
 
 /// The URL of the second RPC the owner named to check the first against (`check_rpc`), if any. A value that isn't an
 /// http(s) URL, or names the node's own RPC, is an error, never taken as no second RPC: a second check the owner
-/// asked for is never quietly dropped.
+/// asked for is never quietly dropped. With none named, a node reading through Unbrowse's gateway checks against the
+/// network's public RPC (`gateways_second`).
 pub fn second_url() -> Result<Option<reqwest::Url>, String> {
-    let Some(named) = crate::store::load_settings().check_rpc.filter(|v| !v.trim().is_empty()) else { return Ok(None) };
+    let Some(named) = crate::store::load_settings().check_rpc.filter(|v| !v.trim().is_empty()) else { return Ok(gateways_second()) };
     let url: reqwest::Url = named.trim().parse().map_err(|e| format!("the second RPC named in check_rpc, {named:?}, isn't a URL ({e}): no write goes out until it is one"))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("the second RPC named in check_rpc, {named:?}, isn't http or https: no write goes out until it is"));
@@ -581,6 +582,13 @@ pub fn second_url() -> Result<Option<reqwest::Url>, String> {
         return Err(format!("the second RPC named in check_rpc, {named:?}, is the node's own RPC: name another endpoint, or no write goes out"));
     }
     Ok(Some(url))
+}
+
+/// The second RPC a node reading through Unbrowse's gateway has when its owner names none: the network's public RPC,
+/// run by the network's operator, not the gateway's (`gateway`). Any other node has none until its owner names one.
+fn gateways_second() -> Option<reqwest::Url> {
+    let live = crate::chain::live()?;
+    crate::gateway::is_gateway(live.rpc.as_str()).then(|| live.net.rpc.parse().ok()).flatten()
 }
 
 /// The second RPC the owner named, as a provider (`second_url`).
