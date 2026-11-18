@@ -610,4 +610,47 @@ pub(crate) mod tests {
         assert_eq!(events(&home, &dropped.id)[1]["outcome"], "stopped");
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    /// Work that hurries its caller (`Ask::hurry`) is answered still working at once, from where it said so, whatever
+    /// the wait its caller gave; the work goes on.
+    #[test]
+    fn work_that_hurries_its_caller_is_answered_still_working_from_where_it_said_so() {
+        let home = crate::store::scratch_home("asks-hurry");
+        crate::store::use_home(&home);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let t = std::time::Instant::now();
+        let r = rt
+            .block_on(answer_within("agent-hurry", "key-hurry".into(), std::time::Duration::from_secs(30), || async {
+                current().expect("the work is its ask's").hurry("ask.profile");
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                Ok(json!({ "how": "called" }))
+            }))
+            .unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+        assert_eq!((r["how"].as_str(), r["outcome"].as_str(), r["outcome_from"].as_str()), (Some("working"), Some("still_working"), Some("ask.profile")), "{r}");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An answer kept elsewhere and had without running anything (`Starter::finish`) is the answer of every ask that
+    /// joined it and of the one that collects it, and only for the agent that asked; and work started outside any ask is
+    /// a thread like any other.
+    #[test]
+    fn an_answer_kept_elsewhere_is_the_answer_of_every_ask_that_joined_it() {
+        let home = crate::store::scratch_home("asks-finish");
+        crate::store::use_home(&home);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let kept = enlist("agent-kept", "key-kept".into(), || Ask::begin("unbrowse_do"));
+        let (id, joined) = (kept.ask.id.clone(), enlist("agent-kept", "key-kept".into(), || Ask::begin("unbrowse_do")));
+        assert_eq!(joined.ask.id, id, "the work is joined");
+        kept.starter.expect("this caller made the work").finish(Ok(json!({ "how": "called", "result": { "ok": true } })));
+        let answer = rt.block_on(waited(joined.ask.clone(), joined.done.clone(), std::time::Duration::from_secs(5))).unwrap();
+        assert_eq!((answer["how"].as_str(), answer["ask"].as_str()), (Some("called"), Some(id.as_str())), "{answer}");
+        let collected = rt.block_on(collect("agent-kept", &id, std::time::Duration::from_secs(5))).unwrap();
+        assert_eq!(collected["result"], answer["result"]);
+        assert_eq!(rt.block_on(collect("another-agent", &id, std::time::Duration::from_millis(10))).unwrap_err().status, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(spawn_behind("no_ask", || 41 + 1).join().unwrap(), 42);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
