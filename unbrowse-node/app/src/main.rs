@@ -61,6 +61,7 @@ mod share;
 mod session_held;
 mod socket;
 mod challenge;
+mod clearance;
 mod outcome;
 mod store;
 mod telemetry;
