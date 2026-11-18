@@ -28,6 +28,7 @@ mod budget;
 mod dial;
 pub mod changes;
 pub mod mcp;
+pub mod link;
 pub mod node;
 pub mod position;
 pub mod providers;
@@ -38,6 +39,7 @@ pub mod wire;
 
 pub use admission::{admit, Claim, Identity, Refusal, Registry, Rules};
 pub use changes::{Change, ChangeKind, Heard};
+pub use link::{gateway_addr, Link, LinkState};
 pub use body::{body_key, Bodies, FetchError, NoBodies, BODY_PROTOCOL, MAX_BODY_BYTES, MAX_BODY_PROVIDERS, MAX_CONTENT_ID_BYTES, MAX_PAYMENT_BYTES};
 pub use libp2p::identity::Keypair;
 pub use libp2p::multiaddr::Protocol;

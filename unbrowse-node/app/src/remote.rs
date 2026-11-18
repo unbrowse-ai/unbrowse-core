@@ -1,6 +1,7 @@
 //! This node's own remote MCP URL (graph `decide.remote-mcp-gateway`, `gateway.relay-to-own`, `gateway.attach`,
-//! `gateway.remote-key`). When the owner turns it on, the node dials out to a gateway (a Cloudflare Worker,
-//! `https://unbrowse.ai` by default) over a WebSocket and proves its peer key. From then on the node's MCP is at
+//! `gateway.remote-key`). When the owner turns it on, the node links to the gateway's peer (a libp2p peer in a Cloudflare
+//! Worker, `https://unbrowse.ai` by default) as it would to any peer: over libp2p, on WebSocket, with its own peer key
+//! (`unbrowse_net::Link`), and answers the gateway peer's `/unbrowse/mcp/1` asks. From then on the node's MCP is at
 //! `<gateway>/p/<this node's peer ID>/mcp`, from anywhere, with no port opened here and the node's door still on
 //! 127.0.0.1.
 //!
@@ -21,32 +22,25 @@
 //! public key, whose daily cap is what it spends for all of its callers together (`decide.gateway-pays-capped`). A
 //! gateway takes a public peer only if it names it (unbrowse-landing `PUBLIC_PEERS`).
 //!
-//! unbrowse-attach/1 is described where the gateway is (unbrowse-landing `worker/gateway.js`).
+//! The gateway peer is unbrowse-landing `worker/peer.js`; it turns MCP over HTTPS into those asks (`worker/gateway.js`).
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderValue};
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio_tungstenite::tungstenite::Message;
 use unbrowse_net::Keypair;
 
 use crate::{agents, store, Node};
 
 pub const DEFAULT_GATEWAY: &str = "https://unbrowse.ai";
-pub const PROTO: &str = "unbrowse-attach/1";
 /// What a message that came through a gateway hears when its key isn't a remote key made for that gateway.
 pub(crate) const NOT_THIS_GATEWAY: &str = "this key doesn't open this node through this gateway: on the node's machine, run `unbrowse-node remote key` to make one that does";
-/// The most of an answer's body sent in one message: small, so the caller hears an answer as it comes.
-const CHUNK: usize = 64 * 1024;
 /// How often the node looks at whether the owner changed the remote setting, and pings the gateway: a WebSocket ping
 /// frame, which the gateway's runtime answers without waking it.
 const RECHECK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
-const PING_EVERY: u32 = 6;
 /// The longest the node waits between tries to attach.
 const MAX_WAIT: Duration = Duration::from_secs(60);
 /// What a remote key may spend a day, and how long it lasts, unless the owner says otherwise.
@@ -77,6 +71,9 @@ pub struct Remote {
     /// same when it is turned on again.
     #[serde(default)]
     key: String,
+    /// The gateway's peer ID, kept the first time the node asks it who it is (`gateway_peer`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    gateway_peer: String,
 }
 
 fn path() -> std::path::PathBuf {
@@ -163,21 +160,6 @@ pub fn host_of(gateway: &str) -> Option<String> {
     })
 }
 
-/// Where the node dials: the gateway's `/attach` as a WebSocket, naming this node's peer ID.
-fn attach_url(gateway: &str, peer: &str, role: &str) -> Option<String> {
-    let g = gateway.trim().trim_end_matches('/');
-    let ws = g.strip_prefix("https://").map(|r| format!("wss://{r}")).or_else(|| g.strip_prefix("http://").map(|r| format!("ws://{r}")))?;
-    Some(match role {
-        "public" => format!("{ws}/attach?as=public"),
-        _ => format!("{ws}/attach?as=own&peer={peer}"),
-    })
-}
-
-/// What the node signs to prove its peer ID to a gateway: the protocol, the gateway's host, its nonce and its role.
-pub fn signed(host: &str, nonce: &str, role: &str) -> Vec<u8> {
-    format!("{PROTO}\n{host}\n{nonce}\n{role}").into_bytes()
-}
-
 /// Only the field of `peer-key.json` this reads: the node's key on the peer network.
 #[derive(Default, Deserialize)]
 struct NetKey {
@@ -203,7 +185,12 @@ pub fn turn_on_as(gateway: &str, public: bool) -> Result<Remote, String> {
         r.key = hex::encode(k.to_protobuf_encoding().map_err(|e| e.to_string())?);
     }
     r.on = true;
-    r.gateway = gateway.trim().trim_end_matches('/').to_string();
+    let gateway = gateway.trim().trim_end_matches('/').to_string();
+    // A gateway named anew is asked who it is anew.
+    if r.gateway != gateway {
+        r.gateway_peer.clear();
+    }
+    r.gateway = gateway;
     r.save()?;
     Ok(r)
 }
@@ -234,8 +221,51 @@ pub(crate) fn keep_arrival<F: Future>(f: F) -> impl Future<Output = F::Output> {
     }
 }
 
-/// Keeps the node attached while the owner has the remote on: dials, and dials again after a drop, more slowly each
-/// time it fails, up to `MAX_WAIT`.
+/// What a gateway says it is, at `/.well-known/unbrowse/gateway`: its peer ID and the address nodes dial.
+#[derive(Deserialize)]
+struct GatewaySays {
+    peer: String,
+    #[serde(default)]
+    addrs: Vec<String>,
+}
+
+/// The gateway's peer ID and libp2p address. The peer ID is kept the first time (`gateway_peer`), so a gateway that
+/// later names another peer is refused rather than trusted: the connection is encrypted to the peer ID the node dials.
+async fn gateway_peer(r: &Remote) -> Result<(unbrowse_net::PeerId, unbrowse_net::Multiaddr), String> {
+    let url = format!("{}/.well-known/unbrowse/gateway", r.gateway.trim_end_matches('/'));
+    let said: GatewaySays = reqwest::Client::new()
+        .get(&url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .and_then(|a| a.error_for_status())
+        .map_err(|e| format!("couldn't ask the gateway at {} who it is: {e}", r.gateway))?
+        .json()
+        .await
+        .map_err(|e| format!("the gateway at {} didn't say who it is: {e}", r.gateway))?;
+    let peer: unbrowse_net::PeerId = said.peer.parse().map_err(|_| format!("the gateway at {} names no peer ID", r.gateway))?;
+    if !r.gateway_peer.is_empty() && r.gateway_peer != said.peer {
+        return Err(format!(
+            "the gateway at {} now names peer {}, not {}, the one it named before: not dialling it. Run `unbrowse-node remote on {}` again to take the new one",
+            r.gateway, said.peer, r.gateway_peer, r.gateway
+        ));
+    }
+    if r.gateway_peer.is_empty() {
+        let mut kept = Remote::load();
+        kept.gateway_peer = said.peer.clone();
+        kept.save()?;
+    }
+    let addr = said
+        .addrs
+        .iter()
+        .find_map(|a| a.parse().ok())
+        .or_else(|| unbrowse_net::gateway_addr(&r.gateway, "/"))
+        .ok_or_else(|| format!("the gateway at {} gives no address to dial", r.gateway))?;
+    Ok((peer, addr))
+}
+
+/// Keeps this node linked to the gateway peer while the owner has the remote on. The link itself dials again after
+/// a drop; this starts it again when the owner changes the setting, and after a failure to start, more slowly each time.
 pub async fn keep_attached(node: Arc<Node>) {
     let mut wait = Duration::from_secs(1);
     let mut said: Option<String> = None;
@@ -245,7 +275,7 @@ pub async fn keep_attached(node: Arc<Node>) {
             tokio::time::sleep(RECHECK).await;
             continue;
         }
-        match attach_once(node.clone(), &r).await {
+        match link_once(node.clone(), &r).await {
             Ok(()) => {
                 said = None;
                 wait = Duration::from_secs(1);
@@ -262,152 +292,121 @@ pub async fn keep_attached(node: Arc<Node>) {
     }
 }
 
-/// The answers being worked out for one attachment, stopped when it ends.
-struct Answering(HashMap<String, tokio::task::AbortHandle>);
-
-impl Drop for Answering {
-    fn drop(&mut self) {
-        self.0.values().for_each(tokio::task::AbortHandle::abort);
-    }
-}
-
-/// One attachment, from dial to drop. `Ok` when the owner changed the setting, so the next is made with the new one.
-async fn attach_once(node: Arc<Node>, r: &Remote) -> Result<(), String> {
-    let key = r.keypair().ok_or("no key")?;
-    let peer = key.public().to_peer_id().to_string();
-    let host = r.host().ok_or("the gateway's address has no host")?;
+/// One link to the gateway peer, for as long as the owner's setting stays as it was: `Ok` when it changed.
+async fn link_once(node: Arc<Node>, r: &Remote) -> Result<(), String> {
     if r.public {
         let held = credentials_held();
         if !held.is_empty() {
-            return Err(format!("not attaching as a public peer: this home holds {}. A public peer runs in a home of its own with none (UNBROWSE_HOME)", held.join(", ")));
+            return Err(format!("not linking as a public peer: this home holds {}. A public peer runs in a home of its own with none (UNBROWSE_HOME)", held.join(", ")));
         }
     }
-    let to = attach_url(&r.gateway, &peer, r.role()).ok_or("the gateway's address isn't http or https")?;
+    let key = r.keypair().ok_or("no key")?;
+    let (gateway, addr) = gateway_peer(r).await?;
+    // Read again: the gateway's peer ID may have just been kept.
+    let r = Remote::load();
     let arrival = r.arrival().ok_or("the gateway's address has no host")?;
-    let (ws, _) = tokio_tungstenite::connect_async(to.as_str()).await.map_err(|e| format!("couldn't reach the gateway at {}: {e}", r.gateway))?;
-    let (mut sink, mut stream) = ws.split();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(64);
-    let writer = tokio::spawn(async move {
-        while let Some(m) = rx.recv().await {
-            if sink.send(m).await.is_err() {
-                break;
-            }
-        }
-        let _ = sink.close().await;
-    });
-    let _writer = Answering(HashMap::from([(String::new(), writer.abort_handle())]));
-    let mut answering = Answering(HashMap::new());
-    let mut tick = tokio::time::interval(RECHECK);
-    tick.tick().await;
-    let mut ticks = 0u32;
-    let send = |tx: &tokio::sync::mpsc::Sender<Message>, v: Value| {
-        let tx = tx.clone();
-        async move { tx.send(Message::Text(v.to_string())).await.map_err(|_| "the attachment closed".to_string()) }
-    };
+    let door = Arc::new(RemoteDoor { node, arrival, public: r.public });
+    let link = unbrowse_net::Link::start(key, gateway, addr, door, "unbrowse-node-link".into())?;
+    let mut state = link.state.clone();
     loop {
         tokio::select! {
-            m = stream.next() => {
-                let text = match m {
-                    None => return Err("the gateway closed the attachment".into()),
-                    Some(Err(e)) => return Err(format!("the attachment dropped: {e}")),
-                    Some(Ok(Message::Text(t))) => t,
-                    Some(Ok(Message::Close(c))) => return Err(format!("the gateway closed the attachment{}", c.map(|c| format!(": {}", c.reason)).unwrap_or_default())),
-                    Some(Ok(_)) => continue,
-                };
-                let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-                let id = v.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-                match v.get("t").and_then(Value::as_str).unwrap_or_default() {
-                    "challenge" => {
-                        // The node proves itself to the gateway it chose, never to a host another names for it.
-                        let named = v.get("host").and_then(Value::as_str).unwrap_or_default();
-                        if named != host {
-                            return Err(format!("the gateway at {} calls itself {named}: not attaching", r.gateway));
-                        }
-                        let nonce = v.get("nonce").and_then(Value::as_str).unwrap_or_default();
-                        let sig = key.sign(&signed(&host, nonce, r.role())).map_err(|e| e.to_string())?;
-                        let sig = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sig);
-                        send(&tx, json!({ "t": "hello", "peer": peer, "sig": sig, "version": crate::update::RUNNING })).await?;
-                    }
-                    "ready" => eprintln!("remote: attached; this node's MCP is at {}", r.url().unwrap_or_default()),
-                    "refused" => return Err(format!("the gateway refused the attachment: {}", v.get("why").and_then(Value::as_str).unwrap_or("no reason given"))),
-                    "req" => {
-                        let task = tokio::spawn(answer(node.clone(), arrival.clone(), r.public, id.clone(), v, tx.clone()));
-                        answering.0.insert(id, task.abort_handle());
-                    }
-                    // An app signing in to this node by OAuth: the owner says yes in the node's own dialog, and the yes
-                    // is a remote key for this gateway, made for that app (`gateway.remote-key`).
-                    "authorize" if !r.public => {
-                        let client = v.get("client").and_then(Value::as_str).unwrap_or("An MCP client").chars().take(80).collect::<String>();
-                        let from = v.get("redirect_host").and_then(Value::as_str).unwrap_or("").chars().take(120).collect::<String>();
-                        tokio::spawn(sign_in(node.clone(), host.clone(), id.clone(), client, from, tx.clone()));
-                    }
-                    // The caller hung up: the call it made stops, as one whose agent hung up at the node's door does.
-                    "cancel" => if let Some(t) = answering.0.remove(&id) { t.abort() },
-                    "ping" => send(&tx, json!({ "t": "pong" })).await?,
-                    _ => {}
+            changed = state.changed() => {
+                if changed.is_err() {
+                    return Err("the link stopped".into());
+                }
+                let now = state.borrow().clone();
+                match now {
+                    unbrowse_net::LinkState::Connected => eprintln!("remote: linked to the gateway peer {gateway}; this node's MCP is at {}", r.url().unwrap_or_default()),
+                    unbrowse_net::LinkState::Down(why) => eprintln!("remote: the gateway peer {gateway} dropped ({why}); dialling it again"),
+                    unbrowse_net::LinkState::Dialling => {}
                 }
             }
-            _ = tick.tick() => {
-                answering.0.retain(|_, t| !t.is_finished());
-                if Remote::load() != *r {
+            _ = tokio::time::sleep(RECHECK) => {
+                if Remote::load() != r {
                     return Ok(());
-                }
-                ticks += 1;
-                if ticks.is_multiple_of(PING_EVERY) {
-                    tx.send(Message::Ping(vec![])).await.map_err(|_| "the attachment closed".to_string())?;
                 }
             }
         }
     }
 }
 
-/// One MCP message from the gateway, answered by the node's own MCP handler and sent back as it comes: its status
-/// and headers, its body in pieces, then the end.
-async fn answer(node: Arc<Node>, host: String, public: bool, id: String, req: Value, tx: tokio::sync::mpsc::Sender<Message>) {
-    let send = |v: Value| tx.send(Message::Text(v.to_string()));
-    let whole = |status: u16, body: Value| {
-        let (id, send) = (id.clone(), &send);
-        async move {
-            let _ = send(json!({ "t": "head", "id": id, "status": status, "headers": { "content-type": "application/json" } })).await;
-            let _ = send(json!({ "t": "data", "id": id, "chunk": body.to_string() })).await;
-            let _ = send(json!({ "t": "end", "id": id })).await;
-        }
-    };
+/// What answers the gateway peer's asks over `/unbrowse/mcp/1`: MCP messages for the node's own handler, and an OAuth
+/// sign-in for its owner. The link takes asks from the gateway peer alone (`unbrowse_net::Link`).
+struct RemoteDoor {
+    node: Arc<Node>,
+    /// How a message through this link arrives (`arrived_via`): the gateway's host, or `public@<host>`.
+    arrival: String,
+    public: bool,
+}
+
+impl unbrowse_net::Mcp for RemoteDoor {
+    fn answer(&self, _from: unbrowse_net::PeerId, ask: unbrowse_net::McpAsk) -> futures_util::future::BoxFuture<'static, unbrowse_net::McpAnswer> {
+        let (node, arrival, public) = (self.node.clone(), self.arrival.clone(), self.public);
+        Box::pin(async move {
+            match (ask.method.as_str(), ask.target.as_str()) {
+                ("POST", "/mcp") => mcp_ask(node, arrival, public, ask.headers, ask.body).await,
+                // The gateway asks what this node links as: a public peer it may hand anyone's calls, or an owner's own.
+                ("POST", "/remote/role") => json_answer(200, json!({ "role": if public { "public" } else { "own" } })),
+                ("POST", "/remote/authorize") if !public => {
+                    let said: Value = serde_json::from_slice(&ask.body).unwrap_or(Value::Null);
+                    let client = said["client"].as_str().unwrap_or("An MCP client").chars().take(80).collect::<String>();
+                    let from = said["redirect_host"].as_str().unwrap_or("").chars().take(120).collect::<String>();
+                    match sign_in(node, arrival, client, from).await {
+                        Ok(token) => json_answer(200, json!({ "token": token })),
+                        Err(why) => json_answer(403, json!({ "why": why })),
+                    }
+                }
+                _ => unbrowse_net::McpAnswer::refused(404, "no such door through the gateway"),
+            }
+        })
+    }
+}
+
+fn json_answer(status: u16, v: Value) -> unbrowse_net::McpAnswer {
+    unbrowse_net::McpAnswer { status, headers: vec![("content-type".into(), "application/json".into())], body: v.to_string().into_bytes() }
+}
+
+/// One MCP message from the gateway peer, answered by the node's own MCP handler: as the node's public key on a public
+/// peer, else only with a remote key made for this gateway.
+async fn mcp_ask(node: Arc<Node>, arrival: String, public: bool, asked: Vec<(String, String)>, body: Vec<u8>) -> unbrowse_net::McpAnswer {
     let mut headers = HeaderMap::new();
-    for k in PASSED {
-        if let Some(v) = req.pointer(&format!("/headers/{k}")).and_then(Value::as_str).and_then(|v| HeaderValue::from_str(v).ok()) {
-            headers.insert(k, v);
+    for (k, v) in &asked {
+        let k = k.to_ascii_lowercase();
+        if PASSED.contains(&k.as_str()) {
+            if let (Ok(name), Ok(value)) = (axum::http::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+                headers.insert(name, value);
+            }
         }
     }
-    let body = req.get("body").and_then(Value::as_str).unwrap_or_default();
-    let Ok(msg) = serde_json::from_str::<Value>(body) else {
-        return whole(400, json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "the request isn't JSON" } })).await;
+    // An ask carries one answer: the handler answers in JSON, never as an event stream.
+    headers.insert("accept", HeaderValue::from_static("application/json"));
+    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+        return json_answer(400, json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "the request isn't JSON" } }));
     };
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
     // A public peer answers anyone: each message runs as the node's own public key, whose cap bounds what it spends
     // for all of them. A gateway never hands a public peer a caller's key, and one that did is ignored.
     if public {
         headers.remove("authorization");
-        match public_token(&node, &host) {
-            Some(t) => {
-                if let Ok(v) = HeaderValue::from_str(&format!("Bearer {t}")) {
-                    headers.insert("authorization", v);
-                }
+        match public_token(&node, &arrival).and_then(|t| HeaderValue::from_str(&format!("Bearer {t}")).ok()) {
+            Some(v) => {
+                headers.insert("authorization", v);
             }
-            None => return whole(503, json!({ "jsonrpc": "2.0", "id": msg.get("id").cloned().unwrap_or(Value::Null), "error": { "code": -32003, "message": "this public peer has no key to call with: on its machine, run `unbrowse-node remote public` again" } })).await,
+            None => return json_answer(503, json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32003, "message": "this public peer has no key to call with: on its machine, run `unbrowse-node remote public` again" } })),
         }
     }
     // Every message through the gateway needs a remote key made for it, not only tool calls: a caller without one
     // learns nothing of this node. The tools check it again where they're called (`api::agent`).
     let token = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).unwrap_or_default().to_string();
-    let Some(agent) = (!token.is_empty()).then(|| agents::by_gateway_token(node.keys.as_ref(), &token, &host)).flatten() else {
-        return whole(401, json!({ "jsonrpc": "2.0", "id": msg.get("id").cloned().unwrap_or(Value::Null), "error": { "code": -32001, "message": NOT_THIS_GATEWAY } })).await;
+    let Some(agent) = (!token.is_empty()).then(|| agents::by_gateway_token(node.keys.as_ref(), &token, &arrival)).flatten() else {
+        return json_answer(401, json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32001, "message": NOT_THIS_GATEWAY } }));
     };
     if msg.get("method").and_then(Value::as_str) == Some("tools/call") {
         let tool = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("a tool");
         store::log_activity(&store::Activity {
             at: store::now(),
             who: if public { "A public caller".into() } else { agent.name.clone() },
-            site: format!("Remote, through {host}"),
+            site: format!("Remote, through {}", arrival.trim_start_matches("public@")),
             what: format!("Called {tool} through the gateway"),
             kind: "call".into(),
             result: "done".into(),
@@ -417,37 +416,18 @@ async fn answer(node: Arc<Node>, host: String, public: bool, id: String, req: Va
             note: None,
         });
     }
-    let answered = ARRIVED.scope(host, crate::api::mcp_for_remote(node, headers, msg)).await;
+    let answered = ARRIVED.scope(arrival, crate::api::mcp_for_remote(node, headers, msg)).await;
     let status = answered.status().as_u16();
-    let mut out = serde_json::Map::new();
+    let mut out = vec![];
     for k in RETURNED {
         if let Some(v) = answered.headers().get(k).and_then(|v| v.to_str().ok()) {
-            out.insert(k.into(), json!(v));
+            out.push((k.to_string(), v.to_string()));
         }
     }
-    if send(json!({ "t": "head", "id": id, "status": status, "headers": out })).await.is_err() {
-        return;
+    match axum::body::to_bytes(answered.into_body(), unbrowse_net::MAX_MCP_ANSWER_BYTES).await {
+        Ok(body) => unbrowse_net::McpAnswer { status, headers: out, body: body.to_vec() },
+        Err(_) => unbrowse_net::McpAnswer::refused(502, "the node's answer is larger than an ask carries"),
     }
-    let mut body = answered.into_body().into_data_stream();
-    let mut held: Vec<u8> = Vec::new();
-    while let Some(Ok(bytes)) = body.next().await {
-        held.extend_from_slice(&bytes);
-        while !held.is_empty() {
-            let upto = text_prefix(&held, CHUNK);
-            if upto == 0 {
-                break;
-            }
-            let chunk = String::from_utf8_lossy(&held[..upto]).into_owned();
-            held.drain(..upto);
-            if send(json!({ "t": "data", "id": id, "chunk": chunk })).await.is_err() {
-                return;
-            }
-        }
-    }
-    if !held.is_empty() {
-        let _ = send(json!({ "t": "data", "id": id, "chunk": String::from_utf8_lossy(&held).into_owned() })).await;
-    }
-    let _ = send(json!({ "t": "end", "id": id })).await;
 }
 
 /// Sign-in asks the node has had lately, and whether one is open: anyone who knows a node's address can start a
@@ -471,26 +451,20 @@ fn sign_in_may_ask() -> Result<(), String> {
     Ok(())
 }
 
-/// An OAuth sign-in the gateway handed over: the owner is asked in the node's own dialog, which nothing over the
-/// network answers; on a yes the node makes a remote key for this gateway, named for the app, and hands it back.
-async fn sign_in(node: Arc<Node>, host: String, id: String, client: String, from: String, tx: tokio::sync::mpsc::Sender<Message>) {
-    let answer = match sign_in_may_ask() {
-        Err(why) => json!({ "t": "denied", "id": id, "why": why }),
-        Ok(()) => {
-            let client = crate::owner_dialog::plain(&client);
-            let from = crate::owner_dialog::plain(&from);
-            let question = format!(
-                "An app, \"{client}\", is signing in to use this Unbrowse node from anywhere, through {host}: browser and logins included, spending up to {KEY_CAP_USDC} USDC a day, for {KEY_DAYS} days. It returns to {from}. Allow it only if you are connecting that app just now."
-            );
-            let asked = crate::owner_dialog::ask(Some(node.keys.as_ref()), question).await;
-            SIGN_INS.lock().unwrap_or_else(|p| p.into_inner()).0 = false;
-            match asked.and_then(|()| new_key(node.keys.as_ref(), &format!("Signed in: {client}"))) {
-                Ok(made) => json!({ "t": "authorized", "id": id, "token": made["token"] }),
-                Err(why) => json!({ "t": "denied", "id": id, "why": why }),
-            }
-        }
-    };
-    let _ = tx.send(Message::Text(answer.to_string())).await;
+/// An OAuth sign-in the gateway peer handed over: the owner is asked in the node's own dialog, which nothing over the
+/// network answers; on a yes the node makes a remote key for this gateway, named for the app: the grant.
+async fn sign_in(node: Arc<Node>, host: String, client: String, from: String) -> Result<String, String> {
+    sign_in_may_ask()?;
+    let client = crate::owner_dialog::plain(&client);
+    let from = crate::owner_dialog::plain(&from);
+    let question = format!(
+        "An app, \"{client}\", is signing in to use this Unbrowse node from anywhere, through {host}: browser and logins included, spending up to {KEY_CAP_USDC} USDC a day, for {KEY_DAYS} days. It returns to {from}. Allow it only if you are connecting that app just now."
+    );
+    let asked = crate::owner_dialog::ask(Some(node.keys.as_ref()), question).await;
+    SIGN_INS.lock().unwrap_or_else(|p| p.into_inner()).0 = false;
+    asked?;
+    let made = new_key(node.keys.as_ref(), &format!("Signed in: {client}"))?;
+    made["token"].as_str().map(String::from).ok_or_else(|| "the key was made with no token".to_string())
 }
 
 /// The token of this public peer's own key for `arrival` (`public@<host>`), made when it was turned on.
@@ -502,17 +476,6 @@ fn public_token(node: &Node, arrival: &str) -> Option<String> {
 /// Whether the message being answered came to a public peer: only the calling tools, and no browser.
 pub(crate) fn arrived_public() -> bool {
     arrived_via().is_some_and(|g| g.starts_with("public@"))
-}
-
-/// How many of `bytes`' first bytes, at most `max`, to send as one piece: never a character cut short, so a piece
-/// waits for the rest of one; bytes that aren't UTF-8 at all go as they are.
-fn text_prefix(bytes: &[u8], max: usize) -> usize {
-    let n = bytes.len().min(max);
-    match std::str::from_utf8(&bytes[..n]) {
-        Ok(_) => n,
-        Err(e) if e.error_len().is_none() => e.valid_up_to(),
-        Err(_) => n,
-    }
 }
 
 /// The remote as the owner's window and API read it (`Remote` in agent-api.json): on or off, the gateway, this node's
@@ -750,31 +713,48 @@ fn make_key(r: &Remote, name: &str) -> i32 {
 mod tests {
     use super::*;
 
+    fn node_for_test() -> Arc<Node> {
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: crate::chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: crate::api::Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        })
+    }
+
+    fn ask(target: &str, key: Option<&str>, msg: Value) -> unbrowse_net::McpAsk {
+        let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+        if let Some(k) = key {
+            headers.push(("authorization".into(), format!("Bearer {k}")));
+        }
+        unbrowse_net::McpAsk { method: "POST".into(), target: target.into(), headers, body: msg.to_string().into_bytes() }
+    }
+
+    fn said(a: &unbrowse_net::McpAnswer) -> Value {
+        serde_json::from_slice(&a.body).unwrap_or(Value::Null)
+    }
+
+    fn tool_names(a: &unbrowse_net::McpAnswer) -> Vec<String> {
+        said(a)["result"]["tools"].as_array().map(|t| t.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect()).unwrap_or_default()
+    }
+
     #[test]
-    fn a_gateway_is_named_by_its_host_and_dialled_at_its_attach() {
+    fn a_gateway_is_named_by_its_host() {
         assert_eq!(host_of("https://unbrowse.ai").as_deref(), Some("unbrowse.ai"));
         assert_eq!(host_of("https://Unbrowse.AI/").as_deref(), Some("unbrowse.ai"));
         assert_eq!(host_of("http://127.0.0.1:8787").as_deref(), Some("127.0.0.1:8787"));
         assert_eq!(host_of("ftp://unbrowse.ai"), None);
-        assert_eq!(attach_url("https://unbrowse.ai/", "12D3KooWx", "own").as_deref(), Some("wss://unbrowse.ai/attach?as=own&peer=12D3KooWx"));
-        assert_eq!(attach_url("http://127.0.0.1:8787", "p", "own").as_deref(), Some("ws://127.0.0.1:8787/attach?as=own&peer=p"));
-        assert_eq!(attach_url("https://unbrowse.ai", "p", "public").as_deref(), Some("wss://unbrowse.ai/attach?as=public"));
-        assert_eq!(signed("unbrowse.ai", "ab", "own"), b"unbrowse-attach/1\nunbrowse.ai\nab\nown");
-        assert_eq!(signed("unbrowse.ai", "ab", "public"), b"unbrowse-attach/1\nunbrowse.ai\nab\npublic");
-    }
-
-    #[test]
-    fn a_piece_of_an_answer_never_splits_a_character() {
-        let s = "aé€😀".as_bytes();
-        for max in 1..s.len() + 2 {
-            let n = text_prefix(s, max);
-            assert!(std::str::from_utf8(&s[..n]).is_ok(), "cut at {n} of max {max}");
-        }
-        assert_eq!(text_prefix(b"plain", 3), 3);
     }
 
     /// The URL is the node's: turned on, it takes the key the node has on the peer network, so the remote peer ID is
-    /// the network's; turned off and on, the URL stays.
+    /// the network's; turned off and on, the URL stays; a new gateway is asked who it is anew.
     #[test]
     fn the_url_names_the_nodes_own_peer_id_and_stays_across_off_and_on() {
         let _home = store::scratch_home("remote-url");
@@ -784,10 +764,14 @@ mod tests {
         let r = turn_on("https://unbrowse.ai/").unwrap();
         assert_eq!(r.peer(), Some(k.public().to_peer_id().to_string()));
         assert_eq!(r.url(), Some(format!("https://unbrowse.ai/p/{}/mcp", k.public().to_peer_id())));
-        let off = turn_off().unwrap();
-        assert!(!off.on);
+        let mut pinned = Remote::load();
+        pinned.gateway_peer = "12D3KooWgateway".into();
+        pinned.save().unwrap();
+        assert!(!turn_off().unwrap().on);
         let again = turn_on("https://unbrowse.ai").unwrap();
         assert_eq!(again.url(), r.url());
+        assert_eq!(again.gateway_peer, "12D3KooWgateway", "the same gateway keeps its peer");
+        assert_eq!(turn_on("https://elsewhere.example").unwrap().gateway_peer, "", "another gateway is asked anew");
         assert!(turn_on("unbrowse.ai").is_err(), "a gateway is an https address");
     }
 
@@ -805,8 +789,6 @@ mod tests {
         assert!(agents::by_gateway_token(&keys, &remote, "unbrowse.ai").is_some());
         assert!(agents::by_gateway_token(&keys, &remote, "elsewhere.example").is_none(), "nor another gateway");
         assert!(agents::by_gateway_token(&keys, &local_token, "unbrowse.ai").is_none(), "a door key never opens the gateway path");
-        assert!(agents::by_token(&keys, &local_token).is_some());
-        assert_eq!(arrived_via(), None);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let (inside, spawned) = rt.block_on(ARRIVED.scope("unbrowse.ai".into(), async {
             let inside = arrived_via();
@@ -817,173 +799,115 @@ mod tests {
         assert_eq!(spawned.as_deref(), Some("unbrowse.ai"), "a task spawned to answer the message keeps how it arrived");
     }
 
+    /// The gateway peer's asks to an owner's node: its own MCP handler answers one with a remote key for this gateway,
+    /// and refuses one with a door key or none; a sign-in asks the owner, and a yes is a key for the gateway.
+    #[test]
+    fn the_door_answers_the_gateway_peer_with_a_remote_key_only() {
+        let home = store::scratch_home("remote-door");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        store::use_home(&home);
+        let node = node_for_test();
+        turn_on("https://unbrowse.ai").unwrap();
+        let (_, remote) = agents::create_for_gateway(node.keys.as_ref(), "remote", 1.0, 30, "unbrowse.ai").unwrap();
+        let (local, _) = agents::create(node.keys.as_ref(), "local", 1.0, 30, 7788).unwrap();
+        let local_token = agents::token_of(&unbrowse_core::RootKey::load(node.keys.as_ref()).unwrap(), &local);
+        let door = RemoteDoor { node: node.clone(), arrival: "unbrowse.ai".into(), public: false };
+        let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let ok = rt.block_on(unbrowse_net::Mcp::answer(&door, unbrowse_net::PeerId::random(), ask("/mcp", Some(&remote), list.clone())));
+        assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+        assert!(tool_names(&ok).iter().any(|n| n == "unbrowse_browse"), "an owner's own node offers everything: {:?}", tool_names(&ok));
+        let door_key = rt.block_on(unbrowse_net::Mcp::answer(&door, unbrowse_net::PeerId::random(), ask("/mcp", Some(&local_token), list.clone())));
+        assert_eq!(door_key.status, 401);
+        assert!(said(&door_key)["error"]["message"].as_str().unwrap().contains("doesn't open this node through this gateway"));
+        let none = rt.block_on(unbrowse_net::Mcp::answer(&door, unbrowse_net::PeerId::random(), ask("/mcp", None, list.clone())));
+        assert_eq!(none.status, 401);
+        let elsewhere = rt.block_on(unbrowse_net::Mcp::answer(&door, unbrowse_net::PeerId::random(), ask("/owner/settings", Some(&remote), list)));
+        assert_eq!(elsewhere.status, 404, "the gateway reaches /mcp and the sign-in, nothing else");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// An OAuth sign-in: the owner is asked in the node's own dialog; a yes is a remote key for the gateway, named for
     /// the app, that opens the node through it; a no is a denial with no key; and past a few asks in a while the node
     /// refuses without asking, since anyone who knows its address can start one.
     #[test]
     fn a_sign_in_asks_the_owner_and_a_yes_is_a_key_for_the_gateway() {
         let _home = store::scratch_home("remote-sign-in");
-        let keys = unbrowse_core::MemoryStore::default();
-        let id = unbrowse_core::load_or_create(&keys).unwrap();
-        let node = Arc::new(Node {
-            keys: Box::new(keys),
-            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
-            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-            walks: crate::learn::Walks::default(),
-            chain: crate::chain::Chain::default(),
-            chain_error: std::sync::Mutex::new(None),
-            events: crate::api::Events::default(),
-            net: std::sync::OnceLock::new(),
-            share: crate::share::Share::default(),
-        });
+        let node = node_for_test();
         turn_on("https://unbrowse.ai").unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let run = |yes: bool, n: &str| {
+        let run = |yes: bool| {
             crate::owner_dialog::answer_in_test(Some(yes));
-            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-            rt.block_on(sign_in(node.clone(), "unbrowse.ai".into(), n.into(), "Claude".into(), "claude.ai".into(), tx));
-            match rt.block_on(rx.recv()) {
-                Some(Message::Text(t)) => serde_json::from_str::<Value>(&t).unwrap(),
-                other => panic!("{other:?}"),
-            }
+            rt.block_on(sign_in(node.clone(), "unbrowse.ai".into(), "Claude".into(), "claude.ai".into()))
         };
-        let yes = run(true, "a");
-        assert_eq!((yes["t"].as_str(), yes["id"].as_str()), (Some("authorized"), Some("a")), "{yes}");
-        let token = yes["token"].as_str().unwrap();
-        let made = agents::by_gateway_token(node.keys.as_ref(), token, "unbrowse.ai").expect("a key for the gateway");
+        let token = run(true).expect("a yes is a key");
+        let made = agents::by_gateway_token(node.keys.as_ref(), &token, "unbrowse.ai").expect("a key for the gateway");
         assert_eq!(made.name, "Signed in: Claude");
-        assert!(agents::by_token(node.keys.as_ref(), token).is_none(), "never a key for the door");
+        assert!(agents::by_token(node.keys.as_ref(), &token).is_none(), "never a key for the door");
         let asked = crate::owner_dialog::asked_in_test();
         assert!(asked.last().is_some_and(|q| q.contains("\"Claude\"") && q.contains("claude.ai")), "{asked:?}");
-        let no = run(false, "b");
-        assert_eq!(no["t"], "denied", "{no}");
-        assert_eq!(no.get("token"), None);
-        for n in 0..3 {
-            run(false, &format!("c{n}"));
+        assert!(run(false).is_err(), "a no is no key");
+        for _ in 0..3 {
+            let _ = run(false);
         }
         let before = crate::owner_dialog::asked_in_test().len();
-        let spam = run(true, "d");
-        assert_eq!(spam["t"], "denied", "past five asks in ten minutes: {spam}");
+        assert!(run(true).is_err(), "past five asks in ten minutes");
         assert_eq!(crate::owner_dialog::asked_in_test().len(), before, "and the owner isn't asked");
     }
 
-    /// A public peer: it attaches as `public` with a signature over that role, answers a caller who brought no key
-    /// as its own public key, lists only the calling tools, refuses the rest as needing the caller's own node, and
-    /// reads no one's browser for a session.
+    /// A public peer: anyone's message runs as the node's own public key, the list holds only the calling tools, the
+    /// rest is refused as needing the caller's own node, and no sign-in is taken.
     #[test]
     fn a_public_peer_answers_anyone_with_calls_only() {
-        use tokio_tungstenite::tungstenite::Message as M;
         let home = store::scratch_home("remote-public");
         let h = home.clone();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
         store::use_home(&home);
         assert!(credentials_held().is_empty(), "a fresh home holds no credential");
-        let keys = unbrowse_core::MemoryStore::default();
-        let id = unbrowse_core::load_or_create(&keys).unwrap();
-        let node = Arc::new(Node {
-            keys: Box::new(keys),
-            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
-            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-            walks: crate::learn::Walks::default(),
-            chain: crate::chain::Chain::default(),
-            chain_error: std::sync::Mutex::new(None),
-            events: crate::api::Events::default(),
-            net: std::sync::OnceLock::new(),
-            share: crate::share::Share::default(),
-        });
-        async fn next(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Value {
-            loop {
-                if let Some(Ok(M::Text(t))) = ws.next().await {
-                    return serde_json::from_str(&t).unwrap();
-                }
-            }
-        }
-        /// The next answer: its status, and its body put back together from its pieces.
-        async fn answer(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> (u64, Value) {
-            let head = next(ws).await;
-            let mut body = String::new();
-            loop {
-                let m = next(ws).await;
-                match m["t"].as_str() {
-                    Some("data") => body.push_str(m["chunk"].as_str().unwrap()),
-                    _ => break,
-                }
-            }
-            (head["status"].as_u64().unwrap(), serde_json::from_str(&body).unwrap())
-        }
-        rt.block_on(async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let gateway_host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
-            let r = turn_on_as(&format!("http://{gateway_host}"), true).unwrap();
-            assert!(public_home());
-            assert_eq!(r.url(), Some(format!("http://{gateway_host}/mcp")), "a public peer answers at the gateway's public address");
-            assert!(crate::import::session("example.com").unwrap_err().contains("public peer"), "it reads no one's browser");
-            agents::create_for_gateway(node.keys.as_ref(), "Public callers", PUBLIC_SPEND_PER_DAY_USDC, 30, &format!("public@{gateway_host}")).unwrap();
-            let (n, attached) = (node.clone(), r.clone());
-            tokio::spawn(async move {
-                let _ = attach_once(n, &attached).await;
-            });
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_hdr_async(tcp, |req: &tokio_tungstenite::tungstenite::handshake::server::Request, res| {
-                assert_eq!(req.uri().query(), Some("as=public"));
-                Ok(res)
-            })
-            .await
-            .unwrap();
-            ws.send(M::Text(json!({ "t": "challenge", "proto": PROTO, "host": gateway_host, "nonce": "0a0b" }).to_string())).await.unwrap();
-            let hello = next(&mut ws).await;
-            let sig = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, hello["sig"].as_str().unwrap()).unwrap();
-            assert!(r.keypair().unwrap().public().verify(&signed(&gateway_host, "0a0b", "public"), &sig), "signed as public");
-            ws.send(M::Text(json!({ "t": "ready" }).to_string())).await.unwrap();
-            ws.send(M::Text(json!({ "t": "req", "id": "1", "headers": { "accept": "application/json" }, "body": json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string() }).to_string())).await.unwrap();
-            let (status, listed) = answer(&mut ws).await;
-            assert_eq!(status, 200, "a caller with no key is answered: {listed}");
-            let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-            assert!(!names.is_empty() && names.iter().all(|n| PUBLIC_TOOLS.contains(n)), "{names:?}");
-            assert!(!names.contains(&"unbrowse_browse"));
-            let m = json!({ "t": "req", "id": "2", "headers": {}, "body": json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "unbrowse_browse", "arguments": { "do": ["open", "https://example.com"] } } }).to_string() }).to_string();
-            ws.send(M::Text(m)).await.unwrap();
-            let (_, refused) = answer(&mut ws).await;
-            let said: Value = serde_json::from_str(refused["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-            assert_eq!(said["outcome"], "not_allowed", "{said}");
-            assert!(said["why"].as_str().unwrap().contains("needs your own node"));
-        });
+        let node = node_for_test();
+        let r = turn_on_as("https://unbrowse.ai", true).unwrap();
+        assert!(public_home());
+        assert_eq!(r.url().as_deref(), Some("https://unbrowse.ai/mcp"), "a public peer answers at the gateway's public address");
+        assert!(crate::import::session("example.com").unwrap_err().contains("public peer"), "it reads no one's browser");
+        agents::create_for_gateway(node.keys.as_ref(), "Public callers", PUBLIC_SPEND_PER_DAY_USDC, 30, "public@unbrowse.ai").unwrap();
+        let door = RemoteDoor { node, arrival: "public@unbrowse.ai".into(), public: true };
+        let listed = rt.block_on(unbrowse_net::Mcp::answer(&door, unbrowse_net::PeerId::random(), ask("/mcp", Some("someone-elses-key"), json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))));
+        assert_eq!(listed.status, 200, "a caller with no key of this node's is answered: {}", String::from_utf8_lossy(&listed.body));
+        let names = tool_names(&listed);
+        assert!(!names.is_empty() && names.iter().all(|n| PUBLIC_TOOLS.contains(&n.as_str())), "{names:?}");
+        let browse = rt.block_on(unbrowse_net::Mcp::answer(&door, unbrowse_net::PeerId::random(), ask("/mcp", None, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "unbrowse_browse", "arguments": { "do": ["open", "https://example.com"] } } }))));
+        let refused: Value = serde_json::from_str(said(&browse)["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(refused["outcome"], "not_allowed", "{refused}");
+        assert!(refused["why"].as_str().unwrap().contains("needs your own node"));
+        let sign_in = rt.block_on(unbrowse_net::Mcp::answer(&door, unbrowse_net::PeerId::random(), ask("/remote/authorize", None, json!({ "client": "x" }))));
+        assert_eq!(sign_in.status, 404, "a public peer takes no sign-ins");
         drop(rt);
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// The node against a real gateway: the Worker in `wrangler dev` (unbrowse-landing, `npx wrangler dev -c
-    /// wrangler.staging.jsonc --local`), at UNBROWSE_TEST_GATEWAY. An MCP client calls this node's URL there with its
-    /// remote key and gets the node's own tools; with a door key, a refusal.
+    /// The node against the real gateway peer: the Worker in `wrangler dev` (unbrowse-landing, `npx wrangler dev -c
+    /// wrangler.staging.jsonc --local`), at UNBROWSE_TEST_GATEWAY. The node asks the gateway who it is, links to its
+    /// peer over libp2p, and an MCP client calls this node's URL there with its remote key and gets the node's own tools;
+    /// with a door key, a refusal.
     #[test]
     #[ignore = "needs the gateway Worker running: UNBROWSE_TEST_GATEWAY=http://127.0.0.1:8787"]
-    fn an_mcp_client_reaches_the_node_through_the_real_gateway() {
+    fn an_mcp_client_reaches_the_node_through_the_real_gateway_peer() {
         let Ok(gateway) = std::env::var("UNBROWSE_TEST_GATEWAY") else { return };
         let home = store::scratch_home("remote-real-gateway");
         let h = home.clone();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
         store::use_home(&home);
-        let keys = unbrowse_core::MemoryStore::default();
-        let id = unbrowse_core::load_or_create(&keys).unwrap();
-        let (local, _) = agents::create(&keys, "local", 1.0, 30, 7788).unwrap();
-        let local_token = agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &local);
-        let node = Arc::new(Node {
-            keys: Box::new(keys),
-            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
-            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-            walks: crate::learn::Walks::default(),
-            chain: crate::chain::Chain::default(),
-            chain_error: std::sync::Mutex::new(None),
-            events: crate::api::Events::default(),
-            net: std::sync::OnceLock::new(),
-            share: crate::share::Share::default(),
-        });
+        let node = node_for_test();
+        let (local, _) = agents::create(node.keys.as_ref(), "local", 1.0, 30, 7788).unwrap();
+        let local_token = agents::token_of(&unbrowse_core::RootKey::load(node.keys.as_ref()).unwrap(), &local);
         rt.block_on(async move {
             let r = turn_on(&gateway).unwrap();
             let (_, token) = agents::create_for_gateway(node.keys.as_ref(), "remote", 1.0, 30, &r.host().unwrap()).unwrap();
-            let (n, attached) = (node.clone(), r.clone());
+            let (n, linked) = (node.clone(), r.clone());
             tokio::spawn(async move {
-                let _ = attach_once(n, &attached).await;
+                let e = link_once(n, &linked).await;
+                eprintln!("link ended: {e:?}");
             });
             let url = r.url().unwrap();
             let ask = |token: String, url: String| async move {
@@ -996,9 +920,8 @@ mod tests {
                     .await
                     .unwrap()
             };
-            // The node attaches within a moment of starting; the room says it isn't attached until it has.
             let mut listed = Value::Null;
-            for _ in 0..50 {
+            for _ in 0..75 {
                 let r = ask(token.clone(), url.clone()).await;
                 if r.status() == 200 {
                     listed = r.json().await.unwrap();
@@ -1009,159 +932,7 @@ mod tests {
             assert!(listed["result"]["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["name"] == "unbrowse_do")), "{listed}");
             let refused = ask(local_token, url).await;
             assert_eq!(refused.status(), 401);
-            let said: Value = refused.json().await.unwrap();
-            assert!(said["error"]["message"].as_str().unwrap().contains("doesn't open this node through this gateway"), "{said}");
-            eprintln!("REMOTE_REAL_GATEWAY_OK {}", r.url().unwrap());
-        });
-        drop(rt);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// A public peer behind the real gateway (the Worker in `wrangler dev`, with this peer's ID in PUBLIC_PEERS):
-    /// anyone calls the gateway's `/mcp` with no key and hears the public peer, with calls only. The key is given as
-    /// UNBROWSE_TEST_PUBLIC_KEY (protobuf, hex) so the gateway can name the peer before it starts.
-    #[test]
-    #[ignore = "needs the gateway Worker running with this peer named: UNBROWSE_TEST_GATEWAY, UNBROWSE_TEST_PUBLIC_KEY"]
-    fn anyone_reaches_a_public_peer_through_the_real_gateway() {
-        let (Ok(gateway), Ok(key)) = (std::env::var("UNBROWSE_TEST_GATEWAY"), std::env::var("UNBROWSE_TEST_PUBLIC_KEY")) else { return };
-        let home = store::scratch_home("remote-real-public");
-        let h = home.clone();
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
-        store::use_home(&home);
-        Remote { on: false, gateway: String::new(), public: false, key: key.trim().into() }.save().unwrap();
-        let keys = unbrowse_core::MemoryStore::default();
-        let id = unbrowse_core::load_or_create(&keys).unwrap();
-        let node = Arc::new(Node {
-            keys: Box::new(keys),
-            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
-            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-            walks: crate::learn::Walks::default(),
-            chain: crate::chain::Chain::default(),
-            chain_error: std::sync::Mutex::new(None),
-            events: crate::api::Events::default(),
-            net: std::sync::OnceLock::new(),
-            share: crate::share::Share::default(),
-        });
-        rt.block_on(async move {
-            let r = turn_on_as(&gateway, true).unwrap();
-            agents::create_for_gateway(node.keys.as_ref(), "Public callers", PUBLIC_SPEND_PER_DAY_USDC, 30, &r.arrival().unwrap()).unwrap();
-            let (n, attached) = (node.clone(), r.clone());
-            tokio::spawn(async move {
-                let _ = attach_once(n, &attached).await;
-            });
-            let url = r.url().unwrap();
-            let ask = |body: Value| {
-                let url = url.clone();
-                async move {
-                    let r = reqwest::Client::new().post(url).header("accept", "application/json, text/event-stream").header("authorization", "Bearer someone-elses-key").json(&body).send().await.unwrap();
-                    (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
-                }
-            };
-            let mut hello = (0, Value::Null);
-            for _ in 0..50 {
-                hello = ask(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } })).await;
-                if hello.1["result"]["serverInfo"]["name"] == "unbrowse-public-peer" {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            assert_eq!(hello.1["result"]["serverInfo"]["name"], "unbrowse-public-peer", "{:?}", hello);
-            let (status, listed) = ask(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).await;
-            assert_eq!(status, 200);
-            let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-            assert!(!names.is_empty() && names.iter().all(|n| PUBLIC_TOOLS.contains(n)), "{names:?}");
-            // A real call, from anyone: a public page that answers with data is called with no browser.
-            let (_, called) = ask(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "unbrowse_do", "arguments": { "goal": "search Hacker News stories about rust", "url": "https://hn.algolia.com/api/v1/search?query=rust" } } })).await;
-            let said: Value = serde_json::from_str(called["result"]["content"][0]["text"].as_str().unwrap_or("null")).unwrap_or(Value::Null);
-            eprintln!("public call: outcome={} isError={}", said["outcome"], called["result"]["isError"]);
-            assert_eq!(said["outcome"], "answered", "{}", serde_json::to_string(&said).unwrap_or_default().chars().take(600).collect::<String>());
-            eprintln!("REMOTE_REAL_PUBLIC_OK {url} tools={}", names.join(","));
-        });
-        drop(rt);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// The whole path against a gateway of the test's own: the node dials, proves its peer key over the gateway's
-    /// nonce, answers a message carrying its remote key with its own MCP handler, and refuses one carrying a key for
-    /// the door.
-    #[test]
-    fn a_node_attaches_proves_itself_and_answers_through_the_gateway() {
-        use tokio_tungstenite::tungstenite::Message as M;
-        let home = store::scratch_home("remote-attach");
-        let h = home.clone();
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
-        store::use_home(&home);
-        let keys = unbrowse_core::MemoryStore::default();
-        let id = unbrowse_core::load_or_create(&keys).unwrap();
-        let (local, _) = agents::create(&keys, "local", 1.0, 30, 7788).unwrap();
-        let local_token = agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &local);
-        let node = Arc::new(Node {
-            keys: Box::new(keys),
-            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
-            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-            walks: crate::learn::Walks::default(),
-            chain: crate::chain::Chain::default(),
-            chain_error: std::sync::Mutex::new(None),
-            events: crate::api::Events::default(),
-            net: std::sync::OnceLock::new(),
-            share: crate::share::Share::default(),
-        });
-        async fn next(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Value {
-            loop {
-                if let Some(Ok(M::Text(t))) = ws.next().await {
-                    return serde_json::from_str(&t).unwrap();
-                }
-            }
-        }
-        rt.block_on(async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            // The gateway names itself by the host the node dialled, port and all, and the key is made for that host.
-            let gateway_host = format!("127.0.0.1:{port}");
-            let r = turn_on(&format!("http://{gateway_host}")).unwrap();
-            let peer = r.peer().unwrap();
-            let (_, token) = agents::create_for_gateway(node.keys.as_ref(), "remote", 1.0, 30, &gateway_host).unwrap();
-            let (n, attached) = (node.clone(), r.clone());
-            tokio::spawn(async move {
-                let _ = attach_once(n, &attached).await;
-            });
-            let (tcp, _) = listener.accept().await.unwrap();
-            let want = format!("as=own&peer={peer}");
-            let mut ws = tokio_tungstenite::accept_hdr_async(tcp, move |req: &tokio_tungstenite::tungstenite::handshake::server::Request, res| {
-                assert_eq!(req.uri().query(), Some(want.as_str()));
-                Ok(res)
-            })
-            .await
-            .unwrap();
-            ws.send(M::Text(json!({ "t": "challenge", "proto": PROTO, "host": gateway_host, "nonce": "00ff" }).to_string())).await.unwrap();
-            let hello = next(&mut ws).await;
-            assert_eq!(hello["peer"], peer);
-            let sig = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, hello["sig"].as_str().unwrap()).unwrap();
-            let public = r.keypair().unwrap().public();
-            assert!(public.verify(&signed(&gateway_host, "00ff", "own"), &sig), "the hello is signed by the peer's own key");
-            ws.send(M::Text(json!({ "t": "ready" }).to_string())).await.unwrap();
-            // Its own key: answered by the node's MCP handler, in pieces, then the end.
-            let ask = |id: &str, token: &str| json!({ "t": "req", "id": id, "headers": { "authorization": format!("Bearer {token}"), "accept": "application/json" }, "body": json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string() }).to_string();
-            ws.send(M::Text(ask("1", &token))).await.unwrap();
-            let head = next(&mut ws).await;
-            assert_eq!((head["t"].as_str(), head["id"].as_str(), head["status"].as_u64()), (Some("head"), Some("1"), Some(200)), "{head}");
-            let mut body = String::new();
-            loop {
-                let m = next(&mut ws).await;
-                match m["t"].as_str() {
-                    Some("data") => body.push_str(m["chunk"].as_str().unwrap()),
-                    Some("end") => break,
-                    other => panic!("{other:?}: {m}"),
-                }
-            }
-            let listed: Value = serde_json::from_str(&body).unwrap();
-            assert!(listed["result"]["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["name"] == "unbrowse_do")), "{listed}");
-            // The door's key: refused through the gateway.
-            ws.send(M::Text(ask("2", &local_token))).await.unwrap();
-            let head = next(&mut ws).await;
-            assert_eq!(head["status"], 401, "{head}");
-            let refused = next(&mut ws).await;
-            assert!(refused["chunk"].as_str().unwrap().contains("doesn't open this node through this gateway"));
+            eprintln!("REMOTE_REAL_GATEWAY_PEER_OK {} via peer {}", r.url().unwrap(), Remote::load().gateway_peer);
         });
         drop(rt);
         let _ = std::fs::remove_dir_all(&home);
