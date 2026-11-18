@@ -4921,6 +4921,9 @@
         "known": {
           "type": "integer"
         },
+        "restored": {
+          "type": "integer"
+        },
         "skipped": {
           "type": "array",
           "items": {
@@ -4945,6 +4948,7 @@
         "added",
         "codes",
         "known",
+        "restored",
         "skipped"
       ],
       "additionalProperties": false
