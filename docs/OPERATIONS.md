@@ -549,12 +549,17 @@ shows where a domain stands. A node has no domain duty to turn on.
 
 ---
 
-## 4. No sponsor
+## 4. Unbrowse pays its members' gas
 
-There is no sponsor and no faucet to set up (spec §76): every write is paid by its writer in USDC on Arc. A node that
-only earns needs a few cents of USDC once, for its identity; when its key can't pay its gas, the sign-in page offers
-the owner one transfer from their own wallet (`fund=<chain id>`, [MONEY.md](MONEY.md) §5). Nothing the operator runs
-holds or pays out USDC.
+Unbrowse gasses the nodes of owners signed in with Privy (Lewis, 18 November 2026: "the whole point is to make it
+frictionless, so that we gas our users"; this replaces spec §76's "no sponsor"). The RPC gateway (`unbrowse-rpc`,
+`rpc.unbrowse.ai`) does it: the first time a member node reads a network there holding less than 0.05 USDC, it is sent
+0.10 USDC from the gas wallet, once a node a network, at most 20 USDC a network a day (`unbrowse-rpc/src/drip.js`). On
+Arc the gas is USDC, so that pays the identity's registration (about 0.025) and many writes after. The sign-in page asks
+the owner for nothing. A node that isn't a member (its owner never signed in) still pays its own gas.
+
+The gas wallet is the `GAS_KEY` secret of each gateway Worker, made in the operator's keychain (`unbrowse-gas` / `arc`);
+fund it on each network and watch its balance (§8). Arc testnet's was first funded on 18 November 2026 (3 USDC).
 
 ---
 
@@ -746,6 +751,7 @@ export BINDGEN_EXTRA_CLANG_ARGS="-isystem $Z/include \
 
 | Role | Key | Fund it with | Why |
 |---|---|---|---|
+| Gas wallet | `GAS_KEY` of the `unbrowse-rpc` Workers (keychain `unbrowse-gas` / `arc`, `0x60a3…7e05`) | USDC on each network: 0.10 a new member node, at most 20 a day | Unbrowse pays its members' gas (§4); it holds nothing else and has no power on chain |
 | Deployer | the root key of the node that runs `chain deploy` | gas (the deploy checks for 2.25 USDC at 25 gwei before it starts, and uses less), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It has no power afterwards: the pool, the DNSSEC trust anchors, the escrow wait and every route-coin number are fixed at deployment, and no function is its alone (R10.3, R1.10) |
 | The curves' fee recipient | `UNBROWSE_<NETWORK>_FEE_RECIPIENT`, else the deployer; must be named on mainnet (§3) | nothing | the 1% trade fee of every route coin accrues to it, for good, and it has no other power. Nobody takes a share of fetch fees |
 | Each node's key | the node's root key | nothing while local. Signed in on a live chain: a few cents of USDC once for its identity, from its owner (the sign-in page offers the transfer), and its deposit when its agents pay others | its writes, deposits and fees |
