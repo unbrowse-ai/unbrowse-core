@@ -1095,4 +1095,190 @@ mod tests {
         assert!(!into.join("Default/History").exists(), "only the cookie files are copied, not history");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// A browser that is a script, so the import's own browser steps run with no real browser: it answers on the
+    /// debugger's pipe (read on fd 3, answered on fd 4, each message ended by a NUL, as Chrome does), holds two cookies
+    /// for `Storage.getCookies`, refuses any `Storage.setCookies` that names a cookie "poison", closes on
+    /// `Browser.close`, and notes each message it was sent in `<script>.log`.
+    #[cfg(unix)]
+    fn a_browser_on_the_pipe(dir: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        const SCRIPT: &str = r##"#!/bin/bash
+log="$0.log"
+while IFS= read -r -d '' msg <&3; do
+  printf '%s\n' "$msg" >> "$log"
+  id=$(printf '%s' "$msg" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
+  method=$(printf '%s' "$msg" | grep -o '"method":"[^"]*"' | head -1 | cut -d'"' -f4)
+  session=$(printf '%s' "$msg" | grep -o '"sessionId":"[^"]*"' | head -1 | cut -d'"' -f4)
+  named=""
+  [ -n "$session" ] && named=",\"sessionId\":\"$session\""
+  case "$method" in
+    Target.attachToBrowserTarget) out="{\"id\":$id,\"result\":{\"sessionId\":\"browser-1\"}}" ;;
+    Storage.getCookies) out="{\"id\":$id$named,\"result\":{\"cookies\":[{\"name\":\"sid\",\"value\":\"abc\",\"domain\":\".shop.example\",\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"expires\":4102444800},{\"name\":\"tracker\",\"value\":\"t\",\"domain\":\"ads.example\",\"path\":\"/\"}]}}" ;;
+    Storage.setCookies)
+      if printf '%s' "$msg" | grep -q '"name":"poison"'; then
+        out="{\"id\":$id$named,\"error\":{\"code\":-32602,\"message\":\"Invalid cookie fields\"}}"
+      else
+        out="{\"id\":$id$named,\"result\":{}}"
+      fi ;;
+    Browser.close)
+      printf '%s\0' "{\"id\":$id$named,\"result\":{}}" >&4
+      exit 0 ;;
+    *) out="{\"id\":$id$named,\"result\":{}}" ;;
+  esac
+  printf '%s\0' "$out" >&4
+done
+"##;
+        let exe = dir.join("a-browser-on-the-pipe");
+        std::fs::write(&exe, SCRIPT).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        exe.display().to_string()
+    }
+
+    /// What the script browser at `exe` was sent, one message to a line.
+    #[cfg(unix)]
+    fn sent_to_the_browser(exe: &str) -> Vec<String> {
+        std::fs::read_to_string(format!("{exe}.log")).unwrap_or_default().lines().map(String::from).collect()
+    }
+
+    /// A cookie as DevTools takes it, for the script browser.
+    fn kv(name: &str) -> Value {
+        json!({ "name": name, "value": "v", "domain": "shop.example", "path": "/" })
+    }
+
+    /// The browser is asked for the cookies it holds (not a page), whoever set them: they come back as cookies, the
+    /// other site's among them (`for_host` drops it, as ever), and a browser that won't open is said, not hung on.
+    #[cfg(unix)]
+    #[test]
+    fn a_browsers_cookies_are_read_through_its_debugger_and_a_browser_that_wont_open_is_said() {
+        let home = store::scratch_home("import-read");
+        let exe = a_browser_on_the_pipe(&home);
+        let read = read_cookies(&exe, &home.join("work")).unwrap();
+        let held: Vec<_> = read.iter().map(|c| (c.name.as_str(), c.value.as_str(), c.domain.as_str(), c.host_only)).collect();
+        assert_eq!(held, [("sid", "abc", "shop.example", false), ("tracker", "t", "ads.example", true)]);
+        assert!(read[0].secure && read[0].http_only && read[0].expires == Some(4_102_444_800.0));
+        let mine = for_host("www.shop.example", read, 1000.0);
+        assert_eq!(mine.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["sid"], "another site's cookie is left out");
+        let said = sent_to_the_browser(&exe).join("\n");
+        assert!(said.contains("Storage.getCookies") && said.contains("Browser.close"), "it asked the browser for its cookies, then closed it: {said}");
+        let err = read_cookies(&home.join("no-such-browser").display().to_string(), &home.join("work-2")).unwrap_err();
+        assert!(err.contains("the node's browser didn't open"), "{err}");
+    }
+
+    /// A cookie one browser won't take costs the batch, not the rest: refused whole, they go one by one, and the import
+    /// says so only when the browser took none; a browser that isn't listening is said.
+    #[cfg(unix)]
+    #[test]
+    fn a_cookie_the_browser_refuses_costs_the_batch_but_not_the_rest() {
+        let home = store::scratch_home("import-set");
+        let exe = a_browser_on_the_pipe(&home);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut chrome = agent_browser_core::cdp::chrome::launch_chrome(&reading(&exe, &home.join("work"), Vec::new())).unwrap();
+        let sets = || sent_to_the_browser(&exe).iter().filter(|m| m.contains("Storage.setCookies")).count();
+        rt.block_on(set_cookies(&chrome.ws_url, &[kv("sid"), kv("cart")])).unwrap();
+        assert_eq!(sets(), 1, "a batch the browser takes is one ask");
+        rt.block_on(set_cookies(&chrome.ws_url, &[kv("sid"), kv("poison"), kv("cart")])).unwrap();
+        assert_eq!(sets(), 1 + 1 + 3, "a batch it refuses goes again one cookie at a time");
+        let none = rt.block_on(set_cookies(&chrome.ws_url, &[kv("poison")])).unwrap_err();
+        assert!(none.contains("took none of the cookies"), "{none}");
+        chrome.kill();
+        let gone = rt.block_on(set_cookies("ws://127.0.0.1:1/devtools/browser/none", &[kv("sid")])).unwrap_err();
+        assert!(gone.contains("couldn't reach the node's browser"), "{gone}");
+    }
+
+    /// A profile is opened headless, given the session, and its browser closed so it writes the cookies to disk, with
+    /// the profile's folder made if it was not there.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_profile_is_opened_given_the_session_and_its_browser_closed() {
+        let home = store::scratch_home("import-profile");
+        let exe = a_browser_on_the_pipe(&home);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let profile = home.join("profiles").join("shop.example");
+        into_closed_profile(&rt, &exe, &profile, &[kv("sid"), kv("cart")]).unwrap();
+        assert!(profile.is_dir(), "the profile's folder is made");
+        let said = sent_to_the_browser(&exe);
+        let set: Vec<_> = said.iter().filter(|m| m.contains("Storage.setCookies")).collect();
+        assert!(set.len() == 1 && set[0].contains("\"sid\"") && set[0].contains("\"cart\""), "{said:?}");
+        assert!(said.iter().any(|m| m.contains("Browser.close")), "closed cleanly, so the browser writes them: {said:?}");
+        let blocked = home.join("a-file");
+        std::fs::write(&blocked, "x").unwrap();
+        let err = into_closed_profile(&rt, &exe, &blocked.join("profile"), &[kv("sid")]).unwrap_err();
+        assert!(err.starts_with(&blocked.join("profile").display().to_string()), "a profile that can't be made is said by its place: {err}");
+        let err = into_closed_profile(&rt, &home.join("no-such-browser").display().to_string(), &home.join("profiles").join("x.example"), &[kv("sid")]).unwrap_err();
+        assert!(err.contains("didn't open the site's profile"), "{err}");
+    }
+
+    /// A session goes into the node's profile for the host and the others it keeps for the same site, each opened in the
+    /// node's browser, and each cookie lives as long as the profile keeps a session cookie; with no browser the node
+    /// can drive, it says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_is_put_into_every_profile_of_the_site_through_the_nodes_browser() {
+        let home = store::scratch_home("import-profiles");
+        let exe = a_browser_on_the_pipe(&home);
+        std::fs::create_dir_all(store::profiles_dir().join("www.shop.example")).unwrap();
+        let mine = [cookie("sid", "shop.example", false, "/")];
+        browsers::for_this_test(None);
+        assert_eq!(into_profiles("app.shop.example", &mine).unwrap_err(), browsers::missing());
+        browsers::for_this_test(Some(exe.clone()));
+        assert_eq!(into_profiles("app.shop.example", &mine), Ok(2));
+        let said = sent_to_the_browser(&exe);
+        let set: Vec<_> = said.iter().filter(|m| m.contains("Storage.setCookies")).collect();
+        assert_eq!(set.len(), 2, "the host's own profile and the sibling's: {said:?}");
+        assert!(set.iter().all(|m| m.contains("\"expires\"")), "a session cookie is given a life the profile keeps");
+        assert!(store::profiles_dir().join("app.shop.example").is_dir());
+    }
+
+    /// A cookie file imported in full: the host's cookies are the session for calls, the node's browser takes them (so
+    /// no cookie is held by the jar alone), another site's cookie in the file is never kept or sent to the browser, and a
+    /// file with none of the host's says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_cookie_file_becomes_the_sites_session_in_the_jar_and_the_profile() {
+        let home = store::scratch_home("import-file");
+        let exe = a_browser_on_the_pipe(&home);
+        browsers::for_this_test(Some(exe.clone()));
+        let file = r#"[{"name":"sid","value":"s1","domain":".shop.example","path":"/","secure":true},
+            {"name":"cart","value":"c1","domain":"www.shop.example","path":"/"},
+            {"name":"tracker","value":"t1","domain":"ads.example","path":"/"}]"#;
+        let kept = session_from("https://www.shop.example/login", file).unwrap();
+        assert_eq!((kept.host.as_str(), kept.cookies, kept.profiles, kept.profile_error.as_deref()), ("www.shop.example", 2, 1, None));
+        let jar: BTreeMap<String, String> = store::read_json(&store::jar_path("www.shop.example"), &unbrowse_files::JAR);
+        assert_eq!(jar, BTreeMap::from([("cart".to_string(), "c1".to_string()), ("sid".to_string(), "s1".to_string())]));
+        let only: BTreeMap<String, store::JarOnly> = store::read_json(&store::jar_only_path("www.shop.example"), &unbrowse_files::JAR);
+        assert!(only.is_empty(), "a browser took them, so none is held by the jar alone");
+        assert!(!sent_to_the_browser(&exe).join("\n").contains("tracker"), "another site's cookie never reaches the browser");
+        let err = session_from("www.shop.example", r#"[{"name":"tracker","value":"t1","domain":"ads.example"}]"#).unwrap_err();
+        assert!(err.contains("holds no live cookie for www.shop.example"), "{err}");
+    }
+
+    /// A public peer reads no one's browser, and the node reaches for the owner's session once for a site, not on every
+    /// page of it.
+    #[test]
+    fn a_public_peer_signs_in_from_no_browser_and_a_site_is_reached_for_once() {
+        let home = store::scratch_home("import-public");
+        store::write_json(&home.join("remote.json"), &unbrowse_files::REMOTE, &json!({ "public": true })).unwrap();
+        let first = when_signed_out("www.reached-once.example").expect("the first time a site is reached for");
+        assert!(first.unwrap_err().contains("public peer"), "it reads no one's browser");
+        assert!(when_signed_out("app.reached-once.example").is_none(), "another page of the same site, a moment later, is not reached for");
+    }
+
+    /// A cookie with no name is no cookie, a cookies.txt line short of its fields is skipped, a work folder's name is made
+    /// of letters and digits, and a copy that can't be written says where.
+    #[test]
+    fn what_is_no_cookie_is_left_out_and_a_copy_that_cant_be_written_is_said() {
+        assert!(cookie_of(&json!({ "value": "x", "domain": "shop.example" }), "shop.example").is_none());
+        assert!(cookie_of(&json!({ "name": 7, "value": "x" }), "shop.example").is_none());
+        assert_eq!(netscape("# a comment\nshop.example\tFALSE\t/\n.shop.example\tTRUE\t/\tFALSE\t0\tsid\ts1\n").iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["sid"]);
+        assert_eq!(session_name("www.shop.example:8080/a b"), "www-shop-example-8080-a-b");
+        let dir = std::env::temp_dir().join(format!("unbrowse-import-unwritable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("profile")).unwrap();
+        std::fs::write(dir.join("profile/Local State"), "{}").unwrap();
+        std::fs::write(dir.join("a-file"), "x").unwrap();
+        let under = dir.join("a-file").join("copy");
+        let err = copy_cookie_store(&dir.join("profile"), &under).unwrap_err();
+        assert!(err.starts_with(&under.display().to_string()), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
