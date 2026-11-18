@@ -417,6 +417,12 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
         note: Some(format!("{} of the site's calls seen", view.candidates.len())),
     });
     let addresses = unbrowse_learn::walk::addresses_from_walk(&capture_dir, &session);
+    // Whether the walk can show where its browser was: a route learned from a walk that can't is shared only when
+    // nothing it sends could be the page's own work (`page_made`).
+    match &addresses {
+        Some(at) => eprintln!("   [walk] {id}: its address record is whole ({} addresses)", at.len()),
+        None => eprintln!("   [walk] {id}: its address record is not whole: read as a walk that may have been at an address with a fragment"),
+    }
     keep_walk(&mut walks.0.locked(), id.clone(), Walk { url: url.to_string(), trace, probes, recording, at: std::time::Instant::now(), addresses });
     Ok(view)
 }
