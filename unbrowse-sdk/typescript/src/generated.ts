@@ -59,6 +59,8 @@ export type Agent = {
   auto?: boolean;
   cap_set?: boolean;
   payers?: unknown[][];
+  /** The gateway a remote key opens the node through (its host); none for a key of the node's own door. */
+  gateway?: string | null;
 };
 export type AgentSpend = { index: number; spent: number; cap: number };
 export type AnswerField = {
@@ -495,6 +497,7 @@ export type NetworkSkipped = {
   why: string;
 };
 export type NewAgent = { agent: Agent; setup: string; token: string };
+export type NewRemoteKey = { agent: Agent; token: string; url: string; claude: string };
 export type Next = {
   tool: "unbrowse_do" | "unbrowse_call" | "unbrowse_browse" | "unbrowse_challenge" | "unbrowse_search";
   args: Record<string, unknown>;
@@ -555,6 +558,14 @@ export type Passkeys = { on: boolean; never: string[]; passkeys: Passkey[] };
 export type PaymentApprover = { approver: "dialog" | "sdk"; since?: number };
 export type PaymentRefused = { entry_id: string; error: string; why: string };
 export type Pricing = { auto: boolean; floor: number; ceiling: number; epoch: number; block: number; lines: number };
+export type Remote = {
+  on: boolean;
+  public: boolean;
+  gateway: string;
+  url: string | null;
+  peer: string | null;
+  keys: Agent[];
+};
 export type ReportContents = {
   kind: "wrong_data" | "false_success" | "failed" | "slow" | "confusing" | "other";
   summary?: string;
@@ -1363,6 +1374,22 @@ export interface OwnerCommandTypes {
     args: { on?: boolean | null; via?: string | null };
     result: { on: boolean; since?: number };
   };
+  remote_key_create: {
+    args: { name?: string };
+    result: NewRemoteKey;
+  };
+  remote_revoke: {
+    args: Record<string, never>;
+    result: Remote;
+  };
+  remote_set: {
+    args: { on: boolean; gateway?: string };
+    result: Remote;
+  };
+  remote_status: {
+    args: Record<string, never>;
+    result: Remote;
+  };
   report_discard: {
     args: { fingerprint: string };
     result: null;
@@ -1984,6 +2011,26 @@ export abstract class OwnerCommands {
   /** Whether an agent's ask for the owner (a sign-in, a two-step code) may be answered from another device through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner while such a device keeps calling this command with `via` (within 30 s), though no window is open on the machine, and `hands_answer` types the code they send into the page. Turning it on asks the owner first, in the node's dialog; off asks nothing. `on` sets it; null only reads it. `via` names the device that is there ("Telegram"). */
   remoteAnswers(on?: boolean | null, via?: string | null): Promise<{ on: boolean; since?: number }> {
     return this.command<OwnerResult<"remote_answers">>("remote_answers", { on, via });
+  }
+
+  /** Makes a remote key for the gateway, which opens this node only through it, and answers its token once with how an MCP client uses it. */
+  createRemoteKey(name?: string): Promise<NewRemoteKey> {
+    return this.command<OwnerResult<"remote_key_create">>("remote_key_create", { name });
+  }
+
+  /** Revokes every remote key for the gateway. */
+  revokeRemoteKeys(): Promise<Remote> {
+    return this.command<OwnerResult<"remote_revoke">>("remote_revoke");
+  }
+
+  /** Turns this node's own remote MCP address on or off, at the gateway named or the one it had (https://unbrowse.ai by default). The running node attaches or leaves within a few seconds. */
+  setRemote(on: boolean, gateway?: string): Promise<Remote> {
+    return this.command<OwnerResult<"remote_set">>("remote_set", { on, gateway });
+  }
+
+  /** This node's own remote MCP address at a gateway: on or off, the URL, and the live remote keys for it. */
+  remoteStatus(): Promise<Remote> {
+    return this.command<OwnerResult<"remote_status">>("remote_status");
   }
 
   /** Drops an agent's waiting bug report unsent. */

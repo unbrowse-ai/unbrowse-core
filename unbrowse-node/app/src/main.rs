@@ -4259,6 +4259,10 @@ fn main() {
                 tokio::time::sleep(prune::EVERY).await;
             }
         });
+        // This node's own remote MCP address, while the owner has it on (`unbrowse-node remote on`). It needs no chain
+        // and no peer network: it starts with the node, not after the chain.
+        let remote = node.clone();
+        tokio::spawn(sync::keep_running("remote", move || remote::keep_attached(remote.clone())));
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
         // batched, always inside the payer's window). Each step that can fail at boot is tried again until it
         // works, so a node that booted while its chain didn't answer comes all the way up once it does.
@@ -4267,9 +4271,6 @@ fn main() {
             start_chain(&n).await;
             let peers = n.clone();
             tokio::spawn(sync::keep_running("peers", move || join_peers(peers.clone(), port)));
-            // This node's own remote MCP address, while the owner has it on (`unbrowse-node remote on`).
-            let remote = n.clone();
-            tokio::spawn(sync::keep_running("remote", move || remote::keep_attached(remote.clone())));
             let watched = n.clone();
             tokio::spawn(sync::keep_running("what the node took", move || {
                 let n = watched.clone();
