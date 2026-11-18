@@ -438,6 +438,18 @@ pub fn misses_the_records(chosen: &[String], all: &[Field]) -> bool {
 /// only ever seen holding one record wraps the answer and is passed over for one that holds several: a page's state
 /// handed over as `clientData[0][1]` has every field of the page in that one "record", and its results in a list inside.
 fn richest_list<'f>(fields: &[&'f Field]) -> Option<&'f str> {
+    richest_list_of(fields, None)
+}
+
+/// Every list a path sits in, outermost first: `a[].b.c[].d` is in `a[]` and `a[].b.c[]`.
+fn lists_on_the_way(path: &str) -> Vec<&str> {
+    path.match_indices("[]").chain(path.match_indices("{}")).map(|(at, _)| &path[..at + 2]).collect()
+}
+
+/// [`richest_list`], choosing only among `among` where it is given: the lists' sizes still count every field under
+/// them.
+fn richest_list_of<'f>(fields: &[&'f Field], among: Option<&std::collections::HashSet<&str>>) -> Option<&'f str> {
+    let allowed = |l: &str| among.is_none_or(|a| a.contains(l));
     let mut by_list: std::collections::BTreeMap<&str, (usize, bool)> = std::collections::BTreeMap::new();
     for f in fields {
         let seen = by_list.entry(records_of(&f.path)).or_insert((0, true));
@@ -452,10 +464,10 @@ fn richest_list<'f>(fields: &[&'f Field]) -> Option<&'f str> {
     let most = |l: &str| fields.iter().filter(|f| records_of(&f.path) == l).map(|f| f.most).max().unwrap_or(0);
     let several: Vec<&str> = by_list.iter().filter(|(l, (_, sole))| !l.is_empty() && !*sole).map(|(l, _)| *l).collect();
     let held = |l: &str| by_list.iter().filter(|(m, _)| m.starts_with(l)).map(|(_, (n, _))| *n).sum::<usize>();
-    if let Some(best) = several.iter().copied().filter(|l| held(l) >= 3).max_by_key(|l| (most(l) * held(l), std::cmp::Reverse(l.len()))) {
+    if let Some(best) = several.iter().copied().filter(|l| allowed(l) && held(l) >= 3).max_by_key(|l| (most(l) * held(l), std::cmp::Reverse(l.len()))) {
         return Some(best);
     }
-    by_list.into_iter().filter(|(l, (n, _))| !l.is_empty() && *n >= 3).max_by_key(|(l, (n, sole))| (!*sole, *n, std::cmp::Reverse(l.len()))).map(|(l, _)| l)
+    by_list.into_iter().filter(|(l, (n, _))| !l.is_empty() && allowed(l) && *n >= 3).max_by_key(|(l, (n, sole))| (!*sole, *n, std::cmp::Reverse(l.len()))).map(|(l, _)| l)
 }
 
 
@@ -465,6 +477,12 @@ fn priced(f: &Field) -> bool {
     let figure = f.kind == "number" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
     // By its own key: a discount or a tax kept under `price` is a part of the price, not the price.
     f.kind == "money" || (figure && name_words(leaf(&f.path)).iter().any(|w| crate::goal::names_a_cost(w)))
+}
+
+/// How far down a record a field sits, from the path after the record (`.dates.startDate` is 2): its keys, and each list
+/// on the way as a step more (`.presaleDates[].startDateTime` is 3), a part kept in a list being further from the record.
+fn steps_down(rest: &str) -> usize {
+    keys(rest).len() + rest.matches("[]").count() + rest.matches("{}").count()
 }
 
 /// How deep a field sits in its record: the keys between the record and it (`items[].title` is 1, `items[].price.label.title` 3).
@@ -678,20 +696,48 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
         fields.iter().filter(|f| f.kind != "empty" && f.kind != "object" && (f.kind != "address" || goal_says(goal_text, &f.path)) && !in_a_menu(f) && !a_copy(f)).collect();
     let mut keep: Vec<&str> = Vec::new();
     // An answer with a list of records answers with them: the richest such list is its answer, and what sits outside
-    // every list (the request said back, the session, settings) is about the call.
-    let main_list = richest_list(&usable);
+    // every list (the request said back, the session, settings) is about the call. For a search, the richest list whose
+    // records say back what was asked, anywhere inside them: a page's state holds bigger lists beside its results (a
+    // catalog of every category, a filter's every brand), and the biggest was taken for the answer while the results
+    // went unread. A record's words may sit deep in its parts (a card's `infoFields[].fields[].paragraph.text`): every
+    // list on the way down to them says the search back.
+    let says_back = |f: &Field| !asked.is_empty() && f.whole.as_deref().or(f.example.as_deref()).is_some_and(|e| asked.iter().any(|a| e.to_lowercase().contains(a.as_str())));
+    let saying: std::collections::HashSet<&str> = usable.iter().filter(|f| says_back(f)).flat_map(|f| lists_on_the_way(&f.path)).collect();
+    let main_list = richest_list_of(&usable, Some(&saying)).or_else(|| richest_list(&usable));
     // The goal's own fields: named by a key, or shown by a look of their own.
+    let looks = |f: &Field, shape: Shape| match shape {
+        Shape::Money => f.kind == "money",
+        Shape::Link => f.kind == "link",
+        Shape::Date => f.kind == "date",
+        Shape::Plain => false,
+    };
+    // A look the goal asks for is the record's own: the nearest such field to the record's top, a list on the way
+    // counted as a step down. A record's parts (each artist's pictures, each presale's start and end) have that look
+    // too, and taken with it they filled the reply, which was then cut short of the records the page lists.
+    let nearest = |shape: Shape, list: &str| {
+        usable.iter().filter(|f| looks(f, shape) && f.path.starts_with(list)).map(|f| steps_down(&f.path[list.len()..])).min()
+    };
+    let nearest_named = |word: &str, list: &str| usable.iter().filter(|f| f.path.starts_with(list) && names(&f.path, word)).map(|f| steps_down(&f.path[list.len()..])).min();
     for f in &usable {
         let figure = f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
         // Outside the records, in an answer that has them, a key above the field names nothing: `request.search.root`
         // is no field of a search's.
         let beside = main_list.is_some() && records_of(&f.path).is_empty();
-        let by_name = wanted.iter().any(|w| (if beside { name_words(leaf(&f.path)).iter().any(|k| singular(k) == singular(&w.word)) } else { names(&f.path, &w.word) }) || (w.now && figure && traded(&f.path)));
-        let by_look = wanted.iter().any(|w| match w.shape {
-            Shape::Money => f.kind == "money",
-            Shape::Link => f.kind == "link",
-            Shape::Date => f.kind == "date",
-            Shape::Plain => false,
+        let by_name = wanted.iter().any(|w| {
+            let named = if beside { name_words(leaf(&f.path)).iter().any(|k| singular(k) == singular(&w.word)) } else { names(&f.path, &w.word) };
+            // A word the goal asks for is the record's own field too: the nearest the word names, not each part's.
+            let own = match main_list.filter(|l| f.path.starts_with(*l)) {
+                Some(list) => nearest_named(&w.word, list).is_none_or(|n| steps_down(&f.path[list.len()..]) <= n),
+                None => true,
+            };
+            (named && own) || (w.now && figure && traded(&f.path))
+        });
+        let by_look = wanted.iter().any(|w| {
+            looks(f, w.shape)
+                && match main_list.filter(|l| f.path.starts_with(*l)) {
+                    Some(list) => nearest(w.shape, list).is_none_or(|n| steps_down(&f.path[list.len()..]) <= n),
+                    None => true,
+                }
         });
         if (by_name || by_look) && f.kind != "long text" {
             keep.push(&f.path);
@@ -1430,6 +1476,29 @@ mod tests {
         for want in ["SearchListing.listingCards[].title", "SearchListing.listingCards[].price", "SearchListing.listingCards[].url"] {
             assert!(d.iter().any(|p| p == want), "{want} in {d:?}");
         }
+    }
+
+    /// A search's answer whose page state also holds a bigger list (a catalog of every category, keyed by id) answers
+    /// with the records that say the search back, however deep in their parts the words sit; and a record's own link
+    /// and date, not each of its parts' pictures and times, come back for a goal that asks for a link and a date.
+    #[test]
+    fn a_search_answers_with_the_records_that_say_it_back_not_the_biggest_list() {
+        let category = |i: usize| serde_json::json!({ "name": format!("Category {i}"), "slug": format!("cat-{i}"), "image_url": format!("https://shop.example/c/{i}.png"), "count": i });
+        let card = |i: usize, title: &str| serde_json::json!({ "productCard": { "id": format!("P{i}"), "price": format!("S${}", 400 + i), "deepLink": format!("https://shop.example/p/{i}"),
+            "listedAt": "2026-11-01T10:00:00Z", "infoFields": [{ "fields": [{ "paragraph": { "text": title } }] }],
+            "photos": [{ "url": format!("https://shop.example/img/{i}a.jpg"), "takenAt": "2026-10-01T10:00:00Z" }, { "url": format!("https://shop.example/img/{i}b.jpg"), "takenAt": "2026-10-02T10:00:00Z" }] } });
+        let titles = ["iPhone 15", "iPhone 15 Pro", "iPhone 15 Plus", "iPhone 15 Pro Max", "iPhone 16", "iPhone 14"];
+        let answer = serde_json::json!({
+            "Collection": { "collections": (0..60).map(|i| (format!("{i}"), category(i))).collect::<serde_json::Map<_, _>>() },
+            "Search": { "results": titles.iter().enumerate().map(|(i, t)| card(i, t)).collect::<Vec<_>>() }
+        });
+        let d = defaults(&paths(&answer), "search listings with title, price, date and link", &["iphone 15".into()]);
+        let results = |p: &String| p.starts_with("Search.results[]");
+        assert!(d.first().is_some_and(results), "the results come first: {d:?}");
+        for want in ["Search.results[].productCard.price", "Search.results[].productCard.deepLink", "Search.results[].productCard.listedAt"] {
+            assert!(d.iter().any(|p| p == want), "{want} in {d:?}");
+        }
+        assert!(!d.iter().any(|p| p.contains("photos[]")), "a record's link and date, not its photos': {d:?}");
     }
 
     /// Records keyed by their ids, alike in what they hold, are still read as one list, a field or two missing from some.
