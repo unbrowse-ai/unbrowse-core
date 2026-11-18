@@ -15250,6 +15250,51 @@ async fn e2e_a_crashed_tab_says_so_and_a_reload_brings_it_back() {
     let _ = execute_command(&json!({ "id": "7", "action": "close" }), &mut state).await;
 }
 
+/// A command already waiting on a tab when its renderer crashes ends with the crash, not at its timeout: the crash
+/// notice can land after the command was sent (a busy machine, or no pause between the two), and nothing else would
+/// answer it.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_command_waiting_when_its_tab_crashes_ends_with_the_crash() {
+    let (guard, _dir) = binding_test_env();
+    guard.set("AGENT_BROWSER_SESSION", "e2e-crash-while-waiting");
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "headless": true,
+                "args": ["--no-sandbox", "--disable-dev-shm-usage"]
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": "data:text/html,<title>alive</title>" }),
+            &mut state,
+        )
+        .await,
+    );
+    let (client, session) = {
+        let mgr = state.browser.as_ref().unwrap();
+        (mgr.client.clone(), mgr.active_session_id().unwrap().to_string())
+    };
+    // The crash and the command go out together: the command is sent before the crash notice can arrive.
+    let evaluate = json!({ "id": "3", "action": "page_evaluate", "script": "1" });
+    let crash = client.send_command_no_wait("Page.crash", None, Some(&session));
+    let asked = std::time::Instant::now();
+    let (_, resp) = tokio::join!(crash, execute_command(&evaluate, &mut state));
+    assert_eq!(resp["code"], "tab_crashed", "got: {resp}");
+    assert!(asked.elapsed() < std::time::Duration::from_secs(10), "took {:?}", asked.elapsed());
+
+    assert_success(&execute_command(&json!({ "id": "4", "action": "reload" }), &mut state).await);
+    assert_evaluate(&mut state, "5", "document.title", json!("alive")).await;
+    let _ = execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_pin_tab_rebinds_after_daemon_restart() {
