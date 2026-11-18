@@ -5581,16 +5581,25 @@ fn needs_the_page(route: &Route) -> bool {
     laid.steps.iter().any(|s| s.page || s.holes.iter().any(|h| h.ways.first().is_none_or(|w| w.rung >= 3)))
 }
 
+/// A wall the walk shows read from a walk that ended on `Loading` (`stood_in_the_way`): a sign-in, a check or a door.
+/// `None` when the walk only loaded a page with no wall — then a warm rewalk is still worth it. This lets a bounced
+/// walk be read from its own trace before a rewalk would mask the bounce with a second `Loading`.
+fn wall_read(trace: &Trace, url: &str) -> Option<Unlearned> {
+    match stood_in_the_way(trace, url, Unlearned::Loading) {
+        Unlearned::Loading => None,
+        read => Some(read),
+    }
+}
+
 fn learn_goal_from(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>, id: &str) -> Result<(Route, &'static str), Unlearned> {
     let id = id.to_string();
     eye(Eye::Started { walk: id.clone(), url: url.to_string(), goal: goal.to_string(), agent: who.to_string() });
     let mut r = pick_and_keep(walks, url, goal, who, &id, eye, node, false);
-    // A walk the site bounced to a sign-in or a wall is already read from this walk (`stood_in_the_way` → the detour):
-    // it won't be helped by a warm rewalk (the site bounces it again), and it must not be surfaced as "the page needs
-    // clicks". Read it now, before the rewalk below would mask it with a second Loading on a trace that no longer holds
-    // the bounce.
+    // A walk the site bounced to a sign-in or a wall is already read from this walk (`wall_read`): it won't be helped
+    // by a warm rewalk (the site bounces it again), and it must not be surfaced as "the page needs clicks". Read it
+    // now, before the rewalk below would mask it with a second Loading on a trace that no longer holds the bounce.
     if matches!(r, Err(Unlearned::Loading)) {
-        if let Some(read) = walks.0.locked().get(&id).map(|w| stood_in_the_way(&w.trace, url, Unlearned::Loading)).filter(|u| !matches!(u, Unlearned::Loading)) {
+        if let Some(read) = walks.0.locked().get(&id).and_then(|w| wall_read(&w.trace, url)) {
             r = Err(read);
         }
     }
@@ -10905,6 +10914,11 @@ mod tests {
         let door = stood_in_the_way(&walk(vec![refused.clone()]), url, Unlearned::Loading);
         assert_eq!(kind(&door).0, Outcome::Refused);
         assert_eq!(door.to_string(), NEEDS_HANDS);
+        // `wall_read`: a Loading walk that shows a wall is read as that wall (so a warm rewalk can't mask a bounce);
+        // a plain page that merely loaded is None, and a rewalk is still worth it.
+        assert_eq!(wall_read(&walk(vec![check.clone()]), url).map(|u| u.outcome().0), Some(Outcome::Challenge));
+        assert_eq!(wall_read(&walk(vec![sign_in.clone()]), url).map(|u| u.outcome().0), Some(Outcome::NeedsPerson));
+        assert!(wall_read(&walk(vec![page.clone()]), url).is_none());
         assert!(matches!(stood_in_the_way(&walk(vec![page.clone()]), url, Unlearned::Loading), Unlearned::Loading), "nothing read, nothing changed");
         // The page's own ask refused is a door, unless the walk was sent on to a check.
         let asked = Unlearned::Door("the site refused the page's own call for \"lamp\": it was asked too often (429)".into(), "learn.the_pages_ask_was_refused");
