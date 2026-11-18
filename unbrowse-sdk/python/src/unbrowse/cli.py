@@ -384,5 +384,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     return run(program, rest)
 
 
+
+def ratchet_demo(n: int) -> str:
+    """Throwaway (UNB-208 ratchet demo, never merged): no test calls this."""
+    if n > 0:
+        return "positive"
+    return "not positive"
+
+
 if __name__ == "__main__":
     sys.exit(main())
