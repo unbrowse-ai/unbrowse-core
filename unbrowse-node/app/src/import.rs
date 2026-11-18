@@ -1,11 +1,14 @@
 //! Importing a site's session: its cookies, kept as the node's session for that host (`jars/<host>.json`, which calls
 //! send) and put in the node's browser profile for the site (`profiles/<host>`, which browsing opens), so the first
 //! call and the first page are both already signed in, instead of walking the login page. One site at a time, on the
-//! owner's word, from one of two sources:
+//! owner's word, or by the node itself when a page it walks sends it to the site's sign-in ([`when_signed_out`]),
+//! from one of two sources:
 //!
-//! - **The owner's browser on this machine** ([`session`]). The node copies that browser's cookie store into a
-//!   throwaway profile, opens it headless, and asks the browser (over DevTools) for the cookies it holds. The browser
-//!   decrypts them, as it does for the owner; the node never reads the cookie store itself.
+//! - **The owner's browsers on this machine** ([`session`]). The node copies each real browser's cookie store into a
+//!   throwaway profile, opens it headless in that same browser, and asks the browser (over DevTools) for the cookies it
+//!   holds. The browser decrypts them, as it does for the owner; the node never reads the cookie store itself. Every
+//!   browser the node can drive is tried, not only the one it browses with, so the owner's session is found whichever
+//!   browser they signed in with.
 //! - **A cookie file the owner exported** ([`session_from`]), for a node with no browser signed in (a server, say): a
 //!   cookie extension's JSON export, a Netscape `cookies.txt`, a Playwright or Puppeteer storage state, DevTools'
 //!   cookies, or a bare `Cookie:` header.
@@ -93,32 +96,263 @@ pub struct Kept {
     pub profile_error: Option<String>,
 }
 
-/// Imports the owner's browser session for `host`: the cookies that browser would send to it.
+/// Imports the owner's browser session for `host`: the cookies any browser on this machine would send to it. Every
+/// real browser the node can drive is read, not only the one it browses with, so the session is found whichever
+/// browser the owner signed in with. Each browser's cookies are read by that same browser (it holds the key that
+/// decrypts them), from a throwaway copy of its cookie store; another site's cookies are dropped before anything is
+/// kept, as ever.
 pub fn session(host: &str) -> Result<Kept, String> {
+    // A public peer reads no one's browser for a session (`gateway.no-credentials`).
+    if crate::remote::public_home() {
+        return Err("a public peer reads no one's browser for a session".into());
+    }
     let host = host_arg(host)?;
-    let exe = browsers::current().ok_or_else(browsers::missing)?;
-    let name = browsers::name_of(&exe).unwrap_or_else(|| "your browser".into());
-    let profile = browsers::profile_dir(&exe).ok_or_else(|| format!("the node doesn't know where {name} keeps its cookies on this machine"))?;
+    let sources = cookie_sources();
+    if sources.is_empty() {
+        return Err(format!(
+            "no ordinary browser here to read a session from (the node's own downloaded browser holds no sign-in). Sign in to {host} in a normally installed Chrome, Chromium, Brave, Edge or Vivaldi, or export the cookies and import the file (`unbrowse-node session import {host} --from cookies.json`)"
+        ));
+    }
 
     let import = store::home().join("import");
     leave_no_copies(&import, std::process::id());
-    let work = import.join(format!("{}-{}", session_name(&host), std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    let copied = copy_cookie_store(&profile, &work.join("profile"))?;
-    if !copied {
+
+    let mut held = Vec::new();
+    let mut had_store: Vec<String> = Vec::new();
+    let mut unread: Vec<String> = Vec::new();
+    for (name, exe, profile) in &sources {
+        let work = import.join(format!("{}-{}-{}", session_name(&host), session_name(name), std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
-        return Err(format!("{name} has no cookies here yet: open {host} in it and sign in, then try again"));
+        match copy_cookie_store(profile, &work.join("profile")) {
+            Ok(true) => {
+                had_store.push(name.clone());
+                match read_cookies(exe, &work) {
+                    Ok(cookies) => held.extend(cookies),
+                    Err(e) => unread.push(format!("{name}: {e}")),
+                }
+            }
+            Ok(false) => {}
+            Err(e) => unread.push(format!("{name}: {e}")),
+        }
+        let _ = std::fs::remove_dir_all(&work);
     }
 
-    let held = read_cookies(&exe, &work);
-    let _ = std::fs::remove_dir_all(&work);
-    let mine = for_host(&host, held?, store::now() as f64);
-    if mine.is_empty() {
-        return Err(format!(
-            "no cookies for {host} in {name}. Sign in to {host} there first; if you already are, {name} may lock its cookies to itself (app-bound encryption): export them to a file and import that (`unbrowse-node session import {host} --from cookies.json`), or sign in through Unbrowse once instead"
-        ));
+    if had_store.is_empty() {
+        let tried = sources.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+        return Err(format!("no browser here has cookies yet (looked in {tried}): open {host} in your browser and sign in, then try again"));
     }
-    keep(&host, mine, &name)
+    let mut mine = for_host(&host, held, store::now() as f64);
+    // The browser gave none, though its store holds the host's: on macOS a browser launched on a copy of the store may
+    // be refused its own key (Chrome 158 can no longer open a copied store, and drops every cookie in it). The node
+    // then opens the store itself, with the browser's key from the keychain (`direct`).
+    #[cfg(target_os = "macos")]
+    if mine.is_empty() {
+        for (name, exe, profile) in &sources {
+            match direct::read(exe, profile, &host) {
+                Ok(cookies) => mine.extend(for_host(&host, cookies, store::now() as f64)),
+                Err(e) => unread.push(format!("{name}, read directly: {e}")),
+            }
+        }
+    }
+    if mine.is_empty() {
+        let read = had_store.join(", ");
+        let mut msg = format!(
+            "no cookies for {host} in your browsers ({read}). Sign in to {host} in one of them first; if you already are, that browser may lock its cookies to itself (app-bound encryption): export them to a file and import that (`unbrowse-node session import {host} --from cookies.json`), or sign in through Unbrowse once instead"
+        );
+        if !unread.is_empty() {
+            msg.push_str(&format!(". Couldn't read: {}", unread.join("; ")));
+        }
+        return Err(msg);
+    }
+    keep(&host, mine, &had_store.join(", "))
+}
+
+/// The owner's browsers on this machine the node can read a cookie store from: every real browser it can drive, not
+/// the Chrome for Testing it downloaded (which holds no one's session), one entry per cookie-store directory so a
+/// family that shows up under two names is read once. Each is (name, program, the directory it keeps its cookies in).
+fn cookie_sources() -> Vec<(String, String, PathBuf)> {
+    dedupe_sources(browsers::found(), browsers::profile_dir)
+}
+
+/// Drops the node's own downloaded browser and any second name for a cookie store already taken, keeping the browsers
+/// to read a session from. The profile lookup is passed in so this is tested without the machine's real browsers.
+fn dedupe_sources(found: Vec<browsers::Found>, profile_dir: impl Fn(&str) -> Option<PathBuf>) -> Vec<(String, String, PathBuf)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for f in found {
+        if f.downloaded {
+            continue;
+        }
+        let Some(dir) = profile_dir(&f.path) else { continue };
+        if seen.insert(dir.clone()) {
+            out.push((f.name, f.path, dir));
+        }
+    }
+    out
+}
+
+/// How long after the node last reached for the owner's browser session for a site it waits to reach for it again by
+/// itself: the owner may sign in there meanwhile, but a browser that holds no session for the site isn't opened
+/// headless on every page of it.
+const SIGNED_OUT_AGAIN: Duration = Duration::from_secs(10 * 60);
+
+/// The owner's browser session for `host`, imported by the node itself because a page of the site sent the node to its
+/// sign-in: the owner is signed in there in their own browser, so the node is too, with no window to click. At most
+/// once per site in [`SIGNED_OUT_AGAIN`] (`None` when it was reached for within that), whatever the import answered,
+/// so a site the owner isn't signed in to costs one headless open of their browser, not one per page.
+pub fn when_signed_out(host: &str) -> Option<Result<Kept, String>> {
+    static TRIED: std::sync::Mutex<BTreeMap<String, std::time::Instant>> = std::sync::Mutex::new(BTreeMap::new());
+    let mut tried = TRIED.lock().unwrap_or_else(|p| p.into_inner());
+    reach_again(&mut tried, &site_of(host), std::time::Instant::now()).then(|| session(host))
+}
+
+/// Whether the node reaches for `site`'s session now, `tried` holding when it last did for each site: not within
+/// [`SIGNED_OUT_AGAIN`] of the last time. A yes is noted as the last time.
+fn reach_again(tried: &mut BTreeMap<String, std::time::Instant>, site: &str, now: std::time::Instant) -> bool {
+    if tried.get(site).is_some_and(|at| now.saturating_duration_since(*at) < SIGNED_OUT_AGAIN) {
+        return false;
+    }
+    tried.insert(site.to_string(), now);
+    true
+}
+
+/// Reading a Chromium-family browser's cookie store on macOS without the browser: the store is SQLite (read with the
+/// system's `sqlite3`, read-only, as the file stands), and each value is sealed `v10`: AES-128-CBC under a key
+/// PBKDF2-derived from the browser's "Safe Storage" keychain password. A store at schema 24 and up puts the SHA-256 of
+/// the cookie's domain before each value. Only the host's rows (and its parents') are opened; no value is printed or
+/// logged. The keychain asks the owner once whether this program may use the browser's key.
+#[cfg(target_os = "macos")]
+mod direct {
+    use super::Cookie;
+    use std::path::Path;
+
+    /// Microseconds from 1601-01-01 (the browser's epoch) to 1970-01-01.
+    const WINDOWS_EPOCH_US: i64 = 11_644_473_600_000_000;
+
+    pub fn read(exe: &str, profile: &Path, host: &str) -> Result<Vec<Cookie>, String> {
+        let stores: Vec<_> = ["Default/Cookies", "Default/Network/Cookies"].iter().map(|rel| profile.join(rel)).filter(|p| p.is_file()).collect();
+        let mut out = Vec::new();
+        let mut key = None;
+        for store in stores {
+            let rows = rows_for(&store, host)?;
+            if rows.is_empty() {
+                continue;
+            }
+            if key.is_none() {
+                let (service, account) = crate::browsers::safe_storage(exe).ok_or("the node doesn't know where this browser keeps its key")?;
+                let secret = keyring::Entry::new(service, account).and_then(|e| e.get_password()).map_err(|e| format!("its key ({service}) didn't read: {e}"))?;
+                key = Some(derive(secret.as_bytes()));
+            }
+            let prefixed = schema(&store)? >= 24;
+            out.extend(rows.into_iter().filter_map(|r| r.cookie(key.as_ref().expect("read above"), prefixed)));
+        }
+        Ok(out)
+    }
+
+    /// The key a v10 value is sealed under: PBKDF2-HMAC-SHA1 of the keychain password, "saltysalt", 1003 rounds.
+    pub fn derive(secret: &[u8]) -> [u8; 16] {
+        let mut key = [0u8; 16];
+        pbkdf2::pbkdf2_hmac::<sha1::Sha1>(secret, b"saltysalt", 1003, &mut key);
+        key
+    }
+
+    /// A v10 value opened: the plaintext, less the domain's SHA-256 a schema-24 store puts first. None for another kind
+    /// of value or one that doesn't open.
+    pub fn open(key: &[u8; 16], sealed: &[u8], prefixed: bool) -> Option<Vec<u8>> {
+        use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+        let body = sealed.strip_prefix(b"v10")?;
+        let mut buf = body.to_vec();
+        let plain = cbc::Decryptor::<aes::Aes128>::new(key.into(), &[b' '; 16].into()).decrypt_padded_mut::<Pkcs7>(&mut buf).ok()?.to_vec();
+        Some(if prefixed && plain.len() >= 32 { plain[32..].to_vec() } else { plain })
+    }
+
+    pub struct Row {
+        pub host_key: String,
+        pub name: String,
+        pub path: String,
+        pub expires_utc: i64,
+        pub secure: bool,
+        pub http_only: bool,
+        pub same_site: i64,
+        pub sealed: Vec<u8>,
+        pub value: String,
+    }
+
+    impl Row {
+        pub fn cookie(self, key: &[u8; 16], prefixed: bool) -> Option<Cookie> {
+            let value = if self.sealed.is_empty() { self.value } else { String::from_utf8(open(key, &self.sealed, prefixed)?).ok()? };
+            Some(Cookie {
+                host_only: !self.host_key.starts_with('.'),
+                domain: self.host_key.trim_start_matches('.').to_string(),
+                name: self.name,
+                value,
+                path: self.path,
+                secure: self.secure,
+                http_only: self.http_only,
+                expires: (self.expires_utc > 0).then(|| (self.expires_utc - WINDOWS_EPOCH_US) as f64 / 1e6),
+                same_site: match self.same_site {
+                    0 => Some("None".into()),
+                    1 => Some("Lax".into()),
+                    2 => Some("Strict".into()),
+                    _ => None,
+                },
+            })
+        }
+    }
+
+    /// The store's rows a browser would send to `host`: set for it, or for a domain above it. `host` is a host name
+    /// (`import::host_arg`: letters, digits, dots and dashes), so it goes into the query as it is.
+    fn rows_for(store: &Path, host: &str) -> Result<Vec<Row>, String> {
+        let labels: Vec<&str> = host.split('.').collect();
+        let mut domains = Vec::new();
+        for i in 0..labels.len().saturating_sub(1) {
+            let d = labels[i..].join(".");
+            domains.push(format!("'{d}'"));
+            domains.push(format!("'.{d}'"));
+        }
+        let sql = format!(
+            "select host_key, name, path, expires_utc, is_secure, is_httponly, samesite, hex(encrypted_value), value from cookies where host_key in ({})",
+            domains.join(",")
+        );
+        let text = query(store, &sql)?;
+        Ok(text.split('\x1e').filter(|l| !l.is_empty()).filter_map(parse).collect())
+    }
+
+    pub fn parse(line: &str) -> Option<Row> {
+        let f: Vec<&str> = line.split('\x1f').collect();
+        if f.len() != 9 {
+            return None;
+        }
+        Some(Row {
+            host_key: f[0].into(),
+            name: f[1].into(),
+            path: f[2].into(),
+            expires_utc: f[3].parse().unwrap_or(0),
+            secure: f[4] == "1",
+            http_only: f[5] == "1",
+            same_site: f[6].parse().unwrap_or(-1),
+            sealed: hex::decode(f[7]).ok()?,
+            value: f[8].into(),
+        })
+    }
+
+    fn schema(store: &Path) -> Result<i64, String> {
+        Ok(query(store, "select value from meta where key = 'version'")?.trim_end_matches('\x1e').trim().parse().unwrap_or(0))
+    }
+
+    /// One read-only query of the store as it stands on disk (`immutable`: the running browser's lock isn't waited on),
+    /// fields split by 0x1f and rows by 0x1e.
+    fn query(store: &Path, sql: &str) -> Result<String, String> {
+        let uri = format!("file:{}?immutable=1", store.display());
+        let out = std::process::Command::new("/usr/bin/sqlite3")
+            .args(["-readonly", "-separator", "\x1f", "-newline", "\x1e", &uri, sql])
+            .output()
+            .map_err(|e| format!("sqlite3 didn't run: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("the store didn't read: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        String::from_utf8(out.stdout).map_err(|_| "the store's rows aren't text".to_string())
+    }
 }
 
 /// Takes away the copies of a cookie store an import that was killed left behind: each is named for the process that made
@@ -145,18 +379,20 @@ pub fn session_from(host: &str, text: &str) -> Result<Kept, String> {
 
 /// Keeps `host`'s cookies as its session for calls, and puts them in the node's browser profile for the site.
 fn keep(host: &str, mine: Vec<Cookie>, from: &str) -> Result<Kept, String> {
-    let jar = jar_of(&mine);
+    let before: std::collections::HashMap<String, String> = store::read_json::<BTreeMap<String, String>>(&store::jar_path(host), &unbrowse_files::JAR).into_iter().collect();
+    let lines = lines_of(&mine);
+    let jar: BTreeMap<String, String> = lines.iter().map(|(k, l)| (k.clone(), l.value.clone())).collect();
     store::write_json(&store::jar_path(host), &unbrowse_files::JAR, &jar)?;
     // The export says how far each cookie went (its domain, and whether it was the host's own): the reach of the
     // cookies the jar kept is rewritten beside the jar, whole, as the jar is, so calls send them where the browser
     // this came from would — down the site for a domain cookie, its host alone for a host-only one, which then has
     // no reach to keep. An import that brings no reach says so rather than leaving the last one standing.
-    let scope: BTreeMap<&String, String> = mine
-        .iter()
-        .filter(|c| !c.host_only && !c.domain.is_empty() && jar.get(&c.name).is_some_and(|v| *v == c.value))
-        .map(|c| (&c.name, format!(".{}", c.domain.trim_start_matches('.').to_ascii_lowercase())))
-        .collect();
+    // Each kept value with its own line's reach, path, HttpOnly and life (`lines_of`), never another cookie's.
+    let scope: BTreeMap<&String, String> = lines.iter().filter_map(|(k, l)| l.domain.clone().map(|d| (k, d))).collect();
     store::write_json(&store::jar_scope_path(host), &unbrowse_files::JAR, &scope)?;
+    let facts: std::collections::HashMap<String, unbrowse_learn::mint::CookieFacts> =
+        lines.iter().map(|(k, l)| (k.clone(), unbrowse_learn::mint::CookieFacts { path: l.path.clone(), http_only: l.http_only, expires: l.expires })).collect();
+    unbrowse_learn::client::note_cookie_facts(&store::jars_dir(), host, &facts, &before);
     let (profiles, profile_error) = match into_profiles(host, &mine) {
         Ok(n) => (n, None),
         Err(e) => (0, Some(e)),
@@ -228,12 +464,7 @@ fn copy_cookie_store(profile: &Path, into: &Path) -> Result<bool, String> {
 /// browser itself (`Storage.getCookies`): the browser CLI's `cookies get` asks the page, which holds only what the page
 /// it shows can send, and nothing is open here.
 fn read_cookies(exe: &str, work: &Path) -> Result<Vec<Cookie>, String> {
-    let options = agent_browser_core::cdp::chrome::LaunchOptions {
-        headless: true,
-        executable_path: Some(exe.to_string()),
-        profile: Some(work.join("profile").display().to_string()),
-        ..Default::default()
-    };
+    let options = reading(exe, work, unbrowse_learn::proxy::switches()?);
     let mut chrome = agent_browser_core::cdp::chrome::launch_chrome(&options).map_err(|e| format!("the node's browser didn't open: {e}"))?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     let read = rt.block_on(async {
@@ -247,6 +478,22 @@ fn read_cookies(exe: &str, work: &Path) -> Result<Vec<Cookie>, String> {
 }
 
 // ---- reading cookie files ----
+
+/// How the owner's browser is opened on the copy of its cookie store. It loads no page, but it is a browser on the
+/// owner's profile all the same: it runs inside the egress rule (`switches`) like every browser the node launches. It
+/// keeps the system keychain: the owner's cookies are sealed under the key their browser keeps there (on macOS, its
+/// "Safe Storage" item), and a browser given a stand-in keychain can't open them, so it drops every one and the
+/// import finds no session where the owner is signed in.
+fn reading(exe: &str, work: &Path, switches: Vec<String>) -> agent_browser_core::cdp::chrome::LaunchOptions {
+    agent_browser_core::cdp::chrome::LaunchOptions {
+        headless: true,
+        executable_path: Some(exe.to_string()),
+        profile: Some(work.join("profile").display().to_string()),
+        args: switches,
+        use_real_keychain: true,
+        ..Default::default()
+    }
+}
 
 /// The cookies in a file the owner exported. The format is read from the text: JSON (a list of cookies, or an object
 /// holding one under `cookies`), a Netscape `cookies.txt`, or a `Cookie:` header. A header's cookies have no domain of
@@ -365,12 +612,27 @@ fn for_host(host: &str, all: Vec<Cookie>, now: f64) -> Vec<Cookie> {
 }
 
 /// The session a call sends: a name→value jar, the most specific cookie of each name.
+#[cfg(test)]
 fn jar_of(mine: &[Cookie]) -> BTreeMap<String, String> {
-    let mut jar = BTreeMap::new();
+    lines_of(mine).into_iter().map(|(k, l)| (k, l.value)).collect()
+}
+
+/// The one cookie per name the jar keeps of an export, the jar's way (`mint::keep_line`): of two of one name with
+/// different reaches or paths, the narrower, its value with its own line's reach, path, HttpOnly and life.
+fn lines_of(mine: &[Cookie]) -> BTreeMap<String, unbrowse_learn::mint::CookieLine> {
+    let mut kept: BTreeMap<String, unbrowse_learn::mint::CookieLine> = BTreeMap::new();
     for c in mine {
-        jar.entry(c.name.clone()).or_insert_with(|| c.value.clone());
+        let line = unbrowse_learn::mint::CookieLine {
+            value: c.value.clone(),
+            domain: (!c.host_only && !c.domain.is_empty()).then(|| format!(".{}", c.domain.trim_start_matches('.').to_ascii_lowercase())),
+            path: Some(c.path.clone()).filter(|p| p.starts_with('/')).unwrap_or_else(|| "/".into()),
+            http_only: c.http_only,
+            expires: c.expires,
+        };
+        let held = kept.remove(&c.name);
+        kept.insert(c.name.clone(), unbrowse_learn::mint::keep_line(held, line));
     }
-    jar
+    kept
 }
 
 /// Whether a cookie set for `domain` is sent to `host`: the host is that domain, or a name under it.
@@ -455,6 +717,8 @@ fn into_closed_profile(rt: &tokio::runtime::Runtime, exe: &str, profile: &Path, 
         headless: true,
         executable_path: Some(exe.to_string()),
         profile: Some(profile.display().to_string()),
+        // Inside the egress rule like every browser the node launches, or not at all.
+        args: unbrowse_learn::proxy::switches()?,
         ..Default::default()
     };
     let mut chrome = agent_browser_core::cdp::chrome::launch_chrome(&options)
@@ -524,6 +788,60 @@ mod tests {
         });
         assert_eq!((took, through_the_browser), (Ok(2), 1));
         assert!(each_profile(None, false, vec![a.clone()], |_| Err("locked".into())).unwrap_err().contains("locked"));
+    }
+
+    /// The owner's browser reads its own cookie store with its own keychain: given a stand-in one, it can't open the
+    /// sealed cookies, drops them all, and an owner signed in to the site imports no session (seen with every site on
+    /// macOS, where the import said "no cookies" for a site the browser held a live sign-in for).
+    #[test]
+    fn the_owners_browser_reads_its_cookies_with_its_own_keychain() {
+        let options = reading("/Applications/Browser.app/Contents/MacOS/Browser", Path::new("/tmp/work"), Vec::new());
+        assert!(options.use_real_keychain && options.headless);
+        assert_eq!(options.profile.as_deref(), Some("/tmp/work/profile"));
+    }
+
+    /// Chrome 158 launched on a copy of the owner's cookie store is refused its key and drops every cookie, so the node
+    /// opens the store itself: a v10 value, sealed as Chromium seals it, opens to the value, less the domain's SHA-256 a
+    /// schema-24 store puts first; a row reads as the cookie a browser would send; a value under another key opens to
+    /// nothing, never to a wrong value.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_browsers_sealed_cookie_opens_with_its_key() {
+        use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+        use sha2::Digest;
+        let key = direct::derive(b"the browser's safe storage password");
+        let seal = |key: &[u8; 16], plain: &[u8]| {
+            let mut out = b"v10".to_vec();
+            let mut buf = plain.to_vec();
+            buf.resize(plain.len() + 16, 0);
+            let sealed = cbc::Encryptor::<aes::Aes128>::new(key.into(), &[b' '; 16].into()).encrypt_padded_mut::<Pkcs7>(&mut buf, plain.len()).unwrap();
+            out.extend_from_slice(sealed);
+            out
+        };
+        let mut prefixed = sha2::Sha256::digest(b".www.loom.example").to_vec();
+        prefixed.extend(b"s%3Asession-value");
+        assert_eq!(direct::open(&key, &seal(&key, &prefixed), true).as_deref(), Some(&b"s%3Asession-value"[..]));
+        assert_eq!(direct::open(&key, &seal(&key, b"plain"), false).as_deref(), Some(&b"plain"[..]), "an older store has no prefix");
+        let other = direct::derive(b"another browser's password");
+        assert!(direct::open(&other, &seal(&key, b"plain"), false).is_none_or(|p| p != b"plain"), "another key never opens it to the value");
+        assert_eq!(direct::open(&key, b"v20abc", false), None, "another kind of seal isn't guessed at");
+        let line = format!(".www.loom.example\x1fconnect.sid\x1f/\x1f{}\x1f1\x1f1\x1f1\x1f{}\x1f", 13_441_000_000_000_000i64 + 11_644_473_600_000_000, hex::encode_upper(seal(&key, &prefixed)));
+        let c = direct::parse(&line).unwrap().cookie(&key, true).unwrap();
+        assert_eq!((c.name.as_str(), c.value.as_str(), c.domain.as_str(), c.host_only), ("connect.sid", "s%3Asession-value", "www.loom.example", false));
+        assert!(c.secure && c.http_only && c.same_site.as_deref() == Some("Lax"));
+        assert_eq!(c.expires, Some(13_441_000_000.0));
+        assert!(c.sent_to("www.loom.example"));
+    }
+
+    /// A site the node found itself signed out of is reached for in the owner's browser once, not on every page of it:
+    /// a browser holding no session for the site is opened headless once in ten minutes, and another site is its own.
+    #[test]
+    fn a_signed_out_site_is_reached_for_once_in_a_while() {
+        let (mut tried, at) = (BTreeMap::new(), std::time::Instant::now());
+        assert!(reach_again(&mut tried, "x.com", at));
+        assert!(!reach_again(&mut tried, "x.com", at + Duration::from_secs(60)), "not again on the next page");
+        assert!(reach_again(&mut tried, "github.com", at), "another site is its own");
+        assert!(reach_again(&mut tried, "x.com", at + SIGNED_OUT_AGAIN), "and again once the wait is over");
     }
 
     /// A copy of the owner's whole cookie store left by a killed import goes at the next one.
@@ -619,6 +937,46 @@ mod tests {
         assert!(!jar.contains_key("old"), "an expired cookie is left out");
         assert_eq!(jar.len(), 2);
         assert!(mine.iter().all(|c| c.sent_to("app.shop.com")), "nothing else reaches the browser profile either");
+    }
+
+    /// Import reads every real browser once: the node's own downloaded Chrome for Testing is left out (it holds no
+    /// one's session), a browser whose cookie-store directory the node can't place is left out, and a family that
+    /// shows up under two names is read once.
+    #[test]
+    fn import_reads_each_real_browser_once() {
+        let found = vec![
+            browsers::Found { name: "Chrome for Testing".into(), path: "/opt/cft/chrome".into(), downloaded: true },
+            browsers::Found { name: "Chromium".into(), path: "/usr/bin/chromium".into(), downloaded: false },
+            browsers::Found { name: "Chromium (snap)".into(), path: "/snap/bin/chromium".into(), downloaded: false },
+            browsers::Found { name: "Brave".into(), path: "/usr/bin/brave-browser".into(), downloaded: false },
+            browsers::Found { name: "Mystery".into(), path: "/opt/mystery/browser".into(), downloaded: false },
+        ];
+        let home = |exe: &str| {
+            if exe.contains("chromium") {
+                Some(PathBuf::from("/home/me/.config/chromium"))
+            } else if exe.contains("brave") {
+                Some(PathBuf::from("/home/me/.config/brave"))
+            } else {
+                None
+            }
+        };
+        let got = dedupe_sources(found, home);
+        let names: Vec<&str> = got.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, ["Chromium", "Brave"], "downloaded, unplaceable and same-store browsers are left out");
+    }
+
+    /// An export holding two cookies of one name keeps one, the jar's way: the narrower, its value with its own line's
+    /// reach, path, HttpOnly and life, never another cookie's.
+    #[test]
+    fn an_imported_value_travels_with_its_own_lines_reach() {
+        let mut admin = cookie("pair", "app.shop.com", true, "/barbaz");
+        admin.http_only = false;
+        let mut wide = cookie("pair", "shop.com", false, "/foo");
+        wide.http_only = true;
+        for order in [vec![wide.clone(), admin.clone()], vec![admin.clone(), wide.clone()]] {
+            let kept = &lines_of(&order)["pair"];
+            assert_eq!((kept.value.as_str(), kept.domain.as_deref(), kept.path.as_str(), kept.http_only), ("pair@app.shop.com/barbaz", None, "/barbaz", true));
+        }
     }
 
     /// The files owners export, each read into the same cookies: a cookie extension's JSON, Playwright's storage state,

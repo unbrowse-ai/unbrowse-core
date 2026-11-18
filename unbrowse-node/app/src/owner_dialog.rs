@@ -335,6 +335,79 @@ pub fn set_payment_approver(keys: &dyn KeyStore, approver: &str, who: &str) -> R
     Ok(now)
 }
 
+// ---- asks answered from another device (UNB-147) ----
+
+/// The label the remote-answers seal is made under.
+const REMOTE_SEAL: &str = "remote-answers";
+
+/// Whether an agent's ask for the owner (`ask_owner`: a sign-in, a two-step code) may be answered from another device
+/// through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner
+/// when a device of theirs is watching (`hands::away_there`) though no window is open here, and `hands_answer` types
+/// the code the owner sends into the page's code field, as their own typing, never shown to an agent.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct RemoteAnswers {
+    pub on: bool,
+    /// When the owner turned it on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
+/// Where it is kept: beside the payment approver, sealed with the node's key, so a hand edit never turns it on.
+pub fn remote_answers_file() -> std::path::PathBuf {
+    store::home().join("owner.remote-answers")
+}
+
+/// Whether asks may be answered from another device now. Anything but a record this node's key sealed is off.
+pub fn remote_answers(keys: Option<&dyn KeyStore>) -> RemoteAnswers {
+    let off = RemoteAnswers { on: false, since: None };
+    let Some(keys) = keys else { return off };
+    let Ok(text) = std::fs::read_to_string(remote_answers_file()) else { return off };
+    let Ok(r) = serde_json::from_str::<ApproverRecord>(&text) else { return off };
+    let Ok(root) = RootKey::load(keys) else { return off };
+    if r.approver == "on" && unbrowse_core::owner_pass::sealed_text(&root, REMOTE_SEAL, &format!("on {}", r.since), &r.mac) {
+        RemoteAnswers { on: true, since: Some(r.since) }
+    } else {
+        off
+    }
+}
+
+/// Turns answering from another device on (on the owner's yes in the dialog: `commands::asks_the_owner`) or off (asks
+/// nothing: it only makes the node ask at the screen again).
+pub fn set_remote_answers(keys: &dyn KeyStore, on: bool, who: &str) -> Result<RemoteAnswers, String> {
+    let path = remote_answers_file();
+    if on {
+        let since = store::now();
+        let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+        let mac = unbrowse_core::owner_pass::seal_text(&root, REMOTE_SEAL, &format!("on {since}"));
+        let text = serde_json::to_string(&ApproverRecord { approver: "on".into(), since, mac }).map_err(|e| e.to_string())?;
+        unbrowse_files::private::write(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    } else {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    let now = remote_answers(Some(keys));
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: who.into(),
+        site: String::new(),
+        what: if now.on {
+            "Let a device of yours answer agents' sign-in and code asks away from this screen (Telegram, say)".into()
+        } else {
+            "Agents' sign-in and code asks wait on this screen again".into()
+        },
+        kind: "hands".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(now)
+}
+
 // ---- the owner passphrase ----
 
 /// Where the owner passphrase's sealed hash is kept: beside the owner's token, readable by the owner's user only.
@@ -402,8 +475,17 @@ static CHECKING: Mutex<()> = Mutex::new(());
 /// Whether `typed` is the owner passphrase `record` keeps, counting a wrong one. Refused, without checking, while
 /// wrong ones have locked it. Slow on purpose.
 pub fn check(record: &Record, typed: &str) -> Result<bool, String> {
+    check_waiting(record, typed, store::MONEY_LOCK_WAIT)
+}
+
+/// `check`, waiting at most `wait` for the count's lock. The node and a shell's command each check passphrases and
+/// write the count back, so the count is read, the guess checked and the count written under a lock every process
+/// takes: guesses made side by side in several processes each count, and take turns at the slow hash. A lock not
+/// taken in time checks nothing.
+fn check_waiting(record: &Record, typed: &str, wait: std::time::Duration) -> Result<bool, String> {
     let _one = CHECKING.lock().unwrap_or_else(|p| p.into_inner());
     let path = tries_file();
+    let _file = store::hold_money_file(&path, wait).map_err(|e| format!("the count of wrong owner passphrases is held by another process ({e}): nothing was checked"))?;
     let now = store::now();
     // A passphrase is set with its count beside it (`keep_passphrase`), so a count gone or spoiled was taken away: it
     // counts as locked, and that lock is written, so it runs out instead of starting over at every check. Neither
@@ -768,6 +850,25 @@ mod tests {
         assert!(check(&record, "the owner's own words").unwrap_err().contains("too many wrong"));
         std::fs::remove_file(tries_file()).unwrap();
         assert!(check(&record, "the owner's own words").unwrap_err().contains("too many wrong"), "the file went, and the lock stays");
+    }
+
+    /// Every process counts its guesses into one count: a check takes the count's lock across processes from the read
+    /// to the write, and one that can't take it checks nothing and counts nothing, so guesses made side by side in
+    /// several processes can't each read the same count and write back one wrong each.
+    #[test]
+    fn guesses_from_several_processes_each_count() {
+        let _home = store::scratch_home("tries-locked");
+        let record = owners_record();
+        keep_passphrase(&record).unwrap();
+        assert_eq!(check(&record, "a guess at them"), Ok(false));
+        let other = store::hold_money_file(&tries_file(), store::MONEY_LOCK_WAIT).unwrap();
+        let before = std::fs::read(tries_file()).unwrap();
+        assert!(check_waiting(&record, "the owner's own words", std::time::Duration::from_millis(50)).is_err_and(|e| e.contains("another process")));
+        assert_eq!(std::fs::read(tries_file()).unwrap(), before, "nothing counted, nothing reset");
+        drop(other);
+        let kept: Tries = serde_json::from_slice(&before).unwrap();
+        assert_eq!(kept.wrong, 1);
+        assert_eq!(check(&record, "the owner's own words"), Ok(true));
     }
 
     /// Setting a passphrase again keeps the count as it is, so a lock running stays running.

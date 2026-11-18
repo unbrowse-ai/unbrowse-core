@@ -1054,11 +1054,11 @@ async fn kill_session(body: &str) -> Result<String, String> {
         .map_err(|_| format!("Invalid PID in file: {}", pid_str.trim()))?;
 
     // A pidfile outlives a daemon that was killed, and its number can come to name any process of the owner's. Only a
-    // daemon answering on the session's socket is the one the file speaks of.
-    let answering = crate::connection::daemon_ready(session);
+    // daemon answering on the session's socket, whose number is still the process that wrote the file, is signalled.
+    let answering = crate::connection::daemon_ready(session) && crate::connection::owned_daemon_pid(session) == Some(pid);
     #[cfg(unix)]
     if answering {
-        stop_daemon(pid, DAEMON_STOP_GRACE).await;
+        stop_daemon(pid, &dir.join(format!("{}.started", session)), DAEMON_STOP_GRACE).await;
     }
 
     // One list with the CLI's, plus what only a daemon writes: a daemon that was killed cleaned up nothing.
@@ -1083,21 +1083,29 @@ const DAEMON_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10
 /// Asks a daemon to stop, and forces it only once it has had `grace` to go. Forced early, the session's autosave is lost
 /// and its Chrome left running with nobody to close it.
 #[cfg(unix)]
-async fn stop_daemon(pid: u32, grace: std::time::Duration) {
-    // SAFETY: the caller has seen this daemon answer on its socket, and these are standard termination signals.
+async fn stop_daemon(pid: u32, started: &std::path::Path, grace: std::time::Duration) {
+    // Every signal goes only while the number is still the daemon's own (`is_recorded_process`): one that has gone has
+    // left its number to anyone.
+    let still_it = || crate::connection::is_recorded_process(pid, started);
+    if !still_it() {
+        return;
+    }
+    // SAFETY: the number is the daemon's, proved just above, and these are standard termination signals.
     unsafe {
         libc::kill(pid as i32, libc::SIGTERM);
     }
     let deadline = tokio::time::Instant::now() + grace;
     while tokio::time::Instant::now() < deadline {
-        if !crate::connection::is_pid_alive(pid) {
+        if !still_it() {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    // SAFETY: as above; the process has outlived its grace.
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
+    // SAFETY: as above; the process has outlived its grace and is still the daemon.
+    if still_it() {
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
     }
 }
 
@@ -1168,6 +1176,9 @@ mod tests {
         let mark = dir.path().join("saved");
         let mut daemon = process_slow_to_stop("1", &mark);
         std::fs::write(dir.path().join("s.pid"), daemon.id().to_string()).unwrap();
+        // The daemon holds its session and recorded which process it is, as a daemon does at start.
+        let _held = crate::connection::claim_session("s").expect("the session is free");
+        crate::connection::record_process(daemon.id(), &dir.path().join("s.started"));
         let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("s.sock")).unwrap();
 
         let reaper = std::thread::spawn(move || daemon.wait());

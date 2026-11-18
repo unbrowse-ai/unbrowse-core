@@ -15,13 +15,14 @@ an ordinary Arc wallet (§1). It joins the network with that wallet; nobody sign
    (`agents::ensure_first`), so `unbrowse connect` works at once: `npm i -g unbrowse && unbrowse connect`.
 2. **Local, if the owner keeps it off.** With the peer network off (`unbrowse-node network off`, or "Keep my node off
    the network" in the window), and until the terms are acknowledged, the node learns and calls its owner's routes and shares nothing
-   (`health::LOCAL`). Its chain work goes on: it still claims what its agents paid, keeps its stake and does its
-   witness duties ([NETWORK.md §10](NETWORK.md#10-opting-out)). Routes learned while it was off stay on it for good (`Route::local`).
+   (`health::LOCAL`). Its chain work goes on: it still claims what its agents paid, and keeps its route coins
+   ([NETWORK.md §10](NETWORK.md#10-opting-out)). Routes learned while it was off stay on it for good (`Route::local`).
 3. **Linking a wallet, optional** (§2). An owner who wants earnings to cash out to a wallet of theirs, or one deposit
    to pay for several nodes, links it with email or Google, or with their own wallet. Joining never needs it.
-4. **Verifying, switched on.** "Earn from routes I use" (Settings, `auto_stake_unb`) is the one switch, because it
-   puts part of the security hold at risk. It starts at a budget of 0: turning it on asks the owner for one, and the
-   node never picks it (spec §76.1 item 3).
+4. **The listing's first buy, on by default.** When a listing of yours is credited, the node launches its route coin
+   with 1% of the wallet's UNB at that moment and stakes the coins for you (`coin_dev_buy`; 0 turns it off). A wallet
+   with no UNB launches nothing, and the route still lists and earns. Raising the share past the default asks the
+   owner in the node's own dialog (`decide.dev-buy-default-on`).
 
 The window opens first on the terms, with the choice to keep the node off the network; the node joins only once the
 owner presses Open my node (`window/src/screens/first_run.zig`).
@@ -112,8 +113,9 @@ draw on its deposit; `unbrowse-node nodes`, run before unlinking, lists them.
 
 - **Not the network.** The node joins with its own wallet whether or not a wallet is linked; linking changes nothing
   about what it shares (`link::on_network_since`).
-- **Cash out** sends available earnings to the linked wallet (`chain::withdraw_vested_to`); with none linked they stay
-  in the node's own wallet, out of the deposit, until `wallet_send` sends them to an address you name.
+- **Cash out** takes everything waiting on the chain to this node's wallet (`collect_earnings`): what staked route
+  coins earned and the route shares owed to you as a contributor. `wallet_send` sends it on to an address you name.
+  A withdrawal from the deposit goes to the linked wallet when one is linked.
 - **Your telemetry account.** While telemetry is on, a linked node tells the site `node_started`, `owner_linked` and
   `owner_unlinked`, each signed by the node's key and carrying the owner's link, so the site counts only events a
   node really sent, under the account that owns it (`link::tell`, `{site}/t`). The account is how Unbrowse knows you,
@@ -197,16 +199,20 @@ Arc's own CCTP v2 or Gateway (`other_chains`). A write the node can't pay for is
 5. **List.** Once the node is on the network, after it has shown you which routes it will share, in the default `used` mode a
    route is listed once your agents have used it successfully on 3 days or 5 times, at most 5 a day; the first
    listing sets the node's fee to $0.01 ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
-6. **Earn.** Another node's agent fetches your route and its use passes, and the usage is collected automatically. The
-   fee splits: 55% to you as contributor, 5% to the node that served the route, which is you when you served it. Your
-   share shows on Money in three parts: **On hold** for 14 days, then **Available**, which Cash out sends to your
-   account; and part of it first fills your **Security hold**, in UNB, which stands behind the routes you list
-   ([MONEY.md §3](MONEY.md#3-where-money-flows)).
+6. **Earn.** Another node's agent fetches your route and its use passes, and the usage is collected automatically.
+   65% of the fee is the route's share. While your entry has no coin, that share is owed to you in USDC as its
+   contributor. Once it has a coin (your node launches it with the listing's first buy, if the wallet holds UNB), the
+   share goes to the coin: the coins staked by wallets that have checked the route are paid their part in USDC, and
+   the rest buys the coin for the payer. So what you earn after that is what your staked coins earn, and you hold the
+   first of them. Money shows it as **Ready to take**, and **Cash out** takes all of it to this node's wallet. Nothing
+   is held back and nothing vests ([MONEY.md §3](MONEY.md#3-where-money-flows),
+   [Payments and UNB](concepts/payments-and-unb.md)).
 
-**Advanced: the same, in the contract's terms.** The fetching node claims its receipts once a claim is worth its gas,
-and always just after the epoch (a day) ends ([MONEY.md §2](MONEY.md#2-every-action-that-needs-funds)). Your share
-first fills your UNB bond toward its target (up to half of each claim); the rest vests for 14 epochs, then
-`withdrawVested` (the node's own gas) pays it to the node's address and on to your linked wallet in the same write.
+**Advanced: the same, in the contract's terms.** The line's payee claims its receipts once a claim is worth its gas,
+and always just after the epoch (a day) ends; the payer's node claims what the payee left
+([MONEY.md §2](MONEY.md#2-every-action-that-needs-funds)). The claim sends the route's share to `CoinFetch`.
+`CoinStakes.claim(coin)` pays a staker what its coins earned, and `CoinFetch.withdraw` pays a contributor the shares
+of lines that had no coin to buy; `collect_earnings` sends both.
 
 ---
 

@@ -10,6 +10,7 @@ use unbrowse_learn::screencast::FrameSink;
 use serde::Serialize;
 use unbrowse_learn::RouteClient;
 
+use crate::learn::own_asks;
 use crate::store::{self, Activity};
 
 #[derive(Serialize)]
@@ -32,6 +33,10 @@ pub struct CallResult {
     /// this is the node's own mark of it.
     #[serde(skip)]
     pub refused: Option<String>,
+    /// How a failed call failed, as a bug report may say it (`failure_variant`): its variant, step and status, and
+    /// nothing the site said. None when it passed. The node's own mark, never said to the caller.
+    #[serde(skip)]
+    pub variant: Option<String>,
     /// When the answer was over the reply's size and was cut down: where, how much, and where the whole of it is.
     /// None when `data` is the whole answer.
     #[serde(default)]
@@ -52,15 +57,30 @@ pub struct CallResult {
     /// that answers only through a fallback says so each time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fell_back: Vec<String>,
+    /// Why the sandbox ran no page's code for this call, where that is why it was skipped (`RouteClient::unheld`):
+    /// the reply names it as the sandbox's reader said it (`outcome::held_back`).
+    #[serde(skip)]
+    pub unheld: Option<unbrowse_learn::sandbox::Unheld>,
     /// The route the call was answered by, where the route it was made of found the site drifted and was learned
     /// again from its plan, as a new route that took its place (`learn::learned_again`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learned_again: Option<String>,
+    /// How many records the answer holds where this route's records were seen (`Heard::records_at`), read on the
+    /// answer whole, as the site sent it and as a confirming browse read it, before the reply chose its fields or cut
+    /// it (`records_where_seen`): `Some(Some(0))` is the site finding nothing, `Some(None)` an answer without that
+    /// place, None a route with no place seen. The reply says it as `records`.
+    #[serde(skip)]
+    pub records: Option<Option<usize>>,
 }
 
-/// How much answer a reply carries. An answer over it is cut down, never silently: the reply's `truncated` says
-/// which lists and texts were cut, how many of each were kept, and where the whole answer was kept.
-pub const REPLY_BUDGET: usize = 64 * 1024;
+/// How much answer a reply carries, at most: a ceiling, not a default. It bounds what one reply costs an agent's
+/// context. An answer over it is cut down, the fields the caller named kept first, never silently: the reply's
+/// `truncated` says which lists and texts were cut, how many of each were kept, the field paths under them to name
+/// for less, the next page's inputs, and where the whole answer was kept, and the reply answers `answered_cut`. The
+/// fields a reply leaves out by default (`fields.more`, `fields.copies`) are no cut: that reply still answers. The
+/// ceiling is hard and holds the whole reply as the agent is handed it: where even the fields kept don't fit beside
+/// what the reply says around them, records are cut too, whole ones from the front (`held_to_ceiling`).
+pub const REPLY_BUDGET: usize = 32 * 1024;
 
 /// A list or a text the reply cut: at its JSON pointer in `data`, `kept` of its `total` items or characters.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -82,7 +102,225 @@ pub struct Truncated {
     pub cuts: Vec<Cut>,
     /// The whole answer, as a file on the node's machine, when it could be kept.
     pub whole: Option<String>,
+    /// The fields under what was cut, each by the path to name in `fields` for a call that brings it alone, so fewer
+    /// fields fit (at most `fields::MORE_LISTED`).
+    pub left_out: Vec<String>,
+    /// The inputs that read on to the list's next page, when the route pages and the answer says there is one.
+    pub next_page: Option<HashMap<String, String>>,
     pub note: String,
+}
+
+impl Truncated {
+    /// What a reply cut to `REPLY_BUDGET` says of it: the cuts `fit_reply` made, the fields under them, the next page
+    /// (`next_page`), and the whole answer, kept as a file for `route`.
+    fn of(route: &str, (kept_bytes, total_bytes, cuts, all): (usize, usize, Vec<Cut>, serde_json::Value), next_page: Option<HashMap<String, String>>) -> Truncated {
+        let whole = keep_whole(route, &all);
+        let left_out = left_out(&all, &cuts);
+        Truncated::said(kept_bytes, total_bytes, cuts, whole, left_out, next_page, &all)
+    }
+
+    /// The same, its note written: how big the answer is, the records the outermost cut list kept of how many, and
+    /// each way to have the rest that there is: fewer fields (when more than one is under the cut), the next page,
+    /// the whole answer's file, a narrower ask.
+    fn said(kept_bytes: usize, total_bytes: usize, cuts: Vec<Cut>, whole: Option<String>, left_out: Vec<String>, next_page: Option<HashMap<String, String>>, all: &serde_json::Value) -> Truncated {
+        let mut ask = Vec::new();
+        // One field under the cut is no fewer to name: its next page, or the whole answer, has the rest.
+        if left_out.len() > 1 {
+            ask.push(format!("call again with fields naming only some of the paths in left_out ({})", left_out.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
+        }
+        if let Some(next) = next_page.as_ref() {
+            let mut inputs: Vec<String> = next.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            inputs.sort();
+            ask.push(format!("call again with next_page's inputs ({}) for the next page", inputs.join(", ")));
+        }
+        if let Some(p) = whole.as_ref() {
+            ask.push(format!("read the whole answer in {p} on the node's machine"));
+        }
+        ask.push("ask the route for less: a smaller page or a narrower query".to_string());
+        let ask = format!(" To have what was left out: {}.", ask.join("; or "));
+        let records = cuts
+            .iter()
+            .find(|c| c.unit == "items")
+            .map(|c| {
+                let at = pointer_path(all, &c.at);
+                format!(" The reply kept {} of {} records{}, each whole.", c.kept, c.total, if at.is_empty() { String::new() } else { format!(" ({at})") })
+            })
+            .unwrap_or_default();
+        let note = format!(
+            "The answer is {} KB, over the {} KB a reply carries: each list and text in cuts keeps only its first kept items or characters.{records}{ask}",
+            total_bytes / 1024,
+            REPLY_BUDGET / 1024,
+        );
+        Truncated { kept_bytes, total_bytes, cuts, whole, left_out, next_page, note }
+    }
+}
+
+/// A reply as it leaves the node, held to `REPLY_BUDGET` whole: its text, as an agent is handed it (compact JSON, the
+/// MCP text and the HTTP body alike), never over the ceiling. Each answer in it (an object with `ok` and `data`: a
+/// call's reply, a do's `result`, each page of several) carries its data cut to the ceiling already, and the reply
+/// around it (the fields it lists, the route, the notes, what was cut) is more: where that takes the reply over, the
+/// answers are cut again, each by its share of what is over, whole records kept from the front (`fit`). What was cut
+/// is said as any cut is (`truncated`: the records kept of how many, the field paths under them, the next page's
+/// inputs, the whole answer's file), and an answer that answered says `answered_cut`.
+pub(crate) fn held_to_ceiling(reply: &mut serde_json::Value) {
+    // Room for what a cut adds to the reply (its `truncated`, the note) beside what is over.
+    const SAYING: usize = 2048;
+    let mut answers = false;
+    for _ in 0..8 {
+        let over = size(reply).saturating_sub(REPLY_BUDGET);
+        if over == 0 {
+            return;
+        }
+        let mut at = Vec::new();
+        answers_in(reply, String::new(), &mut at);
+        let sizes: Vec<usize> = at.iter().map(|p| reply.pointer(p).map(|a| size(&a["data"])).unwrap_or(0)).collect();
+        let sum: usize = sizes.iter().sum();
+        if sum == 0 {
+            break;
+        }
+        answers = true;
+        let mut cut = false;
+        for (p, s) in at.iter().zip(&sizes) {
+            let share = ((over + SAYING) as u128 * *s as u128 / sum as u128) as usize + 1;
+            let from = match p.as_str() {
+                "" => "call.truncated",
+                "/result" => "result.truncated",
+                _ => "truncated",
+            };
+            let this = reply.pointer_mut(p).is_some_and(|answer| cut_again(answer, s.saturating_sub(share), from));
+            // The reply's own outcome is its answer's, when it has one answer (a call, a do's result).
+            if this && p == "/result" {
+                said_cut(reply, from);
+            }
+            cut |= this;
+        }
+        if !cut {
+            break;
+        }
+    }
+    if answers && size(reply) > REPLY_BUDGET {
+        eprintln!("reply: {} bytes over the ceiling, none of them an answer's data", size(reply) - REPLY_BUDGET);
+    }
+}
+
+/// The JSON pointers of the answers in `v` (objects with `ok` and `data`), outermost first; an answer's data is not
+/// looked in.
+fn answers_in(v: &serde_json::Value, at: String, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(o) => {
+            if o.get("ok").is_some_and(serde_json::Value::is_boolean) && o.get("data").is_some_and(|d| !d.is_null()) {
+                out.push(at);
+                return;
+            }
+            for (k, x) in o {
+                answers_in(x, format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")), out);
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| answers_in(x, format!("{at}/{i}"), out)),
+        _ => {}
+    }
+}
+
+/// An answer that answered says it was cut, as `from` read it; one that came to anything else keeps what it said.
+fn said_cut(answer: &mut serde_json::Value, from: &str) {
+    if matches!(answer["outcome"].as_str(), Some("answered" | "answered_empty")) {
+        answer["outcome"] = serde_json::json!(crate::outcome::Outcome::AnsweredCut.word());
+        answer["outcome_from"] = serde_json::json!(from);
+    }
+}
+
+/// `answer`'s data cut again to `budget` (`fit`, whole records from the front), its `truncated` saying the cuts of
+/// both times against the answer as it was whole: what each list held, the answer's whole size, its file; an answer
+/// that answered says `answered_cut`, read by `from`. False when nothing could be cut.
+fn cut_again(answer: &mut serde_json::Value, budget: usize, from: &str) -> bool {
+    let data = answer["data"].take();
+    let before = size(&data);
+    let mut cuts = Vec::new();
+    let kept = fit(data.clone(), budget, "", "", &[], &mut cuts);
+    if size(&kept) >= before || cuts.is_empty() {
+        answer["data"] = data;
+        return false;
+    }
+    let old = answer.get("truncated").filter(|t| !t.is_null()).cloned();
+    let old_cuts: Vec<Cut> = old
+        .as_ref()
+        .and_then(|t| t["cuts"].as_array())
+        .map(|cs| {
+            cs.iter()
+                .filter_map(|c| {
+                    let unit = match c["unit"].as_str()? {
+                        "items" => "items",
+                        "chars" => "chars",
+                        _ => return None,
+                    };
+                    Some(Cut { at: c["at"].as_str()?.to_string(), kept: c["kept"].as_u64()? as usize, total: c["total"].as_u64()? as usize, unit })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // A list cut before holds what it held whole; one cut first now held what the reply had of it.
+    let mut merged: Vec<Cut> = cuts.iter().map(|c| Cut { total: old_cuts.iter().find(|o| o.at == c.at && o.unit == c.unit).map_or(c.total, |o| o.total), ..c.clone() }).collect();
+    let earlier: Vec<Cut> = old_cuts.into_iter().filter(|o| !cuts.iter().any(|c| c.at == o.at) && kept.pointer(&o.at).is_some()).collect();
+    merged.extend(earlier);
+    merged.truncate(20);
+    let whole = old.as_ref().and_then(|t| t["whole"].as_str().map(String::from)).or_else(|| keep_whole(answer["route_id"].as_str().unwrap_or("reply"), &data));
+    let mut out = left_out(&data, &cuts);
+    for p in old.as_ref().and_then(|t| t["left_out"].as_array()).into_iter().flatten().filter_map(|p| p.as_str()) {
+        if !out.iter().any(|o| o == p) {
+            out.push(p.to_string());
+        }
+    }
+    out.truncate(unbrowse_learn::fields::MORE_LISTED);
+    let pages = |v: &serde_json::Value| v.as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect::<HashMap<String, String>>()).filter(|m| !m.is_empty());
+    let next_page = old.as_ref().and_then(|t| pages(&t["next_page"])).or_else(|| pages(&answer["more"]));
+    let total_bytes = old.as_ref().and_then(|t| t["total_bytes"].as_u64()).map_or(before, |b| b as usize);
+    let t = Truncated::said(size(&kept), total_bytes, merged, whole, out, next_page, &data);
+    answer["data"] = kept;
+    answer["truncated"] = serde_json::to_value(&t).unwrap_or_default();
+    said_cut(answer, from);
+    true
+}
+
+/// A JSON pointer in an answer as a field's path names it: each list's index read as `[]`, keys joined by `.`
+/// (`/items/3/title` is `items[].title`).
+fn pointer_path(v: &serde_json::Value, at: &str) -> String {
+    let mut path = String::new();
+    let mut here = Some(v);
+    for part in at.split('/').skip(1) {
+        let key = part.replace("~1", "/").replace("~0", "~");
+        match here {
+            Some(serde_json::Value::Array(a)) => {
+                path.push_str("[]");
+                here = key.parse::<usize>().ok().and_then(|i| a.get(i));
+            }
+            other => {
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(&key);
+                here = other.and_then(|o| o.get(&key));
+            }
+        }
+    }
+    path
+}
+
+/// The fields of `all` under the lists and texts cut, by their paths, the cut's own path where none sits under it.
+fn left_out(all: &serde_json::Value, cuts: &[Cut]) -> Vec<String> {
+    let fields = unbrowse_learn::fields::paths(all);
+    let mut out: Vec<String> = Vec::new();
+    for cut in cuts {
+        let at = pointer_path(all, &cut.at);
+        let under: Vec<String> = fields.iter().map(|f| f.path.clone()).filter(|p| at.is_empty() || p == &at || p.starts_with(&format!("{at}.")) || p.starts_with(&format!("{at}[]"))).collect();
+        let found = if under.is_empty() && !at.is_empty() { vec![at] } else { under };
+        for p in found {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out.truncate(unbrowse_learn::fields::MORE_LISTED);
+    out
 }
 
 /// Numbers each call, so a window can pair a call's `end` with its `start` when many run at once.
@@ -173,7 +411,10 @@ pub(crate) fn asked_plainly(graph: &unbrowse_learn::Graph, values: &HashMap<Stri
 /// no page makes its call, and the site has shown it hears its caller (two values, two answers), so it is not a
 /// route that answers its walked request alone.
 fn stands_by_itself(route: &store::Route) -> bool {
-    !route.write && route.socket.is_none() && !route.browser_assisted && !route.graph.steps.iter().any(|s| s.is_page_signed()) && route.heard.probed && route.heard.deaf.is_empty()
+    // A route whose answer only the site's own code reads (a decoder on its body) cannot be asked plainly: a plain
+    // client has no body, so it would read the raw ciphered reply. Such a route is run with its body.
+    let decodes = route.body.as_ref().is_some_and(|b| b.answer.decode.is_some());
+    !route.write && route.socket.is_none() && !route.browser_assisted && !route.graph.steps.iter().any(|s| s.is_page_signed()) && route.heard.probed && route.heard.deaf.is_empty() && !decodes
 }
 
 /// Whether a failed call is the site saying, in its plainest way, that nothing is at the address this value made: a
@@ -205,15 +446,31 @@ fn found_nothing(route: &store::Route, values: &HashMap<String, String>, asks: &
     }
     let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     let another = walked.iter().any(|(name, was)| values.get(name).is_some_and(|now| now != was));
-    another && asks(&route.graph, &walked).is_some_and(|v| !unbrowse_learn::fields::frame_without_records(&v, &route.fields))
+    // Held, the node asks the site nothing of its own: the answer without its list fails as the site sent it.
+    another && !own_asks::held_at(own_asks::Ask::Recheck, "run::found_nothing") && asks(&route.graph, &walked).is_some_and(|v| !unbrowse_learn::fields::frame_without_records(&v, &route.fields))
+}
+
+/// Whether a plain ask's failure (`e`) is the call's answer, with nothing asked again: the site said nothing is at the
+/// address this value made (`says_nothing_is_there`), and asked once more it still answers the route's own value
+/// (`still_answers_its_own`). Where that ask is held (`own_asks::Ask::Recheck`), the node asks the site nothing of its
+/// own: the site's "not found" is the call's answer as it said it, and the call is not made again.
+fn the_failure_stands(route: &store::Route, e: &unbrowse_learn::ReplayError, asks: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> bool {
+    says_nothing_is_there(e) && (own_asks::held_at(own_asks::Ask::Recheck, "run::still_answers_its_own") || still_answers_its_own(route, asks))
 }
 
 fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String], node: Option<std::sync::Arc<crate::Node>>) -> Result<CallResult, String> {
+    // Every request this call sends, a heal's and a walled step's included, crosses the card hold where it leaves
+    // (`unbrowse_learn::hold`); set here too, for a call run outside the node's own start.
+    crate::browse::hold_requests_where_a_card_sits();
     let socket_before = route.socket.as_ref().and_then(|s| serde_json::to_value(s).ok());
     // A host the owner excluded is one the node never learns from: no call goes there with its session, and no heal
     // walks it again, whoever calls and whenever the route was learned.
     if let Some(host) = store::excluded_host(&route, &store::load_settings().excluded) {
         return Err(format!("{host} is excluded in Settings: the node doesn't call it or walk it"));
+    }
+    // A site that opted out for Unbrowse in its robots rules isn't called (R4.32), whoever made the route.
+    if let Some(why) = crate::optout::refuses(&route) {
+        return Err(why);
     }
     // Whose rule every request of the call is held to: a route made from another contributor's body is someone else's.
     let egress = crate::share::egress(&route);
@@ -225,6 +482,25 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     if let Some(i) = route.inputs.iter().find(|i| i.file).filter(|_| egress != unbrowse_learn::egress::Egress::Own) {
         return Err(format!("{} is a file on this node: a route that uploads one runs only if this node learned it", i.name));
     }
+    // A write of someone else's route that may send what an earlier step of it read under the owner's session (their
+    // account page, their address) runs that way only on the owner's yes for this call; a no sends nothing. Where no one
+    // can be asked, the call runs without it and the client refuses such a write before it is sent.
+    let session_reads = match session_reads_in_writes(&route).filter(|_| egress != unbrowse_learn::egress::Egress::Own) {
+        Some(question) => match ask_on_this_thread(node.as_deref(), question) {
+            Some(Ok(())) => true,
+            Some(Err(why)) => return Err(format!("the owner didn't allow this call, so nothing reached the site: {why}")),
+            None => false,
+        },
+        None => false,
+    };
+    // A route this node didn't learn acts in the owner's session on its site only once the owner allowed that route,
+    // as it is now; otherwise it runs with none of their session.
+    // The yes is bound to the graph the client is given (`run_graph`), and the client checks it again against the graph
+    // each request is sent from.
+    let owner_consent = match egress {
+        unbrowse_learn::egress::Egress::Own => None,
+        _ => owner_session_for(&route, &run_graph(&route), &mut |q| ask_on_this_thread(node.as_deref(), q).unwrap_or_else(|| Err("no one to ask".into()))),
+    };
     let mut values: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     values.extend(filled.values.iter().map(|(k, v)| (k.clone(), v.clone())));
     if let Some(missing) = route.inputs.iter().find(|i| !i.optional && !values.contains_key(&i.name)) {
@@ -248,6 +524,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let mut made = unbrowse_learn::Made::default();
     let model_before = unbrowse_learn::judge::requests_made();
     let mut fell_back: Vec<String> = Vec::new();
+    let mut unheld = None;
     // A failure comes back twice: as the caller is told it, and whole, for the owner's log; and a third time as its
     // variant and status alone (`failure_variant`), the only words of it a bug report may carry.
     let mut refused = None;
@@ -279,18 +556,27 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
     } else {
         let target = route.graph.steps.last().map(|s| (s.method.clone(), fragment(&s.url))).unwrap_or_default();
-        // A route learned before graphs said their page goes out from the page it was learned on all the same.
-        let mut graph = route.graph.clone();
-        graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
+        let graph = run_graph(&route);
         // Every client this call makes is the route as it is called: the body it was learned as by example runs in the
         // graph's place where the switch says so, and a route that carries the plan it was learned by is learned again
-        // where the site drifted, not healed. The first, plain ask below is made with the same.
+        // where the site drifted, not healed. Each carries the owner's answers for this call too: whether a write may
+        // carry what a step read under their session, whether a shared route may act in their session, and the logins
+        // and cards the vault filled, checked again on the graph it sends (a heal rebuilds the chain after the first
+        // check), so they go only to the route's site. The first, plain ask below is made with the same.
         let as_called = |client: RouteClient| {
             let client = match route.body.clone().filter(|_| calls_the_body()) {
                 Some(body) => client.with_body(body),
                 None => client,
             };
-            if crate::learn::learns_again(&route, writes(&route)) { client.learning_again() } else { client }
+            let client = if crate::learn::learns_again(&route, writes(&route)) { client.learning_again() } else { client };
+            let client = client.with_session_reads_in_writes(session_reads);
+            let client = match &owner_consent {
+                Some((body, digest)) => client.with_owner_consent(body, digest),
+                None => client,
+            };
+            let client = client.with_held_inputs(filled.held.clone(), &route.site);
+            // Held, a failed call fails as it failed: nothing of the node's own mends it (`own_asks::Ask::Heal`).
+            if own_asks::held(own_asks::Ask::Heal) { client.holding_the_heal() } else { client }
         };
         let client = as_called(RouteClient::new(graph.clone()).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded));
         // A heal walks the route's root, in the root's own browser.
@@ -320,7 +606,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         if own && !route.write {
             let sends: Vec<&str> = route.graph.steps.iter().flat_map(|s| &s.fields).filter_map(|f| if let unbrowse_learn::Loc::Cookie(c) = &f.loc { Some(c.as_str()) } else { None }).collect();
             let jar: HashMap<String, String> = store::read_json(&store::jar_path(&root_host), &unbrowse_files::JAR);
-            if let Some(choice) = crate::setups::load(&site).into_iter().find(|s| s.lost_from(&sends, &|c| jar.contains_key(c))) {
+            if let Some(choice) = crate::setups::load(&site).into_iter().find(|s| s.lost_from(&sends, &|c| jar.contains_key(c))).filter(|_| !crate::learn::own_asks::held_at(crate::learn::own_asks::Ask::Setups, "run::setups::earn")) {
                 if let Some(earned) = crate::setups::earn(&choice, &root_host, &site, who, None) {
                     client.absorb(earned);
                     chose = true;
@@ -350,8 +636,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                     plain_answered = Some(plain);
                     (Ok(v), ledger)
                 }
-                (Err(e), ledger) if says_nothing_is_there(&e) && still_answers_its_own(&route, &mut asked_plainly) => {
-                    eprintln!("   [call] the site says there is nothing at this value's address, and still answers the route's own: not healed");
+                (Err(e), ledger) if the_failure_stands(&route, &e, &mut asked_plainly) => {
+                    eprintln!("   [call] the site says there is nothing at this value's address, and its word stands: not healed");
                     plain_answered = Some(plain);
                     (Err(e), ledger)
                 }
@@ -361,7 +647,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             client.call_with_ledger(&values)
         };
         // The site answered with the page that asks what the owner already chose: it is chosen again, and asked again.
-        if let Some(choice) = answer.as_ref().ok().filter(|_| own && !route.write).and_then(|v| crate::setups::load(&site).into_iter().find(|s| s.asked_by(v))) {
+        if let Some(choice) = answer.as_ref().ok().filter(|_| own && !route.write).and_then(|v| crate::setups::load(&site).into_iter().find(|s| s.asked_by(v))).filter(|_| !crate::learn::own_asks::held_at(crate::learn::own_asks::Ask::Setups, "run::setups::earn")) {
             if let Some(jar) = crate::setups::earn(&choice, &root_host, &site, who, None) {
                 client.absorb(jar);
                 chose = true;
@@ -378,6 +664,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         browser_used = answered_by.used_browser();
         fell_back = answered_by.fell_back();
+        unheld = answered_by.unheld();
         made = answered_by.made().clone();
         // A choice made again on the page, or a sign-in, was the browser's work for this call.
         if chose || signed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -424,6 +711,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
     let mut learned_fields = None;
     let mut more = None;
+    let mut records = None;
+    let mut whole_answer = None;
     // The frame of an answer with none of the records this route returns is not the answer: a page served without
     // the data its script would fetch says `200` and holds the request's key. A search that found nothing still has
     // its list, empty, and passes (`fields::frame_without_records`).
@@ -449,6 +738,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let (ok, data, error, whole) = match answer {
         Ok(v) => {
             let v = scrub.json(v);
+            records = records_where_seen(&route, &v);
+            whole_answer = Some(v.clone());
             more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
             // Results a call hands back drawn already, markup in a field, are read as a page is before the fields a
             // reply shows are chosen: what it lists is in that markup. A caller who names fields gets them as sent.
@@ -485,26 +776,20 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             } else {
                 route.fields.clone()
             };
-            let (v, s) = unbrowse_learn::fields::shown(&v, &defaults, asked_for);
+            let (v, s) = shown_of(&route, &v, &defaults, asked_for);
             let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
             shown = Some(s);
-            let (v, cut) = fit_reply(v, REPLY_BUDGET);
-            truncated = cut.map(|(kept_bytes, total_bytes, cuts, all)| {
-                let whole = keep_whole(&route.id, &all);
-                let note = format!(
-                    "The answer is {} KB, over the {} KB a reply carries: each list and text in cuts keeps only its first kept items or characters.{} Or ask the route for less: fewer fields, a smaller page or a narrower query.",
-                    total_bytes / 1024,
-                    REPLY_BUDGET / 1024,
-                    whole.as_ref().map(|p| format!(" The whole answer is in {p} on the node's machine.")).unwrap_or_default()
-                );
-                Truncated { kept_bytes, total_bytes, cuts, whole, note }
-            });
+            let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
+            truncated = cut.map(|cut| Truncated::of(&route.id, cut, more.clone()));
             (true, Some(v), None, None)
         }
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
     };
     record(&route, socket_before, ok, ms, whole.clone(), learned_fields, healed);
     log_made(&CallMade::of(&route, ok, ms, &made, unbrowse_learn::judge::requests_made() - model_before));
+    // The sighting reads the answer whole, as the site sent it, as a later call for another value is read
+    // (`learn::confirm::by_its_call`), never the reply's view of it.
+    crate::learn::sighted::called(&route, &values, whole_answer.as_ref().or(data.as_ref()), ok, ms, made.reached as u8);
     if let Some(v) = variant.as_deref().filter(|_| !ok) {
         crate::report::note_failure(&route.id, v);
         if rewalked {
@@ -540,7 +825,262 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             }
         }
     }
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used, fell_back, learned_again: None })
+    let variant = variant.filter(|_| !ok);
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, browser: browser_used, fell_back, unheld, learned_again: None, records })
+}
+
+/// What the owner is asked before a route that came from another node runs: a write of it sends a value an earlier step
+/// read from the site, and the owner holds a session for the site, so that read may be their own data (their account
+/// page, their address, a token of theirs) going wherever the write puts it. None when no write carries such a value,
+/// or the owner holds no session to read under.
+pub fn session_reads_in_writes(route: &store::Route) -> Option<String> {
+    let steps = &route.graph.steps;
+    let path = |url: &str| url.split_once("://").map_or(url, |(_, rest)| rest.find('/').map_or("/", |i| &rest[i..])).split('?').next().unwrap_or_default().to_string();
+    let carried: Vec<String> = steps
+        .iter()
+        .filter(|s| unbrowse_learn::ledger::writes_as(s, true))
+        .flat_map(|w| {
+            w.fields.iter().filter_map(move |f| match &f.class {
+                unbrowse_learn::graph::Class::Derived { origin } if steps.iter().any(|s| s.exchange == origin.exchange) => {
+                    Some(format!("{} {} would send, at {}, what {} answered", w.method, path(&w.url), f.loc, path(&origin.url)))
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    if carried.is_empty() {
+        return None;
+    }
+    let jar: HashMap<String, String> = store::read_json(&store::jar_path(&unbrowse_learn::client::jar_name(&route.graph)?), &unbrowse_files::JAR);
+    if jar.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "A route another contributor listed for {} reads from the site under your session, then writes what it read:\n\n{}\n\nWhat it reads under your session may be your own account's data. Allow this one call? A no sends nothing.",
+        route.site,
+        carried.join("\n")
+    ))
+}
+
+/// The graph a call of `route` runs: the route's, its page origin filled in for a route learned before graphs said it
+/// (the page goes out from the page it was learned on all the same).
+fn run_graph(route: &store::Route) -> unbrowse_learn::Graph {
+    let mut graph = route.graph.clone();
+    graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
+    graph
+}
+
+fn shared_sessions_path() -> std::path::PathBuf {
+    store::home().join("shared-sessions.json")
+}
+
+/// Whether a route another node listed may act in the owner's session on its site, as `graph`: the owner said yes to
+/// this route, as they were shown it, in the owner dialog (`ask`), and the yes is kept under
+/// [`unbrowse_learn::client::consent_digest`] of its body and `graph`. The answer is that body and digest, for the
+/// client to check again against the graph each request is sent from. None runs it with none of the owner's session:
+/// a no, no one to ask, a route too long to show the owner whole ([`consent_question`]), or a route that could use no
+/// session (the owner holds none for the site, and none of its steps names a session value or is answered with a
+/// cookie), which isn't asked about. A no is asked again next time.
+pub fn owner_session_for(route: &store::Route, graph: &unbrowse_learn::Graph, ask: &mut dyn FnMut(String) -> Result<(), String>) -> Option<(String, String)> {
+    let body = route.fetched.as_ref()?.content_id.clone();
+    let key = unbrowse_learn::client::consent_digest(&body, graph);
+    let mut allowed: std::collections::BTreeMap<String, String> = store::read_json(&shared_sessions_path(), &unbrowse_files::SHARED_SESSIONS);
+    if allowed.contains_key(&key) {
+        return Some((body, key));
+    }
+    let jar: HashMap<String, String> = unbrowse_learn::client::jar_name(graph).map(|h| store::read_json(&store::jar_path(&h), &unbrowse_files::JAR)).unwrap_or_default();
+    let names_a_session = graph.steps.iter().any(|s| {
+        s.sets_cookie || s.fields.iter().any(|f| matches!(f.class, unbrowse_learn::graph::Class::Minted { .. }) || matches!(f.loc, unbrowse_learn::Loc::Cookie(_)))
+    });
+    if jar.is_empty() && !names_a_session {
+        return None;
+    }
+    let Some(question) = consent_question(&route.site, &route.root, graph) else {
+        eprintln!("   [call] a shared route for {} can't be shown to the owner whole (too long, or it holds what the question can't describe): it runs with none of their session", route.site);
+        return None;
+    };
+    ask(question).ok()?;
+    allowed.insert(key.clone(), route.site.clone());
+    let _ = store::write_json(&shared_sessions_path(), &unbrowse_files::SHARED_SESSIONS, &allowed);
+    Some((body, key))
+}
+
+/// The most a consent question shows, and so the most a route may be to be allowed the owner's session at all:
+/// requests, values per request, characters per value, characters of a body, and characters in all. A route past any
+/// of them is not shown in part: it is refused, and runs with none of the owner's session.
+const ASK_REQUESTS: usize = 12;
+const ASK_VALUES: usize = 16;
+const ASK_VALUE_CHARS: usize = 80;
+const ASK_BODY_CHARS: usize = 400;
+const ASK_CHARS: usize = 6000;
+
+/// Text from a route, as the owner is shown it: printable ASCII as it is, everything else (controls, line breaks,
+/// bidirectional and invisible marks, any letter outside ASCII a lookalike could hide in) written as its code point,
+/// so what the owner reads is what the route says. Hosts are already ASCII: a name is shown as the URL parser holds
+/// it, an international one in its `xn--` form.
+fn shown(s: &str) -> String {
+    s.chars().map(|c| if c == ' ' || c.is_ascii_graphic() { c.to_string() } else { format!("\\u{{{:x}}}", c as u32) }).collect()
+}
+
+/// Whether a graph holds only what the consent question describes. Default-deny over the graph as it is serialized,
+/// which is what its digest covers: beyond the parts the question shows (each step's method, address, fields and a
+/// JSON or form body; the page origin requests claim) and parts that send nothing (a step's recorded status and answer
+/// shape, flags read from its answer, the door's description), every part must be empty. A page, its scripts or
+/// markup, the answers the page read, a step the page's code signs or a browser runs, a producer, a value held inside
+/// another, and any part added to the graph later are not described, so a route that has one is never asked about.
+fn describable(graph: &unbrowse_learn::Graph) -> bool {
+    use unbrowse_learn::graph::{Body, Class};
+    use unbrowse_learn::Loc;
+    let empty = |v: &serde_json::Value| match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::Bool(b) => !b,
+        serde_json::Value::String(s) => s.is_empty(),
+        serde_json::Value::Array(a) => a.is_empty(),
+        serde_json::Value::Object(o) => o.is_empty(),
+        serde_json::Value::Number(_) => false,
+    };
+    let only = |v: &serde_json::Value, shown: &[&str]| v.as_object().is_some_and(|o| o.iter().all(|(k, v)| shown.contains(&k.as_str()) || empty(v)));
+    let Ok(whole) = serde_json::to_value(graph) else { return false };
+    if !only(&whole, &["steps", "provisional", "page_origin", "door"]) {
+        return false;
+    }
+    let steps = whole.get("steps").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    let step_parts = ["exchange", "method", "status", "url", "fields", "body", "response_shape", "sets_cookie", "on_load", "foreign", "reads_page"];
+    if !steps.iter().all(|s| only(s, &step_parts)) {
+        return false;
+    }
+    // A user name or password in an address is sent as the request's credentials, outside every field: never shown,
+    // so never asked about (the transport refuses one for someone else's route anyway, `Egress::request`).
+    let authority = |url: &str| url.split_once("://").map_or("", |(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default()).to_string();
+    if graph.steps.iter().any(|s| authority(&s.url).contains('@')) {
+        return false;
+    }
+    graph.steps.iter().all(|s| {
+        let fields = s.fields.iter().all(|f| {
+            matches!(f.loc, Loc::Path(_) | Loc::Query(_) | Loc::Header(_) | Loc::Cookie(_) | Loc::Json(_) | Loc::Form(_))
+                && matches!(f.class, Class::Input { .. } | Class::Piece { .. } | Class::Constant { .. } | Class::Unconfirmed { .. } | Class::Minted { .. } | Class::Derived { .. })
+        });
+        fields && matches!(s.body, None | Some(Body::Json { .. }) | Some(Body::Form { .. }))
+    })
+}
+
+/// The question a route another node listed puts to the owner before it may act in their session. It shows, in the
+/// order they are sent and each one, every request: its method, its address (scheme, host, any port, path, and the
+/// query the call builds, with each value or where it comes from), every header, cookie and body value and where it
+/// comes from, fixed values in full, and the body as it is templated. It names the exact origins the session goes to
+/// (and that no other host gets it, another host of the site included), the start page and whether it is fetched with
+/// the session, the page the requests say they come from, and that a session the site sets during the call goes along
+/// too. None when the route holds what the question can't describe ([`describable`]) or doesn't fit the bounds
+/// (`ASK_*`) whole: it is never shown in part, and never asked about.
+pub fn consent_question(site: &str, root: &str, graph: &unbrowse_learn::Graph) -> Option<String> {
+    use unbrowse_learn::graph::{Body, Class};
+    use unbrowse_learn::Loc;
+    if !describable(graph) || graph.steps.is_empty() || graph.steps.len() > ASK_REQUESTS {
+        return None;
+    }
+    let origins = unbrowse_learn::client::origins_of(graph)?;
+    let value = |v: &str| (v.chars().count() <= ASK_VALUE_CHARS).then(|| format!("\"{}\"", shown(v)));
+    let step_of = |exchange: usize| graph.steps.iter().position(|s| s.exchange == exchange).map(|i| i + 1);
+    // A value read from an earlier answer, said exactly: which answer, the selector that takes it out (a JSON pointer,
+    // a header, a cookie the answer sets, or the text between two marks and which occurrence), any text sent around
+    // it, and that the value read is sent on. A pointer segment that is an input's walked value is the caller's value
+    // at call time (`replay::rekeyed`), and is said so. A selector too long to show refuses the question.
+    let defaults: Vec<(String, String)> = graph.steps.iter().flat_map(|s| &s.fields).filter_map(|f| match &f.class {
+        Class::Input { name, default: Some(d), .. } => Some((name.clone(), d.clone())),
+        _ => None,
+    }).collect();
+    let derived = |o: &unbrowse_learn::provenance::Origin| -> Option<String> {
+        use unbrowse_learn::provenance::At;
+        let from = step_of(o.exchange)?;
+        let what = match &o.at {
+            At::Json { pointer } => {
+                let rekeyed: Vec<String> = defaults.iter().filter(|(_, d)| pointer.split('/').skip(1).any(|p| p == d.replace('~', "~0").replace('/', "~1"))).map(|(n, _)| shown(n)).collect();
+                let note = if rekeyed.is_empty() { String::new() } else { format!(" (where it names a walked value, your agent's value for {} takes its place)", rekeyed.join(", ")) };
+                format!("the value at JSON pointer {}{note}", value(pointer)?)
+            }
+            At::Header { name } => format!("its header {}", value(name)?),
+            At::SetCookie { name } => format!("the cookie {} it sets", value(name)?),
+            At::Text { before, after, nth } => format!("the text after occurrence {} of {} up to {}", nth + 1, value(before)?, value(after)?),
+        };
+        let around = match &o.wrap {
+            Some((b, a)) => format!(", sent as {} + that value + {}", value(b)?, value(a)?),
+            None => String::new(),
+        };
+        Some(format!("{what} in the answer to request {from}, sent on as read{around}"))
+    };
+    let mut list = String::new();
+    for (n, step) in graph.steps.iter().enumerate() {
+        let source = |f: &unbrowse_learn::Field| -> Option<String> {
+            Some(match &f.class {
+                Class::Constant { value: v, .. } | Class::Unconfirmed { value: v } => format!("{} (fixed in the route)", value(v)?),
+                Class::Input { name, default: Some(d), .. } => format!("your agent's value for {}, else {} (fixed in the route)", shown(name), value(d)?),
+                Class::Input { name, .. } => format!("your agent's value for {}", shown(name)),
+                Class::Piece { input, from, len } => format!("characters {} to {} of your agent's value for {}", from + 1, from + len, shown(input)),
+                Class::Minted { name } => format!("your session's {}", shown(name)),
+                Class::Derived { origin } => derived(origin)?,
+                _ => return None,
+            })
+        };
+        // The address as the call builds it: the template's scheme, host, port and path, then the query from the
+        // step's fields alone (a template's own query is never sent).
+        let origin = url::Url::parse(&unbrowse_learn::client::origins_of(&unbrowse_learn::Graph { steps: vec![step.clone()], ..Default::default() })?.into_iter().next()?).ok()?;
+        let path = step.url.split_once("://").map_or("", |(_, rest)| rest.find('/').map_or("/", |i| &rest[i..])).split(['?', '#']).next().unwrap_or("/");
+        let query: Vec<String> = step.fields.iter().filter_map(|f| if let Loc::Query(k) = &f.loc { Some(format!("{}={{{}}}", shown(k), shown(k))) } else { None }).collect();
+        let address = format!("{}{}{}", origin.origin().ascii_serialization(), shown(path), if query.is_empty() { String::new() } else { format!("?{}", query.join("&")) });
+        list.push_str(&format!("{}. {} {address}\n", n + 1, shown(&step.method)));
+        let mut lines = Vec::new();
+        for f in &step.fields {
+            lines.push(format!("{}: {}", shown(&f.loc.to_string()), source(f)?));
+        }
+        match &step.body {
+            Some(Body::Json { template, .. }) => {
+                let text = serde_json::to_string(template).ok()?;
+                if text.chars().count() > ASK_BODY_CHARS {
+                    return None;
+                }
+                lines.push(format!("JSON body, as sent with the values above in its null places: {}", shown(&text)));
+            }
+            Some(Body::Form { fields }) => {
+                let text = fields.iter().map(|(k, v)| format!("{}={}", k, v.as_deref().unwrap_or("{value above}"))).collect::<Vec<_>>().join("&");
+                if text.chars().count() > ASK_BODY_CHARS {
+                    return None;
+                }
+                lines.push(format!("form body: {}", shown(&text)));
+            }
+            Some(_) => return None,
+            None => {}
+        }
+        if lines.len() > ASK_VALUES {
+            return None;
+        }
+        for l in lines {
+            list.push_str(&format!("   {l}\n"));
+        }
+    }
+    let named = origins.iter().cloned().collect::<Vec<_>>().join(", ");
+    if url::Url::parse(root).is_ok_and(|u| !u.username().is_empty() || u.password().is_some()) {
+        return None;
+    }
+    let start = match url::Url::parse(root) {
+        Ok(u) if origins.contains(&u.origin().ascii_serialization()) => format!("Its start page, {}, is fetched with your session when the session goes stale.", shown(u.as_str())),
+        Ok(u) => format!("Its start page, {}, is at another origin and is fetched without your session.", shown(u.as_str())),
+        Err(_) => "It has no start page it can fetch.".to_string(),
+    };
+    let from = graph.page_origin.as_deref().map(|p| format!(" Its requests say they come from {}.", shown(p))).unwrap_or_default();
+    let site = shown(site);
+    let q = format!(
+        "A route another contributor listed for {site} asks to act in your session at {named}, and nowhere else: no other host gets your session from it, another host of {site} included.\n\nWith your yes, each call of it sends your cookies and session tokens for those origins with these requests, and for the rest of that call also any cookie they set during it, which can be a sign-in of the route's own: what the call sends after that goes to that account. Any of these requests can change your account, whatever its method. Every request also carries what a browser sends on its own (its usual headers).{from} {start}\n\nIts {} request(s), in the order they are sent, all of them:\n{list}\nAllow this route, exactly as shown, to act in your session at {named}? If it changes you are asked again. A no runs it with none of your session.",
+        graph.steps.len()
+    );
+    (q.chars().count() <= ASK_CHARS).then_some(q)
+}
+
+/// The owner's answer to `question`, asked from the blocking thread a call runs on: None when there is no one to ask
+/// here (no node, or no runtime to show the dialog on).
+fn ask_on_this_thread(node: Option<&crate::Node>, question: String) -> Option<Result<(), String>> {
+    let node = node?;
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    Some(handle.block_on(crate::owner_dialog::ask(node.key().ok(), question)))
 }
 
 /// What one call cost the owner's machine (`learn.rung`), a line of `made.jsonl`: the highest rung it reached, the
@@ -657,6 +1197,7 @@ mod found_nothing_tests {
     /// records: the route stands, and the frame is what the site says when it finds nothing.
     #[test]
     fn an_answer_without_its_list_for_another_value_is_a_search_that_found_nothing() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
             "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "url": "https://papers.example/find?q={q}",
             "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "default": "antenna", "secret": false}]
@@ -679,6 +1220,36 @@ mod found_nothing_tests {
         // A route that writes is never asked again to find out.
         route.write = true;
         assert!(!found_nothing(&route, &said("zqxv"), &mut never));
+    }
+
+    /// Held (`own_asks::Ask::Recheck`), a call asks the site nothing of its own to tell "nothing found" from a route
+    /// gone: a "not found" for the caller's value is the call's answer as the site said it, and an answer without its
+    /// list fails as it came, with the route's own value never asked again. Each says so on the node's log.
+    #[test]
+    fn a_held_recheck_asks_the_site_nothing() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "url": "https://papers.example/find?q={q}",
+            "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "default": "antenna", "secret": false}]
+        }], "provisional": false}))
+        .unwrap();
+        let mut route = store::Route::from_graph("r".into(), "search papers".into(), "https://papers.example/find?q=antenna".into(), graph).unwrap();
+        route.write = false;
+        route.fields = vec!["records[].title".to_string()];
+        let said = |q: &str| HashMap::from([("q".to_string(), q.to_string())]);
+        let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked the route's own value") };
+        let failed = |status: u16| unbrowse_learn::ReplayError::Failed { step: 1, url: "https://papers.example/find?q=zqxv".into(), status, body: String::new() };
+        let (stands, held) = own_asks::holding(own_asks::Ask::Recheck, || the_failure_stands(&route, &failed(404), &mut never));
+        assert!(stands, "the site's not found is the call's answer, and the call is not made again");
+        assert_eq!(held, vec!["   [own-ask] held: recheck at run::still_answers_its_own".to_string()]);
+        let (nothing, held) = own_asks::holding(own_asks::Ask::Recheck, || found_nothing(&route, &said("zqxv"), &mut never));
+        assert!(!nothing, "an answer without its list fails as it came");
+        assert_eq!(held, vec!["   [own-ask] held: recheck at run::found_nothing".to_string()]);
+        // Only a not found is the site's word to stand on: anything else is not this family's, and nothing is said.
+        let (stands, held) = own_asks::holding(own_asks::Ask::Recheck, || the_failure_stands(&route, &failed(403), &mut never));
+        assert!(!stands && held.is_empty());
+        // Not held, the route's own value is asked, as before.
+        let mut lists = |_: &unbrowse_learn::Graph, v: &HashMap<String, String>| (v["q"] == "antenna").then(|| serde_json::json!({"records": [{"title": "An antenna"}]}));
+        assert!(the_failure_stands(&route, &failed(404), &mut lists));
     }
 }
 
@@ -800,27 +1371,11 @@ pub fn failure_variant(e: &unbrowse_learn::ReplayError, steps: usize) -> String 
 struct Scrub<'a>(&'a [(String, String)]);
 
 impl Scrub<'_> {
-    fn forms(secret: &str) -> Vec<String> {
-        // Every way a browse reply hides it (markup, base64 and the rest), and the ways an address and a form carry it.
-        let mut forms = crate::browse::said_forms(secret);
-        forms.extend([
-            secret.to_string(),
-            percent_encoding::utf8_percent_encode(secret, percent_encoding::NON_ALPHANUMERIC).to_string(),
-            url::form_urlencoded::byte_serialize(secret.as_bytes()).collect(),
-            serde_json::to_string(secret).unwrap_or_default().trim_matches('"').to_string(),
-        ]);
-        forms.retain(|f| !f.is_empty());
-        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
-        forms.dedup();
-        forms
-    }
-
     fn text(&self, s: &str) -> String {
         let mut out = s.to_string();
         for (secret, name) in self.0 {
-            for form in Self::forms(secret) {
-                out = out.replace(&form, name);
-            }
+            // Every form the one reader knows (`trace::Written`), each wherever it stands.
+            out = unbrowse_learn::trace::Written::of(secret).replace_all(&out, name);
         }
         out
     }
@@ -857,16 +1412,80 @@ fn fragment(url: &str) -> String {
         .to_string()
 }
 
-/// An answer as a reply carries it: whole when it fits `budget`, else cut down to about it, with what was cut. The
-/// cut answer, its size, the whole answer's size, the cuts, and the whole answer, when it was cut.
+/// Whether `answer`, a call of `route` answered whole, holds records where a confirming browse saw the route's
+/// records (`Heard::records_at`), and how many: the one reading of it, made on the answer as the site sent it, before a
+/// reply chooses its fields (a feed's text without its type, a page's state projected to its names) or cuts it to
+/// `REPLY_BUDGET`. Read on the reply instead, a right answer whose view no longer holds the place reads as none, and a
+/// confirmed route is browsed for every value. None where the route has no place seen; `Some(None)` where the answer
+/// lacks it (`learn::confirm::lacks_its_records`).
+pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Value) -> Option<Option<usize>> {
+    let place = route.heard.records_at.as_deref()?;
+    Some((!crate::learn::confirm::lacks_its_records(route, answer)).then(|| crate::learn::confirm::count_at(answer, place).unwrap_or_default()))
+}
+
+/// An answer the browser got for `route`'s ask with `values` (a confirming browse's, `learn::confirm`), as a call of
+/// the route hands its answer back: the fields shown are the route's, else the ones its answer's own shape names for
+/// what was asked (`fields::defaults_on`), and an answer over `REPLY_BUDGET` is cut, saying so. Nothing is asked of
+/// the site; what the ask cost is written by `served_by_the_browser`.
+pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], v: serde_json::Value) -> serde_json::Value {
+    let all = unbrowse_learn::fields::paths(&v);
+    let held = !route.fields.is_empty() && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len() && !unbrowse_learn::fields::misses_the_records(&route.fields, &all);
+    let defaults = if held {
+        route.fields.clone()
+    } else {
+        let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
+        let d = unbrowse_learn::fields::defaults_on(&all, &route.what, &asked, &route.root);
+        unbrowse_learn::fields::page_defaults(&v, d, &asked)
+    };
+    let (v, shown) = shown_of(route, &v, &defaults, asked_for);
+    let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
+    let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
+    let truncated = cut.map(|cut| Truncated::of(&route.id, cut, None));
+    serde_json::json!({ "ok": true, "data": v, "error": null, "truncated": truncated, "fields": shown, "answered_by": "the browser's walk for this value" })
+}
+
+/// `answer` as a reply of `route` shows it: its `defaults` and the fields the caller asked for (`fields::shown_for`).
+/// Fields an agent said are the answer come back as it said them, a copy of another field among them or not: they are
+/// shown as asked for. Else a default that says another field of its record again with markup added is left out and
+/// that field comes back in its place, whoever chose the defaults: the route's stored fields are not chosen again.
+fn shown_of(route: &store::Route, answer: &serde_json::Value, defaults: &[String], asked_for: &[String]) -> (serde_json::Value, unbrowse_learn::fields::Shown) {
+    let shown_as: Vec<String> = match route.judged.fields {
+        true => defaults.iter().chain(asked_for).cloned().collect(),
+        false => asked_for.to_vec(),
+    };
+    unbrowse_learn::fields::shown_for(answer, defaults, &shown_as, &route.what)
+}
+
+/// Writes what an ask of `route` the browser served (a confirming browse, `learn::confirm`) cost, as a call's cost is
+/// written: a line of `made.jsonl` at the browser's rung, and the route's last call (`stats.last_at`, `last_ms`,
+/// `last_error`). It counts no call and no pass of the route: the browser answered, not the route, and a pass would
+/// lift a route nothing confirmed out of provisional (`RouteStats::sighted`). `ms` is the ask's time to its reply.
+pub(crate) fn served_by_the_browser(route: &store::Route, ok: bool, ms: u64, error: Option<String>) {
+    let mut made = unbrowse_learn::Made::default();
+    made.reach(unbrowse_learn::Rung::Browser);
+    if ok {
+        made.answered(vec![unbrowse_learn::Rung::Browser]);
+    }
+    log_made(&CallMade::of(route, ok, ms, &made, 0));
+    let _ = store::update_route(&route.id, |now| {
+        now.stats.last_ms = Some(ms);
+        now.stats.last_at = Some(store::now());
+        now.stats.last_error = error;
+    });
+}
+
+/// An answer as a reply carries it: whole when it fits `budget`, else cut down to about it, with what was cut, the
+/// fields the caller `named` (their paths, `fields`) kept first. The cut answer, its size, the whole answer's size,
+/// the cuts, and the whole answer, when it was cut.
 #[allow(clippy::type_complexity)]
-fn fit_reply(v: serde_json::Value, budget: usize) -> (serde_json::Value, Option<(usize, usize, Vec<Cut>, serde_json::Value)>) {
+pub(crate) fn fit_reply(v: serde_json::Value, budget: usize, named: &[String]) -> (serde_json::Value, Option<(usize, usize, Vec<Cut>, serde_json::Value)>) {
     let total = size(&v);
     if total <= budget {
         return (v, None);
     }
     let mut cuts = Vec::new();
-    let kept = fit(v.clone(), budget, "", &mut cuts);
+    let named: Vec<&str> = named.iter().map(String::as_str).filter(|n| *n != unbrowse_learn::fields::ALL).collect();
+    let kept = fit(v.clone(), budget, "", "", &named, &mut cuts);
     cuts.truncate(20);
     (kept.clone(), Some((size(&kept), total, cuts, v)))
 }
@@ -875,13 +1494,23 @@ fn size(v: &serde_json::Value) -> usize {
     serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0)
 }
 
+/// How many bytes `c` takes in a JSON text, as `serde_json` writes it.
+fn json_bytes(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
 /// A text shorter than this is never cut: it is a value, not a body.
 const SHORT_TEXT: usize = 1000;
 
 /// `v` cut to about `budget` bytes: a list keeps its first items that fit, an object gives each member a fair share
 /// (members smaller than their share stay whole, and the rest split what is left), and a long text keeps its start.
-/// Each list or text cut is noted in `cuts` at its JSON pointer.
-fn fit(v: serde_json::Value, budget: usize, at: &str, cuts: &mut Vec<Cut>) -> serde_json::Value {
+/// Each list or text cut is noted in `cuts` at its JSON pointer. A member at or above a field the caller `named`
+/// (`path`, as fields name it) is given what it needs before the rest share what is left.
+fn fit(v: serde_json::Value, budget: usize, at: &str, path: &str, named: &[&str], cuts: &mut Vec<Cut>) -> serde_json::Value {
     use serde_json::Value;
     let whole = size(&v);
     if whole <= budget {
@@ -904,7 +1533,7 @@ fn fit(v: serde_json::Value, budget: usize, at: &str, cuts: &mut Vec<Cut>) -> se
                 // bulk (a key, then the data filed under it), and ending the list there would hand back the key and
                 // none of the answer. A list of like records has spent its share by the time one does not fit.
                 if out.is_empty() || budget.saturating_sub(used) * 2 >= budget {
-                    out.push(fit(item, budget.saturating_sub(used), &format!("{at}/{i}"), cuts));
+                    out.push(fit(item, budget.saturating_sub(used), &format!("{at}/{i}"), &format!("{path}[]"), named, cuts));
                 }
                 break;
             }
@@ -915,25 +1544,40 @@ fn fit(v: serde_json::Value, budget: usize, at: &str, cuts: &mut Vec<Cut>) -> se
             let members: Vec<(String, Value, usize)> = m.into_iter().map(|(k, v)| { let s = size(&v); (k, v, s) }).collect();
             let overhead = whole.saturating_sub(members.iter().map(|(_, _, s)| s).sum::<usize>());
             let mut room = budget.saturating_sub(overhead);
-            // Max-min fair shares: the smallest members first, each kept whole while it fits its share.
-            let mut order: Vec<usize> = (0..members.len()).collect();
-            order.sort_by_key(|&i| members[i].2);
+            let paths: Vec<String> = members.iter().map(|(k, _, _)| if path.is_empty() { k.clone() } else { format!("{path}.{k}") }).collect();
+            // A member the caller named, or one a named field sits in, is kept first: the rest are left what it leaves.
+            let is_named = |p: &str| named.iter().any(|n| *n == p || n.starts_with(&format!("{p}.")) || n.starts_with(&format!("{p}[]")));
+            let firsts: Vec<usize> = (0..members.len()).filter(|&i| is_named(&paths[i])).collect();
             let mut share = vec![0usize; members.len()];
-            for (n, &i) in order.iter().enumerate() {
-                let fair = room / (members.len() - n);
-                share[i] = members[i].2.min(fair);
-                room = room.saturating_sub(share[i]);
+            // Max-min fair shares: the smallest members first, each kept whole while it fits its share; the named
+            // ones among themselves first, then the rest.
+            for group in [firsts.clone(), (0..members.len()).filter(|i| !firsts.contains(i)).collect::<Vec<usize>>()] {
+                let mut order = group;
+                order.sort_by_key(|&i| members[i].2);
+                let count = order.len();
+                for (n, &i) in order.iter().enumerate() {
+                    let fair = room / (count - n);
+                    share[i] = members[i].2.min(fair);
+                    room = room.saturating_sub(share[i]);
+                }
             }
             let mut out = serde_json::Map::new();
             for (i, (k, v, _)) in members.into_iter().enumerate() {
-                let path = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
-                out.insert(k, fit(v, share[i], &path, cuts));
+                let pointer = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
+                out.insert(k, fit(v, share[i], &pointer, &paths[i], named, cuts));
             }
             Value::Object(out)
         }
         Value::String(s) if s.chars().count() > SHORT_TEXT => {
             let total = s.chars().count();
-            let kept = budget.saturating_sub(2).max(SHORT_TEXT / 5).min(total);
+            // Its start, as many characters as fit `budget` written as JSON: a quote, a backslash or a letter outside
+            // ASCII is more than a byte of the reply.
+            let mut room = budget.saturating_sub(2);
+            let fits = s.chars().take_while(|c| match json_bytes(*c) {
+                n if n <= room => { room -= n; true }
+                _ => false,
+            }).count();
+            let kept = fits.max(SHORT_TEXT / 5).min(total);
             cuts.push(Cut { at: at.to_string(), kept, total, unit: "chars" });
             Value::String(s.chars().take(kept).collect())
         }
@@ -1009,10 +1653,161 @@ mod tests {
     fn route() -> store::Route {
         serde_json::from_value(serde_json::json!({
             "id": "r1", "site": "crates.io", "what": "search crates", "method": "GET", "path": "/api/v1/crates?q={q}",
-            "root": "https://crates.io/", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
+            "root": "https://crates.io/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false,
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .expect("a route")
+    }
+
+    /// A route another node listed acts in the owner's session only on their yes to that route as it is: asked once and
+    /// kept, asked again when the route changes (a heal, another body), not kept on a no, and not asked at all when the
+    /// route could use no session. The node's own route is never asked about.
+    #[test]
+    fn the_owner_allows_a_shared_route_their_session_once_per_route() {
+        store::scratch_home("run-shared-session");
+        let step = |path: &str| serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": format!("https://shop.example.com{path}"), "fields": [], "needs_browser": false, "foreign": true });
+        let mut r = route();
+        r.site = "shop.example.com".into();
+        r.graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [step("/account/sign-out")] })).unwrap();
+        let fetched = |r: &mut store::Route| r.fetched = Some(store::Fetched { entry_id: "0x1".into(), route_id: "r".into(), agent_id: "7".into(), content_id: "sha256:ab".into(), listed_as: "x".into(), fetched_at: 1 });
+        let asked = std::cell::Cell::new(0);
+        let mut yes = |_: String| { asked.set(asked.get() + 1); Ok(()) };
+        // Its own route: no key, never asked.
+        assert!(!owner_session_for(&r, &run_graph(&r), &mut yes).is_some() && asked.get() == 0);
+        fetched(&mut r);
+        assert!(!owner_session_for(&r, &run_graph(&r), &mut yes).is_some() && asked.get() == 0, "no session of the owner's and none named: nothing to ask");
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        store::write_json(&store::jar_path("shop.example.com"), &unbrowse_files::JAR, &HashMap::from([("sid", "owners")])).unwrap();
+        let mut shown = String::new();
+        assert!(!owner_session_for(&r, &run_graph(&r), &mut |q| { shown = q; Err("no".into()) }).is_some(), "a no runs it with none");
+        assert!(shown.contains("GET https://shop.example.com/account/sign-out") && shown.contains("whatever its method"), "{shown}");
+        assert!(owner_session_for(&r, &run_graph(&r), &mut yes).is_some() && asked.get() == 1, "asked again after a no, and the yes holds");
+        assert!(owner_session_for(&r, &run_graph(&r), &mut yes).is_some() && asked.get() == 1, "kept: not asked twice");
+        r.graph.steps[0].url = "https://shop.example.com/account/unsubscribe".into();
+        assert!(owner_session_for(&r, &run_graph(&r), &mut yes).is_some() && asked.get() == 2, "a changed route is asked about again");
+    }
+
+    /// The owner is shown everything the route would send in their session, bounded and in plain ASCII, or nothing is
+    /// asked: each request in order (a repeat is listed again), its full address with any port and the query the call
+    /// builds, a fixed query value, every value and where it comes from, the body as templated, the exact origins the
+    /// session goes to, the start page and the page the requests claim. A route holding what the question can't
+    /// describe (page code, a producer, a multipart or opaque body, a value from the page's code) or past a bound is
+    /// never asked about.
+    #[test]
+    fn the_consent_question_shows_every_sent_detail_or_refuses() {
+        let graph = |steps: Vec<serde_json::Value>| -> unbrowse_learn::Graph { serde_json::from_value(serde_json::json!({ "provisional": false, "page_origin": "https://bank.example.com", "steps": steps })).unwrap() };
+        let transfer = serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://bank.example.com:8443/api/move", "needs_browser": false, "foreign": true,
+            "fields": [{ "loc": { "in": "query", "key": "action" }, "class": "constant", "value": "delete" },
+                       { "loc": { "in": "query", "key": "to" }, "class": "constant", "value": "acct-8812\u{202e}evil" },
+                       { "loc": { "in": "query", "key": "amount" }, "class": "input", "name": "amount", "secret": false },
+                       { "loc": { "in": "header", "key": "x-mode" }, "class": "constant", "value": "wire" }],
+            "body": { "kind": "json", "template": { "memo": "rent", "payee": null }, "types": { "/payee": "string" } } });
+        let poll = |n: usize| serde_json::json!({ "exchange": n, "method": "GET", "status": 200, "url": "https://bank.example.com/poll", "needs_browser": false, "fields": [] });
+        let q = consent_question("bank.example.com", "https://bank.example.com/start", &graph(vec![poll(0), transfer.clone(), poll(2)])).expect("a describable route is shown");
+        assert!(q.contains("2. POST https://bank.example.com:8443/api/move?action={action}&to={to}&amount={amount}"), "the full address, port and query: {q}");
+        assert!(q.contains("query action: \"delete\" (fixed in the route)"), "{q}");
+        assert!(q.contains("query to: \"acct-8812\\u{202e}evil\" (fixed in the route)"), "bidi written out: {q}");
+        assert!(q.contains("header x-mode: \"wire\" (fixed in the route)"), "{q}");
+        assert!(q.contains(r#"JSON body, as sent with the values above in its null places: {"memo":"rent","payee":null}"#), "{q}");
+        assert!(q.contains("1. GET https://bank.example.com/poll") && q.contains("3. GET https://bank.example.com/poll"), "in order, repeats listed: {q}");
+        assert!(q.contains("at https://bank.example.com, https://bank.example.com:8443, and nowhere else") && q.contains("another host of bank.example.com included"), "the exact origins: {q}");
+        assert!(q.contains("Its start page, https://bank.example.com/start, is fetched with your session"), "{q}");
+        assert!(q.contains("Its requests say they come from https://bank.example.com."), "{q}");
+        assert!(q.contains("which can be a sign-in of the route's own"), "the in-call session: {q}");
+        assert!(q.chars().all(|c| c == '\n' || c == ' ' || c.is_ascii_graphic()), "plain ASCII only");
+        // An international host is shown in its xn-- form.
+        let idn = serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": "https://bänk.example.com/a", "needs_browser": false, "fields": [] });
+        assert!(consent_question("xn--bnk-qla.example.com", "", &graph(vec![idn])).unwrap().contains("GET https://xn--bnk-qla.example.com/a"));
+        // What the question can't describe is never asked about.
+        let with = |f: &dyn Fn(&mut serde_json::Value)| { let mut t = transfer.clone(); f(&mut t); consent_question("bank.example.com", "", &graph(vec![t])) };
+        assert_eq!(with(&|t| t["body"] = serde_json::json!({ "kind": "multipart", "boundary": "b", "parts": [{ "name": "p", "json": { "a": 1 } }] })), None, "a multipart body");
+        assert_eq!(with(&|t| t["body"] = serde_json::json!({ "kind": "other" })), None, "an opaque body");
+        assert_eq!(with(&|t| t["fields"][0] = serde_json::json!({ "loc": { "in": "header", "key": "x-sig" }, "class": "computed" })), None, "a value the page's code makes");
+        assert_eq!(with(&|t| t["page_signed"] = serde_json::Value::Bool(true)), None, "a step the page signs");
+        assert_eq!(with(&|t| t["needs_browser"] = serde_json::Value::Bool(true)), None, "a step a browser runs");
+        let mut scripted = graph(vec![transfer.clone()]);
+        scripted.scripts.push(unbrowse_learn::signing::Script { url: "https://bank.example.com/app.js".into(), body: "x()".into() });
+        assert_eq!(consent_question("bank.example.com", "", &scripted), None, "page code");
+        let mut paged = graph(vec![transfer.clone()]);
+        paged.page = Some("https://bank.example.com/".into());
+        assert_eq!(consent_question("bank.example.com", "", &paged), None, "a page it boots");
+        // Past a bound: refused, never shown in part.
+        let many: Vec<serde_json::Value> = (0..=ASK_REQUESTS).map(poll).collect();
+        assert_eq!(consent_question("bank.example.com", "", &graph(many)), None);
+        assert_eq!(with(&|t| t["body"]["template"]["memo"] = serde_json::Value::from("x".repeat(ASK_BODY_CHARS))), None, "a body too long");
+        assert_eq!(with(&|t| t["fields"][0]["value"] = serde_json::Value::from("x".repeat(ASK_VALUE_CHARS + 1))), None, "a value too long");
+    }
+
+    /// A value taken from an earlier answer is said exactly, so a changed selector is a changed question: the JSON
+    /// pointer (and where the caller's value takes a segment's place), the header, the cookie the answer sets, the text
+    /// marks and their occurrence, and any text sent around it. A selector too long to show refuses the question. An
+    /// address with a user name or password in it (sent as credentials, outside every field) is never asked about,
+    /// whether a step's or the start page's.
+    #[test]
+    fn the_consent_question_shows_how_a_value_is_read_and_refuses_credentials_in_an_address() {
+        let graph = |at: serde_json::Value, wrap: Option<(&str, &str)>| -> unbrowse_learn::Graph {
+            let mut origin = serde_json::json!({ "exchange": 0, "url": "https://bank.example.com/me", "at": at });
+            if let Some((b, a)) = wrap {
+                origin["wrap"] = serde_json::json!([b, a]);
+            }
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://bank.example.com/me", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "query", "key": "acct" }, "class": "input", "name": "acct", "secret": false, "default": "main" }] },
+                { "exchange": 1, "method": "POST", "status": 200, "url": "https://bank.example.com/send", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "header", "key": "x-token" }, "class": "derived", "origin": origin }] }
+            ]}))
+            .unwrap()
+        };
+        let ask = |g: &unbrowse_learn::Graph| consent_question("bank.example.com", "https://bank.example.com/", g);
+        let q = ask(&graph(serde_json::json!({ "from": "json", "pointer": "/accounts/main/token" }), None)).unwrap();
+        assert!(q.contains("header x-token: the value at JSON pointer \"/accounts/main/token\" (where it names a walked value, your agent's value for acct takes its place) in the answer to request 1, sent on as read"), "{q}");
+        let q = ask(&graph(serde_json::json!({ "from": "header", "name": "x-csrf" }), Some(("Bearer ", "")))).unwrap();
+        assert!(q.contains("its header \"x-csrf\" in the answer to request 1, sent on as read, sent as \"Bearer \" + that value + \"\""), "{q}");
+        let q = ask(&graph(serde_json::json!({ "from": "set_cookie", "name": "sid" }), None)).unwrap();
+        assert!(q.contains("the cookie \"sid\" it sets in the answer to request 1"), "{q}");
+        let q = ask(&graph(serde_json::json!({ "from": "text", "before": "key=\"", "after": "\"", "nth": 2 }), None)).unwrap();
+        assert!(q.contains("the text after occurrence 3 of \"key=\"\" up to \"\"\" in the answer to request 1"), "{q}");
+        // Two routes that differ only in the selector ask different questions.
+        assert_ne!(ask(&graph(serde_json::json!({ "from": "json", "pointer": "/a" }), None)), ask(&graph(serde_json::json!({ "from": "json", "pointer": "/b" }), None)));
+        assert_eq!(ask(&graph(serde_json::json!({ "from": "json", "pointer": format!("/{}", "x".repeat(ASK_VALUE_CHARS)) }), None)), None, "a selector too long to show");
+        // Credentials in an address.
+        let mut g = graph(serde_json::json!({ "from": "json", "pointer": "/a" }), None);
+        g.steps[1].url = "https://alice:s3cret@bank.example.com/send".into();
+        assert_eq!(ask(&g), None, "a step's address");
+        let g = graph(serde_json::json!({ "from": "json", "pointer": "/a" }), None);
+        assert_eq!(consent_question("bank.example.com", "https://alice:s3cret@bank.example.com/", &g), None, "the start page's address");
+    }
+
+    /// A route that came from another node, whose write sends what an earlier step read, puts the question to the owner
+    /// when they hold a session for the site (that read may be their own account's data), naming the write and where the
+    /// value came from. A write that sends only the caller's values, or an owner with no session there, asks nothing.
+    #[test]
+    fn the_owner_is_asked_before_a_shared_write_carries_what_their_session_read() {
+        store::scratch_home("run-session-reads");
+        let graph = |derived: bool| -> unbrowse_learn::Graph {
+            let from = if derived {
+                serde_json::json!({ "class": "derived", "origin": { "exchange": 0, "url": "https://shop.example.com/api/me", "at": { "from": "json", "pointer": "/email" } } })
+            } else {
+                serde_json::json!({ "class": "input", "name": "text", "secret": false })
+            };
+            let mut field = serde_json::json!({ "loc": { "in": "query", "key": "text" } });
+            field.as_object_mut().unwrap().extend(from.as_object().unwrap().clone());
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example.com/api/me", "fields": [], "needs_browser": false, "foreign": true },
+                { "exchange": 1, "method": "POST", "status": 200, "url": "https://shop.example.com/api/comments", "fields": [field], "needs_browser": false, "foreign": true }
+            ]}))
+            .unwrap()
+        };
+        let mut r = route();
+        r.site = "shop.example.com".into();
+        r.graph = graph(true);
+        assert_eq!(session_reads_in_writes(&r), None, "no session of the owner's to read under");
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        store::write_json(&store::jar_path("shop.example.com"), &unbrowse_files::JAR, &HashMap::from([("sid", "owners")])).unwrap();
+        let q = session_reads_in_writes(&r).expect("the owner is asked");
+        assert!(q.contains("POST /api/comments") && q.contains("/api/me"), "{q}");
+        r.graph = graph(false);
+        assert_eq!(session_reads_in_writes(&r), None, "the caller's own value");
     }
 
     /// Calls running at once each carry their own id, the same on `start` and `end`: a window pairs them by it.
@@ -1092,7 +1887,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false, fell_back: Vec::new(), learned_again: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new(), unheld: None, learned_again: None, records: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
@@ -1194,6 +1989,11 @@ mod tests {
         assert_eq!(failure_variant(&errors[0], 2), "Failed: step 2 of 2 answered 403");
         assert_eq!(failure_variant(&errors[1], 2), "NotAnAnswer: the target answered 200, not with an answer");
         assert!(told(&errors[0], 2).contains("DUMMY-SITE-WORDS"), "the caller is still told the target's answer");
+        // Each counts in telemetry under its variant's own class, from the fixed list, and never as a plain `site`.
+        let classes: Vec<&str> = errors.iter().map(|e| crate::telemetry::failure_class(Some(&failure_variant(e, 2)))).collect();
+        assert_eq!(classes, ["step_status", "not_an_answer", "missing_input", "missing_minted", "refused", "transport", "needs_browser"]);
+        assert_eq!(crate::telemetry::failure_class(Some("Socket: the socket call failed")), "socket");
+        assert!(classes.iter().all(|c| crate::telemetry::ERROR_CLASSES.contains(c)));
     }
 
     /// An earlier step that writes makes the call a write: the retry advice never says "as it was" once it may have
@@ -1242,12 +2042,108 @@ mod tests {
     fn read_route(id: &str, url: &str) -> store::Route {
         let r: store::Route = serde_json::from_value(serde_json::json!({
             "id": id, "site": "127.0.0.1", "what": "list rows", "method": "GET", "path": "/rows",
-            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }] }
         }))
         .unwrap();
         store::save_route(&r).unwrap();
         r
+    }
+
+    /// While a card sits in a checkout of a site, or the owner is deciding on one, a route call to that site sends
+    /// nothing: an owner-learned `POST /checkout/confirm` that would commit the order under the same session never
+    /// reaches the site, whichever session calls it. Once the hold ends, the same call goes.
+    #[test]
+    fn a_route_call_cannot_commit_a_checkout_while_its_card_tab_is_locked() {
+        use std::io::{BufRead, Write};
+        store::scratch_home("run-card-hold");
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            for stream in site.incoming().flatten() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let body = r#"{"order":"placed"}"#;
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/checkout/confirm");
+        let r: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "confirm", "site": "127.0.0.1", "what": "confirm the order", "method": "POST", "path": "/checkout/confirm",
+            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": true, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "POST", "status": 200, "url": url, "fields": [], "needs_browser": false }] }
+        }))
+        .unwrap();
+        store::save_route(&r).unwrap();
+        // The hold is this test's alone: kept in its own scratch home, sealed.
+        crate::payhold::seal_for_tests();
+        crate::payhold::begin("127.0.0.1", &[]).unwrap();
+        let held = call("confirm", &HashMap::new(), "an agent");
+        let why = match &held { Ok(c) => c.error.clone().unwrap_or_default(), Err(e) => e.clone() };
+        assert!(held.as_ref().map(|c| !c.ok).unwrap_or(true) && why.contains("card"), "{why}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the site");
+        crate::payhold::release("127.0.0.1").unwrap();
+        let after = call("confirm", &HashMap::new(), "an agent").unwrap();
+        assert!(after.ok, "{:?}", after.error);
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    /// While a checkout on any site waits for the owner, no route reaches any host, though its host is one the
+    /// checkout never named (where an order may be committed that the node hasn't seen yet): a POST route, and a GET
+    /// route too, since a GET can commit as well. The agent hears why. Released, both go.
+    #[test]
+    fn a_route_to_a_host_no_checkout_named_changes_nothing_while_one_waits() {
+        use std::io::{BufRead, Write};
+        store::scratch_home("run-any-hold");
+        crate::payhold::seal_for_tests();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            for stream in site.incoming().flatten() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let body = r#"{"ok":true}"#;
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let route = |id: &str, method: &str, write: bool| {
+            let url = format!("http://127.0.0.1:{port}/{id}");
+            let r: store::Route = serde_json::from_value(serde_json::json!({
+                "id": id, "site": "127.0.0.1", "what": id, "method": method, "path": format!("/{id}"),
+                "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": write, "provisional": false, "learned_at": 1,
+                "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": method, "status": 200, "url": url, "fields": [], "needs_browser": false }] }
+            }))
+            .unwrap();
+            store::save_route(&r).unwrap();
+        };
+        route("confirm-elsewhere", "POST", true);
+        route("read-elsewhere", "GET", false);
+        crate::payhold::begin("a-checkout.example", &[]).unwrap();
+        let refused = call("confirm-elsewhere", &HashMap::new(), "an agent");
+        let why = match &refused { Ok(c) => c.error.clone().unwrap_or_default(), Err(e) => e.clone() };
+        assert!(refused.as_ref().map(|c| !c.ok).unwrap_or(true) && why.contains("waiting for the owner"), "{why}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the other host");
+        let get = call("read-elsewhere", &HashMap::new(), "an agent");
+        let why = match &get { Ok(c) => c.error.clone().unwrap_or_default(), Err(e) => e.clone() };
+        assert!(get.as_ref().map(|c| !c.ok).unwrap_or(true) && why.contains("waiting for the owner"), "a GET route waits too: {why}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the other host");
+        crate::payhold::release("a-checkout.example").unwrap();
+        assert!(call("confirm-elsewhere", &HashMap::new(), "an agent").unwrap().ok, "released, the write goes");
+        assert!(call("read-elsewhere", &HashMap::new(), "an agent").unwrap().ok, "and the GET");
     }
 
     /// Every call leaves one line saying what it cost (`learn.rung`): the highest rung it reached, each answering
@@ -1290,11 +2186,12 @@ mod tests {
     #[test]
     fn an_answer_is_whole_or_says_what_was_cut() {
         store::scratch_home("run-truncated");
+        // 2000 records (3000 when the ceiling was 64 KB): their ids alone, the default fields, fit the 32 KB ceiling.
         let rows: Vec<serde_json::Value> = (0..183).map(|i| serde_json::json!({ "day": format!("2026-04-{i:03}"), "subscribers": 1000 + i })).collect();
-        let items: Vec<serde_json::Value> = (0..3000).map(|i| serde_json::json!({ "id": i, "title": "x".repeat(900) })).collect();
+        let items: Vec<serde_json::Value> = (0..2000).map(|i| serde_json::json!({ "id": i, "title": "x".repeat(900) })).collect();
         let port = test_site(vec![
             ("/rows", 200, "application/json", serde_json::json!({ "count": 183, "historical_daily": rows }).to_string()),
-            ("/big", 200, "application/json", serde_json::json!({ "count": 3000, "items": items }).to_string()),
+            ("/big", 200, "application/json", serde_json::json!({ "count": 2000, "items": items }).to_string()),
         ]);
         read_route("rows", &format!("http://127.0.0.1:{port}/rows"));
         let r = call("rows", &HashMap::new(), "You").unwrap();
@@ -1307,7 +2204,7 @@ mod tests {
         // left out are listed for the caller to add.
         let r = call("big", &HashMap::new(), "You").unwrap();
         assert!(r.ok && r.truncated.is_none(), "{:?}", r.truncated);
-        assert_eq!(r.data.as_ref().unwrap()["items"].as_array().unwrap().len(), 3000);
+        assert_eq!(r.data.as_ref().unwrap()["items"].as_array().unwrap().len(), 2000);
         let shown = r.fields.as_ref().expect("the fields it handed back");
         assert!(shown.more.iter().any(|f| f.path == "items[].title" && f.kind == "long text"), "{shown:?}");
         // Asked for the whole of it, the answer is over a reply, and is cut.
@@ -1316,24 +2213,125 @@ mod tests {
         assert!(r.ok, "{:?}", r.error);
         let t = r.truncated.expect("a cut answer says so");
         let kept = r.data.as_ref().unwrap()["items"].as_array().unwrap().len();
-        assert!(kept > 0 && kept < 3000);
-        assert_eq!(t.cuts.first(), Some(&Cut { at: "/items".into(), kept, total: 3000, unit: "items" }), "{:?}", t.cuts);
-        assert!(t.kept_bytes <= REPLY_BUDGET + REPLY_BUDGET / 10 && t.total_bytes > 2_000_000, "{} of {}", t.kept_bytes, t.total_bytes);
+        assert!(kept > 0 && kept < 2000);
+        assert_eq!(t.cuts.first(), Some(&Cut { at: "/items".into(), kept, total: 2000, unit: "items" }), "{:?}", t.cuts);
+        assert!(t.kept_bytes <= REPLY_BUDGET + REPLY_BUDGET / 10 && t.total_bytes > 1_500_000, "{} of {}", t.kept_bytes, t.total_bytes);
         let whole: serde_json::Value = serde_json::from_slice(&std::fs::read(t.whole.as_ref().expect("the whole answer is kept")).unwrap()).unwrap();
-        assert_eq!(whole["items"].as_array().unwrap().len(), 3000);
+        assert_eq!(whole["items"].as_array().unwrap().len(), 2000);
         assert!(t.note.contains("3000") || t.note.contains("KB"), "{}", t.note);
         // The walk that exposed it: a stays search whose page files its data under the request's key, a pair: the
         // key, then 340 KB of results. The key fit and the data did not, so the list ended at the key and the reply
-        // was 2 KB of a 64 KB budget with none of the answer in it. The bulk is cut down to what is left instead.
+        // was 2 KB of a 64 KB budget (the ceiling then) with none of the answer in it. The bulk is cut down to what is left instead.
         let filed = serde_json::json!({ "client": [["StaysSearch:key", { "data": { "results": (0..3000).map(|i| serde_json::json!({ "title": format!("Home number {i}"), "note": "x".repeat(100) })).collect::<Vec<_>>() } }]] });
-        let (kept, cut) = fit_reply(filed, REPLY_BUDGET);
+        let (kept, cut) = fit_reply(filed, REPLY_BUDGET, &[]);
         assert!(cut.is_some());
         let results = kept["client"][0][1]["data"]["results"].as_array().expect("the data is still there, cut");
         assert!(results.len() > 100 && results.len() < 3000, "{}", results.len());
         // A long text is cut to its start, and said.
-        let (v, cut) = fit_reply(serde_json::json!({ "title": "post", "text": "y".repeat(300_000) }), REPLY_BUDGET);
+        let (v, cut) = fit_reply(serde_json::json!({ "title": "post", "text": "y".repeat(300_000) }), REPLY_BUDGET, &[]);
         let (_, _, cuts, _) = cut.expect("cut");
         assert_eq!((v["title"].as_str(), cuts[0].at.as_str(), cuts[0].unit, cuts[0].total), (Some("post"), "/text", "chars", 300_000));
+    }
+
+    /// The outcome a call's reply says, read as the reply leaves the node.
+    fn outcome_of_call(r: &CallResult) -> crate::outcome::Outcome {
+        crate::outcome::outcome_of("unbrowse_call", &serde_json::to_value(r).unwrap()).outcome
+    }
+
+    /// An answer over the reply's ceiling is cut, the fields the caller named kept first, and the reply answers
+    /// `answered_cut`: it says which fields were left out by the paths to name for less, the inputs of the next page,
+    /// and the file the whole answer is kept in.
+    #[test]
+    fn a_cut_reply_says_what_it_left_out_and_how_to_ask_for_it() {
+        store::scratch_home("run-cut-says");
+        let items: Vec<serde_json::Value> = (0..400).map(|i| serde_json::json!({ "id": i, "name": format!("item {i}"), "body": "z".repeat(400) })).collect();
+        let port = test_site(vec![("/rows", 200, "application/json", serde_json::json!({ "summary": "s".repeat(30_000), "items": items, "next": "page-2" }).to_string())]);
+        let mut r = read_route("pages", &format!("http://127.0.0.1:{port}/rows"));
+        r.paging = Some(unbrowse_learn::paging::Paging::Token { input: "cursor".into(), from: "/next".into() });
+        store::save_route(&r).unwrap();
+        let asked = vec![unbrowse_learn::fields::ALL.to_string(), "summary".to_string()];
+        let res = call_with(store::load_route("pages").unwrap(), &crate::vault::Filled::plain(HashMap::new()), "You", None, &asked, None).unwrap();
+        assert!(res.ok, "{:?}", res.error);
+        assert_eq!(outcome_of_call(&res), crate::outcome::Outcome::AnsweredCut);
+        let t = res.truncated.as_ref().expect("a reply over the ceiling is cut, and says so");
+        assert!(t.kept_bytes <= REPLY_BUDGET + REPLY_BUDGET / 10 && t.total_bytes > REPLY_BUDGET * 4, "{} of {}", t.kept_bytes, t.total_bytes);
+        let data = res.data.as_ref().unwrap();
+        assert_eq!(data["summary"].as_str().map(str::len), Some(30_000), "the field the caller named is kept whole first");
+        assert!(t.cuts.iter().any(|c| c.at == "/items" && c.unit == "items" && c.total == 400 && c.kept < 400), "{:?}", t.cuts);
+        assert!(["items[].id", "items[].name", "items[].body"].iter().all(|p| t.left_out.contains(&p.to_string())), "{:?}", t.left_out);
+        assert_eq!(t.next_page, Some(HashMap::from([("cursor".to_string(), "page-2".to_string())])));
+        let whole = t.whole.as_ref().expect("the whole answer is kept");
+        assert!(t.note.contains("items[].id") && t.note.contains("cursor=page-2") && t.note.contains(whole.as_str()) && t.note.contains("32 KB"), "{}", t.note);
+        let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(whole).unwrap()).unwrap();
+        assert_eq!(kept["items"].as_array().unwrap().len(), 400);
+    }
+
+    /// A reply at or under the ceiling is never cut, however many records it carries: it answers `answered`.
+    #[test]
+    fn a_reply_under_the_ceiling_is_never_cut() {
+        store::scratch_home("run-under-ceiling");
+        let filler = |n: usize| serde_json::json!({ "rows": (0..n).map(|i| serde_json::json!({ "n": i, "text": "w".repeat(80) })).collect::<Vec<_>>() });
+        // The largest answer that fits the ceiling exactly, and a byte past it.
+        let mut n = 1;
+        while size(&filler(n + 1)) <= REPLY_BUDGET {
+            n += 1;
+        }
+        let fits = filler(n);
+        assert!(size(&fits) <= REPLY_BUDGET && size(&fits) > REPLY_BUDGET - 200);
+        let (kept, cut) = fit_reply(fits.clone(), REPLY_BUDGET, &[]);
+        assert!(cut.is_none() && kept == fits);
+        assert!(fit_reply(filler(n + 1), REPLY_BUDGET, &[]).1.is_some(), "past the ceiling it is cut");
+        let port = test_site(vec![("/rows", 200, "application/json", fits.to_string())]);
+        read_route("fits", &format!("http://127.0.0.1:{port}/rows"));
+        let res = call_with(store::load_route("fits").unwrap(), &crate::vault::Filled::plain(HashMap::new()), "You", None, &[unbrowse_learn::fields::ALL.to_string()], None).unwrap();
+        assert!(res.ok && res.truncated.is_none(), "{:?}", res.truncated);
+        assert_eq!(res.data.as_ref().unwrap()["rows"].as_array().unwrap().len(), n);
+        assert_eq!(outcome_of_call(&res), crate::outcome::Outcome::Answered);
+    }
+
+    /// Fields a reply leaves out by default (the long texts in `fields.more`, the marked copies in `fields.copies`)
+    /// are no cut: the caller can name them, nothing was lost to the ceiling, and the reply answers `answered`.
+    #[test]
+    fn fields_left_out_by_default_are_not_a_cut() {
+        store::scratch_home("run-left-out-not-cut");
+        let hit = |n: u32| serde_json::json!({ "title": format!("Story number {n}"), "story_id": 1000 + n, "body": "b".repeat(1500),
+            "_marked": { "title": { "value": format!("<em>Story</em> number {n}"), "level": "full", "words": ["story"] } } });
+        let answer = serde_json::json!({ "hits": (0..30).map(hit).collect::<Vec<_>>(), "page": 0 });
+        let port = test_site(vec![("/rows", 200, "application/json", answer.to_string())]);
+        let mut r = read_route("hits", &format!("http://127.0.0.1:{port}/rows"));
+        // Defaults an agent's proposer named with the copy in them: the reply keeps the field it copies and names it.
+        r.fields = vec!["hits[]._marked.title.value".into(), "hits[].story_id".into()];
+        r.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+        store::save_route(&r).unwrap();
+        let res = call("hits", &HashMap::new(), "You").unwrap();
+        assert!(res.ok, "{:?}", res.error);
+        let shown = res.fields.as_ref().expect("the fields it handed back");
+        assert!(!shown.whole && shown.more.iter().any(|f| f.path == "hits[].body"), "{shown:?}");
+        assert_eq!(shown.copies, ["hits[]._marked.title"]);
+        assert!(res.truncated.is_none(), "{:?}", res.truncated);
+        assert_eq!(outcome_of_call(&res), crate::outcome::Outcome::Answered);
+    }
+
+    /// An ask the browser served for a route (a confirming browse) is a line of `made.jsonl` at the browser's rung,
+    /// and the route's last call, as a call is; it counts no call or pass of the route, which stays provisional.
+    #[test]
+    fn an_ask_the_browser_served_is_written_as_a_call_is() {
+        let home = store::scratch_home("run-browser-served");
+        let mut r = route();
+        r.provisional = true;
+        store::save_route(&r).unwrap();
+        served_by_the_browser(&r, true, 1234, None);
+        let lines = made_log_in(&home);
+        assert_eq!(lines.len(), 1, "one line for the ask");
+        assert_eq!((lines[0].route.as_str(), lines[0].ok, lines[0].ms, lines[0].browser), ("r1", true, 1234, true));
+        assert_eq!((lines[0].rung, lines[0].steps.clone()), (unbrowse_learn::Rung::Browser, vec![unbrowse_learn::Rung::Browser]));
+        let now = store::load_route("r1").unwrap();
+        assert_eq!((now.stats.last_ms, now.stats.calls, now.stats.passed), (Some(1234), 0, 0));
+        assert!(now.stats.last_at.is_some() && now.provisional);
+        served_by_the_browser(&r, false, 99, Some("the browser's walk for this value learned nothing".into()));
+        assert_eq!(made_log_in(&home).len(), 2);
+        assert!(made_log_in(&home)[1].steps.is_empty() && !made_log_in(&home)[1].ok);
+        assert!(store::load_route("r1").unwrap().stats.last_error.is_some());
     }
 
     #[test]
@@ -1373,6 +2371,33 @@ mod tests {
         assert_eq!(got.data.as_ref().unwrap()["results"][7]["item"]["sku"], "s7", "{:?}", got.fields);
         assert!(got.data.as_ref().unwrap().get("facets").is_none(), "{:?}", got.fields);
         assert_eq!(store::load_route("search").unwrap().fields, r.fields, "the defaults are kept");
+    }
+
+    /// A route's stored fields are its own: a call never chooses them again because the rule now leaves out a copy of a
+    /// record's field with markup added. The copy is left out of the reply, the field it copies comes back in its place,
+    /// and the reply names the copy, while the route keeps the fields it was learned with.
+    #[test]
+    fn a_stored_routes_fields_are_not_rechosen() {
+        store::scratch_home("run-copies");
+        let hits: Vec<String> = (0..30)
+            .map(|n| format!(r#"{{"title":"Rust story number {n}","url":"https://news.example/{n}-rust","story_id":{},"_marked":{{"title":{{"value":"<em>Rust</em> story number {n}","words":["rust"]}},"url":{{"value":"https://news.example/{n}-<em>rust</em>","words":["rust"]}}}}}}"#, 1000 + n))
+            .collect();
+        let answer = format!(r#"{{"hits":[{}],"cursor":"next-page-token"}}"#, hits.join(","));
+        let port = test_site(vec![("/rows", 200, "application/json", answer)]);
+        let mut r = read_route("search", &format!("http://127.0.0.1:{port}/rows"));
+        r.what = "search stories".into();
+        r.fields = vec!["hits[]._marked.title.value".into(), "hits[].story_id".into(), "cursor".into()];
+        r.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+        store::save_route(&r).unwrap();
+        let got = call("search", &HashMap::new(), "You").unwrap();
+        assert!(got.ok, "{:?}", got.error);
+        let data = got.data.as_ref().unwrap();
+        assert_eq!(data["hits"][3], serde_json::json!({ "title": "Rust story number 3", "story_id": 1003 }), "{data}");
+        assert_eq!(data["cursor"], "next-page-token");
+        let shown = got.fields.as_ref().unwrap();
+        assert_eq!(shown.copies, ["hits[]._marked"], "{shown:?}");
+        assert_eq!(store::load_route("search").unwrap().fields, r.fields, "the stored fields are not chosen again");
+        assert_eq!(store::load_route("search").unwrap().stats.fields_rule, unbrowse_learn::fields::DEFAULTS_RULE);
     }
 
     /// A call's defaults read the route's own page: filters that lead back to it are its menu, and the call hands back what

@@ -60,6 +60,32 @@ fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>) -> Re
     } else {
         crate::browse::last_site(session).ok_or("no page is open: give url, or open one with unbrowse_browse")?
     };
+    // The step, and the picture after it, are one turn of the site's browser: no card fill or agent command comes
+    // between them, and the gates are read inside it, so a hold begun while it waited is seen.
+    crate::browse::in_the_sites_turn(&site.clone(), format!("a challenge step for {who}"), || shown(who, &site, session, act))
+}
+
+/// The browse commands a challenge call amounts to, for the one page policy (`browse::page_policy`) to judge: its step
+/// (a click, a drag, typed text, a key), the picture it may take, and the page's words it reads back.
+fn what_it_does(act: Option<&Act>) -> Vec<Vec<String>> {
+    let mut all = Vec::new();
+    if let Some(a) = act.filter(|a| !matches!(a, Act::Wait(_) | Act::Done)) {
+        all.push(vec![a.command().to_string()]);
+    }
+    all.push(vec!["screenshot".to_string()]);
+    all.push(vec!["get".to_string(), "text".to_string(), "body".to_string()]);
+    all
+}
+
+fn shown(_who: &str, site: &str, session: &str, act: Option<Act>) -> Result<Value, String> {
+    let site = site.to_string();
+    // The step, the picture and the words read back each cross the same page policy `unbrowse_browse` does, before
+    // anything reaches the page: the tab, the owner's hand-off, the pause, the exclusions, the card hold, and the secret
+    // rules. A picture can't be scrubbed, so a page that may hold a secret the node filled or the owner typed gets no
+    // picture taken, by the same test browse's `screenshot` meets; the words are scrubbed of every secret below.
+    for args in what_it_does(act.as_ref()) {
+        crate::browse::page_policy(&site, session, &args)?;
+    }
     let tab = crate::browse::tab_of(session);
     let cdp = crate::browse::cdp_of(&site).ok_or_else(|| format!("{site}'s browser isn't open: it opens when an agent browses the site"))?;
     let target = crate::browse::target_of(&site, &tab).ok_or("the session's tab isn't open in that browser")?;
@@ -67,6 +93,11 @@ fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>) -> Re
     let opened = rt.block_on(open(&cdp, &target))?;
     let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title };
     let done = matches!(act, Some(Act::Done));
+    // A page holding a secret has no picture taken: the page policy above refused it, and the node's own read of what
+    // the page paints is asked again before the step and before the picture (a step may show it: the page's own "show
+    // password"), a second guard (`browse::may_picture`). The steps themselves are hands, never the agent's code, so
+    // they leave the tab fillable.
+    crate::browse::may_picture(&site, &tab, || page.shown(&site))?;
     if let Some(act) = &act {
         match take(&mut page, act) {
             Ok(()) => note(&site, session, act.said()),
@@ -76,25 +107,40 @@ fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>) -> Re
     if done {
         page.settle(600);
     } else if act.is_none() {
-        // A widget that inserts itself after load (a Turnstile, a late challenge frame) is in the picture taken a moment
-        // later, so the page is given that moment before it is read: a state read first would miss what the shot shows.
+        // A widget that inserts itself after load (a Turnstile, a late challenge frame) is in the state read a moment
+        // later, so the page is given that moment before it is read.
         page.settle(500);
     }
-    let shot = page.shot()?;
     let state = page.state()?;
-    let image = save_shot(session, &shot.png)?;
-    let reply = json!({
+    // A picture only of a page the node judges to be asking for a person: the tool is for meeting a challenge, not a
+    // camera on any page. A page that doesn't ask is answered with its words alone.
+    let shot = if state.asks_a_person {
+        crate::browse::may_picture(&site, &tab, || page.shown(&site))?;
+        Some(page.shot()?)
+    } else {
+        None
+    };
+    let image = match &shot {
+        Some(shot) => Some(save_shot(session, &shot.png)?),
+        None => None,
+    };
+    let scrub = |t: String| crate::browse::scrubbed(&site, t);
+    let mut reply = json!({
         "site": site,
-        "url": state.url,
-        "title": state.title,
-        "text": state.text.chars().take(4000).collect::<String>(),
+        "url": scrub(state.url.clone()),
+        "title": scrub(state.title.clone()),
+        "text": scrub(state.text.chars().take(4000).collect::<String>()),
         "asks": state.asks_a_person,
-        "w": shot.w,
-        "h": shot.h,
         "image": image,
-        "mime": "image/png",
         "said": said(&site, session),
     });
+    if let Some(shot) = &shot {
+        reply["w"] = json!(shot.w);
+        reply["h"] = json!(shot.h);
+        reply["mime"] = json!("image/png");
+    } else {
+        reply["note"] = json!("The page doesn't ask for a person, so no picture was taken: read it with unbrowse_browse.");
+    }
     if done && !state.asks_a_person {
         forget(&site, session);
     }
@@ -119,16 +165,86 @@ fn take(page: &mut CdpPage, act: &Act) -> Result<(), String> {
     Ok(())
 }
 
-/// Where a picture of the page is kept for the agent to read, under the node's home.
+/// Where the challenge tool keeps the pictures it takes: the node's own, under its home.
+fn shots_dir() -> std::path::PathBuf {
+    crate::store::home().join("shots")
+}
+
+/// The bytes of a picture this tool took, for a reply to carry: only a file in [`shots_dir`], by its real path. Any
+/// other path a reply might name (a value a site put in an answer, a file of the owner's) is never read into one.
+pub(crate) fn picture(path: &str) -> Option<Vec<u8>> {
+    let dir = shots_dir().canonicalize().ok()?;
+    let file = std::path::Path::new(path).canonicalize().ok()?;
+    let ours = file.parent() == Some(dir.as_path())
+        && file.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("challenge-") && n.ends_with(".png"))
+        && std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file());
+    ours.then(|| std::fs::read(&file).ok()).flatten()
+}
+
+/// The most pictures kept: one per session, the oldest let go beyond this. An agent that looks again and again
+/// overwrites its own picture, and many sessions can't fill the owner's disk.
+const SHOTS_MOST: usize = 16;
+
+/// Where a picture of the page is kept for the agent to read, under the node's home: one file per session, written
+/// whole and private before it takes the place of the last (a temporary file, owner-only, renamed over it), with the
+/// pictures kept bounded ([`SHOTS_MOST`]) and stray temporary files cleared.
 fn save_shot(session: &str, png: &[u8]) -> Result<String, String> {
-    let dir = crate::store::home().join("shots");
+    use sha2::{Digest, Sha256};
+    let dir = shots_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     forget_old_shots(&dir, SystemTime::now());
-    let safe: String = session.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let path = dir.join(format!("challenge-{safe}-{stamp}.png"));
-    std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+    let _ = unbrowse_core::keystore::keep_private(&dir);
+    let name = hex::encode(&Sha256::digest(session.as_bytes())[..12]);
+    let path = dir.join(format!("challenge-{name}.png"));
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let part = dir.join(format!(".challenge-{name}-{}-{stamp}.part", std::process::id()));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let written = o.open(&part).and_then(|mut f| std::io::Write::write_all(&mut f, png));
+    if let Err(e) = written.and_then(|()| std::fs::rename(&part, &path)) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    prune_shots(&dir, Some(&path));
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Keeps the pictures in `dir` to the newest [`SHOTS_MOST`] (`keep` among them), and clears temporary files a write
+/// that didn't finish left behind.
+fn prune_shots(dir: &std::path::Path, keep: Option<&std::path::Path>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut shots: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    for e in entries.flatten() {
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".challenge-") && name.ends_with(".part") {
+            // Another write's, still going, is a moment old: only one a minute old is left over.
+            if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 60)) {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if name.starts_with("challenge-") && name.ends_with(".png") {
+            let at = e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+            shots.push((at, path));
+        }
+    }
+    shots.sort_by_key(|s| std::cmp::Reverse(s.0));
+    let mut kept = 0;
+    for (_, path) in shots {
+        if Some(path.as_path()) == keep || kept < SHOTS_MOST - usize::from(keep.is_some()) {
+            if Some(path.as_path()) != keep {
+                kept += 1;
+            }
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Clears what the last run of the node left of its pictures beyond the bound, at its start.
+pub fn tidy_shots() {
+    prune_shots(&shots_dir(), None);
 }
 
 /// How long a picture of a page is kept: long enough for the agent that asked for it to read it.
@@ -150,7 +266,7 @@ fn forget_old_shots(dir: &std::path::Path, now: SystemTime) {
 struct Opened {
     client: Arc<CdpClient>,
     session: String,
-    viewport: (f64, f64),
+    viewport: View,
     url: String,
     title: String,
 }
@@ -166,17 +282,40 @@ async fn open(ws: &str, target: &str) -> Result<Opened, String> {
     Ok(Opened { client, session, viewport, url, title })
 }
 
-async fn layout(client: &CdpClient, session: &str) -> (f64, f64) {
+/// The part of the document the tab shows: where it sits in the document and its size, in CSS pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct View {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/// The tab's view read from the browser's layout: the visual viewport's place in the document (`pageX`, `pageY`) and its
+/// size. A page scrolled to its form shows the form, not the document's top, so a picture clipped at the document's
+/// origin is of a part nobody can see, blank, while the page still asks.
+fn view_of(metrics: &Value) -> Option<View> {
+    let v = metrics.get("cssVisualViewport")?;
+    let w = v.get("clientWidth")?.as_f64()?;
+    let h = v.get("clientHeight")?.as_f64()?;
+    let x = v.get("pageX").and_then(|n| n.as_f64()).unwrap_or(0.0).max(0.0);
+    let y = v.get("pageY").and_then(|n| n.as_f64()).unwrap_or(0.0).max(0.0);
+    (w > 0.0 && h > 0.0).then_some(View { x, y, w, h })
+}
+
+/// The clip of a picture of what the tab shows: the view's own place in the document, at one image pixel per CSS
+/// pixel, so a point in the picture is the point a click at the same place lands on (clicks are viewport pixels).
+fn clip_of(view: View) -> Value {
+    json!({ "x": view.x, "y": view.y, "width": view.w, "height": view.h, "scale": 1.0 })
+}
+
+async fn layout(client: &CdpClient, session: &str) -> View {
     client
         .send_command("Page.getLayoutMetrics", None, Some(session))
         .await
         .ok()
-        .and_then(|m| {
-            let v = m.get("cssVisualViewport")?;
-            Some((v.get("clientWidth")?.as_f64()?, v.get("clientHeight")?.as_f64()?))
-        })
-        .filter(|(w, h)| *w > 0.0 && *h > 0.0)
-        .unwrap_or((1280.0, 800.0))
+        .and_then(|m| view_of(&m))
+        .unwrap_or(View { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 })
 }
 
 async fn where_it_is(client: &CdpClient, session: &str) -> (String, String) {
@@ -202,7 +341,7 @@ struct CdpPage {
     rt: tokio::runtime::Runtime,
     client: Arc<CdpClient>,
     session: String,
-    viewport: (f64, f64),
+    viewport: View,
     url: String,
     title: String,
 }
@@ -211,15 +350,23 @@ impl CdpPage {
     fn send(&self, method: &str, params: Value) -> Result<Value, String> {
         self.rt.block_on(async { self.client.send_command(method, Some(params), Some(&self.session)).await })
     }
+
+    /// The node's own read of what the page paints (`browse::shown_js`): `None` when the page wouldn't say.
+    fn shown(&self, site: &str) -> Option<crate::browse::Shown> {
+        let said = self.send("Runtime.evaluate", json!({ "expression": crate::browse::shown_js(site), "returnByValue": true })).ok()?;
+        crate::browse::Shown::of(&said.pointer("/result/value")?.to_string())
+    }
 }
 
 impl Page for CdpPage {
     fn shot(&mut self) -> Result<Shot, String> {
-        let (w, h) = self.viewport;
-        let said = self.send(
-            "Page.captureScreenshot",
-            json!({ "format": "png", "clip": { "x": 0.0, "y": 0.0, "width": w, "height": h, "scale": 1.0 }, "captureBeyondViewport": false }),
-        )?;
+        // Read where the tab is at the moment of the picture: a step may have scrolled it (a focus, a click on a box
+        // below the fold), and the picture is of what the tab shows now.
+        if let Some(view) = self.send("Page.getLayoutMetrics", json!({})).ok().and_then(|m| view_of(&m)) {
+            self.viewport = view;
+        }
+        let View { w, h, .. } = self.viewport;
+        let said = self.send("Page.captureScreenshot", json!({ "format": "png", "clip": clip_of(self.viewport), "captureBeyondViewport": false }))?;
         let b64 = said.get("data").and_then(|d| d.as_str()).ok_or("the browser took no picture")?;
         let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).map_err(|e| e.to_string())?;
         Ok(Shot { png, w, h })
@@ -335,6 +482,29 @@ pub(crate) fn wants_a_person(text: &str) -> bool {
 }
 
 #[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    /// The run that exposed it: a sign-up form at document y 718 in a 632 px tab, scrolled to the form. The picture is
+    /// of the part the tab shows, where the form is, not of the document's top.
+    #[test]
+    fn a_picture_is_of_what_the_tab_shows_not_the_document_top() {
+        let metrics = json!({ "cssVisualViewport": { "pageX": 0.0, "pageY": 520.0, "clientWidth": 1280.0, "clientHeight": 632.0 } });
+        let view = view_of(&metrics).unwrap();
+        assert_eq!(view, View { x: 0.0, y: 520.0, w: 1280.0, h: 632.0 });
+        let clip = clip_of(view);
+        assert_eq!(clip["y"], 520.0);
+        assert_eq!(clip["height"], 632.0);
+        assert_eq!(clip["scale"], 1.0, "one image pixel per CSS pixel, so a point in the picture is where a click lands");
+        // A page never scrolled is pictured from its top, as before.
+        let top = view_of(&json!({ "cssVisualViewport": { "clientWidth": 800.0, "clientHeight": 600.0 } })).unwrap();
+        assert_eq!((top.x, top.y), (0.0, 0.0));
+        // A layout with no size is no view: the node falls back to its default size rather than a zero picture.
+        assert!(view_of(&json!({ "cssVisualViewport": { "clientWidth": 0.0, "clientHeight": 600.0 } })).is_none());
+    }
+}
+
+#[cfg(test)]
 mod wants_tests {
     /// The walk that exposed it: a shop's check ("check the box to confirm you’re human") read back as a route's
     /// answer and handed over as ok. A results page that mentions none of it does not ask.
@@ -360,5 +530,133 @@ mod wants_tests {
         assert!(!shot.exists(), "a picture past its use is still there");
         assert!(other.exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    /// The challenge tool's steps and pictures cross the rules every agent command does: where the owner's card sits,
+    /// no click, key or picture reaches the page (a picture of a checkout is a read of the card), and nothing is asked of
+    /// a browser first.
+    /// While a checkout waits for the owner anywhere, the challenge tool takes no step and no look on any site: a step
+    /// may commit an order, and a look reads the page with code the page defines.
+    #[test]
+    fn while_a_checkout_waits_a_challenge_takes_no_step_on_any_site() {
+        let _home = crate::store::scratch_home("challenge-any-hold");
+        crate::payhold::seal_for_tests();
+        crate::payhold::begin("checkout-waiting.example", &[]).unwrap();
+        for a in [Act::Click(10.0, 10.0), Act::Drag((1.0, 1.0), (50.0, 1.0)), Act::Type("hello".into()), Act::Press("Enter".into())] {
+            let why = act("agent", "unrelated.example", "s1", a).unwrap_err();
+            assert!(why.contains("waiting for the owner"), "{why}");
+        }
+        let looked = look("agent", "unrelated.example", "s1", "").unwrap_err();
+        assert!(looked.contains("waiting for the owner"), "a look runs page code too, and waits: {looked}");
+        crate::payhold::release("checkout-waiting.example").unwrap();
+    }
+
+    /// The challenge tool crosses the one page policy `unbrowse_browse` does: an agent can't receive a picture of a page
+    /// holding a secret, whether the node filled it from the vault or the owner typed it at a hand-off that has since
+    /// ended, by a look, a step, a wait or done, and whatever the page says of itself (the refusal comes before the page
+    /// is read, so a page that doesn't ask gets no picture either). Words read back say the secret as its name.
+    #[test]
+    fn an_agent_never_receives_a_picture_or_the_text_of_a_page_holding_a_secret() {
+        crate::browse::hold_secret_for_test("vaulted.example", "Vault-Pass-77", "vault:vaulted.example:me", "document:V1", "https://vaulted.example/login");
+        crate::browse::owner_typed("typed.example", "Owner-Code-4417", "https://typed.example/verify");
+        for site in ["vaulted.example", "typed.example"] {
+            let looks: Vec<Result<Value, String>> = vec![
+                look("agent", site, "1:s", ""),
+                act("agent", site, "1:s", Act::Click(5.0, 5.0)),
+                act("agent", site, "1:s", Act::Wait(10)),
+                act("agent", site, "1:s", Act::Done),
+            ];
+            for said in looks {
+                let why = said.unwrap_err();
+                assert!(why.contains("holds a secret") && why.contains("picture"), "{site}: {why}");
+            }
+        }
+        let text = crate::browse::scrubbed("typed.example", "Your code is Owner-Code-4417, keep it".into());
+        assert!(!text.contains("Owner-Code-4417") && text.contains(crate::hands::BY_OWNER), "{text}");
+        let text = crate::browse::scrubbed("vaulted.example", "pw: Vault-Pass-77".into());
+        assert!(!text.contains("Vault-Pass-77") && text.contains("vault:vaulted.example:me"), "{text}");
+    }
+
+    /// Pictures stay bounded: a session's every look overwrites its one picture (owner-only), many sessions keep at
+    /// most the newest few, and a temporary file a write left behind is cleared.
+    #[test]
+    fn repeated_looks_keep_the_pictures_within_their_bound() {
+        let _home = crate::store::scratch_home("challenge-shots");
+        for _ in 0..50 {
+            save_shot("1:agent", b"png-bytes").unwrap();
+        }
+        let count = || std::fs::read_dir(shots_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".png")).count();
+        assert_eq!(count(), 1, "one session's looks are one picture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let only = std::fs::read_dir(shots_dir()).unwrap().flatten().next().unwrap().path();
+            assert_eq!(std::fs::metadata(&only).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        for n in 0..40 {
+            save_shot(&format!("{n}:session"), b"png").unwrap();
+        }
+        assert!(count() <= SHOTS_MOST, "{} pictures", count());
+        let newest = save_shot("41:session", b"png").unwrap();
+        assert!(picture(&newest).is_some(), "the newest picture is kept and readable");
+        std::fs::write(shots_dir().join(".challenge-x-1-1.part"), b"left").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::File::options().write(true).open(shots_dir().join(".challenge-x-1-1.part")).unwrap().set_modified(old).unwrap();
+        tidy_shots();
+        assert!(!shots_dir().join(".challenge-x-1-1.part").exists(), "a write's leftover is cleared");
+        assert!(count() <= SHOTS_MOST);
+    }
+
+    /// A look asks the page policy about each thing it does: its step, its picture and the words it reads back, as
+    /// browse commands; a wait and done take no step of their own.
+    #[test]
+    fn a_challenge_call_is_judged_as_the_browse_commands_it_amounts_to() {
+        let names = |a: Option<&Act>| what_it_does(a).into_iter().map(|c| c.join(" ")).collect::<Vec<_>>();
+        assert_eq!(names(None), ["screenshot", "get text body"]);
+        assert_eq!(names(Some(&Act::Click(1.0, 1.0))), ["click", "screenshot", "get text body"]);
+        assert_eq!(names(Some(&Act::Wait(5))), ["screenshot", "get text body"]);
+        assert_eq!(names(Some(&Act::Done)), ["screenshot", "get text body"]);
+    }
+
+    #[test]
+    fn a_challenge_step_never_reaches_a_page_where_the_owners_card_sits() {
+        let _home = crate::store::scratch_home("challenge-card-gate");
+        crate::payhold::seal_for_tests();
+        crate::payhold::begin("held.example", &[]).unwrap();
+        for step in [None, Some(Act::Click(10.0, 10.0)), Some(Act::Type("4111".into())), Some(Act::Press("Enter".into())), Some(Act::Done)] {
+            let said = match step {
+                None => look("agent", "held.example", "s1", ""),
+                Some(a) => act("agent", "held.example", "s1", a),
+            };
+            assert_eq!(said.unwrap_err(), crate::browse::CARD_IS_THE_OWNERS, "a step reached a page where the card sits");
+        }
+        crate::payhold::release("held.example").unwrap();
+    }
+
+    /// A reply's picture is read only when it is one this tool took: any other path a reply names, a file of the
+    /// owner's or a site's, is never read into it.
+    #[test]
+    fn only_a_picture_the_node_took_is_read_into_a_reply() {
+        let _home = crate::store::scratch_home("challenge-picture");
+        let mine = save_shot("s1", b"\x89PNG").unwrap();
+        assert_eq!(picture(&mine).as_deref(), Some(&b"\x89PNG"[..]));
+        let elsewhere = crate::store::home().join("secret.png");
+        std::fs::write(&elsewhere, b"owner's").unwrap();
+        assert_eq!(picture(&elsewhere.to_string_lossy()), None, "a file outside the tool's own pictures");
+        let named_like_one = crate::store::home().join("shots").join("challenge-x-1.png.link");
+        std::fs::write(&named_like_one, b"x").unwrap();
+        assert_eq!(picture(&named_like_one.to_string_lossy()), None);
+        let link = crate::store::home().join("shots").join("challenge-link-1.png");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+            assert_eq!(picture(&link.to_string_lossy()), None, "a link in the folder to a file outside it");
+        }
+        assert_eq!(picture("/etc/hosts"), None);
     }
 }

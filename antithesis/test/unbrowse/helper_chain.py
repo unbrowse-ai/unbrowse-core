@@ -162,8 +162,10 @@ def contracts():
         "settlement": s,
         "usdc": Contract("USDC", d["usdc"]),
         "unb": Contract("UNB", d["unb"]),
-        # Route stakes and holds live in their own contract, which Settlement names.
-        "stakes": Contract("RouteStakes", s.call("stakes")[0]),
+        # The route share goes to the fetch, which owes it to the entry's contributor while the entry has no coin
+        # (`coin.split`); stakes on route coins live in their own contract. Settlement names both.
+        "fetch": Contract("CoinFetch", s.call("fetch")[0]),
+        "coin_stakes": Contract("CoinStakes", s.call("coinStakes")[0]),
     }
 
 

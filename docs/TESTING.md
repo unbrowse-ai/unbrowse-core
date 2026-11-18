@@ -36,7 +36,7 @@ builds, so wall times run high.
 | Telemetry worker | `unbrowse-telemetry/` | `node --test test/*.test.mjs` | 9 passed | `telemetry` |
 | Landing worker | the unbrowse-landing repository | `npm test` | 41 passed, the Anvil ones included (31 October 2026, the watchtower's included) | not here |
 | Test bank | `test-banks/popular-sites/` | `python3 -m unittest discover -s test-banks/popular-sites -p 'test_*.py'` | 16 passed | no |
-| QA by an agent | `.github/qa/checklist.md` | `qa.yml` | needs a Claude secret | nightly, and a pull request labelled `qa` |
+| QA by an agent | `.github/qa/checklist.md` | `qa.yml` | needs a Claude secret | nightly on staging, and by hand |
 | Antithesis | `antithesis/` | §8 | setup and every command passed once, locally | no |
 
 ---
@@ -130,8 +130,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `a_kept_route_that_writes_never_runs_while_the_chain_cant_be_read` | `app/src/share.rs` | Anvil and a relay it cuts | free |
 | `a_route_body_travels_between_nodes_and_runs_on_the_caller` | `app/src/share.rs` | Anvil and DNS for `localtest.me` | 8597 |
 | `a_watchtower_claims_what_a_stopped_payer_left_before_the_window_closes` | `app/src/watchtower.rs` | Anvil | 8593 |
-| `witnesses_bind_a_site_served_on_loopback_and_its_share_is_paid` | `app/src/witness.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test), and a site the test serves on loopback, which only a test build may fetch from (`witness::tests::ORIGIN`) | free |
-| `the_node_honours_a_sites_policy_from_the_chain` | `app/src/witness.rs` | the same: a domain bound by five witness nodes on Anvil, its owner's policy set on `Domains` and read by `sitepolicy.rs` | free |
+| `the_node_honours_a_sites_policy_from_the_chain` | `app/src/sitepolicy.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test): a DNSSEC proof's result written into `Domains` (the devnet's verifier trusts the IANA root only), its owner's policy set on `Domains` and read by `sitepolicy.rs` | free |
 | `owner_key_writes_never_share_a_nonce` | `app/src/rpc.rs` | Anvil | free |
 | `background_pass_completes_after_chain_faults_stop` | `app/src/rpc.rs` | Anvil | free |
 | `boot_failures_heal_without_restart` | `app/src/rpc.rs` | Anvil and a relay | free |
@@ -151,11 +150,11 @@ them on 8594 and 8595 and the next run fails. Stop them first (`pkill -f 'anvil.
 
 Two of them print what they measure:
 
-- `claim_gas_is_a_call_plus_its_lines` claims 1 to 40 lines and prints each receipt's gas beside the claim model
-  (`chain::CLAIM_GAS`). It fails if a claim takes more than the model, or the model is 15% or more above it. On
-  3 November 2026, on the stake-only bond (every claim of a listing wallet withholds half and stakes it, R6.9):
-  302,795 gas for one line (model 314,500), 2,622,144 for 40 (model 2,674,000), and 1,933,241 for 10 lines paying 11
-  wallets (model 1,957,000). It prints every shape before judging any.
+- `claim_gas_is_a_call_plus_its_lines` claims 1 to 40 lines on one entry with a coin, then 10 lines on ten entries,
+  and prints each receipt's gas beside the claim model (`chain::CLAIM_GAS`). It fails if a claim takes more than the
+  model, or the model drifts far above it. On 12 November 2026, on the route-coin contracts, each claim buying the
+  coin for its payer: 474,056 gas for one line (model 500,000), 2,889,087 for 40 (model 3,230,000), and 3,505,067 for
+  10 lines on ten entries (model 3,605,000). It prints every shape before judging any.
 - `signing_in_takes_a_local_node_onto_the_network` runs a node that is local (it joins nothing and grants nothing on
   the chain), signs its owner in with a wallet of the test's own, and checks it may then join and that its first agent
   key is granted on the chain.
@@ -169,34 +168,30 @@ The suites, the invariants and the 6-decimal runs are described in the
 
 ```sh
 cd unbrowse-settlement
-forge test                                    # every suite: 542 tests (2 skipped without an Arc RPC)
-forge test --match-path 'test/lean/*'         # the lean contracts the node uses
+forge test                                    # every suite: 827 tests in 71 suites (2 skipped without an Arc RPC)
+forge test --match-path 'test/lean/*'         # Settlement, the listings, the domain proofs, the pool
+forge test --match-path 'test/coins/*'        # the route-coin contracts, their model and its replayed traces
 forge test --match-contract SixDecimal        # the 6-decimal runs
 forge test --match-path test/lean/Invariants.t.sol
-forge test --match-test http                  # the HTTP domain proofs (R4.15), in both decimals
+forge test --match-test escrow                # the DNSSEC domain proofs and escrow (R4.14), in both decimals
 forge test --match-path test/lean/DomainsInvariants.t.sol
 ```
 
-| Suite | Tests |
-|---|---:|
-| `test/lean/Settlement.t.sol:LeanSettlementTest` | 172 |
-| `test/lean/Settlement.t.sol:LeanSettlementSixDecimalTest` | 172 |
-| `test/lean/Bond.t.sol:BondTest` | 27 |
-| `test/lean/DepositWithAuthorization.t.sol:DepositWithAuthorizationTest` | 7 |
-| `test/lean/Granted.t.sol:GrantedKeysTest` | 7 |
-| `test/lean/Leak.t.sol:LeakTest`, `LeakGroth16.t.sol:LeakGroth16Test` | 11, 3 |
-| `test/lean/Listings.t.sol` (`ListingsTest`, `ListingsFraudTest`, `ListingsVoteTest`, `ListingsErc8004Test`) | 20, 17, 6, 4 |
-| `test/lean/ListingsInvariants.t.sol:ListingsInvariants` | 2 invariants |
-| `test/lean/Pool.t.sol:UnbPoolTest` | 9 |
-| `test/lean/Pool.t.sol:UnbPoolSixDecimalTest` | 9 |
-| `test/lean/RoutePool.t.sol:RoutePoolTest` | 18 |
-| `test/lean/V4UnbPool.t.sol` (`V4UnbPoolTest`, `V4UnbPoolForkTest`, `SettlementOnV4ForkTest`) | 5, 13, 4 (the fork ones run with `UNBROWSE_ARC_MAINNET_RPC` and skip without it) |
-| `test/lean/Invariants.t.sol:SettlementInvariants` | 13 invariants |
-| `test/lean/Invariants.t.sol:SettlementInvariantsSixDecimals` | 13 invariants |
-| `test/lean/DomainsInvariants.t.sol:DomainsInvariants` | 5 invariants |
-| `test/lean/Bounties.t.sol:BountiesTest` | 47 |
-| `test/lean/BountiesAttacks.t.sol:BountiesAttacksTest` | 10 |
-| `test/lean/Bounties.t.sol:BountiesInvariants` | 2 invariants |
+| Suites | What they hold |
+|---|---|
+| `test/lean/Settlement.t.sol` (`LeanSettlementTest`, `LeanSettlementSixDecimalTest`) | deposits, agent keys, vouchers, claims, the three-way split, escrow and the burn batch, in 18 and 6 decimals |
+| `test/lean/Claims.t.sol`, `ClaimLegs.t.sol`, `ClaimsInvariants.t.sol` | a claim's calls into the coin contracts: each leg gets its gas or the claim reverts, a failed leg is held and sent later; 6 invariants |
+| `test/lean/SelfPaidUse.t.sol`, `Controllers.t.sol`, `EntryLiveness.t.sol`, `Granted.t.sol`, `SettlementAttacks.t.sol` | lines a contributor's own party paid count for nothing; who one party is; live entries; granted keys |
+| `test/lean/Listings.t.sol`, `ListingsInvariants.t.sol` | listings shown at first claim, credit to the earliest root, prices, ERC-8004 signers; 2 invariants |
+| `test/lean/Invariants.t.sol` (both decimals), `DomainsInvariants.t.sol` | 15 and 4 invariants: USDC equals its liabilities, Settlement holds no UNB, escrow only to a proven wallet |
+| `test/lean/Pool.t.sol`, `V4UnbPool.t.sol` | the stand-in pool and the adapter over UNB's v4 pool (its fork tests run with `UNBROWSE_ARC_MAINNET_RPC` and skip without it) |
+| `test/lean/DepositWithAuthorization.t.sol`, `DeployLean.t.sol` | deposits under EIP-3009; the deploy script's order and wiring |
+| `test/coins/RouteCoins*.t.sol` | the coin and its curve: unit, fuzz, attack, hardening and model tests; 6 invariants |
+| `test/coins/CoinStakes.t.sol`, `CoinFetch.t.sol`, `CoinBounties.t.sol` | staking lots, the fetch's pay-then-buy and held buys, bounties |
+| `test/coins/Stack*.t.sol`, `RealStackInvariants.t.sol` | the coin contracts together, and with the real Settlement; 8 invariants each |
+| `test/coins/QuintCoinsTraces.t.sol` | 18 traces of the Quint model replayed against the contracts, number for number |
+| `test/coins/audit2/` | the second audit's proofs of concept, mutant killers and a property state machine |
+| `test/regression/` | Settlement's suite on a USDC that blacklists an address, for claims and payouts |
 
 All 540 tests forge ran passed on 2 November 2026 on branch `domain-proof`, and the 2 v4 fork tests skipped with no Arc RPC named (forge 1.8.5, 1,537 s; `--list` counts
 inherited tests again, so its rows add up to more). The invariant suites are most of that: 512
@@ -206,23 +201,16 @@ applies), every invariant with no reverts. `forge test` needs no network: no tes
 **The 6-decimal suites** inherit every test of the 18-decimal one and override `_usdcDecimals()` to return 6, as Arc's
 USDC counts as an ERC-20.
 
-**Domain proofs (R4.15).** `LeanSettlementTest` (and its 6-decimal twin) carries `test_http_*` and
-`testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys`: three honest witnesses of five bind a domain and two
-don't; witnesses who named a wallet the site doesn't serve are overturned by a re-check and lose their answer deposits,
-their bonds untouched, even when the re-check comes after the 14-epoch wait (shares paid before it stay paid); a
-binding that seasons returns its deposits and may change hands after; a witness that unstaked, or hasn't its answer deposit
-at hand, can't answer; a DNSSEC proof overrides a binding during its escrow wait, after it and over a pending request; an HTTP binding never releases the
-backlog; an execute price and hosts wait for seasoning or DNSSEC; and the claimer can't pick its witnesses (the seed
-block is fixed by the request, the same five are drawn whoever draws and whenever, later enlisters are never drawn, and
-a hash that is gone burns the deposit). Since spec §85 item 6 they also check the stake-weighted draw: dust-stake
-wallets are almost never drawn, so a majority of witnesses costs a majority of pledged stake; each answer deposit is
-10% of its witness's pledge and a re-check deposits the largest one held; a witness that pledges again after a request,
-or that took itself off the witness list, is passed over; enlisting needs own counted stake to the pledge; and the request deposit and
-fees are USDC, a failed request's rest joining the burn buffer. `DomainsInvariants` checks that USDC is conserved with domain proofs in play,
-that witnessing never touches a bond, that `Domains` holds exactly the open rounds' deposits and the answer deposits
-still at stake, and that the backlog moves only on DNSSEC. In the node, `witness.rs` has
-`a_file_names_one_wallet_or_none`, `a_domain_is_keyed_as_the_chain_keys_it`, `a_witness_fetches_only_public_hosts_over_https`
-and the ignored Anvil test above. The site policy the node honours (R4.17) has `sitepolicy.rs`
+**Domain proofs (R4.14).** `LeanSettlementTest` (and its 6-decimal twin) carries `test_escrow_*`, `test_dnssec_*` and
+`test_domains_*`: a proven wallet is paid its escrow after the wait, and later shares directly; only a newer proof names
+another wallet; a record proves only its own domain's `_unbrowse` name and must name exactly one wallet; a proof its
+signatures don't cover is refused; a domain without DNSSEC can't be proven and its share waits in escrow
+(`test_escrow_aDomainWithoutDnssecCannotBeProvenAndItsShareWaits`); a DNSSEC owner sets an execute price and hosts at
+once, and a policy lists only exact lowercase hosts. `DomainsInvariants` checks that USDC is conserved with domain
+proofs in play, that each domain's escrow is what accrued less what was released, and that a release pays all of it
+and `Domains` itself holds no token. `ControllersTest` checks that agent keys joined both ways or in a chain have one
+controller. In the node, `domains.rs` has
+`an_unproven_domain_is_told_only_dnssec_proves_one` and `a_domain_has_one_canonical_form`. The site policy the node honours (R4.17) has `sitepolicy.rs`
 `a_policy_refuses_entries_under_its_floor_and_every_entry_once_delisted`, `a_declared_host_counts_only_exactly_and_under_its_path`
 and `a_policy_is_read_at_most_once_an_epoch`, `share.rs` `a_host_the_sites_policy_declares_may_take_the_session`, and the
 ignored Anvil test `the_node_honours_a_sites_policy_from_the_chain`.
@@ -285,19 +273,23 @@ pays anyone (no faucet, no sponsor, spec §76) and that it takes no route on unb
 
 - `test-banks/popular-sites`: `python3 -m unittest discover -s test-banks/popular-sites -p 'test_*.py'` (16 passed)
   and `python3 test-banks/popular-sites/validate.py`. Its `probe_*.py` scripts go to real sites; they are not tests.
-- Agents on the node, in CI: `qa.yml` runs nightly on staging, and on a pull request given the `qa` label (never on
-  each push: an agent's run spends the Claude subscription's weekly allowance). Beside its checklist, which turns other web tools off,
+- Agents on the node, in CI: `qa.yml` runs nightly on staging and by hand (never on
+  each push, and never on a pull request, whose code a job holding the model's credential does not run: an agent's run spends the Claude subscription's weekly allowance). Beside its checklist, which turns other web tools off,
   `.github/qa/tool_choice.py` runs tasks in fresh Claude Code sessions with `WebFetch` and `WebSearch` on hand, and reads
   from each session's record which web tool it reached for first. Run it by hand with
   `python3 .github/qa/tool_choice.py --mcp-config <file> --out <folder>`.
+- One change by hand: [`skills/verify-unbrowse`](../skills/verify-unbrowse/SKILL.md) builds this checkout, starts a
+  scratch node with `scripts/unbrowse-verify`, checks it with `doctor`, asks it a goal and keeps the evidence; its
+  feature map lists what to drive for each surface.
 - Lundy's bank, nightly: `bank.yml` runs `test-banks/popular-sites/regression.json` through `run_bank.py` on a scratch node
   (`scratch-node.sh`) and holds each site to the checks it passed (`run_bank.py compare`), then Claude works through
-  `.github/qa/writes.md`. It never gates a pull request: live sites change on their own. A pull request runs it when
-  given the `bank` label.
+  `.github/qa/writes.md`. It never gates a pull request: live sites change on their own, and no pull
+  request runs it.
 - `unbrowse-browser`: `npm run test:launcher` (4 passed). Its `evals/`, `benchmarks/` and nested `.github/workflows/`
   come from upstream; GitHub doesn't run that folder.
 - `.github/qa/checklist.md`: eight checks an agent runs against a built node through its MCP tools, in `qa.yml`
-  (nightly, and on a pull request labelled `qa`), when `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` is set.
+  (nightly on staging, and by hand), when `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` is set. The report goes in
+  the run's summary and its `qa-report` artifact; it posts on no pull request, and its report job holds no permission.
 
 CI ([OPERATIONS.md](OPERATIONS.md) §6) runs none of the ignored tests, the gas scripts, the test bank, the browser's
 launcher test, the landing worker or the Antithesis harness.
@@ -326,7 +318,7 @@ at run time.
 | `unbrowse-node-1` | a contributor: lists three routes, shares `all`, announces its own address |
 | `unbrowse-node-2` | a caller, announces its own address |
 | `unbrowse-node-3` | a caller with no announced address, so AutoNAT decides its reachability |
-| `unbrowse-workload` | Python: sets up roles (bond, pricing, listings, deposits, agent keys), waits for each caller to find the listing over the peer network, signals setup complete, then hosts the test commands |
+| `unbrowse-workload` | Python: sets up roles (pricing, listings, deposits, agent keys), waits for each caller to find the listing over the peer network, signals setup complete, then hosts the test commands |
 
 The nodes run in live mode (`UNBROWSE_CHAIN=arc-testnet`, `UNBROWSE_RPC=http://unbrowse-chain:8545`), built with the
 `antithesis-coverage` feature ([`antithesis/node/entrypoint.sh`](../antithesis/node/entrypoint.sh)).
@@ -359,7 +351,7 @@ is asserted is in the catalog's implementation table and in
 
 | Group | Implemented (in the node or the workload) | Only catalogued, or partial |
 |---|---|---|
-| Settlement and money | UNB covers every bond; USDC equals its liabilities; the serving share pays who served; the cap is checked before the site is called; a kept body was paid for; no passed line past the cap; one unpayable line never blocks the rest; vesting stays withdrawable; each line paid at most once; passed lines claimed within their window; the receipt ledger never shrinks | a voucher releases one body; the per-fetch maximum bounds the fee's currency; a body is never released below the current fee; auto pricing moves at most once an epoch |
+| Settlement and money | Settlement holds no UNB; USDC equals its liabilities; the cap is checked before the site is called; a kept body was paid for; no passed line past the cap; one unpayable line never blocks the rest; each line paid at most once; passed lines claimed within their window; the receipt ledger never shrinks | a voucher releases one body; the per-fetch maximum bounds the fee's currency; a body is never released below the current fee; auto pricing moves at most once an epoch |
 | Shared routes | no paid write runs for a read goal; a delisted or superseded route isn't run from cache | a state change is never labelled a read by its name; a shared body never reaches another host or a private address; the caller runs only the signed body; release needs a live entry and a full fee; the newest listing version wins; dark only when no provider served |
 | Peer network | nodes booting together find each other; admission recovers after a registry stall; a too-old peer never counts (vacuous here: no minimum version is set); a stuck listings answer frees its slot; a listings answer fits 256 KiB; a node rejoins after a failed first publish | a checked lookup spans two identities; table role follows reachability; light mode answers nothing |
 | Lifecycle | owner-key writes never share a nonce; one ERC-8004 identity per owner; holds on chain converge to `held.json`; the background pass completes after chain faults stop; boot failures heal without a restart; claims run with the peer network off | a kept manifest never lowers the minimum version |

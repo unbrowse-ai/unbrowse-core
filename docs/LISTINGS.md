@@ -198,13 +198,13 @@ automatic sharing at its daily cap (`list_per_day`, SHARING.md §4), the daily l
 **Site escrow.** A site's share accrues to `escrow[domainHash]` at claim time, keyed by the entry's domain. With no
 `listEntry`, the domain comes from the listing itself: its `site` field, signed by the contributor, put in canonical
 form at first claim. Nothing accrues to a site before its routes are first claimed, so nothing is lost by learning the
-domain then. Proving the domain's wallet and releasing its escrow (`claimEscrow`, `requestDomain`, `releaseEscrow`) are on `Domains` (R4.14, R4.15).
+domain then. Proving the domain's wallet and releasing its escrow (`claimEscrow`, `releaseEscrow`) are on `Domains` (R4.14), by DNSSEC only.
 
 **Delisting.** Before its first claim a listing exists only between nodes, so it is withdrawn between nodes: a signed
 withdrawal spreads like the listing, and readers drop it (R2.16; node step 6). After its first claim it has an entry,
 and its contributor's `delistEntry` works on it as on any entry, as does leaving (R6.14), which takes every entry out
 at once through the tenure. Settlement doesn't consult `live` when it pays a line, before or after this change: lines
-already signed stay claimable. A site delisting its routes (R2.16, R4.17) and fraud proofs are not built, before or
+already signed stay claimable. A site delisting its routes (R2.16, R4.17) is not built, before or
 after.
 
 **The signer is the contributor.** A listing names its contributor by `agentId`. On a chain with an ERC-8004
@@ -246,9 +246,7 @@ and the old deployment keeps running for peers that don't move.
   little: a `listEntry` on a gossiped content id is paid by a plain `claimBatch` until a listing is shown. Both end
   when `listEntry` is retired.
 - **Moved identities.** The signer is checked against the identity's owner when the listing is shown. A credit already
-  recorded keeps paying the wallet it was recorded for when the identity moves, and a fraud proof judges what that
-  wallet signed, whoever holds the identity by then (`FraudCourt.reveal`); R6.21 (leaving on a moved identity) is not
-  built.
+  recorded keeps naming the wallet it was recorded for when the identity moves.
 - **Old roots.** Roots the node posted before this change are sorted-pair trees; their listings can't be credited and
   must be posted again under a positional root, at a later block. Before any of them is first claimed this costs
   nothing but the post; a copy can't have reached the chain earlier, since copies need a root too.
