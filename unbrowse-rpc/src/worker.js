@@ -11,14 +11,13 @@
 // The provider's key is a secret (ALCHEMY_KEY), never in a URL a node sees. Nothing a request carries is logged.
 
 import { DurableObject } from "cloudflare:workers";
-import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal } from "./gate.js";
+import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, cachedMember } from "./gate.js";
 import { DRIP_WEI, day, send, withheld } from "./drip.js";
 
 /** How many nodes one Privy user may have as members. */
 const MAX_NODES_PER_USER = 10;
-/** How long a Worker keeps Privy's published keys, and a node's membership, before reading them again. */
+/** How long a Worker keeps Privy's published keys before reading them again (a membership: gate.js `cachedMember`). */
 const JWKS_TTL_MS = 10 * 60 * 1000;
-const MEMBER_TTL_MS = 5 * 60 * 1000;
 
 const json = (body, status = 200, headers = {}) => Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
 const rpcError = (id, code, message, status = 200) => json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } }, status);
@@ -97,8 +96,8 @@ async function jwks(env) {
 const members = (env) => env.MEMBERS.get(env.MEMBERS.idFromName("members"));
 
 async function isMember(env, node) {
-  const hit = memberCache.get(node);
-  if (hit && Date.now() - hit.at < MEMBER_TTL_MS) return hit.yes;
+  const known = cachedMember(memberCache.get(node), Date.now());
+  if (known !== undefined) return known;
   const yes = await members(env).has(node);
   memberCache.set(node, { at: Date.now(), yes });
   return yes;
