@@ -1,23 +1,11 @@
 //! Unbrowse fork: features this build refuses.
 //!
-//! The Unbrowse node identifies itself to websites and never ships anything that defeats a
-//! site's defences (Phase 1 spec §12). It also keeps the user's sessions and traffic on their
-//! own machine. Upstream features that conflict with either are refused here, at the points
+//! The Unbrowse node keeps the user's sessions and traffic on their own machine, and drives the
+//! browser as an agent, not as a person imitating one. Upstream features that conflict with either are refused here, at the points
 //! where they would take effect, so the upstream code stays untouched and rebases stay small.
 
 const REASON: &str = "is disabled in the Unbrowse build: the node identifies itself to websites \
 and keeps browsing on this machine";
-
-/// Engines this build may launch. Obscura disguises itself as Chrome on Windows and fakes its
-/// fingerprint, even without its stealth mode.
-pub fn check_engine(engine: &str) -> Result<(), String> {
-    match engine {
-        "chrome" | "lightpanda" => Ok(()),
-        "obscura" => Err(format!("The Obscura engine {REASON}. Use chrome or lightpanda.")),
-        // Unknown engines keep upstream's own error.
-        _ => Ok(()),
-    }
-}
 
 /// Remote browser providers (Browserbase, Browserless, Browser Use, Kernel, AgentCore, and
 /// plugin providers) run the browser on someone else's machine; the build has none of their code.
@@ -54,14 +42,6 @@ pub fn check_command(cmd: &serde_json::Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn chrome_and_lightpanda_launch_obscura_does_not() {
-        assert!(check_engine("chrome").is_ok());
-        assert!(check_engine("lightpanda").is_ok());
-        let err = check_engine("obscura").unwrap_err();
-        assert!(err.contains("Obscura engine is disabled in the Unbrowse build"));
-    }
 
     #[test]
     fn every_remote_provider_is_refused() {

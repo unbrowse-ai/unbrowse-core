@@ -109,7 +109,6 @@ The fork leaves upstream's code in place and refuses these where they would take
 
 | Feature | Why |
 |---|---|
-| The Obscura engine | Disguises itself as Chrome on Windows and fakes its fingerprint |
 | Remote browser providers (Browserbase, Browserless, Browser Use, Kernel, AgentCore, plugin providers) | The user's sessions and traffic would leave their machine |
 | `launch.mutate` plugins | How stealth and captcha plugins attach |
 | `human` input mode | Moves the pointer along eased curves to look like a person |
