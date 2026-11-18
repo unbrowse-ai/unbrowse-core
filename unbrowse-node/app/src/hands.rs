@@ -58,6 +58,10 @@ pub struct Ask {
     /// A payment the owner is asked to approve, when the ask is one: done approves it, declined refuses it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pay: Option<Pay>,
+    /// A login the owner is asked to add to the vault, when the ask is one (`vault:ask:`): the window opens its Add login
+    /// form for it, and the ask is answered once the vault holds it ([`login_added`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login: Option<Login>,
     /// The tab of the session asking (`browse::tab_of`), when the ask is about a page: the one the owner's window
     /// shows while the ask waits, whichever session's command acted on the site last. The node's own.
     #[serde(skip)]
@@ -86,6 +90,13 @@ pub struct Pay {
     /// truth the owner checks it against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
+}
+
+/// A login an agent asked the owner for (`vault:ask:<site>:<account>`): the site and account it names, never a password.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Login {
+    pub site: String,
+    pub account: String,
 }
 
 /// How an ask ended.
@@ -196,21 +207,40 @@ pub fn parse_ask(args: &[String]) -> Result<(String, Duration), String> {
 /// `tab` is the asking session's tab of the site's browser, the page the window shows them. `told` hears the ask once
 /// it is waiting.
 pub async fn ask(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, pay: Option<Pay>, told: impl FnOnce(&Ask)) -> Answer {
-    waits_on_owner(site, tab, why, agent, wait, pay, false, told).await.unwrap_or(Answer::NoAnswer)
+    waits_on_owner(site, tab, why, agent, wait, pay, None, false, told).await.unwrap_or(Answer::NoAnswer)
+}
+
+/// Waits for the owner to add `login` to the vault, up to `wait`: the window shows them its Add login form with the site
+/// and account filled in, and the ask is answered when the vault holds it ([`login_added`]) or they say they can't.
+/// `None` when `site`'s page already waits on the owner.
+pub async fn ask_login(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, login: Login, told: impl FnOnce(&Ask)) -> Option<Answer> {
+    waits_on_owner(site, tab, why, agent, wait, None, Some(login), true, told).await
+}
+
+/// Answers, as done, every ask waiting on the owner to add `account` on `site` to the vault: they just did. Returns how
+/// many there were.
+pub fn login_added(site: &str, account: &str) -> usize {
+    let on: Vec<(String, String)> = ASKS
+        .locked()
+        .iter()
+        .filter(|(a, _)| a.login.as_ref().is_some_and(|l| l.site == site && l.account == account))
+        .map(|(a, _)| (a.site.clone(), a.id.clone()))
+        .collect();
+    on.iter().map(|(s, id)| answer_where(s, Answer::Done, |a| &a.id == id)).sum()
 }
 
 /// [`ask`], unless `site`'s page is already waiting on the owner: read and joined under one lock, since reaching the
 /// owner takes a while and two asks checked before it would both go on. `None` when it was.
 pub async fn ask_alone(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, told: impl FnOnce(&Ask)) -> Option<Answer> {
-    waits_on_owner(site, tab, why, agent, wait, None, true, told).await
+    waits_on_owner(site, tab, why, agent, wait, None, None, true, told).await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn waits_on_owner(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, pay: Option<Pay>, alone: bool, told: impl FnOnce(&Ask)) -> Option<Answer> {
+async fn waits_on_owner(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, pay: Option<Pay>, login: Option<Login>, alone: bool, told: impl FnOnce(&Ask)) -> Option<Answer> {
     let (tx, rx) = oneshot::channel();
     let now = store::now();
     let n = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let a = Ask { id: format!("ask-{now}-{n}"), site: site.to_string(), why: why.to_string(), agent: agent.to_string(), asked_at: now, expires_at: now + wait.as_secs(), pay, tab: tab.map(String::from) };
+    let a = Ask { id: format!("ask-{now}-{n}"), site: site.to_string(), why: why.to_string(), agent: agent.to_string(), asked_at: now, expires_at: now + wait.as_secs(), pay, login, tab: tab.map(String::from) };
     {
         let mut asks = ASKS.locked();
         if alone && asks.iter().any(|(x, _)| x.site == site) {
@@ -1149,7 +1179,7 @@ mod tests {
 
     fn asked(site: &str, card: Option<&str>) -> Ask {
         let pay = card.map(|c| Pay { card: c.into(), merchant: site.into(), route: None, inputs: Vec::new(), over: None, amount: None });
-        Ask { id: "a".into(), site: site.into(), why: "".into(), agent: "a".into(), asked_at: 0, expires_at: 0, pay, tab: None }
+        Ask { id: "a".into(), site: site.into(), why: "".into(), agent: "a".into(), asked_at: 0, expires_at: 0, pay, login: None, tab: None }
     }
 
     /// The owner's plain give-back of a page with a payment still waiting on it approved nothing, and the log says what
@@ -1239,6 +1269,32 @@ mod tests {
         assert!(!asks().iter().any(|x| x.id == a.id), "answered, it's gone");
         assert!(busy("wait.example").is_none());
         assert_eq!(answer("wait.example", Answer::Done), 0, "nothing left to answer");
+    }
+
+    /// A login asked of the owner (`vault:ask:`) is answered by the vault taking it, not by the page coming back: adding
+    /// that login answers it, and adding another one, or another account's, doesn't.
+    #[tokio::test]
+    async fn a_login_ask_is_answered_when_the_vault_takes_that_login() {
+        let told = Arc::new(Mutex::new(None));
+        let t = told.clone();
+        let login = Login { site: "signin.example".into(), account: "me".into() };
+        let waiting = tokio::spawn(async move { ask_login("signin.example", None, "add the login", "agent", Duration::from_secs(30), login, move |a| *t.locked() = Some(a.clone())).await });
+        while told.locked().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let a = told.locked().clone().unwrap();
+        assert_eq!(a.login, Some(Login { site: "signin.example".into(), account: "me".into() }));
+        let shown = serde_json::to_value(&a).unwrap();
+        assert_eq!(shown["login"], json!({ "site": "signin.example", "account": "me" }), "the window is told which login to ask for");
+        assert_eq!(login_added("signin.example", "someone-else"), 0);
+        assert_eq!(login_added("other.example", "me"), 0);
+        assert!(asks().iter().any(|x| x.id == a.id), "still waiting");
+        assert_eq!(login_added("signin.example", "me"), 1);
+        assert_eq!(waiting.await.unwrap(), Some(Answer::Done));
+        assert!(!asks().iter().any(|x| x.id == a.id));
+        // A plain ask says nothing of a login.
+        let plain = Ask { id: "p".into(), site: "s.example".into(), why: "sign in".into(), agent: "x".into(), asked_at: 0, expires_at: 1, pay: None, login: None, tab: None };
+        assert!(serde_json::to_value(&plain).unwrap().get("login").is_none());
     }
 
     #[tokio::test]
@@ -1345,7 +1401,7 @@ mod tests {
         assert!(payment_waiting("pay.example").is_some(), "not approved by the token alone, nor by a yes to another payment");
         give_back_approving("pay.example", Answer::Done, Some(&pay), &events).await.unwrap();
         assert_eq!(waiting.await.unwrap(), Answer::Done);
-        let plain = Ask { id: "a".into(), site: "s.example".into(), why: "sign in".into(), agent: "x".into(), asked_at: 0, expires_at: 1, pay: None, tab: None };
+        let plain = Ask { id: "a".into(), site: "s.example".into(), why: "sign in".into(), agent: "x".into(), asked_at: 0, expires_at: 1, pay: None, login: None, tab: None };
         assert!(serde_json::to_value(plain).unwrap().get("pay").is_none());
     }
 
