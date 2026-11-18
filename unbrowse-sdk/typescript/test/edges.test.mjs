@@ -174,3 +174,29 @@ test("what a node can do is asked again after a failed ask, so one bad moment do
   assert.equal(posts.length, sent + 1, "nothing was sent while the node couldn't say what it can do; the next try was");
   assert.equal(posts[posts.length - 1].body.browser, "never");
 });
+
+// UNB-181, open. Fails on the current src: the stream's reader turns each CR into a line end before it looks for the
+// CRLF, so a CRLF cut between its CR and its LF reads as two line ends, and the event after it loses its name. Marked
+// `todo` (it runs and reports, and fails nothing) until src/owner.ts reads such a stream; then the mark goes.
+// A plain server, not the signing fake: a signed stream's events are signed whole, which hides the cut.
+test("a CRLF stream cut between its CR and its LF is read event by event (UNB-181)", { todo: "UNB-181: the cut CRLF reads as two line ends" }, async () => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.flushHeaders();
+    res.write("event: split\r");
+    setTimeout(() => res.write("\ndata: one\r\n\r"), 30);
+    setTimeout(() => res.write("\nevent: split\rdata: two\r\r"), 60);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const heard = [];
+  const stream = new UnbrowseOwner({ baseUrl: `http://127.0.0.1:${server.address().port}` }).events();
+  for (const name of ["split", "message"]) stream.on(name, (p) => heard.push([name, p]));
+  try {
+    for (let i = 0; i < 100 && heard.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(heard, [["split", "one"], ["split", "two"]]);
+  } finally {
+    stream.close();
+    server.closeAllConnections();
+    server.close();
+  }
+});
