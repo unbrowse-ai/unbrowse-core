@@ -5,10 +5,14 @@
 //   POST /<network>/<pass>         a member node's JSON-RPC, one call or a batch; <pass> is <node>.<expiry>.<signature>,
 //                                  signed by the node's own key (gate.js `passMessage`)
 //
+// A member node's gas is Unbrowse's: the first time it reads a network here holding less than drip.js LOW_WEI there, it
+// is sent DRIP_WEI from the gas wallet (GAS_KEY), once a node a network, within a daily budget (drip.js).
+//
 // The provider's key is a secret (ALCHEMY_KEY), never in a URL a node sees. Nothing a request carries is logged.
 
 import { DurableObject } from "cloudflare:workers";
 import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal } from "./gate.js";
+import { DRIP_WEI, day, send, withheld } from "./drip.js";
 
 /** How many nodes one Privy user may have as members. */
 const MAX_NODES_PER_USER = 10;
@@ -26,6 +30,40 @@ export class Members extends DurableObject {
     this.sql = ctx.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS members (node TEXT PRIMARY KEY, user TEXT NOT NULL, at INTEGER NOT NULL)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS members_user ON members (user)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS drips (node TEXT NOT NULL, network TEXT NOT NULL, tx TEXT, wei TEXT NOT NULL, day INTEGER NOT NULL, PRIMARY KEY (node, network))");
+  }
+
+  /** Gasses `node` on `network` when it is due (drip.js `withheld`): one send at a time, so the gas wallet's nonces never
+   *  race, and recorded before it goes out, so a node is never sent two. What was done, or why not. */
+  async gas(node, network, chainId, upstream) {
+    if (!this.env.GAS_KEY) return { why: "no gas wallet" };
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const today = day(Date.now());
+      const sentBefore = this.sql.exec("SELECT 1 FROM drips WHERE node = ? AND network = ?", node, network).toArray().length > 0;
+      const spentToday = this.sql
+        .exec("SELECT wei FROM drips WHERE network = ? AND day = ?", network, today)
+        .toArray()
+        .reduce((sum, r) => sum + BigInt(r.wei), 0n);
+      const rpc = async (method, params) => {
+        const r = await fetch(upstream, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+        const body = await r.json();
+        if (body.error) throw new Error(`${method}: ${body.error.message}`);
+        return body.result;
+      };
+      const balance = sentBefore ? 0n : BigInt(await rpc("eth_getBalance", [node, "latest"]));
+      const why = withheld({ sentBefore, spentToday, balance });
+      if (why) return { why };
+      this.sql.exec("INSERT INTO drips (node, network, tx, wei, day) VALUES (?, ?, NULL, ?, ?)", node, network, DRIP_WEI.toString(), today);
+      try {
+        const tx = await send(rpc, this.env.GAS_KEY, chainId, node, DRIP_WEI);
+        this.sql.exec("UPDATE drips SET tx = ? WHERE node = ? AND network = ?", tx, node, network);
+        return { tx };
+      } catch (e) {
+        // Nothing went out: the node may be gassed on a later read.
+        this.sql.exec("DELETE FROM drips WHERE node = ? AND network = ? AND tx IS NULL", node, network);
+        return { why: String(e.message || e) };
+      }
+    });
   }
 
   /** Whether `node` is a member. */
@@ -44,6 +82,8 @@ export class Members extends DurableObject {
 }
 
 let jwksCache = { at: 0, keys: null };
+/** The nodes this Worker has asked the member list to gas, a network each: the list itself decides (once a node). */
+const gassed = new Set();
 const memberCache = new Map();
 
 async function jwks(env) {
@@ -93,13 +133,18 @@ async function join(request, env) {
   return json({ member: node }, 200, headers);
 }
 
-async function relay(request, env, network, pass) {
+async function relay(request, env, ctx, network, pass) {
   const net = NETWORKS[network];
   if (!net) return rpcError(null, -32601, `no network ${network}: arc-mainnet or arc-testnet`, 404);
   if (request.method !== "POST") return rpcError(null, -32600, "JSON-RPC is POSTed", 405);
   const p = readPass(network, pass, Math.floor(Date.now() / 1000));
   if (!p.node) return rpcError(null, -32001, `not a member's pass: ${p.why}`, 401);
   if (!(await isMember(env, p.node))) return rpcError(null, -32001, "this node isn't a member: its owner signs in with Privy on unbrowse.ai first", 403);
+  // Its gas, once a network, beside the call rather than before it: the call never waits on a send.
+  if (env.GAS_KEY && !gassed.has(`${p.node}/${network}`)) {
+    gassed.add(`${p.node}/${network}`);
+    ctx.waitUntil(members(env).gas(p.node, network, net.chainId, net.upstream + env.ALCHEMY_KEY).catch(() => gassed.delete(`${p.node}/${network}`)));
+  }
   if (env.PER_NODE) {
     const { success } = await env.PER_NODE.limit({ key: p.node });
     if (!success) return rpcError(null, -32005, "rate limit exceeded", 429);
@@ -121,11 +166,11 @@ async function relay(request, env, network, pass) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter(Boolean);
     if (parts.length === 1 && parts[0] === "members") return join(request, env);
-    if (parts.length === 2) return relay(request, env, parts[0], parts[1]);
+    if (parts.length === 2) return relay(request, env, ctx, parts[0], parts[1]);
     if (parts.length === 0) return new Response("Arc JSON-RPC for Unbrowse nodes whose owners signed in on unbrowse.ai.\n", { headers: { "content-type": "text/plain" } });
     return json({ error: "not found" }, 404);
   },
