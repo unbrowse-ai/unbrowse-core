@@ -60,14 +60,62 @@ pub fn addresses_from_walk(capture_dir: &Path, session: &str) -> Option<Vec<Stri
     addresses_in(&text)
 }
 
+/// [`addresses_from_walk`] with the fragments that are not the owner's taken off: what the share guard reads
+/// (`learn::walk_without_fragment`). A fragment never reaches a server, so one the walk was at may be what only the owner
+/// had (a token a sign-in handed back in its redirect, a word typed into the page). One whose text an answer handed the
+/// page *before* the walk reached it (an anchor the page's own markup or code names, `#hp-just-for-you`) is no such
+/// thing: a server had it first. So is one with no letter or digit in it (`#?`). Everything else stays as recorded.
+pub fn owners_addresses_from_walk(capture_dir: &Path, session: &str) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(capture_dir.join(format!("{session}.jsonl"))).ok()?;
+    owners_addresses_in(&text)
+}
+
+/// [`owners_addresses_from_walk`] over a capture's text.
+pub fn owners_addresses_in(text: &str) -> Option<Vec<String>> {
+    let visited = addresses_in(text)?;
+    let lines: Vec<serde_json::Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let kind = |v: &serde_json::Value| v.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+    let t = |v: &serde_json::Value| v.get("t").and_then(|t| t.as_f64());
+    // Each recorded address with the time it was reached, in the record's order.
+    let reached: Vec<(String, f64)> = lines
+        .iter()
+        .filter(|v| matches!(kind(v).as_str(), "address" | "target"))
+        .filter_map(|v| Some((v.get("url")?.as_str()?.to_string(), t(v)?)))
+        .collect();
+    let answers: Vec<(f64, &str)> = lines.iter().filter(|v| kind(v) == "response").filter_map(|v| Some((t(v)?, v.get("body")?.as_str()?))).collect();
+    let handed_before = |piece: &str, at: f64| answers.iter().any(|(when, body)| *when < at && stands_whole_in(body, piece));
+    Some(
+        visited
+            .into_iter()
+            .map(|url| {
+                let Some((head, fragment)) = url.split_once('#') else { return url };
+                let words = percent_encoding::percent_decode_str(fragment).decode_utf8_lossy().trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+                let at = reached.iter().find(|(u, _)| *u == url).map(|(_, t)| *t).unwrap_or(f64::MAX);
+                if words.is_empty() || handed_before(&words, at) {
+                    head.to_string()
+                } else {
+                    url
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Whether `piece` is in `text` whole: no letter or digit runs on across either of its edges.
+fn stands_whole_in(text: &str, piece: &str) -> bool {
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    text.match_indices(piece).any(|(at, _)| !word(text[..at].chars().next_back()) && !word(text[at + piece.len()..].chars().next()))
+}
+
 /// The version of the rule [`addresses_in`] accepts a record by. Bump it whenever that rule changes (what makes a
 /// record whole, what covers a request): a route whose walk was judged by any other version, or by none, is read as one
 /// whose walk may have been at an address with a fragment (`recipe::compile_with`). 1 took the opening line's word; 2
 /// asked for a matching close and covered requests; 3 also asks that no event was lost and that every request names
 /// its frame, and reads a line that doesn't, a second close or anything outside the record as no record; 4 also asks
 /// that the walk, not its browser's line closing, ended the record (`cut_off` false, and present); 5 covers a CORS
-/// preflight by the request it was sent for, and ties a frame to its address whichever session reported it.
-pub const ADDRESS_READER: u32 = 5;
+/// preflight by the request it was sent for, and ties a frame to its address whichever session reported it; 6 reads a
+/// fragment an answer handed the page before the walk reached it as the site's (`owners_addresses_in`).
+pub const ADDRESS_READER: u32 = 6;
 
 /// [`addresses_from_walk`] over a capture's text.
 pub fn addresses_in(text: &str) -> Option<Vec<String>> {
@@ -283,6 +331,33 @@ mod addresses_tests {
         let child_call = line(serde_json::json!({ "type": "request", "t": 4.0, "requestId": "S2:7.1", "resourceType": "Fetch", "frameId": "F9" }));
         assert!(walk(&[&marker, &doc, &nav, &target, &child_call, &preflight("S2:CD01", "7.1"), &closing(2)]).is_some(), "on a target's session, for that target's request");
         assert_eq!(walk(&[&marker, &doc, &nav, &call, &target, &child_call, &preflight("CD02", "7.1"), &closing(2)]), None, "a request of another session");
+    }
+
+    /// A fragment an answer handed the page before the walk reached it (an anchor the page's own code names) is the
+    /// site's, and the share guard reads that address without it; one no answer gave first (a token a sign-in handed
+    /// back, a word typed in), or gave only afterwards, stays the owner's. A fragment of no letter or digit carries
+    /// nothing. The record itself is untouched.
+    #[test]
+    fn a_fragment_the_site_handed_over_first_is_not_the_owners() {
+        let line = |v: serde_json::Value| v.to_string();
+        let walk = |anchor_at: f64, served: &str, served_at: f64| {
+            [
+                line(serde_json::json!({ "type": "addresses", "recorded": true, "t": 0.0 })),
+                line(serde_json::json!({ "type": "request", "t": 1.0, "requestId": "1.1", "resourceType": "Document", "frameId": "F1" })),
+                line(serde_json::json!({ "type": "address", "t": 2.0, "url": "https://shop.example.com/", "session": null, "frame": "F1" })),
+                line(serde_json::json!({ "type": "response", "t": served_at, "requestId": "1.2", "url": "https://cdn.example.net/app.js", "status": 200, "body": served })),
+                line(serde_json::json!({ "type": "address", "t": anchor_at, "url": "https://shop.example.com/#hp-just-for-you", "session": null, "frame": "F1" })),
+                line(serde_json::json!({ "type": "address", "t": anchor_at + 0.1, "url": "https://shop.example.com/#?", "session": null, "frame": "F1" })),
+                line(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 3, "failed": false, "missed": 0, "cut_off": false })),
+            ]
+            .join("\n")
+        };
+        let anchor = r#"el.id="hp-just-for-you";location.hash="hp-just-for-you""#;
+        let read = |text: &str| super::owners_addresses_in(text).expect("a whole record");
+        assert_eq!(read(&walk(5.0, anchor, 3.0)), ["https://shop.example.com/", "https://shop.example.com/", "https://shop.example.com/"], "handed over first");
+        assert!(read(&walk(5.0, anchor, 6.0)).iter().any(|u| u.ends_with("#hp-just-for-you")), "handed over only afterwards: the owner's");
+        assert!(read(&walk(5.0, "just-for-you-hp-just-for-youx", 3.0)).iter().any(|u| u.ends_with("#hp-just-for-you")), "never handed over whole");
+        assert!(super::addresses_in(&walk(5.0, anchor, 3.0)).unwrap().iter().any(|u| u.contains('#')), "the record keeps every address as it was");
     }
 
     /// A frame in a process of its own reports where it navigates on its own target's session, while the page reports
