@@ -228,16 +228,19 @@ def main():
         return round(statistics.median(xs), 3) if xs else None
 
     counted = [r for r in rows if not r.get("set_aside")]
-    firsts = [r["first_s"] for r in counted if r.get("first_ok")]
+    # Every counted task's time goes into the medians, answered or not: a slow refusal is slow, and a task that drops
+    # out of the number when it fails would reward failing.
+    firsts = [r["first_s"] for r in counted if "first_s" in r]
     warms = [r for r in counted if r.get("warm_ok") and r.get("warm_how") in ("called", "network", "learned")]
+    warm_all = [r for r in counted if "warm_ms" in r]
     out = {
         "first_reply_s": med(firsts),
-        "warm_call_ms": med([r["warm_ms"] for r in warms]),
+        "warm_call_ms": med([r["warm_ms"] for r in warm_all]),
         "footprint_after_mb": round(after, 1), "footprint_idle_mb": round(idle, 1),
         "resident_after_mb": round(after_res, 1), "resident_idle_mb": round(idle_res, 1),
         "browserless_share": round(len(warms) / len(counted), 3) if counted else 0.0,
         "set_aside": sum(1 for r in rows if r.get("set_aside")),
-        "reply_bytes": med([r["warm_bytes"] for r in warms]),
+        "reply_bytes": med([r["warm_bytes"] for r in warm_all]),
         "agent_steps": sum(1 for r in counted if r.get("error") or r.get("first_how") == "browse" or not r.get("first_ok")
                            or not r.get("warm_ok")),
         "load": round(load, 1), "sites": sites, "rows": rows,
