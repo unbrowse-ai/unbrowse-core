@@ -102,6 +102,10 @@ pub struct Kept {
 /// decrypts them), from a throwaway copy of its cookie store; another site's cookies are dropped before anything is
 /// kept, as ever.
 pub fn session(host: &str) -> Result<Kept, String> {
+    // A public peer reads no one's browser for a session (`gateway.no-credentials`).
+    if crate::remote::public_home() {
+        return Err("a public peer reads no one's browser for a session".into());
+    }
     let host = host_arg(host)?;
     let sources = cookie_sources();
     if sources.is_empty() {

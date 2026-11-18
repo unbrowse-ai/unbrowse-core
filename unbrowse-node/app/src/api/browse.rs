@@ -8,6 +8,10 @@ use super::*;
 /// browser still holds the session the route will run with.
 /// The browser made ready for `need` as `how` allows (`browsers::ensure`), else the failure saying what it lacks.
 pub(super) async fn ready(node: &Arc<Node>, need: crate::browsers::Need, how: crate::browsers::Use) -> Result<(), Fail> {
+    // A public peer never opens a browser, for anyone (`gateway.calls-only`): what needs one needs the caller's own node.
+    if crate::remote::public_home() || crate::remote::arrived_public() {
+        return Err((StatusCode::FORBIDDEN, crate::remote::NEEDS_OWN_NODE.into()));
+    }
     let n = node.clone();
     tokio::task::spawn_blocking(move || crate::browsers::ensure(&n, need, how)).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(browser_missing)
 }

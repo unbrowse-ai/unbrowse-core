@@ -14,6 +14,13 @@
 //! - The gateway can read what it carries (`assume.gateway-sees`): the key is narrowed to this one path, capped and
 //!   revocable, and each call through it is in the owner's activity.
 //!
+//! A node may instead be a **public peer** (`unbrowse-node remote public`, graph `gateway.calls-only`,
+//! `gateway.no-credentials`): it attaches as `public` and answers anyone who calls the gateway's `/mcp`, with calls
+//! only. It offers the tools that find and call a route, never opens or fetches a browser, never reads anyone's browser
+//! for a session, and runs only in a home that holds no login, card or passkey. Every message runs as the node's own
+//! public key, whose daily cap is what it spends for all of its callers together (`decide.gateway-pays-capped`). A
+//! gateway takes a public peer only if it names it (unbrowse-landing `PUBLIC_PEERS`).
+//!
 //! unbrowse-attach/1 is described where the gateway is (unbrowse-landing `worker/gateway.js`).
 
 use std::collections::HashMap;
@@ -45,6 +52,12 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 /// What a remote key may spend a day, and how long it lasts, unless the owner says otherwise.
 pub const KEY_CAP_USDC: f64 = agents::AUTO_CAP_USDC;
 pub const KEY_DAYS: u64 = 30;
+/// The tools a public peer offers: the ones that find and call a route. Nothing that drives a page.
+pub const PUBLIC_TOOLS: [&str; 5] = ["unbrowse_do", "unbrowse_search", "unbrowse_call", "unbrowse_judge", "unbrowse_report"];
+/// What a public peer answers for anything it doesn't do.
+pub const NEEDS_OWN_NODE: &str = "needs your own node: this is a public Unbrowse peer, which only calls routes, with no browser and no sign-in. Install Unbrowse (unbrowse.ai) and run `unbrowse-node remote on` to use your own node from anywhere, browser and logins included";
+/// What a public peer's key may spend a day for all of its callers together (graph `param.gateway.spend_per_day`).
+pub const PUBLIC_SPEND_PER_DAY_USDC: f64 = 5.0;
 /// The request headers taken from the gateway: MCP's own, and the key.
 const PASSED: [&str; 6] = ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id", "authorization"];
 /// The answer headers handed back.
@@ -57,6 +70,9 @@ pub struct Remote {
     pub on: bool,
     #[serde(default)]
     pub gateway: String,
+    /// A public peer (`unbrowse-node remote public`): attaches as `public`, calls only, in a home with no credential.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public: bool,
     /// The node's Ed25519 key, protobuf-encoded, in hex. Kept when the remote is turned off, so the URL stays the
     /// same when it is turned on again.
     #[serde(default)]
@@ -89,10 +105,49 @@ impl Remote {
         host_of(&self.gateway)
     }
 
-    /// This node's MCP address at the gateway.
+    /// This node's MCP address at the gateway: its own, or the gateway's public one for a public peer.
     pub fn url(&self) -> Option<String> {
+        if self.public {
+            self.peer()?;
+            return Some(format!("{}/mcp", self.gateway.trim_end_matches('/')));
+        }
         Some(format!("{}/p/{}/mcp", self.gateway.trim_end_matches('/'), self.peer()?))
     }
+
+    /// What the node attaches as.
+    pub fn role(&self) -> &'static str {
+        if self.public { "public" } else { "own" }
+    }
+
+    /// The name a message through this attachment arrives by (`arrived_via`), and the gateway the keys that open it
+    /// are made for: the gateway's host, or `public@<host>` for a public peer's own key.
+    fn arrival(&self) -> Option<String> {
+        let host = self.host()?;
+        Some(if self.public { format!("public@{host}") } else { host })
+    }
+}
+
+/// Whether this node's home is a public peer's: it never opens a browser or reads anyone's for a session.
+pub fn public_home() -> bool {
+    Remote::load().public
+}
+
+/// What in this home a public peer must not hold, said plainly; empty when it holds none.
+pub fn credentials_held() -> Vec<String> {
+    let mut held = vec![];
+    let logins = crate::vault::list().len();
+    if logins > 0 {
+        held.push(format!("{logins} saved login{}", if logins == 1 { "" } else { "s" }));
+    }
+    let cards = crate::vault::cards().len();
+    if cards > 0 {
+        held.push(format!("{cards} card{}", if cards == 1 { "" } else { "s" }));
+    }
+    let passkeys = crate::passkey::list().len();
+    if passkeys > 0 {
+        held.push(format!("{passkeys} passkey{}", if passkeys == 1 { "" } else { "s" }));
+    }
+    held
 }
 
 /// A gateway's host from its address: `https://unbrowse.ai` → `unbrowse.ai`. Only http and https.
@@ -109,15 +164,18 @@ pub fn host_of(gateway: &str) -> Option<String> {
 }
 
 /// Where the node dials: the gateway's `/attach` as a WebSocket, naming this node's peer ID.
-fn attach_url(gateway: &str, peer: &str) -> Option<String> {
+fn attach_url(gateway: &str, peer: &str, role: &str) -> Option<String> {
     let g = gateway.trim().trim_end_matches('/');
     let ws = g.strip_prefix("https://").map(|r| format!("wss://{r}")).or_else(|| g.strip_prefix("http://").map(|r| format!("ws://{r}")))?;
-    Some(format!("{ws}/attach?as=own&peer={peer}"))
+    Some(match role {
+        "public" => format!("{ws}/attach?as=public"),
+        _ => format!("{ws}/attach?as=own&peer={peer}"),
+    })
 }
 
-/// What the node signs to prove its peer ID to a gateway: the protocol, the gateway's host, its nonce and `own`.
-pub fn signed(host: &str, nonce: &str) -> Vec<u8> {
-    format!("{PROTO}\n{host}\n{nonce}\nown").into_bytes()
+/// What the node signs to prove its peer ID to a gateway: the protocol, the gateway's host, its nonce and its role.
+pub fn signed(host: &str, nonce: &str, role: &str) -> Vec<u8> {
+    format!("{PROTO}\n{host}\n{nonce}\n{role}").into_bytes()
 }
 
 /// Only the field of `peer-key.json` this reads: the node's key on the peer network.
@@ -130,8 +188,14 @@ struct NetKey {
 /// Turns the remote on at `gateway`. The first time, the node takes the key it has on the peer network, when it has
 /// one, so its URL names the same peer ID; otherwise a new key.
 pub fn turn_on(gateway: &str) -> Result<Remote, String> {
+    turn_on_as(gateway, false)
+}
+
+/// Turns the remote on as a public peer, or as the owner's own node.
+pub fn turn_on_as(gateway: &str, public: bool) -> Result<Remote, String> {
     host_of(gateway).ok_or_else(|| format!("{gateway} isn't a gateway's address (https://…)"))?;
     let mut r = Remote::load();
+    r.public = public;
     if r.keypair().is_none() {
         let net: NetKey = store::read_json(&store::home().join("peer-key.json"), &unbrowse_files::PEER_KEY);
         let taken = hex::decode(&net.key).ok().and_then(|b| Keypair::from_protobuf_encoding(&b).ok()).filter(|k| k.public().try_into_ed25519().is_ok());
@@ -212,7 +276,14 @@ async fn attach_once(node: Arc<Node>, r: &Remote) -> Result<(), String> {
     let key = r.keypair().ok_or("no key")?;
     let peer = key.public().to_peer_id().to_string();
     let host = r.host().ok_or("the gateway's address has no host")?;
-    let to = attach_url(&r.gateway, &peer).ok_or("the gateway's address isn't http or https")?;
+    if r.public {
+        let held = credentials_held();
+        if !held.is_empty() {
+            return Err(format!("not attaching as a public peer: this home holds {}. A public peer runs in a home of its own with none (UNBROWSE_HOME)", held.join(", ")));
+        }
+    }
+    let to = attach_url(&r.gateway, &peer, r.role()).ok_or("the gateway's address isn't http or https")?;
+    let arrival = r.arrival().ok_or("the gateway's address has no host")?;
     let (ws, _) = tokio_tungstenite::connect_async(to.as_str()).await.map_err(|e| format!("couldn't reach the gateway at {}: {e}", r.gateway))?;
     let (mut sink, mut stream) = ws.split();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(64);
@@ -253,14 +324,14 @@ async fn attach_once(node: Arc<Node>, r: &Remote) -> Result<(), String> {
                             return Err(format!("the gateway at {} calls itself {named}: not attaching", r.gateway));
                         }
                         let nonce = v.get("nonce").and_then(Value::as_str).unwrap_or_default();
-                        let sig = key.sign(&signed(&host, nonce)).map_err(|e| e.to_string())?;
+                        let sig = key.sign(&signed(&host, nonce, r.role())).map_err(|e| e.to_string())?;
                         let sig = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sig);
                         send(&tx, json!({ "t": "hello", "peer": peer, "sig": sig, "version": crate::update::RUNNING })).await?;
                     }
                     "ready" => eprintln!("remote: attached; this node's MCP is at {}", r.url().unwrap_or_default()),
                     "refused" => return Err(format!("the gateway refused the attachment: {}", v.get("why").and_then(Value::as_str).unwrap_or("no reason given"))),
                     "req" => {
-                        let task = tokio::spawn(answer(node.clone(), host.clone(), id.clone(), v, tx.clone()));
+                        let task = tokio::spawn(answer(node.clone(), arrival.clone(), r.public, id.clone(), v, tx.clone()));
                         answering.0.insert(id, task.abort_handle());
                     }
                     // The caller hung up: the call it made stops, as one whose agent hung up at the node's door does.
@@ -285,7 +356,7 @@ async fn attach_once(node: Arc<Node>, r: &Remote) -> Result<(), String> {
 
 /// One MCP message from the gateway, answered by the node's own MCP handler and sent back as it comes: its status
 /// and headers, its body in pieces, then the end.
-async fn answer(node: Arc<Node>, host: String, id: String, req: Value, tx: tokio::sync::mpsc::Sender<Message>) {
+async fn answer(node: Arc<Node>, host: String, public: bool, id: String, req: Value, tx: tokio::sync::mpsc::Sender<Message>) {
     let send = |v: Value| tx.send(Message::Text(v.to_string()));
     let whole = |status: u16, body: Value| {
         let (id, send) = (id.clone(), &send);
@@ -305,6 +376,19 @@ async fn answer(node: Arc<Node>, host: String, id: String, req: Value, tx: tokio
     let Ok(msg) = serde_json::from_str::<Value>(body) else {
         return whole(400, json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "the request isn't JSON" } })).await;
     };
+    // A public peer answers anyone: each message runs as the node's own public key, whose cap bounds what it spends
+    // for all of them. A gateway never hands a public peer a caller's key, and one that did is ignored.
+    if public {
+        headers.remove("authorization");
+        match public_token(&node, &host) {
+            Some(t) => {
+                if let Ok(v) = HeaderValue::from_str(&format!("Bearer {t}")) {
+                    headers.insert("authorization", v);
+                }
+            }
+            None => return whole(503, json!({ "jsonrpc": "2.0", "id": msg.get("id").cloned().unwrap_or(Value::Null), "error": { "code": -32003, "message": "this public peer has no key to call with: on its machine, run `unbrowse-node remote public` again" } })).await,
+        }
+    }
     // Every message through the gateway needs a remote key made for it, not only tool calls: a caller without one
     // learns nothing of this node. The tools check it again where they're called (`api::agent`).
     let token = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).unwrap_or_default().to_string();
@@ -315,7 +399,7 @@ async fn answer(node: Arc<Node>, host: String, id: String, req: Value, tx: tokio
         let tool = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("a tool");
         store::log_activity(&store::Activity {
             at: store::now(),
-            who: agent.name.clone(),
+            who: if public { "A public caller".into() } else { agent.name.clone() },
             site: format!("Remote, through {host}"),
             what: format!("Called {tool} through the gateway"),
             kind: "call".into(),
@@ -359,6 +443,17 @@ async fn answer(node: Arc<Node>, host: String, id: String, req: Value, tx: tokio
     let _ = send(json!({ "t": "end", "id": id })).await;
 }
 
+/// The token of this public peer's own key for `arrival` (`public@<host>`), made when it was turned on.
+fn public_token(node: &Node, arrival: &str) -> Option<String> {
+    let root = unbrowse_core::RootKey::load(node.keys.as_ref()).ok()?;
+    live_keys(arrival).first().map(|a| agents::token_of(&root, a))
+}
+
+/// Whether the message being answered came to a public peer: only the calling tools, and no browser.
+pub(crate) fn arrived_public() -> bool {
+    arrived_via().is_some_and(|g| g.starts_with("public@"))
+}
+
 /// How many of `bytes`' first bytes, at most `max`, to send as one piece: never a character cut short, so a piece
 /// waits for the rest of one; bytes that aren't UTF-8 at all go as they are.
 fn text_prefix(bytes: &[u8], max: usize) -> usize {
@@ -378,12 +473,15 @@ fn text_prefix(bytes: &[u8], max: usize) -> usize {
 ///   unbrowse-node remote off                stop attaching; the URL stays this node's for when it is turned on again
 ///   unbrowse-node remote key [<name>]       a new remote key for the gateway, shown once
 ///   unbrowse-node remote revoke             revoke every remote key for the gateway
+///   unbrowse-node remote public [<gateway>] make this node a public peer of the gateway: calls only, for anyone, in a
+///                                           home with no login, card or passkey (run it under its own UNBROWSE_HOME)
 pub(crate) fn cli(args: &[String]) -> i32 {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         [] => {
             let r = Remote::load();
             match (r.on, r.url()) {
+                (true, Some(url)) if r.public => println!("on, public peer {}: answers anyone at {url}, calls only", r.peer().unwrap_or_default()),
                 (true, Some(url)) => println!("on: this node's MCP is at {url}"),
                 (false, Some(url)) => println!("off: when on, this node's MCP is at {url} (`unbrowse-node remote on`)"),
                 _ => println!("off: `unbrowse-node remote on` gives this node an MCP address that works from anywhere"),
@@ -407,6 +505,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             println!("Agents use it with a remote key for {host}: `unbrowse-node remote key` makes another.");
             0
         }
+        ["public"] | ["public", _] => public_cli(words.get(1).copied().unwrap_or(DEFAULT_GATEWAY)),
         ["off"] => match turn_off() {
             Ok(r) => {
                 println!("off: the node stops attaching to {} within a few seconds; its remote keys stay, and open nothing while it's off", r.gateway);
@@ -438,10 +537,58 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             0
         }
         _ => {
-            eprintln!("usage: unbrowse-node remote [on [<gateway>]|off|key [<name>]|revoke]");
+            eprintln!("usage: unbrowse-node remote [on [<gateway>]|public [<gateway>]|off|key [<name>]|revoke]");
             2
         }
     }
+}
+
+/// `remote public`: this node becomes a public peer of the gateway. It refuses a home that holds a credential, turns
+/// the browser off for good here (headless, never fetched), and makes the node's own public key, capped at what it
+/// may spend a day for all of its callers.
+fn public_cli(gateway: &str) -> i32 {
+    let held = credentials_held();
+    if !held.is_empty() {
+        eprintln!("this home holds {}: a public peer holds no one's credential. Run it in a home of its own: UNBROWSE_HOME=<empty folder> unbrowse-node remote public", held.join(", "));
+        return 1;
+    }
+    {
+        let _held = store::settings_held();
+        let mut s = store::load_settings();
+        s.headless_only = true;
+        s.fetch_browser = false;
+        s.shared_mint = false;
+        if let Err(e) = store::save_settings(&s) {
+            eprintln!("couldn't save the settings: {e}");
+            return 1;
+        }
+    }
+    let r = match turn_on_as(gateway, true) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let arrival = r.arrival().unwrap_or_default();
+    if live_keys(&arrival).is_empty() {
+        let keys = match crate::root_store() {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("couldn't read the node's root key: {e}");
+                return 1;
+            }
+        };
+        // The key stays inside the node: no token is handed out, so nothing is asked.
+        if let Err(e) = agents::create_for_gateway(keys.as_ref(), "Public callers", PUBLIC_SPEND_PER_DAY_USDC, 3650, &arrival) {
+            eprintln!("couldn't make the public key: {e}");
+            return 1;
+        }
+    }
+    println!("public peer {}: once the gateway names it, it answers anyone at {}, calls only", r.peer().unwrap_or_default(), r.url().unwrap_or_default());
+    println!("It spends at most {PUBLIC_SPEND_PER_DAY_USDC} USDC a day for all of its callers, never opens a browser, and reads no one's browser for a session.");
+    println!("The gateway takes it once its peer ID is in the gateway's PUBLIC_PEERS.");
+    0
 }
 
 fn live_keys(host: &str) -> Vec<agents::Agent> {
@@ -497,9 +644,11 @@ mod tests {
         assert_eq!(host_of("https://Unbrowse.AI/").as_deref(), Some("unbrowse.ai"));
         assert_eq!(host_of("http://127.0.0.1:8787").as_deref(), Some("127.0.0.1:8787"));
         assert_eq!(host_of("ftp://unbrowse.ai"), None);
-        assert_eq!(attach_url("https://unbrowse.ai/", "12D3KooWx").as_deref(), Some("wss://unbrowse.ai/attach?as=own&peer=12D3KooWx"));
-        assert_eq!(attach_url("http://127.0.0.1:8787", "p").as_deref(), Some("ws://127.0.0.1:8787/attach?as=own&peer=p"));
-        assert_eq!(signed("unbrowse.ai", "ab"), b"unbrowse-attach/1\nunbrowse.ai\nab\nown");
+        assert_eq!(attach_url("https://unbrowse.ai/", "12D3KooWx", "own").as_deref(), Some("wss://unbrowse.ai/attach?as=own&peer=12D3KooWx"));
+        assert_eq!(attach_url("http://127.0.0.1:8787", "p", "own").as_deref(), Some("ws://127.0.0.1:8787/attach?as=own&peer=p"));
+        assert_eq!(attach_url("https://unbrowse.ai", "p", "public").as_deref(), Some("wss://unbrowse.ai/attach?as=public"));
+        assert_eq!(signed("unbrowse.ai", "ab", "own"), b"unbrowse-attach/1\nunbrowse.ai\nab\nown");
+        assert_eq!(signed("unbrowse.ai", "ab", "public"), b"unbrowse-attach/1\nunbrowse.ai\nab\npublic");
     }
 
     #[test]
@@ -554,6 +703,91 @@ mod tests {
         }));
         assert_eq!(inside.as_deref(), Some("unbrowse.ai"));
         assert_eq!(spawned.as_deref(), Some("unbrowse.ai"), "a task spawned to answer the message keeps how it arrived");
+    }
+
+    /// A public peer: it attaches as `public` with a signature over that role, answers a caller who brought no key
+    /// as its own public key, lists only the calling tools, refuses the rest as needing the caller's own node, and
+    /// reads no one's browser for a session.
+    #[test]
+    fn a_public_peer_answers_anyone_with_calls_only() {
+        use tokio_tungstenite::tungstenite::Message as M;
+        let home = store::scratch_home("remote-public");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        store::use_home(&home);
+        assert!(credentials_held().is_empty(), "a fresh home holds no credential");
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: crate::chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: crate::api::Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        async fn next(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Value {
+            loop {
+                if let Some(Ok(M::Text(t))) = ws.next().await {
+                    return serde_json::from_str(&t).unwrap();
+                }
+            }
+        }
+        /// The next answer: its status, and its body put back together from its pieces.
+        async fn answer(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> (u64, Value) {
+            let head = next(ws).await;
+            let mut body = String::new();
+            loop {
+                let m = next(ws).await;
+                match m["t"].as_str() {
+                    Some("data") => body.push_str(m["chunk"].as_str().unwrap()),
+                    _ => break,
+                }
+            }
+            (head["status"].as_u64().unwrap(), serde_json::from_str(&body).unwrap())
+        }
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gateway_host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let r = turn_on_as(&format!("http://{gateway_host}"), true).unwrap();
+            assert!(public_home());
+            assert_eq!(r.url(), Some(format!("http://{gateway_host}/mcp")), "a public peer answers at the gateway's public address");
+            assert!(crate::import::session("example.com").unwrap_err().contains("public peer"), "it reads no one's browser");
+            agents::create_for_gateway(node.keys.as_ref(), "Public callers", PUBLIC_SPEND_PER_DAY_USDC, 30, &format!("public@{gateway_host}")).unwrap();
+            let (n, attached) = (node.clone(), r.clone());
+            tokio::spawn(async move {
+                let _ = attach_once(n, &attached).await;
+            });
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(tcp, |req: &tokio_tungstenite::tungstenite::handshake::server::Request, res| {
+                assert_eq!(req.uri().query(), Some("as=public"));
+                Ok(res)
+            })
+            .await
+            .unwrap();
+            ws.send(M::Text(json!({ "t": "challenge", "proto": PROTO, "host": gateway_host, "nonce": "0a0b" }).to_string())).await.unwrap();
+            let hello = next(&mut ws).await;
+            let sig = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, hello["sig"].as_str().unwrap()).unwrap();
+            assert!(r.keypair().unwrap().public().verify(&signed(&gateway_host, "0a0b", "public"), &sig), "signed as public");
+            ws.send(M::Text(json!({ "t": "ready" }).to_string())).await.unwrap();
+            ws.send(M::Text(json!({ "t": "req", "id": "1", "headers": { "accept": "application/json" }, "body": json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string() }).to_string())).await.unwrap();
+            let (status, listed) = answer(&mut ws).await;
+            assert_eq!(status, 200, "a caller with no key is answered: {listed}");
+            let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+            assert!(!names.is_empty() && names.iter().all(|n| PUBLIC_TOOLS.contains(n)), "{names:?}");
+            assert!(!names.contains(&"unbrowse_browse"));
+            let m = json!({ "t": "req", "id": "2", "headers": {}, "body": json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "unbrowse_browse", "arguments": { "do": ["open", "https://example.com"] } } }).to_string() }).to_string();
+            ws.send(M::Text(m)).await.unwrap();
+            let (_, refused) = answer(&mut ws).await;
+            let said: Value = serde_json::from_str(refused["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(said["outcome"], "not_allowed", "{said}");
+            assert!(said["why"].as_str().unwrap().contains("needs your own node"));
+        });
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// The node against a real gateway: the Worker in `wrangler dev` (unbrowse-landing, `npx wrangler dev -c
@@ -621,6 +855,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A public peer behind the real gateway (the Worker in `wrangler dev`, with this peer's ID in PUBLIC_PEERS):
+    /// anyone calls the gateway's `/mcp` with no key and hears the public peer, with calls only. The key is given as
+    /// UNBROWSE_TEST_PUBLIC_KEY (protobuf, hex) so the gateway can name the peer before it starts.
+    #[test]
+    #[ignore = "needs the gateway Worker running with this peer named: UNBROWSE_TEST_GATEWAY, UNBROWSE_TEST_PUBLIC_KEY"]
+    fn anyone_reaches_a_public_peer_through_the_real_gateway() {
+        let (Ok(gateway), Ok(key)) = (std::env::var("UNBROWSE_TEST_GATEWAY"), std::env::var("UNBROWSE_TEST_PUBLIC_KEY")) else { return };
+        let home = store::scratch_home("remote-real-public");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        store::use_home(&home);
+        Remote { on: false, gateway: String::new(), public: false, key: key.trim().into() }.save().unwrap();
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: crate::chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: crate::api::Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        rt.block_on(async move {
+            let r = turn_on_as(&gateway, true).unwrap();
+            agents::create_for_gateway(node.keys.as_ref(), "Public callers", PUBLIC_SPEND_PER_DAY_USDC, 30, &r.arrival().unwrap()).unwrap();
+            let (n, attached) = (node.clone(), r.clone());
+            tokio::spawn(async move {
+                let _ = attach_once(n, &attached).await;
+            });
+            let url = r.url().unwrap();
+            let ask = |body: Value| {
+                let url = url.clone();
+                async move {
+                    let r = reqwest::Client::new().post(url).header("accept", "application/json, text/event-stream").header("authorization", "Bearer someone-elses-key").json(&body).send().await.unwrap();
+                    (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+                }
+            };
+            let mut hello = (0, Value::Null);
+            for _ in 0..50 {
+                hello = ask(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } })).await;
+                if hello.1["result"]["serverInfo"]["name"] == "unbrowse-public-peer" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert_eq!(hello.1["result"]["serverInfo"]["name"], "unbrowse-public-peer", "{:?}", hello);
+            let (status, listed) = ask(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).await;
+            assert_eq!(status, 200);
+            let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+            assert!(!names.is_empty() && names.iter().all(|n| PUBLIC_TOOLS.contains(n)), "{names:?}");
+            // A real call, from anyone: a public page that answers with data is called with no browser.
+            let (_, called) = ask(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "unbrowse_do", "arguments": { "goal": "search Hacker News stories about rust", "url": "https://hn.algolia.com/api/v1/search?query=rust" } } })).await;
+            let said: Value = serde_json::from_str(called["result"]["content"][0]["text"].as_str().unwrap_or("null")).unwrap_or(Value::Null);
+            eprintln!("public call: outcome={} isError={}", said["outcome"], called["result"]["isError"]);
+            assert_eq!(said["outcome"], "answered", "{}", serde_json::to_string(&said).unwrap_or_default().chars().take(600).collect::<String>());
+            eprintln!("REMOTE_REAL_PUBLIC_OK {url} tools={}", names.join(","));
+        });
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// The whole path against a gateway of the test's own: the node dials, proves its peer key over the gateway's
     /// nonce, answers a message carrying its remote key with its own MCP handler, and refuses one carrying a key for
     /// the door.
@@ -678,7 +976,7 @@ mod tests {
             assert_eq!(hello["peer"], peer);
             let sig = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, hello["sig"].as_str().unwrap()).unwrap();
             let public = r.keypair().unwrap().public();
-            assert!(public.verify(&signed(&gateway_host, "00ff"), &sig), "the hello is signed by the peer's own key");
+            assert!(public.verify(&signed(&gateway_host, "00ff", "own"), &sig), "the hello is signed by the peer's own key");
             ws.send(M::Text(json!({ "t": "ready" }).to_string())).await.unwrap();
             // Its own key: answered by the node's MCP handler, in pieces, then the end.
             let ask = |id: &str, token: &str| json!({ "t": "req", "id": id, "headers": { "authorization": format!("Bearer {token}"), "accept": "application/json" }, "body": json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string() }).to_string();
