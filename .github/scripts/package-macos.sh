@@ -10,9 +10,11 @@
 # Builds first: `cargo build --release` in unbrowse-node and unbrowse-browser/cli, and `zig build app -Dversion=<version>`
 # in unbrowse-node/window.
 #
-# Signed ad hoc unless MACOS_SIGN_IDENTITY names a Developer ID Application identity in the keychain; then the app is
+# Signed ad hoc unless MACOS_SIGN_IDENTITY names a Developer ID Application identity in the keychain (a production
+# release refuses to run without one: release.yml); then the app is
 # signed with it under the hardened runtime, and with APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD (an app-specific
-# password) the disk image is notarized and the ticket stapled to it and to the app.
+# password) the disk image is notarized and the ticket stapled to it and to the app. Signed with an identity, it also
+# writes Unbrowse-<version>-macos-<arch>.team: the Team ID the app's signature names.
 set -eu
 
 version=$1
@@ -37,12 +39,21 @@ if [ -n "$identity" ]; then
 else
   sign() { codesign --force --sign - "$@"; }
 fi
-for p in "$app"/Contents/MacOS/*; do sign "$p"; done
+# Each program under a fixed identifier, the bundle's for the window: codesign otherwise names a program after its
+# linker's hash (unbrowse-node-5555…), a new name every build, and the Keychain's rule for the node's key names the
+# program, so a release that renamed it would lose the key it made (unbrowse-core#630).
+for p in "$app"/Contents/MacOS/*; do
+  case $(basename "$p") in
+    unbrowse-window) id=network.unbrowse.window ;;
+    *) id=$(basename "$p") ;;
+  esac
+  sign --identifier "$id" "$p"
+done
 sign "$app"
 codesign --verify --strict "$app"
 # The browser program, signed the same way on its own, for the tarball and the add-on.
 install -m 0755 "$browser" "$stage/agent-browser"
-sign "$stage/agent-browser"
+sign --identifier agent-browser "$stage/agent-browser"
 
 mkdir -p "$out"
 dmg=$out/Unbrowse-$version-macos-$arch.dmg
@@ -77,6 +88,14 @@ fi
 hdiutil verify "$dmg"
 
 ditto -c -k --keepParent "$app" "$out/Unbrowse-$version-macos-$arch.zip"
+
+# The Team ID the app is signed by, read back from its own signature, for the npm packages to pin (pack-platforms.sh):
+# the CLI runs an Unbrowse.app installed elsewhere only when it is signed by this team. Signed ad hoc there is none.
+if [ -n "$identity" ]; then
+  team=$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+  printf %s "$team" | grep -Eqx '[A-Z0-9]{10}' || { echo "package-macos.sh: signed with $identity but no Team ID in the signature"; exit 1; }
+  printf '%s\n' "$team" > "$out/Unbrowse-$version-macos-$arch.team"
+fi
 
 cli=$stage/unbrowse-$version-macos-$arch
 mkdir "$cli"

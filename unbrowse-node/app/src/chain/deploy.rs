@@ -1,6 +1,11 @@
 //! Deploying the contracts: the devnet's own, and a live network's shared set, with the guards a mainnet deploy needs.
+//!
+//! One deployment is, from one key with nothing sent between them (`script/DeployLean.s.sol`'s order, which every
+//! constructor checks): the domain proofs at nonce n, `RouteCoins` at n+1, `CoinStakes` at n+2, `CoinFetch` at n+3,
+//! `CoinBounties` at n+4, and Settlement at n+5, which checks that each names it. Each names the others by the addresses those nonces give.
 
 use super::*;
+use super::coins::{CoinBounties, CoinFetch, CoinStakes, RouteCoins, FETCH_GAS, FETCH_MAX_DRIFT_BPS, FETCH_WINDOW, ROUTE_COIN};
 
 /// What a stand-in pool is seeded with, in whole tokens of each: its depth and its opening price (USDC a UNB is
 /// `usdc / unb`). Set by whoever deploys; the devnet's is `POOL_SEED` of each, minted from its own faucets.
@@ -10,23 +15,6 @@ pub struct PoolSeed {
     pub unb: f64,
 }
 
-/// The verifier a deploy gives the leak proofs (R6.15 (b), `fraud.proof_system`): SP1's Groth16 verifier, or its mock
-/// shape, which takes only empty proofs, so on a chain others share anyone could forfeit any bond with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LeakVerifier {
-    Groth16,
-    Mock,
-}
-
-/// A shared network's leak verifier: always Groth16. The mock is for a devnet this node runs itself, so a deploy that
-/// asks for it (`UNBROWSE_LEAK_VERIFIER=mock`) is refused whatever the chain, a network this build doesn't know included.
-pub(super) fn shared_leak_verifier(mock_asked: bool) -> Result<LeakVerifier, String> {
-    if mock_asked {
-        return Err("UNBROWSE_LEAK_VERIFIER=mock is only for a devnet this node runs: SP1's mock verifier takes empty proofs, so on a shared network anyone could forfeit any bond. Unset it to deploy with SP1's Groth16 verifier".into());
-    }
-    Ok(LeakVerifier::Groth16)
-}
-
 /// Whether an RPC address is this machine's own loopback, where only a devnet runs.
 pub(super) fn loopback(rpc: &reqwest_url::Url) -> bool {
     rpc.host_str().is_some_and(|h| {
@@ -34,11 +22,12 @@ pub(super) fn loopback(rpc: &reqwest_url::Url) -> bool {
     })
 }
 
-/// Who Settlement pays the platform share: the address `existing` names, else the deployer. Settlement has no way to
-/// change it, so it is that address's for good; `mainnet_guard` refuses to let it default where the money is real.
-pub(super) fn platform_of(existing: &Existing, deployer: Address) -> Result<Address, String> {
-    match existing.platform {
-        Some(a) if a.is_zero() => Err("the platform share's recipient is the zero address: Settlement refuses it, after every other contract is deployed".into()),
+/// Who the curves' trade fee accrues to (`RouteCoins.FEE_RECIPIENT`, `route_coin.trade_fee` "to the platform"; who that
+/// is is the owner's, brief Q3): the address `existing` names, else the deployer. Nothing can change it, so it is that
+/// address's for good; `mainnet_guard` refuses to let it default where the money is real.
+pub(super) fn fee_recipient_of(existing: &Existing, deployer: Address) -> Result<Address, String> {
+    match existing.fee_recipient {
+        Some(a) if a.is_zero() => Err("the curves' fee recipient is the zero address: RouteCoins refuses it".into()),
         Some(a) => Ok(a),
         None => Ok(deployer),
     }
@@ -66,47 +55,42 @@ pub struct Progress {
     /// Whether the stand-in pool holds its seed: set once the seed is added, so a rerun never seeds it twice.
     #[serde(default)]
     pub seeded: bool,
+    /// The key's nonce the set below starts at (the domain proofs'), and the set made so far, in its order: the domain
+    /// proofs, `RouteCoins`, `CoinStakes`, `CoinFetch`, `CoinBounties` (`set_kept`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verifier: Option<Address>,
-    /// The Settlement the books below name (`books_kept`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next: Option<Address>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stakes: Option<Address>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domains: Option<Address>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bounties: Option<Address>,
+    pub base: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set: Vec<Address>,
 }
+
+/// The contracts of one set before Settlement, in the order they are made.
+pub const SET: [&str; 5] = ["the domain proofs", "RouteCoins", "CoinStakes", "CoinFetch", "CoinBounties"];
 
 /// Where `chain deploy` keeps what it has made on `net` until the deployment is recorded.
 pub fn deploying_path(net: &arc::Network) -> PathBuf {
     store::home().join("networks").join(format!("{}.deploying.json", net.name))
 }
 
-/// The books a deploy keeps (the route stakes, the domain proofs and the bounties, `made` in that order) and the
-/// Settlement they name. Each names Settlement's address, `me`'s contract at the nonce after the last book, and
-/// Settlement's constructor refuses books that name another. Books an earlier run made are kept when the key, at
-/// `nonce` now, still makes the Settlement they `named` once it has made the books missing. A write from the key since
-/// (another writer, or a book sent and lost) moved its nonce past that, and books naming a Settlement it can never
-/// make are of no use: all are made again, naming the one after them.
-pub fn books_kept(made: [Option<Address>; 3], named: Option<Address>, me: Address, nonce: u64) -> ([Option<Address>; 3], Address) {
-    let missing = made.iter().filter(|b| b.is_none()).count() as u64;
-    match named {
-        Some(next) if missing < 3 && me.create(nonce + missing) == next => (made, next),
-        _ => ([None; 3], me.create(nonce + 3)),
+/// The set an earlier run made that this run goes on from, and the nonce the set starts at. Each contract names the
+/// others by the address its nonce gives, from `base`, so a set is kept only while the key, at `nonce` now, makes the
+/// next one where the others expect it: `made` holds the first `k` of the set, still on the chain, and `nonce` is
+/// `base + k`. A write from the key since (another writer, or a contract sent and lost) moved its nonce past that, and
+/// a set naming addresses it can never make is of no use: it is begun again at `nonce`.
+pub fn set_kept(made: &[Address], base: Option<u64>, nonce: u64) -> (Vec<Address>, u64) {
+    match base {
+        Some(b) if made.len() < SET.len() && b + made.len() as u64 == nonce => (made.to_vec(), b),
+        _ => (Vec::new(), nonce),
     }
 }
 
-/// Whether `me`, whose next write takes `nonce`, makes Settlement at `next`, the address the books name. Not when a
-/// write from the key landed since the books' nonce was read (another writer): Settlement sent then is refused by its
-/// own constructor, its gas spent for nothing.
-pub fn settlement_lands(me: Address, nonce: u64, next: Address) -> Result<(), String> {
-    if me.create(nonce) == next {
+/// Whether `me`'s next write, at `nonce`, is the one the set expects at `want`: anything else written from the key
+/// in between would put the contract where nothing names it.
+pub fn nonce_lands(me: Address, nonce: u64, want: u64, what: &str) -> Result<(), String> {
+    if nonce == want {
         return Ok(());
     }
     Err(format!(
-        "another write from {me:#x} landed while the contracts that name Settlement were made, so Settlement can't go at {next:#x}, the address they name. Nothing more was sent: run `chain deploy` again once nothing else writes with this key, and it keeps what was made that still fits"
+        "another write from {me:#x} landed while the contracts that name each other were made, so {what} can't go at the address the others name. Nothing more was sent: run `chain deploy` again once nothing else writes with this key, and it begins the set again"
     ))
 }
 
@@ -116,17 +100,19 @@ async fn still_there(p: &impl Provider, at: Option<Address>) -> Result<Option<Ad
     Ok((!p.get_code_at(a).await.map_err(|e| e.to_string())?.is_empty()).then_some(a))
 }
 
-/// Deploys LeanSettlement signed by `signer`, with the spec's constructor values, on the USDC, UNB and pool `existing`
-/// names, deploying a stand-in for each it doesn't: the test tokens (a test USDC of `test_usdc_decimals`), whose
-/// faucets the signer then owns, and a constant-product pool of the two, seeded with `seed`. The seed of a token the
-/// signer deployed is minted; of one the network has, it comes from the signer's own balance, checked before anything
-/// is sent. With no seed, a pool of two test tokens gets `POOL_SEED` of each, and a deploy that would stand one up
-/// beside a network's own token is refused: how much of real money goes into it is never assumed. Settlement's
-/// platform-share recipient (`platform_of`) has no other power over it: the pool, the DNSSEC trust anchors
-/// (`ROOT_ANCHORS`) and the escrow wait (`escrow_wait`) are fixed by the deploy.
+/// Deploys the domain proofs, the four route-coin contracts and LeanSettlement signed by `signer`, with the spec's
+/// constructor values, on the USDC, UNB and pool `existing` names, deploying a stand-in for each it doesn't: the test
+/// tokens (a test USDC of `test_usdc_decimals`), whose faucets the signer then owns, and a constant-product pool of the
+/// two, seeded with `seed`. The seed of a token the signer deployed is minted; of one the network has, it comes from the
+/// signer's own balance, checked before anything is sent. With no seed, a pool of two test tokens gets `POOL_SEED` of
+/// each, and a deploy that would stand one up beside a network's own token is refused: how much of real money goes into
+/// it is never assumed. The curves' fee recipient (`fee_recipient_of`) has no other power over anything: the pool, the
+/// DNSSEC trust anchors (`ROOT_ANCHORS`), the escrow wait (`escrow_wait`) and every route-coin number (`ROUTE_COIN`)
+/// are fixed by the deploy.
 ///
 /// What an earlier run made (`so_far`) is used where it is still on the chain, and each contract made is recorded
 /// there and handed to `keep` before the next write, so a run that stops partway is picked up by the next (`Progress`).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn deploy_as(
     signer: PrivateKeySigner,
     gas: u64,
@@ -136,17 +122,12 @@ pub(super) async fn deploy_as(
     seed: Option<PoolSeed>,
     escrow_wait: u64,
     epoch_blocks: u64,
-    open: &OpenValues,
-    verifier: LeakVerifier,
+    _open: &OpenValues,
     mut so_far: Progress,
     keep: &(dyn Fn(&Progress) -> Result<(), String> + Sync),
 ) -> Result<Deployment, String> {
-    // Before anything is sent: the mock goes only to a chain on this machine's loopback.
-    if verifier == LeakVerifier::Mock && !loopback(&url()) {
-        return Err(format!("the mock leak verifier takes empty proofs, so it is only for a devnet on this machine; {} is not one", url()));
-    }
     let me = signer.address();
-    let platform = platform_of(existing, me)?;
+    let fee_recipient = fee_recipient_of(existing, me)?;
     let p = paying(signer, gas).await?;
     let made = |what: &str, r: &alloy::rpc::types::TransactionReceipt| -> Result<Address, String> {
         if !r.status() {
@@ -155,10 +136,13 @@ pub(super) async fn deploy_as(
         r.contract_address.ok_or_else(|| format!("deploying {what}: no contract address"))
     };
     // A run that made Settlement and stopped before the network's file recorded it: a second would split the network.
-    if let Some(next) = still_there(&p, so_far.next).await? {
-        return Err(format!(
-            "an earlier `chain deploy` made Settlement at {next:#x} and stopped before recording it; a second one would split the network. Record that one in the network's file by hand"
-        ));
+    if let (Some(b), 6) = (so_far.base, so_far.set.len()) {
+        if still_there(&p, Some(me.create(b + 6))).await?.is_some() {
+            return Err(format!(
+                "an earlier `chain deploy` made Settlement at {:#x} and stopped before recording it; a second one would split the network. Record that one in the network's file by hand",
+                me.create(b + 6)
+            ));
+        }
     }
     let mut want = named(&p, existing).await?;
     // UNB's v4 pool: its key must name a pool on the manager, read before anything is sent, and the adapter over it is
@@ -184,7 +168,7 @@ pub(super) async fn deploy_as(
         }
         want.pool = Some(adapter);
     }
-    // Fees settle in USDC and the bond in UNB (spec §41). Each is the network's own when its file names it, else the
+    // Fees settle in USDC, and route coins trade against UNB (spec §41). Each is the network's own when its file names it, else the
     // test token, on a live network too until it names one.
     let usdc_decimals = match want.usdc {
         Some(a) => USDC::new(a, &p).decimals().call().await.map_err(|e| format!("reading USDC's decimals: {e}"))?,
@@ -215,8 +199,6 @@ pub(super) async fn deploy_as(
     // A pool an earlier run seeded takes no seed again, so nothing is drawn for one.
     let seeded = pool_kept.is_some() && so_far.seeded;
     let seed_units = seed_units.filter(|_| !seeded);
-    // The open values, checked before anything is sent.
-    let (juror_stake, domain_deposit, witness_fee, minority_loss) = open.units(usdc_decimals)?;
     if let Some((u, b)) = seed_units {
         if u.is_zero() || b.is_zero() {
             return Err("a pool is seeded with some of each token".into());
@@ -273,6 +255,18 @@ pub(super) async fn deploy_as(
                 let _ = send!(UnbPool::new(pool, &p).addLiquidity(u, b, U256::ZERO, me), "seeding the pool");
                 so_far.seeded = true;
                 keep(&so_far)?;
+                // A fetch swaps through a pool only once its price has a mean over a whole window
+                // (`UnbPool.WINDOW_BLOCKS`): until then a claim's route share is parked for (coin, payer). A devnet on
+                // this machine mines the window at once, so its first claim buys like any later one; a shared network's
+                // pool lives long before its first claim, and the node's claim pass completes what was parked.
+                if loopback(&url()) {
+                    let window = UnbPool::new(pool, &p).WINDOW_BLOCKS().call().await.map_err(|e| e.to_string())?;
+                    let blocks = U256::from(2 * window + 1);
+                    let mined: Result<serde_json::Value, _> = p.raw_request("anvil_mine".into(), (blocks,)).await;
+                    if let Err(e) = mined {
+                        eprintln!("devnet: couldn't mine the pool's first price window ({e}); claims wait for it");
+                    }
+                }
             }
             pool
         }
@@ -281,93 +275,95 @@ pub(super) async fn deploy_as(
     // none known (a plain devnet) gives none, and an identity then speaks for itself.
     let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
     let identity = arc::by_chain_id(chain_id).map(|n| n.identity).unwrap_or(Address::ZERO);
-    // The route stakes' books (R6.24 to R6.27) name the Settlement this key deploys next, and Settlement's constructor
-    // refuses books that name another: they are a contract of their own because Settlement's creation code has no room
-    // for them under EIP-3860's limit.
-    // The leak proof's verifier (R6.15 (b), `fraud.proof_system`): SP1's Groth16 verifier, or its mock shape on a devnet
-    // asked for one. Made first, so the route stakes are still the key's next contract but one before Settlement.
-    let verifier = match still_there(&p, so_far.verifier).await? {
-        Some(a) => a,
-        None => {
-            let a = match verifier {
-                LeakVerifier::Mock => made("the mock leak verifier", &crate::rpc::mined!(SP1MockVerifier::deploy_builder(&p), "deploy the mock leak verifier"))?,
-                LeakVerifier::Groth16 => made("the leak verifier", &crate::rpc::mined!(SP1VerifierGroth16::deploy_builder(&p), "deploy the leak verifier"))?,
-            };
-            so_far.verifier = Some(a);
-            keep(&so_far)?;
-            a
-        }
-    };
-    let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().map_err(|_| "the pinned leak program's key isn't 32 bytes of hex".to_string())?;
-    let me = p.default_signer_address();
+    // The set, each naming the others by the addresses the key's nonces give from `base`.
     let nonce = p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
-    // The route stakes, the domain proofs (R4.14, R4.15) and the bounties (spec §80, §84) all name the Settlement this
-    // key deploys after them, and Settlement's constructor refuses any that names another. Bounties ship in every
-    // deployment (owner, 4 November 2026: R8.11 decided).
-    let made_before = [still_there(&p, so_far.stakes).await?, still_there(&p, so_far.domains).await?, still_there(&p, so_far.bounties).await?];
-    let ([stakes, domains, bounties], next) = books_kept(made_before, so_far.next, me, nonce);
-    (so_far.stakes, so_far.domains, so_far.bounties, so_far.next) = (stakes, domains, bounties, Some(next));
+    let mut kept_now = Vec::new();
+    for a in &so_far.set {
+        match still_there(&p, Some(*a)).await? {
+            Some(a) => kept_now.push(a),
+            None => break,
+        }
+    }
+    let (mut set, base) = set_kept(&kept_now, so_far.base, nonce);
+    (so_far.base, so_far.set) = (Some(base), set.clone());
     keep(&so_far)?;
-    let stakes = match stakes {
-        Some(a) => a,
-        None => {
-            let a = made(
-                "the route stakes",
-                &crate::rpc::mined!(RouteStakes::deploy_builder(&p, next, epoch_blocks, verifier, program, juror_stake), "deploy the route stakes"),
-            )?;
-            so_far.stakes = Some(a);
-            keep(&so_far)?;
-            a
-        }
-    };
-    let domains = match domains {
-        Some(a) => a,
-        None => {
-            let a = made(
-                "the domain proofs",
-                &crate::rpc::mined!(
-                    Domains::deploy_builder(&p, next, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, epoch_blocks, domain_deposit, witness_fee, minority_loss),
-                    "deploy the domain proofs"
+    let at = |k: u64| me.create(base + k);
+    let (domains_at, coins_at, stakes_at, fetch_at, bounties_at, settlement_at) = (at(0), at(1), at(2), at(3), at(4), at(5));
+    for k in set.len()..SET.len() {
+        nonce_lands(me, p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?, base + k as u64, SET[k])?;
+        let receipt = match k {
+            0 => crate::rpc::mined!(
+                Domains::deploy_builder(&p, settlement_at, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, epoch_blocks),
+                "deploy the domain proofs"
+            ),
+            1 => crate::rpc::mined!(
+                RouteCoins::deploy_builder(
+                    &p,
+                    RouteCoins::Config {
+                        unb: token,
+                        settlement: settlement_at,
+                        bounties: bounties_at,
+                        feeRecipient: fee_recipient,
+                        supply: U256::from(ROUTE_COIN.supply) * U256::from(10u64).pow(U256::from(18u64)),
+                        virtualUnb: U256::from(ROUTE_COIN.virtual_unb) * U256::from(10u64).pow(U256::from(18u64)),
+                        tradeFeeBps: U256::from(ROUTE_COIN.trade_fee_bps),
+                        snipeStartBps: U256::from(ROUTE_COIN.snipe_start_bps),
+                        snipeWindow: U256::from(ROUTE_COIN.snipe_window),
+                    }
                 ),
-            )?;
-            so_far.domains = Some(a);
-            keep(&so_far)?;
-            a
-        }
-    };
-    let bounties = match bounties {
-        Some(a) => a,
-        None => {
-            let a = made("the bounties", &crate::rpc::mined!(Bounties::deploy_builder(&p, next, token), "deploy the bounties"))?;
-            so_far.bounties = Some(a);
-            keep(&so_far)?;
-            a
-        }
-    };
-    // Settlement goes only where the books expect it (`settlement_lands`).
-    settlement_lands(me, p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?, next)?;
+                "deploy RouteCoins"
+            ),
+            2 => crate::rpc::mined!(CoinStakes::deploy_builder(&p, coins_at, usdc, settlement_at, fetch_at, ROUTE_COIN.unstake_delay), "deploy CoinStakes"),
+            3 => crate::rpc::mined!(
+                CoinFetch::deploy_builder(
+                    &p,
+                    CoinFetch::Config {
+                        settlement: settlement_at,
+                        coins: coins_at,
+                        stakes: stakes_at,
+                        pool,
+                        usdc,
+                        fetchGas: U256::from(FETCH_GAS),
+                        maxDriftBps: U256::from(FETCH_MAX_DRIFT_BPS),
+                        window: U256::from(FETCH_WINDOW),
+                    }
+                ),
+                "deploy CoinFetch"
+            ),
+            _ => crate::rpc::mined!(
+                CoinBounties::deploy_builder(&p, coins_at, stakes_at, settlement_at, pool, U256::from(ROUTE_COIN.bounty_lister_share_bps), U256::from(ROUTE_COIN.bounty_use_cap_bps)),
+                "deploy CoinBounties"
+            ),
+        };
+        let a = made(SET[k], &receipt)?;
+        set.push(a);
+        so_far.set = set.clone();
+        keep(&so_far)?;
+    }
+    nonce_lands(me, p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?, base + 5, "Settlement")?;
     let receipt = crate::rpc::mined!(
-        LeanSettlement::deploy_builder(
-            &p,
-            usdc,
-            token,
-            epoch_blocks,
-            UNBOND,
-            platform,
-            pool,
-            identity,
-            stakes,
-            domains,
-            bounties
-        ),
+        LeanSettlement::deploy_builder(&p, usdc, token, epoch_blocks, pool, identity, domains_at, fetch_at, stakes_at, bounties_at),
         "deploy Settlement"
     );
     let settlement = made("Settlement", &receipt)?;
+    if settlement != settlement_at {
+        return Err(format!("Settlement landed at {settlement:#x}, not {settlement_at:#x} where the set names it"));
+    }
     // The domain proofs' constructor made the verifier.
     let dnssec = LeanSettlement::new(settlement, &p).dnssec().call().await.map_err(|e| format!("reading Settlement's DNSSEC verifier: {e}"))?;
-    // Settlement's logs start in the block that made it.
+    let implementation = RouteCoins::new(coins_at, &p).IMPLEMENTATION().call().await.map_err(|e| format!("reading the coins' implementation: {e}"))?;
+    // Settlement's logs start in the block that made it; the set's logs before it name nothing yet.
     let block = receipt.block_number.ok_or("deploy Settlement: no block")?;
-    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, dnssec, domains, escrow_wait, epoch_blocks, bounties: Some(bounties), chain_id, block, code: code_hash() })
+    let coins = Coins {
+        route_coins: coins_at,
+        route_coin_implementation: implementation,
+        coin_stakes: stakes_at,
+        coin_fetch: fetch_at,
+        coin_bounties: bounties_at,
+        chain_id: Some(chain_id),
+        block: Some(block),
+    };
+    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, dnssec, domains: domains_at, escrow_wait, epoch_blocks, coins, chain_id, block, code: code_hash() })
 }
 
 /// The contracts a network names, checked before anything is sent: each is a contract, a named pool's pair fills in
@@ -433,11 +429,11 @@ pub fn mainnet_guard(net: &arc::Network, existing: &Existing, v4: Option<&V4Pool
             V4_VARS.iter().map(|w| existing_var(net, w)).collect::<Vec<_>>().join(", "),
         ));
     }
-    if existing.platform.is_none() {
+    if existing.fee_recipient.is_none() {
         return Err(format!(
-            "on {} a deploy never assumes the deploying key takes the platform share: Settlement fixes its recipient for good, and that key is a node's, online. Name a multisig with {}, or under `existing` in {}",
+            "on {} a deploy never assumes the deploying key takes the curves' trade fee: RouteCoins fixes its recipient for good, and that key is a node's, online. Name one (a multisig) with {}, or under `existing` in {}",
             net.name,
-            existing_var(net, "platform"),
+            existing_var(net, "fee_recipient"),
             home_network_file(net).display(),
         ));
     }
@@ -461,15 +457,15 @@ pub(super) fn v4_guard(net: &arc::Network, existing: &Existing, v4: &V4Pool, see
 }
 
 /// The epoch a live network's deploy fixes, from its file (R1.28). It has no default: it is the chain's own pace, fixed
-/// for good by the deploy, and a wrong one makes every delay, cap and vesting period run long or short.
+/// for good by the deploy, and a wrong one makes every delay, cap and exit delay run long or short.
 pub(super) fn epoch_blocks(net: &arc::Network, file: Option<u64>) -> Result<u64, String> {
     file.filter(|b| *b != 0).ok_or_else(|| {
         format!("{} has no `epoch_blocks` in its network file: set it to the blocks this chain makes in 24 hours, measured, before deploying", net.name)
     })
 }
 
-/// Deploys the contracts every node on a live network shares, signed by the owner's key: Settlement, paying the platform
-/// share to who `existing` names, else the owner (`platform_of`), on the USDC, UNB and pool the network's file names under `existing`, and a
+/// Deploys the contracts every node on a live network shares, signed by the owner's key: the domain proofs, the route-coin
+/// set (the curves' trade fee to who `existing` names, else the owner, `fee_recipient_of`) and Settlement, on the USDC, UNB and pool the network's file names under `existing`, and a
 /// stand-in for each it doesn't (test tokens whose faucets the owner then holds, a pool seeded with `seed`). Only the owner runs this, by
 /// hand (`unbrowse-node chain deploy`); never when the network's file already names a Settlement on chain, since a
 /// second one would split the network. Writes the owner's copy of the network's file, and returns where.
@@ -477,6 +473,8 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     check_rpc(l).await?;
     let mut file = network_file(l.net)?;
     set_live(Some(l.clone()));
+    // The deploy signs with the node's key: never beside a running node on the same chain's folder.
+    store::hold_for_process(&dir())?;
     if let Some(d) = &file.deployment {
         let p = ProviderBuilder::new().connect_http(l.rpc.clone());
         if !p.get_code_at(d.settlement).await.map_err(|e| e.to_string())?.is_empty() {
@@ -488,7 +486,6 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     if let Some(v) = &v4 {
         v4_guard(l.net, &file.existing, v, seed)?;
     }
-    let verifier = shared_leak_verifier(leak_mock_asked())?;
     let escrow = escrow_wait(file.escrow_wait)?;
     let epoch_blocks = epoch_blocks(l.net, file.epoch_blocks)?;
     let signer = owner_signer(keys)?;
@@ -498,7 +495,7 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     let pending = read.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
     key_is_quiet(me, mined, pending)?;
     // What an earlier run of this deploy made, by this key on this chain; one of another key or chain is no use here.
-    let asked = asked_of(&file.existing, v4.as_ref(), seed, escrow, epoch_blocks, open, verifier);
+    let asked = asked_of(&file.existing, v4.as_ref(), seed, escrow, epoch_blocks, open);
     let progress_at = deploying_path(l.net);
     let kept: Progress = store::read_json_strict(&progress_at, &unbrowse_files::DEPLOYING)?;
     let so_far = if kept.by == me && kept.chain_id == l.net.chain_id {
@@ -514,7 +511,7 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
         Progress { by: me, chain_id: l.net.chain_id, asked, ..Default::default() }
     };
     let keep = |p: &Progress| store::write_json(&progress_at, &unbrowse_files::DEPLOYING, p);
-    let d = deploy_as(signer, DEPLOY_GAS, &file.existing, v4.as_ref(), 18, seed, escrow, epoch_blocks, open, verifier, so_far, &keep).await?;
+    let d = deploy_as(signer, DEPLOY_GAS, &file.existing, v4.as_ref(), 18, seed, escrow, epoch_blocks, open, so_far, &keep).await?;
     file.network = l.net.name.into();
     file.chain_id = l.net.chain_id;
     file.deployment = Some(d);
@@ -526,13 +523,13 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
 }
 
 /// A deploy as `Progress::asked` records it: everything the contracts are made with that the owner chooses. The epoch's
-/// length goes in too: books kept from a run that counted another one would refuse the Settlement this run makes.
-pub(super) fn asked_of(existing: &Existing, v4: Option<&V4Pool>, seed: Option<PoolSeed>, escrow: u64, epoch_blocks: u64, open: &OpenValues, verifier: LeakVerifier) -> String {
-    format!("{existing:?} {v4:?} {seed:?} {escrow} {epoch_blocks} {open:?} {verifier:?}")
+/// length goes in too: a set kept from a run that counted another one would refuse the Settlement this run makes.
+pub(super) fn asked_of(existing: &Existing, v4: Option<&V4Pool>, seed: Option<PoolSeed>, escrow: u64, epoch_blocks: u64, open: &OpenValues) -> String {
+    format!("{existing:?} {v4:?} {seed:?} {escrow} {epoch_blocks} {open:?}")
 }
 
 /// Whether `me` is free for a deploy: no write of its still pending (`pending` past `mined`). A deploy's contracts go
-/// one after another from this key, and the books name the Settlement it makes after them (`books_kept`); a write in
+/// one after another from this key, each naming the others by the nonces they take (`set_kept`); a write in
 /// flight says something else is writing with the key now (the node, running with it here or elsewhere), and its next
 /// write would take a nonce the deploy counts on.
 pub fn key_is_quiet(me: Address, mined: u64, pending: u64) -> Result<(), String> {

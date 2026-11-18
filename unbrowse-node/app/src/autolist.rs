@@ -49,6 +49,9 @@ pub enum Waiting {
     /// Signed and kept, under no posted root yet, so nobody can check it and it isn't spread (R2.19). `poster` is whether
     /// a reserve's poster will post that root; with none, the node's own next pass does, and needs gas to.
     Unspread { poster: bool },
+    /// Listed under the owner's wallet's identity, and waiting for the wallet to sign it (`listings_to_sign`): this node
+    /// doesn't hold the wallet's key, and no other key signs for it (R1.12, issue #184).
+    Unsigned,
     /// It stays on this node: learned before the owner signed in, or no one has signed in yet (R2.8).
     Local { signed_in: bool },
     /// It will be listed once the owner has seen which routes the node shares (`share_status`).
@@ -104,9 +107,9 @@ pub fn preview_done(s: &Settings, now: u64) -> bool {
     s.share_previewed || s.share_preview_told.is_some_and(|t| now >= t + PREVIEW_GRACE_SECS)
 }
 
-/// What the owner is told once, before the first payout from a listed route (R1.35, R6.8): the bond fills from
-/// payouts, so it needs nothing up front.
-pub const BOND_NOTE: &str = "Earning needs nothing up front: until your bond is full, up to half of each payout fills it in UNB, and the rest is paid in USDC.";
+/// What the owner is told once, before the first payout from a listed route (R1.35): earning needs nothing up front,
+/// and a route's share is paid whole until its coin is launched (`coin.split`).
+pub const EARNING_NOTE: &str = "Earning needs nothing up front: a route's share of each paid use is yours in USDC, paid whole, until the route's coin is launched; from then on it pays whoever stakes the coin.";
 
 /// The routes as this deployment lists them. A listing is signed under one deployment, and its book is that
 /// deployment's (`listing::load_book`): a route listed under contracts the network has since deployed again isn't
@@ -250,6 +253,10 @@ async fn blocked(node: &Node) -> Option<Blocked> {
 
 /// One pass of the background loop: lists the routes this pass may, most used first. What it listed.
 pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
+    // A listing stands only while its route would be listed today: one that wouldn't is withdrawn first.
+    withdraw_refused(node).await;
+    // One whose site opted out for Unbrowse since is served and announced no more, with nothing sent to the chain.
+    opted_out(node).await;
     let s = store::load_settings();
     let routes = listed_here(store::load_routes(), &crate::listing::load_book(&node.chain));
     let (ready, standing) = plan(&routes, &s, signed_in_since());
@@ -259,6 +266,31 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
         let st = state();
         ready.into_iter().filter(|id| st.failed.get(id).is_none_or(|(at, _)| now >= at + RETRY_AFTER)).collect()
     };
+    if ready.is_empty() {
+        return Vec::new();
+    }
+    // A route whose site opted out for Unbrowse (R4.32) isn't listed, and spends nothing of the day's count.
+    let (ready, skipped) = {
+        let routes = routes.clone();
+        tokio::task::spawn_blocking(move || not_opted_out(ready, &routes, crate::optout::refuses)).await.unwrap_or_default()
+    };
+    for (id, why) in skipped {
+        if let Some(r) = routes.iter().find(|r| r.id == id).filter(|_| tell_once(&OPTED_OUT_TOLD, &id)) {
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who: "Node".into(),
+                site: r.site.clone(),
+                what: format!("Didn't list {}: the site opted out of Unbrowse", r.what),
+                kind: "list".into(),
+                result: "refused".into(),
+                ms: None,
+                unb: None,
+                tx: None,
+                note: Some(why),
+            });
+            node.events.emit("activity", ());
+        }
+    }
     if ready.is_empty() {
         return Vec::new();
     }
@@ -428,11 +460,14 @@ pub fn view_on(chain: &chain::Chain) -> View {
     v
 }
 
-/// A route marked listed whose latest listing has no posted root reads as what it is: nobody else can see it yet.
+/// A route marked listed whose latest listing has no posted root reads as what it is: nobody else can see it yet,
+/// because the owner's wallet hasn't signed it or because no root holds it.
 fn unspread(v: &mut View, book: &crate::listing::Book, poster: bool) {
     for r in v.routes.iter_mut().filter(|r| r.standing == Waiting::Listed) {
-        if book.latest(&r.id).is_some_and(|k| k.root.is_none()) {
-            r.standing = Waiting::Unspread { poster };
+        match book.latest(&r.id) {
+            Some(k) if !k.signed() => r.standing = Waiting::Unsigned,
+            Some(k) if k.root.is_none() => r.standing = Waiting::Unspread { poster },
+            _ => {}
         }
     }
 }
@@ -481,6 +516,147 @@ pub async fn share_route(node: &std::sync::Arc<Node>, id: String, on: bool) -> R
     state().failed.remove(&route.id);
     node.events.emit("activity", ());
     Ok(route)
+}
+
+/// The node's own live listings whose route would not be listed today (`share::listed_today`), each with why: one made
+/// under an older reader of its walk, or by a build from before a guard existed, fails the check every new listing
+/// crosses (`recipe::of_route`).
+pub fn no_longer_listed(routes: &[Route]) -> Vec<(String, String)> {
+    routes
+        .iter()
+        .filter(|r| r.listing.as_ref().is_some_and(|l| l.live) && r.fetched.is_none())
+        .filter_map(|r| recipe::of_route(r).err().map(|why| (r.id.clone(), why)))
+        .collect()
+}
+
+/// Withdraws each of the node's own listings whose route would not be listed today ([`no_longer_listed`]), by the
+/// node's one delist path (`delist_route`: on the chain when the node's key may, the owner's wallet's transaction
+/// handed to them when only it may, and the route kept off the network until the owner shares it again). The route is
+/// served, spread and announced no more from the moment it fails the check (`share::listed_today`), before its
+/// withdrawal lands. The owner is told once in the activity log, by route, why and what brings it back: walking the
+/// page again. A withdrawal that couldn't be made yet is tried again on the next pass, and said no more. What was
+/// withdrawn.
+pub async fn withdraw_refused(node: &std::sync::Arc<Node>) -> Vec<String> {
+    let routes = store::load_routes();
+    let mut withdrawn = Vec::new();
+    for (id, why) in no_longer_listed(&routes) {
+        let Some(r) = routes.iter().find(|r| r.id == id) else { continue };
+        let done = crate::delist_route(node, id.clone()).await;
+        if tell_withdrawal_once(&id) {
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who: "Node".into(),
+                site: r.site.clone(),
+                what: format!("Withdrew the listing of {}: it would not be listed today ({why}). Walk the page again, then share the route again", r.what),
+                kind: "list".into(),
+                result: if done.is_ok() { "done".into() } else { "waiting".into() },
+                ms: None,
+                unb: None,
+                tx: None,
+                note: done.as_ref().err().cloned(),
+            });
+            node.events.emit("activity", ());
+        }
+        if done.is_ok() {
+            withdrawn.push(id);
+        }
+    }
+    withdrawn
+}
+
+/// `ready` without the routes whose site opted out for Unbrowse (`refuses`, `optout::refuses`), and those, each with
+/// why.
+pub fn not_opted_out(ready: Vec<String>, routes: &[Route], refuses: impl Fn(&Route) -> Option<String>) -> (Vec<String>, Vec<(String, String)>) {
+    let mut out = (Vec::new(), Vec::new());
+    for id in ready {
+        match routes.iter().find(|r| r.id == id).and_then(&refuses) {
+            Some(why) => out.1.push((id, why)),
+            None => out.0.push(id),
+        }
+    }
+    out
+}
+
+/// How many routes `opted_out` judges at once.
+const OPTED_OUT_AT_ONCE: usize = 8;
+
+/// The routes the owner was told this run were skipped or stopped for their site's opt-out: told once each.
+static OPTED_OUT_TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static STOPPED_TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn tell_once(told: &std::sync::Mutex<Vec<String>>, route_id: &str) -> bool {
+    let mut told = told.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if told.iter().any(|t| t == route_id) {
+        return false;
+    }
+    told.push(route_id.to_string());
+    true
+}
+
+/// Reads again the robots rules of the sites of the node's own live listings and of the bodies it keeps (at most once
+/// an epoch a host, `optout::OPTOUT_RECHECK`). A route whose site has since opted out for Unbrowse (R4.32) is served,
+/// spread and announced no more from this node (`share::listed_today` reads what was read here): no withdrawal, no
+/// delist, nothing sent to the chain, which a site's opt-out needs none of. Its listing still stands where the chain
+/// and other nodes keep it, for the owner to delist if they choose. The owner is told once, by route. Also what the
+/// node does at start, before it announces anything (`share::provide_all`): the reads are memory only. Routes are
+/// judged [`OPTED_OUT_AT_ONCE`] at a time, each within `optout::JUDGE_DEADLINE`.
+pub async fn opted_out(node: &Node) -> Vec<String> {
+    let routes: Vec<Route> = store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live) || r.fetched.is_some()).collect();
+    let mut judged = Vec::new();
+    for group in routes.chunks(OPTED_OUT_AT_ONCE) {
+        let mut set = tokio::task::JoinSet::new();
+        for r in group.iter().cloned() {
+            set.spawn(async move {
+                let why = crate::optout::refuses_async(&r).await;
+                (r, why)
+            });
+        }
+        while let Some(done) = set.join_next().await {
+            if let Ok((r, Some(why))) = done {
+                judged.push((r, why));
+            }
+        }
+    }
+    let mut stopped = Vec::new();
+    for (r, why) in judged {
+        match &r.fetched {
+            None => crate::share::stop_serving_own(node, &r.id).await,
+            Some(f) => {
+                if let Some(net) = node.net.get() {
+                    let _ = net.stop_providing_body(&f.content_id).await;
+                }
+            }
+        }
+        if r.fetched.is_none() && tell_once(&STOPPED_TOLD, &r.id) {
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who: "Node".into(),
+                site: r.site.clone(),
+                what: format!("Stopped serving and announcing your listing of {}: the site opted out of Unbrowse", r.what),
+                kind: "list".into(),
+                result: "refused".into(),
+                ms: None,
+                unb: None,
+                tx: None,
+                note: Some(format!("{why}. Nothing was sent to the chain: the listing stands there until you delist it (Routes, Delist)")),
+            });
+            node.events.emit("activity", ());
+        }
+        stopped.push(r.id);
+    }
+    stopped
+}
+
+/// Whether the withdrawal of `route_id` is still to be told this run: the owner hears it once, not on every pass that
+/// tries the write again.
+fn tell_withdrawal_once(route_id: &str) -> bool {
+    static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut told = TOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if told.iter().any(|t| t == route_id) {
+        return false;
+    }
+    told.push(route_id.to_string());
+    true
 }
 
 /// Delists every route this node lists, and keeps each off the network until the owner shares it again. What it
@@ -545,7 +721,7 @@ mod tests {
     /// Listed means others can find it: a listing no root holds yet says it is waiting, whatever the route's mark says.
     #[test]
     fn a_listing_under_no_root_is_not_shown_listed() {
-        let kept = |id: &str, root: Option<alloy::primitives::FixedBytes<32>>| crate::listing::Kept {
+        let kept = |id: &str, root: Option<alloy::primitives::FixedBytes<32>>, sig: &str| crate::listing::Kept {
             listing: crate::listing::SignedListing {
                 route_id: id.into(),
                 site: "shop.example".into(),
@@ -554,19 +730,21 @@ mod tests {
                 version: 1,
                 supersedes: None,
                 terms: crate::listing::Terms { description: "search items".into(), response: None, price: Default::default() },
-                sig: String::new(),
+                sig: sig.into(),
             },
             leaf: alloy::primitives::FixedBytes::ZERO,
             root,
         };
         let mut book = crate::listing::Book::default();
-        book.listings.push(kept("waits", None));
-        book.listings.push(kept("spread", Some(alloy::primitives::FixedBytes::repeat_byte(1))));
+        book.listings.push(kept("waits", None, "0x01"));
+        book.listings.push(kept("spread", Some(alloy::primitives::FixedBytes::repeat_byte(1)), "0x01"));
+        book.listings.push(kept("unsigned", None, ""));
         let row = |id: &str| RouteView { standing: Waiting::Listed, id: id.into(), site: String::new(), what: String::new(), share: None, passed: 0, days: 0 };
-        let mut v = View { mode: ShareMode::Used, per_day: 1, listed_today: 0, blocked: None, routes: vec![row("waits"), row("spread")] };
+        let mut v = View { mode: ShareMode::Used, per_day: 1, listed_today: 0, blocked: None, routes: vec![row("waits"), row("spread"), row("unsigned")] };
         unspread(&mut v, &book, false);
         assert_eq!(v.routes[0].standing, Waiting::Unspread { poster: false });
         assert_eq!(v.routes[1].standing, Waiting::Listed);
+        assert_eq!(v.routes[2].standing, Waiting::Unsigned, "waiting for the owner's wallet to sign it");
     }
 
     use super::*;
@@ -586,13 +764,31 @@ mod tests {
         let mut r: Route = serde_json::from_value(serde_json::json!({
             "id": id, "site": site, "what": "search items", "method": "GET", "path": "/api/items",
             "root": format!("https://{site}/"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1,
-            "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("https://{site}/api/items?q={{q}}"),
                 "needs_browser": false, "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
         }))
         .unwrap();
         r.stats = RouteStats { calls: passed, passed, pass_days: days, last_pass_day: 1, ..Default::default() };
         r
+    }
+
+    /// A route whose site opted out for Unbrowse in its robots rules is left out of the pass, and says why; the rest
+    /// go on, in order. The real rules, read as the node reads them (`optout::refuses`), with the site's file injected.
+    #[test]
+    fn a_route_whose_site_opted_out_is_never_listed() {
+        let (ok, out) = (route("a", "keeps.optout-list.example", 9, 9), route("b", "leaves.optout-list.example", 9, 9));
+        crate::optout::ANSWERS.locked().insert("https://leaves.optout-list.example:443".into(), Some("User-agent: Unbrowse\nDisallow: /api".into()));
+        crate::optout::ANSWERS.locked().insert("https://keeps.optout-list.example:443".into(), Some("User-agent: *\nDisallow: /".into()));
+        let routes = vec![ok, out];
+        let (ready, skipped) = not_opted_out(vec!["b".into(), "a".into()], &routes, crate::optout::refuses);
+        assert_eq!(ready, ["a"], "a wildcard disallow lists on");
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].0 == "b" && skipped[0].1.contains("ask Unbrowse not to call /api/items"), "{skipped:?}");
+        // What was read stands for what is served: the listing of b is served no more.
+        let mut listed = routes[1].clone();
+        listed.listing = Some(crate::store::Listing { entry_id: String::new(), tx: String::new(), listed_at: 1, live: true });
+        assert!(!crate::share::listed_today(&listed) && crate::optout::known_refusal(&listed).is_some());
     }
 
     /// Settings in mode `m`, the owner shown what the node shares.
@@ -790,6 +986,33 @@ mod tests {
         // Shared again by the owner, the delisted route is listed once more.
         delisted.share = Some(true);
         assert_eq!(plan(&[delisted], &s, SIGNED_IN).0, ["d"]);
+    }
+
+    /// A listing stands only while its route would be listed today. One made under an older reader of its walk (or by a
+    /// build from before the guard) is served, spread and announced no more at once, its withdrawal is made by the
+    /// node's one delist path, and the owner is told once in the activity log, not on every pass. A listing whose route
+    /// still lists is untouched.
+    #[tokio::test]
+    async fn a_listing_whose_route_no_longer_lists_is_withdrawn() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let _home = store::scratch_home("autolist-withdraw");
+        let listed = |r: Route| Route { listing: Some(Listing { entry_id: "0x1".into(), tx: String::new(), listed_at: 1, live: true }), local: Some(false), ..r };
+        let stale = Route { read_by: None, ..listed(route("stale", "shop.example", 3, 2)) };
+        let fresh = listed(route("fresh", "shop.example", 3, 2));
+        store::save_route(&stale).unwrap();
+        store::save_route(&fresh).unwrap();
+        assert_eq!(no_longer_listed(&store::load_routes()).into_iter().map(|(id, _)| id).collect::<Vec<_>>(), ["stale"]);
+        assert!(!crate::share::listed_today(&stale), "not served, spread or announced from now");
+        assert!(crate::share::listed_today(&fresh));
+        let node = crate::testchain::node("autolist-withdraw");
+        withdraw_refused(&node).await;
+        withdraw_refused(&node).await;
+        let told: Vec<_> = store::read_activity(100).into_iter().filter(|a| a.what.starts_with("Withdrew the listing")).collect();
+        assert_eq!(told.len(), 1, "told once, however many passes try the write");
+        assert!(told[0].what.contains("Walk the page again"), "{}", told[0].what);
+        assert!(!crate::share::listed_today(&store::load_route("stale").unwrap()));
+        let after = store::load_route("fresh").unwrap();
+        assert!(after.listing.is_some_and(|l| l.live) && after.share.is_none(), "a listing whose route still lists is untouched");
     }
 
     /// With no Settlement on the node's chain nothing is listed, and the owner is shown why.

@@ -54,6 +54,11 @@ pub struct CaptureLog {
     /// Where the sealed list of secrets is kept, and what seals it; `None`: the list is kept in memory only.
     kept: PathBuf,
     sealer: Option<Box<dyn Sealer>>,
+    /// The file that says this log replaces a secret with its name (`<session>.redacts`), written when the first one is
+    /// named, before it is written anywhere: a later process resumes the log only with the sealed list of them.
+    redacts: PathBuf,
+    /// A line failed to reach the file: the log is no longer a whole record of what it was given.
+    failed: bool,
 }
 
 impl CaptureLog {
@@ -67,6 +72,14 @@ impl CaptureLog {
     /// there too (ENGINE-10.2): the list itself is never written in the clear.
     pub fn open_in_sealed(dir: &Path, session: &str, sealer: Option<Box<dyn Sealer>>) -> Option<Self> {
         std::fs::create_dir_all(dir).ok()?;
+        // The logs hold the traffic of signed-in sessions: their folder is the owner's alone, as each log is.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if std::fs::metadata(dir).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() }) {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
         let name: String = session
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -82,7 +95,14 @@ impl CaptureLog {
         // Settled before it is opened: the rewrite replaces the file, and a handle opened first would write to the
         // one it replaced. A log settled once keeps its count of names beside it, and isn't read again.
         let count = dir.join(format!("{name}.named"));
+        // Names an earlier process left in the log, read before this open settles anything: a name this open gives a
+        // value it found as typed is one it holds the value of.
+        let unrecoverable = log_has_unrecoverable_secret_names(&path);
+        // Whether this open replaced a value in the file itself: from then on only the sealed list can say it again.
+        let mut replaced_now = false;
         let (mut secrets, mut named) = match std::fs::read_to_string(&count).ok().and_then(|n| n.trim().parse().ok()) {
+            Some(n) if !unrecoverable => (Vec::new(), n),
+            Some(_) if sealer.is_none() => return None,
             Some(n) => (Vec::new(), n),
             None => {
                 let (secrets, n, settled) = settle_past(&path);
@@ -91,17 +111,30 @@ impl CaptureLog {
                 if settled {
                     let _ = std::fs::write(&count, n.to_string());
                 }
+                replaced_now = settled && !secrets.is_empty();
                 (secrets, n)
             }
         };
         let kept = dir.join(format!("{name}.secrets"));
+        // Whether an earlier process named a secret in this log, whatever line it went into (an action, or a request or
+        // answer it was forgotten from): the log is resumed only with the sealed list of what it names, or those values
+        // would be written as they are from here on.
+        let redacts = dir.join(format!("{name}.redacts"));
+        let named_before = redacts.exists();
         if let Some(sealer) = sealer.as_deref() {
-            for (value, name) in read_kept(&kept, sealer) {
+            let Some(kept_secrets) = read_kept(&kept, sealer) else { return None };
+            if kept_secrets.is_empty() && (named_before || unrecoverable) {
+                return None;
+            }
+            for (value, name) in kept_secrets {
                 named = named.max(used_names(&name));
                 if !secrets.iter().any(|(v, _)| *v == value) {
                     secrets.push((value, name));
                 }
             }
+        } else if kept.exists() || named_before || unrecoverable {
+            // A missing or unavailable key must never turn an already-redacted session into a new unredacted capture.
+            return None;
         }
         let file = open.open(&path).ok()?;
         // A log made before logs were this user's alone becomes so.
@@ -110,7 +143,12 @@ impl CaptureLog {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
-        let log = Self { file, pending: Vec::new(), secrets, named, count, path, kept, sealer };
+        let log = Self { file, pending: Vec::new(), secrets, named, count, path, kept, sealer, redacts, failed: false };
+        // What an older log settled as it opened is named in the file from now on: marked as any secret named here is.
+        // One the rewrite couldn't take out is still in the file, and the next open finds it there again.
+        if replaced_now {
+            let _ = create_private(&log.redacts).and_then(|mut f| f.write_all(b"1\n"));
+        }
         // What an older log settled, or another handle kept, is sealed beside it from now on.
         log.keep_sealed();
         Some(log)
@@ -133,6 +171,9 @@ impl CaptureLog {
     pub fn end(&mut self) {
         self.sealer = None;
         let _ = std::fs::remove_file(&self.kept);
+        // Ended on purpose, the list goes with the mark that a later process needs it. A process that stops without
+        // ending (a crash, a restart) leaves both.
+        let _ = std::fs::remove_file(&self.redacts);
     }
 
     /// Seals the secrets this log is naming beside it, together with any another handle on the log sealed there.
@@ -142,7 +183,7 @@ impl CaptureLog {
         if self.secrets.is_empty() {
             return;
         }
-        let mut all = read_kept(&self.kept, sealer);
+        let Some(mut all) = read_kept(&self.kept, sealer) else { return };
         for pair in &self.secrets {
             if !all.iter().any(|(v, _)| *v == pair.0) {
                 all.push(pair.clone());
@@ -164,10 +205,17 @@ impl CaptureLog {
 
     pub fn write(&mut self, mut line: Value) {
         if !self.secrets.is_empty() {
-            scrub(&mut line, &self.secrets);
+            scrub_line(&mut line, &self.secrets);
         }
         self.follow_a_rewrite();
-        let _ = writeln!(self.file, "{line}");
+        if writeln!(self.file, "{line}").is_err() {
+            self.failed = true;
+        }
+    }
+
+    /// Whether a line failed to reach the file since the log was opened: then it is not a whole record.
+    pub fn failed(&self) -> bool {
+        self.failed
     }
 
     /// A rewrite puts a new file in the log's place, and another process can have the log open: the daemon and a walk
@@ -205,6 +253,9 @@ impl CaptureLog {
         let _ = std::fs::write(&self.count, self.named.to_string());
         let named = name.map(String::from).unwrap_or_else(|| format!("secret:{}", self.named));
         if !value.is_empty() && (value.chars().count() >= MIN_SECRET || name.is_some()) {
+            // Marked before the value is named anywhere: a process that resumes this log finds the mark, and won't
+            // write without the list.
+            let _ = create_private(&self.redacts).and_then(|mut f| f.write_all(b"1\n"));
             self.secrets.push((value.to_string(), named.clone()));
             self.keep_sealed();
         }
@@ -277,13 +328,30 @@ fn settle_past(path: &Path) -> (Vec<(String, String)>, usize, bool) {
     (secrets, named, settled)
 }
 
-/// The secrets sealed at `kept`, each with its name. Nothing there, or nothing this sealer opens, is an empty list.
-fn read_kept(kept: &Path, sealer: &dyn Sealer) -> Vec<(String, String)> {
-    std::fs::read(kept)
-        .ok()
-        .and_then(|sealed| sealer.open(&sealed))
-        .and_then(|plain| serde_json::from_slice::<Vec<(String, String)>>(&plain).ok())
-        .unwrap_or_default()
+/// The secrets sealed at `kept`, each with its name. Missing files mean an empty list; unreadable or unopenable files
+/// are errors so a caller cannot resume without the redaction names.
+fn read_kept(kept: &Path, sealer: &dyn Sealer) -> Option<Vec<(String, String)>> {
+    let sealed = match std::fs::read(kept) {
+        Ok(sealed) => sealed,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let plain = sealer.open(&sealed)?;
+    serde_json::from_slice::<Vec<(String, String)>>(&plain).ok()
+}
+
+/// True when an earlier pass already replaced a secret value with its name, leaving no source value to reconstruct if
+/// the sealed secret list cannot be opened.
+fn log_has_unrecoverable_secret_names(path: &Path) -> bool {
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = File::open(path) else { return false };
+    BufReader::new(file).lines().map_while(Result::ok).any(|line| {
+        if !line.contains("\"type\":\"action\"") || !line.contains("\"secret\":true") {
+            return false;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&line) else { return false };
+        value.get("value").and_then(Value::as_str).is_some_and(|v| v.starts_with("secret:") || v.starts_with("vault:"))
+    })
 }
 
 /// A file only this user can read from its first byte: what is written to it is a copy of the log.
@@ -314,10 +382,11 @@ fn rewrite(path: &Path, secrets: &[(String, String)]) -> std::io::Result<()> {
         let mut out = BufWriter::new(create_private(&tmp)?);
         for line in BufReader::new(File::open(path)?).lines() {
             let line = line?;
-            let holds = forms.iter().any(|f| !f.is_empty() && line.contains(f.as_str()));
+            let holds = forms.iter().any(|f| !f.is_empty() && line.contains(f.as_str()))
+                || secrets.iter().any(|(s, _)| is_card_shaped(s) && (holds_digits_of(&line, s) || carries_digits(&line, s)));
             match serde_json::from_str::<Value>(&line) {
                 Ok(mut v) if holds => {
-                    scrub(&mut v, secrets);
+                    scrub_line(&mut v, secrets);
                     writeln!(out, "{v}")?;
                 }
                 _ => writeln!(out, "{line}")?,
@@ -368,8 +437,11 @@ fn scrub(v: &mut Value, secrets: &[(String, String)]) {
                 let short = secret.chars().count() < MIN_SECRET;
                 for (form, named) in forms(secret, name) {
                     if !form.is_empty() && s.contains(&form) {
-                        *s = if short { replace_standalone(s, &form, &named) } else { s.replace(&form, &named) };
+                        *s = replace_outside_names(s, &form, &named, short);
                     }
+                }
+                if is_card_shaped(secret) && holds_digits_of(s, secret) {
+                    *s = replace_digit_runs(s, secret, name);
                 }
             }
         }
@@ -385,9 +457,24 @@ fn scrub(v: &mut Value, secrets: &[(String, String)]) {
     }
 }
 
-/// `text` with each `from` that stands on its own (no letter or digit just before or after it) said as `to`: a short
-/// secret such as a card's code, kept out of the log without renaming the same digits inside a longer number.
-fn replace_standalone(text: &str, from: &str, to: &str) -> String {
+/// Where a name the log already holds begins: a vault reference (`vault:<site>:<account>`), as written and as a form
+/// body writes it. Its account is part of the name, not a value typed into the page.
+const NAME_STARTS: [&str; 3] = ["vault:", "vault%3A", "vault%3a"];
+
+/// Whether the byte at `at` of `text` sits inside a name the log holds (`NAME_STARTS`): one begins before it, with
+/// nothing between that a request puts between two values.
+fn inside_a_name(text: &str, at: usize) -> bool {
+    let before = &text[..at];
+    let token = before.rfind(|c: char| !(c.is_alphanumeric() || "._:%@+-~".contains(c))).map_or(before, |i| &before[i + 1..]);
+    NAME_STARTS.iter().any(|n| token.starts_with(n))
+}
+
+/// `text` with each `from` said as `to`, but never inside a name the log already holds: a value named after a vault
+/// fill (a login's account, typed into its own field) leaves the vault reference that names the password as it is,
+/// or the reference no longer says whose login it is. With `standalone` (a short secret such as a card's code), only
+/// where `from` stands on its own: no letter or digit just before or after it, so the same digits inside a longer
+/// number stay.
+fn replace_outside_names(text: &str, from: &str, to: &str, standalone: bool) -> String {
     let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
@@ -395,7 +482,8 @@ fn replace_standalone(text: &str, from: &str, to: &str) -> String {
         let start = at + i;
         let end = start + from.len();
         out.push_str(&text[at..start]);
-        if word(text[..start].chars().next_back()) || word(text[end..].chars().next()) {
+        let alone = !(word(text[..start].chars().next_back()) || word(text[end..].chars().next()));
+        if inside_a_name(text, start) || (standalone && !alone) {
             out.push_str(from);
         } else {
             out.push_str(to);
@@ -406,6 +494,243 @@ fn replace_standalone(text: &str, from: &str, to: &str) -> String {
     out
 }
 
+/// Whether a secret is a run of digits as long as a card number (13 to 19): one a page may send back grouped, with
+/// spaces, dashes or dots between its digits, so it is matched as its digits in order, however they are separated.
+fn is_card_shaped(secret: &str) -> bool {
+    (13..=19).contains(&secret.len()) && secret.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// What may stand between two digits of a grouped number: one separator, as typed or as a request encodes it.
+const DIGIT_SEPARATORS: &[&str] = &["%20", "%2D", "%2d", "%2E", "%2e", "%C2%A0", "%c2%a0", "\\u00a0", "\\u0020", " ", "-", ".", "+", "\u{a0}"];
+
+/// The end of `digits` said at `at` in `text`, each digit in order with at most one separator before the next, or
+/// `None` when they aren't said there.
+fn digit_run_at(text: &[u8], at: usize, digits: &[u8]) -> Option<usize> {
+    let mut j = at;
+    for (k, d) in digits.iter().enumerate() {
+        if k > 0 {
+            if let Some(sep) = DIGIT_SEPARATORS.iter().find(|sep| text[j..].starts_with(sep.as_bytes())) {
+                j += sep.len();
+            }
+        }
+        if text.get(j) != Some(d) {
+            return None;
+        }
+        j += 1;
+    }
+    Some(j)
+}
+
+/// Whether `text` says the card-shaped `secret`'s digits on their own anywhere, grouped or not.
+fn holds_digits_of(text: &str, secret: &str) -> bool {
+    let (t, d) = (text.as_bytes(), secret.as_bytes());
+    (0..t.len()).any(|i| t[i] == d[0] && (i == 0 || !t[i - 1].is_ascii_digit()) && digit_run_at(t, i, d).is_some_and(|end| !t.get(end).is_some_and(u8::is_ascii_digit)))
+}
+
+/// `text` with every place it says `secret`'s digits on their own, grouped or not, said as `name`.
+fn replace_digit_runs(text: &str, secret: &str, name: &str) -> String {
+    let (t, d) = (text.as_bytes(), secret.as_bytes());
+    let mut out: Vec<u8> = Vec::with_capacity(t.len());
+    let mut i = 0;
+    while i < t.len() {
+        if t[i] == d[0] && (i == 0 || !t[i - 1].is_ascii_digit()) {
+            if let Some(end) = digit_run_at(t, i, d).filter(|end| !t.get(*end).is_some_and(u8::is_ascii_digit)) {
+                out.extend_from_slice(name.as_bytes());
+                i = end;
+                continue;
+            }
+        }
+        out.push(t[i]);
+        i += 1;
+    }
+    // Only whole ASCII runs (and whole separators) were cut, so what is left is the text's own UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// A line said with each secret as its name ([`scrub`]), and then, for a card-shaped secret, wherever its digits are
+/// still carried: in a string that says them under an encoding or with any characters between them (base64, hex,
+/// percent, `\\u` and HTML escapes, full-width digits, `4242..4242//4242`), that whole string is the card's name; and
+/// where the page split the number across the line's strings (two fields of a body, an address and a body), every run
+/// of digits in each string of the line is. A checkout request that carries a card loses its other numbers with it;
+/// nothing of the card stays.
+fn scrub_line(v: &mut Value, secrets: &[(String, String)]) {
+    scrub(v, secrets);
+    for (secret, name) in secrets.iter().filter(|(s, _)| is_card_shaped(s)) {
+        name_carriers(v, secret, name);
+        let mut digits = String::new();
+        each_string(v, &mut |s| digits.push_str(&digits_in(s)));
+        if digits.contains(secret.as_str()) {
+            each_string_mut(v, &mut |s| *s = replace_all_digit_runs(s, name));
+        }
+    }
+}
+
+/// Every string of a line a request carries (never the response, which is the walk's data).
+fn each_string(v: &Value, f: &mut dyn FnMut(&str)) {
+    match v {
+        Value::String(s) => f(s),
+        Value::Array(a) => a.iter().for_each(|x| each_string(x, f)),
+        Value::Object(m) => m.iter().filter(|(k, _)| *k != "response").for_each(|(_, x)| each_string(x, f)),
+        _ => {}
+    }
+}
+
+fn each_string_mut(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
+    match v {
+        Value::String(s) => f(s),
+        Value::Array(a) => a.iter_mut().for_each(|x| each_string_mut(x, f)),
+        Value::Object(m) => m.iter_mut().filter(|(k, _)| *k != "response").for_each(|(_, x)| each_string_mut(x, f)),
+        _ => {}
+    }
+}
+
+/// Says as `name` every string of `v` that carries `secret`'s digits on its own ([`carries_digits`]).
+fn name_carriers(v: &mut Value, secret: &str, name: &str) {
+    each_string_mut(v, &mut |s| {
+        if s.as_str() != name && carries_digits(s, secret) {
+            *s = name.to_string();
+        }
+    });
+}
+
+/// The ASCII digit a character writes, if it writes one: an ASCII digit, a full-width one (U+FF10..), or one of the
+/// mathematical digit styles (U+1D7CE..). Other scripts' digits are not read: see `SECURITY.md`.
+fn digit_of(c: char) -> Option<char> {
+    let cp = c as u32;
+    let value = match cp {
+        0x30..=0x39 => cp - 0x30,
+        0xFF10..=0xFF19 => cp - 0xFF10,
+        0x1D7CE..=0x1D7FF => (cp - 0x1D7CE) % 10,
+        _ => return None,
+    };
+    char::from_digit(value, 10)
+}
+
+/// The digits `text` writes, in order, whatever stands between them.
+fn digits_in(text: &str) -> String {
+    text.chars().filter_map(digit_of).collect()
+}
+
+/// `text` with every run of digits (as [`digit_of`] reads them) said as `name`.
+fn replace_all_digit_runs(text: &str, name: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_run = false;
+    for c in text.chars() {
+        if digit_of(c).is_some() {
+            if !in_run {
+                out.push_str(name);
+                in_run = true;
+            }
+        } else {
+            in_run = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The ways a string may carry text: as itself; percent-decoded; with `\\uXXXX` escapes and HTML numeric entities
+/// decoded; and every run of base64 (16 characters or more) or hex (26 or more) in it decoded.
+fn decodings(text: &str) -> Vec<String> {
+    use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    let mut out = vec![text.to_string()];
+    out.push(percent_decoded(text));
+    out.push(unescape(text));
+    let runs = |keep: fn(char) -> bool, shortest: usize| -> Vec<String> {
+        let mut found = Vec::new();
+        let mut cur = String::new();
+        for c in text.chars().chain(std::iter::once('\0')) {
+            if keep(c) {
+                cur.push(c);
+            } else {
+                if cur.len() >= shortest {
+                    found.push(std::mem::take(&mut cur));
+                }
+                cur.clear();
+            }
+        }
+        found
+    };
+    // A run of base64 ends at its padding; it may start a character or three into a word (`tokenNDI0…`), so it is
+    // read from each of the four places a group of four can start.
+    for run in runs(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '-' | '_'), 16) {
+        for skip in 0..4 {
+            let Some(at) = run.get(skip..) else { continue };
+            let at = &at[..at.len() - at.len() % 4 + if at.len() % 4 >= 2 { at.len() % 4 } else { 0 }];
+            for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
+                if let Ok(bytes) = engine.decode(at) {
+                    out.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+            }
+        }
+    }
+    for run in runs(|c| c.is_ascii_hexdigit(), 26) {
+        let even = &run[..run.len() & !1];
+        let bytes: Option<Vec<u8>> = (0..even.len()).step_by(2).map(|i| u8::from_str_radix(&even[i..i + 2], 16).ok()).collect();
+        if let Some(bytes) = bytes {
+            out.push(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    out
+}
+
+/// `text` with each `%XX` said as the byte it writes.
+fn percent_decoded(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |x: u8| (x as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `text` with `\\uXXXX` escapes and HTML numeric entities (`&#52;`, `&#x34;`) said as the characters they write.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let (hex, len) = if rest.starts_with("\\u") && rest.len() >= 6 {
+            (u32::from_str_radix(&rest[2..6], 16).ok(), 6)
+        } else if let Some(entity) = rest.strip_prefix("&#").and_then(|r| r.find(';').filter(|&e| e <= 8).map(|e| &r[..e])) {
+            let value = match entity.strip_prefix(['x', 'X']) {
+                Some(h) => u32::from_str_radix(h, 16).ok(),
+                None => entity.parse().ok(),
+            };
+            (value, entity.len() + 3)
+        } else {
+            (None, 0)
+        };
+        match hex.and_then(char::from_u32) {
+            Some(ch) => {
+                out.push(ch);
+                rest = &rest[len..];
+            }
+            None => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    out
+}
+
+/// Whether `text`, under any of its [`decodings`], writes the card-shaped `secret`'s digits in order with nothing
+/// but other characters between them.
+fn carries_digits(text: &str, secret: &str) -> bool {
+    text.chars().filter_map(digit_of).count() + text.len() / 2 >= secret.len() && decodings(text).iter().any(|d| digits_in(d).contains(secret))
+}
+
 /// A secret and its name the ways a request writes them.
 fn forms(secret: &str, name: &str) -> Vec<(String, String)> {
     let form = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
@@ -414,12 +739,53 @@ fn forms(secret: &str, name: &str) -> Vec<(String, String)> {
         q[1..q.len() - 1].to_string()
     };
     let mut out = vec![(secret.to_string(), name.to_string())];
-    for (a, b) in [(form(secret), form(name)), (form(secret).replace('+', "%20"), form(name).replace('+', "%20")), (json(secret), json(name))] {
-        if !out.iter().any(|(x, _)| *x == a) {
-            out.push((a, b));
+    // A card's number the page regrouped (fours, or four-six-rest, with a space, a dash or a dot): its forms too, so
+    // whatever reads the forms (the rewrite's look at each line, the plain replace) knows it by its groupings beside the
+    // digit-sequence match ([`scrub_line`]).
+    let mut written = vec![secret.to_string()];
+    if is_card_shaped(secret) {
+        written.extend(card_groupings(secret));
+    }
+    for w in &written {
+        for (a, b) in [(w.clone(), name.to_string()), (form(w), form(name)), (form(w).replace('+', "%20"), form(name).replace('+', "%20")), (json(w), json(name))] {
+            if !out.iter().any(|(x, _)| *x == a) {
+                out.push((a, b));
+            }
         }
     }
     out
+}
+
+/// The ways a page writes a card number in groups: in fours, and as four, six and the rest, each with a space, a dash
+/// or a dot between the groups. Derived from the number's length, not from any issuer.
+fn card_groupings(number: &str) -> Vec<String> {
+    let cut = |sizes: &[usize]| {
+        let mut parts = Vec::new();
+        let mut at = 0;
+        for &n in sizes.iter().chain(std::iter::repeat(&4)) {
+            if at >= number.len() {
+                break;
+            }
+            let end = (at + n).min(number.len());
+            parts.push(&number[at..end]);
+            at = end;
+            if sizes.len() == 2 && parts.len() == 2 {
+                parts.push(&number[at..]);
+                break;
+            }
+        }
+        parts
+    };
+    let mut all = Vec::new();
+    for parts in [cut(&[4]), cut(&[4, 6])] {
+        for sep in [" ", "-", "."] {
+            let g = parts.join(sep);
+            if g != number && !all.contains(&g) {
+                all.push(g);
+            }
+        }
+    }
+    all
 }
 
 pub fn now_secs() -> f64 {
@@ -433,6 +799,25 @@ mod tests {
     fn log() -> (CaptureLog, PathBuf) {
         let dir = std::env::temp_dir().join(format!("capture-secrets-{}-{}", std::process::id(), now_secs()));
         (CaptureLog::open_in(&dir, "s").unwrap(), dir.join("s.jsonl"))
+    }
+
+    /// The run that exposed it: after a sign-up's password was filled as `vault:shop.example:new-user`, the learner
+    /// named the account typed into the username field as a secret, and every line then said the password as
+    /// `vault:shop.example:secret:4`: the reference no longer named its login, and the node never kept it. A value
+    /// named later is replaced everywhere but inside a vault reference, as written and form-encoded.
+    #[test]
+    fn naming_a_value_never_rewrites_a_vault_reference() {
+        let (mut log, path) = log();
+        log.keep_secret("pw-123456", Some("vault:shop.example:new-user"));
+        log.write(serde_json::json!({ "type": "action", "action": "fill", "value": "vault:shop.example:new-user" }));
+        let forgot = log.forget("new-user");
+        log.write(serde_json::json!({ "type": "exchange", "entry": { "request": { "postData": { "text": "username=new-user&new_password=pw-123456&confirm=vault%3Ashop.example%3Anew-user" } } } }));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&format!("username={forgot}")), "{text}");
+        assert!(text.contains("new_password=vault:shop.example:new-user"), "{text}");
+        assert!(text.contains("confirm=vault%3Ashop.example%3Anew-user"), "{text}");
+        assert!(text.contains("\"value\":\"vault:shop.example:new-user\""), "{text}");
+        assert!(!text.contains("pw-123456"), "{text}");
     }
 
     /// The file holds the name wherever the password went: in the action, in a
@@ -464,6 +849,23 @@ mod tests {
         }
     }
 
+    /// A capture log holds a signed-in session's traffic: it is the owner's alone, 0600, in a folder that is too, even
+    /// one an earlier version made open to all.
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_log_is_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("browse");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut log = CaptureLog::open_in(&dir, "site").unwrap();
+        log.write(serde_json::json!({ "type": "action", "action": "open" }));
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("site.jsonl")), 0o600);
+    }
+
     /// A log an older engine wrote, with a password as typed, holds only its name once it opens again, and the
     /// names go on from the last one it used.
     #[test]
@@ -472,7 +874,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.jsonl");
         let old = [
-            serde_json::json!({ "type": "action", "action": "fill", "value": "secret:1", "secret": true }),
+            // A name an older engine used, in a line it can't be recovered from: the names go on after it.
+            serde_json::json!({ "type": "exchange", "entry": { "request": { "url": "https://x.example/?t=secret:1" } } }),
             serde_json::json!({ "type": "action", "action": "fill", "value": "hunter2-old", "secret": true }),
             serde_json::json!({ "type": "action", "action": "fill", "value": "a search", "secret": false }),
             serde_json::json!({ "type": "exchange", "entry": { "request": { "postData": { "text": "q=a+search&pw=hunter2-old" } } } }),
@@ -596,6 +999,139 @@ mod tests {
         }
     }
 
+    /// A log whose secrets were named only in requests and answers (a value the node asked it to forget, never an
+    /// action marked secret) is resumed only with its sealed list, as one with secret actions is: without it the next
+    /// process would write those values as they are.
+    #[test]
+    fn a_capture_with_only_forgotten_values_refuses_to_resume_without_its_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut before = sealed(dir.path());
+        before.forget("Owner-Typed-77");
+        before.write(serde_json::json!({ "type": "request", "url": "https://shop.example/login", "body": "pw=Owner-Typed-77" }));
+        drop(before);
+        let log = std::fs::read_to_string(dir.path().join("s.jsonl")).unwrap();
+        assert!(!log.contains("Owner-Typed-77") && !log.contains("\"type\":\"action\""), "{log}");
+        // With the list it resumes and goes on naming the value.
+        let mut again = sealed(dir.path());
+        again.write(serde_json::json!({ "type": "request", "body": "pw=Owner-Typed-77" }));
+        drop(again);
+        assert!(!std::fs::read_to_string(dir.path().join("s.jsonl")).unwrap().contains("Owner-Typed-77"));
+        // Without it, sealed or not, it doesn't.
+        std::fs::remove_file(dir.path().join("s.secrets")).unwrap();
+        assert!(CaptureLog::open_in_sealed(dir.path(), "s", Some(Box::new(Keyed(0x5a)))).is_none());
+        assert!(CaptureLog::open_in(dir.path(), "s").is_none());
+        // A session ended on purpose drops its list and the mark with it.
+        let other = tempfile::tempdir().unwrap();
+        let mut ended = sealed(other.path());
+        ended.forget("Owner-Typed-78");
+        ended.end();
+        drop(ended);
+        assert!(CaptureLog::open_in_sealed(other.path(), "s", Some(Box::new(Keyed(0x5a)))).is_some());
+    }
+
+    /// A card number goes out of the record however the page groups it before sending: spaced, dashed or dotted in
+    /// fours, as 4-6-5, or as a request encodes the space.
+    #[test]
+    fn a_card_number_is_named_in_the_capture_however_it_is_grouped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = CaptureLog::open_in(dir.path(), "s").unwrap();
+        log.keep_secret("378282246310005", Some("vault:card:amex:number"));
+        log.keep_secret("4242424242424242", Some("vault:card:visa:number"));
+        for body in [
+            "pan=4242 4242 4242 4242",
+            "pan=4242-4242-4242-4242",
+            "pan=4242.4242.4242.4242",
+            "pan=4242+4242+4242+4242",
+            "pan=4242%204242%204242%204242",
+            r#"{"pan":"3782 822463 10005"}"#,
+            "pan=3782-822463-10005&x=1",
+        ] {
+            log.write(serde_json::json!({ "type": "request", "body": body }));
+        }
+        let text = std::fs::read_to_string(dir.path().join("s.jsonl")).unwrap();
+        for digits in ["4242 4242", "4242-4242", "4242.4242", "4242+4242", "4242%204242", "822463", "3782"] {
+            assert!(!text.contains(digits), "{digits}: {text}");
+        }
+        // Named as the reference, or as its form-encoding where the page form-encoded the number.
+        let named = |card: &str| text.lines().filter(|l| l.contains(&format!("vault:card:{card}:number")) || l.contains(&format!("vault%3Acard%3A{card}%3Anumber"))).count();
+        assert_eq!(named("visa"), 5, "{text}");
+        assert_eq!(named("amex"), 2, "{text}");
+    }
+
+    /// A card number a page transforms before sending leaves the record all the same: encoded (base64, hex, percent,
+    /// `\u` and HTML escapes), written in full-width digits, split by any characters, or split across the fields of
+    /// one request (two values of a body, the address and the body). A request without it keeps its numbers.
+    #[test]
+    fn capture_redacts_transformed_card_values() {
+        use base64::Engine;
+        let pan = "4242424242424242";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(pan);
+        let hex: String = pan.bytes().map(|b| format!("{b:02x}")).collect();
+        let pct: String = pan.bytes().map(|b| format!("%{b:02X}")).collect();
+        let uni: String = pan.chars().map(|c| format!("\\u{:04x}", c as u32)).collect();
+        let html: String = pan.chars().map(|c| format!("&#{};", c as u32)).collect();
+        let wide: String = pan.chars().map(|c| char::from_u32(0xFF10 + c.to_digit(10).unwrap()).unwrap()).collect();
+        let bodies = [
+            format!("token={b64}"),
+            format!("{{\"p\":\"{hex}\"}}"),
+            format!("pan={pct}"),
+            format!("{{\"p\":\"{uni}\"}}"),
+            format!("<v>{html}</v>"),
+            format!("pan={wide}"),
+            "pan=4242..4242//4242__4242".to_string(),
+            r#"{"first":"42424242","second":"42424242"}"#.to_string(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = CaptureLog::open_in(dir.path(), "s").unwrap();
+        log.keep_secret(pan, Some("vault:card:visa:number"));
+        for body in &bodies {
+            log.write(serde_json::json!({ "type": "request", "url": "https://pay.example/charge?n=12", "body": body }));
+        }
+        // Split between the address and the body of one request.
+        log.write(serde_json::json!({ "type": "request", "url": "https://pay.example/charge?a=42424242", "body": "b=42424242" }));
+        log.write(serde_json::json!({ "type": "request", "url": "https://pay.example/cart?n=12", "body": "qty=3" }));
+        drop(log);
+        let text = std::fs::read_to_string(dir.path().join("s.jsonl")).unwrap();
+        for (n, line) in text.lines().enumerate().take(bodies.len() + 1) {
+            let digits: String = line.chars().filter_map(super::digit_of).collect();
+            assert!(!digits.contains(pan), "line {n} still carries the card: {line}");
+            for leak in [b64.as_str(), hex.as_str(), pct.as_str(), wide.as_str(), "42424242"] {
+                assert!(!line.contains(leak), "line {n}: {line}");
+            }
+            assert!(line.contains("vault:card:visa:number"), "line {n}: {line}");
+        }
+        let last = text.lines().last().unwrap();
+        assert!(last.contains("qty=3") && last.contains("n=12"), "a request without the card keeps its numbers: {last}");
+    }
+
+    /// A card number a page regrouped and sent before the log knew it as a secret leaves the local walk log once it is
+    /// named: the rewrite finds the line by the number's forms (every grouping of it) and names it, however it is
+    /// grouped. Nothing of the digits stays in the file.
+    #[test]
+    fn the_local_walk_log_never_keeps_a_regrouped_card_number() {
+        let pan = "378282246310005";
+        let forms_of: Vec<String> = super::forms(pan, "vault:card:amex:number").into_iter().map(|(f, _)| f).collect();
+        for grouped in ["3782 822463 10005", "3782-822463-10005", "3782.8224.6310.005", "3782+822463+10005"] {
+            assert!(forms_of.iter().any(|f| f == grouped), "{grouped}: {forms_of:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = CaptureLog::open_in(dir.path(), "s").unwrap();
+        for body in ["pan=3782 822463 10005", "pan=3782-8224-6310-005", "{\"pan\":\"3782.822463.10005\"}", "pan=3782%20822463%2010005"] {
+            log.write(serde_json::json!({ "type": "request", "body": body }));
+        }
+        log.keep_secret(pan, Some("vault:card:amex:number"));
+        log.forget(pan);
+        drop(log);
+        let text = std::fs::read_to_string(dir.path().join("s.jsonl")).unwrap();
+        let digits: String = text.chars().filter_map(super::digit_of).collect();
+        assert!(!digits.contains(pan), "{text}");
+        for leak in ["822463", "8224", "10005"] {
+            assert!(!text.contains(leak), "{leak}: {text}");
+        }
+        let named = text.lines().filter(|l| l.contains("vault:card:amex:number") || l.contains("vault%3Acard%3Aamex%3Anumber") || l.contains("secret:")).count();
+        assert_eq!(named, 4, "every line names it: {text}");
+    }
+
     fn sealed(dir: &Path) -> CaptureLog {
         CaptureLog::open_in_sealed(dir, "s", Some(Box::new(Keyed(0x5a)))).unwrap()
     }
@@ -636,12 +1172,20 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         assert!(Keyed(0x11).open(&kept).is_none(), "another key opens nothing");
-        let other = CaptureLog::open_in_sealed(dir.path(), "s", Some(Box::new(Keyed(0x11)))).unwrap();
-        assert!(other.secrets.is_empty(), "a list another key sealed is not read");
-        drop(other);
-        let unsealed = CaptureLog::open_in(dir.path(), "s").unwrap();
-        assert!(unsealed.secrets.is_empty(), "with no sealer the list is memory only");
+        assert!(CaptureLog::open_in_sealed(dir.path(), "s", Some(Box::new(Keyed(0x11)))).is_none(), "a wrong key cannot start a capture without its redaction list");
+        assert!(CaptureLog::open_in(dir.path(), "s").is_none(), "a capture with prior secrets cannot resume without a sealer");
         assert!(!dir.path().join("s.secrets.sealing").exists());
+    }
+
+    #[test]
+    fn a_capture_refuses_to_resume_when_its_sealed_redaction_list_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut before = sealed(dir.path());
+        before.keep_secret("hunter2-missing", None);
+        before.write(serde_json::json!({ "type": "action", "action": "fill", "value": "secret:1", "secret": true }));
+        drop(before);
+        std::fs::remove_file(dir.path().join("s.secrets")).unwrap();
+        assert!(CaptureLog::open_in_sealed(dir.path(), "s", Some(Box::new(Keyed(0x5a)))).is_none());
     }
 
     /// The session ending wipes the kept list, and a later open of its log starts with none.

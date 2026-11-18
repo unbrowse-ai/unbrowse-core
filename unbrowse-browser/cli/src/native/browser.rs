@@ -1545,7 +1545,9 @@ impl BrowserManager {
 
         match self.browser_process.take() {
             None => {}
-            Some(BrowserProcess::Chrome(process)) if others_remain => process.preserve_until_closed(),
+            // The launcher holds the browser's debugger pipe: it stays to serve the others, and closes the browser when
+            // the last has gone (the daemon waits for that before it exits).
+            Some(BrowserProcess::Chrome(process)) if others_remain => process.serve_while_others_remain(),
             Some(BrowserProcess::Reattached(_)) if others_remain || !answered => {}
             Some(mut process) => {
                 let timeout = std::time::Duration::from_secs(5);
@@ -1599,6 +1601,12 @@ impl BrowserManager {
         &self.ws_url
     }
 
+    /// Whether the browser's debugger is an HTTP server (one this daemon attached to). A browser it launched keeps its
+    /// debugger on a pipe, served only over a WebSocket at a secret path.
+    pub fn debugger_serves_http(&self) -> bool {
+        self.browser_process.is_none()
+    }
+
     /// Returns the Chrome debug server address as "host:port".
     pub fn chrome_host_port(&self) -> &str {
         let stripped = self
@@ -1626,6 +1634,30 @@ impl BrowserManager {
             .iter()
             .find(|page| page.target_id == target_id)
             .map(|page| page.session_id.as_str())
+    }
+
+    /// A manager over an already connected client, for tests that serve CDP from a mock socket. It counts as attached
+    /// (`is_cdp_connection`), since no process of its own was launched.
+    #[cfg(test)]
+    pub(crate) fn for_test(client: CdpClient, ws_url: String) -> Self {
+        Self {
+            client: Arc::new(client),
+            browser_process: None,
+            ws_url,
+            pages: Vec::new(),
+            active_page_index: 0,
+            default_timeout_ms: 25_000,
+            download_path: None,
+            ignore_https_errors: false,
+            visited_origins: HashSet::new(),
+            next_tab_id: 1,
+            direct_page: false,
+            pin_tab: false,
+            bound_target_id: None,
+            bound_target_gone: None,
+            session_user_agent: None,
+            headless: true,
+        }
     }
 
     /// Returns true if this manager was connected via CDP (as opposed to local launch).
@@ -3860,6 +3892,152 @@ mod tests {
         }
     }
 
+    /// A fake Chrome as a launch sees it: it writes its pid to `pid_file` and answers its debugger's pipe (fd 3 in, fd 4
+    /// out) by running [`fake_chrome_pipe_helper`], which gives each browser session on the pipe a connection of its own
+    /// to the fake server at `port`, as each client had one when Chrome listened on a port.
+    #[cfg(unix)]
+    fn fake_chrome_on_a_pipe(pid_file: &std::path::Path, port: u16) -> String {
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nFAKE_CHROME_WS='ws://127.0.0.1:{port}/devtools/browser/test' exec '{}' --exact native::browser::tests::fake_chrome_pipe_helper --ignored --test-threads=1 -q\n",
+            pid_file.display(),
+            std::env::current_exe().unwrap().display()
+        )
+    }
+
+    /// Not a test: the body of [`fake_chrome_on_a_pipe`], run by this binary in the fake's process. It does nothing
+    /// unless that process runs it.
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn fake_chrome_pipe_helper() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::io::{Read, Write};
+        use std::os::fd::FromRawFd;
+        use tokio_tungstenite::tungstenite::Message;
+        let Ok(url) = std::env::var("FAKE_CHROME_WS") else { return };
+        // SAFETY: the launch put the debugger's pipe at fds 3 and 4 of this process.
+        let (mut from_launcher, to_launcher) =
+            unsafe { (std::fs::File::from_raw_fd(3), std::fs::File::from_raw_fd(4)) };
+        let to_launcher = Arc::new(std::sync::Mutex::new(to_launcher));
+        let say = move |message: Value| {
+            let mut bytes = message.to_string().into_bytes();
+            bytes.push(0);
+            let mut out = to_launcher.lock().unwrap();
+            if out.write_all(&bytes).is_err() {
+                std::process::exit(0);
+            }
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let (commands_tx, mut commands_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        std::thread::spawn(move || {
+            let (mut buffer, mut chunk) = (Vec::new(), [0u8; 65536]);
+            while let Ok(n) = from_launcher.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..n]);
+                while let Some(end) = buffer.iter().position(|b| *b == 0) {
+                    if let Ok(message) = serde_json::from_slice(&buffer[..end]) {
+                        let _ = commands_tx.send(message);
+                    }
+                    buffer.drain(..=end);
+                }
+            }
+            // The launcher has gone: so does the browser.
+            std::process::exit(0);
+        });
+        runtime.block_on(async move {
+            // Each browser session: the sender of its connection, and the tasks that hold its two halves.
+            #[allow(clippy::type_complexity)]
+            let mut sessions: HashMap<
+                String,
+                (tokio::sync::mpsc::UnboundedSender<String>, [tokio::task::JoinHandle<()>; 2]),
+            > = HashMap::new();
+            // Page sessions, by the browser session they were opened in.
+            let pages: Arc<std::sync::Mutex<HashMap<String, String>>> = Arc::default();
+            // The session each command came in, by its id (the relay's ids are unique on the pipe).
+            let asked_in: Arc<std::sync::Mutex<HashMap<u64, String>>> = Arc::default();
+            let mut opened = 0;
+            while let Some(mut command) = commands_rx.recv().await {
+                let id = command["id"].clone();
+                let session = command.get("sessionId").and_then(Value::as_str).map(str::to_string);
+                let method = command["method"].as_str().unwrap_or("").to_string();
+                let Some(session) = session else {
+                    match method.as_str() {
+                        "Target.attachToBrowserTarget" => {
+                            opened += 1;
+                            let browser = format!("browser-{opened}");
+                            let Ok((ws, _)) = tokio_tungstenite::connect_async(url.as_str()).await else {
+                                say(json!({"id": id, "error": {"code": -32000, "message": "no browser"}}));
+                                continue;
+                            };
+                            let (mut sink, mut source) = ws.split();
+                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                            let writing = tokio::spawn(async move {
+                                while let Some(text) = rx.recv().await {
+                                    if sink.send(Message::Text(text)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = sink.close().await;
+                            });
+                            let (say_back, pages, asked_in, browser_session) =
+                                (say.clone(), pages.clone(), asked_in.clone(), browser.clone());
+                            let reading = tokio::spawn(async move {
+                                while let Some(Ok(Message::Text(text))) = source.next().await {
+                                    let Ok(mut answer) = serde_json::from_str::<Value>(&text) else { continue };
+                                    if let Some(page) = answer.pointer("/result/sessionId").and_then(Value::as_str) {
+                                        pages.lock().unwrap().insert(page.to_string(), browser_session.clone());
+                                    }
+                                    if answer.get("sessionId").is_none() {
+                                        let asked = answer["id"].as_u64().and_then(|id| asked_in.lock().unwrap().remove(&id));
+                                        answer["sessionId"] = json!(asked.unwrap_or_else(|| browser_session.clone()));
+                                    }
+                                    say_back(answer);
+                                }
+                            });
+                            sessions.insert(browser.clone(), (tx, [writing, reading]));
+                            say(json!({"id": id, "result": {"sessionId": browser}}));
+                        }
+                        "Target.detachFromTarget" => {
+                            // As Chrome drops a client's connection: the writer, its sender gone, closes it and ends,
+                            // the reader is stopped, and with both halves gone the socket closes.
+                            if let Some((sender, [_, reading])) = command
+                                .pointer("/params/sessionId")
+                                .and_then(Value::as_str)
+                                .and_then(|gone| sessions.remove(gone))
+                            {
+                                drop(sender);
+                                reading.abort();
+                            }
+                            say(json!({"id": id, "result": {}}));
+                        }
+                        "Browser.close" => std::process::exit(0),
+                        _ => say(json!({"id": id, "result": {}})),
+                    }
+                    continue;
+                };
+                // A browser session's own command goes to its connection without the session; a page session's goes
+                // to the connection that opened it, as it is.
+                if let Some(n) = id.as_u64() {
+                    asked_in.lock().unwrap().insert(n, session.clone());
+                }
+                let browser = if sessions.contains_key(&session) {
+                    command.as_object_mut().unwrap().remove("sessionId");
+                    session.clone()
+                } else {
+                    pages.lock().unwrap().get(&session).cloned().unwrap_or_default()
+                };
+                match sessions.get(&browser) {
+                    Some((connection, _)) => {
+                        let _ = connection.send(command.to_string());
+                    }
+                    None => say(json!({"id": id, "sessionId": session, "error": {"code": -32001, "message": "Session with given id not found."}})),
+                }
+            }
+        });
+    }
+
     /// A browser any number of daemons can be connected to at once. It says it is the process named in `pid_file`,
     /// writes down every command, and goes when told to close unless `ignores_close`.
     #[cfg(unix)]
@@ -4052,10 +4230,7 @@ mod tests {
         let pid_file = fixture.path().join("pid");
         let (port, _) = shared_browser(pid_file.clone(), false).await;
         let executable = fixture.path().join("chrome");
-        std::fs::write(&executable, format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nprintf 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/test\\n' >&2\nexec sleep 60\n",
-            pid_file.display()
-        )).unwrap();
+        std::fs::write(&executable, fake_chrome_on_a_pipe(&pid_file, port)).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let options = LaunchOptions {
             headless: false,
@@ -4089,10 +4264,7 @@ mod tests {
         let (port, commands) = shared_browser(pid_file.clone(), false).await;
         let fixture = tempfile::tempdir().unwrap();
         let executable = fixture.path().join("chrome");
-        std::fs::write(&executable, format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nprintf 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/test\\n' >&2\nexec sleep 60\n",
-            pid_file.display()
-        )).unwrap();
+        std::fs::write(&executable, fake_chrome_on_a_pipe(&pid_file, port)).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let options = LaunchOptions {
             headless: true,
@@ -4135,11 +4307,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("chrome");
         let port = url::Url::parse(url).unwrap().port().unwrap();
-        // Says where it listens the way Chrome does: this fake's server has a port of its own, not the one it was given.
-        std::fs::write(&executable, format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}/pid'\nprintf 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/test\\n' >&2\nexec sleep 60\n",
-            dir.path().display()
-        )).unwrap();
+        // Speaks on its pipe as Chrome does, each browser session a connection to this fake's server.
+        std::fs::write(&executable, fake_chrome_on_a_pipe(&dir.path().join("pid"), port)).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let options = LaunchOptions {
             executable_path: Some(executable.to_string_lossy().into_owned()),
