@@ -54,6 +54,19 @@ fn a_setting(v: &str) -> bool {
     v.chars().count() < ANYWHERE && v.split(['-', '_']).all(unbrowse_learn::provenance::a_plain_word)
 }
 
+/// Whether a value is a dotted name or number a site shows every visitor: two or more labels joined by `.`, each label
+/// plain words (`provenance::a_plain_word`) or numbers of at most four digits, joined by `-` (`pypi.org`,
+/// `registry.npmjs.org`, `1.54.0`, `19.0.0-rc.1`, `2026.11.18`). A host name or a version number is what a site
+/// publishes, and a page sends it back (in an address, or a report of the page), so a walk's capture reads it as a value
+/// handed back; masking it took the site's own name and every version number out of its answers (UNB-212). No such
+/// value signs anyone in: a token has letters and digits mixed in one label, letters in random case (a JWT's parts,
+/// `GA1.1.…`), or a long number (an id, a time), and is still masked.
+fn a_dotted_name(v: &str) -> bool {
+    let part = |p: &str| (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()) || unbrowse_learn::provenance::a_plain_word(p);
+    let labels: Vec<&str> = v.split('.').collect();
+    labels.len() >= 2 && labels.iter().all(|l| !l.is_empty() && l.split('-').all(part))
+}
+
 /// The session values the node holds now, ready to mask an answer with.
 pub(crate) struct Held {
     anywhere: Option<AhoCorasick>,
@@ -66,7 +79,7 @@ impl Held {
     pub(crate) fn of(values: impl IntoIterator<Item = String>) -> Result<Held, String> {
         let (mut anywhere, mut whole): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
         for v in values {
-            if unbrowse_learn::slots::bound_by_key(&v) || v.chars().count() < SHORTEST || a_setting(&v) {
+            if unbrowse_learn::slots::bound_by_key(&v) || v.chars().count() < SHORTEST || a_setting(&v) || a_dotted_name(&v) {
                 continue;
             }
             let long = v.chars().count() >= ANYWHERE;
@@ -285,6 +298,29 @@ mod tests {
 
     /// A long value goes wherever it stands and however it is written; a short one only as a whole word; a flag and
     /// a value under four characters stay, since they sign no one in and stand in every page.
+    /// A site's own host name and its version numbers, which a walk's capture reads as handed back (a page sends them
+    /// in an address or a report of itself), stay in its answers; a token written with dots is still the session's
+    /// (UNB-212: crates.io's `"default_version": "{session}"`, a PyPI route's site said as `{session}`).
+    #[test]
+    fn a_host_name_or_a_version_is_left_in_its_answers() {
+        let public = ["pypi.org", "registry.npmjs.org", "www.npmjs.com", "1.54.0", "19.2.1", "19.0.0-rc.1", "2026.11.18"];
+        let tokens = [
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "GA1.1.1234567890.1795091264",
+            "1234567890.1795091264",
+            "s3cr3t.t0ken.v4lue",
+            "aB9xQ.zZ7kP",
+        ];
+        let held = Held::of(public.iter().chain(&tokens).map(|v| v.to_string())).unwrap();
+        for v in public {
+            let said = format!(r#"{{"site":"{v}","default_version":"{v}"}}"#);
+            assert_eq!(held.text(&said), said, "{v} is the site's, not the session's");
+        }
+        for t in tokens {
+            assert_eq!(held.text(&format!("x {t} y")), "x {session} y", "{t} is still the session's");
+        }
+    }
+
     #[test]
     fn a_session_value_is_said_as_the_session_however_it_is_written() {
         let held = Held::of(["Zq9xSessionToken77".to_string(), "k9ZpQ".to_string(), "true".to_string(), "en".to_string()]).unwrap();
