@@ -136,6 +136,12 @@ pub fn refuse(why: &str) {
     *REFUSED.writing() = Some(why.to_string());
 }
 
+/// Back to a gateway that hasn't refused this node, for a test that had it refuse.
+#[cfg(test)]
+pub fn forget_refusal() {
+    *REFUSED.writing() = None;
+}
+
 /// Why the gateway refused this node, if it has.
 pub fn refused() -> Option<String> {
     REFUSED.reading().clone()
