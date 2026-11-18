@@ -137,7 +137,19 @@ pub fn session(host: &str) -> Result<Kept, String> {
         let tried = sources.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>().join(", ");
         return Err(format!("no browser here has cookies yet (looked in {tried}): open {host} in your browser and sign in, then try again"));
     }
-    let mine = for_host(&host, held, store::now() as f64);
+    let mut mine = for_host(&host, held, store::now() as f64);
+    // The browser gave none, though its store holds the host's: on macOS a browser launched on a copy of the store may
+    // be refused its own key (Chrome 158 can no longer open a copied store, and drops every cookie in it). The node
+    // then opens the store itself, with the browser's key from the keychain (`direct`).
+    #[cfg(target_os = "macos")]
+    if mine.is_empty() {
+        for (name, exe, profile) in &sources {
+            match direct::read(exe, profile, &host) {
+                Ok(cookies) => mine.extend(for_host(&host, cookies, store::now() as f64)),
+                Err(e) => unread.push(format!("{name}, read directly: {e}")),
+            }
+        }
+    }
     if mine.is_empty() {
         let read = had_store.join(", ");
         let mut msg = format!(
@@ -198,6 +210,145 @@ fn reach_again(tried: &mut BTreeMap<String, std::time::Instant>, site: &str, now
     }
     tried.insert(site.to_string(), now);
     true
+}
+
+/// Reading a Chromium-family browser's cookie store on macOS without the browser: the store is SQLite (read with the
+/// system's `sqlite3`, read-only, as the file stands), and each value is sealed `v10`: AES-128-CBC under a key
+/// PBKDF2-derived from the browser's "Safe Storage" keychain password. A store at schema 24 and up puts the SHA-256 of
+/// the cookie's domain before each value. Only the host's rows (and its parents') are opened; no value is printed or
+/// logged. The keychain asks the owner once whether this program may use the browser's key.
+#[cfg(target_os = "macos")]
+mod direct {
+    use super::Cookie;
+    use std::path::Path;
+
+    /// Microseconds from 1601-01-01 (the browser's epoch) to 1970-01-01.
+    const WINDOWS_EPOCH_US: i64 = 11_644_473_600_000_000;
+
+    pub fn read(exe: &str, profile: &Path, host: &str) -> Result<Vec<Cookie>, String> {
+        let stores: Vec<_> = ["Default/Cookies", "Default/Network/Cookies"].iter().map(|rel| profile.join(rel)).filter(|p| p.is_file()).collect();
+        let mut out = Vec::new();
+        let mut key = None;
+        for store in stores {
+            let rows = rows_for(&store, host)?;
+            if rows.is_empty() {
+                continue;
+            }
+            if key.is_none() {
+                let (service, account) = crate::browsers::safe_storage(exe).ok_or("the node doesn't know where this browser keeps its key")?;
+                let secret = keyring::Entry::new(service, account).and_then(|e| e.get_password()).map_err(|e| format!("its key ({service}) didn't read: {e}"))?;
+                key = Some(derive(secret.as_bytes()));
+            }
+            let prefixed = schema(&store)? >= 24;
+            out.extend(rows.into_iter().filter_map(|r| r.cookie(key.as_ref().expect("read above"), prefixed)));
+        }
+        Ok(out)
+    }
+
+    /// The key a v10 value is sealed under: PBKDF2-HMAC-SHA1 of the keychain password, "saltysalt", 1003 rounds.
+    pub fn derive(secret: &[u8]) -> [u8; 16] {
+        let mut key = [0u8; 16];
+        pbkdf2::pbkdf2_hmac::<sha1::Sha1>(secret, b"saltysalt", 1003, &mut key);
+        key
+    }
+
+    /// A v10 value opened: the plaintext, less the domain's SHA-256 a schema-24 store puts first. None for another kind
+    /// of value or one that doesn't open.
+    pub fn open(key: &[u8; 16], sealed: &[u8], prefixed: bool) -> Option<Vec<u8>> {
+        use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+        let body = sealed.strip_prefix(b"v10")?;
+        let mut buf = body.to_vec();
+        let plain = cbc::Decryptor::<aes::Aes128>::new(key.into(), &[b' '; 16].into()).decrypt_padded_mut::<Pkcs7>(&mut buf).ok()?.to_vec();
+        Some(if prefixed && plain.len() >= 32 { plain[32..].to_vec() } else { plain })
+    }
+
+    pub struct Row {
+        pub host_key: String,
+        pub name: String,
+        pub path: String,
+        pub expires_utc: i64,
+        pub secure: bool,
+        pub http_only: bool,
+        pub same_site: i64,
+        pub sealed: Vec<u8>,
+        pub value: String,
+    }
+
+    impl Row {
+        pub fn cookie(self, key: &[u8; 16], prefixed: bool) -> Option<Cookie> {
+            let value = if self.sealed.is_empty() { self.value } else { String::from_utf8(open(key, &self.sealed, prefixed)?).ok()? };
+            Some(Cookie {
+                host_only: !self.host_key.starts_with('.'),
+                domain: self.host_key.trim_start_matches('.').to_string(),
+                name: self.name,
+                value,
+                path: self.path,
+                secure: self.secure,
+                http_only: self.http_only,
+                expires: (self.expires_utc > 0).then(|| (self.expires_utc - WINDOWS_EPOCH_US) as f64 / 1e6),
+                same_site: match self.same_site {
+                    0 => Some("None".into()),
+                    1 => Some("Lax".into()),
+                    2 => Some("Strict".into()),
+                    _ => None,
+                },
+            })
+        }
+    }
+
+    /// The store's rows a browser would send to `host`: set for it, or for a domain above it. `host` is a host name
+    /// (`import::host_arg`: letters, digits, dots and dashes), so it goes into the query as it is.
+    fn rows_for(store: &Path, host: &str) -> Result<Vec<Row>, String> {
+        let labels: Vec<&str> = host.split('.').collect();
+        let mut domains = Vec::new();
+        for i in 0..labels.len().saturating_sub(1) {
+            let d = labels[i..].join(".");
+            domains.push(format!("'{d}'"));
+            domains.push(format!("'.{d}'"));
+        }
+        let sql = format!(
+            "select host_key, name, path, expires_utc, is_secure, is_httponly, samesite, hex(encrypted_value), value from cookies where host_key in ({})",
+            domains.join(",")
+        );
+        let text = query(store, &sql)?;
+        Ok(text.split('\x1e').filter(|l| !l.is_empty()).filter_map(parse).collect())
+    }
+
+    pub fn parse(line: &str) -> Option<Row> {
+        let f: Vec<&str> = line.split('\x1f').collect();
+        if f.len() != 9 {
+            return None;
+        }
+        Some(Row {
+            host_key: f[0].into(),
+            name: f[1].into(),
+            path: f[2].into(),
+            expires_utc: f[3].parse().unwrap_or(0),
+            secure: f[4] == "1",
+            http_only: f[5] == "1",
+            same_site: f[6].parse().unwrap_or(-1),
+            sealed: hex::decode(f[7]).ok()?,
+            value: f[8].into(),
+        })
+    }
+
+    fn schema(store: &Path) -> Result<i64, String> {
+        Ok(query(store, "select value from meta where key = 'version'")?.trim_end_matches('\x1e').trim().parse().unwrap_or(0))
+    }
+
+    /// One read-only query of the store as it stands on disk (`immutable`: the running browser's lock isn't waited on),
+    /// fields split by 0x1f and rows by 0x1e.
+    fn query(store: &Path, sql: &str) -> Result<String, String> {
+        let uri = format!("file:{}?immutable=1", store.display());
+        let out = std::process::Command::new("/usr/bin/sqlite3")
+            .args(["-readonly", "-separator", "\x1f", "-newline", "\x1e", &uri, sql])
+            .output()
+            .map_err(|e| format!("sqlite3 didn't run: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("the store didn't read: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        String::from_utf8(out.stdout).map_err(|_| "the store's rows aren't text".to_string())
+    }
 }
 
 /// Takes away the copies of a cookie store an import that was killed left behind: each is named for the process that made
@@ -643,6 +794,39 @@ mod tests {
         let options = reading("/Applications/Browser.app/Contents/MacOS/Browser", Path::new("/tmp/work"), Vec::new());
         assert!(options.use_real_keychain && options.headless);
         assert_eq!(options.profile.as_deref(), Some("/tmp/work/profile"));
+    }
+
+    /// Chrome 158 launched on a copy of the owner's cookie store is refused its key and drops every cookie, so the node
+    /// opens the store itself: a v10 value, sealed as Chromium seals it, opens to the value, less the domain's SHA-256 a
+    /// schema-24 store puts first; a row reads as the cookie a browser would send; a value under another key opens to
+    /// nothing, never to a wrong value.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_browsers_sealed_cookie_opens_with_its_key() {
+        use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+        use sha2::Digest;
+        let key = direct::derive(b"the browser's safe storage password");
+        let seal = |key: &[u8; 16], plain: &[u8]| {
+            let mut out = b"v10".to_vec();
+            let mut buf = plain.to_vec();
+            buf.resize(plain.len() + 16, 0);
+            let sealed = cbc::Encryptor::<aes::Aes128>::new(key.into(), &[b' '; 16].into()).encrypt_padded_mut::<Pkcs7>(&mut buf, plain.len()).unwrap();
+            out.extend_from_slice(sealed);
+            out
+        };
+        let mut prefixed = sha2::Sha256::digest(b".www.loom.example").to_vec();
+        prefixed.extend(b"s%3Asession-value");
+        assert_eq!(direct::open(&key, &seal(&key, &prefixed), true).as_deref(), Some(&b"s%3Asession-value"[..]));
+        assert_eq!(direct::open(&key, &seal(&key, b"plain"), false).as_deref(), Some(&b"plain"[..]), "an older store has no prefix");
+        let other = direct::derive(b"another browser's password");
+        assert!(direct::open(&other, &seal(&key, b"plain"), false).is_none_or(|p| p != b"plain"), "another key never opens it to the value");
+        assert_eq!(direct::open(&key, b"v20abc", false), None, "another kind of seal isn't guessed at");
+        let line = format!(".www.loom.example\x1fconnect.sid\x1f/\x1f{}\x1f1\x1f1\x1f1\x1f{}\x1f", 13_441_000_000_000_000i64 + 11_644_473_600_000_000, hex::encode_upper(seal(&key, &prefixed)));
+        let c = direct::parse(&line).unwrap().cookie(&key, true).unwrap();
+        assert_eq!((c.name.as_str(), c.value.as_str(), c.domain.as_str(), c.host_only), ("connect.sid", "s%3Asession-value", "www.loom.example", false));
+        assert!(c.secure && c.http_only && c.same_site.as_deref() == Some("Lax"));
+        assert_eq!(c.expires, Some(13_441_000_000.0));
+        assert!(c.sent_to("www.loom.example"));
     }
 
     /// A site the node found itself signed out of is reached for in the owner's browser once, not on every page of it:
