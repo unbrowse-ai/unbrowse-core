@@ -184,10 +184,9 @@ mod tests {
         unbrowse_core::load_or_create(&keys).unwrap();
         hold(&keys, "pass-test-net").unwrap();
         let held = url_held("pass-test-net");
-        match base() {
-            Some(b) => assert!(held.as_deref().is_some_and(|u| u.starts_with(&format!("{b}/pass-test-net/0x"))), "{held:?}"),
-            None => assert_eq!(held, None, "the gateway is off"),
-        }
+        let prefix = base().map(|b| format!("{b}/pass-test-net/0x"));
+        assert_eq!(held.is_some(), prefix.is_some(), "an address exactly when the gateway is on: {held:?}");
+        assert!(held.iter().zip(prefix.iter()).all(|(u, p)| u.starts_with(p.as_str())), "{held:?}");
         let used = url_for("pass-test-net");
         assert!(used == held || refused().is_some(), "{used:?}");
         assert_eq!(url_held("another-net"), None);
