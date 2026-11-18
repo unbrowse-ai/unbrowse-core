@@ -907,6 +907,100 @@ mod tests {
         release(&["long-poll.invalid"]);
     }
 
+    /// A SOCKS5 upstream that asks for a user and password, takes `user:pass` only, and answers each connect in turn
+    /// with the status and address form in `replies`. It keeps the methods offered and each address asked.
+    fn fake_upstream_with_login(user: &'static str, pass: &'static str, replies: Vec<(u8, u8)>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep = seen.clone();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let mut head = [0u8; 2];
+            s.read_exact(&mut head).unwrap();
+            let mut methods = vec![0u8; head[1] as usize];
+            s.read_exact(&mut methods).unwrap();
+            keep.lock().unwrap().push(format!("methods {methods:?}"));
+            s.write_all(&[5, 2]).unwrap();
+            let mut n = [0u8; 2];
+            s.read_exact(&mut n).unwrap();
+            let mut u = vec![0u8; n[1] as usize];
+            s.read_exact(&mut u).unwrap();
+            let mut pl = [0u8; 1];
+            s.read_exact(&mut pl).unwrap();
+            let mut pw = vec![0u8; pl[0] as usize];
+            s.read_exact(&mut pw).unwrap();
+            if u != user.as_bytes() || pw != pass.as_bytes() {
+                let _ = s.write_all(&[1, 1]);
+                return;
+            }
+            s.write_all(&[1, 0]).unwrap();
+            for (status, form) in replies {
+                let mut req = [0u8; 4];
+                if s.read_exact(&mut req).is_err() {
+                    return;
+                }
+                let asked = if req[3] == 4 {
+                    let mut a = [0u8; 16];
+                    s.read_exact(&mut a).unwrap();
+                    std::net::IpAddr::from(a).to_string()
+                } else {
+                    let mut a = [0u8; 4];
+                    s.read_exact(&mut a).unwrap();
+                    std::net::IpAddr::from(a).to_string()
+                };
+                let mut p = [0u8; 2];
+                s.read_exact(&mut p).unwrap();
+                keep.lock().unwrap().push(format!("{asked} {}", u16::from_be_bytes(p)));
+                let mut reply = vec![5u8, status, 0, form];
+                match form {
+                    1 => reply.extend_from_slice(&[10, 0, 0, 1]),
+                    4 => reply.extend_from_slice(&[0u8; 16]),
+                    3 => {
+                        reply.push(12);
+                        reply.extend_from_slice(b"exit.example");
+                    }
+                    _ => {}
+                }
+                reply.extend_from_slice(&[0, 80]);
+                s.write_all(&reply).unwrap();
+            }
+            let mut rest = [0u8; 1];
+            let _ = s.read(&mut rest);
+        });
+        (port, seen)
+    }
+
+    fn chained(upstream: &str, addrs: &[SocketAddr]) -> bool {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(chain(upstream, addrs)).is_some()
+    }
+
+    /// A pinned site's upstream that asks for a login gets the user and password its URL names. Each address this
+    /// proxy checked is asked in turn, IPv6 in its own form, until the upstream opens one, whatever address form its
+    /// answer is written in.
+    #[test]
+    fn an_upstream_that_asks_for_a_login_gets_the_urls_and_each_checked_address_in_turn() {
+        let v6: SocketAddr = "[2001:db8::7]:443".parse().unwrap();
+        let v4: SocketAddr = "192.0.2.10:443".parse().unwrap();
+        let (port, seen) = fake_upstream_with_login("exit-user", "s3cret", vec![(5, 4), (0, 3)]);
+        assert!(chained(&format!("socks5://exit-user:s3cret@127.0.0.1:{port}"), &[v6, v4]), "the second address is open");
+        assert_eq!(*seen.lock().unwrap(), ["methods [0, 2]", "2001:db8::7 443", "192.0.2.10 443"]);
+    }
+
+    /// A login the upstream refuses, an answer in no address form, or an upstream that speaks no SOCKS5 opens nothing.
+    #[test]
+    fn a_refused_login_an_unreadable_answer_or_another_scheme_opens_nothing() {
+        let v4: SocketAddr = "192.0.2.10:443".parse().unwrap();
+        let (port, _) = fake_upstream_with_login("exit-user", "s3cret", vec![(0, 1)]);
+        assert!(!chained(&format!("socks5://exit-user:wrong@127.0.0.1:{port}"), &[v4]));
+        let (port, seen) = fake_upstream_with_login("exit-user", "s3cret", vec![(0, 9)]);
+        assert!(!chained(&format!("socks5h://exit-user:s3cret@127.0.0.1:{port}"), &[v4]), "an answer in no address form");
+        assert_eq!(seen.lock().unwrap().len(), 2, "the address was asked");
+        let (port, seen) = fake_upstream_with_login("exit-user", "s3cret", vec![]);
+        assert!(!chained(&format!("http://exit-user:s3cret@127.0.0.1:{port}"), &[v4]), "only socks5 carries a pinned site");
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent to it");
+    }
+
     #[test]
     fn a_pinned_site_leaves_through_its_upstream() {
         let _setting = setting();

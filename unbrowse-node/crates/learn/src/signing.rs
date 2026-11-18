@@ -1596,4 +1596,349 @@ mod tests {
             println!("{what}: {} scripts -> {:?}", bundle.len(), got.as_deref().map(|v| &v[..v.len().min(40)]));
         }
     }
+
+    // ---- tests added for coverage of discovery, search, compute, fresh templates and compaction ----
+
+    fn api_call(method: &str, url: &str, sig: Option<&str>, body: Option<&str>) -> Exchange {
+        Exchange {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            request_headers: sig.map(|s| vec![("x-sig".to_string(), s.to_string())]).unwrap_or_default(),
+            request_body: body.map(String::from),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        }
+    }
+
+    fn sig_probe(value: &str, input: &str) -> Probe {
+        Probe { header: "x-sig".into(), value: value.into(), url: "/api/search".into(), input: input.into(), pre: String::new(), stack: Vec::new() }
+    }
+
+    fn plain_graph(step: Step) -> Graph {
+        Graph { steps: vec![step], provisional: false, page_origin: None, ..Graph::default() }
+    }
+
+    /// The walk's own probe shows the string the page hashed: the field becomes a recipe (no page code, no browser),
+    /// and the recipe makes the same value again for the same call.
+    #[test]
+    fn a_value_the_walk_saw_hashed_becomes_a_recipe_and_not_a_page_producer() {
+        let input = "/api/search;POST";
+        let value = Algo::Md5.hash(input);
+        let trace = Trace { exchanges: vec![script(r#"headers["x-sig"]=1"#), api_call("POST", "https://shop.example/api/search", Some(&value), Some("{}"))], inputs: vec![] };
+        let mut step = step_with(Class::Computed, "x-sig");
+        step.needs_browser = false;
+        let mut graph = plain_graph(step);
+        assert_eq!(discover(&mut graph, &trace, &[sig_probe(&value, input)], &crate::generated::Environment::default(), &[]), 1);
+        let step = &graph.steps[0];
+        let Class::Recipe { recipe } = &step.fields[0].class else { panic!("a recipe, got {:?}", step.fields[0].class) };
+        assert_eq!((recipe.algo, recipe.separator.as_str()), (Algo::Md5, ";"));
+        assert_eq!(recipe.parts, vec![Part::Path, Part::Method]);
+        assert!(step.page_producers.is_empty() && !step.is_page_signed(), "a recipe needs no page");
+        assert!(graph.scripts.is_empty(), "a recipe carries no script");
+        let again = crate::replay::Request { method: "POST".into(), url: "https://shop.example/api/search".parse().unwrap(), exchange: 0, headers: vec![], body: None };
+        assert_eq!(compute(recipe, &again, None, &[]), Some(value));
+    }
+
+    /// A probe that shows a string no known hash makes is no recipe, and the page's own code is still looked for:
+    /// when the lifted code never answers, the step keeps the page as its producer, and the script rides on the route.
+    #[test]
+    fn a_probe_no_recipe_fits_and_code_that_never_answers_leave_the_page_as_the_producer() {
+        let site = r#"var send=function(t,e){if(t.body==="never"){t.headers["x-sig"]="a"}}"#;
+        let trace = Trace {
+            exchanges: vec![script(site), api_call("POST", "https://shop.example/api/search", Some("v-one-1"), Some("{\"d\":1}")), api_call("POST", "https://shop.example/api/search", Some("v-two-2"), Some("{\"d\":2}"))],
+            inputs: vec![],
+        };
+        let probes = [sig_probe("v-one-1", "not what was hashed"), sig_probe("v-two-2", "nor this")];
+        let mut graph = plain_graph(step_with(Class::Computed, "x-sig"));
+        assert_eq!(discover(&mut graph, &trace, &probes, &crate::generated::Environment::default(), &[]), 1);
+        let step = &graph.steps[0];
+        assert!(step.is_page_signed() && step.needs_browser);
+        assert_eq!(step.page_producers.len(), 1);
+        assert_eq!(step.page_producers[0].producer.script, "https://cdn.example/app.js");
+        assert_eq!(step.page_producers[0].producer.at, site.find("x-sig").unwrap());
+        assert!(step.fields.is_empty());
+        assert_eq!(graph.scripts.len(), 1);
+    }
+
+    /// A route learned before the step-level marker carries a `Script` field: it is the same evidence, and is folded
+    /// into the step's page producers and taken out of the fields the route sends.
+    #[test]
+    fn a_script_field_from_an_older_route_is_folded_into_the_steps_page_producers() {
+        let old = Producer { script: "https://cdn.example/app.js".into(), at: 3, frame: false };
+        let trace = Trace { exchanges: vec![script("var a=1")], inputs: vec![] };
+        let mut graph = plain_graph(step_with(Class::Script { producer: old.clone() }, "x-old"));
+        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]), 0, "nothing new is found");
+        let step = &graph.steps[0];
+        assert!(step.is_page_signed() && step.needs_browser);
+        assert_eq!(step.page_producers.len(), 1);
+        assert!(step.page_producers[0].loc == Loc::Header("x-old".into()));
+        assert_eq!(step.page_producers[0].producer, old);
+        assert!(step.fields.is_empty(), "the page makes it, the route does not send it");
+    }
+
+    /// The page's lifted code makes a value the walk saw twice: the program is shipped as reproducing it, carries its
+    /// own code (no script rides on the route), names what made it, and answers a call it never saw.
+    #[test]
+    fn a_value_the_pages_lifted_code_reproduces_ships_as_a_program() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the lifted program is skipped");
+            return;
+        }
+        let site = r#"var send=function(t,e){t.headers["x-sig"]="sig-"+t.body.length+":"+t.body}"#;
+        let (b1, b2) = ("{\"q\":\"kettle\"}", "{\"q\":\"teapot-large\"}");
+        let (v1, v2) = (format!("sig-{}:{b1}", b1.len()), format!("sig-{}:{b2}", b2.len()));
+        let trace = Trace {
+            exchanges: vec![script(site), api_call("POST", "https://shop.example/api/search", Some(&v1), Some(b1)), api_call("POST", "https://shop.example/api/search", Some(&v2), Some(b2))],
+            inputs: vec![],
+        };
+        let probes = [sig_probe(&v1, "n/a"), sig_probe(&v2, "n/a")];
+        let mut graph = plain_graph(step_with(Class::Computed, "x-sig"));
+        graph.steps[0].needs_browser = false;
+        assert_eq!(discover(&mut graph, &trace, &probes, &crate::generated::Environment::default(), &[]), 1);
+        let step = &graph.steps[0];
+        let Class::Generated { program, evidence } = &step.fields[0].class else { panic!("a program, got {:?}", step.fields[0].class) };
+        assert!(evidence.exact, "both sightings were reproduced");
+        assert_eq!((evidence.header.as_str(), evidence.sightings), ("x-sig", 2));
+        assert_eq!(evidence.proposed_by, "the page's own code (slice)");
+        assert_eq!(evidence.producer.as_ref().map(|p| p.script.as_str()), Some("https://cdn.example/app.js"));
+        assert!(evidence.scripts.is_empty(), "a program that answers alone needs no script: {:?}", evidence.scripts);
+        assert!(graph.scripts.is_empty());
+        assert!(!step.is_page_signed());
+        let ctx = serde_json::json!({ "body": "{\"q\":\"ladle\"}", "url": "https://shop.example/api/search" });
+        assert_eq!(crate::sandbox::run_program(program, &ctx, &serde_json::Value::Null, &Default::default()).unwrap(), "sig-13:{\"q\":\"ladle\"}");
+    }
+
+    /// Lifted code that runs but makes other values than the walk saw is still kept, marked as not reproducing: a
+    /// call decides, not the walk.
+    #[test]
+    fn lifted_code_that_runs_but_differs_from_the_walk_is_kept_as_not_exact() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the lifted program is skipped");
+            return;
+        }
+        let site = r#"var send=function(t,e){t.headers["x-sig"]="sig-"+t.body.length}"#;
+        let trace = Trace {
+            exchanges: vec![script(site), api_call("POST", "https://shop.example/api/search", Some("other-first-1"), Some("{\"d\":1}")), api_call("POST", "https://shop.example/api/search", Some("other-second-2"), Some("{\"d\":22}"))],
+            inputs: vec![],
+        };
+        let probes = [sig_probe("other-first-1", "n/a"), sig_probe("other-second-2", "n/a")];
+        let mut graph = plain_graph(step_with(Class::Computed, "x-sig"));
+        assert_eq!(discover(&mut graph, &trace, &probes, &crate::generated::Environment::default(), &[]), 1);
+        let Class::Generated { evidence, .. } = &graph.steps[0].fields[0].class else { panic!("a program, got {:?}", graph.steps[0].fields[0].class) };
+        assert!(!evidence.exact, "the walk's values were not reproduced");
+        assert_eq!(evidence.sightings, 2);
+    }
+
+    /// A lifted program that calls a global the page's other script defines under a name built at run time is not
+    /// self-contained: the route keeps the producer's script so the bridge runs it before the program.
+    #[test]
+    fn a_program_that_needs_a_global_the_page_defines_keeps_its_producers_script() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the lifted program is skipped");
+            return;
+        }
+        let site = r#"var send=function(t,e){t.headers["x-sig"]="g-"+window.__mk(t.body)}"#;
+        let maker = r#"window["__"+"mk"]=function(s){return "E"+s.length+s}"#;
+        let (b1, b2) = ("{\"q\":\"kettle\"}", "{\"q\":\"teapot-large\"}");
+        let (v1, v2) = (format!("g-E{}{b1}", b1.len()), format!("g-E{}{b2}", b2.len()));
+        let trace = Trace {
+            exchanges: vec![script(site), served("https://cdn.example/maker.js", maker), api_call("POST", "https://shop.example/api/search", Some(&v1), Some(b1)), api_call("POST", "https://shop.example/api/search", Some(&v2), Some(b2))],
+            inputs: vec![],
+        };
+        let env = crate::generated::Environment {
+            page_url: Some("https://shop.example/search".into()),
+            html: Some("<html><head></head><body></body></html>".into()),
+            scripts: vec![("https://cdn.example/app.js".into(), site.into()), ("https://cdn.example/maker.js".into(), maker.into())],
+            ..Default::default()
+        };
+        let probes = [sig_probe(&v1, "n/a"), sig_probe(&v2, "n/a")];
+        let mut graph = plain_graph(step_with(Class::Computed, "x-sig"));
+        assert_eq!(discover(&mut graph, &trace, &probes, &env, &[]), 1);
+        let Class::Generated { evidence, .. } = &graph.steps[0].fields[0].class else { panic!("a program, got {:?}", graph.steps[0].fields[0].class) };
+        assert_eq!(evidence.scripts, vec!["https://cdn.example/app.js".to_string()], "the producer's script is what the program leans on");
+        assert!(graph.scripts.iter().any(|s| s.url == "https://cdn.example/app.js"), "and it rides on the route");
+        assert!(graph.steps[0].is_page_signed(), "a route that runs a page script is page-signed");
+    }
+
+    /// A value in the call's own address that the page hashed from what the call carries is found by search when the
+    /// walks hold the call more than once, and the recipe makes the value for a call never seen.
+    #[test]
+    fn a_query_signature_is_searched_for_over_every_sighting_of_the_call() {
+        let made = |t: &str, q: &str| Algo::Md5.hash(&format!("{t}&{q}"));
+        let url = |t: &str, q: &str| format!("https://api.shop.example/h5/find?t={t}&q={q}&sign={}", made(t, q));
+        let seen = [("1794402610160", "lamps"), ("1794402629232", "kettles"), ("1794402655001", "sofas")];
+        let trace = Trace { exchanges: std::iter::once(script("var a=1")).chain(seen.iter().map(|(t, q)| served(&url(t, q), "{}"))).collect(), inputs: vec![] };
+        let address = "https://api.shop.example/h5/find?t={t}&q={q}&sign={sign}";
+        let recipe = searched("GET", address, "sign", &trace, &[]).expect("a recipe for the signature");
+        let new = crate::replay::Request { method: "GET".into(), url: url("1794402699999", "ladles").parse().unwrap(), exchange: 0, headers: vec![], body: None };
+        assert_eq!(compute_with(&recipe, &new, None, &[], 0, |_| String::new()), Some(made("1794402699999", "ladles")));
+
+        // The same through discover: the query field becomes the recipe, found counts it, no page is needed.
+        let mut step = step_with(Class::Computed, "unused");
+        step.method = "GET".into();
+        step.url = address.into();
+        step.needs_browser = false;
+        step.fields = vec![Field { loc: Loc::Query("sign".into()), class: Class::Computed }];
+        let mut graph = plain_graph(step);
+        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]), 1);
+        assert!(matches!(&graph.steps[0].fields[0].class, Class::Recipe { recipe: r } if r.algo == Algo::Md5), "{:?}", graph.steps[0].fields[0].class);
+        assert!(!graph.steps[0].is_page_signed());
+    }
+
+    /// A call seen once, or whose value never changes, gives a search nothing to prove a recipe by; and a value no
+    /// hash of the call's parts makes is not made up. An earlier walk's sighting counts as another.
+    #[test]
+    fn a_query_value_seen_once_or_made_by_nothing_the_call_carries_has_no_recipe() {
+        let made = |t: &str| Algo::Md5.hash(&format!("{t}&k"));
+        let url = |t: &str, sign: &str| format!("https://api.shop.example/h5/find?t={t}&sign={sign}");
+        let address = "https://api.shop.example/h5/find";
+        let one = Trace { exchanges: vec![served(&url("111", &made("111")), "{}")], inputs: vec![] };
+        assert!(searched("GET", address, "sign", &one, &[]).is_none(), "one sighting proves nothing");
+        let same = Trace { exchanges: vec![served(&url("111", "abc"), "{}"), served(&url("222", "abc"), "{}")], inputs: vec![] };
+        assert!(searched("GET", address, "sign", &same, &[]).is_none(), "a value that never changes is no signature");
+        let random = Trace { exchanges: vec![served(&url("111", "0123456789abcdef0123456789abcdef"), "{}"), served(&url("222", "fedcba9876543210fedcba9876543210"), "{}")], inputs: vec![] };
+        assert!(searched("GET", address, "sign", &random, &[]).is_none(), "nothing the call carries makes it");
+        // A POST of the same path is another call.
+        let both = |t: &str, q: &str| format!("https://api.shop.example/h5/find?t={t}&q={q}&sign={}", Algo::Md5.hash(&format!("{t}&{q}")));
+        let mut other = served(&both("222", "teapots"), "{}");
+        other.method = "POST".into();
+        let held = Trace { exchanges: vec![served(&both("111", "lamps"), "{}"), other], inputs: vec![] };
+        assert!(searched("GET", address, "sign", &held, &[]).is_none());
+        // The earlier walk's call is read as a second sighting, and nothing made the values.
+        let a = Trace { exchanges: vec![served(&url("111", "0123456789abcdef0123456789abcdef"), "{}")], inputs: vec![] };
+        let b = Trace { exchanges: vec![served(&url("222", "fedcba9876543210fedcba9876543210"), "{}")], inputs: vec![] };
+        assert!(searched("GET", address, "sign", &a, &[(b, vec![])]).is_none(), "two sightings were looked at, and nothing made them");
+    }
+
+    /// The stack that sent a call is read from this walk's probes first, then an earlier walk's; a probe of another
+    /// call, or one that kept no stack, says nothing. A call nobody saw sent has an empty stack.
+    #[test]
+    fn the_stack_that_sent_a_call_is_read_from_the_walk_then_from_an_earlier_one() {
+        let frame = |f: &str| crate::trace::Frame { script: "https://cdn.example/app.js".into(), line: 0, column: 1, function: f.into() };
+        let call = api_call("POST", "https://shop.example/api/search", None, None);
+        let on = |url: &str, stack: Vec<crate::trace::Frame>| Probe { header: String::new(), value: String::new(), url: url.into(), input: String::new(), pre: String::new(), stack };
+        let now = [on("/api/search", vec![]), on("/api/other", vec![frame("other")]), on("/api/search", vec![frame("send")])];
+        assert_eq!(sent_from(&call, &now, &[]), vec![frame("send")], "the probe of this call that kept a stack");
+        let past = (Trace { exchanges: vec![], inputs: vec![] }, vec![on("https://shop.example/api/search?x=1", vec![frame("earlier")])]);
+        assert_eq!(sent_from(&call, &now[..1], std::slice::from_ref(&past)), vec![frame("earlier")], "an earlier walk's stack stands when this one's has none");
+        assert_eq!(sent_from(&call, &now, std::slice::from_ref(&past)), vec![frame("send")], "this walk first");
+        assert!(sent_from(&call, &now[..2], &[]).is_empty(), "no stack for this call anywhere");
+    }
+
+    /// A clock reading a page hashed is a template, not a frozen value: thirteen digits near the clock are
+    /// milliseconds, ten near it are seconds, and a long other run is random digits. Short numbers stay as written,
+    /// and a value with no such run has no template.
+    #[test]
+    fn a_value_read_off_the_clock_is_made_a_template_and_a_plain_one_is_not() {
+        let now = 1_794_198_119_000u64;
+        assert_eq!(fresh_template("t-1794198118858-x", now).as_deref(), Some("t-{ms}-x"));
+        assert_eq!(fresh_template("1794198118", now).as_deref(), Some("{s}"), "ten digits near the seconds");
+        assert_eq!(fresh_template("v12-123456", now).as_deref(), Some("v12-{d6}"), "a short number stays, a long run is random");
+        assert_eq!(fresh_template("1700000000000", now).as_deref(), Some("{d13}"), "thirteen digits far from the clock are only random");
+        assert_eq!(fresh_template("a1b22c333", now), None, "short numbers are nothing to template");
+        assert_eq!(fresh_template("plain", now), None);
+    }
+
+    /// A template is rendered for a call: `{ms}` and `{s}` are the clock, `{dN}` is N of the page's own random digits,
+    /// and a brace that is no token is left as written.
+    #[test]
+    fn a_fresh_template_is_rendered_from_the_clock_and_random_digits() {
+        let req = crate::replay::Request { method: "get".into(), url: "https://shop.example/api/search?q=a%20b".parse().unwrap(), exchange: 0, headers: vec![], body: None };
+        let recipe = Recipe { algo: Algo::Sha1, separator: "|".into(), parts: vec![Part::Fresh { template: "{s}/{ms}/{d3}/{zz}/{d}".into() }, Part::Method, Part::Path, Part::Body] };
+        let got = compute_with(&recipe, &req, Some("body"), &[], 1_794_198_119_876, |n| "7".repeat(n));
+        assert_eq!(got, Some(Algo::Sha1.hash("1794198119/1794198119876/777/{zz}/{d}|GET|/api/search?q=a%20b|body")));
+    }
+
+    /// A part the call lacks (a cookie it did not send, a query key it has no value for) makes no value at all: a
+    /// call's value is never made from a gap. A cookie is found by name ignoring case as a second chance.
+    #[test]
+    fn a_recipe_with_a_part_the_call_lacks_makes_no_value() {
+        let req = crate::replay::Request { method: "GET".into(), url: "https://shop.example/api/search?q=kettle".parse().unwrap(), exchange: 0, headers: vec![], body: None };
+        let jar = vec![("SID".to_string(), "abc".to_string())];
+        let with = |part: Part| Recipe { algo: Algo::Md5, separator: "&".into(), parts: vec![part, Part::Query { key: "q".into() }] };
+        assert_eq!(compute_with(&with(Part::Cookie { name: "sid".into() }), &req, None, &jar, 0, |_| String::new()), Some(Algo::Md5.hash("abc&kettle")), "the cookie by another case");
+        assert_eq!(compute_with(&with(Part::Cookie { name: "sid".into() }), &req, None, &[], 0, |_| String::new()), None);
+        assert_eq!(compute_with(&with(Part::Query { key: "nope".into() }), &req, None, &jar, 0, |_| String::new()), None);
+        assert_eq!(compute_with(&with(Part::Header { name: "x-ts".into() }), &req, None, &jar, 0, |_| String::new()), None);
+    }
+
+    /// What a call sends is made on the real clock and fresh random digits: a recipe of constants is the same value
+    /// every time, one over `{ms}` is the hash of a reading taken during the call, and one over random digits differs
+    /// from one call to the next. A recipe with a part the call lacks gives nothing.
+    #[test]
+    fn a_call_computes_its_value_on_the_clock_and_with_fresh_random_digits() {
+        let req = crate::replay::Request { method: "POST".into(), url: "https://shop.example/api/search".parse().unwrap(), exchange: 0, headers: vec![], body: None };
+        let fixed = Recipe { algo: Algo::Sha256, separator: ";".into(), parts: vec![Part::Method, Part::Constant { value: "salt".into() }] };
+        assert_eq!(compute(&fixed, &req, None, &[]), Some(Algo::Sha256.hash("POST;salt")));
+
+        let clock = Recipe { algo: Algo::Md5, separator: ";".into(), parts: vec![Part::Fresh { template: "{ms}".into() }] };
+        let before = crate::fresh::now_millis();
+        let got = compute(&clock, &req, None, &[]).expect("a value");
+        let after = crate::fresh::now_millis();
+        assert!((before..=after).any(|ms| Algo::Md5.hash(&ms.to_string()) == got), "the hash of a reading taken between {before} and {after}");
+
+        let random = Recipe { algo: Algo::Md5, separator: ";".into(), parts: vec![Part::Fresh { template: "{d12}".into() }] };
+        let (one, two) = (compute(&random, &req, None, &[]).unwrap(), compute(&random, &req, None, &[]).unwrap());
+        assert_eq!(one.len(), 32);
+        assert_ne!(one, two, "random digits are new every call");
+
+        let lacking = Recipe { algo: Algo::Md5, separator: ";".into(), parts: vec![Part::Cookie { name: "sid".into() }] };
+        assert_eq!(compute(&lacking, &req, None, &[]), None);
+    }
+
+    /// A page's scripts reduced with the sandbox as the judge: scripts the page's call does not need are dropped, the
+    /// one that makes the call stays, and the route's script set is replaced by the reduced one.
+    #[test]
+    fn compaction_drops_the_scripts_the_page_does_not_need_to_make_its_call() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: compaction is skipped");
+            return;
+        }
+        let s = |n: &str, body: &str| Script { url: format!("https://cdn.example/{n}.js"), body: body.into() };
+        let boot = s("boot", "fetch('/api/search', { method: 'POST', headers: { 'x-sig': 's-1' }, body: '{}' });");
+        let all = vec![s("locale", "var locale = { en: 1 };"), boot.clone(), s("tracker", "var tracker = function () { return 1; };")];
+        let total: usize = all.iter().map(|x| x.body.len()).sum();
+        let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], scripts: all, page_html: Some("<html></html>".into()), ..Graph::default() };
+        let target = graph.steps[0].clone();
+        let c = compact(&mut graph, &target).expect("the page makes the call");
+        assert_eq!((c.before, c.after), (3, 1));
+        assert_eq!(c.before_bytes, total);
+        assert_eq!(c.after_bytes, boot.body.len());
+        assert_eq!(graph.scripts, vec![boot]);
+    }
+
+    /// A target address with a hole in it (`:{port}` is no port) is asked for as the walk saw it, hole removed; an
+    /// address that is no address even then, and a page that makes no such call, leave the route's scripts alone.
+    #[test]
+    fn compaction_asks_for_a_templated_address_without_its_hole_and_keeps_all_when_nothing_is_proved() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: compaction is skipped");
+            return;
+        }
+        let s = |n: &str, body: &str| Script { url: format!("https://cdn.example/{n}.js"), body: body.into() };
+        let scripts = vec![s("boot", "fetch('/api/search', { method: 'POST', body: '{}' });"), s("locale", "var locale = 1;")];
+        let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], scripts: scripts.clone(), ..Graph::default() };
+        let mut target = graph.steps[0].clone();
+        target.url = "https://shop.example:{port}/api/search".into();
+        let c = compact(&mut graph, &target).expect("the hole is dropped and the call found");
+        assert_eq!((c.before, c.after), (2, 1));
+        assert_eq!(graph.scripts, vec![scripts[0].clone()]);
+
+        let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], scripts: scripts.clone(), ..Graph::default() };
+        target.url = "/api/{q}".into();
+        assert!(compact(&mut graph, &target).is_none(), "not an address even without its hole");
+        assert_eq!(graph.scripts, scripts);
+
+        target.url = "https://shop.example/api/other".into();
+        assert!(compact(&mut graph, &target).is_none(), "the page makes no such call: nothing proved, nothing dropped");
+        assert_eq!(graph.scripts, scripts);
+
+        graph.scripts.truncate(1);
+        target.url = "https://shop.example/api/search".into();
+        assert!(compact(&mut graph, &target).is_none(), "one script is already the whole set");
+    }
 }

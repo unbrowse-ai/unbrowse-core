@@ -583,6 +583,12 @@ impl<'a> Lab<'a> {
                 if form.chars().count() < 2 {
                     continue;
                 }
+                // The caller's value goes where it stands as a word of its own, on every sighting: one that turns up
+                // only inside a longer word (a key name such as `search_params`) does not make the literal the
+                // caller's, however it was written.
+                if !values.iter().enumerate().all(|(k, v)| theirs.get(k).is_some_and(|t| route::expr::stands_as_a_word(v, &written(t, hows)))) {
+                    continue;
+                }
                 // A writing is read from every sighting, not the first alone: two writings of the first value can be
                 // the same text (a word with no space, plain or with a plus for each space), and only a later
                 // sighting's value tells them apart. A writing some sighting does not hold is not how it was written.
@@ -1233,10 +1239,14 @@ impl<'a> Lab<'a> {
                 // One sighting, and nothing it shows makes the value: sent as walked, and open, since one walk cannot
                 // tell the site's own text from the session's or a value made anew for each call. A header the
                 // session keeps, as the classifier reads one from one walk, is the jar's.
-                // A piece of the path is the address's own: the call is known by it.
-                match self.a_session_header(&seen, &slot.loc, values[0]) {
+                // A piece of the path is the address's own: the call is known by it. So is the request's content type,
+                // as the classifier reads it: it says how the body is written, not a value the page makes (left open,
+                // every page whose scripts name the header, a jQuery or a fetch wrapper, read as making it, and the
+                // route went to the browser). A multipart boundary is made anew for each call, and stays open.
+                let content_type = matches!(&slot.loc, Loc::Header(h) if h.eq_ignore_ascii_case("content-type")) && !values[0].to_ascii_lowercase().contains("boundary=");
+                match self.a_session_header(&seen, &slot.loc, values[0]).filter(|_| !content_type) {
                     Some(name) => out.push(hole(Kind::Session, vec![way(Expr::Cookie { name, here: false })], None)),
-                    None if matches!(slot.loc, Loc::Path(_)) => out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], None)),
+                    None if matches!(slot.loc, Loc::Path(_)) || content_type => out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], None)),
                     None => out.push(hole(Kind::Open, vec![way(Expr::text(values[0]))], None)),
                 }
             } else if let Some(expr) = kept(self.digest(&seen, &slot.loc, &values).into_iter().collect()) {
@@ -1388,6 +1398,29 @@ pub(crate) mod tests {
         );
     }
 
+    /// A caller's value that turns up in a longer literal only inside a longer word (here the page's address word
+    /// `search`, inside the key `search_params` of a cursor the page carried) does not make that literal the caller's:
+    /// the literal is not split around it, and the place is not the caller's. Where the value stands as a word of its
+    /// own in the same literal, it is still written into its place.
+    #[test]
+    fn a_callers_value_inside_a_longer_word_does_not_make_the_literal_the_callers() {
+        let cursor = Wrap::Base64.close(r#"{"search_params":{"page":2},"offset":48,"session_id":"0f3c9a7e-11aa-4b2c-9d41-5e6f7a8b9c0d"}"#);
+        let first = trace(vec![call("POST", "https://shop.example/api/search", &[], Some(&format!(r#"{{"query":"desk lamp","session":"{cursor}"}}"#)), "{}")]);
+        let walks = [walk(&first, &[("part0", "search"), ("q", "desk lamp")])];
+        let holes = Lab::new(&walks).holes(0);
+        let session = at(&holes, &Loc::Json("/session".into()));
+        assert_ne!(session.kind, Kind::Callers, "a key name holding the word is not the caller's place: {:?}", session.ways);
+        let names_a_slot = |e: &Expr| serde_json::to_string(e).unwrap().contains("\"slot\"");
+        assert!(!session.ways.iter().any(|w| names_a_slot(&w.expr)), "{:?}", session.ways);
+        assert_eq!(the_way(at(&holes, &Loc::Json("/query".into()))), &Expr::Slot { name: "q".into(), or: Some("desk lamp".into()), optional: false });
+        // The same word standing as a word of its own in a literal is still the caller's, spliced into its place.
+        let named = Wrap::Base64.close(r#"{"mode":"search","offset":48}"#);
+        let second = trace(vec![call("POST", "https://shop.example/api/search", &[], Some(&format!(r#"{{"query":"desk lamp","session":"{named}"}}"#)), "{}")]);
+        let walks = [walk(&second, &[("part0", "search"), ("q", "desk lamp")])];
+        let holes = Lab::new(&walks).holes(0);
+        assert!(at(&holes, &Loc::Json("/session".into())).ways.iter().any(|w| names_a_slot(&w.expr)), "a word of its own is still spliced in");
+    }
+
     /// A tie is real when it holds on every walk: each walk's own reply, at the same place, holds what that walk
     /// sent. A value an earlier reply holds on one walk and not on the other is not read from it.
     #[test]
@@ -1438,6 +1471,22 @@ pub(crate) mod tests {
         assert_eq!((token.kind, the_way(token)), (Kind::Session, &Expr::Cookie { name: "authorization".into(), here: false }));
         assert_eq!(at(&holes, &Loc::Header("x-client".into())).kind, Kind::Fixed);
         assert_eq!(at(&holes, &Loc::Header("x-nonce".into())).kind, Kind::Fixed, "an earlier answer handed it over");
+    }
+
+    /// One walk cannot say where a header came from, so it is open; a request's content type is not, since it says how
+    /// the body is written (ieeexplore.ieee.org: open, jQuery's own `"Content-Type"` read as its producer, and every
+    /// call went to the browser). A multipart boundary is made for each call, and is not fixed.
+    #[test]
+    fn a_content_type_seen_once_is_fixed_and_a_multipart_boundary_is_not() {
+        let json = trace(vec![call("POST", "https://shop.example/rest/search", &[("content-type", "application/json"), ("x-app-width", "1280")], Some(r#"{"q":"lamp"}"#), "{}")]);
+        let walks = [walk(&json, &[("q", "lamp")])];
+        let holes = Lab::new(&walks).holes(0);
+        let kind = at(&holes, &Loc::Header("content-type".into()));
+        assert_eq!((kind.kind, the_way(kind)), (Kind::Fixed, &Expr::text("application/json")));
+        assert_ne!(at(&holes, &Loc::Header("x-app-width".into())).kind, Kind::Fixed, "no other header one walk shows is fixed by it");
+        let form = trace(vec![call("POST", "https://shop.example/rest/upload", &[("content-type", "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxk")], Some("------WebKitFormBoundary7MA4YWxk--"), "{}")]);
+        let walks = [walk(&form, &[])];
+        assert_ne!(at(&Lab::new(&walks).holes(0), &Loc::Header("content-type".into())).kind, Kind::Fixed, "a boundary is no fixed text");
     }
 
     #[test]
