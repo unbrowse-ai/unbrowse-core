@@ -121,6 +121,48 @@ pub async fn fetch(url: &reqwest_url::Url, method: &str, params: serde_json::Val
     })
 }
 
+/// `calls` (each a method and its params) sent as one JSON-RPC batch to `url`, read within `cap` bytes in all as `fetch`
+/// reads one: each call's answer, in the order asked, matched by id. A batch the RPC answers as one refusal (it takes no
+/// batches, or turned this one away for its rate) is an error, and nothing of it is used.
+pub async fn fetch_batch(url: &reqwest_url::Url, calls: &[(&str, serde_json::Value)], cap: usize) -> Result<Vec<Answer>, String> {
+    use alloy::transports::http::reqwest;
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder().timeout(crate::rpc::REQUEST_TIMEOUT).build().unwrap_or_else(|_| reqwest::Client::new())
+    });
+    if calls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body: Vec<serde_json::Value> =
+        calls.iter().enumerate().map(|(i, (method, params))| serde_json::json!({ "jsonrpc": "2.0", "id": i, "method": method, "params": params })).collect();
+    let what = format!("a batch of {} {}", calls.len(), calls[0].0);
+    let mut resp = CLIENT.post(url.clone()).json(&body).send().await.map_err(|e| format!("{what}: {e}"))?;
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(format!("{what}: the RPC's answer is more than {cap} bytes, so it wasn't read"));
+    }
+    let mut got = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("{what}: {e}"))? {
+        if got.len() + chunk.len() > cap {
+            return Err(format!("{what}: the RPC's answer is more than {cap} bytes, so it wasn't read"));
+        }
+        got.extend_from_slice(&chunk);
+    }
+    let reply: serde_json::Value = serde_json::from_slice(&got).map_err(|e| format!("{what}: {e}"))?;
+    let Some(items) = reply.as_array() else {
+        let why = reply.get("error").map(|e| e.to_string()).unwrap_or_else(|| "not a batch answer".into());
+        return Err(format!("{what}: {why}"));
+    };
+    let mut out: Vec<Option<Answer>> = (0..calls.len()).map(|_| None).collect();
+    for item in items {
+        let Some(i) = item.get("id").and_then(|v| v.as_u64()).map(|i| i as usize).filter(|i| *i < calls.len()) else { continue };
+        out[i] = Some(match (item.get("error"), item.get("result")) {
+            (Some(e), _) => Answer::Refused(e.to_string()),
+            (None, None | Some(serde_json::Value::Null)) => Answer::Null,
+            (None, Some(v)) => Answer::Value(v.clone()),
+        });
+    }
+    out.into_iter().enumerate().map(|(i, a)| a.ok_or_else(|| format!("{what}: no answer for call {i}"))).collect()
+}
+
 mod reqwest_url {
     pub use alloy::transports::http::reqwest::Url;
 }
