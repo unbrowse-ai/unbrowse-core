@@ -20,10 +20,13 @@ pub fn check_engine(engine: &str) -> Result<(), String> {
 }
 
 /// Remote browser providers (Browserbase, Browserless, Browser Use, Kernel, AgentCore, and
-/// plugin providers) run the browser on someone else's machine. iOS Safari is local and never
-/// reaches this check.
+/// plugin providers) run the browser on someone else's machine; the build has none of their code.
+/// iOS and Safari drive a device on this machine and are the providers it keeps.
 pub fn check_provider(provider: &str) -> Result<(), String> {
-    Err(format!("Remote browser provider '{provider}' {REASON}."))
+    match provider.to_ascii_lowercase().as_str() {
+        "ios" | "safari" => Ok(()),
+        _ => Err(format!("Remote browser provider '{provider}' {REASON}.")),
+    }
 }
 
 /// Plugins that rewrite browser launch options are how stealth and captcha plugins attach.
@@ -62,8 +65,11 @@ mod tests {
 
     #[test]
     fn every_remote_provider_is_refused() {
-        for p in ["browserbase", "browserless", "browser-use", "kernel", "agentcore", "my-plugin"] {
+        for p in ["browserbase", "browserless", "browser-use", "kernel", "agentcore", "my-plugin", ""] {
             assert!(check_provider(p).unwrap_err().contains(p));
+        }
+        for p in ["ios", "safari", "Safari"] {
+            assert!(check_provider(p).is_ok(), "{p} is a device on this machine");
         }
     }
 
