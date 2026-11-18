@@ -4988,6 +4988,9 @@ impl Unlearned {
             // Only the page's own code reads the answer, and this machine runs none: the sandbox's reader says which
             // (no runtime, or one too old), asked again rather than read back from the words.
             Unlearned::Runtime(_) => (Outcome::NoRoute, unbrowse_learn::sandbox::unheld().as_ref().map(crate::outcome::unheld_from).unwrap_or("sandbox.unheld")),
+            // The walk's capture held nothing from the page's own site, twice: nothing was learned, and the page was
+            // never seen, so nothing says it needs hands.
+            Unlearned::Unseen(_) => (Outcome::NoRoute, "learn.unseen"),
         }
     }
 
