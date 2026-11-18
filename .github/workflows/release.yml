@@ -290,12 +290,21 @@ jobs:
       - name: Load Developer ID and package
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          CHANNEL: ${{ needs.version.outputs.channel }}
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
+          # A production release is never signed ad hoc: an ad hoc build is quarantined on every machine that downloads it,
+          # and its programs' code identity changes every build, which the Keychain rule for the node's key checks
+          # (unbrowse-core#630).
+          if [ -z "$MACOS_CERTIFICATE" ] && [ "$CHANNEL" = production ]; then
+            echo "::error::MACOS_CERTIFICATE isn't set in the release environment, and a production release isn't signed ad hoc. Add the Developer ID Application certificate (.p12, base64) as MACOS_CERTIFICATE and its password as MACOS_CERTIFICATE_PASSWORD, with APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD to notarize, then rerun"
+            exit 1
+          fi
+          [ -n "$MACOS_CERTIFICATE" ] || echo "::warning::MACOS_CERTIFICATE isn't set: this $CHANNEL build is signed ad hoc"
           if [ -n "$MACOS_CERTIFICATE" ]; then
             keychain=$RUNNER_TEMP/signing.keychain-db
             pass=$(openssl rand -hex 16)

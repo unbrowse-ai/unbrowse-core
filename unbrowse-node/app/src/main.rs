@@ -4098,6 +4098,7 @@ fn main() {
         Ok(Err(pid)) => {
             let who = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
             eprintln!("unbrowse-node: a node is already running or starting here{who}: that one serves, and this one stops");
+            update::reached(&format!("it stopped: a node was already running or starting here{who}"));
             std::process::exit(0);
         }
         Err(e) => {
@@ -4107,6 +4108,8 @@ fn main() {
     };
     // A newer release unpacked here runs instead of this one.
     update::run_newest();
+    // A release on trial notes each step of its start, so a start that doesn't last can be said to have stopped there.
+    update::reached("it started");
     // Settings a newer node wrote stop this one from starting: run on the defaults instead, it could turn back on
     // what the owner turned off there.
     if let Err(e) = store::settings_readable() {
@@ -4179,6 +4182,9 @@ fn main() {
             keep_opening(
                 || open_identity(n.keys.as_ref()),
                 |read| {
+                    if read.is_ok() {
+                        update::reached("it opened its key");
+                    }
                     *n.identity.writing() = Some(read);
                     n.events.emit("identity", ());
                 },
@@ -4278,6 +4284,7 @@ fn main() {
             served = api::serve(node.clone(), port, owner_token) => {
                 if let Err(e) = served {
                     eprintln!("agent API: {e}");
+                    update::reached(&format!("it stopped: agent API: {e}"));
                     peers::leave(&node).await;
                     close_own_browsers();
                     std::process::exit(1);
