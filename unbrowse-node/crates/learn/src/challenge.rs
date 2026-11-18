@@ -192,6 +192,41 @@ mod tests {
 
     /// A page that is only a script and a check asks for a person; so does one that frames another site; a page with a
     /// form and links does not.
+    /// Each step reads as the browse command it amounts to, which the rules an agent's commands cross are written
+    /// for, and says what it did in a line: waiting and saying done only look at the page, as a picture does.
+    #[test]
+    fn each_step_is_the_command_it_amounts_to_and_says_what_it_did() {
+        let long = "x".repeat(80);
+        let steps = [
+            (Act::Click(12.4, 33.6), "click", "clicked (12,34)".to_string()),
+            (Act::Drag((1.0, 2.0), (310.2, 2.0)), "drag", "dragged (1,2) to (310,2)".to_string()),
+            (Act::Type(long.clone()), "type", format!("typed {:?}", &long[..60])),
+            (Act::Press("Enter".into()), "press", "pressed Enter".to_string()),
+            (Act::Wait(500), "screenshot", "waited 500ms".to_string()),
+            (Act::Done, "screenshot", "done".to_string()),
+        ];
+        for (act, command, said) in steps {
+            assert_eq!((act.command(), act.said()), (command, said), "{act:?}");
+        }
+    }
+
+    /// A page of the site with a check's widget among its own content (a sign-up form with a person check before its
+    /// submit) is the page asked for, with a check on it: it asks for something typed, or links around its own site.
+    /// A widget alone, or a form with no widget, is not such a page.
+    #[test]
+    fn a_form_with_a_check_on_it_is_the_page_asked_for() {
+        let at = url::Url::parse("https://site.example/signup").unwrap();
+        let widget = "<div class=\"cf-turnstile\" data-sitekey=\"1x000\"></div>";
+        let form = format!("<html><body><h1>Create your account</h1><form><input type=email name=email><input type=password name=pw>{widget}<button>Sign up</button></form></body></html>");
+        assert!(a_page_with_a_check(&form, &at));
+        let links: String = (0..8).map(|n| format!("<a href=\"/topic/{n}\">Topic {n}</a>")).collect();
+        assert!(a_page_with_a_check(&format!("<html><body><nav>{links}</nav><p>Vote below</p>{widget}</body></html>"), &at), "a page that links around its site");
+        assert!(!a_page_with_a_check(&format!("<html><body>{widget}</body></html>"), &at), "the widget alone stands in front of the page");
+        assert!(!a_page_with_a_check("<html><body><form><input type=email name=email><button>Go</button></form></body></html>", &at), "no widget, no check");
+        let hidden = format!("<html><body><form><input type=hidden name=t value=1><input type=checkbox name=c>{widget}</form></body></html>");
+        assert!(!a_page_with_a_check(&hidden, &at), "a hidden field or a box is nothing a person types");
+    }
+
     #[test]
     fn a_page_that_asks_for_a_person_is_read_from_the_page() {
         let at = url::Url::parse("https://site.example/").unwrap();
