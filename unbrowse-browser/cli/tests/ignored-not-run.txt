@@ -1,10 +1,12 @@
 # The CLI's #[ignore]d tests CI does NOT run (UNB-208 step 10, 18 Nov 2026). CI runs every other #[ignore]d test in a
 # real Chrome, one at a time (ci.yml "Test the CLI in a real browser", coverage.yml the same). Each line: a test name
-# (libtest --skip, a substring of its path) and why it can't run there. Measured on CI run 44322504880: 205 passed, these
-# 32 failed. Remove a line once its test passes on a runner; never add one without a reason.
+# (libtest --skip, a substring of its path) and why it can't run there. Measured on CI run 44322504880: 205 passed, 32
+# failed (26 listed now: step 11 deleted 6 with the provider code they tested). Remove a line once its test passes on a
+# runner; never add one without a reason.
 
 # Off in the Unbrowse build (the node identifies itself to websites and browses on this machine). The tests assert the
-# upstream behaviour; the code they reach is for UNB-208 step 11 (CLI scope) to keep or cut.
+# upstream behaviour. Step 11 (CLI scope) cut the remote browser providers and their tests; Obscura and launch-changing
+# plugins stay, as their refusal is Lewis's to keep or lift (he chose Obscura on 18 Nov 2026).
 test_obscura_rejects_unsupported_options_before_spawn
 test_obscura_launch_uses_request_proxy_bypass
 test_obscura_e2e_unlaunchable_binary_does_not_attach_to_inherited_cdp
@@ -12,13 +14,7 @@ obscura_existing_daemon_does_not_reuse_stale_proxy_bypass
 obscura_existing_daemon_rejects_cli_proxy_bypass
 obscura_existing_daemon_rejects_config_proxy_bypass
 obscura_existing_daemon_rejects_no_proxy
-test_allowed_domains_reject_direct_page_provider_plugins
 test_allowed_domains_reject_plugin_profile_args
-test_plugin_provider_falsey_headed_env_is_false
-test_plugin_provider_receives_command_launch_options
-test_connect_provider_unknown
-test_connect_provider_with_supplied_registry_does_not_fallback_to_env_plugins
-test_browser_use_canceled_setup_and_stop_preserve_state
 launch_mutator_plugin_returns_launch_changes
 e2e_recording_cursor_uses_page_coordinates_for_oopif
 

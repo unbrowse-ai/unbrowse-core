@@ -53,19 +53,6 @@ pub struct ResolvedCredential {
     pub submit_selector: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct BrowserProviderResult {
-    #[serde(alias = "wsUrl", alias = "connectUrl", alias = "cdp_url")]
-    pub cdp_url: String,
-    #[serde(default)]
-    pub direct_page: bool,
-    #[serde(default)]
-    pub cleanup: Option<serde_json::Value>,
-    #[serde(default)]
-    pub metadata: Option<serde_json::Value>,
-}
-
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchMutation {
@@ -87,17 +74,6 @@ struct CredentialPluginResponse {
     success: bool,
     #[serde(default)]
     credential: Option<ResolvedCredential>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BrowserProviderPluginResponse {
-    protocol: String,
-    success: bool,
-    #[serde(default)]
-    browser: Option<BrowserProviderResult>,
-    #[serde(default)]
-    data: Option<BrowserProviderResult>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -312,77 +288,6 @@ pub async fn resolve_credential_with_plugins(
         ));
     }
     Ok(credential)
-}
-
-pub async fn connect_browser_provider_with_plugins(
-    provider: &str,
-    plugins: &[PluginConfig],
-    request: serde_json::Value,
-) -> Result<BrowserProviderResult, String> {
-    let plugin = find_plugin(plugins, provider)
-        .ok_or_else(|| format!("Browser provider plugin '{}' is not configured", provider))?;
-    let response = invoke_plugin(
-        plugin,
-        "browser.launch",
-        CAPABILITY_BROWSER_PROVIDER,
-        request,
-        60,
-        false,
-    )
-    .await?;
-    let response: BrowserProviderPluginResponse =
-        serde_json::from_value(response).map_err(|_| {
-            format!(
-                "Browser provider plugin '{}' returned invalid JSON",
-                provider
-            )
-        })?;
-    if response.protocol != PROTOCOL_VERSION {
-        return Err(format!(
-            "Browser provider plugin '{}' used unsupported protocol '{}'",
-            provider, response.protocol
-        ));
-    }
-    if !response.success {
-        return Err(format!(
-            "Browser provider plugin '{}' could not launch browser",
-            provider
-        ));
-    }
-    let browser = response
-        .browser
-        .or(response.data)
-        .ok_or_else(|| format!("Browser provider plugin '{}' returned no browser", provider))?;
-    if browser.cdp_url.is_empty() {
-        return Err(format!(
-            "Browser provider plugin '{}' returned an empty CDP URL",
-            provider
-        ));
-    }
-    Ok(browser)
-}
-
-pub async fn close_browser_provider_with_plugins(
-    provider: &str,
-    plugins: &[PluginConfig],
-    cleanup: serde_json::Value,
-) -> Result<(), String> {
-    let Some(plugin) = find_plugin(plugins, provider) else {
-        return Ok(());
-    };
-    if !plugin_has_capability(plugin, CAPABILITY_BROWSER_PROVIDER) {
-        return Ok(());
-    }
-    let _ = invoke_plugin(
-        plugin,
-        "browser.close",
-        CAPABILITY_BROWSER_PROVIDER,
-        cleanup,
-        15,
-        false,
-    )
-    .await?;
-    Ok(())
 }
 
 pub async fn launch_mutations_from_plugins(
@@ -1449,42 +1354,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":false,"error":"secr
 
         assert!(err.contains("success=false"));
         assert!(!err.contains("secret-token-value"));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn browser_provider_plugin_returns_cdp_connection() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let plugin_path = dir.path().join("mock-browser-plugin");
-        std::fs::write(
-            &plugin_path,
-            r#"#!/bin/sh
-cat >/dev/null
-printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cdpUrl":"ws://127.0.0.1:9222/devtools/browser/test","directPage":true,"metadata":{"sessionId":"s1"},"cleanup":{"sessionId":"s1"}}}'
-"#,
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&plugin_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&plugin_path, perms).unwrap();
-
-        let plugins = vec![PluginConfig {
-            name: "browserbox".to_string(),
-            command: plugin_path.to_string_lossy().to_string(),
-            capabilities: vec![CAPABILITY_BROWSER_PROVIDER.to_string()],
-            ..PluginConfig::default()
-        }];
-
-        let browser = connect_browser_provider_with_plugins("browserbox", &plugins, json!({}))
-            .await
-            .unwrap();
-
-        assert_eq!(browser.cdp_url, "ws://127.0.0.1:9222/devtools/browser/test");
-        assert!(browser.direct_page);
-        assert_eq!(browser.metadata.unwrap()["sessionId"], "s1");
-        assert_eq!(browser.cleanup.unwrap()["sessionId"], "s1");
     }
 
     #[cfg(unix)]
