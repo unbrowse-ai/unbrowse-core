@@ -6,6 +6,9 @@
 #
 #   usage: npm-next-follows.sh <version> <package name>…
 #
+# Each package's platform packages (its optionalDependencies at that version, @unbrowse/darwin-arm64 and the rest) are
+# moved with it, so the job needs nothing but the names.
+#
 # Trusted publishing covers `npm publish` only, not `npm dist-tag`, so this needs NPM_DIST_TAG_TOKEN: an npm granular
 # token that may change dist-tags on these packages. Without it, each package whose `next` is behind gets a warning
 # naming the command an owner runs, and the release still goes green: the packages are published either way.
@@ -27,6 +30,13 @@ if [ -n "${NPM_DIST_TAG_TOKEN:-}" ]; then
   export NPM_CONFIG_USERCONFIG="$rc"
   trap 'rm -f "$rc"' EXIT
 fi
+names=
+for name in "$@"; do
+  deps=$(npm view "$name@$version" optionalDependencies --json 2>/dev/null || true)
+  names="$names $name $(printf %s "$deps" | node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{try{console.log(Object.keys(JSON.parse(t||"{}")).join(" "))}catch{console.log("")}})')"
+done
+# shellcheck disable=SC2086 # the names are npm package names: no spaces, no globs
+set -- $names
 for name in "$@"; do
   next=$(npm view "$name" dist-tags.next 2>/dev/null || true)
   if [ -z "$next" ] || ! behind "$next" "$version"; then
