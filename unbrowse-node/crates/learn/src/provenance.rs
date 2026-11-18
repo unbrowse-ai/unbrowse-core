@@ -1072,6 +1072,28 @@ mod tests {
         }
     }
 
+    /// What the walked page's own address says in plain text (the search typed into it, a word of its path, its
+    /// filters) is what the caller asked for and what the page shows anyone, never the session, whichever request sends
+    /// it back: the site's own search call, an event's body. Read as the session, it was masked out of every answer:
+    /// "Search results for {session}" on Carousell, a WordPress.com search's words, a TARIC path (UNB-208 step 8). A
+    /// token the address carries (as after a redirect to `?sid=...`) is still the session's.
+    #[test]
+    fn what_the_pages_own_address_says_in_plain_text_is_not_the_session() {
+        let address = "https://www.shop.example/search/desk%20lamp?price_end=400&sort_by=3&sid=Zq9xK2mT7pLw";
+        let mut page = exchange("GET", address, &[], None, r#"<html><head><title>desk lamp - View all desk lamp ads</title></head><body data-sid="Zq9xK2mT7pLw">Search results for "desk lamp"</body></html>"#);
+        page.response_mime = "text/html".into();
+        page.resource_type = Some("Document".into());
+        let search = exchange("GET", "https://www.shop.example/ds/query-expansion?country_id=1880251&keyword=desk%20lamp", &[], None, "{}");
+        let event = exchange("POST", "https://events.shop.example/event", &[], Some(r#"{"screen":"/search/desk lamp","query":"desk lamp"}"#), "{}");
+        let api = exchange("GET", "https://www.shop.example/api/cart?sid=Zq9xK2mT7pLw", &[], None, "{}");
+        let trace = Trace { exchanges: vec![page, search, event, api], inputs: vec![] };
+        let held = session_values(&trace);
+        assert!(held.iter().any(|h| h == "Zq9xK2mT7pLw"), "a token in the address, sent back, is the session's: {held:?}");
+        for said in ["desk lamp", "/search/desk lamp"] {
+            assert!(!held.iter().any(|h| h == said), "{said:?} is what the page's address says, not the session: {held:?}");
+        }
+    }
+
     use crate::trace::Exchange;
 
     /// The pass over every answer gives the same sightings with its finder or without one: a finder that couldn't be
