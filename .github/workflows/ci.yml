@@ -225,39 +225,18 @@ jobs:
           test_failed_lightpanda_initialization_disconnects_before_retry
           cross_origin_command_post_is_rejected_without_relaying_to_daemon
           same_origin_command_post_relays_without_wildcard_cors
-      # What an agent's script and an agent's commands can reach in a signed-in page, against a real browser: the
-      # session read as a stand-in, no markup or code sink into the page's own world, the activation guard under a
-      # poisoned page and a race, access keys. These are `#[ignore]`d with the rest of the e2e set, which needs things
-      # a runner doesn't have; they need only Chrome. A refactor once dropped one of these refusals and nothing that ran
-      # here noticed (the `srcdoc` property), so they run here by name. The larger stack is the e2e harness's need.
-      - name: Test what an agent can reach in a signed-in page, in a real browser
+      # Every `#[ignore]`d CLI test, against a real browser (the runner's Chrome), one at a time (UNB-208 step 10). They
+      # are `#[ignore]`d because they need a browser. Among them: what an agent's script and commands can reach in a
+      # signed-in page (a refactor once dropped one of those refusals and nothing that ran noticed: the `srcdoc`
+      # property), how a fill reaches React's and Vue's models and an emptied field is no success, and when a cover is
+      # no cover. Until 18 Nov only 13 ran by name and two went stale unseen. tests/ignored-not-run.txt names the ones a
+      # runner can't run and why (off in the Unbrowse build, no ffmpeg, or failing for a reason a later step owns). The
+      # larger stack is the e2e harness's need.
+      - name: Test the CLI in a real browser
         working-directory: unbrowse-browser/cli
         env:
           RUST_MIN_STACK: "16777216"
-        run: >-
-          cargo test --locked -- --ignored --test-threads=1
-          e2e_a_callers_script_reads_the_session_as_a_stand_in
-          e2e_an_access_key_reaches_no_script_address_in_any_frame
-          e2e_the_race_between_the_guard_and_the_click
-          e2e_what_the_agents_world_reaches_beyond_its_setters
-          e2e_no_markup_or_code_sink_reaches_the_pages_world
-          e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_world
-          e2e_every_member_named_html_is_refused_to_an_agents_script
-          e2e_hostile_page_capture_listener_and_builtin_poisoning
-          e2e_same_origin_reflection_runs_site_code_and_records_cookie
-      # How the browser fills and clicks, against a real browser (UNB-208 B05, B06): a fill reaches React's and Vue's
-      # models and an emptied field is no success; a control's own label or part over it is no cover, another's is.
-      - name: Test filling and clicking, in a real browser
-        working-directory: unbrowse-browser/cli
-        env:
-          RUST_MIN_STACK: "16777216"
-        run: >-
-          cargo test --locked -- --ignored --test-threads=1
-          e2e_a_fill_reaches_react_and_vue_inputs_and_an_empty_field_is_no_success
-          e2e_a_label_or_a_part_of_the_control_over_it_is_not_a_cover
-          e2e_fill_and_type_reach_a_model_bound_to_typing_events
-          e2e_click_reports_covering_overlay
-          e2e_a_part_of_the_targets_own_control_is_not_a_cover
+        run: cargo test --locked -- --ignored --test-threads=1 $(sed -n 's/^\([a-z][a-z0-9_]*\)$/--skip \1/p' tests/ignored-not-run.txt)
 
   node:
     permissions:
