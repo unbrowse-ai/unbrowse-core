@@ -245,6 +245,19 @@ jobs:
           e2e_every_member_named_html_is_refused_to_an_agents_script
           e2e_hostile_page_capture_listener_and_builtin_poisoning
           e2e_same_origin_reflection_runs_site_code_and_records_cookie
+      # How the browser fills and clicks, against a real browser (UNB-208 B05, B06): a fill reaches React's and Vue's
+      # models and an emptied field is no success; a control's own label or part over it is no cover, another's is.
+      - name: Test filling and clicking, in a real browser
+        working-directory: unbrowse-browser/cli
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: >-
+          cargo test --locked -- --ignored --test-threads=1
+          e2e_a_fill_reaches_react_and_vue_inputs_and_an_empty_field_is_no_success
+          e2e_a_label_or_a_part_of_the_control_over_it_is_not_a_cover
+          e2e_fill_and_type_reach_a_model_bound_to_typing_events
+          e2e_click_reports_covering_overlay
+          e2e_a_part_of_the_targets_own_control_is_not_a_cover
 
   node:
     permissions:
@@ -292,6 +305,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The owner's live view of a page, in a real browser (UNB-208 W03): it follows the page to another site.
+      - name: Test the live view, in a real browser
+        run: cargo test --locked -p unbrowse-node-app --bin unbrowse-node -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site
       # Agents as an OS user of their own, for real: the user is made, reads none of the owner's secrets, runs a
       # program with its own token, and is removed (scripts/agent-user-e2e.sh).
       - name: Agents' OS user, end to end
