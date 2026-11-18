@@ -23,7 +23,7 @@
   "goals": [
     {
       "name": "first_reply_s",
-      "what": "median time to the first reply on a page never seen",
+      "what": "median time to the first answer on a page never seen (still-working replies followed to the answer)",
       "measure": "python3 scripts/goals/measure.py",
       "target": 7.5,
       "better": "lower",
@@ -68,7 +68,7 @@
     },
     {
       "name": "reply_bytes",
-      "what": "median size of those answers, what an agent reads",
+      "what": "median size of the replies an agent reads for a new value, refusals included",
       "measure": "python3 scripts/goals/measure.py",
       "target": 4000,
       "better": "lower",

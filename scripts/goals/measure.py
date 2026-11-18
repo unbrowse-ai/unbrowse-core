@@ -6,12 +6,13 @@ agent drives it, on a fixed set of public search tasks from test-banks/popular-s
 the goal on a page the node has never seen, then the same goal with a new value and `browser: never`. It prints one
 JSON object on its last line:
 
-  first_reply_s        median seconds to the first reply, page never seen          (lower is better)
-  warm_call_ms         median ms of the same goal with a new value                  (lower)
+  first_reply_s        median seconds to the first answer, page never seen (a still-working reply is followed with
+                       its ask until it answers, so this is time to an answer)     (lower is better)
+  warm_call_ms         median ms to the answer for the same goal with a new value, once the first learn is done (lower)
   footprint_after_mb   the node's physical footprint 20 s after the learns, compressed pages included (lower)
   resident_after_mb    its resident size then, what PERFORMANCE.md measures (lower; budget idle + 20 MB)
   browserless_share    share of tasks whose new value was answered with browser never (higher)
-  reply_bytes          median size of those answers, what an agent reads            (lower)
+  reply_bytes          median size of the replies an agent reads for a new value, refusals included (lower)
   agent_steps          tasks that needed the agent's hands (how: browse) or had no answer (lower)
 
 Plus `load` (the machine's 1-minute load average at the start: timings under load are slower) and per-task rows.
@@ -151,6 +152,17 @@ def site_refused(reply):
     return bool(re.search(r"(site|page) answered (4\d\d)|\bchallenge\b|captcha", text, re.I))
 
 
+def until_answer(port, token, args, limit=900):
+    """The time to an answer, not to a still-working reply: wait the node's longest (wait_ms 300000), and while it
+    says it is still working (a learn past the wait), collect with its `ask` until it answers or `limit` seconds."""
+    t0 = time.time()
+    secs, size, reply = mcp(port, token, dict(args, wait_ms=300000))
+    while (reply.get("outcome") == "still_working" or reply.get("how") == "working") and reply.get("ask") \
+            and time.time() - t0 < limit:
+        secs, size, reply = mcp(port, token, {"ask": reply["ask"], "wait_ms": 300000})
+    return time.time() - t0, size, reply
+
+
 def answered(reply):
     res = reply.get("result") or {}
     data = res.get("data")
@@ -193,9 +205,9 @@ def main():
             url1 = c["url"].replace("{q}", urllib.request.quote(v1))
             row = {"site": site}
             try:
-                s0, b0, r0 = mcp(port, token, {"goal": c["goal"], "url": url0})
+                s0, b0, r0 = until_answer(port, token, {"goal": c["goal"], "url": url0})
                 row.update(first_s=round(s0, 2), first_how=r0.get("how"), first_ok=answered(r0))
-                s1, b1, r1 = mcp(port, token, {"goal": c["goal"], "url": url1, "browser": "never"})
+                s1, b1, r1 = until_answer(port, token, {"goal": c["goal"], "url": url1, "browser": "never"})
                 row.update(warm_ms=round(s1 * 1000), warm_how=r1.get("how"), warm_ok=answered(r1), warm_bytes=b1)
                 if not row["first_ok"]:
                     row["first_said"] = json.dumps(r0)[:300]
