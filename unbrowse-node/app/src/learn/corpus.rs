@@ -698,7 +698,28 @@ fn a_kept_walk_as_it_would_be_shared() {
     }
     println!("walk_without_fragment {}  session_gave {}  page_made {:?}", route.walk_without_fragment, route.session_gave, route.page_made);
     match crate::recipe::of_route(&route) {
-        Ok(r) => println!("SHARED as {}: session {:?}, params {:?}", r.format, r.session, r.params.iter().map(|p| &p.name).collect::<Vec<_>>()),
+        Ok(r) => {
+            println!("SHARED as {}: session {:?}, params {:?}", r.format, r.session, r.params.iter().map(|p| &p.name).collect::<Vec<_>>());
+            // The body as another node fetches it (`UNBROWSE_SHARED_OUT=<route.json>`): its canonical bytes, held to
+            // their content id, made a route again by the receiving side's own code, and written for a node to call.
+            if let Some(out) = std::env::var_os("UNBROWSE_SHARED_OUT") {
+                let bytes = crate::recipe::canonical_json(&serde_json::to_value(&r).unwrap());
+                let listing = crate::listing::SignedListing {
+                    route_id: route.id.clone(),
+                    site: r.site.clone(),
+                    content_id: crate::recipe::content_id(&bytes),
+                    agent_id: "0".into(),
+                    version: 1,
+                    supersedes: None,
+                    terms: crate::listing::Terms { description: goal.clone(), response: r.response.clone(), price: crate::listing::Price::default() },
+                    sig: String::new(),
+                };
+                let body = crate::recipe::recheck(&bytes, &listing.content_id, unbrowse_learn::egress::Egress::Own).expect("its own bytes");
+                let fetched = crate::recipe::into_route(body, &listing).expect("a route again");
+                std::fs::write(&out, serde_json::to_vec_pretty(&fetched).unwrap()).unwrap();
+                println!("FETCHED route {} written to {}", fetched.id, std::path::Path::new(&out).display());
+            }
+        }
         Err(why) => println!("REFUSED: {why}"),
     }
 }

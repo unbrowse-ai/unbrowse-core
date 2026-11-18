@@ -1083,7 +1083,7 @@ pub fn goes_where_it_may(r: &Recipe, egress: unbrowse_learn::egress::Egress) -> 
 /// (the caller's own session for the site fills every session value at call time, R2.13), and a record of the entry,
 /// the contributor and the body it came from. What it does is said from its own call; the contributor's description
 /// stays with the listing, as their words (R2.25).
-fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result<store::Route, String> {
+pub(crate) fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result<store::Route, String> {
     let bodies: Vec<Option<Body>> = recipe.steps.iter().map(|s| s.body.as_deref().and_then(|b| serde_json::from_str(b).ok())).collect();
     let secret: HashMap<&str, bool> = recipe.params.iter().map(|p| (p.name.as_str(), p.secret)).collect();
     let optional: HashMap<&str, Option<&String>> = recipe.params.iter().filter(|p| p.optional).map(|p| (p.name.as_str(), p.default.as_ref())).collect();
