@@ -792,7 +792,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     log_made(&CallMade::of(&route, ok, ms, &made, unbrowse_learn::judge::requests_made() - model_before));
     // The sighting reads the answer whole, as the site sent it, as a later call for another value is read
     // (`learn::confirm::by_its_call`), never the reply's view of it.
-    crate::learn::sighted::called(&route, &values, whole_answer.as_ref().or(data.as_ref()), ok, ms, made.reached as u8);
+    // The sighting reads the whole answer (its values, lines and records), bookkeeping for a later call's confirm: it
+    // is kept beside the reply, not before it, so a page's state of megabytes doesn't hold the caller up.
+    {
+        let (route, values, answer) = (route.clone(), values.clone(), whole_answer.clone().or_else(|| data.clone()));
+        let rung = made.reached as u8;
+        sighting_beside(move || crate::learn::sighted::called(&route, &values, answer.as_ref(), ok, ms, rung));
+    }
     if let Some(v) = variant.as_deref().filter(|_| !ok) {
         crate::report::note_failure(&route.id, v);
         if rewalked {
@@ -1277,7 +1283,9 @@ fn writes(route: &store::Route) -> bool {
 /// stays as it was set.
 fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>) {
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
-    let graph_before = serde_json::to_value(&route.graph).ok();
+    // The graph is read as text only where a heal brought a new one: a route's graph carries its page and scripts
+    // (megabytes), and reading it twice on every call was a sixth of the call's own time.
+    let graph_before = chain.as_ref().and_then(|_| serde_json::to_value(&route.graph).ok());
     let kept = store::update_route(&route.id, |now| {
         if let Some(g) = chain.filter(|_| serde_json::to_value(&now.graph).ok() == graph_before) {
             now.graph = g;
@@ -1304,6 +1312,24 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
     });
     if let (true, Ok(Some(r))) = (ok, &kept) {
         crate::learn::try_the_page_again(r);
+    }
+}
+
+/// Runs a sighting's keeping off the caller's path, one at a time and in order, so a route's sightings are kept as its
+/// calls were made. A test keeps them at once, as it reads them back straight after.
+fn sighting_beside(keep: impl FnOnce() + Send + 'static) {
+    if cfg!(test) {
+        return keep();
+    }
+    static QUEUE: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new().name("sightings".into()).spawn(move || rx.into_iter().for_each(|keep| keep())).expect("the sightings thread");
+        std::sync::Mutex::new(tx)
+    });
+    let sent = queue.lock().unwrap_or_else(|e| e.into_inner()).send(Box::new(keep));
+    if let Err(std::sync::mpsc::SendError(keep)) = sent {
+        keep();
     }
 }
 
