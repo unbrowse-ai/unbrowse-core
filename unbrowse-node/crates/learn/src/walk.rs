@@ -190,7 +190,7 @@ pub fn addresses_in(text: &str) -> Option<Vec<String>> {
             None => of.to_string(),
         });
         let theirs = served.and_then(|of| requests.iter().find(|q| text_of(q, "requestId").as_deref() == Some(of.as_str())).copied());
-        let Some(theirs) = theirs.filter(|q| q.pointer("/initiator/type").and_then(|k| k.as_str()) != Some("preflight")) else { return None };
+        let theirs = theirs.filter(|q| q.pointer("/initiator/type").and_then(|k| k.as_str()) != Some("preflight"))?;
         if !covered(theirs)? {
             return None;
         }
