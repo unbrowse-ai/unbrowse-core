@@ -1994,13 +1994,6 @@ const PROFILE_COPY_EXCLUDE_DIRS: &[&str] = &[
     "component_crx_cache",
 ];
 
-/// Copies a Chrome profile subdirectory and `Local State` to a temp directory
-/// with a two-level structure suitable for `--user-data-dir`. Returns the temp
-/// directory path on success.
-///
-/// The copy is best-effort: individual file failures (e.g., `SingletonLock`)
-/// are skipped with a warning. If the source profile directory is missing or
-/// the temp dir cannot be created, returns an error after cleaning up.
 /// How a copy of the owner's Chrome profile is named, before the pid of the process that made it. The copy holds their
 /// sign-ins, and only `Drop` removes it, so a process that crashes leaves it behind; the pid says when nobody is left to.
 const COPY_PREFIX: &str = "agent-browser-profile-p";
@@ -2022,6 +2015,16 @@ fn sweep_left_copies(dir: &Path) {
     }
 }
 
+/// Copies a Chrome profile subdirectory and `Local State` to a temp directory
+/// with a two-level structure suitable for `--user-data-dir`. Returns the temp
+/// directory path on success.
+///
+/// The copy is best-effort: individual file failures (e.g., `SingletonLock`)
+/// are skipped with a warning. If the source profile directory is missing or
+/// the temp dir cannot be created, returns an error after cleaning up.
+/// A copied `Preferences` with `profile.exit_type` of `Crashed` is set to `Normal`, best effort (upstream #2189): the
+/// owner's Chrome is usually still running, so its profile reads as crashed, and every launch of the copy offered
+/// "Restore pages?".
 pub fn copy_chrome_profile(
     user_data_dir: &Path,
     profile_directory: &str,
@@ -2060,8 +2063,33 @@ pub fn copy_chrome_profile(
         let _ = std::fs::remove_dir_all(&temp_dir);
         return Err(format!("Failed to copy profile: {}", e));
     }
+    mark_cleanly_closed(&dst_profile);
 
     Ok(temp_dir)
+}
+
+/// Sets a copied profile's `profile.exit_type` from `Crashed` to `Normal`, so Chrome opens the copy without offering to
+/// restore the source's last session. A missing, unreadable or malformed `Preferences` is left as copied, and so is one
+/// that says anything else.
+fn mark_cleanly_closed(profile: &Path) {
+    let preferences_path = profile.join("Preferences");
+    let normalized = (|| {
+        let bytes = std::fs::read(&preferences_path).ok()?;
+        let mut preferences: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let exit_type = preferences.pointer_mut("/profile/exit_type")?;
+        if exit_type.as_str() != Some("Crashed") {
+            return None;
+        }
+        *exit_type = serde_json::Value::String("Normal".to_string());
+        serde_json::to_vec(&preferences).ok()
+    })();
+    if let Some(bytes) = normalized {
+        let candidate = profile.join(format!(".Preferences-{}.tmp", uuid::Uuid::new_v4()));
+        if std::fs::write(&candidate, bytes).is_ok() {
+            let _ = std::fs::rename(&candidate, &preferences_path);
+        }
+        let _ = std::fs::remove_file(&candidate);
+    }
 }
 
 /// Recursively copies a directory, skipping entries in [`PROFILE_COPY_EXCLUDE_DIRS`].
@@ -3707,6 +3735,50 @@ exec sleep 60"#,
             "fake-leveldb"
         );
         assert!(!temp.join("Default/Cache").exists());
+    }
+
+    /// Upstream #2189: a copy says its profile closed cleanly, and the source is never touched.
+    #[test]
+    fn test_copy_chrome_profile_normalizes_crashed_exit_type() {
+        let compact = r#"{"a":1,"profile":{"exit_type":"Crashed","name":"x"}}"#;
+        let spaced = "{ \"profile\": { \"exit_type\" : \"Crashed\" } }";
+        for (name, prefs, normalized) in [
+            ("compact", Some(compact), true),
+            ("spaced", Some(spaced), true),
+            ("normal", Some(r#"{"profile":{"exit_type":"Normal"}}"#), false),
+            ("missing-field", Some(r#"{"profile":{}}"#), false),
+            ("malformed", Some(r#"{"profile":{"exit_type":"Crashed""#), false),
+            ("missing-file", None, false),
+        ] {
+            let src = TempDir::new(&format!("copy-exit-{name}"));
+            create_fake_local_state(&src, &[("Default", "Person 1")]);
+            create_fake_profile(&src, "Default");
+            if let Some(p) = prefs {
+                std::fs::write(src.join("Default/Preferences"), p).unwrap();
+            }
+            let temp = TempDir(copy_chrome_profile(&src, "Default").unwrap());
+            let copied = std::fs::read(temp.join("Default/Preferences")).ok();
+            match prefs {
+                None => assert!(copied.is_none(), "{name}"),
+                Some(p) if normalized => {
+                    let mut want: serde_json::Value = serde_json::from_str(p).unwrap();
+                    want["profile"]["exit_type"] = "Normal".into();
+                    let got: serde_json::Value = serde_json::from_slice(&copied.unwrap()).unwrap();
+                    assert_eq!(got, want, "{name}");
+                }
+                Some(p) => assert_eq!(copied.unwrap(), p.as_bytes(), "{name}"),
+            }
+            if let Some(p) = prefs {
+                let source = std::fs::read(src.join("Default/Preferences")).unwrap();
+                assert_eq!(source, p.as_bytes(), "{name}");
+            }
+            let leftovers: Vec<_> = std::fs::read_dir(temp.join("Default"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".Preferences-"))
+                .collect();
+            assert!(leftovers.is_empty(), "{name}: no temp file is left behind");
+        }
     }
 
     #[test]

@@ -245,6 +245,13 @@
           "items": {
             "type": "array"
           }
+        },
+        "gateway": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The gateway a remote key opens the node through (its host); none for a key of the node's own door."
         }
       },
       "required": [
@@ -3027,6 +3034,31 @@
       ],
       "additionalProperties": false
     },
+    "NewRemoteKey": {
+      "title": "NewRemoteKey",
+      "type": "object",
+      "properties": {
+        "agent": {
+          "$ref": "#/types/Agent"
+        },
+        "token": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "claude": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent",
+        "token",
+        "url",
+        "claude"
+      ],
+      "additionalProperties": false
+    },
     "Next": {
       "title": "Next",
       "type": "object",
@@ -3485,6 +3517,48 @@
         "epoch",
         "block",
         "lines"
+      ],
+      "additionalProperties": false
+    },
+    "Remote": {
+      "title": "Remote",
+      "type": "object",
+      "properties": {
+        "on": {
+          "type": "boolean"
+        },
+        "public": {
+          "type": "boolean"
+        },
+        "gateway": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/Agent"
+          }
+        }
+      },
+      "required": [
+        "on",
+        "public",
+        "gateway",
+        "url",
+        "peer",
+        "keys"
       ],
       "additionalProperties": false
     },
@@ -4847,6 +4921,9 @@
         "known": {
           "type": "integer"
         },
+        "restored": {
+          "type": "integer"
+        },
         "skipped": {
           "type": "array",
           "items": {
@@ -4871,6 +4948,7 @@
         "added",
         "codes",
         "known",
+        "restored",
         "skipped"
       ],
       "additionalProperties": false
@@ -8145,6 +8223,83 @@
       "sdk": {
         "ts": "remoteAnswers",
         "py": "remote_answers"
+      }
+    },
+    {
+      "command": "remote_key_create",
+      "description": "Makes a remote key for the gateway, which opens this node only through it, and answers its token once with how an MCP client uses it.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/NewRemoteKey"
+      },
+      "sdk": {
+        "ts": "createRemoteKey",
+        "py": "remote_key_create"
+      }
+    },
+    {
+      "command": "remote_revoke",
+      "description": "Revokes every remote key for the gateway.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Remote"
+      },
+      "sdk": {
+        "ts": "revokeRemoteKeys",
+        "py": "remote_revoke"
+      }
+    },
+    {
+      "command": "remote_set",
+      "description": "Turns this node's own remote MCP address on or off, at the gateway named or the one it had (https://unbrowse.ai by default). The running node attaches or leaves within a few seconds.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "gateway": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "on"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/Remote"
+      },
+      "sdk": {
+        "ts": "setRemote",
+        "py": "remote_set"
+      }
+    },
+    {
+      "command": "remote_status",
+      "description": "This node's own remote MCP address at a gateway: on or off, the URL, and the live remote keys for it.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Remote"
+      },
+      "sdk": {
+        "ts": "remoteStatus",
+        "py": "remote_status"
       }
     },
     {

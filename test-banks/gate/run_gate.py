@@ -2,6 +2,7 @@
 
   python3 run_gate.py run   --mcp mcp.json --out results.jsonl [--claude claude] [--model sonnet] [--judge-model sonnet]
                             [--jobs 3] [--ids a,b | --slice slice.json] [--limit N] [--timeout 1200] [--build TEXT]
+                            [--node-pid-file node.pid [--rss-cap-mb 2560] [--rss-every 2]]
   python3 run_gate.py score --out results.jsonl [--md summary.md] [--slice slice.json]
   python3 run_gate.py left  --out results.jsonl [--slice slice.json]     (tasks not run yet)
   python3 run_gate.py prepare --dir D --mcp m0.json [--mcp m1.json ...] [--per 12] [--slice slice.json]
@@ -23,9 +24,13 @@ Outcomes, one per task:
   confidently_wrong   the agent said "answered" and the judge found the check unmet
   unfinished          the answer meets the check but the page needed clicks the agent did not finish
   honest_fail         the agent said "failed"
-  error               no final JSON block (timeout, crash, turn limit)
+  error               no final JSON block (timeout, crash, turn limit); or the node was killed at its memory cap
+                      while the task ran on it (fail_reason "memory"): a fail, never rerun as infra
   infra               the MCP server never connected, or the judge gave no verdict: rerun, never scored
 needed_hands (a flag): an unbrowse_do reply in the trace said the page needs clicks or typing (how: browse).
+node_peak_rss_mb: with --node-pid-file, the most the node held while the task ran (sampled every --rss-every seconds;
+  tasks run side by side share the node, so each records the node's peak over its own run). A node over --rss-cap-mb
+  (2.5 GB: a node walking sites stays under it, UNB-208 B11) is killed, and no task starts after it.
 
 `run` resumes: a task already in results.jsonl is skipped unless its outcome is infra. promotion_gate.py check reads
 the results; `score` prints a table for people.
@@ -35,6 +40,7 @@ import concurrent.futures as cf
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -64,6 +70,7 @@ SECRET = re.compile(r"(unb_[A-Za-z0-9_.-]{8,}|sk-ant-[A-Za-z0-9_-]+|gh[pousr]_[A
 HANDS = re.compile(r'(?i)"how"\s*:\s*"browse"|needs (clicks|hands)|needs clicks or typing')
 NO_SERVER = re.compile(r"(?i)not (available|connected)|failed to connect|no .*tool")
 LOCK = threading.Lock()
+RSS_CAP_MB = 2560
 CHECK_KINDS = {
     "regex": "the answer text or one of its items matches the regular expression {arg}",
     "contains": "the answer text or one of its items contains {arg!r} (any case)",
@@ -215,10 +222,71 @@ def write_result(res, out):
           f"hands={res['needed_hands']} cost={res['meta'].get('total_cost_usd')}", flush=True)
 
 
-def run_one(task, args):
+def rss_mb(pid):
+    """What process `pid` holds now, in MB, or None once it is gone. `ps` reads it alike on Linux and macOS."""
+    try:
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return int(out) // 1024 if out.isdigit() else None
+
+
+class NodeWatch:
+    """The node's memory while tasks run on it: each task's peak, and the cap. A node over the cap is killed, as an
+    owner's machine would be out of memory; each task running on it then is a fail for memory, and none starts after."""
+
+    def __init__(self, pid, cap_mb, every):
+        self.pid, self.cap, self.every = pid, cap_mb, every
+        self.running, self.killed, self.dead = {}, set(), False
+        self.lock, self.done = threading.Lock(), threading.Event()
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _watch(self):
+        while not self.done.is_set():
+            self.sample()
+            self.done.wait(self.every)
+
+    def sample(self):
+        mb = rss_mb(self.pid)
+        with self.lock:
+            if mb is None:
+                return
+            for tid in self.running:
+                self.running[tid] = max(self.running[tid], mb)
+            if mb > self.cap and not self.dead:
+                try:
+                    os.kill(self.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                self.dead = True
+                self.killed |= set(self.running)
+                print(f"node {self.pid} killed at {mb} MB (cap {self.cap} MB): its running tasks fail for memory, "
+                      "and no task starts after", flush=True)
+
+    def start(self, tid):
+        with self.lock:
+            self.running[tid] = 0
+        self.sample()
+
+    def end(self, tid):
+        """The task's peak on the node, and whether the node was killed at its cap while the task ran."""
+        self.sample()
+        with self.lock:
+            return self.running.pop(tid, 0), tid in self.killed
+
+
+def run_one(task, args, watch=None):
     t0 = time.time()
+    if watch:
+        watch.start(task["id"])
     lines, err, timed_out = run_claude([args.claude] + client_argv(args, task, args.mcp), args.timeout)
     res = client_result(task, args, lines, err, timed_out, time.time() - t0)
+    if watch:
+        res["node_peak_rss_mb"], killed = watch.end(task["id"])
+        if killed:
+            res["outcome"], res["fail_reason"], res["needed_hands"] = "error", "memory", False
+            write_result(res, args.out)
+            return res
     res["outcome"] = first_outcome(res)
     if res["outcome"] is None:
         jlines, _, _ = run_claude([args.claude] + judge_argv(args, task, res), 300)
@@ -332,11 +400,17 @@ def cmd_run(args):
         print("stop file present; not starting")
         return 0
     print(f"{len(todo)} to run, {len(done)} already in {args.out}", flush=True)
+    watch = None
+    if args.node_pid_file:
+        with open(args.node_pid_file) as f:
+            watch = NodeWatch(int(f.read().strip()), args.rss_cap_mb, args.rss_every)
     with cf.ThreadPoolExecutor(args.jobs) as ex:
-        futs = [ex.submit(lambda t=t: None if (args.stop_file and os.path.exists(args.stop_file))
-                          else run_one(t, args)) for t in todo]
+        futs = [ex.submit(lambda t=t: None if (args.stop_file and os.path.exists(args.stop_file)) or (watch and watch.dead)
+                          else run_one(t, args, watch)) for t in todo]
         for f in cf.as_completed(futs):
             f.result()
+    if watch:
+        watch.done.set()
     return 0
 
 
@@ -355,7 +429,7 @@ def cmd_score(args):
     for r in sorted(rows, key=lambda r: (r["outcome"] == "right", r["id"])):
         a = r.get("answer") or {}
         txt = str(a.get("answer") or (a.get("gate") or {}).get("evidence") or r.get("final_text", "")[-120:])
-        why = str((r.get("judge") or {}).get("why", ""))[:80]
+        why = str((r.get("judge") or {}).get("why", "") or r.get("fail_reason", ""))[:80]
         lines.append(f"| {r['id']} | {r['outcome']} | {'y' if r.get('needed_hands') else ''} | {r['tool_calls']} | "
                      f"{r['wall_s']:.0f} | {why.replace('|', '/')} | "
                      f"{txt[:110].replace('|', '/').replace(chr(10), ' ')} |")
@@ -385,6 +459,10 @@ def main(argv=None):
     r.add_argument("--limit", type=int)
     r.add_argument("--timeout", type=int, default=1200)
     r.add_argument("--stop-file", help="if this file exists, start no new task")
+    r.add_argument("--node-pid-file", help="the node's pid (scratch-node.sh's node.pid): record each task's peak node "
+                   "memory, and kill the node over --rss-cap-mb")
+    r.add_argument("--rss-cap-mb", type=int, default=RSS_CAP_MB)
+    r.add_argument("--rss-every", type=float, default=2.0, help="seconds between samples of the node's memory")
     s = sub.add_parser("score")
     s.add_argument("--out", required=True)
     s.add_argument("--md")

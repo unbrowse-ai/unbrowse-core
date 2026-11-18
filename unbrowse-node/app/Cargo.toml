@@ -67,6 +67,11 @@ antithesis-coverage = ["antithesis", "dep:antithesis-instrumentation"]
 # The OS's own store for keys: the Keychain, Windows' Credential Manager, the Secret Service on Linux.
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+# Reading a Chromium-family browser's cookie store when the browser can't (import::direct).
+aes = "0.8"
+cbc = "0.1"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = "0.10"
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 # The console, read with echo off for the owner passphrase (`tty`).
