@@ -42,11 +42,37 @@ test("start runs the node with no browser, waits for it, reads its token, and cl
   await node.close();
 });
 
+test("a named agent token is used even when a home is set", async () => {
+  const port = await freePort();
+  const h = home("environment-home");
+  const names = ["UNBROWSE_HOME", "UNBROWSE_PORT", "UNBROWSE_AGENT_TOKEN", "STUB_TOKEN"];
+  const old = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  try {
+    // The caller named a narrow key of its own: a home in the environment never swaps in the node's first key.
+    Object.assign(process.env, { UNBROWSE_HOME: h, UNBROWSE_PORT: String(port), UNBROWSE_AGENT_TOKEN: "a-narrow-key", STUB_TOKEN: TOKEN });
+    const node = await Unbrowse.start({ program });
+    await assert.rejects(node.whoami(), (e) => e.status === 401, "the named key is the one sent, and this node doesn't hold it");
+    await node.close();
+    // Named nothing: the node this process started gives its own key.
+    delete process.env.UNBROWSE_AGENT_TOKEN;
+    const own = await Unbrowse.start({ program });
+    assert.equal((await own.whoami()).node, "stub");
+    await own.close();
+  } finally {
+    for (const name of names) {
+      if (old[name] === undefined) delete process.env[name];
+      else process.env[name] = old[name];
+    }
+  }
+});
+
 test("start uses a node that is running already, and close leaves it running", async () => {
   const port = await freePort();
   const h = home("running");
   const first = await Unbrowse.start({ program, home: h, port, env: { STUB_TOKEN: TOKEN } });
-  const second = await Unbrowse.start({ program, home: h, port, env: { STUB_TOKEN: TOKEN } });
+  // A node this process didn't start gives no key of its own: the caller names one.
+  await assert.rejects(Unbrowse.start({ program, home: h, port, env: { STUB_TOKEN: TOKEN } }), (e) => /only a node this process starts gives its own key/.test(e.message));
+  const second = await Unbrowse.start({ program, home: h, port, token: TOKEN, env: { STUB_TOKEN: TOKEN } });
   assert.equal((await second.whoami()).node, "stub");
   assert.equal(readFileSync(join(h, "stub.log"), "utf8").match(/started/g).length, 1, "only one node was started");
   await second.close();

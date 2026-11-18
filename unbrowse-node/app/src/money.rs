@@ -3,8 +3,8 @@
 //! for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily
 //! limit and what it spent today, the earnings, and the page that adds funds (`link::fund_page`).
 //!
-//! Every sum is a decimal string of USDC, except `earnings.security_hold`, which is UNB. The node never offers
-//! to withdraw the balance from here: the deposit's withdrawal stays under Advanced.
+//! Every sum is a decimal string of USDC. The node never offers to withdraw the balance from here: the deposit's
+//! withdrawal stays under Advanced. Route coins, per coin, are `coin_holdings`' (`chain::coins::holdings`).
 
 use alloy::primitives::Address;
 use serde::Serialize;
@@ -31,6 +31,9 @@ pub struct Money {
     pub parts: Parts,
     pub agents: Vec<AgentMoney>,
     pub earnings: EarningsMoney,
+    /// Each route coin the listing's first buy launched for the owner (`coin_dev_buy_bps`): the UNB it spent, the
+    /// coins it bought and the stake it put them in, oldest first. None on a network that isn't open.
+    pub first_buys: Vec<crate::chain::coins::FirstBuy>,
 }
 
 #[derive(Serialize, Debug, Default)]
@@ -59,12 +62,9 @@ pub struct AgentMoney {
 
 #[derive(Serialize, Debug, Default)]
 pub struct EarningsMoney {
-    /// Ready to cash out to the owner's account, in USDC.
+    /// Route shares the fetch owes the owner as a contributor, ready to take, in USDC. Claims are paid whole: nothing is
+    /// on hold. What staked coins earned is per coin (`coin_holdings`).
     pub available: String,
-    /// Earned and waiting (14 days) before it can be cashed out, in USDC.
-    pub on_hold: String,
-    /// The security hold, in UNB: what stands behind the routes this node lists.
-    pub security_hold: String,
 }
 
 /// What a node needs before its agents can pay, all in USDC: its identity registration (none once registered, or
@@ -96,11 +96,6 @@ pub fn usdc(x: f64) -> String {
     let (whole, frac) = s.split_once('.').unwrap_or((&s, "000000"));
     let frac = frac.trim_end_matches('0');
     format!("{whole}.{frac:0<2}")
-}
-
-/// UNB as a decimal string, to two places.
-fn points(x: f64) -> String {
-    format!("{x:.2}")
 }
 
 /// Whether the node can take and make payments: the one answer `chain_status`, `money` and so the window give. The
@@ -136,6 +131,7 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
             parts: Parts::default(),
             agents,
             earnings: EarningsMoney::default(),
+            first_buys: Vec::new(),
         });
     }
     let parts = chain::money_parts(&node.chain, keys).await?;
@@ -189,7 +185,8 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
             signed: usdc(signed),
         },
         agents,
-        earnings: EarningsMoney { available: usdc(parts.vested), on_hold: usdc(parts.vesting), security_hold: points(parts.bond) },
+        earnings: EarningsMoney { available: usdc(parts.owed) },
+        first_buys: crate::chain::coins::first_buys(),
     })
 }
 

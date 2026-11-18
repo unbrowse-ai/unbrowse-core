@@ -4,12 +4,14 @@ pragma solidity 0.8.28;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IUnbPool} from "./IUnbPool.sol";
+import {IUnbPoolMean} from "../coins/IUnbPoolMean.sol";
 import {BitMath} from "./v4/BitMath.sol";
 import {FixedPoint96} from "./v4/FixedPoint96.sol";
 import {FullMath} from "./v4/FullMath.sol";
 import {ProtocolFeeLibrary} from "./v4/ProtocolFeeLibrary.sol";
 import {SwapMath} from "./v4/SwapMath.sol";
 import {TickMath} from "./v4/TickMath.sol";
+import {Twap} from "./Twap.sol";
 
 /// @notice A Uniswap v4 pool's key, laid out as v4's `PoolKey` (its `Currency` and `IHooks` are addresses).
 struct V4PoolKey {
@@ -50,9 +52,10 @@ interface IV4PoolManager {
 ///      pips, as a dynamic-fee override); both are fixed here at construction. A hook that charged more than that
 ///      would make a swap pay under its quote, which the swap's minimum out refuses, so the error only ever costs a
 ///      reverted swap, never USDC. Holds nothing between calls: USDC goes from the payer straight to the manager.
-contract V4UnbPool is IUnbPool {
+contract V4UnbPool is IUnbPool, IUnbPoolMean {
     using SafeERC20 for IERC20;
     using ProtocolFeeLibrary for uint24;
+    using Twap for Twap.State;
 
     uint256 private constant BPS = 10_000;
     /// @dev v4's `StateLibrary.POOLS_SLOT` and the offsets of a pool's fields in `Pool.State`.
@@ -85,6 +88,35 @@ contract V4UnbPool is IUnbPool {
     error NotManager();
     error PartialFill();
 
+    /// @notice The most the price now may be below its mean over the window, against a buyer of UNB, for
+    ///         `steadyQuoteUnbOut` to quote, in basis points (OPEN, owner-tunable; 1%, the impact Settlement's own swaps
+    ///         are held to).
+    uint256 public constant MAX_DRIFT_BPS = 100;
+    /// @notice The blocks the reference price is averaged over (OPEN, owner-tunable).
+    uint64 public constant WINDOW_BLOCKS = 900;
+    /// @notice How old the last sample may grow before a new one is due (`sampleDue`): an eighth of the window.
+    uint64 public constant SAMPLE_BLOCKS = WINDOW_BLOCKS / 8;
+    /// @dev The adapter's samples of the pool's price (UNB per USDC, a 96-bit fraction), summed over blocks: the
+    ///      blocks between two samples count at whichever of the two is nearer what the stretch before counted at
+    ///      (`Twap.note`), so a sample taken at a price pushed either way weighs nothing unless the price is held to the
+    ///      next one.
+    Twap.State private _twap;
+
+    /// @notice The pool's price and active liquidity as this adapter last saw them, in block `at`.
+    struct Seen {
+        uint160 sqrtP;
+        uint64 at;
+        uint128 liquidity;
+    }
+
+    /// @dev The latest sighting, and the one before it from an earlier block. The reference a quote is held to is the
+    ///      latest from a block before this one: a transaction can record a price, but only for the blocks after it.
+    Seen private _last;
+    Seen private _prior;
+
+    /// @notice The adapter noted the pool's price and liquidity (`poke`, a swap, or construction).
+    event Seen_(uint160 sqrtP, uint128 liquidity);
+
     /// @param manager_ The v4 PoolManager.
     /// @param key The pool's key: one currency is `usdc_`, the other is UNB.
     /// @param usdc_ The USDC the pool trades against UNB.
@@ -99,13 +131,86 @@ contract V4UnbPool is IUnbPool {
         inFeeBps = inFeeBps_;
         lpFee = lpFee_;
         (_currency0, _currency1, _fee, _tickSpacing, _hooks) =
-            (key.currency0, key.currency1, key.fee, key.tickSpacing, key.hooks);
+        (key.currency0, key.currency1, key.fee, key.tickSpacing, key.hooks);
         _usdcIs0 = key.currency0 == usdc_;
         bytes32 id = keccak256(abi.encode(key));
         poolId = id;
         _stateSlot = keccak256(abi.encode(id, POOLS_SLOT));
         // A key that names no initialized pool (a typo, the wrong fee or spacing) is refused here, not at the first swap.
         if (uint256(manager_.extsload(keccak256(abi.encode(id, POOLS_SLOT)))) == 0) revert NotInPool();
+        _see();
+    }
+
+    // ─────────────────────────────────────────────────────────────── the reference price
+
+    /// @notice Samples the pool's price and liquidity now. Anyone may; a swap through this adapter does it too, and a
+    ///         node does once a sample is due (`sampleDue`). A sample alone can't move the reference, either way: the
+    ///         blocks around it count at its neighbours' price, so a price pushed for one sample and let go weighs
+    ///         nothing; only a price held across samples, at arbitrage risk, moves the mean (`Twap`).
+    function poke() external {
+        _see();
+    }
+
+    function _see() private {
+        (uint160 sqrtP,,) = _slot0();
+        uint128 l = _liquidity();
+        if (_last.at < block.number) _prior = _last;
+        _last = Seen(sqrtP, uint64(block.number), l);
+        _twap.note(_unbPerUsdc(sqrtP), WINDOW_BLOCKS, false);
+        emit Seen_(sqrtP, l);
+    }
+
+    /// @dev UNB a USDC buys at `sqrtP`, a 96-bit fraction: `P` with USDC as currency0, `1/P` as currency1.
+    function _unbPerUsdc(uint160 sqrtP) private view returns (uint256) {
+        uint256 p = FullMath.mulDiv(sqrtP, sqrtP, FixedPoint96.Q96);
+        if (_usdcIs0) return p;
+        return p == 0 ? type(uint160).max : FullMath.mulDiv(FixedPoint96.Q96, FixedPoint96.Q96, p);
+    }
+
+    /// @notice The UNB `usdcIn` buys at the pool's mean price over its window, with no fee and no price impact: zero
+    ///         while there is no mean. What the route-coin bounties value their use cap at (`IUnbPoolMean`).
+    function meanQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
+        return FullMath.mulDiv(usdcIn, meanPrice(), FixedPoint96.Q96);
+    }
+
+    /// @notice Whether the last sample is `SAMPLE_BLOCKS` old or more: what a node reads before it pokes.
+    function sampleDue() external view returns (bool) {
+        return block.number - _twap.last >= SAMPLE_BLOCKS;
+    }
+
+    /// @notice The samples' mean over the last `WINDOW_BLOCKS` blocks or a little more (UNB per USDC, a 96-bit
+    ///         fraction); zero until a window has passed since construction.
+    function meanPrice() public view returns (uint256) {
+        return _twap.mean(_twap.trailingSample(), WINDOW_BLOCKS);
+    }
+
+    /// @notice The reference: the latest sighting from a block before this one (zero `at`: none).
+    function seenBefore() public view returns (uint160 sqrtP, uint64 at, uint128 liquidity) {
+        Seen memory r = _last.at < block.number ? _last : _prior;
+        return (r.sqrtP, r.at, r.liquidity);
+    }
+
+    /// @dev `L·√P` or `L/√P`: the depth in USDC of `l` at `sqrtP`, as `reserveUsdc` reads it.
+    function _depth(uint160 sqrtP, uint128 l) private view returns (uint256) {
+        if (sqrtP == 0) return 0;
+        return _usdcIs0 ? FullMath.mulDiv(l, FixedPoint96.Q96, sqrtP) : FullMath.mulDiv(l, sqrtP, FixedPoint96.Q96);
+    }
+
+    function steadyReserveUsdc() external view returns (uint256) {
+        (uint160 sqrtP,, uint128 l) = seenBefore();
+        uint256 then = _depth(sqrtP, l);
+        (uint160 nowP,,) = _slot0();
+        uint256 now_ = _depth(nowP, _liquidity());
+        return then < now_ ? then : now_;
+    }
+
+    /// @notice `quoteUnbOut`, or zero when the price now gives a buyer of UNB less than the samples' mean over the
+    ///         window (`meanPrice`) by more than MAX_DRIFT_BPS, or there is no mean yet.
+    function steadyQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
+        uint256 m = meanPrice();
+        (uint160 nowP,,) = _slot0();
+        if (m == 0 || _unbPerUsdc(nowP) * BPS < m * (BPS - MAX_DRIFT_BPS)) return 0;
+        return quoteUnbOut(usdcIn);
     }
 
     /// @notice The pool's key, as given at construction.
@@ -181,6 +286,7 @@ contract V4UnbPool is IUnbPool {
         if (usdcIn == 0 || usdcIn > uint256(uint128(type(int128).max))) revert ZeroAmount();
         unbOut = abi.decode(manager.unlock(abi.encode(msg.sender, usdcIn, to)), (uint256));
         if (unbOut < minUnbOut) revert BelowMinimum();
+        _see();
     }
 
     /// @notice The manager's call back into `unlock`: swaps, pays the manager the USDC from the payer and takes the
@@ -297,7 +403,11 @@ contract V4UnbPool is IUnbPool {
     }
 
     /// @dev v4's `TickBitmap.nextInitializedTickWithinOneWord` (MIT), reading the bitmap through `extsload`.
-    function _nextInitializedTick(int24 tick, int24 spacing, bool lte) private view returns (int24 next, bool initialized) {
+    function _nextInitializedTick(int24 tick, int24 spacing, bool lte)
+        private
+        view
+        returns (int24 next, bool initialized)
+    {
         unchecked {
             int24 compressed = tick / spacing;
             if (tick < 0 && tick % spacing != 0) compressed--;

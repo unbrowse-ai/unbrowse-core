@@ -310,6 +310,31 @@ class KeptWalkTests(unittest.TestCase):
             self.assertFalse((walks / "learn_aa11.jsonl").exists(), "moved, not copied: a capture is large")
             self.assertEqual(corpus.stat().st_mode & 0o077, 0, "a capture holds a session: the corpus is its owner's alone")
 
+    def test_a_kept_case_is_its_owners_alone_whatever_was_there(self):
+        """A corpus or a case folder already there and open to others is narrowed to its owner, every file kept in it is
+        0600 (the case holds the page's whole address, fragment and all), and a corpus that is a link is refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            walks, corpus = Path(tmp) / "walks", Path(tmp) / "corpus"
+            walks.mkdir()
+            corpus.mkdir(mode=0o755)
+            os.chmod(corpus, 0o755)
+            case_dir = corpus / "shop.test--aa11"
+            case_dir.mkdir(mode=0o777)
+            os.chmod(case_dir, 0o777)
+            (case_dir / "case.json").write_text("{}")
+            os.chmod(case_dir / "case.json", 0o644)
+            (walks / "learn_aa11.jsonl").write_text('{"type":"request"}\n')
+            os.chmod(walks / "learn_aa11.jsonl", 0o644)
+            log = ['eye {"kind":"started","walk":"aa11","url":"https://www.shop.test/cb#code=7391","goal":"read it","agent":"bank"}']
+            self.assertEqual(run_bank.keep_walks(log, walks, corpus), ["shop.test--aa11"])
+            for path, mode in [(corpus, 0o700), (case_dir, 0o700), (case_dir / "case.json", 0o600), (case_dir / "learn_aa11.jsonl", 0o600)]:
+                self.assertEqual(path.stat().st_mode & 0o777, mode, path)
+            self.assertIn("#code=7391", (case_dir / "case.json").read_text())
+            link = Path(tmp) / "linked"
+            link.symlink_to(corpus, target_is_directory=True)
+            with self.assertRaises(PermissionError):
+                run_bank.keep_walks(log, walks, link)
+
 
 class RunTests(unittest.TestCase):
     def test_all_the_steps_of_a_right_answer_pass(self):
@@ -1999,6 +2024,17 @@ class ScratchScriptGuardTests(unittest.TestCase):
         subprocess.run([str(run / "guard-chrome"), "--headless", "--user-data-dir=/x/profiles/1b4e28ba-2fa1-11d2-883f-0016d3cca427"])
         self.assertIn("PROGRAM_RAN --session browse_shop_test open", self.ran(folder))
         self.assertIn("CHROME_RAN --headless", self.ran(folder))
+
+    def test_the_script_leaves_no_copy_of_itself_behind_the_node(self):
+        # The node it started runs on; the script that started it does not. A copy left waiting per node started was the
+        # `scratch-node.sh` shells a day of restarts left behind.
+        _, run = self.start()
+        self.node_env(run)
+        left = subprocess.run(["ps", "-A", "-o", "command="], capture_output=True, text=True).stdout
+        self.assertEqual([l for l in left.splitlines() if "scratch-node.sh" in l and str(run) in l], [])
+        node = (run / "node.pid").read_text().strip()
+        parent = subprocess.run(["ps", "-o", "command=", "-p", subprocess.run(["ps", "-o", "ppid=", "-p", node], capture_output=True, text=True).stdout.strip()], capture_output=True, text=True).stdout
+        self.assertNotIn("scratch-node.sh", parent, "the node's parent is no copy of the script")
 
     def test_a_node_nobody_named_a_model_for_gets_no_clef_key(self):
         _, run = self.start()

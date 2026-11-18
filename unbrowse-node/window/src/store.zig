@@ -24,7 +24,7 @@ const Slot = struct {
 };
 
 /// What an action's answer is for, so the app can take it.
-pub const Tag = enum { generic, settings, cash_out, call_route, agent_create, vault_reveal, vault_import, wallet_phrase, wallet_restore, open_link, card_limit, close };
+pub const Tag = enum { generic, settings, cash_out, call_route, agent_create, remote_key, vault_reveal, vault_import, wallet_phrase, wallet_restore, open_link, card_limit, close };
 
 /// An action's name while it runs. Long enough for the labels made of a site and an account.
 const Label = struct {
@@ -272,7 +272,9 @@ pub const Store = struct {
         const net = s.net orelse return;
         const t = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, api.Net.events, .{ net, @as(*anyopaque, s), onEvent });
         t.detach();
-        const k = try std.Thread.spawn(.{ .stack_size = 1 << 16 }, ticks, .{s});
+        // 1 MiB as the others: 64 KiB is under Linux's floor once GTK is loaded, and the window aborted as it started
+        // (UNB-134, the fix of PR 560, which merged into a feature branch).
+        const k = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, ticks, .{s});
         k.detach();
     }
 
@@ -414,7 +416,7 @@ const Job = struct {
     fn savePatch(job: *Job, a: std.mem.Allocator) api.Reply {
         const now = job.net.post(a, "settings", "{}");
         if (now.status != 200) return now;
-        const body = merged(a, now.body, job.body) catch return .{ .status = 500, .body = @constCast("{\"error\":\"The node's settings couldn't be read.\"}") };
+        const body = merged(a, now.body, job.body) catch return api.said(a, 500, "{\"error\":\"The node's settings couldn't be read.\"}");
         return job.net.post(a, "save_settings", body);
     }
 

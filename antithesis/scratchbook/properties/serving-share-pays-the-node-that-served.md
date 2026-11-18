@@ -1,5 +1,7 @@
 # serving-share-pays-the-node-that-served
 
+**Retired (route coins, 11 November 2026):** a serving node is paid no share of a line (`fees.server` = 0, the 65 / 30 / 5 split). The workload now checks `only-a-claims-contributors-are-owed`: the fetch owes a claim's route share only to the credited contributor of an entry the claim paid. What follows is the record of the earlier property.
+
 **Focus:** 6 Security Boundaries (who is paid) and 1 Data Integrity. **Confidence:** high that the share burns on the default path; the intent needs the owner. **Status:** confirmed against the claimed guarantee (code + probe).
 
 ## Property

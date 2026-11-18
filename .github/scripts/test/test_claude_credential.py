@@ -11,7 +11,8 @@ SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "claude-credential.sh"
 
 # A stand-in for the CLI: a token starting "good" answers, any other refuses the way a spent weekly limit does.
 FAKE = """#!/bin/sh
-echo "$CLAUDE_CODE_OAUTH_TOKEN" >> "$ASKED"
+echo "$CLAUDE_CODE_OAUTH_TOKEN" >> "@ASKED@"
+env >> "@SEEN@"
 case "$CLAUDE_CODE_OAUTH_TOKEN" in
   good*) echo '{"is_error":false,"result":"ok"}' ;;
   *) echo '{"is_error":true,"api_error_status":429,"result":"You have hit your weekly limit"}' ;;
@@ -24,14 +25,17 @@ class ClaudeCredential(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             fake = tmp / "claude"
-            fake.write_text(FAKE)
+            out, asked, seen = tmp / "out", tmp / "asked", tmp / "seen"
+            fake.write_text(FAKE.replace("@ASKED@", str(asked)).replace("@SEEN@", str(seen)))
             fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
-            out, asked = tmp / "out", tmp / "asked"
             out.touch()
             asked.touch()
-            env = {"PATH": os.environ["PATH"], "CLAUDE_BIN": str(fake), "GITHUB_OUTPUT": str(out), "ASKED": str(asked), **tokens}
+            seen.touch()
+            env = {"PATH": os.environ["PATH"], "CLAUDE_BIN": str(fake), "GITHUB_OUTPUT": str(out), **tokens}
             run = subprocess.run(["sh", str(SCRIPT), *names], env=env, capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)
+            self.seen = seen.read_text()
+            self.err = run.stderr
             return out.read_text().strip(), asked.read_text().split(), run.stdout
 
     def test_the_first_that_answers_is_named(self):
@@ -65,6 +69,18 @@ class ClaudeCredential(unittest.TestCase):
     def test_a_token_never_reaches_the_log(self):
         _, _, log = self.pick(["A", "B"], A="spent-secret", B="good-secret")
         self.assertNotIn("secret", log)
+        self.assertNotIn("secret", self.err)
+
+    def test_the_cli_is_given_the_one_token_it_is_asked_with_and_nothing_else(self):
+        self.pick(["A", "B"], A="spent-first", B="good-second", OTHER="unrelated-step-secret")
+        asks = self.seen.split("PATH=")[1:]
+        self.assertEqual(len(asks), 2)
+        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN=spent-first", asks[0])
+        self.assertNotIn("good-second", asks[0])
+        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN=good-second", asks[1])
+        self.assertNotIn("spent-first", asks[1])
+        self.assertNotIn("unrelated-step-secret", self.seen)
+        self.assertNotRegex(self.seen, r"(?m)^(A|B)=")
 
 
 if __name__ == "__main__":

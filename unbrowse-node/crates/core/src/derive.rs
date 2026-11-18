@@ -64,8 +64,20 @@ impl RootKey {
     }
 
     /// A password for `site` from the vault key and `counter`, `len` characters long, with at least one lower-case
-    /// letter, one upper-case letter, one digit and one symbol so it meets the usual site rules.
+    /// letter, one upper-case letter, one digit and one symbol so it meets the usual site rules. Logins made before the
+    /// account went into the derivation keep this one (`account_password`).
     pub fn password(&self, site: &str, counter: u32, len: usize) -> Zeroizing<String> {
+        self.password_from(site, None, counter, len)
+    }
+
+    /// A password for `account` on `site`, from the vault key and `counter`: the account is part of what it is derived
+    /// from, so two accounts on one site never share one, whatever counters an index gives them (a counter freed by a
+    /// login removed, an index edited). Under a label of its own, so it is never one `password` makes.
+    pub fn account_password(&self, site: &str, account: &str, counter: u32, len: usize) -> Zeroizing<String> {
+        self.password_from(site, Some(account), counter, len)
+    }
+
+    fn password_from(&self, site: &str, account: Option<&str>, counter: u32, len: usize) -> Zeroizing<String> {
         const LOWER: &[u8] = b"abcdefghijkmnopqrstuvwxyz";
         const UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
         const DIGIT: &[u8] = b"23456789";
@@ -77,8 +89,20 @@ impl RootKey {
         while stream.len() < len * 2 {
             let mut h = Keccak256::new();
             h.update(*vault);
-            h.update(b"unbrowse/password");
-            h.update(site.to_ascii_lowercase().as_bytes());
+            match account {
+                None => {
+                    h.update(b"unbrowse/password");
+                    h.update(site.to_ascii_lowercase().as_bytes());
+                }
+                // Each part is said with its length, so no site and account run together into another pair's.
+                Some(account) => {
+                    h.update(b"unbrowse/password/account");
+                    for part in [site.to_ascii_lowercase(), account.to_string()] {
+                        h.update((part.len() as u64).to_be_bytes());
+                        h.update(part.as_bytes());
+                    }
+                }
+            }
             h.update(counter.to_be_bytes());
             h.update(block.to_be_bytes());
             stream.extend_from_slice(&h.finalize());
@@ -146,6 +170,16 @@ pub fn node_proof(token: &str, port: u16, challenge: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// The name a client holding agent `token` gives its key when it asks the node to prove itself (`/v1/node/proof?key=`):
+/// a hash of the token, which names the key to the node that made it and says nothing of the token to anyone else. The
+/// node answers for that key alone, so the answer tells the asker nothing of the node's other keys.
+pub fn token_key(token: &str) -> [u8; 32] {
+    let mut h = Keccak256::new();
+    h.update(b"unbrowse/node-key\n");
+    h.update(token.as_bytes());
+    h.finalize().into()
+}
+
 fn address_of(bytes: &[u8; 32]) -> Address {
     let secret = SecretKey::from_slice(bytes).expect("checked on load");
     Address::from_public_key(&secret.public_key())
@@ -209,5 +243,18 @@ mod tests {
         assert!(a.bytes().any(|c| c.is_ascii_uppercase()));
         assert!(a.bytes().any(|c| c.is_ascii_digit()));
         assert!(a.bytes().any(|c| !c.is_ascii_alphanumeric()));
+    }
+
+    /// Two accounts on one site at the same counter get two passwords, and neither is the site's password from before
+    /// the account went in; the site is read case-blind as before, the account as it is written.
+    #[test]
+    fn a_derived_password_is_the_accounts_own() {
+        let (_, root) = root();
+        let me = root.account_password("github.com", "me", 0, 20);
+        assert_ne!(*me, *root.account_password("github.com", "you", 0, 20));
+        assert_ne!(*me, *root.password("github.com", 0, 20));
+        assert_eq!(*me, *root.account_password("GitHub.com", "me", 0, 20));
+        assert_ne!(*root.account_password("ab.com", "c", 0, 20), *root.account_password("ab.co", "mc", 0, 20));
+        assert_eq!(me.len(), 20);
     }
 }

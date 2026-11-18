@@ -158,7 +158,7 @@ impl<F: Fetch> Site for Live<'_, F> {
         if self.left == 0 {
             return Said::Refused("the learn has no asks of this site left".into());
         }
-        let request = Request { method: built.method.clone(), url: built.url.clone(), exchange: 0, headers: built.headers.clone(), body: built.body.clone().map(String::into_bytes) };
+        let request = Request { method: built.method.clone(), url: built.url.clone(), exchange: 0, headers: built.headers.clone(), body: built.body.as_deref().map(unbrowse_route::wire::bytes_of) };
         if let Err(refusal) = self.fetch.allows(&request) {
             return Said::Refused(refusal.to_string());
         }
@@ -196,6 +196,9 @@ mod tests {
                 resource_type: None,
                 main_frame: None,
             })
+        }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
         }
     }
 

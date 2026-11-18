@@ -36,7 +36,7 @@
 //   node updates.mjs resume --out <dir>                     lifts the halt
 //   node updates.mjs refresh --out <dir>                    a new timestamp; canary goes to stable once it has run
 //                                                           PROMOTE_AFTER unhalted
-//   node updates.mjs root-new <file> --root <hex,…:n> --targets <hex,…:n> --timestamp <hex,…:n> [--days 365]
+//   node updates.mjs root-rotate <file> --root <hex,…:n> --targets <hex,…:n> --timestamp <hex,…:n> [--days 365]
 //                                                           the next root, unsigned (offline, the owner)
 //   node updates.mjs root-sign <file> <key.pem>             adds one key's signature to it (offline, each key holder)
 //   node updates.mjs root-check                             fails once the trusted root is within ROOT_WARN of expiring
@@ -117,15 +117,21 @@ export function signWith(signed, keys) {
 /** Pretty, as the files are published: the signatures cover the canonical bytes, not these. */
 const text = (file) => `${JSON.stringify(file, null, 2)}\n`;
 
-export function builtinRoot(releaseKey) {
+export function builtinRoot(releaseKey, offline = {}) {
+  if (offline.root?.length) {
+    if (offline.root.length < 2 || offline.targets?.length < 2 || !offline.timestamp?.length) throw new Error("offline root, targets (2-of-N), and timestamp keys must all be configured");
+    return { _type: "root", version: 2, expires: 4102444800, roles: {
+      root: { keys: offline.root, threshold: 2 }, targets: { keys: offline.targets, threshold: 2 }, timestamp: { keys: offline.timestamp, threshold: 1 },
+    } };
+  }
   const one = { keys: [releaseKey], threshold: 1 };
   return { _type: "root", version: 1, roles: { root: one, targets: one, timestamp: one } };
 }
 
 /** The root nodes trust: the built-in one, followed through `roots` (a folder of <N>.root.json) as a node follows it. */
-export function trustedRoot(releaseKey, roots, now) {
-  let root = builtinRoot(releaseKey);
-  for (let n = 2; existsSync(join(roots, `${n}.root.json`)); n++) {
+export function trustedRoot(releaseKey, roots, now, offline = {}) {
+  let root = builtinRoot(releaseKey, offline);
+  for (let n = root.version + 1; existsSync(join(roots, `${n}.root.json`)); n++) {
     const file = JSON.parse(readFileSync(join(roots, `${n}.root.json`), "utf8"));
     const next = file.signed;
     if (next._type !== "root" || next.version !== n) throw new Error(`${n}.root.json isn't root ${n}`);
@@ -135,6 +141,41 @@ export function trustedRoot(releaseKey, roots, now) {
   }
   if (root.expires !== undefined && root.expires <= now) throw new Error(`root ${root.version} has expired: the owner must sign root ${root.version + 1}`);
   return root;
+}
+
+/** Keep the legacy transition root and the new binary's built-in root identical. */
+export function checkPublishedRoot2(roots, releaseKey, offline) {
+  const file = join(roots, "2.root.json");
+  const hasOffline = [offline.root, offline.targets, offline.timestamp].some((keys) => keys?.length);
+  const hasFile = existsSync(file) && readFileSync(file, "utf8").trim().length > 0;
+  if (!hasOffline && !hasFile) return false;
+  if (!hasOffline || !hasFile) throw new Error("offline root keys and root/2.root.json must be filled together");
+  const published = JSON.parse(readFileSync(file, "utf8")).signed;
+  const expected = builtinRoot(releaseKey, offline);
+  const actualRoles = published?.roles;
+  const expectedRoles = expected.roles;
+  const roleNames = ["root", "targets", "timestamp"];
+  const rolesMatch = actualRoles && Object.keys(actualRoles).sort().join(",") === roleNames.join(",") && roleNames.every((name) => {
+    const actual = actualRoles[name];
+    const wanted = expectedRoles[name];
+    if (!actual || actual.threshold !== wanted.threshold || !Array.isArray(actual.keys) || new Set(actual.keys.map((id) => id.toLowerCase())).size !== actual.keys.length) return false;
+    return canonical(actual.keys.map((id) => id.toLowerCase()).sort()) === canonical(wanted.keys.map((id) => id.toLowerCase()).sort());
+  });
+  if (published?._type !== "root" || published.version !== 2 || !rolesMatch) {
+    throw new Error("root/2.root.json roles do not exactly match the built-in offline root roles");
+  }
+  return true;
+}
+
+/** A 2-of-N targets role can only make progress when the verifier already on the co-signer's trusted ref. */
+export function requireCoSignerOnMain(root, mainUpdates) {
+  if (root.roles.targets.threshold < 2) return true;
+  if (!mainUpdates) throw new Error("targets threshold is 2 or more; check out trusted main and pass --main-updates before enabling co-signing");
+  const source = readFileSync(mainUpdates, "utf8");
+  if (!/if\s*\(\s*command\s*===\s*[\"']co-sign[\"']\s*\)/.test(source)) {
+    throw new Error("targets threshold is 2 or more, but main's updates.mjs has no co-sign command; co-signed changes fail closed until the verifier reaches main");
+  }
+  return true;
 }
 
 /** What to tell the owner of a root near its end, else null. An expired root fails every node's check, and signing the
@@ -173,10 +214,32 @@ async function current(from) {
   return { targets: JSON.parse(readFileSync(join(dir, "targets.json"), "utf8")), timestamp: JSON.parse(readFileSync(join(dir, "timestamp.json"), "utf8")) };
 }
 
-function key(name) {
-  const pem = process.env[name] || process.env.UNBROWSE_RELEASE_KEY;
-  if (!pem) throw new Error(`${name} (or UNBROWSE_RELEASE_KEY) isn't set`);
+function key(name, root) {
+  const fallbackAllowed = root.version === 1;
+  const pem = process.env[name] || (fallbackAllowed ? process.env.UNBROWSE_RELEASE_KEY : undefined);
+  if (!pem) throw new Error(`${name} must be set${fallbackAllowed ? " (or UNBROWSE_RELEASE_KEY before root 2)" : `; root ${root.version} disables the release-key fallback`}`);
   return privateKey(pem);
+}
+
+function roleKeys(name, role, root, { allowPartial = false } = {}) {
+  const roleName = name.includes("TARGETS") ? "targets" : "timestamp";
+  const values = [process.env[name], ...Array.from({ length: 15 }, (_, i) => process.env[`${name}_${i + 2}`])].filter(Boolean);
+  if (!values.length && root.version === 1 && process.env.UNBROWSE_RELEASE_KEY) values.push(process.env.UNBROWSE_RELEASE_KEY);
+  if (!values.length && root.version > 1) throw new Error(`root ${root.version} disables the release-key fallback; set ${name}`);
+  const keys = values.map(privateKey);
+  if (new Set(keys.map((k) => k.id)).size !== keys.length) throw new Error(`${name} must use distinct private keys`);
+  if (keys.length < (allowPartial ? 1 : role.threshold)) throw new Error(`${name} needs ${allowPartial ? "at least one" : role.threshold} private keys for root ${root.version}`);
+  for (const key of keys) if (!role.keys.includes(key.id)) throw new Error(`${name} key ${key.id} isn't a ${roleName} key root ${root.version} names`);
+  return keys;
+}
+
+function offlineRoleKeys(source) {
+  const text = readFileSync(source, "utf8");
+  const parse = (name) => {
+    const match = new RegExp(`const ${name}: &\\[&str\\] = &\\[([^\\]]*)\\];`).exec(text);
+    return match ? [...match[1].matchAll(/"([0-9a-f]{64})"/g)].map((item) => item[1]) : [];
+  };
+  return { root: parse("OFFLINE_ROOT_KEYS"), targets: parse("OFFLINE_TARGETS_KEYS"), timestamp: parse("OFFLINE_TIMESTAMP_KEYS") };
 }
 
 /** Semantic versioning's order, as the node's semver crate has it: 13.19.0-rc.2 < 13.19.0-rc.10 < 13.19.0. */
@@ -261,31 +324,166 @@ export function nextTargets(now, was, change) {
   return t;
 }
 
+/** Recompute a requested targets transition from the last published signed targets and trusted command inputs. */
+export function changedTargets(command, args, was, now, releaseManifest) {
+  let targets;
+  let changed = true;
+  switch (command) {
+    case "release": {
+      const [version] = args;
+      const m = releaseManifest;
+      if (!version || m?.version !== version) throw new Error(`release manifest is for ${m?.version}, not ${version}`);
+      targets = nextTargets(now, was?.targets, (t) => {
+        t.min_version ??= m.min_version;
+        t.min_wanted = m.min_version;
+        t.releases[version] = { platforms: m.platforms, ...(m.browsers && Object.keys(m.browsers).length && { browsers: m.browsers }) };
+        if (!t.channels.stable) {
+          if (candidate(version)) throw new Error(`${version} is a release candidate: stable's first release is a release`);
+          t.channels.stable = version;
+        } else queue(t, version);
+      });
+      break;
+    }
+    case "promote": {
+      const [version] = args;
+      targets = nextTargets(now, was?.targets, (t) => {
+        if (version !== t.channels.canary) throw new Error(`${version} isn't canary's release (${t.channels.canary})`);
+        if (candidate(version)) throw new Error(`${version} is a release candidate: stable runs only a release tagged on main`);
+        t.channels.stable = version;
+      });
+      break;
+    }
+    case "share": {
+      const share = Number(args[0]);
+      if (!(Number.isInteger(share) && share >= 0 && share <= 100)) throw new Error("the share is a whole percent, 0 to 100");
+      targets = nextTargets(now, was?.targets, (t) => void (t.canary_share = share));
+      break;
+    }
+    case "halt": {
+      const reason = args.join(" ").trim();
+      if (!reason) throw new Error("say why the rollout halts");
+      targets = nextTargets(now, was?.targets, (t) => void (t.halt = reason));
+      break;
+    }
+    case "resume":
+      targets = nextTargets(now, was?.targets, (t) => void (t.halt = null));
+      break;
+    case "refresh": {
+      if (!was) throw new Error(`${PACKAGE} isn't published yet: a release publishes it first`);
+      const t = was.targets.signed;
+      const due = promotionDue(t, now);
+      targets = due ? nextTargets(now, was.targets, (n) => void (n.channels.stable = n.channels.canary)) : t;
+      if (!due && t.expires - now < 30 * DAY) targets = nextTargets(now, was.targets, () => {});
+      else if (!due) changed = false;
+      break;
+    }
+    default:
+      throw new Error(`unsupported targets change ${command}`);
+  }
+  return { targets, changed };
+}
+
 /** Writes the package: the roots, the targets and a timestamp naming them, checked under `root` before anything else. */
-function write(out, root, roots, targets, timestampVersion, now, keys) {
-  const t = text(signWith(targets, [keys.targets]));
+function write(out, root, roots, targetsFile, timestampVersion, now, keys, { allowPartialTargets = false } = {}) {
+  const t = text(targetsFile);
   const ts = signWith(
-    { _type: "timestamp", version: timestampVersion, expires: now + TIMESTAMP_LIFE, targets: { version: targets.version, sha256: createHash("sha256").update(t).digest("hex") } },
-    [keys.timestamp],
+    { _type: "timestamp", version: timestampVersion, expires: now + TIMESTAMP_LIFE, targets: { version: targetsFile.signed.version, sha256: createHash("sha256").update(t).digest("hex") } },
+    keys.timestamp,
   );
-  if (!signedBy(JSON.parse(t), root.roles.targets)) throw new Error(`UNBROWSE_TARGETS_KEY (${keys.targets.id}) isn't a targets key root ${root.version} names`);
+  if (allowPartialTargets ? !targetsFile.signatures.some((s) => root.roles.targets.keys.some((id) => id.toLowerCase() === s.keyid.toLowerCase()) && verifyBy(s.keyid.toLowerCase(), Buffer.from(canonical(targetsFile.signed)), s.sig)) : !signedBy(targetsFile, root.roles.targets)) throw new Error(`UNBROWSE_TARGETS_KEY signatures don't meet the targets threshold root ${root.version} names`);
   if (!signedBy(ts, root.roles.timestamp)) throw new Error(`UNBROWSE_TIMESTAMP_KEY (${keys.timestamp.id}) isn't a timestamp key root ${root.version} names`);
+  writeSignedPackage(out, roots, JSON.parse(t), ts);
+  return { targets: JSON.parse(t), timestamp: ts };
+}
+
+function writeSignedPackage(out, roots, targets, timestamp) {
   rmSync(out, { recursive: true, force: true });
   mkdirSync(join(out, "root"), { recursive: true });
   for (const f of existsSync(roots) ? readdirSync(roots).filter((f) => /^\d+\.root\.json$/.test(f)) : []) copyFileSync(join(roots, f), join(out, "root", f));
-  writeFileSync(join(out, "targets.json"), t);
-  writeFileSync(join(out, "timestamp.json"), text(ts));
+  writeFileSync(join(out, "targets.json"), text(targets));
+  writeFileSync(join(out, "timestamp.json"), text(timestamp));
   const repository = process.env.GITHUB_REPOSITORY && { type: "git", url: `git+${process.env.GITHUB_SERVER_URL || "https://github.com"}/${process.env.GITHUB_REPOSITORY}.git` };
   const pkg = {
     name: PACKAGE,
-    version: `1.0.${timestampVersion}`,
+    version: `1.0.${timestamp.signed.version}`,
     description: "Unbrowse's signed update metadata: the roots, the releases each channel runs, and a timestamp. Nodes read it to update.",
     license: "Apache-2.0",
     ...(repository && { repository }),
     files: ["root", "targets.json", "timestamp.json"],
   };
   writeFileSync(join(out, "package.json"), text(pkg));
-  return { targets: JSON.parse(t), timestamp: ts };
+}
+
+function verifyReleaseInputs(manifestDir, inventoryDir, version, releaseKey) {
+  if (!manifestDir || !inventoryDir || !version) throw new Error("release co-signing needs a version, signed manifest and signed artifact inventory");
+  const manifestBytes = readFileSync(join(manifestDir, "manifest.json"));
+  const manifest = JSON.parse(manifestBytes);
+  const manifestSignature = readFileSync(join(manifestDir, "manifest.sig"), "utf8").trim();
+  if (manifest.version !== version || !verifyBy(releaseKey, manifestBytes, manifestSignature)) throw new Error("release manifest version or signature is invalid");
+  if (typeof manifest.min_version !== "string" || !manifest.platforms || !manifest.browsers) throw new Error("release manifest is missing versions or package maps");
+
+  const inventory = JSON.parse(readFileSync(join(inventoryDir, "release-artifacts.json"), "utf8"));
+  const releaseRole = { keys: [releaseKey], threshold: 1 };
+  if (inventory.signed?._type !== "release-artifacts" || inventory.signed.version !== version || !signedBy(inventory, releaseRole)) throw new Error("release artifact inventory version or signature is invalid");
+  const expected = inventory.signed.artifacts;
+  if (!expected || typeof expected !== "object" || Array.isArray(expected)) throw new Error("release artifact inventory is malformed");
+  const packages = readdirSync(manifestDir).filter((name) => name.endsWith(".tgz") || name.endsWith(".whl")).sort();
+  const expectedNames = Object.keys(expected).sort();
+  if (canonical(packages) !== canonical(expectedNames)) throw new Error("release package set differs from the signed artifact inventory");
+  for (const [name, digest] of Object.entries(expected)) {
+    if (!/^[0-9a-f]{64}$/.test(digest) || createHash("sha256").update(readFileSync(join(manifestDir, name))).digest("hex") !== digest) {
+      throw new Error(`${name} differs from the signed artifact inventory`);
+    }
+  }
+
+  const checkMap = (map, prefix) => {
+    if (!map || typeof map !== "object" || Array.isArray(map)) throw new Error(`release manifest ${prefix} package map is invalid`);
+    for (const [platform, packageInfo] of Object.entries(map)) {
+      if (packageInfo.name !== `@unbrowse/${prefix}${platform}` || !packageInfo.integrity?.startsWith("sha512-")) throw new Error(`release manifest package ${platform} is malformed`);
+      const name = `unbrowse-${prefix}${platform}-${version}.tgz`;
+      const actual = `sha512-${createHash("sha512").update(readFileSync(join(manifestDir, name))).digest("base64")}`;
+      if (actual !== packageInfo.integrity) throw new Error(`${name} differs from the signed release manifest`);
+    }
+  };
+  checkMap(manifest.platforms, "");
+  checkMap(manifest.browsers, "browser-");
+  return manifest;
+}
+
+function verifyRootCopy(input, roots) {
+  const folder = join(input, "root");
+  const expected = existsSync(roots) ? readdirSync(roots).filter((name) => /^\d+\.root\.json$/.test(name)).sort() : [];
+  const actual = existsSync(folder) ? readdirSync(folder).filter((name) => /^\d+\.root\.json$/.test(name)).sort() : [];
+  if (canonical(actual) !== canonical(expected)) throw new Error("partial metadata root chain differs from the trusted checkout");
+  for (const name of expected) {
+    if (!readFileSync(join(folder, name)).equals(readFileSync(join(roots, name)))) throw new Error(`${name} differs from the trusted checkout`);
+  }
+}
+
+function appendTargetsSummary(path, command, was, targetsFile) {
+  if (!path) return;
+  const previous = was ? was.targets.signed : null;
+  const compact = JSON.stringify(targetsFile.signed).replace(/[<>&`]/g, (char) => ({ "<": "\\u003c", ">": "\\u003e", "&": "\\u0026", "`": "\\u0060" })[char]);
+  const summary = [
+    "### Targets change awaiting co-signature",
+    "",
+    `Requested action: ${JSON.stringify(command)}`,
+    `Prior targets version: ${previous?.version ?? "none"}`,
+    `Proposed targets version: ${targetsFile.signed.version}`,
+    `Stable: ${JSON.stringify(previous?.channels?.stable ?? null)} → ${JSON.stringify(targetsFile.signed.channels.stable)}`,
+    `Canary: ${JSON.stringify(previous?.channels?.canary ?? null)} → ${JSON.stringify(targetsFile.signed.channels.canary)}`,
+    `Minimum version: ${JSON.stringify(previous?.min_version ?? null)} → ${JSON.stringify(targetsFile.signed.min_version)}`,
+    `Halt: ${JSON.stringify(previous?.halt ?? null)} → ${JSON.stringify(targetsFile.signed.halt)}`,
+    `Targets expiry: ${targetsFile.signed.expires}`,
+    "",
+    "Recomputed signed targets payload (compact JSON):",
+    "",
+    "```json",
+    compact,
+    "```",
+    "",
+  ].join("\n");
+  writeFileSync(path, summary, { flag: "a" });
 }
 
 function option(args, name) {
@@ -310,18 +508,33 @@ export async function main(argv) {
   const args = [...argv];
   const out = option(args, "--out");
   const from = option(args, "--from");
+  const githubOutput = option(args, "--github-output") ?? process.env.GITHUB_OUTPUT;
+  const githubSummary = option(args, "--github-summary") ?? process.env.GITHUB_STEP_SUMMARY;
+  const action = option(args, "--action");
+  const value = option(args, "--value");
+  const releaseVersion = option(args, "--release-version");
+  const manifestDir = option(args, "--manifest-dir");
+  const inventoryDir = option(args, "--inventory-dir");
+  const mainUpdates = option(args, "--main-updates");
   const roots = option(args, "--roots") ?? join(repo, "unbrowse-node", "updates", "root");
   const releaseKey = option(args, "--release-key") ?? releaseKeyIn(join(repo, "unbrowse-node", "app", "src", "update.rs"));
   const now = Number(option(args, "--now") ?? Math.floor(Date.now() / 1000));
   const [command, ...rest] = args;
 
-  if (command === "root-new") {
+  if (command === "root-new" || command === "root-rotate") {
     const [file] = rest;
     const days = Number(option(rest, "--days") ?? 365);
     const roles = { root: role(option(rest, "--root")), targets: role(option(rest, "--targets")), timestamp: role(option(rest, "--timestamp")) };
-    const was = trustedRoot(releaseKey, roots, 0);
+    const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+    const was = trustedRoot(releaseKey, roots, 0, offline);
+    if (roles.root.threshold < 2) throw new Error("a rotated root needs at least two offline root keys");
+    const roleSets = [roles.root.keys, roles.targets.keys, roles.timestamp.keys];
+    if (roleSets.some((set) => set.includes(releaseKey))) throw new Error("root 2 and its online roles must exclude the built-in release key");
+    if (roleSets[0].some((id) => roleSets[1].includes(id) || roleSets[2].includes(id)) || roleSets[1].some((id) => roleSets[2].includes(id))) {
+      throw new Error("root, targets and timestamp roles must use distinct keys");
+    }
     writeFileSync(file, text({ signed: { _type: "root", version: was.version + 1, expires: now + days * DAY, roles }, signatures: [] }));
-    console.log(`root ${was.version + 1} in ${file}: now sign it with ${was.roles.root.threshold} of root ${was.version}'s keys and ${roles.root.threshold} of its own (root-sign)`);
+    console.log(`root ${was.version + 1} in ${file}: sign it offline with ${was.roles.root.threshold} of root ${was.version}'s keys, then ${roles.root.threshold} of its new root keys (root-sign)`);
     return;
   }
   if (command === "root-sign") {
@@ -338,7 +551,10 @@ export async function main(argv) {
 
   if (command === "root-check") {
     // From 0, so a root already expired reaches the notice rather than trustedRoot's refusal.
-    const root = trustedRoot(releaseKey, roots, 0);
+    const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+    checkPublishedRoot2(roots, releaseKey, offline);
+    const root = trustedRoot(releaseKey, roots, 0, offline);
+    requireCoSignerOnMain(root, mainUpdates);
     const notice = rootNotice(root, now);
     if (notice) {
       console.log(`::error::${notice}`);
@@ -348,73 +564,92 @@ export async function main(argv) {
     return;
   }
 
+  if (command === "co-sign") {
+    const [input] = rest;
+    const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+    checkPublishedRoot2(join(repo, "unbrowse-node", "updates", "root"), releaseKey, offline);
+    const root = trustedRoot(releaseKey, roots, now, offline);
+    if (!input || !out || !action) throw new Error("usage: updates.mjs co-sign <partial-package> --action <command> --out <dir>");
+    const targetsFile = JSON.parse(readFileSync(join(input, "targets.json"), "utf8"));
+    const signer = [key("UNBROWSE_TARGETS_KEY_2", root)];
+    if (!root.roles.targets.keys.some((id) => id.toLowerCase() === signer[0].id.toLowerCase())) throw new Error("UNBROWSE_TARGETS_KEY_2 isn't a targets key named by the trusted root");
+    const priorTimestamp = JSON.parse(readFileSync(join(input, "timestamp.json"), "utf8"));
+    const priorTargetsBytes = readFileSync(join(input, "targets.json"));
+    if (!signedBy(priorTimestamp, root.roles.timestamp) || priorTimestamp.signed.targets?.sha256 !== createHash("sha256").update(priorTargetsBytes).digest("hex")) {
+      throw new Error("partial metadata timestamp is not valid under the trusted root");
+    }
+    if (targetsFile.signed?._type !== "targets" || priorTimestamp.signed.targets.version !== targetsFile.signed.version || priorTimestamp.signed.expires <= now) {
+      throw new Error("partial targets and timestamp versions or expiry are invalid");
+    }
+    verifyRootCopy(input, roots);
+
+    const was = await current(from);
+    if (was && (!signedBy(was.targets, root.roles.targets) || !signedBy(was.timestamp, root.roles.timestamp) ||
+      was.timestamp.signed.targets?.version !== was.targets.signed.version ||
+      was.timestamp.signed.targets?.sha256 !== createHash("sha256").update(text(was.targets)).digest("hex"))) {
+      throw new Error(`${PACKAGE} now isn't valid current metadata under root ${root.version}`);
+    }
+    const signedAt = priorTimestamp.signed.expires - TIMESTAMP_LIFE;
+    if (!Number.isSafeInteger(signedAt) || signedAt <= 0 || signedAt > now || now - signedAt > TIMESTAMP_LIFE) throw new Error("partial metadata timestamp was signed outside its allowed time window");
+    const manifest = action === "release" ? verifyReleaseInputs(manifestDir, inventoryDir, releaseVersion, releaseKey) : undefined;
+    if (action !== "release" && (manifestDir || inventoryDir || releaseVersion)) throw new Error("release inventory inputs are only valid for a release action");
+    const actionArgs = action === "release" ? [releaseVersion] : value === undefined ? [] : [value];
+    const recomputed = changedTargets(action, actionArgs, was, signedAt, manifest);
+    if (!recomputed.changed) throw new Error("the requested command does not change targets and cannot need a co-signature");
+    if (canonical(targetsFile.signed) !== canonical(recomputed.targets)) throw new Error("partial targets differ from the independently recomputed requested change");
+
+    const valid = new Set();
+    for (const signature of targetsFile.signatures ?? []) {
+      const id = signature.keyid.toLowerCase();
+      if (!root.roles.targets.keys.some((keyId) => keyId.toLowerCase() === id) || valid.has(id) || !verifyBy(id, Buffer.from(canonical(targetsFile.signed)), signature.sig)) {
+        throw new Error("partial targets contain an invalid, duplicate or untrusted signature");
+      }
+      valid.add(id);
+    }
+    if (valid.size !== root.roles.targets.threshold - 1) throw new Error("partial targets do not contain exactly the signatures expected before co-signing");
+    for (const k of signer) {
+      if (valid.has(k.id.toLowerCase())) throw new Error("the co-signer must be distinct from the first targets signer");
+      targetsFile.signatures.push(...signWith(targetsFile.signed, [k]).signatures);
+      valid.add(k.id.toLowerCase());
+    }
+    if (!signedBy(targetsFile, root.roles.targets)) throw new Error(`co-signature does not meet the targets threshold root ${root.version} names`);
+    const timestampKey = key("UNBROWSE_TIMESTAMP_KEY", root);
+    const timestamp = signWith({ ...priorTimestamp.signed, expires: now + TIMESTAMP_LIFE, targets: { version: targetsFile.signed.version, sha256: createHash("sha256").update(text(targetsFile)).digest("hex") } }, [timestampKey]);
+    if (!signedBy(timestamp, root.roles.timestamp)) throw new Error("UNBROWSE_TIMESTAMP_KEY isn't a timestamp key named by the trusted root");
+    writeSignedPackage(out, roots, targetsFile, timestamp);
+    console.log(`co-signed targets ${targetsFile.signed.version} with ${[...valid].join(", ")}`);
+    return;
+  }
+
   if (!out) throw new Error("--out <dir> says where the package goes");
-  const root = trustedRoot(releaseKey, roots, now);
+  const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+  checkPublishedRoot2(join(repo, "unbrowse-node", "updates", "root"), releaseKey, offline);
+  const root = trustedRoot(releaseKey, roots, now, offline);
   const was = await current(from);
   if (was) {
-    if (!signedBy(was.targets, root.roles.targets) || !signedBy(was.timestamp, root.roles.timestamp)) {
+    if (!signedBy(was.targets, root.roles.targets) || !signedBy(was.timestamp, root.roles.timestamp) ||
+      was.timestamp.signed.targets?.version !== was.targets.signed.version ||
+      was.timestamp.signed.targets?.sha256 !== createHash("sha256").update(text(was.targets)).digest("hex")) {
       throw new Error(`${PACKAGE} now isn't signed by the keys root ${root.version} names: nodes would refuse what follows it`);
     }
   }
-  const keys = { targets: key("UNBROWSE_TARGETS_KEY"), timestamp: key("UNBROWSE_TIMESTAMP_KEY") };
-  const tsVersion = (was?.timestamp.signed.version ?? 0) + 1;
-  let targets;
-  switch (command) {
-    case "release": {
-      const [version, dist] = rest;
-      const m = JSON.parse(readFileSync(join(dist, "manifest.json"), "utf8"));
-      if (m.version !== version) throw new Error(`${dist}/manifest.json is for ${m.version}, not ${version}`);
-      targets = nextTargets(now, was?.targets, (t) => {
-        t.min_version ??= m.min_version;
-        t.min_wanted = m.min_version;
-        // The browser add-on's packages, apart from the node's since the browser became optional; an older release has none.
-        t.releases[version] = { platforms: m.platforms, ...(m.browsers && Object.keys(m.browsers).length && { browsers: m.browsers }) };
-        if (!t.channels.stable) {
-          if (candidate(version)) throw new Error(`${version} is a release candidate: stable's first release is a release`);
-          t.channels.stable = version;
-        }
-        // Signing a release again (a rerun) leaves it where it is, its clock running.
-        else queue(t, version);
-      });
-      break;
-    }
-    case "promote": {
-      const [version] = rest;
-      targets = nextTargets(now, was?.targets, (t) => {
-        if (version !== t.channels.canary) throw new Error(`${version} isn't canary's release (${t.channels.canary})`);
-        if (candidate(version)) throw new Error(`${version} is a release candidate: stable runs only a release tagged on main`);
-        t.channels.stable = version;
-      });
-      break;
-    }
-    case "share": {
-      const share = Number(rest[0]);
-      if (!(Number.isInteger(share) && share >= 0 && share <= 100)) throw new Error("the share is a whole percent, 0 to 100");
-      targets = nextTargets(now, was?.targets, (t) => void (t.canary_share = share));
-      break;
-    }
-    case "halt": {
-      const reason = rest.join(" ").trim();
-      if (!reason) throw new Error("say why the rollout halts");
-      targets = nextTargets(now, was?.targets, (t) => void (t.halt = reason));
-      break;
-    }
-    case "resume":
-      targets = nextTargets(now, was?.targets, (t) => void (t.halt = null));
-      break;
-    case "refresh": {
-      if (!was) throw new Error(`${PACKAGE} isn't published yet: a release publishes it first`);
-      const t = was.targets.signed;
-      const due = promotionDue(t, now);
-      targets = due ? nextTargets(now, was.targets, (n) => void (n.channels.stable = n.channels.canary)) : t;
-      // Targets close to expiring are signed again with the next timestamp.
-      if (!due && t.expires - now < 30 * DAY) targets = nextTargets(now, was.targets, () => {});
-      break;
-    }
-    default:
-      throw new Error("usage: updates.mjs release|promote|share|halt|resume|refresh|root-new|root-sign|root-check … (see the top of updates.mjs)");
+  // Stable's first release is a release, so a candidate that comes before any (13.0.0-rc.N on `next` ahead of 13.0.0)
+  // changes no metadata: it ships to npm without @unbrowse/updates, and its nodes read no channel until the release.
+  if (command === "release" && candidate(rest[0]) && !was?.targets.signed.channels?.stable) {
+    if (githubOutput) writeFileSync(githubOutput, "targets_changed=false\ncosign_required=false\npublished=false\n", { flag: "a" });
+    console.log(`${PACKAGE}: ${rest[0]} is a release candidate and stable has no release yet, so no update metadata is published`);
+    return;
   }
-  const done = write(out, root, roots, targets, tsVersion, now, keys);
+  const keys = { timestamp: [key("UNBROWSE_TIMESTAMP_KEY", root)] };
+  const tsVersion = (was?.timestamp.signed.version ?? 0) + 1;
+  const changeArgs = command === "release" ? rest.slice(0, 1) : rest;
+  const releaseManifest = command === "release" ? JSON.parse(readFileSync(join(rest[1], "manifest.json"), "utf8")) : undefined;
+  const { targets, changed: targetsChanged } = changedTargets(command, changeArgs, was, now, releaseManifest);
+  const targetFile = targetsChanged ? signWith(targets, roleKeys("UNBROWSE_TARGETS_KEY", root.roles.targets, root, { allowPartial: true })) : was.targets;
+  const done = write(out, root, roots, targetFile, tsVersion, now, keys, { allowPartialTargets: targetsChanged });
+  const cosignRequired = targetsChanged && !signedBy(targetFile, root.roles.targets);
+  if (githubOutput) writeFileSync(githubOutput, `targets_changed=${targetsChanged}\ncosign_required=${cosignRequired}\npublished=true\n`, { flag: "a" });
+  if (targetsChanged) appendTargetsSummary(githubSummary, command, was, targetFile);
   const c = done.targets.signed.channels;
   console.log(
     `${PACKAGE} 1.0.${tsVersion}: stable ${c.stable}, canary ${c.canary ?? "none"} (${done.targets.signed.canary_share}%)${done.targets.signed.waiting ? `, ${done.targets.signed.waiting} waiting` : ""}${done.targets.signed.halt ? `, halted: ${done.targets.signed.halt}` : ""}`,

@@ -33,6 +33,213 @@ pub fn trace_from_walk(capture_dir: &Path, session: &str) -> Option<Trace> {
     Trace::from_har(&har.to_string(), vec![]).ok()
 }
 
+/// Every address the walk's browser was at, fragment and all, in order, when the capture shows the record is whole;
+/// None when it doesn't, which a reader takes as a walk that may have been at an address with a fragment. Missing,
+/// unverifiable or contradictory evidence never reads as clean.
+///
+/// The record is whole only when every one of these holds ([`addresses_in`]):
+/// - every line of the capture reads as JSON (a line that doesn't may have been any of these);
+/// - the capture says it records addresses (`addresses`), before any request, address or target line;
+/// - it closes with exactly one line (`addresses_end`), after every request, address and target line, whose count
+///   matches the `address` and `target` lines it holds, that says no line failed to reach the file, that says the
+///   walk lost none of the browser's events (`missed` is 0, and present), and that says the walk ended the record
+///   itself rather than its browser's line closing under it (`cut_off` is false, and present);
+/// - no target's recording was off (`address_off`), and it holds no exchange of another kind than this walk writes
+///   (an `exchange` line ties to no frame);
+/// - every address and target line has its address as text and a time, and every target line its target;
+/// - every request has its id and a time, and came from somewhere the record covers: a request of an attached target
+///   (its id is the request's prefix) only after that target's own address was recorded; a request of the page's
+///   frames only after an address of that same frame was (a frame's own document arrives before its navigation is
+///   reported, so it needs one at some point; anything else it asks for needs one first). A request with no frame, or a
+///   frame the record has no address for, is not covered: nothing ties it to a place.
+pub fn addresses_from_walk(capture_dir: &Path, session: &str) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(capture_dir.join(format!("{session}.jsonl"))).ok()?;
+    addresses_in(&text)
+}
+
+/// The version of the rule [`addresses_in`] accepts a record by. Bump it whenever that rule changes (what makes a
+/// record whole, what covers a request): a route whose walk was judged by any other version, or by none, is read as one
+/// whose walk may have been at an address with a fragment (`recipe::compile_with`). 1 took the opening line's word; 2
+/// asked for a matching close and covered requests; 3 also asks that no event was lost and that every request names
+/// its frame, and reads a line that doesn't, a second close or anything outside the record as no record; 4 also asks
+/// that the walk, not its browser's line closing, ended the record (`cut_off` false, and present).
+pub const ADDRESS_READER: u32 = 4;
+
+/// [`addresses_from_walk`] over a capture's text.
+pub fn addresses_in(text: &str) -> Option<Vec<String>> {
+    let mut lines: Vec<serde_json::Value> = Vec::new();
+    for l in text.lines().filter(|l| !l.trim().is_empty()) {
+        lines.push(serde_json::from_str(l).ok()?);
+    }
+    let kind = |v: &serde_json::Value| v.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+    let t = |v: &serde_json::Value| v.get("t").and_then(|t| t.as_f64());
+    let text_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+    let tracked = |k: &str| matches!(k, "request" | "address" | "target");
+    // Opened before anything it records, and closed once, after everything it records.
+    let opened = lines.iter().position(|v| kind(v) == "addresses" && v.get("recorded").and_then(|r| r.as_bool()) == Some(true))?;
+    if lines[..opened].iter().any(|v| tracked(&kind(v))) {
+        return None;
+    }
+    let ends: Vec<usize> = lines.iter().enumerate().filter(|(_, v)| kind(v) == "addresses_end").map(|(i, _)| i).collect();
+    let [closed] = ends[..] else { return None };
+    if lines[closed..].iter().any(|v| tracked(&kind(v))) {
+        return None;
+    }
+    if lines.iter().any(|v| matches!(kind(v).as_str(), "address_off" | "exchange")) {
+        return None;
+    }
+    let recorded: Vec<&serde_json::Value> = lines.iter().filter(|v| matches!(kind(v).as_str(), "address" | "target")).collect();
+    let end = &lines[closed];
+    let whole = end.get("written").and_then(|n| n.as_u64()) == Some(recorded.len() as u64)
+        && end.get("failed").and_then(|f| f.as_bool()) == Some(false)
+        && end.get("missed").and_then(|m| m.as_u64()) == Some(0)
+        && end.get("cut_off").and_then(|c| c.as_bool()) == Some(false);
+    if !whole {
+        return None;
+    }
+    // Each address with its place: an attached target's own (by its session), or a frame of the page's (by its id).
+    let mut targets: Vec<(String, f64)> = Vec::new();
+    let mut frames: Vec<(String, f64)> = Vec::new();
+    let mut urls = Vec::new();
+    for v in &recorded {
+        let (Some(url), Some(at)) = (text_of(v, "url"), t(v)) else { return None };
+        if kind(v) == "target" {
+            targets.push((text_of(v, "session").filter(|s| !s.is_empty())?, at));
+        } else if v.get("session").is_none_or(|x| x.is_null()) {
+            // An address of the page's own session: tied to its frame, when it names one.
+            if let Some(frame) = text_of(v, "frame").filter(|f| !f.is_empty()) {
+                frames.push((frame, at));
+            }
+        }
+        urls.push(url);
+    }
+    for r in lines.iter().filter(|v| kind(v) == "request") {
+        let (Some(id), Some(at)) = (text_of(r, "requestId").filter(|i| !i.is_empty()), t(r)) else { return None };
+        let frame = text_of(r, "frameId").unwrap_or_default();
+        let covered = match id.split_once(':') {
+            Some((target, _)) => targets.iter().any(|(s, when)| s == target && *when <= at),
+            None if frame.is_empty() => false,
+            None if text_of(r, "resourceType").as_deref() == Some("Document") => frames.iter().any(|(f, _)| *f == frame),
+            None => frames.iter().any(|(f, when)| *f == frame && *when <= at),
+        };
+        if !covered {
+            return None;
+        }
+    }
+    Some(urls)
+}
+
+#[cfg(test)]
+mod addresses_tests {
+    /// A walk's capture records every address its browser was at, fragment and all: a navigation of any frame (its
+    /// fragment reported apart), the page's own and one inside it, and a move within a document. A capture that doesn't record
+    /// addresses says nothing, which is not the same as a walk that was at none with a fragment.
+    #[test]
+    fn a_walk_records_every_address_its_page_was_at() {
+        use agent_browser_core::session::page_address;
+        let nav = serde_json::json!({ "params": { "frame": { "id": "F1", "url": "https://bank.example.com/callback", "urlFragment": "#code=7391" } } });
+        assert_eq!(page_address("Page.frameNavigated", &nav).map(|a| a.0).as_deref(), Some("https://bank.example.com/callback#code=7391"));
+        let child = serde_json::json!({ "params": { "frame": { "id": "F2", "parentId": "F1", "url": "https://login.example.net/frame", "urlFragment": "#t=ab12" } } });
+        assert_eq!(page_address("Page.frameNavigated", &child).map(|a| a.0).as_deref(), Some("https://login.example.net/frame#t=ab12"), "a frame inside the page is an address too");
+        let hash = serde_json::json!({ "params": { "frameId": "F1", "url": "https://bank.example.com/app#/reset/ab12" } });
+        assert_eq!(page_address("Page.navigatedWithinDocument", &hash), Some(("https://bank.example.com/app#/reset/ab12".to_string(), "F1".to_string())));
+        assert_eq!(page_address("Network.requestWillBeSent", &hash), None);
+    }
+
+    /// The record of where a walk's browser was is evidence only when it is whole: it closes with a matching count and
+    /// no failed write, no target's recording was off, and every request came from a frame or a target whose address
+    /// was recorded first. Anything less is no record at all, read as a walk that may have been at an address with a
+    /// fragment.
+    #[test]
+    fn a_walks_address_record_counts_only_when_it_is_whole() {
+        let line = |v: serde_json::Value| v.to_string();
+        let marker = line(serde_json::json!({ "type": "addresses", "recorded": true, "t": 0.0 }));
+        let nav = line(serde_json::json!({ "type": "address", "t": 2.0, "url": "https://bank.example.com/start", "session": null, "frame": "F1" }));
+        let doc = line(serde_json::json!({ "type": "request", "t": 1.0, "requestId": "1.1", "resourceType": "Document", "frameId": "F1" }));
+        let call = line(serde_json::json!({ "type": "request", "t": 3.0, "requestId": "1.2", "resourceType": "Fetch", "frameId": "F1" }));
+        let end = |n: u64, failed: bool| line(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": n, "failed": failed, "missed": 0, "cut_off": false }));
+        let walk = |l: &[&String]| super::addresses_in(&l.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &end(1, false)]), Some(vec!["https://bank.example.com/start".to_string()]), "a whole record");
+        assert_eq!(walk(&[&marker, &doc, &nav, &call]), None, "no closing line");
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &end(2, false)]), None, "a count that doesn't match");
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &end(1, true)]), None, "a line failed to reach the file");
+        let off = line(serde_json::json!({ "type": "address_off", "t": 2.5, "session": "S2" }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &off, &call, &end(1, false)]), None, "a target whose moves weren't recorded");
+        // A request from an attached target whose address wasn't recorded first, or from a frame with none at all.
+        let child = line(serde_json::json!({ "type": "request", "t": 4.0, "requestId": "S2:7.1", "resourceType": "Fetch", "frameId": "F9" }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &child, &end(1, false)]), None, "a target the record doesn't cover");
+        let target = line(serde_json::json!({ "type": "target", "t": 3.5, "session": "S2", "kind": "iframe", "url": "https://id.example/cb#code=7391" }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &target, &child, &end(2, false)]).map(|a| a.len()), Some(2), "covered, its address recorded");
+        let early = line(serde_json::json!({ "type": "request", "t": 1.5, "requestId": "1.3", "resourceType": "Fetch", "frameId": "F1" }));
+        assert_eq!(walk(&[&marker, &doc, &early, &nav, &end(1, false)]), None, "a call before its frame's address was recorded");
+        let elsewhere = line(serde_json::json!({ "type": "request", "t": 5.0, "requestId": "1.4", "resourceType": "Script", "frameId": "F7" }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &elsewhere, &end(1, false)]), None, "a frame with no address recorded");
+        assert_eq!(walk(&[&doc, &nav, &call, &end(1, false)]), None, "a capture that doesn't say it records addresses");
+    }
+
+    /// A message from the browser the walk can't read is an event it lost, counted with the relay's drops: one that isn't
+    /// JSON, or a frame that wasn't UTF-8, handed on with its bad bytes replaced, that no longer reads. One that reads is
+    /// read.
+    #[test]
+    fn a_message_the_walk_cannot_read_is_a_lost_event() {
+        use agent_browser_core::session::event_lost;
+        assert!(!event_lost(r#"{"method":"Page.navigatedWithinDocument","params":{"frameId":"F1","url":"https://a.example/#t=1"}}"#));
+        assert!(event_lost(r#"{"method":"Page.navigatedWithinDocument","params":{"frameId":"F1","url":"https://a.exa"#), "cut short");
+        let mangled = String::from_utf8_lossy(&[b'{', 0xff, b'"', b'm']).into_owned();
+        assert!(event_lost(&mangled), "a frame that wasn't UTF-8");
+        assert!(event_lost(""));
+    }
+
+    /// Every field the reader trusts reads as no record when it is absent, empty, duplicated, out of order or says
+    /// otherwise than another line: events the walk knows it lost, a request with no frame, a line that isn't JSON, a
+    /// second closing line, a request after the close or before the opening, an address with no address or no time, a
+    /// request with no id or no time, a line of another kind of capture. Only the whole, consistent record is evidence.
+    #[test]
+    fn missing_or_unverifiable_address_evidence_reads_as_guarded() {
+        let line = |v: serde_json::Value| v.to_string();
+        let marker = line(serde_json::json!({ "type": "addresses", "recorded": true, "t": 0.0 }));
+        let doc = line(serde_json::json!({ "type": "request", "t": 1.0, "requestId": "1.1", "resourceType": "Document", "frameId": "F1" }));
+        let nav = line(serde_json::json!({ "type": "address", "t": 2.0, "url": "https://bank.example.com/start", "session": null, "frame": "F1" }));
+        let call = line(serde_json::json!({ "type": "request", "t": 3.0, "requestId": "1.2", "resourceType": "Fetch", "frameId": "F1" }));
+        let end = |v: serde_json::Value| line(v);
+        let closing = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 1, "failed": false, "missed": 0, "cut_off": false }));
+        let walk = |l: &[&str]| super::addresses_in(&l.join("\n"));
+        assert!(walk(&[&marker, &doc, &nav, &call, &closing]).is_some(), "the whole record is evidence");
+        let lost = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 1, "failed": false, "missed": 3, "cut_off": false }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &lost]), None, "the walk lost events, one may have been a move to a fragment");
+        let unsaid = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 1, "failed": false }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &unsaid]), None, "a close that doesn't say whether events were lost");
+        // The browser's line closed under the walk (it went, or its connection broke): the walk didn't end the record.
+        let cut = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 1, "failed": false, "missed": 0, "cut_off": true }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &cut]), None, "a record its source ended, not the walk");
+        let silent = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 1, "failed": false, "missed": 0 }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &silent]), None, "a close that doesn't say who ended the record");
+        let frameless = line(serde_json::json!({ "type": "request", "t": 4.0, "requestId": "1.3", "resourceType": "Ping", "frameId": "" }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &frameless, &closing]), None, "a request tied to no frame");
+        let unnamed = line(serde_json::json!({ "type": "request", "t": 4.0, "requestId": "1.3", "resourceType": "Fetch" }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &unnamed, &closing]), None, "a request naming no frame");
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, "{not json", &closing]), None, "a line that doesn't read");
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &closing, &closing]), None, "two closing lines");
+        assert_eq!(walk(&[&marker, &doc, &nav, &closing, &call]), None, "a request after the close");
+        assert_eq!(walk(&[&doc, &marker, &nav, &call, &closing]), None, "a request before the record opened");
+        let nowhere = line(serde_json::json!({ "type": "address", "t": 2.0, "session": null, "frame": "F1" }));
+        assert_eq!(walk(&[&marker, &doc, &nowhere, &call, &closing]), None, "an address with no address");
+        let timeless = line(serde_json::json!({ "type": "address", "url": "https://bank.example.com/start", "session": null, "frame": "F1" }));
+        assert_eq!(walk(&[&marker, &doc, &timeless, &call, &closing]), None, "an address with no time");
+        let untimed = line(serde_json::json!({ "type": "request", "requestId": "1.2", "resourceType": "Fetch", "frameId": "F1" }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &untimed, &closing]), None, "a request with no time");
+        let anonymous = line(serde_json::json!({ "type": "request", "t": 3.0, "resourceType": "Fetch", "frameId": "F1" }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &anonymous, &closing]), None, "a request with no id");
+        let theirs = line(serde_json::json!({ "type": "exchange", "t": 3.5, "entry": {} }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &theirs, &closing]), None, "an exchange of another kind of capture");
+        let blank_target = line(serde_json::json!({ "type": "target", "t": 2.5, "session": "", "kind": "iframe", "url": "https://x.example/" }));
+        let two = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 2, "failed": false, "missed": 0, "cut_off": false }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &blank_target, &call, &two]), None, "a target naming no target");
+        let other_frame = line(serde_json::json!({ "type": "address", "t": 2.0, "url": "https://bank.example.com/start", "session": null, "frame": "F2" }));
+        assert_eq!(walk(&[&marker, &doc, &other_frame, &call, &closing]), None, "an address of another frame covers nothing here");
+    }
+}
+
 /// What the browser saw the page's own code do, call by call. Two kinds of sighting, both read from the walk's log:
 /// what the page built when it signed (`UNBROWSE_SIGN_PROBE=1`: each header the probe saw, its value, the call, and
 /// the string the page's code hashed just before), and the stack that sent each of the page's own calls, which the

@@ -1,15 +1,15 @@
 ---
-sut_path: /private/tmp/claude-501/-Users-lewistham-unbrowse/5b85a6cb-e9d4-4f8a-9232-a6da19ecd1b4/scratchpad/antithesis
+sut_path: <checkout>/antithesis
 commit: e96f00c1e97085c40dd1455335a4d75bd7fb5c09
 updated: 2026-10-30
 external_references:
-  - path: /Users/lewistham/unbrowse/papers/protocol.md
+  - path: <checkout>/papers/protocol.md
     why: Numbered protocol requirements (R2, R3, R6, R7) read as claims to test.
-  - path: /Users/lewistham/unbrowse/papers/economy.md
+  - path: <checkout>/papers/economy.md
     why: Fee rail, split, bond, withholding, vesting, burn, read as claims to test.
   - path: AGENTS.md, CLAUDE.md (repo root)
     why: Network rules ("one owner is one source", standing from the registry); fixes stated as properties.
-  - path: /private/tmp/claude-501/-Users-lewistham-unbrowse/5b85a6cb-e9d4-4f8a-9232-a6da19ecd1b4/scratchpad/autofetch (branch autonomous-fetch, PR #53)
+  - path: <checkout>/autofetch (branch autonomous-fetch, PR #53)
     why: The no-approval spending path; read as a lead by the wildcard focus.
 ---
 
@@ -167,3 +167,18 @@ These are short versions; full context is in each evidence file.
 7. **Registry cost:** what does an ERC-8004 identity cost, and is `checked` meant to carry weight on a devnet with no registry?
 8. **Superseded listing versions:** are they equal choices (R2.6), or does the newest win (R2.18)?
 9. ~~The deck's disk-full update~~ **Resolved.** The deck's update ran through its own hand-written `~/.local/bin/unbrowse` script, not through `update.rs`. That script was made fail-safe on 2026-10-30. One finding remains: `api.rs:899` tells users to run `unbrowse update`, and no such command exists.
+
+## Route coins (11 November 2026)
+
+The bond, vesting, route stakes and server shares are gone, so four properties above are retired and replaced in the
+workload (`helper_invariants.py`, after `unbrowse-settlement/test/lean/Invariants.t.sol`):
+
+| Retired | In its place |
+|---|---|
+| `settlement-unb-covers-every-bond` | `settlement-holds-no-unb`: Settlement holds no UNB at all |
+| `vesting-stays-withdrawable` | `the-route-share-stays-withdrawable`: `CoinFetch.withdraw` fits a block for every contributor it owes |
+| `serving-share-pays-the-node-that-served` | `only-a-claims-contributors-are-owed`: the fetch owes a claim's route share only to the credited contributor of an entry it paid |
+| `holding-on-chain-converges-to-held-json` | none: holding is no longer on chain |
+
+`settlement-usdc-equals-its-liabilities` stands, as deposits + escrow + burn buffer + `heldRoute`, and
+`the-fetch-holds-exactly-what-it-owes` (`CoinFetch`'s USDC equals its `accounted`) is new.

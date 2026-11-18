@@ -1,0 +1,964 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.28;
+
+import {Test} from "forge-std/Test.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {UNB} from "../../src/lean/UNB.sol";
+import {RouteCoins} from "../../src/coins/RouteCoins.sol";
+import {CoinStakes} from "../../src/coins/CoinStakes.sol";
+import {CoinFetch} from "../../src/coins/CoinFetch.sol";
+import {CoinBounties} from "../../src/coins/CoinBounties.sol";
+import {CoinState, ICoinBounties, ICoinSettlement, ICoinStakes} from "../../src/coins/ICoins.sol";
+import {QuintSettlement, QuintUnbPool, QuintUSDC} from "./utils/QuintMocks.sol";
+
+/// @notice Replays a trace of the Quint model (`spec/coins/coins.qnt`, module `coins_current`; fixtures written by
+///         `spec/coins/traces.sh` through `itf-to-steps.mjs`) against the real contract set, and after every step
+///         compares the chain with what the model says it holds.
+///
+///         The set is the real one (`RealStackBase`'s): `RouteCoins`, `CoinStakes`, `CoinFetch` and `CoinBounties`;
+///         Settlement and UNB's pool are the model's (`QuintMocks`). It is deployed at the model's own numbers (supply
+///         1,000,000, all on the curve, virtual UNB 3,000, fee 1%, snipe 50% over 5 minutes), so one base unit is one
+///         model unit; a model minute is
+///         60 s and a model epoch (1,440 minutes) is Settlement's day. The fetch's window is the least the contract
+///         takes (the snipe window, 300 s) and its drift bound the widest (10%), the settings that park the fewest
+///         fetches; every exit delay and the fetch delay are the model's.
+///
+///         Each step's expected rows (`code, a, b, c, value`; see `itf-to-steps.mjs`) are read from the contracts and
+///         compared exactly, unless a named departure (`Departure`) covers the difference. Every departure is the
+///         contracts' documented behaviour (`src/coins/README.md`, "Where this departs from the spec or the model") or
+///         a property of the contracts' arithmetic, stated with its bound; a difference it covers is recorded in
+///         `departures`,
+///         and a difference nothing covers fails with the step, the field, and both numbers. A departure that sends the
+///         contracts down another path than the model's (a parked fetch, a limit filled differently) ends the replay at
+///         that step, recorded in `stoppedBy`: what follows is no longer the same trace.
+abstract contract QuintCoinsReplay is Test {
+    // ─────────────────────────────────────────────── the model's numbers
+
+    uint256 internal constant M_SUPPLY = 1_000_000;
+    uint256 internal constant M_VIRTUAL_UNB = 3000;
+    uint256 internal constant START = 1_800_000_000;
+    uint256 internal constant MINUTE = 60;
+    /// @dev The model's opening balances (`UNB0`, `USDC_EACH`, `SWAP_USDC0`).
+    uint256 internal constant USDC_EACH = 100_000;
+    uint256 internal constant SWAP_USDC0 = 100_000;
+    uint256 internal constant SWAP_UNB0 = 100_000;
+    /// @dev `fees.contributor` and `fees.website` (the route's 65%, the site's 30%; the burn takes the rest).
+    uint256 internal constant ROUTE_BPS = 6500;
+    uint256 internal constant SITE_BPS = 3000;
+
+    // Accounts and keys, as `itf-to-steps.mjs` numbers them.
+    uint256 internal constant N_WALLETS = 7;
+    uint256 internal constant PLATFORM = 7;
+    uint256 internal constant BURNED = 8;
+    uint256 internal constant BOUNTIES = 9;
+    uint256 internal constant STAKES = 10;
+    uint256 internal constant SWAP = 11;
+    uint256 internal constant WEBSITE = 12;
+    uint256 internal constant BURN_BUFFER = 13;
+    uint256 internal constant BONDS = 14;
+
+    // ─────────────────────────────────────────────── departures
+
+    /// @dev Holders are paid through a running sum (`CoinStakes`, scaled 1e36) where the model floors each holder's
+    ///      share: a holder is owed at most one unit less per payout; the stakes contract holds the same total.
+    string internal constant D_RUNNING_SUM = "running-sum rounding";
+    /// @dev The contracts pay by pull where the model pushes: the trade fee accrues to the fee recipient (compared as
+    ///      accrued plus withdrawn); a bounty's unfilled UNB and the fetch's contributor fallback are pulled by the
+    ///      replay in the same step. Exact.
+    string internal constant D_PULL = "pull, completed in the step";
+    /// @dev The model's latest-passed flag starts true; the contracts' is unset until a counting line notes it, and a
+    ///      passed line that doesn't count leaves it alone (README departure 10). Compared once a counting line has
+    ///      noted it, and not across a non-counting passed line.
+    string internal constant D_LATEST_PASSED = "latest-passed: unset, and non-counting lines";
+    /// @dev Unstaking: the contracts keep one clock per lot, the model one per wallet at its longest delay. At the
+    ///      model's withdrawal every lot it came from is ready; exact.
+    string internal constant D_LOT_CLOCKS = "per-lot exit clocks";
+    /// @dev README departure 7: a fetch on a coin that traded within the price window, or whose price ran ahead of it,
+    ///      parks the USDC; the model's fetch buys at once. The replay completes the parked buy (`completeBuy`, which
+    ///      anyone may call) at the first later step the contracts allow it, before that step's action; meanwhile the
+    ///      rows that buy changes (the coin's curve or pool, the payer's coins and lot, the stakes contract's coins,
+    ///      UNB's pool, the trade fee) are not compared, and from the completion on everything is, exactly. It is equal
+    ///      only if nothing moved the coin's price or UNB's pool in between, the model's buy paid no snipe tax, and the
+    ///      epoch did not turn: otherwise the trace stops (`D_FETCH_DIVERGES`).
+    string internal constant D_FETCH_PARKS = "fetch parks under the price window; completed at the next step allowed";
+    string internal constant D_FETCH_DIVERGES =
+        "fetch parks under the price window; the coin moved before it could complete";
+    /// @dev README departure 12: a limited bounty fills the most coins within its limit on the curve, where the model
+    ///      takes the largest of the whole, a half … a sixteenth. The trace stops when the two differ.
+    string internal constant D_LIMIT_FILL = "limit fill on the curve";
+    /// @dev README departure 13: release by use converts its 5% at the pool's steady quote, the model at spot. The
+    ///      trace stops when the two differ.
+    string internal constant D_RELEASE_QUOTE = "release by use at the steady quote";
+    /// @dev README departure 11: a release by use counts no line from the entry contributor's own party; the model
+    ///      counts every wallet's. The trace stops when that changes what is released.
+    string internal constant D_OWN_USE = "release by use skips the contributor's own lines";
+    /// @dev README departure 14 (audit round 3 H-1): a release by use buys an existing coin only at a steady price
+    ///      (`ICoinFetch.steadyPrice`) and is tried again later; the model has no price window for a release. The trace
+    ///      stops when a release has to wait.
+    string internal constant D_RELEASE_WAITS = "release by use waits for a steady price";
+    /// @dev README departure 16 (PR #549 review item 2): a bounty never launches a coin. A confirmation reverts `NoCoin`
+    ///      and a release by use gives the entry's share to the poster; the model's `approve` and `settle` launch it.
+    ///      The trace stops at that step.
+    string internal constant D_NO_COIN = "a bounty never launches a coin";
+    /// @dev README departure 17: a confirmation inside its coin's snipe window reverts `Unsteady`; the model's `approve`
+    ///      buys there. The trace stops at that approve.
+    string internal constant D_CONFIRM_SNIPE = "a confirmation waits out the snipe window";
+    /// @dev FINDING (the model): its clock is minutes, and it counts a bounty's use as every counted line at or after
+    ///      the posting minute (`bountyUsdc`: `r.t >= b.postedAt`) and lets a poster confirm on a passed line at or
+    ///      after it (`lastPassAt >= postedAt`). So a line claimed earlier in the same minute as the post counts. The
+    ///      contracts count only lines made while the bounty is open, as `coin.bounty-by-use` ("since posting") says,
+    ///      and refuse such a confirm (`NotUsedByPoster`). The trace stops there, with the numbers.
+    string internal constant F_SAME_MINUTE_USE = "FINDING (model): a line made before the post, in its minute, counts";
+    // ─────────────────────────────────────────────── the deployment
+
+    UNB internal unb;
+    QuintUSDC internal usdc;
+    QuintSettlement internal settlement;
+    QuintUnbPool internal pool;
+    RouteCoins internal rc;
+    CoinStakes internal stakes;
+    CoinFetch internal fetch;
+    CoinBounties internal bounties;
+    address[15] internal accounts;
+    uint256 internal minted;
+
+    // ─────────────────────────────────────────────── the replay's books
+
+    struct Step {
+        string kind;
+        string who;
+        string entry;
+        string key;
+        string note;
+        uint256 n;
+        uint256 time;
+        int256[] args;
+        int256[] expect;
+    }
+
+    uint256[5] internal price;
+    mapping(bytes32 field => uint256) internal slack;
+    mapping(bytes32 field => string) internal slackWhy;
+    mapping(bytes32 pair => bool) internal noted;
+    mapping(bytes32 pair => bool) internal uncountedPass;
+    mapping(uint256 bounty => bool) internal released;
+    string[] internal departures;
+    mapping(bytes32 => bool) internal departureSeen;
+    /// @dev By departure, the largest difference between the model and the contracts it covered.
+    mapping(bytes32 departure => uint256) internal largestUnder;
+    string internal stoppedBy;
+    uint256 internal stoppedAt;
+    uint256 internal steps;
+    uint256 internal compared;
+
+    // ─────────────────────────────────────────────── the replay
+
+    /// @notice Deploys the set, replays `json`'s steps, and compares after each. Returns how many steps ran.
+    function replay(string memory json) internal returns (uint256) {
+        _deploy();
+        steps = vm.parseJsonUint(json, ".count");
+        for (uint256 i; i < steps; ++i) {
+            Step memory s = _read(json, i);
+            vm.warp(START + s.time * MINUTE);
+            vm.roll(block.number + 1);
+            if (i > 0 && pending.active) _completePending(i, s);
+            if (bytes(stoppedBy).length != 0) {
+                stoppedAt = i;
+                return i;
+            }
+            if (i > 0) _act(i, s);
+            if (bytes(stoppedBy).length != 0) {
+                stoppedAt = i;
+                return i;
+            }
+            _compare(i, s);
+        }
+        return steps;
+    }
+
+    function _read(string memory json, uint256 i) private pure returns (Step memory s) {
+        string memory p = string.concat(".steps[", vm.toString(i), "]");
+        s.kind = vm.parseJsonString(json, string.concat(p, ".kind"));
+        s.who = vm.parseJsonString(json, string.concat(p, ".who"));
+        s.entry = vm.parseJsonString(json, string.concat(p, ".entry"));
+        s.key = vm.parseJsonString(json, string.concat(p, ".key"));
+        s.note = vm.parseJsonString(json, string.concat(p, ".note"));
+        s.n = vm.parseJsonUint(json, string.concat(p, ".n"));
+        s.time = vm.parseJsonUint(json, string.concat(p, ".time"));
+        s.args = vm.parseJsonIntArray(json, string.concat(p, ".args"));
+        s.expect = vm.parseJsonIntArray(json, string.concat(p, ".expect"));
+    }
+
+    // ─────────────────────────────────────────────── deploying at the model's numbers
+
+    function _deploy() private {
+        unb = new UNB();
+        usdc = new QuintUSDC();
+        settlement = new QuintSettlement(START);
+        pool = new QuintUnbPool(IERC20(address(usdc)), IERC20(address(unb)));
+        for (uint256 i; i < N_WALLETS; ++i) {
+            accounts[i] = makeAddr(string.concat("quint ", _walletName(i)));
+        }
+        accounts[PLATFORM] = makeAddr("quint platform");
+        accounts[WEBSITE] = makeAddr("quint website");
+        accounts[BURN_BUFFER] = makeAddr("quint burn buffer");
+        accounts[BONDS] = makeAddr("quint bonds");
+        accounts[SWAP] = address(pool);
+        uint256 n = vm.getNonce(address(this));
+        address stakesAt = vm.computeCreateAddress(address(this), n + 1);
+        address fetchAt = vm.computeCreateAddress(address(this), n + 2);
+        address bountiesAt = vm.computeCreateAddress(address(this), n + 3);
+        rc = new RouteCoins(
+            RouteCoins.Config({
+                unb: IERC20(address(unb)),
+                settlement: ICoinSettlement(address(settlement)),
+                bounties: bountiesAt,
+                feeRecipient: accounts[PLATFORM],
+                supply: M_SUPPLY,
+                virtualUnb: M_VIRTUAL_UNB,
+                tradeFeeBps: 100,
+                snipeStartBps: 5000,
+                snipeWindow: 5 * MINUTE
+            })
+        );
+        stakes = new CoinStakes(rc, IERC20(address(usdc)), settlement, fetchAt, 1440 * uint64(MINUTE));
+        fetch = new CoinFetch(
+            CoinFetch.Config(settlement, rc, stakes, pool, IERC20(address(usdc)), 1_500_000, 1000, 5 * MINUTE)
+        );
+        bounties = new CoinBounties(rc, stakes, settlement, pool, 5000, 500);
+        require(address(stakes) == stakesAt && address(bounties) == bountiesAt, "wiring");
+        accounts[STAKES] = address(stakes);
+        accounts[BOUNTIES] = address(bounties);
+
+        // The model's world0: UNB0, USDC_EACH each, the swap pool, and b1 listed by L, b3 by S, at 100.
+        uint256[7] memory unb0 = [uint256(12_000), 300, 300, 300, 3000, 300, 9000];
+        for (uint256 i; i < N_WALLETS; ++i) {
+            _mintUnb(accounts[i], unb0[i]);
+            usdc.mint(accounts[i], USDC_EACH);
+            vm.startPrank(accounts[i]);
+            unb.approve(address(rc), type(uint256).max);
+            unb.approve(address(bounties), type(uint256).max);
+            unb.approve(address(pool), type(uint256).max);
+            usdc.approve(address(pool), type(uint256).max);
+            vm.stopPrank();
+        }
+        _mintUnb(address(pool), SWAP_UNB0);
+        usdc.mint(address(pool), SWAP_USDC0);
+        _list(0, 3, 100); // b1, L
+        _list(3, 5, 100); // b3, S
+    }
+
+    function _mintUnb(address to, uint256 amount) private {
+        unb.faucet(to, amount);
+        minted += amount;
+    }
+
+    function _list(uint256 e, uint256 lister, uint256 p) private {
+        price[e] = p;
+        settlement.setEntry(_entryId(e), accounts[lister], _site(_routeOf(e)), p, true);
+    }
+
+    // ─────────────────────────────────────────────── each model step on the chain
+
+    function _act(uint256 i, Step memory s) private {
+        bytes32 k = keccak256(bytes(s.kind));
+        int256[] memory a = s.args;
+        if (k == keccak256("list")) {
+            if (a[3] == 1) _list(uint256(a[0]), uint256(a[1]), uint256(a[2]));
+        } else if (k == keccak256("launch")) {
+            uint256 e = _contentIndex(s.entry);
+            vm.prank(_wallet(s.who));
+            rc.launch(_entryId(e), uint256(a[0]), 0, block.timestamp, _wallet(s.who));
+        } else if (k == keccak256("buy")) {
+            (address coin, address w) = (_coin(s.key), _wallet(s.who));
+            vm.prank(w);
+            rc.buy(coin, uint256(a[0]), 0, block.timestamp, w);
+        } else if (k == keccak256("sell")) {
+            _sell(s.who, s.key, uint256(a[0]));
+        } else if (k == keccak256("stake")) {
+            address w = _wallet(s.who);
+            address coin = _coin(s.key);
+            vm.startPrank(w);
+            IERC20(coin).approve(address(stakes), uint256(a[0]));
+            stakes.stake(coin, uint256(a[0]), uint64(uint256(a[1]) * MINUTE));
+            vm.stopPrank();
+        } else if (k == keccak256("unstake")) {
+            (address coin, address w) = (_coin(s.key), _wallet(s.who));
+            for (uint256 j; j + 1 < a.length; j += 2) {
+                vm.prank(w);
+                stakes.requestUnstake(coin, uint64(uint256(a[j]) * MINUTE), uint256(a[j + 1]));
+            }
+        } else if (k == keccak256("withdraw")) {
+            _withdraw(s.who, s.key);
+        } else if (k == keccak256("claim")) {
+            _claim(s.who, s.key);
+        } else if (
+            k == keccak256("pay") || k == keccak256("pick") || k == keccak256("qualify") || k == keccak256("falseFail")
+        ) {
+            for (uint256 j; j + 5 < a.length; j += 6) {
+                _lines(
+                    i,
+                    s,
+                    uint256(a[j]),
+                    uint256(a[j + 1]),
+                    uint256(a[j + 2]),
+                    a[j + 3] == 1,
+                    a[j + 4] == 1,
+                    a[j + 5] == 1
+                );
+                if (bytes(stoppedBy).length != 0) return;
+            }
+        } else if (k == keccak256("post")) {
+            vm.prank(_wallet(s.who));
+            uint256 id = bounties.post(
+                _site(uint256(a[0])), uint256(a[1]), uint256(a[3]) * 1e9, uint64(START + uint256(a[2]) * MINUTE)
+            );
+            postStep[id] = i;
+        } else if (k == keccak256("approve")) {
+            _approve(i, s);
+        } else if (k == keccak256("settle")) {
+            _settle(i, s);
+        } else if (k == keccak256("transfer")) {
+            address from = _wallet(s.who);
+            address to = accounts[uint256(a[0])];
+            if (a[1] > 0) {
+                address coin = _coin(s.key);
+                vm.prank(from);
+                IERC20(coin).transfer(to, uint256(a[1]));
+            }
+            if (a[2] > 0) {
+                vm.prank(from);
+                unb.transfer(to, uint256(a[2]));
+            }
+        } else if (k == keccak256("swap")) {
+            address w = _wallet(s.who);
+            vm.prank(w);
+            if (a[2] == 1) pool.swapUsdcForUnb(uint256(a[0]), 0, w);
+            else pool.swapUnbForUsdc(uint256(a[0]), w);
+        }
+        // tick moves time only (set at the step's start); break, scheduleBreak, seed, feedback, equivocate and a copy's
+        // listing change nothing on chain (a broken entry's later lines arrive as failed lines).
+    }
+
+    function _sell(string memory who, string memory key, uint256 coinsIn) private {
+        address w = _wallet(who);
+        address coin = _coin(key);
+        vm.startPrank(w);
+        IERC20(coin).approve(address(rc), coinsIn);
+        rc.sell(coin, coinsIn, 0, block.timestamp, w);
+        vm.stopPrank();
+    }
+
+    function _withdraw(string memory who, string memory key) private {
+        address w = _wallet(who);
+        address coin = _coin(key);
+        ICoinStakes.Lot[] memory lots = stakes.lotsOf(coin, w);
+        uint64 longest;
+        for (uint256 j; j < lots.length; ++j) {
+            if (lots[j].delay > longest) longest = lots[j].delay;
+        }
+        for (uint256 j; j < lots.length; ++j) {
+            if (lots[j].unstaking == 0) continue;
+            // The model's clock for this withdrawal ran to the wallet's longest delay; this lot's ran to its own.
+            if (lots[j].delay < longest) _departure(D_LOT_CLOCKS);
+            vm.prank(w);
+            stakes.withdraw(coin, lots[j].delay);
+        }
+    }
+
+    function _claim(string memory who, string memory key) private {
+        uint256 c = _contentIndex(key);
+        uint256 w = _walletIndex(who);
+        address coin = _coin(key);
+        vm.prank(_wallet(who));
+        stakes.claim(coin);
+        // What the holder was owed moves to its balance, with whatever slack the owed amount carried.
+        _allow(2, w, 0, 0, slack[_field(7, c, w, 0)], slackWhy[_field(7, c, w, 0)]);
+        _allow(2, STAKES, 0, 0, slack[_field(7, c, w, 0)], slackWhy[_field(7, c, w, 0)]);
+    }
+
+    /// @dev One batch of `lines` lines on entry `e` by the step's payer, served by account `server`, as Settlement
+    ///      claims it: a counting line is reported to the bounties, the route's 65% goes to the fetch, the site's 30%
+    ///      and the burn's 5% leave, and the line is noted for the check and the latest-passed flag.
+    function _lines(
+        uint256 i,
+        Step memory s,
+        uint256 e,
+        uint256 server,
+        uint256 lines,
+        bool passed,
+        bool counting,
+        bool modelBought
+    ) private {
+        address payer = _wallet(s.who);
+        bytes32 id = _entryId(e);
+        address coin = rc.coinOf(id);
+        uint256 c = e;
+        if (passed) {
+            uint256 p = price[e];
+            uint256 route = lines * (p * ROUTE_BPS / 10_000);
+            uint256 site = lines * (p * SITE_BPS / 10_000);
+            uint256 paid = lines * p;
+            vm.prank(payer);
+            usdc.transfer(address(settlement), paid);
+            vm.startPrank(address(settlement));
+            if (counting) {
+                bounties.onCountingLine(id, payer, paid);
+                (address lister,,,) = settlement.entry(id);
+                countedLines.push(
+                    CountedLine(_routeOf(e), e, _walletIndex(s.who), block.timestamp, i, paid, lister == payer)
+                );
+            }
+            usdc.transfer(accounts[WEBSITE], site);
+            usdc.transfer(accounts[BURN_BUFFER], paid - route - site);
+            bool[7] memory earning;
+            uint256 stakedBefore;
+            if (coin != address(0)) {
+                earning = _earning(c, coin);
+                stakedBefore = _staked(coin, payer);
+            }
+            if (route > 0) {
+                usdc.transfer(address(fetch), route);
+                fetch.onLine(id, payer, route);
+            }
+            vm.stopPrank();
+            if (coin != address(0) && route > 0) {
+                for (uint256 w; w < N_WALLETS; ++w) {
+                    if (earning[w]) _allow(7, c, w, 0, 1, D_RUNNING_SUM);
+                }
+                if (fetch.parked(coin, payer) > 0) {
+                    if (!modelBought) {
+                        revert(string.concat("step ", vm.toString(i), ": the fetch parked where the model did not buy"));
+                    }
+                    // Parked for the price window or the drift bound (the mean's or the settled price's), and nothing else.
+                    (uint256 mean, uint256 spotNow) = fetch.referenceOf(coin);
+                    if (_near(spotNow, mean) && _near(spotNow, rc.settledPriceOf(coin))) {
+                        revert(string.concat("step ", vm.toString(i), ": the fetch parked with a steady price"));
+                    }
+                    (, uint64 launchedAt,,) = rc.curveOf(coin);
+                    // The model's buy paid the snipe tax; a buy completed later pays less: it can't come out equal.
+                    if (pending.active || block.timestamp < launchedAt + 5 * MINUTE) {
+                        _stop(i, D_FETCH_DIVERGES);
+                        return;
+                    }
+                    pending = Pending(true, c, coin, payer, _walletIndex(s.who), settlement.epoch());
+                    _departure(D_FETCH_PARKS);
+                }
+            }
+            // The fetch's fallback for an entry with no coin (or a part too small to buy) is pulled by its contributor.
+            (address contributor,,,) = settlement.entry(id);
+            if (contributor != address(0) && fetch.owedOf(contributor) > 0) {
+                vm.prank(contributor);
+                fetch.withdraw();
+                _departure(D_PULL);
+            }
+        }
+        if (counting || !passed) {
+            noted[_pair(e, _walletIndex(s.who))] = true;
+            uncountedPass[_pair(e, _walletIndex(s.who))] = false;
+        } else {
+            uncountedPass[_pair(e, _walletIndex(s.who))] = true;
+        }
+        uint64 ep = settlement.epoch();
+        vm.prank(address(settlement));
+        stakes.noteLine(id, payer, accounts[server], ep, passed, counting);
+    }
+
+    function _approve(uint256 i, Step memory s) private {
+        uint256 id = uint256(s.args[0]);
+        uint256 e = uint256(s.args[1]);
+        address poster = _wallet(s.who);
+        ICoinBounties.Bounty memory b = bounties.bountyOf(id);
+        (address lister,,,) = settlement.entry(_entryId(e));
+        address coinBefore = rc.coinOf(_entryId(e));
+        uint256 before = coinBefore == address(0) ? 0 : _staked(coinBefore, lister) + _staked(coinBefore, poster);
+        vm.prank(poster);
+        try bounties.confirm(id, _entryId(e), block.timestamp, type(uint256).max) {}
+        catch (bytes memory reason) {
+            if (bytes4(reason) == CoinBounties.NotUsedByPoster.selector && _usedOnlyBeforePost(id, e, poster)) {
+                _stop(i, F_SAME_MINUTE_USE, " (the poster's confirm: its counted line came before the post)");
+                return;
+            }
+            if (bytes4(reason) == CoinBounties.NoCoin.selector && coinBefore == address(0)) {
+                _stop(i, D_NO_COIN);
+                return;
+            }
+            if (bytes4(reason) == CoinBounties.Unsteady.selector && rc.snipeTaxBps(coinBefore) != 0) {
+                _stop(i, D_CONFIRM_SNIPE);
+                return;
+            }
+            assembly ("memory-safe") {
+                revert(add(reason, 0x20), mload(reason))
+            }
+        }
+        address coin = rc.coinOf(_entryId(e));
+        uint256 got = _staked(coin, lister) + _staked(coin, poster) - before;
+        if (lister == poster) got = _staked(coin, lister) - before;
+        if (got != uint256(s.args[2])) {
+            if (b.limitPrice > 0) {
+                _stop(
+                    i,
+                    D_LIMIT_FILL,
+                    string.concat(" (coins: model ", vm.toString(s.args[2]), ", contracts ", vm.toString(got), ")")
+                );
+                return;
+            }
+            revert(
+                string.concat(
+                    "step ", vm.toString(i), ": bounty granted ", vm.toString(got), ", model ", vm.toString(s.args[2])
+                )
+            );
+        }
+        _refund(id, poster);
+    }
+
+    /// @dev A settle of the model: the first for a bounty settles it and releases each used entry's share; a later one
+    ///      (the model's bounty kept a share) releases again for the entries it kept for. What the limit doesn't fill
+    ///      stays the entry's on both sides (audit round 3 H-2), and the rows compare what the bounty still holds.
+    function _settle(uint256 i, Step memory s) private {
+        uint256 id = uint256(s.args[0]);
+        address poster = _wallet(s.who);
+        uint256 held = unb.balanceOf(address(bounties));
+        if (!bounties.bountyOf(id).settled) bounties.settle(id);
+        for (uint256 j = 2; j < s.args.length; ++j) {
+            bytes32 e = _entryId(uint256(s.args[j]));
+            // Where the model's release would launch the coin: a live entry of the bounty's site with no coin yet.
+            (address lister, bytes32 site,, bool live) = settlement.entry(e);
+            bool coinless =
+                rc.coinOf(e) == address(0) && live && lister != address(0) && site == bounties.bountyOf(id).site;
+            try bounties.releaseByUse(id, e) returns (uint256 coins) {
+                if (coins > 0) released[id] = true;
+                // There the contracts give the entry's share to the poster.
+                if (coinless && bounties.releasedFor(id, e)) {
+                    _stop(i, D_NO_COIN);
+                    return;
+                }
+            } catch (bytes memory reason) {
+                // The contracts buy only at a steady price; the model has no price window for a release.
+                if (bytes4(reason) == CoinBounties.Unsteady.selector) {
+                    _stop(i, D_RELEASE_WAITS);
+                    return;
+                }
+                // Any other refusal (nothing fills at the limit, no use counted) leaves the share where it was.
+            }
+        }
+        _refund(id, poster);
+        uint256 used = held - unb.balanceOf(address(bounties)) - _refunded;
+        if (used != uint256(s.args[1])) _classifyRelease(i, id, uint256(s.args[1]), used);
+    }
+
+    /// @dev Whether the poster's counted lines on entry `e` since the post's minute all came before the post itself.
+    function _usedOnlyBeforePost(uint256 id, uint256 e, address poster) private view returns (bool any) {
+        ICoinBounties.Bounty memory b = bounties.bountyOf(id);
+        uint256 w = _accountIndex(poster);
+        for (uint256 j; j < countedLines.length; ++j) {
+            CountedLine memory l = countedLines[j];
+            if (l.entry != e || l.payer != w || l.time < b.postedAt) continue;
+            if (l.step > postStep[id]) return false;
+            any = true;
+        }
+    }
+
+    /// @dev Why a release by use spent other UNB than the model's, from the lines and the pool, or a failure.
+    function _classifyRelease(uint256 i, uint256 id, uint256 modelUsed, uint256 used) private {
+        ICoinBounties.Bounty memory b = bounties.bountyOf(id);
+        uint256 site;
+        for (uint256 r; r < 4; ++r) {
+            if (_site(r) == b.site) site = r;
+        }
+        uint256 modelUsdc;
+        uint256 before;
+        uint256 own;
+        for (uint256 j; j < countedLines.length; ++j) {
+            CountedLine memory l = countedLines[j];
+            if (l.site != site || l.time < b.postedAt || l.time > b.deadline) continue;
+            modelUsdc += l.usdc;
+            // A line in the posting second counts if it came after the post (audit round 2 L-1: the contracts order
+            // lines and posts within a second; they used to skip the posting second's lines after the post).
+            if (l.time == b.postedAt && l.step < postStep[id]) before += l.usdc;
+            else if (l.own) own += l.usdc;
+        }
+        string memory numbers = string.concat(
+            " (UNB spent: model ",
+            vm.toString(modelUsed),
+            ", contracts ",
+            vm.toString(used),
+            "; USDC counted: model ",
+            vm.toString(modelUsdc),
+            ", contracts ",
+            vm.toString(b.useUsdc),
+            ")"
+        );
+        if (b.useUsdc + before + own == modelUsdc) {
+            if (before > 0) {
+                _stop(i, F_SAME_MINUTE_USE, numbers);
+                return;
+            }
+            if (own > 0) {
+                _stop(i, D_OWN_USE, numbers);
+                return;
+            }
+        }
+        if (b.useUsdc == modelUsdc) {
+            // The same use, converted differently: at the pool's steady quote (with its price impact) or at spot.
+            uint256 cap = b.useUsdc * 500 / 10_000;
+            uint256 quote = pool.quoteUnbOut(cap);
+            uint256 spot = cap * pool.reserveUnb() / pool.reserveUsdc();
+            if (used <= _min(b.amount, quote) && modelUsed <= _min(b.amount, spot) && quote != spot) {
+                {
+                    _stop(i, D_RELEASE_QUOTE, numbers);
+                    return;
+                }
+            }
+        }
+        revert(string.concat("step ", vm.toString(i), ": release by use differs", numbers));
+    }
+
+    /// @dev Within the replay's drift bound (10%), up or down, of a reference there is.
+    function _near(uint256 p, uint256 ref) private pure returns (bool) {
+        return ref != 0 && p * 10_000 <= ref * 11_000 && p * 10_000 >= ref * 9000;
+    }
+
+    function _min(uint256 x, uint256 y) private pure returns (uint256) {
+        return x < y ? x : y;
+    }
+
+    uint256 private _refunded;
+
+    /// @dev Every counting line the replay sent: its site, time, step, USDC, and whether its payer is the entry's
+    ///      credited contributor (the contracts' release by use skips those).
+    struct CountedLine {
+        uint256 site;
+        uint256 entry;
+        uint256 payer;
+        uint256 time;
+        uint256 step;
+        uint256 usdc;
+        bool own;
+    }
+
+    CountedLine[] internal countedLines;
+    mapping(uint256 bounty => uint256) internal postStep;
+
+    /// @dev A fetch the contracts parked where the model bought, waiting to be completed.
+    struct Pending {
+        bool active;
+        uint256 c;
+        address coin;
+        address payer;
+        uint256 payerIndex;
+        uint64 epoch;
+    }
+
+    Pending internal pending;
+
+    function _refund(uint256 id, address poster) private {
+        _refunded = 0;
+        if (bounties.refundableOf(id) == 0) return;
+        vm.prank(poster);
+        _refunded = bounties.refund(id);
+        _departure(D_PULL);
+    }
+
+    /// @dev Completes the parked buy if the contracts now allow it; otherwise stops the trace if this step would move
+    ///      the coin's price or UNB's pool first (the completed buy could no longer equal the model's).
+    function _completePending(uint256 i, Step memory s) private {
+        if (settlement.epoch() != pending.epoch) {
+            _stop(i, D_FETCH_DIVERGES);
+            return;
+        }
+        try fetch.completeBuy(pending.coin, pending.payer) {
+            pending.active = false;
+            return;
+        } catch {}
+        bytes32 k = keccak256(bytes(s.kind));
+        bool trades =
+            k == keccak256("buy") || k == keccak256("sell") || k == keccak256("approve") || k == keccak256("settle");
+        bool lines = k == keccak256("pay") || k == keccak256("pick") || k == keccak256("qualify");
+        bool sameCoin = bytes(s.key).length != 0 && _contentIndexOr(s.key) == pending.c;
+        if ((trades && sameCoin) || lines || k == keccak256("swap")) _stop(i, D_FETCH_DIVERGES);
+    }
+
+    function _stop(uint256 i, string memory why) private {
+        _stop(i, why, "");
+    }
+
+    function _stop(uint256 i, string memory why, string memory numbers) private {
+        _departure(why);
+        stoppedBy = string.concat(why, " at step ", vm.toString(i), numbers);
+    }
+
+    // ─────────────────────────────────────────────── comparing
+
+    function _compare(uint256 i, Step memory s) private {
+        int256[] memory x = s.expect;
+        for (uint256 r; r + 4 < x.length; r += 5) {
+            uint256 code = uint256(x[r]);
+            uint256 a = uint256(x[r + 1]);
+            uint256 b = uint256(x[r + 2]);
+            uint256 c = uint256(x[r + 3]);
+            uint256 want = uint256(x[r + 4]);
+            (bool skip, uint256 have) = _actual(code, a, b, c, want);
+            if (skip) continue;
+            ++compared;
+            if (have == want) continue;
+            bytes32 f = _field(code, a, b, c);
+            uint256 d = have > want ? have - want : want - have;
+            if (d <= slack[f]) {
+                _departure(slackWhy[f]);
+                bytes32 h = keccak256(bytes(slackWhy[f]));
+                if (d > largestUnder[h]) largestUnder[h] = d;
+                continue;
+            }
+            revert(
+                string.concat(
+                    "step ",
+                    vm.toString(i),
+                    " (",
+                    s.kind,
+                    " ",
+                    s.who,
+                    " ",
+                    s.key,
+                    "): ",
+                    _describe(code, a, b, c),
+                    " model ",
+                    vm.toString(want),
+                    ", contracts ",
+                    vm.toString(have),
+                    slack[f] == 0 ? "" : string.concat(" (", slackWhy[f], " allows ", vm.toString(slack[f]), ")")
+                )
+            );
+        }
+    }
+
+    /// @dev What the contracts hold for one row; `skip` where a named departure says the row is not comparable now.
+    function _actual(uint256 code, uint256 a, uint256 b, uint256 c, uint256 want)
+        private
+        returns (bool skip, uint256 have)
+    {
+        if (pending.active && _pendingTouches(code, a, b)) return (_skip(D_FETCH_PARKS), 0);
+        if (code == 1) return (false, _unbOf(a));
+        if (code == 2) return (false, usdc.balanceOf(accounts[a]));
+        address coin = (code <= 16) ? rc.coinOf(_entryId(a)) : address(0);
+        if (code == 16) return (false, coin != address(0) && rc.stateOf(coin) != CoinState.None ? 1 : 0);
+        if (code == 3) return (false, IERC20(coin).balanceOf(accounts[b]));
+        if (code == 5) return (false, _lot(coin, accounts[b], c * MINUTE));
+        if (code == 6) return (false, _unstaking(coin, accounts[b]));
+        if (code == 7) return (false, stakes.owedOf(coin, accounts[b]));
+        if (code == 10 || code == 11) {
+            (,, uint256 u, uint256 k) = rc.curveOf(coin);
+            return (false, code == 10 ? u : k);
+        }
+        if (code == 18) return (false, stakes.checked(_entryId(a), accounts[b]) ? 1 : 0);
+        if (code == 19) {
+            bytes32 pair = _pair(a, b);
+            if (!noted[pair]) return (_skip(D_LATEST_PASSED), 0);
+            (bool passed,) = stakes.latestPassed(_entryId(a), accounts[b]);
+            if (uncountedPass[pair] && !passed && want == 1) return (_skip(D_LATEST_PASSED), 0);
+            return (false, passed ? 1 : 0);
+        }
+        if (code == 21) {
+            ICoinBounties.Bounty memory bo = bounties.bountyOf(a);
+            if (bo.confirmed) return (false, 1);
+            // settled and still holding UNB for an entry: a share its limit hasn't filled yet (the model's "kept")
+            if (bo.settled && bo.amount > 0) return (false, 4);
+            if (bo.settled) return (false, released[a] ? 2 : 3);
+            return (false, 0);
+        }
+        revert(string.concat("unknown row code ", vm.toString(code)));
+    }
+
+    /// @dev The rows a parked buy, once completed, changes.
+    function _pendingTouches(uint256 code, uint256 a, uint256 b) private view returns (bool) {
+        if (code == 1) return a == SWAP || a == PLATFORM || a == BURNED || a == pending.payerIndex;
+        if (code == 2) return a == SWAP;
+        if (a != pending.c) return false;
+        if (code == 3) return b == pending.payerIndex || b == STAKES;
+        if (code == 5) return b == pending.payerIndex;
+        return code == 10 || code == 11;
+    }
+
+    function _unbOf(uint256 a) private view returns (uint256) {
+        if (a == PLATFORM) return rc.feesOf(accounts[PLATFORM]) + unb.balanceOf(accounts[PLATFORM]);
+        if (a == BURNED) return minted - unb.totalSupply();
+        return unb.balanceOf(accounts[a]);
+    }
+
+    function _lot(address coin, address w, uint256 delay) private view returns (uint256) {
+        ICoinStakes.Lot[] memory lots = stakes.lotsOf(coin, w);
+        for (uint256 j; j < lots.length; ++j) {
+            if (lots[j].delay == delay) return lots[j].earning + lots[j].pending;
+        }
+        return 0;
+    }
+
+    function _unstaking(address coin, address w) private view returns (uint256 total) {
+        ICoinStakes.Lot[] memory lots = stakes.lotsOf(coin, w);
+        for (uint256 j; j < lots.length; ++j) {
+            total += lots[j].unstaking;
+        }
+    }
+
+    function _staked(address coin, address w) private view returns (uint256 total) {
+        ICoinStakes.Lot[] memory lots = stakes.lotsOf(coin, w);
+        for (uint256 j; j < lots.length; ++j) {
+            total += lots[j].earning + lots[j].pending;
+        }
+    }
+
+    /// @dev Which wallets hold staked, checked coins of `coin` that earn now.
+    function _earning(uint256 e, address coin) private view returns (bool[7] memory out) {
+        for (uint256 w; w < N_WALLETS; ++w) {
+            if (!stakes.checked(_entryId(e), accounts[w])) continue;
+            ICoinStakes.Lot[] memory lots = stakes.lotsOf(coin, accounts[w]);
+            for (uint256 j; j < lots.length; ++j) {
+                if (lots[j].earning > 0 || (lots[j].pending > 0 && lots[j].pendingFrom <= settlement.epoch())) {
+                    out[w] = true;
+                }
+            }
+        }
+    }
+
+    // ─────────────────────────────────────────────── departures and slack
+
+    function _allow(uint256 code, uint256 a, uint256 b, uint256 c, uint256 amount, string memory why) private {
+        if (amount == 0) return;
+        bytes32 f = _field(code, a, b, c);
+        slack[f] += amount;
+        slackWhy[f] = why;
+    }
+
+    function _set(uint256 code, uint256 a, uint256 b, uint256 c, uint256 amount, string memory why) private {
+        bytes32 f = _field(code, a, b, c);
+        slack[f] = amount;
+        slackWhy[f] = why;
+    }
+
+    function _skip(string memory why) private returns (bool) {
+        _departure(why);
+        return true;
+    }
+
+    function _departure(string memory why) private {
+        bytes32 h = keccak256(bytes(why));
+        if (departureSeen[h]) return;
+        departureSeen[h] = true;
+        departures.push(why);
+    }
+
+    /// @notice The departures the replay used, in first-use order.
+    function departuresUsed() internal view returns (string[] memory) {
+        return departures;
+    }
+
+    // ─────────────────────────────────────────────── names
+
+    function _field(uint256 code, uint256 a, uint256 b, uint256 c) private pure returns (bytes32) {
+        return keccak256(abi.encode(code, a, b, c));
+    }
+
+    function _pair(uint256 e, uint256 w) private pure returns (bytes32) {
+        return keccak256(abi.encode("pair", e, w));
+    }
+
+    function _describe(uint256 code, uint256 a, uint256 b, uint256 c) private pure returns (string memory) {
+        string[22] memory what = [
+            string(""),
+            "UNB of",
+            "USDC of",
+            "coins held, coin",
+            "",
+            "staked lot, coin",
+            "unstaking, coin",
+            "owed USDC, coin",
+            "",
+            "",
+            "curve UNB, coin",
+            "curve coins, coin",
+            "",
+            "",
+            "",
+            "",
+            "launched, coin",
+            "",
+            "checked, entry",
+            "latest passed, entry",
+            "",
+            "state, bounty"
+        ];
+        return string.concat(
+            what[code],
+            " ",
+            vm.toString(a),
+            " / ",
+            vm.toString(b),
+            " / ",
+            vm.toString(c),
+            " (code ",
+            vm.toString(code),
+            ")"
+        );
+    }
+
+    function _walletName(uint256 i) private pure returns (string memory) {
+        string[7] memory names = [string("A1"), "A2", "A3", "L", "P", "S", "U"];
+        return names[i];
+    }
+
+    function _contentName(uint256 i) private pure returns (string memory) {
+        string[5] memory names = [string("b1"), "b1n", "b2", "b3", "b4"];
+        return names[i];
+    }
+
+    function _walletIndex(string memory who) private pure returns (uint256) {
+        bytes32 h = keccak256(bytes(who));
+        for (uint256 i; i < 7; ++i) {
+            if (h == keccak256(bytes(_walletName(i)))) return i;
+        }
+        revert(string.concat("no wallet ", who));
+    }
+
+    function _accountIndex(address who) private view returns (uint256) {
+        for (uint256 i; i < 15; ++i) {
+            if (accounts[i] == who) return i;
+        }
+        revert("no account");
+    }
+
+    function _contentIndexOr(string memory e) private pure returns (uint256) {
+        bytes32 h = keccak256(bytes(e));
+        for (uint256 i; i < 5; ++i) {
+            if (h == keccak256(bytes(_contentName(i)))) return i;
+        }
+        return type(uint256).max;
+    }
+
+    function _contentIndex(string memory e) private pure returns (uint256) {
+        bytes32 h = keccak256(bytes(e));
+        for (uint256 i; i < 5; ++i) {
+            if (h == keccak256(bytes(_contentName(i)))) return i;
+        }
+        revert(string.concat("no entry ", e));
+    }
+
+    function _routeOf(uint256 e) private pure returns (uint256) {
+        return e <= 1 ? 0 : e - 1;
+    }
+
+    function _wallet(string memory who) private view returns (address) {
+        return accounts[_walletIndex(who)];
+    }
+
+    function _entryId(uint256 e) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked("unbrowse/content/", _contentName(e)));
+    }
+
+    function _site(uint256 r) private pure returns (bytes32) {
+        return keccak256(abi.encodePacked("quint route r", vm.toString(r + 1)));
+    }
+
+    function _coin(string memory key) private view returns (address) {
+        return rc.coinOf(_entryId(_contentIndex(key)));
+    }
+}

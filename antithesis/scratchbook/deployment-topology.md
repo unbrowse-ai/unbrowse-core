@@ -1,11 +1,11 @@
 ---
-sut_path: /private/tmp/claude-501/-Users-lewistham-unbrowse/5b85a6cb-e9d4-4f8a-9232-a6da19ecd1b4/scratchpad/antithesis
+sut_path: <checkout>/antithesis
 commit: 9111520494c5399d61a6b044050a293219f19ff1
 updated: 2026-10-30
 external_references:
-  - path: /Users/lewistham/unbrowse/papers/protocol.md
+  - path: <checkout>/papers/protocol.md
     why: The deployment shape it assumes (ERC-8004 identities with libp2p metadata, no bootstrap list, AutoNAT/relay, 2-source lookups) and the fault-sensitive requirements (R7.11-R7.27, R3.9-R3.28).
-  - path: /Users/lewistham/unbrowse/papers/economy.md
+  - path: <checkout>/papers/economy.md
     why: Which money invariants the chain container must let the workload check (split, withholding, vesting, burn).
   - path: AGENTS.md (repo root)
     why: Network rules that the topology must not bypass (standing read from the registry, one owner is one source).
