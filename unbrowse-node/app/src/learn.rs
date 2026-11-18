@@ -5000,6 +5000,17 @@ pub(crate) fn stood_in_the_way(trace: &Trace, url: &str, why: Unlearned) -> Unle
     why
 }
 
+/// Whether the walk met a clearable check: an on-site call the site answered with a failure code that names its check
+/// page (`answer::check_url`). Like a sign-in, the owner's own browser may hold a live session for the site — its
+/// clearance cookie included — so this is treated the same: the session is taken in and the page walked again, no
+/// person asked. General: read from the answer's shape, no site name in the engine.
+pub(crate) fn walk_met_a_clearable_check(trace: &Trace, site: &str) -> bool {
+    trace.exchanges.iter().any(|e| {
+        e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site))
+            && e.own_json().as_ref().and_then(unbrowse_learn::answer::check_url).is_some()
+    })
+}
+
 /// A walk whose browser gave up, said as what stood in its way: the engine's own word that the site kept challenging
 /// it, else what its capture shows (`stood_in_the_way`). Reading the engine's words is a stopgap until the engine
 /// hands its state over typed: they are its own fixed text (`mint unresolved (challenge)`, the mint's "kept
@@ -5691,7 +5702,10 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // Still sent to a sign-in: the owner's own browser on this machine may be signed in to the site. Its session is
     // taken in and the page walked again, so the owner isn't asked for what their browser already holds.
     if !experiment && node.is_some() {
-        let sent = walks.0.locked().get(&view.walk).and_then(|w| page_detoured(&w.trace, url));
+        let sent = walks.0.locked().get(&view.walk).and_then(|w| {
+            page_detoured(&w.trace, url)
+                .or_else(|| walk_met_a_clearable_check(&w.trace, &site).then(|| "the site's check turned the page's own ask away".to_string()))
+        });
         if let Some(why) = sent {
             match crate::import::when_signed_out(&host) {
                 Some(Ok(kept)) => {
@@ -7862,6 +7876,19 @@ mod tests {
         // A healthy answer with records is no check: it stays what it was.
         let ok = walked("GET", "https://www.shop.example/find/lamps/?data=true&q=lamps", r#"{"items":[{"name":"Lamp","price":"12.00"}]}"#, false);
         assert!(matches!(stood_in_the_way(&Trace { exchanges: vec![ok], inputs: vec![] }, url, Unlearned::Hands("x".into())), Unlearned::Hands(_)));
+    }
+
+    /// A walk whose own ask a check walled (an on-site call answered with a failure code naming its check page) takes
+    /// in the owner's browser session — the same primitive a sign-in uses, since the owner's live session may carry
+    /// the site's clearance cookie. A healthy answer, or an off-site check, triggers no import.
+    #[test]
+    fn a_walk_walled_by_a_check_takes_the_owners_session() {
+        let walled = walked("GET", "https://www.shop.example/find/lamps/?data=true&q=lamps", r#"{"ret":["FAIL_SYS_USER_VALIDATE"],"data":{"url":"https://www.shop.example/find/lamps/hold/on?t=abc"}}"#, false);
+        assert!(walk_met_a_clearable_check(&Trace { exchanges: vec![walled], inputs: vec![] }, "shop.example"));
+        let ok = walked("GET", "https://www.shop.example/find/lamps/?data=true&q=lamps", r#"{"items":[{"name":"Lamp","price":"12.00"}]}"#, false);
+        assert!(!walk_met_a_clearable_check(&Trace { exchanges: vec![ok], inputs: vec![] }, "shop.example"));
+        let offsite = walked("GET", "https://cdn.other.example/v?q=lamps", r#"{"ret":["FAIL_SYS_USER_VALIDATE"],"data":{"url":"https://cdn.other.example/punish"}}"#, false);
+        assert!(!walk_met_a_clearable_check(&Trace { exchanges: vec![offsite], inputs: vec![] }, "shop.example"));
     }
 
     /// The walk that exposed it: a server search whose call carried an installation id from an earlier call's answer.
