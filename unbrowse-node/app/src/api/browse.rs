@@ -245,6 +245,24 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             (came, passed)
         };
         let (mut came, mut passed) = came_of(&done, mark);
+        // A check at the very address asked for may be the page itself, an app whose first HTML is only a shell with
+        // a check's widget in it (a help widget, a form further down): rendered, a working page shows its own
+        // controls, where a check that stands in for the page shows little but its widget.
+        if let (true, crate::browse::Came::Check { at }) = (leaves, &came) {
+            if is_the_page_asked(args.get(1).map(String::as_str), at) {
+                // An app draws its page after its shell loads: looked at a few times over a few seconds, not once.
+                for look in 0..RENDER_LOOKS {
+                    if look > 0 {
+                        std::thread::sleep(RENDER_PAUSE);
+                    }
+                    let rendered = crate::browse::act(&["snapshot".to_string(), "-i".to_string()], named, &who2, &session).unwrap_or_default();
+                    if renders_a_page_of_its_own(&rendered) {
+                        came = crate::browse::Came::CarriesCheck { at: at.clone() };
+                        break;
+                    }
+                }
+            }
+        }
         // A page opened onto the site's sign-in: the owner's own browser on this machine may be signed in to the site.
         // Its session is taken in and the page opened once more, so the owner isn't asked for what it already holds.
         let (mut done, mut mark) = (done, mark);
@@ -468,6 +486,27 @@ pub(super) struct Landed {
     pub(super) said: String,
     pub(super) outcome: crate::outcome::Said,
     pub(super) needs_owner: bool,
+}
+
+/// Whether `at` is the page `asked` named: the same host, path and query, whatever its fragment or a trailing slash.
+fn is_the_page_asked(asked: Option<&str>, at: &str) -> bool {
+    let (Some(a), Ok(b)) = (asked.and_then(|a| url::Url::parse(a).ok()), url::Url::parse(at)) else { return false };
+    a.host_str() == b.host_str() && a.path().trim_end_matches('/') == b.path().trim_end_matches('/') && a.query() == b.query()
+}
+
+/// The controls a rendered page needs before it reads as a page of its own rather than a check standing in for one:
+/// a check's own page has its widget and a button or two; a working page has its navigation, search and lists.
+const A_PAGES_OWN_CONTROLS: usize = 12;
+
+/// How many times, and how far apart, a check at the address asked for is looked at for a page of its own: an app's
+/// shell draws the page a moment after it loads (Loom's library: a handful of controls at first, 34 a few seconds on).
+const RENDER_LOOKS: usize = 6;
+const RENDER_PAUSE: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// Whether a page's interactive snapshot (`snapshot -i`) shows a working page of its own: enough controls
+/// ([`A_PAGES_OWN_CONTROLS`]) besides any frame a check sits in.
+fn renders_a_page_of_its_own(snapshot: &str) -> bool {
+    snapshot.lines().filter(|l| l.contains("[ref=") && !l.trim_start().starts_with("- Iframe")).count() >= A_PAGES_OWN_CONTROLS
 }
 
 /// What the reply says when a step came to something other than done (`browse::came_to_page`): a page that isn't there
@@ -816,6 +855,23 @@ pub(super) async fn do_challenge(
 #[cfg(test)]
 mod observe_tests {
     use super::*;
+
+    /// Loom's library, opened signed in, was told "a check that asks for a person, not the page asked for": its first
+    /// HTML is an app's shell with a check's widget in it. At the address asked, a page that renders its own controls
+    /// is the page carrying a check; a check standing in for the page renders little but its widget, and stays a check.
+    #[test]
+    fn the_page_asked_for_that_renders_its_own_controls_is_the_page() {
+        let asked = Some("https://www.loom.example/looms/videos");
+        assert!(is_the_page_asked(asked, "https://www.loom.example/looms/videos/#top"));
+        assert!(!is_the_page_asked(asked, "https://www.loom.example/login?redirect_after=%2Flooms%2Fvideos"));
+        assert!(!is_the_page_asked(None, "https://www.loom.example/looms/videos"));
+        let library: String = ["link \"Skip to content\"", "button \"Expand sidebar\"", "link \"Loom home\"", "combobox \"Search\"", "button \"Upgrade\"", "button \"Notifications\"", "heading \"Library Videos\"", "button \"Create new folder\"", "tab \"Videos\"", "tab \"Screenshots\"", "tab \"Archive\"", "checkbox \"Select all videos\"", "button \"Sort by\""]
+            .iter().enumerate().map(|(i, l)| format!("  - {l} [ref=e{i}]\n")).collect();
+        assert!(renders_a_page_of_its_own(&library));
+        let interstitial = "- Iframe \"Widget containing a security challenge\" [ref=e1]\n  - checkbox \"Verify you are human\" [ref=e2]\n- link \"Privacy\" [ref=e3]\n";
+        assert!(!renders_a_page_of_its_own(interstitial), "a check's own page is not a page of its own");
+        assert!(!renders_a_page_of_its_own(""), "nothing rendered, nothing to go on");
+    }
 
     /// A snapshot line is an action: its ref, role, name, state and what it takes. A line with no ref is text.
     #[test]
