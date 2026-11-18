@@ -75,6 +75,8 @@ class Agent(_AgentRequired, total=False):
     auto: bool
     cap_set: bool
     payers: List[List[Any]]
+    gateway: Optional[str]
+    """The gateway a remote key opens the node through (its host); none for a key of the node's own door."""
 
 
 class AgentSpend(TypedDict):
@@ -900,13 +902,8 @@ class ListingsSign(TypedDict):
     asked: int
 
 
-class _LoginRequired(TypedDict):
-    ref: str
-    site: str
-
-
-class Login(_LoginRequired, total=False):
-    code: str
+_LoginRequired = TypedDict('_LoginRequired', {'ref': 'str', 'site': 'str'})
+Login = TypedDict('Login', {'code': 'str', 'from': 'str'}, total=False)  # and _LoginRequired's
 
 
 class LoginsResult(TypedDict):
@@ -987,6 +984,13 @@ class NewAgent(TypedDict):
     agent: Agent
     setup: str
     token: str
+
+
+class NewRemoteKey(TypedDict):
+    agent: Agent
+    token: str
+    url: str
+    claude: str
 
 
 class Next(TypedDict):
@@ -1129,6 +1133,15 @@ class Pricing(TypedDict):
     epoch: int
     block: int
     lines: int
+
+
+class Remote(TypedDict):
+    on: bool
+    public: bool
+    gateway: str
+    url: Optional[str]
+    peer: Optional[str]
+    keys: List[Agent]
 
 
 class _RemoteAnswersResultRequired(TypedDict):
@@ -1571,6 +1584,7 @@ class VaultImport(TypedDict):
     added: int
     codes: int
     known: int
+    restored: int
     skipped: List[VaultImportSkippedItem]
 
 
@@ -2116,6 +2130,22 @@ class OwnerCommands:
     def remote_answers(self, on: Optional[bool] = None, via: Optional[str] = None) -> RemoteAnswersResult:
         """Whether an agent's ask for the owner (a sign-in, a two-step code) may be answered from another device through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner while such a device keeps calling this command with `via` (within 30 s), though no window is open on the machine, and `hands_answer` types the code they send into the page. Turning it on asks the owner first, in the node's dialog; off asks nothing. `on` sets it; null only reads it. `via` names the device that is there ("Telegram")."""
         return self.command("remote_answers", _args({}, on=on, via=via))
+
+    def remote_key_create(self, name: Optional[str] = None) -> NewRemoteKey:
+        """Makes a remote key for the gateway, which opens this node only through it, and answers its token once with how an MCP client uses it."""
+        return self.command("remote_key_create", _args({}, name=name))
+
+    def remote_revoke(self) -> Remote:
+        """Revokes every remote key for the gateway."""
+        return self.command("remote_revoke")
+
+    def remote_set(self, on: bool, gateway: Optional[str] = None) -> Remote:
+        """Turns this node's own remote MCP address on or off, at the gateway named or the one it had (https://unbrowse.ai by default). The running node attaches or leaves within a few seconds."""
+        return self.command("remote_set", _args({"on": on}, gateway=gateway))
+
+    def remote_status(self) -> Remote:
+        """This node's own remote MCP address at a gateway: on or off, the URL, and the live remote keys for it."""
+        return self.command("remote_status")
 
     def report_discard(self, fingerprint: str) -> None:
         """Drops an agent's waiting bug report unsent."""

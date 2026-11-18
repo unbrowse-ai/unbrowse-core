@@ -6206,9 +6206,10 @@ fn what_the_page_took(route: &mut Route, trace: &Trace) {
 pub fn note_setups(site: &str) {
     let site = site_of(site);
     let _ = from_log(&site, Marks::read(&site).at, |session| {
-        crate::setups::note(&site, session);
+        crate::setups::note(&site, &session);
         Ok(())
     });
+    give_back_freed();
 }
 
 /// Learns as the agent browses, with nobody asking: run after every command in the node's browser. A call that
@@ -6251,10 +6252,12 @@ fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Si
     // The page the browsing is on, when the part of the log read starts after it was opened: kept beside the log.
     let known_page = std::fs::read_to_string(crate::browse::page_file(&site)).ok().filter(|p| !p.trim().is_empty());
     let outcome = from_log(&site, marks.at, |session| {
-        crate::setups::note(&site, session);
+        crate::setups::note(&site, &session);
         // Only this session's steps are its flow: the same browser may be serving another's (`browse::acting_at`).
-        let own = session.only(|t| crate::browse::acting_at(&site, t).is_none_or(|w| w == browsing));
-        learn_from_session(&own, &site, goal.as_deref(), flow, marks.sent, until.unwrap_or(f64::INFINITY), &id, &|_| {}, known_page.as_deref())
+        // Moved out of the session read, not copied: a page's flow can be hundreds of MB of answers.
+        let own = session.into_only(|t| crate::browse::acting_at(&site, t).is_none_or(|w| w == browsing));
+        let mut own = own;
+        learn_from_flow(&mut own, &site, goal.as_deref(), flow, marks.sent, until.unwrap_or(f64::INFINITY), &id, &|_| {}, known_page.as_deref())
     });
     eprintln!("   [learn] {site} until={until:?}: {}", match &outcome { Ok(Outcome::Route { by, .. }) => format!("route by {by}"), Ok(Outcome::Unsent(w)) => format!("unsent: {w}"), Ok(Outcome::Nothing(w)) => format!("nothing: {w}"), Err(e) => format!("err: {e}") });
     let learned = match outcome {
@@ -6335,7 +6338,20 @@ fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Si
         }
         _ => None,
     };
+    give_back_freed();
     learned
+}
+
+/// Hands what a learn freed back to the system. glibc keeps freed memory in the arena of the thread that freed it, and
+/// learns run on the blocking pool's threads, each with an arena of its own: without this a node held the largest learn
+/// each of those threads ever ran, all at once, and grew with every page it browsed long enough (UNB-208: a staging
+/// node went from 57 MB to 3.6 GB in 13 minutes of the bank).
+fn give_back_freed() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only returns free pages of the allocator's own arenas to the system; it touches no live allocation.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// Where each browsing session's flow on a site starts, when that is later than the site's: (site, session, time).
@@ -6459,20 +6475,22 @@ const REREAD: u64 = 4 << 20;
 
 /// Learns from the site's browsing read from the mark's place in the log, and from further back when what the flow
 /// needs began earlier: a socket opened on a page long before the frame sent over it.
-fn from_log<T>(site: &str, at: u64, learn: impl Fn(&unbrowse_learn::session::Session) -> Result<T, Unread>) -> Result<T, String> {
-    read_back(at, |start| learn(&browsed_from(site, start)?))
+fn from_log<T>(site: &str, at: u64, learn: impl Fn(unbrowse_learn::session::Session) -> Result<T, Unread>) -> Result<T, String> {
+    read_back(at, |(start, sockets)| learn(browsed_from(site, start, sockets)?))
 }
 
-/// `read` from `at` less each of the distances back, until it stops needing more of the log.
-fn read_back<T>(at: u64, read: impl Fn(u64) -> Result<T, Unread>) -> Result<T, String> {
+/// `read` from `at` less each of the distances back, until it stops needing more of the log. Each read is (where the log
+/// is read from, where its sockets are read from): the last goes back to the log's start for a socket's opening alone,
+/// since the requests before the furthest window are never what a frame needs, and a log can be gigabytes.
+fn read_back<T>(at: u64, read: impl Fn((u64, u64)) -> Result<T, Unread>) -> Result<T, String> {
     let mut tried = None;
-    for back in [REREAD, 64 << 20, u64::MAX] {
-        let start = at.saturating_sub(back);
-        if tried == Some(start) {
+    let far = at.saturating_sub(64 << 20);
+    for reach in [(at.saturating_sub(REREAD), at.saturating_sub(REREAD)), (far, far), (far, 0)] {
+        if tried == Some(reach) {
             break;
         }
-        tried = Some(start);
-        match read(start) {
+        tried = Some(reach);
+        match read(reach) {
             Err(Unread::Earlier) => continue,
             Err(Unread::Failed(e)) => return Err(e),
             Ok(r) => return Ok(r),
@@ -6510,16 +6528,43 @@ impl From<&str> for Unread {
     }
 }
 
-/// The site's browsing from `start` bytes into its log, as a session. The flow is picked from it by time.
-fn browsed_from(site: &str, start: u64) -> Result<unbrowse_learn::session::Session, String> {
-    use std::io::Read;
+/// The site's browsing from `start` bytes into its log, as a session, with the page's socket events from `sockets` on
+/// (no later than `start`). The flow is picked from it by time.
+fn browsed_from(site: &str, start: u64, sockets: u64) -> Result<unbrowse_learn::session::Session, String> {
+    use std::io::BufRead;
     let mut f = std::fs::File::open(log_of(site)).map_err(|_| format!("the node hasn't browsed {site}; browse it with unbrowse_browse first"))?;
-    f.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    let raw = String::from_utf8_lossy(&bytes);
-    // A read that starts mid-line drops that piece: it isn't JSON, and `browsed_session` skips it.
-    let mut session = browsed_session(&raw)?;
+    let mut at = sockets.min(start);
+    f.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+    // A line at a time: what is held is the session made of them, never the stretch of log read as well (UNB-208).
+    let mut f = std::io::BufReader::new(f);
+    let mut failed = None;
+    let lines = std::iter::from_fn(|| loop {
+        let mut line = Vec::new();
+        let began = at;
+        match f.read_until(b'\n', &mut line) {
+            Ok(0) => return None,
+            Ok(n) => {
+                at += n as u64;
+                let text = String::from_utf8(line).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                let text = text.trim_end_matches(['\n', '\r']);
+                // Before `start`, only what a page's socket did: a frame's socket may have opened long before.
+                if began < start && serde_json::from_str::<serde_json::Value>(text).ok().and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|t| t == "socket")) != Some(true) {
+                    continue;
+                }
+                return Some(text.to_string());
+            }
+            Err(e) => {
+                failed = Some(e.to_string());
+                return None;
+            }
+        }
+    });
+    // A read that starts mid-line drops that piece: it isn't JSON, and `browsed_lines` skips it.
+    let session = browsed_lines(lines);
+    if let Some(why) = failed {
+        return Err(why);
+    }
+    let mut session = session?;
     // What the agent read off the pages, as actions of its own: the browser records what was done, the node what
     // was read.
     for (t, text) in crate::browse::reads(site) {
@@ -6643,20 +6688,22 @@ fn keep_browsed(mut route: Route, site: &str, who: &str, id: &str, eye: Sink) ->
     Ok(route)
 }
 
-/// A browsing log as a session: its actions and finished requests. A line still being written, or of a kind the
-/// learner doesn't read, is skipped rather than failing the whole log.
+/// [`browsed_lines`] of a whole log's text.
+#[cfg(test)]
 fn browsed_session(raw: &str) -> Result<unbrowse_learn::session::Session, String> {
-    let whole: String = raw
-        .lines()
-        .filter(|l| {
-            serde_json::from_str::<serde_json::Value>(l)
-                .ok()
-                .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|t| matches!(t, "action" | "exchange" | "socket")))
-                .unwrap_or(false)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut session = unbrowse_learn::session::Session::from_log(&whole).map_err(|e| format!("the browsing log didn't read: {e}"))?;
+    browsed_lines(raw.lines())
+}
+
+/// A browsing log as a session, from its lines as they are read: its actions and finished requests. A line still being
+/// written, or of a kind the learner doesn't read, is skipped rather than failing the whole log.
+fn browsed_lines<S: AsRef<str>>(lines: impl Iterator<Item = S>) -> Result<unbrowse_learn::session::Session, String> {
+    let kept = lines.filter(|l| {
+        serde_json::from_str::<serde_json::Value>(l.as_ref())
+            .ok()
+            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|t| matches!(t, "action" | "exchange" | "socket")))
+            .unwrap_or(false)
+    });
+    let mut session = unbrowse_learn::session::Session::from_lines(kept).map_err(|e| format!("the browsing log didn't read: {e}"))?;
     chosen_as_sent(&mut session);
     Ok(session)
 }
@@ -6904,12 +6951,8 @@ fn name_of(e: &Exchange, write: bool) -> String {
     format!("{} {} on {site}", if write { "Send" } else { "Read" }, if tail.is_empty() { "the page".to_string() } else { tail })
 }
 
-/// The pick, from the flow of a browsed session: after `since`, up to `until`. Each value typed in the flow is sent
-/// by the first call after it that carries it (and after `sent`, the last send already learned); the route is the
-/// latest such send. A flow that typed nothing was reading: its page's own inputs (the query, a searched path) are
-/// the route's, and the call that answers is scored by the same rule as a walk (or the decision model). What was
-/// typed and left by no recorded call (a socket, a form never submitted) is said in the notes, and a flow whose
-/// typing all left that way has nothing to learn.
+/// [`learn_from_flow`] of a session the caller keeps.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn learn_from_session(
     session: &unbrowse_learn::session::Session,
@@ -6922,7 +6965,46 @@ fn learn_from_session(
     eye: Sink,
     known_page: Option<&str>,
 ) -> Result<Outcome, Unread> {
-    let trace = &session.trace;
+    learn_from_flow(&mut session.clone(), site, goal, since, sent, until, id, eye, known_page)
+}
+
+/// `check` of a trace of only the session's requests made at the times `within` says, lent out of the session and put
+/// back as it was: moved, never copied, since a page's flow can be hundreds of MB of answers (UNB-208). The requests
+/// are in the order they started, so a flow's are one run of them; were they not, they are copied, as they once were.
+fn with_flow<T>(session: &mut unbrowse_learn::session::Session, within: impl Fn(f64) -> bool, check: impl FnOnce(&Trace) -> T) -> T {
+    let n = session.trace.exchanges.len();
+    let first = (0..n).find(|&i| within(session.time_of(i)));
+    let (lo, hi) = first.map_or((0, 0), |lo| (lo, (lo..n).rfind(|&i| within(session.time_of(i))).map_or(lo, |last| last + 1)));
+    if !(lo..hi).all(|i| within(session.time_of(i))) {
+        let exchanges = (0..n).filter(|&i| within(session.time_of(i))).map(|i| session.trace.exchanges[i].clone()).collect();
+        return check(&Trace { exchanges, inputs: Vec::new() });
+    }
+    let mut after = session.trace.exchanges.split_off(hi);
+    let flow = Trace { exchanges: session.trace.exchanges.split_off(lo), inputs: Vec::new() };
+    let out = check(&flow);
+    session.trace.exchanges.extend(flow.exchanges);
+    session.trace.exchanges.append(&mut after);
+    out
+}
+
+/// The pick, from the flow of a browsed session: after `since`, up to `until`. Each value typed in the flow is sent
+/// by the first call after it that carries it (and after `sent`, the last send already learned); the route is the
+/// latest such send. A flow that typed nothing was reading: its page's own inputs (the query, a searched path) are
+/// the route's, and the call that answers is scored by the same rule as a walk (or the decision model). What was
+/// typed and left by no recorded call (a socket, a form never submitted) is said in the notes, and a flow whose
+/// typing all left that way has nothing to learn.
+#[allow(clippy::too_many_arguments)]
+fn learn_from_flow(
+    session: &mut unbrowse_learn::session::Session,
+    site: &str,
+    goal: Option<&str>,
+    since: f64,
+    sent: f64,
+    until: f64,
+    id: &str,
+    eye: Sink,
+    known_page: Option<&str>,
+) -> Result<Outcome, Unread> {
     let within = |t: f64| t > since && t <= until;
     // The page the flow is on: the last one opened, in the part of the log read, else the one the node noted when it
     // was opened (`known_page`); the site's front page only when neither is known.
@@ -6935,30 +7017,24 @@ fn learn_from_session(
         .and_then(|a| a.value.clone())
         .or_else(|| known_page.map(String::from))
         .unwrap_or_else(|| format!("https://{site}/"));
+    let typed_value = |a: &unbrowse_learn::Action| within(a.t) && a.gives_a_value() && !a.secret && a.value.as_deref().is_some_and(|v| v.trim().len() >= 2);
+    // A page only opened, that the site doesn't have or sent elsewhere, teaches nothing: the same as a walk of it.
+    // Nor does a page whose own ask the site refused while it was open: what it drew then is its frame, not its
+    // answer, and a walk of the same page is held to the same (`the_pages_ask_was_refused`). Kept as "the page,
+    // read", it would answer every value with a title, a header and a footer.
+    if !session.actions.iter().any(typed_value) {
+        if let Some(why) = with_flow(session, within, |flow| not_the_page(flow, &page).or_else(|| the_pages_ask_was_refused(flow, &page, site))) {
+            return Ok(Outcome::Nothing(why));
+        }
+    }
+    let session = &*session;
+    let trace = &session.trace;
     // The site the browsing is on now: a step may have taken the page to another site's own page (a search a company
     // runs on its parent's domain), which is a page there, not a waiting room (`walked_site`). Its calls are the
     // flow's, and only what stands between the two is a door.
     let door = trace.door(&walked_site(&trace.exchanges, site));
     let in_flow = |i: usize| within(session.time_of(i));
-    let typed: Vec<&unbrowse_learn::Action> = session
-        .actions
-        .iter()
-        .filter(|a| within(a.t) && a.gives_a_value() && !a.secret)
-        .filter(|a| a.value.as_deref().is_some_and(|v| v.trim().len() >= 2))
-        .collect();
-    // A page only opened, that the site doesn't have or sent elsewhere, teaches nothing: the same as a walk of it.
-    if typed.is_empty() {
-        let flow = Trace { exchanges: trace.exchanges.iter().enumerate().filter(|(i, _)| in_flow(*i)).map(|(_, e)| e.clone()).collect(), inputs: Vec::new() };
-        if let Some(why) = not_the_page(&flow, &page) {
-            return Ok(Outcome::Nothing(why));
-        }
-        // Nor does a page whose own ask the site refused while it was open: what it drew then is its frame, not its
-        // answer, and a walk of the same page is held to the same (`the_pages_ask_was_refused`). Kept as "the page,
-        // read", it would answer every value with a title, a header and a footer.
-        if let Some(why) = the_pages_ask_was_refused(&flow, &page, site) {
-            return Ok(Outcome::Nothing(why));
-        }
-    }
+    let typed: Vec<&unbrowse_learn::Action> = session.actions.iter().filter(|a| typed_value(a)).collect();
     // What sent each typed value: the first request after it that carries it, or the first frame the page sent
     // over a socket with it, whichever went first.
     let when = |s: Sent| match s {
@@ -8306,18 +8382,90 @@ mod tests {
     #[test]
     fn only_a_socket_opened_earlier_reads_further_back() {
         let reads = std::cell::Cell::new(0);
-        let found = read_back(u64::MAX, |_| {
+        let found = read_back(u64::MAX, |_: (u64, u64)| {
             reads.set(reads.get() + 1);
             if reads.get() == 1 { Err(Unread::Earlier) } else { Ok(reads.get()) }
         });
         assert_eq!(found, Ok(2));
         reads.set(0);
-        let failed: Result<(), String> = read_back(u64::MAX, |_| {
+        let failed: Result<(), String> = read_back(u64::MAX, |_: (u64, u64)| {
             reads.set(reads.get() + 1);
             Err("the socket opened before the browsing read, the site said".into())
         });
         assert_eq!((reads.get(), failed.unwrap_err().contains("the site said")), (1, true), "the same words from anywhere else are a failure");
         assert!(read_back::<()>(u64::MAX, |_| Err(Unread::Earlier)).unwrap_err().contains("open the page again"));
+    }
+
+    /// A page of browsing as a fresh node's first page on `site` leaves it: opened, then `pages` answers of about 0.9 MB
+    /// each (a long list the agent kept asking for more of), all in the one flow. The log's length in bytes.
+    fn a_long_page_of_browsing(site: &str, pages: usize) -> usize {
+        std::fs::create_dir_all(crate::browse::capture_dir()).unwrap();
+        let items = (0..6000).map(|i| format!(r#"{{"id":{i},"title":"item {i}","blurb":"{}"}}"#, "x".repeat(120))).collect::<Vec<_>>().join(",");
+        let body = format!(r#"{{"items":[{items}]}}"#);
+        let mut log = vec![serde_json::json!({ "type": "action", "t": 1.0, "action": "navigate", "value": format!("https://{site}/list") }).to_string()];
+        for page in 0..pages {
+            log.push(serde_json::json!({ "type": "exchange", "t": 2.0 + page as f64, "resourceType": "Fetch", "entry": { "request": { "method": "GET", "url": format!("https://{site}/api/items?page={page}"), "headers": [] }, "response": { "status": 200, "headers": [{ "name": "content-type", "value": "application/json" }], "content": { "mimeType": "application/json", "text": body } } } }).to_string());
+        }
+        std::fs::write(log_of(site), log.join("\n") + "\n").unwrap();
+        // The page was the first the node opened on the site: its flow starts where the log does.
+        Marks { flow: 0.5, sent: 0.5, at: 0 }.write(site);
+        std::fs::metadata(log_of(site)).unwrap().len() as usize
+    }
+
+    /// A frame whose socket opened long before the flow reads further back for the socket's opening, and only for it:
+    /// the requests from before the last stretch of log are left on disk (L20, UNB-208). Read whole, a 2.4 GB log (the
+    /// Deck's google.com) was all held at once for one frame.
+    #[test]
+    fn a_socket_opened_long_before_reads_back_for_the_socket_alone() {
+        let _home = store::scratch_home("socket-reads-back");
+        std::fs::create_dir_all(crate::browse::capture_dir()).unwrap();
+        let site = "sockets.example";
+        let body = "x".repeat(1 << 20);
+        let call = |t: f64| serde_json::json!({ "type": "exchange", "t": t, "resourceType": "XHR", "entry": { "request": { "method": "GET", "url": format!("https://{site}/api/{t}"), "headers": [] }, "response": { "status": 200, "headers": [], "content": { "mimeType": "text/plain", "text": body } } } }).to_string();
+        let mut log = vec![serde_json::json!({ "type": "socket", "t": 1.0, "id": "s1", "event": "open", "url": format!("wss://{site}/ws") }).to_string()];
+        log.extend((0..80).map(|i| call(2.0 + i as f64)));
+        std::fs::write(log_of(site), log.join("\n") + "\n").unwrap();
+        let at = std::fs::metadata(log_of(site)).unwrap().len();
+        let passes = std::cell::RefCell::new(Vec::new());
+        let read = from_log(site, at, |session| {
+            let opened = session.sockets.iter().any(|e| e.kind == "open");
+            passes.borrow_mut().push((session.trace.exchanges.len(), opened));
+            if opened { Ok(session.trace.exchanges.len()) } else { Err(Unread::Earlier) }
+        });
+        let passes = passes.into_inner();
+        assert_eq!(passes.iter().map(|p| p.1).collect::<Vec<_>>(), [false, false, true], "two windows, then the socket's opening: {passes:?}");
+        assert!(read.unwrap() <= 65, "the last pass holds the last 64 MB of requests and the socket, not all 80: {passes:?}");
+    }
+
+    /// A flow's requests are lent out of the session read for the checks that need only them, and the session gets
+    /// back every request, in its order, with its own time: what is learned after the checks reads the session whole.
+    #[test]
+    fn a_flow_lent_out_comes_back_as_it_was() {
+        let call = |t: f64, path: &str| serde_json::json!({ "type": "exchange", "t": t, "resourceType": "XHR", "entry": { "request": { "method": "GET", "url": format!("https://s.example{path}"), "headers": [] }, "response": { "status": 200, "headers": [], "content": { "mimeType": "application/json", "text": "{}" } } } }).to_string();
+        let log = [call(1.0, "/before"), call(2.0, "/in-1"), call(3.0, "/in-2"), call(4.0, "/after")].join("\n");
+        let mut session = unbrowse_learn::session::Session::from_log(&log).unwrap();
+        let paths = |t: &Trace| t.exchanges.iter().map(|e| e.url.path().to_string()).collect::<Vec<_>>();
+        let whole = (paths(&session.trace), (0..4).map(|i| session.time_of(i)).collect::<Vec<_>>());
+        assert_eq!(with_flow(&mut session, |t| t > 1.5 && t <= 3.5, paths), ["/in-1", "/in-2"]);
+        assert_eq!((paths(&session.trace), (0..4).map(|i| session.time_of(i)).collect::<Vec<_>>()), whole, "every request back, in its place");
+        assert_eq!(with_flow(&mut session, |t| t > 9.0, paths), Vec::<String>::new());
+        assert_eq!(with_flow(&mut session, |_| true, paths), whole.0);
+        // Times that aren't one run (a flow can't be, but the lending doesn't rest on it) are copied instead.
+        assert_eq!(with_flow(&mut session, |t| t == 1.0 || t == 4.0, paths), ["/before", "/after"]);
+        assert_eq!(paths(&session.trace), whole.0);
+    }
+
+    /// A learn holds the browsing it reads from the log once at most (L20, UNB-208). The node learns after every
+    /// command, from the page's flow mark to the log's end: held three or four times over (the bytes read, the lines
+    /// joined again, the session, and the session's own steps copied out of it), a staging node grew with the page's
+    /// log, 57 MB to 3.6 GB in 13 minutes of the bank.
+    #[test]
+    fn a_learn_holds_the_browsing_it_reads_once() {
+        let _home = store::scratch_home("learn-holds-once");
+        let site = "memshop.example";
+        let read = a_long_page_of_browsing(site, 24);
+        let (_, held) = crate::test_alloc::peak_of(|| learn_auto(site, "1:a", None, "agent", &|_| {}));
+        assert!(held < read * 3 / 2, "a learn over {} MB of browsing held {} MB at once", read >> 20, held >> 20);
     }
 
     /// A learn reads the marks, works, and writes them. The owner taking the page meanwhile moved them on, and that cut

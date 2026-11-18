@@ -2384,6 +2384,15 @@ impl DaemonState {
                                 }
                             }
                         }
+                        // Unbrowse fork: a download the page started. The browser never finishes loading it as
+                        // an answer, so the capture gets no exchange for it; this line says the step downloaded.
+                        "Page.downloadWillBegin" if self.capture.is_some() => {
+                            if let Some(line) = super::capture::download_line(&event.params) {
+                                if let Some(log) = self.capture.as_mut() {
+                                    log.write(line);
+                                }
+                            }
+                        }
                         "WebMCP.toolsAdded" => {
                             if let Some(session_id) = event.session_id.as_deref() {
                                 self.webmcp
@@ -9071,7 +9080,14 @@ async fn restore_download_behavior(mgr: &BrowserManager) {
     }
 }
 
+/// `download`: clicks the selector and saves the resulting file at `path`. Only a browser this daemon launched may name
+/// files on the local filesystem: Chrome names the saved file by the guid its download event carries, and a remote
+/// endpoint (`--cdp`, `--auto-connect`, a provider) could send one that points the rename at any file the daemon can
+/// reach (upstream #2392).
 async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if state.browser.as_ref().is_some_and(BrowserManager::is_cdp_connection) {
+        return Err(DOWNLOAD_OVER_CDP_ERROR.to_string());
+    }
     let selector = cmd
         .get("selector")
         .and_then(|v| v.as_str())
@@ -9158,7 +9174,7 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     // With "allowAndName" behavior, Chrome saves the file using the GUID as filename.
     // Rename it to the user-requested filename.
     if let Some(guid) = downloaded_guid {
-        let guid_path = download_dir.join(&guid);
+        let guid_path = guid_download_path(&download_dir, &guid)?;
         // Chrome may still be flushing the file to disk after signalling
         // completion; wait briefly for it to appear.
         for _ in 0..10 {
@@ -9168,6 +9184,13 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
             tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
         }
         if guid_path.exists() {
+            if !resolves_inside(&guid_path, &download_dir) {
+                return Err(format!(
+                    "Refusing to move {}: it resolves outside {}",
+                    guid_path.display(),
+                    download_dir.display()
+                ));
+            }
             std::fs::rename(&guid_path, &dest)
                 .map_err(|e| format!("Failed to rename downloaded file: {}", e))?;
         } else {
@@ -9193,6 +9216,26 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
 
     let dest_str = dest.to_string_lossy().to_string();
     Ok(json!({ "path": dest_str }))
+}
+
+const DOWNLOAD_OVER_CDP_ERROR: &str = "download is not supported over --cdp, --auto-connect, or a provider: the remote endpoint names the saved file, so only a browser agent-browser launched can save to a local path";
+
+/// The file Chrome saved for `guid` in `download_dir`. The guid comes from a CDP event, so anything other than a single
+/// file name is refused.
+fn guid_download_path(download_dir: &std::path::Path, guid: &str) -> Result<PathBuf, String> {
+    let path = download_dir.join(guid);
+    if path.file_name() != Some(std::ffi::OsStr::new(guid)) {
+        return Err(format!("Refusing to move downloaded file: invalid download GUID {:?}", guid));
+    }
+    Ok(path)
+}
+
+/// Whether `path`, links followed, lies inside `dir`.
+fn resolves_inside(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(path), std::fs::canonicalize(dir)) {
+        (Ok(path), Ok(dir)) => path.starts_with(dir),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -15780,6 +15823,83 @@ mod tests {
 
         assert_eq!(ended, Ok(Some("mine".to_string())));
         assert!(rx.try_recv().is_err(), "the wait must end on this download's own completion, the last event");
+    }
+
+    /// Upstream #2392: the guid Chrome names a saved file by comes from a CDP event, and only a bare file name in the
+    /// download directory is taken.
+    #[test]
+    fn download_guid_must_name_a_file_in_the_download_dir() {
+        let dir = std::path::Path::new("/tmp/downloads");
+        assert_eq!(super::guid_download_path(dir, "8f3c-21ab").unwrap(), dir.join("8f3c-21ab"));
+        for guid in ["", ".", "..", "../secret", "a/b", "/etc/passwd", "8f3c/"] {
+            assert!(super::guid_download_path(dir, guid).is_err(), "accepted {guid:?}");
+        }
+    }
+
+    /// A file in the download directory that is a link to one outside it is not moved.
+    #[cfg(unix)]
+    #[test]
+    fn a_downloaded_file_is_moved_only_from_inside_its_directory() {
+        let downloads = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let secret = elsewhere.path().join("secret");
+        std::fs::write(&secret, "x").unwrap();
+        let saved = downloads.path().join("8f3c-21ab");
+        std::fs::write(&saved, "file").unwrap();
+        let link = downloads.path().join("link");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert!(super::resolves_inside(&saved, downloads.path()));
+        assert!(!super::resolves_inside(&link, downloads.path()));
+        assert!(!super::resolves_inside(&downloads.path().join("missing"), downloads.path()));
+    }
+
+    /// Upstream #2392: over an attached browser `download` fails before it clicks, sends anything or makes the
+    /// destination's directory.
+    #[tokio::test]
+    async fn an_attached_browsers_download_fails_before_anything_changes() {
+        use futures_util::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = ws.next().await {
+                if let Ok(text) = message.into_text() {
+                    let _ = seen_tx.send(text);
+                }
+            }
+        });
+        let mut state = super::DaemonState::new();
+        let client = super::CdpClient::connect(&url).await.unwrap();
+        state.browser = Some(super::BrowserManager::for_test(client, url));
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("new-directory").join("output.bin");
+
+        let error = super::handle_download(&serde_json::json!({ "selector": "#dl", "path": destination }), &mut state)
+            .await
+            .unwrap_err();
+
+        assert!(error.contains("--cdp"), "{error}");
+        assert!(!destination.parent().unwrap().exists());
+        assert!(seen_rx.try_recv().is_err(), "nothing is sent to the browser");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Chrome"]
+    async fn e2e_attached_download_fails_before_browser_or_filesystem_changes() {
+        let mut producer = super::BrowserManager::launch(super::LaunchOptions::default(), None).await.unwrap();
+        let mut state = super::DaemonState::new();
+        state.browser = Some(super::BrowserManager::connect_cdp(producer.get_cdp_url()).await.unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("new-directory").join("output.bin");
+
+        let error = super::handle_download(&serde_json::json!({ "selector": "#dl", "path": destination }), &mut state)
+            .await
+            .unwrap_err();
+        assert!(error.contains("--cdp"), "{error}");
+        assert!(!destination.parent().unwrap().exists());
+        let _ = producer.close().await;
     }
 
     #[test]

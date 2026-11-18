@@ -339,6 +339,7 @@ mod tests {
             auto: false,
             cap_set: false,
             payers: vec![(1, payer.map(|p| p.to_checksum(None)))],
+            gateway: None,
         };
         let all = [key(0, Some(w), false), key(1, None, false), key(2, Some(w), true), key(3, Some(other), false)];
         let named = |wallet| named_elsewhere(&all, wallet).iter().map(|a| a.index).collect::<Vec<_>>();

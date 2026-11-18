@@ -219,7 +219,7 @@ pub fn types() -> Map<String, Value> {
                 "next": s()
             })),
         ),
-        ("Login", obj(json!({ "ref": s(), "site": s(), "code": s() }), &["ref", "site"])),
+        ("Login", obj(json!({ "ref": s(), "site": s(), "code": s(), "from": s() }), &["ref", "site"])),
         (
             "Card",
             // `cvv` only for a card kept with its security code, which the vault keeps only when the owner chose to (#185).
@@ -352,18 +352,22 @@ pub fn types() -> Map<String, Value> {
                 json!({ "index": int(), "name": s(), "address": s(), "cap_usdc": { "type": "number", "description": "The most the key spends a day, in USDC." },
                     "cap_unb": { "type": "number", "description": "@deprecated The same as cap_usdc, under its name from before fees were USDC." },
                     "expires": int(), "created": int(), "revoked": yes(), "tx": s_null(),
-                    "salt": s(), "auto": yes(), "cap_set": yes(), "payers": list(json!({ "type": "array" })) }),
+                    "salt": s(), "auto": yes(), "cap_set": yes(), "payers": list(json!({ "type": "array" })),
+                    "gateway": { "type": ["string", "null"], "description": "The gateway a remote key opens the node through (its host); none for a key of the node's own door." } }),
                 &["index", "name", "address", "cap_usdc", "cap_unb", "expires", "created", "revoked", "tx"],
             ),
         ),
         ("NewAgent", all(json!({ "agent": r("Agent"), "setup": s(), "token": s() }))),
+        // This node's own remote MCP address at a gateway (`remote.rs`, graph `gateway.relay-to-own`).
+        ("Remote", all(json!({ "on": yes(), "public": yes(), "gateway": s(), "url": s_null(), "peer": s_null(), "keys": list(r("Agent")) }))),
+        ("NewRemoteKey", all(json!({ "agent": r("Agent"), "token": s(), "url": s(), "claude": s() }))),
         ("AgentSpend", all(json!({ "index": int(), "spent": num(), "cap": num() }))),
         (
             "VaultLogin",
             all(json!({ "site": s(), "account": s(), "kind": one_of(&["derived", "stored"]), "counter": int(), "created": int(), "code": yes(), "derivation": int() })),
         ),
         ("VaultCard", all(json!({ "label": s(), "last4": s(), "created": int(), "code": yes() }))),
-        ("VaultImport", all(json!({ "added": int(), "codes": int(), "known": int(), "skipped": list(all(json!({ "why": s(), "count": int() }))) }))),
+        ("VaultImport", all(json!({ "added": int(), "codes": int(), "known": int(), "restored": int(), "skipped": list(all(json!({ "why": s(), "count": int() }))) }))),
         ("BrowserFound", all(json!({ "name": s(), "path": s(), "downloaded": yes() }))),
         (
             "Browsers",

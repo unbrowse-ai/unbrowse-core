@@ -1835,6 +1835,43 @@ pub fn walked_hosts() -> Vec<String> {
     dir.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|h| h.contains('.')).collect()
 }
 
+/// The lock a node holds on its home for as long as it runs, from before it reads its key (`node.lock`). A second node
+/// started on the same home (the window starting one while the first is still coming up, waiting on the owner at the
+/// keystore's dialog) finds it held and stops at once: it would ask the owner the same questions again and fight the
+/// first for the port and the browsers. The file names the holder's pid, for what the second one says.
+pub struct NodeHeld(#[allow(dead_code)] fs::File);
+
+/// Whether this process takes the node's lock on its home: `Ok(None)` when a node holds it, with that node's pid when it
+/// named one. `wait` is how long to wait for it, for a node an update or a restart starts while the one it replaces is
+/// still stopping.
+pub fn hold_node(wait: std::time::Duration) -> Result<Result<NodeHeld, Option<u32>>, String> {
+    hold_node_in(&home(), wait)
+}
+
+fn hold_node_in(dir: &Path, wait: std::time::Duration) -> Result<Result<NodeHeld, Option<u32>>, String> {
+    use std::io::{Read, Seek, Write};
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut f = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("node.lock")).map_err(|e| e.to_string())?;
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match f.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Err(fs::TryLockError::WouldBlock) => {
+                let mut said = String::new();
+                let _ = f.read_to_string(&mut said);
+                return Ok(Err(said.trim().parse().ok()));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.to_string()),
+        }
+    }
+    let _ = f.set_len(0);
+    let _ = f.rewind();
+    let _ = write!(f, "{}", std::process::id());
+    let _ = f.flush();
+    Ok(Ok(NodeHeld(f)))
+}
+
 /// Held while a file more than one process writes is read and written back: the window's node and a command in a shell
 /// each keep the whole file, so without it the later write takes back what the earlier one added. As `agents::Held`.
 /// It is taken on a file of its own beside `path`, since writing `path` replaces it.
@@ -2700,5 +2737,29 @@ mod home_tests {
     #[test]
     fn the_program_closes_an_idle_browser_no_sooner_than_its_tabs() {
         assert!(unbrowse_learn::mint::PROGRAM_IDLE >= crate::browse::TAB_IDLE);
+    }
+}
+
+#[cfg(test)]
+mod node_lock_tests {
+    use super::hold_node_in;
+    use std::time::Duration;
+
+    /// A second node on a home finds the first's lock and stops, told its pid; once the first lets go, the next one
+    /// takes it. Before this the window started a node every ten seconds while the first waited on the owner at the
+    /// keystore's dialog, and each one asked the owner again.
+    #[test]
+    fn a_second_node_on_a_home_finds_the_first_and_stops() {
+        let home = std::env::temp_dir().join(format!("unbrowse-node-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let first = hold_node_in(&home, Duration::ZERO).unwrap().expect("the first node takes the lock");
+        let second = hold_node_in(&home, Duration::ZERO).unwrap();
+        assert_eq!(second.err(), Some(Some(std::process::id())), "the second is told who holds it");
+        let waited = std::time::Instant::now();
+        assert!(hold_node_in(&home, Duration::from_millis(500)).unwrap().is_err(), "a wait that runs out still finds it held");
+        assert!(waited.elapsed() >= Duration::from_millis(400), "and it did wait");
+        drop(first);
+        assert!(hold_node_in(&home, Duration::ZERO).unwrap().is_ok(), "the first gone, the next one takes it");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

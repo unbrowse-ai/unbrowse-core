@@ -124,7 +124,12 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
     if !node.unlocked() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, node.locked_because()));
     }
-    agents::by_token(node.keys.as_ref(), token).ok_or((StatusCode::UNAUTHORIZED, STALE_KEY.into()))
+    // A message that came over the node's attachment to a gateway opens it only with a key made for that gateway
+    // (`gateway.remote-key`); one at the node's own door, only with any other key.
+    match crate::remote::arrived_via() {
+        Some(gateway) => agents::by_gateway_token(node.keys.as_ref(), token, &gateway).ok_or((StatusCode::UNAUTHORIZED, crate::remote::NOT_THIS_GATEWAY.into())),
+        None => agents::by_token(node.keys.as_ref(), token).ok_or((StatusCode::UNAUTHORIZED, STALE_KEY.into())),
+    }
 }
 
 /// What an agent whose key no longer opens the node hears: a key is made from the owner's root key, so one made before
@@ -525,7 +530,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "GET",
         path: "/v1/logins",
         renamed: &[],
-        description: "Vault logins and cards as refs, never a password, code or number: fill <ref> in unbrowse_browse and the node types it. Login: ref vault:<site>:<account>, code vault:code:<site>:<account> if the vault makes its two-step codes. Card: label, last four, refs for number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only if the owner has the vault keep codes. New account, no login needed: on sign-up fill the password box (and its repeat) with vault:new:<site>:<account> (account: the username or email used); the node makes, types and keeps it, listed from then on. You never see or write a password (as the reply's sign_up says). Not listed for an existing account, or a card (only ever the owner's): ask the owner.",
+        description: "Vault logins and cards as refs, never a password, code or number: fill <ref> in unbrowse_browse and the node types it. Login: ref vault:<site>:<account>, code vault:code:<site>:<account> if the vault makes its two-step codes; from: login keychain for one saved in the owner's macOS login keychain (filled the same way; macOS may ask the owner once, then the vault keeps it). Card: label, last four, refs for number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only if the owner has the vault keep codes. New account, no login needed: on sign-up fill the password box (and its repeat) with vault:new:<site>:<account> (account: the username or email used); the node makes, types and keeps it, listed from then on. You never see or write a password (as the reply's sign_up says). Not listed for an existing account, or a card (only ever the owner's): ask the owner.",
         schema: || json!({ "type": "object", "properties": {} }),
         returns: || json!({ "type": "object", "properties": { "logins": list(r("Login")), "cards": list(r("Card")), "sign_up": { "type": "string" } }, "required": ["logins", "cards", "sign_up"], "additionalProperties": false }),
         sdk: &["logins", "cards"],
@@ -918,13 +923,21 @@ pub(super) const SIGN_UP: &str = "To make a new account, fill the sign-up page's
 /// login's password and its one-time code are typed by the node, never told, and so is a card.
 fn logins_view() -> Value {
     let codes = store::load_settings().keep_card_codes;
-    json!({ "sign_up": SIGN_UP, "logins": vault::list().into_iter().map(|l| {
+    let kept = vault::list();
+    // The owner's login keychain's web logins the vault doesn't hold yet, by name only (listing them reads no password,
+    // so it asks nothing): filling one reads it from the keychain once and keeps it in the vault (`keychain_logins`).
+    let in_keychain: Vec<Value> = crate::keychain_logins::listed()
+        .into_iter()
+        .filter(|s| !kept.iter().any(|l| l.site == s.server && l.account == s.account))
+        .map(|s| json!({ "ref": format!("vault:{}:{}", s.server, s.account), "site": s.server, "from": "login keychain" }))
+        .collect();
+    json!({ "sign_up": SIGN_UP, "logins": kept.into_iter().map(|l| {
             let mut v = json!({ "ref": format!("vault:{}:{}", l.site, l.account), "site": l.site });
             if l.code {
                 v["code"] = json!(format!("vault:code:{}:{}", l.site, l.account));
             }
             v
-        }).collect::<Vec<_>>(),
+        }).chain(in_keychain).collect::<Vec<_>>(),
         // A card by its label and last four digits, with the reference for each field a checkout asks for. Filling one
         // asks the owner to approve the payment first. The security code's reference only for a card kept with one, while
         // the owner keeps them (#185): otherwise the owner types it on the page.
@@ -943,6 +956,12 @@ fn logins_view() -> Value {
 /// (`health.rs`). It names no secret, so it needs no token.
 async fn health(State(node): State<Arc<Node>>) -> Json<crate::health::Health> {
     Json(crate::health::of(&node))
+}
+
+/// The node's MCP handler, for a message that came through a gateway (`remote.rs`): the same handler as at `/mcp`,
+/// behind no door of its own, since the message was checked against a remote key before it got here.
+pub(crate) async fn mcp_for_remote(node: Arc<Node>, headers: HeaderMap, msg: Value) -> axum::response::Response {
+    mcp::mcp(State(node), headers, Json(msg)).await
 }
 
 pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), String> {
@@ -989,6 +1008,7 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
             Err(e) => return Err(format!("port {port}: {e}")),
         }
     };
+    crate::update::reached(&format!("it listened on port {port}"));
     // The harness's first check that the SDK is in the build and its catalog reached Antithesis: every node gets here.
     sut_reachable!("a node's agent API listens on its port", &serde_json::json!({ "port": port }));
     // Only now, holding the port, is this the node the window should talk to. A write that fails (a full disk) doesn't

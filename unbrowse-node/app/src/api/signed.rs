@@ -241,9 +241,10 @@ fn token_for(node: &Node, owner: &str, key: &str) -> Result<Option<String>, (Sta
     let Ok(root) = unbrowse_core::RootKey::load(node.keys.as_ref()) else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, crate::WAITING_FOR_KEY.into()));
     };
+    // A remote key opens the node only through its gateway (`gateway.remote-key`), never at this door.
     Ok(agents::list()
         .into_iter()
-        .filter(|a| !a.revoked && a.expires > store::now())
+        .filter(|a| !a.revoked && a.expires > store::now() && a.gateway.is_none())
         .map(|a| agents::token_of(&root, &a))
         .find(|t| agents::constant_time_eq(&hex::encode(unbrowse_core::token_key(t)), &key)))
 }
