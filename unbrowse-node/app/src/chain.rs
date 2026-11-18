@@ -355,24 +355,42 @@ async fn check_rpc(l: &Live) -> Result<(), String> {
     match tokio::time::timeout(Duration::from_secs(10), p.get_chain_id()).await {
         Ok(Ok(id)) if id == l.net.chain_id => Ok(()),
         Ok(Ok(id)) => Err(format!("the RPC at {at} is chain {id}, not {} ({})", l.net.name, l.net.chain_id)),
-        Ok(Err(e)) => Err(format!("{} doesn't answer at {at}: {e}", l.net.name)),
+        Ok(Err(e)) => Err(format!("{} doesn't answer at {at}: {}", l.net.name, crate::gateway::scrub(&e.to_string()))),
         Err(_) => Err(format!("{} didn't answer at {at} within 10 seconds", l.net.name)),
     }
 }
 
-/// `check_rpc` for the RPC the node chose; when that is Unbrowse's gateway and it refuses this node (not a member), the
-/// owner is told once, and the node goes on with the network's public RPC. The live network it ends on.
+/// `check_rpc` for the RPC the node chose. When that is Unbrowse's gateway and it fails, the node goes on with the
+/// network's public RPC: for good when the gateway refused this node (not a member; the owner is told once), for this
+/// start when it didn't answer (down, or its name doesn't resolve), so a renewed pass can take the gateway again. The
+/// live network it ends on.
 async fn check_or_public(l: Live) -> Result<Live, String> {
-    match check_rpc(&l).await {
-        Err(e) if crate::gateway::is_gateway(l.rpc.as_str()) && crate::gateway::refusal(&e) => {
-            crate::gateway::refuse(&e);
-            store::tell_once(&dir().join("gateway-refused"), &crate::gateway::refused_note(&e));
-            let public = Live { net: l.net, rpc: l.net.rpc.parse().map_err(|e| format!("the RPC {} isn't a URL: {e}", l.net.rpc))? };
-            set_live(Some(public.clone()));
-            check_rpc(&public).await?;
+    let through = crate::gateway::is_gateway(l.rpc.as_str());
+    check_or_public_from(l, through).await
+}
+
+async fn check_or_public_from(l: Live, through_gateway: bool) -> Result<Live, String> {
+    let e = match check_rpc(&l).await {
+        Ok(()) => return Ok(l),
+        Err(e) if through_gateway => e,
+        Err(e) => return Err(e),
+    };
+    let refused = crate::gateway::refusal(&e);
+    if refused {
+        crate::gateway::refuse(&e);
+        store::tell_once(&dir().join("gateway-refused"), &crate::gateway::refused_note(&e));
+    }
+    let public = Live { net: l.net, rpc: l.net.rpc.parse().map_err(|e| format!("the RPC {} isn't a URL: {e}", l.net.rpc))? };
+    set_live(Some(public.clone()));
+    match check_rpc(&public).await {
+        Ok(()) => {
+            if !refused {
+                eprintln!("chain: Unbrowse's RPC didn't answer ({e}): the node reads {}'s public RPC until its pass is renewed", l.net.name);
+            }
             Ok(public)
         }
-        other => other.map(|()| l),
+        Err(p) if refused => Err(p),
+        Err(p) => Err(format!("{e}; and the public RPC: {p}")),
     }
 }
 
