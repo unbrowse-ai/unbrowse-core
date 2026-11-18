@@ -2727,12 +2727,26 @@ fn network_cli(args: &[String]) -> i32 {
                 "kept off: the node announces only the routes you list; using a route says nothing to the network"
             }
         }
+        // Where another machine reaches this node: for `unb mcp --peer` (graph `gateway.direct`).
+        Some("addrs") => {
+            let (peer, addrs) = peers::dial_addresses();
+            let Some(peer) = peer else {
+                println!("the node hasn't published where it is yet: it does once it has joined the peer network");
+                return 0;
+            };
+            println!("peer {peer}");
+            for a in &addrs {
+                println!("{a}");
+            }
+            println!("From another machine: unb mcp --peer {peer}{}", addrs.iter().map(|a| format!(" --addr {a}")).collect::<String>());
+            return 0;
+        }
         Some("full") => {
             s.light = false;
             "full: once no call is under way the node restarts, then answers lookups (and seeds the route bodies it fetched, if you serve kept routes)"
         }
         _ => {
-            eprintln!("usage: unbrowse-node network [on|off|light|full|kept on|kept off]");
+            eprintln!("usage: unbrowse-node network [on|off|light|full|kept on|kept off|addrs]");
             return 2;
         }
     };

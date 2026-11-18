@@ -26,6 +26,8 @@ unbrowse-detector = { path = "../crates/detector" }
 # The engine's DevTools client, for the vault's passkey authenticator (passkey.rs).
 agent-browser-core = { path = "../../unbrowse-browser/core" }
 axum = "0.8"
+# Runs a request through the node's own router, for one that came over the peer network (`api/direct.rs`).
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync", "signal"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
