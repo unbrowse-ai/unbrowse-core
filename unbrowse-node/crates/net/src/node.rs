@@ -67,6 +67,7 @@ use crate::dial::OwnPort;
 use crate::budget::{self, Asked, Budget, Gated, KadGate, Payers, PerPeer, Slot, Slots, BODY_RATE, LISTINGS_RATE, SLOT_WAIT, STRANGERS_BODIES, STRANGERS_LISTINGS};
 use crate::changes::{self, Change, Heard};
 use crate::tower::{self, Desk, HandError, NoTowers, TowerAnswer, TowerCodec, Towers, TOWER_TIMEOUT};
+use crate::mcp::{self, McpAnswer, McpAsk, McpCodec, McpDoor};
 use crate::wire::{self, Speaks};
 use crate::{reach, site};
 
@@ -225,6 +226,9 @@ pub struct Config {
     /// The versions of each wire protocol the node speaks, newest first (`wire.rs`): this release's, unless a test
     /// stands up a node of another.
     pub speaks: Speaks,
+    /// What answers the MCP asks clients send this node over the network (`mcp`, graph `gateway.direct`): none, the
+    /// default, refuses every one.
+    pub mcp: McpDoor,
 }
 
 impl Config {
@@ -259,6 +263,7 @@ impl Config {
             slots: budget::SLOTS,
             slots_per_peer: budget::SLOTS_PER_PEER,
             speaks: Speaks::default(),
+            mcp: McpDoor::default(),
         }
     }
 }
@@ -363,6 +368,7 @@ mod derived {
         pub(super) listings: OwnPort<request_response::json::Behaviour<ListingsAsk, ListingsAnswer>>,
         pub(super) body: OwnPort<request_response::Behaviour<BodyCodec>>,
         pub(super) tower: OwnPort<request_response::Behaviour<TowerCodec>>,
+        pub(super) mcp: OwnPort<request_response::Behaviour<McpCodec>>,
         pub(super) leaving: OwnPort<request_response::json::Behaviour<Leaving, Left>>,
         pub(super) gossip: gossipsub::Behaviour,
         pub(super) ping: ping::Behaviour,
@@ -422,6 +428,7 @@ enum Cmd {
     Fetch(PeerId, String, oneshot::Sender<Result<Vec<Listing>, String>>),
     FetchBody(PeerId, Vec<Multiaddr>, BodyAsk, oneshot::Sender<Result<BodyAnswer, request_response::OutboundFailure>>),
     HandOver(PeerId, Vec<Multiaddr>, Vec<u8>, tower::Handing),
+    AskMcp(PeerId, Vec<Multiaddr>, McpAsk, mcp::Asking),
     Dial(Option<PeerId>, Vec<Multiaddr>),
     Table(oneshot::Sender<Vec<(PeerId, Vec<Multiaddr>)>>),
     Listening(oneshot::Sender<Vec<Multiaddr>>),
@@ -485,6 +492,7 @@ enum Inner {
     /// An ask that waited for a slot under this ticket has waited `SLOT_WAIT`: listings (true) or bodies.
     Waited(bool, u64),
     Tower(ResponseChannel<TowerAnswer>, TowerAnswer),
+    Mcp(ResponseChannel<McpAnswer>, McpAnswer),
     /// A notice whose source wasn't judged when it came, and the verdict since: its id, who forwarded it, its source.
     Vouched(MessageId, PeerId, PeerId, Change, Standing),
 }
@@ -629,6 +637,7 @@ impl Net {
                     speaks.protocols(wire::TOWER),
                     request_response::Config::default().with_request_timeout(TOWER_TIMEOUT).with_max_concurrent_streams(MAX_ANSWERING),
                 )),
+                mcp: OwnPort::new(mcp::behaviour(speaks.protocols(wire::MCP))),
                 leaving: OwnPort::new(request_response::json::Behaviour::with_codec(
                     request_response::json::codec::Codec::default().set_request_size_maximum(MAX_ASK_BYTES).set_response_size_maximum(MAX_ASK_BYTES),
                     speaks.protocols(wire::LEAVING),
@@ -663,7 +672,8 @@ impl Net {
         let (heard_tx, heard_rx) = mpsc::channel(MAX_HEARD);
         let state = State::new(&cfg, kad_proto, signer, gate, heard_tx);
         serve_as(&mut swarm, &state);
-        tokio::spawn(run(swarm, state, registry.clone(), listings, bodies, towers, rx, itx, irx));
+        let door = cfg.mcp.clone();
+        tokio::spawn(run(swarm, state, registry.clone(), listings, bodies, towers, door, rx, itx, irx));
         let net = Net { tx, heard: Arc::new(std::sync::Mutex::new(Some(heard_rx))), peer_id, sources: cfg.listing_sources, connect_timeout: cfg.connect_timeout, goodbye_within: cfg.goodbye_within };
         tokio::spawn(join(net.clone(), registry, cfg.saved.clone()));
         tokio::spawn(watching(net.clone()));
@@ -862,6 +872,17 @@ impl Net {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err(request_response::OutboundFailure::ConnectionClosed),
             Err(_) => Err(request_response::OutboundFailure::Timeout),
+        }
+    }
+
+    /// Asks node `peer` an MCP request over the network (`mcp`, graph `gateway.direct`), dialling `addrs` and any
+    /// address the table knows, and waits for its answer.
+    pub async fn ask_mcp(&self, peer: PeerId, addrs: Vec<Multiaddr>, ask: McpAsk) -> Result<McpAnswer, String> {
+        match tokio::time::timeout(mcp::MCP_TIMEOUT + Duration::from_secs(5), self.ask(|r| Cmd::AskMcp(peer, addrs, ask, r))).await {
+            Ok(Ok(Ok(answer))) => Ok(answer),
+            Ok(Ok(Err(e))) => Err(format!("the node didn't answer: {e}")),
+            Ok(Err(_)) => Err("the network stopped".into()),
+            Err(_) => Err("the node didn't answer in time".into()),
         }
     }
 
@@ -1613,6 +1634,7 @@ struct State {
     change_rate: PerPeer,
     heard: mpsc::Sender<Heard>,
     tower: Desk,
+    mcp: mcp::Desk,
     provider_ttl: Duration,
     connect_timeout: Duration,
     check_after: Duration,
@@ -1688,6 +1710,7 @@ impl State {
             change_rate: PerPeer::new(changes::CHANGE_RATE),
             heard,
             tower: Desk::new(),
+            mcp: mcp::Desk::new(),
             provider_ttl: cfg.provider_ttl,
             connect_timeout: cfg.connect_timeout,
             check_after: cfg.check_after,
@@ -1857,6 +1880,7 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
     listings: Arc<L>,
     bodies: Arc<B>,
     towers: Arc<T>,
+    door: McpDoor,
     mut rx: mpsc::Receiver<Cmd>,
     itx: mpsc::UnboundedSender<Inner>,
     mut irx: mpsc::UnboundedReceiver<Inner>,
@@ -1959,12 +1983,20 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
                     st.tower.answered();
                     let _ = swarm.behaviour_mut().tower.send_response(channel, answer);
                 }
+                Inner::Mcp(channel, answer) => {
+                    st.mcp.answered();
+                    let _ = swarm.behaviour_mut().mcp.send_response(channel, answer);
+                }
                 Inner::Vouched(id, from, source, change, s) => vouched(&mut swarm, &mut st, id, from, source, change, s),
             },
             event = swarm.select_next_some() => match event {
                 SwarmEvent::Behaviour(BehaviourEvent::Tower(e)) => {
                     let itx = itx.clone();
                     tower::event(&mut swarm.behaviour_mut().tower, &mut st.tower, &towers, move |c, a| { let _ = itx.send(Inner::Tower(c, a)); }, e);
+                }
+                SwarmEvent::Behaviour(BehaviourEvent::Mcp(e)) => {
+                    let itx = itx.clone();
+                    mcp::event(&mut swarm.behaviour_mut().mcp, &mut st.mcp, &door, move |c, a| { let _ = itx.send(Inner::Mcp(c, a)); }, e);
                 }
                 event => event_of(&mut swarm, &mut st, &registry, &listings, &bodies, &itx, event),
             },
@@ -2008,6 +2040,13 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) -> bool {
             }
             let id = swarm.behaviour_mut().body.send_request(&peer, ask);
             st.fetching_bodies.insert(id, reply);
+        }
+        Cmd::AskMcp(peer, addrs, ask, reply) => {
+            for a in addrs {
+                swarm.add_peer_address(peer, a);
+            }
+            let id = swarm.behaviour_mut().mcp.send_request(&peer, ask);
+            st.mcp.asking.insert(id, reply);
         }
         Cmd::HandOver(peer, addrs, handed, reply) => {
             for a in addrs {
