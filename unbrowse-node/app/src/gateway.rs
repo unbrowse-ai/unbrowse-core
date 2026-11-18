@@ -175,6 +175,25 @@ pub fn refused_note(why: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The address the node reads through names the network and carries the pass held for it, and there is none for a
+    /// network the node holds no pass for. (A test elsewhere has the gateway refuse the node for a moment, and a refused
+    /// node has no address: either answer holds then.)
+    #[test]
+    fn the_gateway_address_carries_the_pass_held_for_its_network() {
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        hold(&keys, "pass-test-net").unwrap();
+        let held = url_held("pass-test-net");
+        match base() {
+            Some(b) => assert!(held.as_deref().is_some_and(|u| u.starts_with(&format!("{b}/pass-test-net/0x"))), "{held:?}"),
+            None => assert_eq!(held, None, "the gateway is off"),
+        }
+        let used = url_for("pass-test-net");
+        assert!(used == held || refused().is_some(), "{used:?}");
+        assert_eq!(url_held("another-net"), None);
+        assert_eq!(url_for("another-net"), None);
+    }
+
     /// A pass the node signs is the one the gateway reads: the same message, and a signature that recovers to the
     /// node's address (the gateway's own test reads a pass `cast wallet sign` made the same way).
     #[test]
