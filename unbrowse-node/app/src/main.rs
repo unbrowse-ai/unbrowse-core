@@ -3345,7 +3345,7 @@ fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
         Err(_) if passkeys > 0 => vault::Imported::default(),
         Err(e) => return Err(e),
     };
-    let no_logins = logins.added + logins.known == 0 && logins.skipped.is_empty();
+    let no_logins = logins.added + logins.known + logins.restored == 0 && logins.skipped.is_empty();
     if json && no_logins && passkeys == 0 {
         return Err(format!("nothing to import: no logins in this file, and {}", passkey::NONE_IN_FILE));
     }
@@ -3357,6 +3357,9 @@ fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
             logins.codes,
             logins.known
         );
+        if logins.restored > 0 {
+            println!("restored {} logins the vault couldn't read (an older build kept their passwords in the system's keystore)", logins.restored);
+        }
         for s in &logins.skipped {
             println!("left out {}: {}", s.count, s.why);
         }
