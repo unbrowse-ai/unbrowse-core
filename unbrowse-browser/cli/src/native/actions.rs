@@ -30,7 +30,6 @@ use super::inspect_server::InspectServer;
 use super::interaction;
 use super::network::{self, DomainFilter, EventTracker};
 use super::policy::{ActionPolicy, ConfirmActions, PolicyResult};
-use super::providers;
 use super::react;
 use super::recording::{self, RecordingState};
 use super::screenshot::{self, ScreenshotOptions};
@@ -101,12 +100,6 @@ impl PendingConfirmation {
             None => Some(format!("Say which confirmation this answers: {} ('{}') is pending", self.id, self.action)),
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct ActiveProviderSession {
-    session: providers::ProviderSession,
-    plugins: Vec<crate::plugins::PluginConfig>,
 }
 
 /// Captured request/response metadata used to export HAR 1.2 files.
@@ -873,13 +866,6 @@ pub struct DaemonState {
     init_script_copies: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
     /// Init script sources returned by launch mutator plugins for this launch.
     pub plugin_init_scripts: Vec<String>,
-    /// Provider cleanup metadata for the active external browser session.
-    active_provider_session: Option<ActiveProviderSession>,
-    /// True when the connected CDP browser is owned by a cloud provider.
-    ///
-    /// This is tracked separately from cleanup metadata because provider
-    /// plugins are allowed to omit a close-session payload.
-    active_provider_connection: bool,
     /// Actions already approved while replaying a confirmed command.
     confirmed_policy_actions: HashSet<String>,
     /// Strict session-to-tab binding (`--pin-tab` / AGENT_BROWSER_PIN_TAB).
@@ -987,12 +973,8 @@ impl WhileBusy {
     }
 }
 
-fn default_idle_shutdown_is_blocked(
-    is_webdriver: bool,
-    provider_owned: bool,
-    browser_blocks_shutdown: bool,
-) -> bool {
-    is_webdriver || (!provider_owned && browser_blocks_shutdown)
+fn default_idle_shutdown_is_blocked(is_webdriver: bool, browser_blocks_shutdown: bool) -> bool {
+    is_webdriver || browser_blocks_shutdown
 }
 
 /// A task watching a browser that is gone has nothing left to do, and would hold what it watches.
@@ -1126,8 +1108,6 @@ impl DaemonState {
             setup_for_new_targets: Arc::new(std::sync::Mutex::new(SessionSetup::default())),
             init_script_copies: Arc::new(std::sync::Mutex::new(Vec::new())),
             plugin_init_scripts: Vec::new(),
-            active_provider_session: None,
-            active_provider_connection: false,
             confirmed_policy_actions: HashSet::new(),
             pin_tab,
             last_persisted_binding: None,
@@ -1139,12 +1119,10 @@ impl DaemonState {
 
     /// True when the default idle timeout must not shut down this session.
     /// WebDriver-backed Safari and iOS sessions are always headed, while CDP
-    /// sessions delegate the decision to BrowserManager. Provider-owned CDP
-    /// connections remain eligible because the daemon owns their lifecycle.
+    /// sessions delegate the decision to BrowserManager.
     pub(crate) fn blocks_default_idle_shutdown(&self) -> bool {
         default_idle_shutdown_is_blocked(
             matches!(self.backend_type, BackendType::WebDriver),
-            self.active_provider_connection,
             self.browser
                 .as_ref()
                 .is_some_and(BrowserManager::blocks_default_idle_shutdown),
@@ -3067,20 +3045,13 @@ fn command_changes_restore_key(cmd: &Value, state: &DaemonState) -> bool {
 }
 
 fn has_active_browser_session(state: &DaemonState) -> bool {
-    state.browser.is_some() || state.active_provider_session.is_some()
+    state.browser.is_some()
 }
 
+/// Closes the browser before a launch that replaces it; a close that fails leaves nothing the new launch needs.
 async fn close_before_implicit_relaunch(state: &mut DaemonState) -> Result<(), String> {
-    let browser_use = state
-        .active_provider_session
-        .as_ref()
-        .is_some_and(|active| provider_is_browser_use(&active.session.provider));
-    let result = close_current_browser(state).await;
-    if browser_use {
-        result
-    } else {
-        Ok(())
-    }
+    let _ = close_current_browser(state).await;
+    Ok(())
 }
 
 async fn apply_restore_config_after_confirmation(
@@ -3099,83 +3070,6 @@ async fn apply_restore_config_after_confirmation(
     Ok(restore_key_changed && had_browser)
 }
 
-const BROWSER_USE_ATTACH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
-
-fn provider_is_browser_use(provider: &str) -> bool {
-    matches!(
-        provider.to_lowercase().as_str(),
-        "browser-use" | "browseruse"
-    )
-}
-
-async fn attach_provider_cdp(
-    provider: &str,
-    conn: &providers::ProviderConnection,
-    ws_headers: Option<Vec<(String, String)>>,
-    state: &mut DaemonState,
-    plugins: &[crate::plugins::PluginConfig],
-) -> Result<BrowserManager, String> {
-    remember_active_provider_session(state, conn.session.clone(), plugins);
-    if provider_is_browser_use(provider)
-        && !url::Url::parse(&conn.ws_url).is_ok_and(|url| {
-            matches!(url.scheme(), "ws" | "wss" | "http" | "https") && url.host_str().is_some()
-        })
-    {
-        return Err("Browser Use did not return a usable cdpUrl".to_string());
-    }
-    let attach = async {
-        if conn.direct_page {
-            BrowserManager::connect_cdp_direct(&conn.ws_url).await
-        } else if ws_headers.is_some() {
-            BrowserManager::connect_cdp_with_headers(&conn.ws_url, ws_headers).await
-        } else {
-            BrowserManager::connect_cdp(&conn.ws_url).await
-        }
-    };
-    if provider_is_browser_use(provider) {
-        match tokio::time::timeout(BROWSER_USE_ATTACH_DEADLINE, attach).await {
-            Ok(result) => result.map_err(|_| "Browser Use CDP attachment failed".to_string()),
-            Err(_) => Err(format!(
-                "Browser Use CDP attachment timed out after {}s",
-                BROWSER_USE_ATTACH_DEADLINE.as_secs()
-            )),
-        }
-    } else {
-        attach.await
-    }
-}
-
-fn combine_provider_failure(context: String, cleanup_error: Option<String>) -> String {
-    match cleanup_error {
-        Some(cleanup_error) => format!(
-            "{} (provider cleanup also failed: {})",
-            context, cleanup_error
-        ),
-        None => context,
-    }
-}
-
-fn remember_active_provider_session(
-    state: &mut DaemonState,
-    session: Option<providers::ProviderSession>,
-    plugins: &[crate::plugins::PluginConfig],
-) {
-    state.active_provider_connection = true;
-    state.active_provider_session = session.map(|session| ActiveProviderSession {
-        session,
-        plugins: plugins.to_vec(),
-    });
-}
-
-async fn close_active_provider_session(state: &mut DaemonState) -> Result<(), String> {
-    if let Some(active) = state.active_provider_session.as_ref() {
-        providers::close_provider_session_with_plugins(&active.session, &active.plugins).await?;
-    }
-    state.active_provider_session = None;
-    state.active_provider_connection = false;
-    Ok(())
-}
-
 pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
     // Before the browser goes: the task ends its screencast and ffmpeg finishes the file. Left running, it waited on a
     // page that was gone, the file was never finished and `record start` said a recording was active.
@@ -3191,15 +3085,6 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
         mgr.close().await.err()
     } else {
         None
-    };
-
-    let provider_close_error = close_active_provider_session(state).await.err();
-    let close_error = match (close_error, provider_close_error) {
-        (Some(browser_error), Some(provider_error)) => Some(format!(
-            "{} (also failed to release provider browser: {})",
-            browser_error, provider_error
-        )),
-        (error, None) | (None, error) => error,
     };
     if let Some(err) = close_error {
         return Err(err);
@@ -3274,19 +3159,6 @@ async fn close_after_network_control_failure(
         ),
         None => format!("Failed to install browser network controls: {}", error),
     })
-}
-
-fn provider_plugin_launch_options_from_command(cmd: &Value) -> Value {
-    let mut options = serde_json::Map::new();
-    if let Some(headless) = cmd.get("headless").and_then(|v| v.as_bool()) {
-        options.insert("headed".to_string(), json!(!headless));
-    }
-    for key in ["engine", "userAgent", "colorScheme"] {
-        if let Some(value) = cmd.get(key) {
-            options.insert(key.to_string(), value.clone());
-        }
-    }
-    Value::Object(options)
 }
 
 fn skip_launch_action(action: &str) -> bool {
@@ -3618,10 +3490,9 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
 
     if !skip_launch {
         if needs_launch {
-            lifecycle_relaunched_browser = restore_transition_closed_browser
-                || state.browser.is_some()
-                || state.active_provider_session.is_some();
-            if state.browser.is_some() || state.active_provider_session.is_some() {
+            lifecycle_relaunched_browser =
+                restore_transition_closed_browser || state.browser.is_some();
+            if state.browser.is_some() {
                 let _ = auto_save_restore_state(state).await;
             }
             if let Err(e) = relaunch_browser(state, plugins_from_command_or_env(cmd)).await {
@@ -4376,11 +4247,6 @@ fn ensure_allowed_domains_supported_for_launch(
     Ok(())
 }
 
-fn direct_page_allowed_domains_error() -> String {
-    "--allowed-domains is not supported with direct-page browser providers because worker and popup containment require browser-level Target auto-attach"
-        .to_string()
-}
-
 async fn ensure_state_replay_supported_by_active_domain_filter(
     state: &DaemonState,
     source: &str,
@@ -4559,18 +4425,7 @@ async fn install_active_network_controls(
         return Ok(());
     }
 
-    let direct_page = {
-        let mgr = state
-            .browser
-            .as_ref()
-            .ok_or("Browser is not available for network control installation")?;
-        mgr.is_direct_page_connection()
-    };
-    if direct_page && filter.is_some() {
-        return Err(direct_page_allowed_domains_error());
-    }
-
-    if !state.network_auto_attach_installed && !direct_page {
+    if !state.network_auto_attach_installed {
         {
             let mgr = state
                 .browser
@@ -4627,39 +4482,6 @@ async fn install_network_controls_or_resume_prepared_session(
     } else {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         mgr.resume_if_waiting_pub(session_id).await
-    }
-}
-
-const BROWSER_USE_SETUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(18);
-
-async fn browser_use_setup_timeout(state: &mut DaemonState) -> String {
-    let message = "Browser Use setup timed out; inspect Browser Use Cloud before retrying";
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(4),
-        close_current_browser(state),
-    )
-    .await
-    {
-        Ok(Ok(())) => message.to_string(),
-        Ok(Err(error)) => combine_provider_failure(message.to_string(), Some(error)),
-        Err(_) => {
-            let recovery = state
-                .active_provider_session
-                .as_ref()
-                .and_then(|active| {
-                    (active.session.provider == "browser-use")
-                        .then(|| uuid::Uuid::parse_str(&active.session.session_id).ok())
-                        .flatten()
-                })
-                .map(|id| {
-                    format!(
-                        "; browser {} remains pending; retry close or stop it in Browser Use Cloud",
-                        id
-                    )
-                })
-                .unwrap_or_default();
-            format!("{}; cleanup timed out{}", message, recovery)
-        }
     }
 }
 
@@ -4768,7 +4590,7 @@ async fn publish_session_setup(state: &mut DaemonState) {
     if state.session_setup.is_empty() || state.network_auto_attach_installed {
         return;
     }
-    let Some(mgr) = state.browser.as_ref().filter(|mgr| !mgr.is_direct_page_connection()) else {
+    let Some(mgr) = state.browser.as_ref() else {
         return;
     };
     state.network_auto_attach_installed = mgr.enable_browser_auto_attach_pub().await.is_ok();
@@ -4880,41 +4702,17 @@ async fn send_session_setup(
     Ok(registered)
 }
 
+/// Launches the session's browser from the environment. A remote provider named in AGENT_BROWSER_PROVIDER is refused
+/// before anything of the session changes (`unbrowse_policy::check_provider`).
 async fn auto_launch(
     state: &mut DaemonState,
     plugins: Vec<crate::plugins::PluginConfig>,
 ) -> Result<(), String> {
-    if env::var("AGENT_BROWSER_CDP").is_ok()
-        || env::var("AGENT_BROWSER_AUTO_CONNECT").is_ok()
-        || !env::var("AGENT_BROWSER_PROVIDER")
-            .is_ok_and(|provider| provider_is_browser_use(&provider))
-    {
-        return auto_launch_inner(state, plugins).await;
+    if env::var("AGENT_BROWSER_CDP").is_err() && env::var("AGENT_BROWSER_AUTO_CONNECT").is_err() {
+        if let Some(provider) = env::var("AGENT_BROWSER_PROVIDER").ok().filter(|p| !p.is_empty()) {
+            crate::unbrowse_policy::check_provider(&provider)?;
+        }
     }
-    let credentials = state.proxy_credentials.read().await.clone();
-    let scripts = state.plugin_init_scripts.clone();
-    let setup = state.session_setup.clone();
-    let result = match tokio::time::timeout(
-        BROWSER_USE_SETUP_DEADLINE,
-        auto_launch_inner(state, plugins),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(browser_use_setup_timeout(state).await),
-    };
-    if result.is_err() {
-        *state.proxy_credentials.write().await = credentials;
-        state.plugin_init_scripts = scripts;
-        state.session_setup = setup;
-    }
-    result
-}
-
-async fn auto_launch_inner(
-    state: &mut DaemonState,
-    plugins: Vec<crate::plugins::PluginConfig>,
-) -> Result<(), String> {
     if has_active_browser_session(state) {
         close_before_implicit_relaunch(state).await?;
     }
@@ -5041,10 +4839,8 @@ async fn auto_launch_inner(
         return Ok(());
     }
 
-    // Cloud provider: when AGENT_BROWSER_PROVIDER is set, connect via the
-    // provider API instead of launching a local Chrome instance.  This mirrors
-    // the logic in handle_launch() so that auto_launch (triggered by any
-    // command arriving before an explicit "launch") honours the provider env.
+    // A provider in AGENT_BROWSER_PROVIDER: ios and safari are device providers, launched by an explicit launch
+    // command, and the rest were refused in `auto_launch`. Its launch checks still hold here.
     if let Some(provider) = provider {
         let p = provider.to_lowercase();
         ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
@@ -5058,55 +4854,6 @@ async fn auto_launch_inner(
             restore_key: restore_key.as_deref(),
             storage_state,
         })?;
-        // ios/safari are device providers handled via explicit launch command
-        if !p.is_empty() && p != "ios" && p != "safari" {
-            let conn = providers::connect_provider_with_plugins(&p, &plugins).await?;
-            if conn.direct_page && !allowed_domains.is_empty() {
-                if let Some(ref ps) = conn.session {
-                    let _ = providers::close_provider_session_with_plugins(ps, &plugins).await;
-                }
-                return Err(direct_page_allowed_domains_error());
-            }
-            let ws_headers = if p == "agentcore" {
-                providers::take_agentcore_ws_headers()
-            } else {
-                None
-            };
-            match attach_provider_cdp(&p, &conn, ws_headers, state, &plugins).await {
-                Ok(mgr) => {
-                    let hash = launch_hash(
-                        &options,
-                        &allowed_domains,
-                        &state.plugin_init_scripts,
-                        &enable_features,
-                        &init_script_paths,
-                        engine.as_deref(),
-                        "provider",
-                        Some(p.as_str()),
-                    );
-                    state.reset_input_state();
-                    state.browser = Some(mgr);
-                    state.launch_hash = Some(hash);
-                    state.subscribe_to_browser_events();
-                    state.start_fetch_handler();
-                    state.start_dialog_handler();
-                    state.update_stream_client().await;
-                    write_provider_file(&state.session_id, &p);
-                    install_network_controls_or_close(state, has_proxy_auth).await?;
-                    apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
-                    try_auto_restore_state(state).await;
-                    load_storage_state_or_rollback(state, &storage_state_path).await?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    let cleanup_error = close_active_provider_session(state).await.err();
-                    return Err(combine_provider_failure(
-                        format!("Provider '{}' connection failed: {}", p, e),
-                        cleanup_error,
-                    ));
-                }
-            }
-        }
     }
 
     ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
@@ -5704,40 +5451,19 @@ async fn load_storage_state_or_rollback(
 // Phase 1 handlers
 // ---------------------------------------------------------------------------
 
+/// Launches or attaches the session's browser. A remote provider on the command is refused before anything of the
+/// session changes (`unbrowse_policy::check_provider`). A CDP address or auto-connect on the same command is attached
+/// to instead, as [`handle_launch_inner`] takes them first.
 async fn handle_launch(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    handle_launch_with_deadline(cmd, state, BROWSER_USE_SETUP_DEADLINE).await
-}
-
-async fn handle_launch_with_deadline(
-    cmd: &Value,
-    state: &mut DaemonState,
-    deadline: std::time::Duration,
-) -> Result<Value, String> {
-    if cmd.get("cdpUrl").and_then(Value::as_str).is_some()
+    let attaches = cmd.get("cdpUrl").and_then(Value::as_str).is_some()
         || cmd.get("cdpPort").and_then(Value::as_u64).is_some()
-        || cmd.get("autoConnect").and_then(Value::as_bool) == Some(true)
-        || !cmd
-            .get("provider")
-            .and_then(Value::as_str)
-            .is_some_and(provider_is_browser_use)
-    {
-        return handle_launch_inner(cmd, state).await;
+        || cmd.get("autoConnect").and_then(Value::as_bool) == Some(true);
+    if !attaches {
+        if let Some(provider) = cmd.get("provider").and_then(Value::as_str) {
+            crate::unbrowse_policy::check_provider(provider)?;
+        }
     }
-    let filter = state.domain_filter.read().await.clone();
-    let credentials = state.proxy_credentials.read().await.clone();
-    let scripts = state.plugin_init_scripts.clone();
-    let setup = state.session_setup.clone();
-    let result = match tokio::time::timeout(deadline, handle_launch_inner(cmd, state)).await {
-        Ok(result) => result,
-        Err(_) => Err(browser_use_setup_timeout(state).await),
-    };
-    if result.is_err() {
-        restore_domain_filter(state, &filter).await;
-        *state.proxy_credentials.write().await = credentials;
-        state.plugin_init_scripts = scripts;
-        state.session_setup = setup;
-    }
-    result
+    handle_launch_inner(cmd, state).await
 }
 
 async fn handle_launch_inner(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -5780,7 +5506,6 @@ async fn handle_launch_inner(cmd: &Value, state: &mut DaemonState) -> Result<Val
         .map(String::from);
 
     let requested_allowed_domains = allowed_domains_from_launch_command(cmd);
-    let previous_domain_filter = state.domain_filter.read().await.clone();
     let existing_allowed_domains = current_allowed_domains(state).await;
     let allowed_domains = requested_allowed_domains
         .clone()
@@ -5960,7 +5685,7 @@ async fn handle_launch_inner(cmd: &Value, state: &mut DaemonState) -> Result<Val
     };
 
     let had_browser_before_launch =
-        state.browser.is_some() || state.active_provider_session.is_some();
+        state.browser.is_some();
 
     if needs_relaunch {
         if local_launch {
@@ -6059,95 +5784,17 @@ async fn handle_launch_inner(cmd: &Value, state: &mut DaemonState) -> Result<Val
     }
 
     if let Some(provider) = provider_name {
-        match provider.to_lowercase().as_str() {
-            "ios" => {
-                let result = launch_ios(cmd, state).await;
-                if result.is_ok() {
-                    state.effective_ca_cert = effective_ca_cert;
-                }
-                return result;
-            }
-            "safari" => {
-                let result = launch_safari(cmd, state).await;
-                if result.is_ok() {
-                    state.effective_ca_cert = effective_ca_cert;
-                }
-                return result;
-            }
-            _ => {
-                let command_plugins = plugins_from_command_or_env(cmd);
-                let conn = providers::connect_provider_with_plugins_and_options(
-                    provider,
-                    &command_plugins,
-                    Some(provider_plugin_launch_options_from_command(cmd)),
-                )
-                .await?;
-                if conn.direct_page && !allowed_domains.is_empty() {
-                    if let Some(ref ps) = conn.session {
-                        let _ =
-                            providers::close_provider_session_with_plugins(ps, &command_plugins)
-                                .await;
-                    }
-                    restore_domain_filter(state, &previous_domain_filter).await;
-                    return Err(direct_page_allowed_domains_error());
-                }
-                let provider_metadata = conn.metadata.clone();
-
-                let ws_headers = if provider.eq_ignore_ascii_case("agentcore") {
-                    providers::take_agentcore_ws_headers()
-                } else {
-                    None
-                };
-
-                match attach_provider_cdp(provider, &conn, ws_headers, state, &command_plugins)
-                    .await
-                {
-                    Ok(mgr) => {
-                        state.reset_input_state();
-                        state.browser = Some(mgr);
-                        state.launch_hash = Some(new_hash);
-                        state.subscribe_to_browser_events();
-                        state.start_fetch_handler();
-                        state.start_dialog_handler();
-                        state.update_stream_client().await;
-                        write_provider_file(&state.session_id, provider);
-                        install_network_controls_or_close(state, has_proxy_auth).await?;
-                        apply_launch_init_scripts(state, &enable_features, &init_script_paths)
-                            .await;
-                        try_auto_restore_state(state).await;
-                        load_storage_state_or_rollback(state, &storage_state_owned).await?;
-                        state.effective_ca_cert = effective_ca_cert;
-
-                        if let Some(info) = providers::get_agentcore_info() {
-                            return Ok(json!({
-                                "launched": true,
-                                "relaunchedBrowser": had_browser_before_launch,
-                                "provider": provider,
-                                "agentCoreSessionId": info.session_id,
-                                "agentCoreLiveViewUrl": info.live_view_url
-                            }));
-                        }
-
-                        if let Some(metadata) = provider_metadata {
-                            return Ok(json!({
-                                "launched": true,
-                                "relaunchedBrowser": had_browser_before_launch,
-                                "provider": provider,
-                                "providerMetadata": metadata
-                            }));
-                        }
-
-                        return Ok(
-                            json!({ "launched": true, "relaunchedBrowser": had_browser_before_launch, "provider": provider }),
-                        );
-                    }
-                    Err(e) => {
-                        let cleanup_error = close_active_provider_session(state).await.err();
-                        return Err(combine_provider_failure(e, cleanup_error));
-                    }
-                }
-            }
+        // iOS and Safari, the device providers; `handle_launch` refused every other.
+        crate::unbrowse_policy::check_provider(provider)?;
+        let result = if provider.eq_ignore_ascii_case("ios") {
+            launch_ios(cmd, state).await
+        } else {
+            launch_safari(cmd, state).await
+        };
+        if result.is_ok() {
+            state.effective_ca_cert = effective_ca_cert;
         }
+        return result;
     }
 
     state.engine = engine.as_deref().unwrap_or("chrome").to_string();
@@ -10657,10 +10304,6 @@ fn write_extensions_file_from_paths(session_id: &str, extensions: Option<&[Strin
     } else {
         let _ = fs::write(extensions_file_path(session_id), joined);
     }
-}
-
-fn remove_extensions_file(session_id: &str) {
-    let _ = fs::remove_file(extensions_file_path(session_id));
 }
 
 async fn current_stream_status(state: &DaemonState) -> Value {
@@ -15648,6 +15291,34 @@ mod tests {
         assert_eq!(state.input_mode, "instant");
     }
 
+    /// A remote browser provider is refused before the launch touches the session (`unbrowse_policy::check_provider`):
+    /// named on the command or in AGENT_BROWSER_PROVIDER, built in or a plugin's, the session keeps its launch scripts
+    /// and setup. Refused late, a launch cleared them and could close the running browser first.
+    #[tokio::test]
+    async fn a_refused_provider_launch_leaves_the_session_as_it_was() {
+        let kept = vec!["window.kept = 1".to_string()];
+        for provider in ["browserbase", "browser-use", "Kernel", "my-cloud-plugin"] {
+            let mut state = super::DaemonState::new();
+            state.plugin_init_scripts = kept.clone();
+            let err = super::handle_launch(&json!({ "action": "launch", "provider": provider }), &mut state)
+                .await
+                .unwrap_err();
+            assert!(err.contains("is disabled in the Unbrowse build"), "{provider}: {err}");
+            assert_eq!(state.plugin_init_scripts, kept, "{provider} on the command");
+        }
+        let guard = EnvGuard::new(&["AGENT_BROWSER_PROVIDER", "AGENT_BROWSER_CDP", "AGENT_BROWSER_AUTO_CONNECT"]);
+        guard.remove("AGENT_BROWSER_CDP");
+        guard.remove("AGENT_BROWSER_AUTO_CONNECT");
+        for provider in ["browserbase", "browser-use"] {
+            guard.set("AGENT_BROWSER_PROVIDER", provider);
+            let mut state = super::DaemonState::new();
+            state.plugin_init_scripts = kept.clone();
+            let err = super::auto_launch(&mut state, Vec::new()).await.unwrap_err();
+            assert!(err.contains("is disabled in the Unbrowse build"), "{provider}: {err}");
+            assert_eq!(state.plugin_init_scripts, kept, "{provider} in the environment");
+        }
+    }
+
     #[tokio::test]
     async fn explicit_input_mode_sets_session_default() {
         let _runtime_browser = crate::test_utils::RUNTIME_BROWSER.lock().await;
@@ -17848,302 +17519,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"credential":{
         assert!(!marker_path.exists());
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_close_current_browser_closes_active_provider_plugin_session() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let request_path = dir.path().join("browser-close-request.json");
-        let plugin_path = dir.path().join("mock-provider-plugin");
-        fs::write(
-            &plugin_path,
-            r#"#!/bin/sh
-cat > "$1"
-printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
-"#,
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&plugin_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&plugin_path, perms).unwrap();
-
-        let mut state = DaemonState::new();
-        state.active_provider_connection = true;
-        state.active_provider_session = Some(ActiveProviderSession {
-            session: providers::ProviderSession {
-                provider: "plugin:cloud-browser".to_string(),
-                session_id: r#"{"sessionId":"s1"}"#.to_string(),
-            },
-            plugins: vec![crate::plugins::PluginConfig {
-                name: "cloud-browser".to_string(),
-                command: plugin_path.to_string_lossy().to_string(),
-                args: vec![request_path.to_string_lossy().to_string()],
-                capabilities: vec![crate::plugins::CAPABILITY_BROWSER_PROVIDER.to_string()],
-                ..crate::plugins::PluginConfig::default()
-            }],
-        });
-
-        close_current_browser(&mut state).await.unwrap();
-
-        assert!(state.active_provider_session.is_none());
-        assert!(!state.active_provider_connection);
-        let request = fs::read_to_string(request_path).unwrap();
-        assert!(request.contains(r#""type":"browser.close""#));
-        assert!(request.contains(r#""sessionId":"s1""#));
-    }
-
-    fn pending_browser_use_session() -> ActiveProviderSession {
-        ActiveProviderSession {
-            session: providers::ProviderSession {
-                provider: "browser-use".to_string(),
-                session_id: "0e6ae5d0-93cf-4b9c-8c62-2c9c07b6c0f7".to_string(),
-            },
-            plugins: Vec::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_browser_use_failed_launches_restore_configuration() {
-        let guard = EnvGuard::new(&[
-            "BROWSER_USE_API_KEY",
-            "AGENT_BROWSER_PROVIDER",
-            "AGENT_BROWSER_PROXY_USERNAME",
-            "AGENT_BROWSER_PROXY_PASSWORD",
-        ]);
-        guard.remove("BROWSER_USE_API_KEY");
-        guard.set("AGENT_BROWSER_PROVIDER", "browser-use");
-        guard.set("AGENT_BROWSER_PROXY_USERNAME", "new-user");
-        guard.set("AGENT_BROWSER_PROXY_PASSWORD", "new-password");
-        for explicit in [true, false] {
-            let mut state = DaemonState::new();
-            let credentials = Some(("old-user".to_string(), "old-password".to_string()));
-            *state.domain_filter.write().await = Some(DomainFilter::new("example.com"));
-            *state.proxy_credentials.write().await = credentials.clone();
-            state.plugin_init_scripts = vec!["previous-script".to_string()];
-            state.session_setup.user_agent = Some("previous-agent".to_string());
-            let result = if explicit {
-                handle_launch(
-                    &json!({"provider":"browser-use", "allowedDomains":[]}),
-                    &mut state,
-                )
-                .await
-                .map(|_| ())
-            } else {
-                auto_launch(&mut state, Vec::new()).await
-            };
-            assert!(result.is_err());
-            assert_eq!(current_allowed_domains(&state).await, vec!["example.com"]);
-            assert_eq!(*state.proxy_credentials.read().await, credentials);
-            assert_eq!(state.plugin_init_scripts, vec!["previous-script"]);
-            assert_eq!(
-                state.session_setup.user_agent.as_deref(),
-                Some("previous-agent")
-            );
-        }
-    }
-
     #[test]
-    #[ignore = "the Unbrowse build refuses remote browser providers; unbrowse_policy tests the refusal"]
-    fn test_browser_use_canceled_setup_and_stop_preserve_state() {
-        use std::io::Read;
-        let vars = [
-            "BROWSER_USE_API_KEY",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ];
-        let guard = EnvGuard::new(&vars);
-        for name in vars {
-            guard.remove(name);
-        }
-        guard.set("BROWSER_USE_API_KEY", "test-key");
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        for closing in [false, true] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            guard.set(
-                "HTTPS_PROXY",
-                &format!("http://{}", listener.local_addr().unwrap()),
-            );
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                    .unwrap();
-                let mut bytes = [0; 1024];
-                let count = stream.read(&mut bytes).unwrap();
-                assert!(std::str::from_utf8(&bytes[..count])
-                    .unwrap()
-                    .starts_with("CONNECT "));
-                std::thread::sleep(std::time::Duration::from_millis(700));
-            });
-            rt.block_on(async {
-                let mut state = DaemonState::new();
-                state.session_setup.user_agent = Some("previous-agent".to_string());
-                *state.domain_filter.write().await = Some(DomainFilter::new("example.com"));
-                let deadline = std::time::Duration::from_millis(200);
-                if closing {
-                    state.active_provider_session = Some(pending_browser_use_session());
-                    state.active_provider_connection = true;
-                    state.launch_hash = Some(42);
-                    state.screencasting = true;
-                    state.network_auto_attach_installed = true;
-                    assert!(
-                        tokio::time::timeout(deadline, close_current_browser(&mut state))
-                            .await
-                            .is_err()
-                    );
-                    assert_eq!(
-                        state
-                            .active_provider_session
-                            .as_ref()
-                            .unwrap()
-                            .session
-                            .session_id,
-                        pending_browser_use_session().session.session_id
-                    );
-                    assert!(state.active_provider_connection);
-                    assert_eq!(state.launch_hash, None);
-                    assert!(!state.screencasting && !state.network_auto_attach_installed);
-                } else {
-                    let result = handle_launch_with_deadline(
-                        &json!({"provider":"browser-use", "allowedDomains":[]}),
-                        &mut state,
-                        deadline,
-                    )
-                    .await;
-                    assert!(result.unwrap_err().contains("setup timed out"));
-                }
-                assert_eq!(
-                    state.session_setup.user_agent.as_deref(),
-                    Some("previous-agent")
-                );
-                assert_eq!(current_allowed_domains(&state).await, vec!["example.com"]);
-            });
-            server.join().unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn test_browser_use_cdp_failure_retains_ownership_without_exposing_credentials() {
-        for endpoint in [
-            "",
-            "file:///secret",
-            "ws://127.0.0.1:1/secret?apiKey=do-not-echo",
-        ] {
-            let mut state = DaemonState::new();
-            let session = pending_browser_use_session().session;
-            let conn = providers::ProviderConnection {
-                ws_url: endpoint.to_string(),
-                session: Some(session.clone()),
-                direct_page: false,
-                metadata: None,
-            };
-            let error = attach_provider_cdp("browser-use", &conn, None, &mut state, &[])
-                .await
-                .err()
-                .unwrap();
-            assert!(error.starts_with("Browser Use"));
-            assert!(!error.contains("secret") && !error.contains("do-not-echo"));
-            let active = state.active_provider_session.as_ref().unwrap();
-            assert_eq!(active.session.session_id, session.session_id);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_browser_use_failed_close_retains_id_and_blocks_replacement() {
-        let guard = EnvGuard::new(&["BROWSER_USE_API_KEY", "AGENT_BROWSER_PROVIDER"]);
-        guard.remove("BROWSER_USE_API_KEY");
-        guard.remove("AGENT_BROWSER_PROVIDER");
-        let mut state = DaemonState::new();
-        state.active_provider_connection = true;
-        state.active_provider_session = Some(pending_browser_use_session());
-        for action in ["close", "close", "launch"] {
-            let response =
-                execute_command(&json!({"action":action,"id":"retry"}), &mut state).await;
-            assert_eq!(response["success"], false);
-            assert!(response["error"]
-                .as_str()
-                .unwrap()
-                .contains(&pending_browser_use_session().session.session_id));
-            assert_eq!(
-                state
-                    .active_provider_session
-                    .as_ref()
-                    .unwrap()
-                    .session
-                    .session_id,
-                pending_browser_use_session().session.session_id
-            );
-            assert!(state.active_provider_connection && state.browser.is_none());
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "requires Chrome"]
-    async fn e2e_browser_use_owned_connection_preserves_plain_command_state() {
-        let mut producer = BrowserManager::launch(LaunchOptions::default(), None)
-            .await
-            .unwrap();
-        let mut state = DaemonState::new();
-        state.browser = Some(
-            BrowserManager::connect_cdp(producer.get_cdp_url())
-                .await
-                .unwrap(),
-        );
-        state.active_provider_session = Some(pending_browser_use_session());
-        state.active_provider_connection = true;
-        let target = state
-            .browser
-            .as_ref()
-            .unwrap()
-            .active_target_id()
-            .unwrap()
-            .to_string();
-        for script in [
-            "window.__providerSentinel = 'kept'",
-            "window.__providerSentinel",
-        ] {
-            let response = execute_command(
-                &json!({"id":"continuity", "action":"evaluate", "script":script}),
-                &mut state,
-            )
-            .await;
-            assert_eq!(response["success"], true);
-            assert_eq!(response["data"]["result"], "kept");
-            assert_eq!(
-                state.browser.as_ref().unwrap().active_target_id().unwrap(),
-                target
-            );
-        }
-        assert!(state.active_provider_session.is_some());
-        state.active_provider_session = None;
-        close_current_browser(&mut state).await.unwrap();
-        assert!(producer.is_connection_alive().await);
-        producer.close().await.unwrap();
-    }
-
-    #[test]
-    fn test_provider_owned_cdp_connection_remains_idle_cleanup_eligible() {
-        assert!(
-            !default_idle_shutdown_is_blocked(false, true, true),
-            "provider ownership must override the attached-CDP exemption"
-        );
-        assert!(default_idle_shutdown_is_blocked(false, false, true));
-        assert!(default_idle_shutdown_is_blocked(true, true, false));
-    }
-
-    #[test]
-    fn test_provider_ownership_does_not_require_cleanup_metadata() {
-        let mut state = DaemonState::new();
-
-        remember_active_provider_session(&mut state, None, &[]);
-
-        assert!(state.active_provider_connection);
-        assert!(state.active_provider_session.is_none());
+    fn test_default_idle_shutdown_spares_webdriver_and_browsers_that_ask() {
+        assert!(default_idle_shutdown_is_blocked(true, false), "a WebDriver session is always headed");
+        assert!(default_idle_shutdown_is_blocked(false, true), "the browser asks to be spared");
+        assert!(!default_idle_shutdown_is_blocked(false, false));
     }
 
     #[tokio::test]
@@ -19694,62 +19074,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"launch":{"arg
         assert!(
             state.browser.is_none(),
             "plugin args should be rejected before launching Chrome"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[ignore = "the Unbrowse build refuses remote browser providers; unbrowse_policy tests the refusal"]
-    async fn test_allowed_domains_reject_direct_page_provider_plugins() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let guard = EnvGuard::new(&["AGENT_BROWSER_ALLOWED_DOMAINS"]);
-        guard.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
-        let dir = tempfile::tempdir().unwrap();
-        let plugin_path = dir.path().join("mock-direct-page-provider");
-        fs::write(
-            &plugin_path,
-            r#"#!/bin/sh
-cat >/dev/null
-printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cdpUrl":"ws://127.0.0.1:9222/devtools/page/test","directPage":true}}'
-"#,
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&plugin_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&plugin_path, perms).unwrap();
-
-        let mut state = DaemonState::new();
-        let error = handle_launch(
-            &json!({
-                "action": "launch",
-                "provider": "direct-page",
-                "allowedDomains": ["example.com"],
-                "plugins": [
-                    {
-                        "name": "direct-page",
-                        "command": plugin_path.to_string_lossy(),
-                        "capabilities": ["browser.provider"]
-                    }
-                ]
-            }),
-            &mut state,
-        )
-        .await
-        .unwrap_err();
-
-        assert!(
-            error.contains("direct-page browser providers"),
-            "got: {}",
-            error
-        );
-        assert!(
-            state.domain_filter.read().await.is_none(),
-            "rejected direct-page provider should not commit allowedDomains"
-        );
-        assert!(
-            state.browser.is_none(),
-            "direct-page provider should be rejected before CDP connect"
         );
     }
 
