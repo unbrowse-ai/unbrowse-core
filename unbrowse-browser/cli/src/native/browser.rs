@@ -1636,6 +1636,30 @@ impl BrowserManager {
             .map(|page| page.session_id.as_str())
     }
 
+    /// A manager over an already connected client, for tests that serve CDP from a mock socket. It counts as attached
+    /// (`is_cdp_connection`), since no process of its own was launched.
+    #[cfg(test)]
+    pub(crate) fn for_test(client: CdpClient, ws_url: String) -> Self {
+        Self {
+            client: Arc::new(client),
+            browser_process: None,
+            ws_url,
+            pages: Vec::new(),
+            active_page_index: 0,
+            default_timeout_ms: 25_000,
+            download_path: None,
+            ignore_https_errors: false,
+            visited_origins: HashSet::new(),
+            next_tab_id: 1,
+            direct_page: false,
+            pin_tab: false,
+            bound_target_id: None,
+            bound_target_gone: None,
+            session_user_agent: None,
+            headless: true,
+        }
+    }
+
     /// Returns true if this manager was connected via CDP (as opposed to local launch).
     pub fn is_cdp_connection(&self) -> bool {
         self.browser_process.is_none()
