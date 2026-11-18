@@ -63,6 +63,8 @@ mod telemetry;
 mod terms;
 #[cfg(test)]
 mod testchain;
+#[cfg(test)]
+mod test_alloc;
 mod update;
 mod vault;
 mod watchtower;
