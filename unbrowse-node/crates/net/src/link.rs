@@ -75,9 +75,7 @@ impl Link {
             mcp: mcp::behaviour(crate::wire::Speaks::default().protocols(crate::wire::MCP).into_iter().map(|(p, _)| (p, request_response::ProtocolSupport::Inbound)).collect()),
             identify: identify::Behaviour::new(identify::Config::new("/unbrowse/id/1.0.0".into(), k.public()).with_agent_version(agent)),
             ping: ping::Behaviour::new(ping::Config::new().with_interval(PING_EVERY)),
-        }) else {
-            return Err("the link's behaviour didn't build".into());
-        };
+        });
         let mut swarm = builder.with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(u64::MAX / 4))).build();
         let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
         let (tell, state) = tokio::sync::watch::channel(LinkState::Dialling);

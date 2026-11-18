@@ -111,11 +111,6 @@ impl Remote {
         Some(format!("{}/p/{}/mcp", self.gateway.trim_end_matches('/'), self.peer()?))
     }
 
-    /// What the node attaches as.
-    pub fn role(&self) -> &'static str {
-        if self.public { "public" } else { "own" }
-    }
-
     /// The name a message through this attachment arrives by (`arrived_via`), and the gateway the keys that open it
     /// are made for: the gateway's host, or `public@<host>` for a public peer's own key.
     fn arrival(&self) -> Option<String> {
