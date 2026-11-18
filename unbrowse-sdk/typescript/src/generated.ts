@@ -551,7 +551,8 @@ export type Passkey = {
   account: string;
   created: number;
   used: number | null;
-  how: "auto" | "manual";
+  how: "auto" | "manual" | "phone";
+  approve: boolean;
 };
 export type PasskeyArmed = { site: string; until: number; how: string };
 export type Passkeys = { on: boolean; never: string[]; passkeys: Passkey[] };

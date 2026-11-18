@@ -1093,7 +1093,8 @@ class Passkey(TypedDict):
     account: str
     created: int
     used: Optional[int]
-    how: Literal["auto", "manual"]
+    how: Literal["auto", "manual", "phone"]
+    approve: bool
 
 
 class PasskeyArmed(TypedDict):

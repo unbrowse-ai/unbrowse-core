@@ -372,6 +372,8 @@ pub enum ToPage {
     Status(String),
     /// The credential, in the WebAuthn JSON form.
     Done(Value),
+    /// The owner approved a sign-in with a passkey the node keeps: the page asks its own authenticator now.
+    Approved,
     Refused(Refusal),
 }
 
@@ -382,6 +384,7 @@ impl ToPage {
             ToPage::Qr { url, svg } => json!({ "qr": url, "svg": svg }),
             ToPage::Status(s) => json!({ "status": s }),
             ToPage::Done(c) => json!({ "credential": c }),
+            ToPage::Approved => json!({ "approved": true }),
             ToPage::Refused(r) => json!({ "error": r.message, "name": r.name }),
         }
     }
