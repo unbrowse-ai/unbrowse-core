@@ -64,7 +64,7 @@ pub fn usdc_f(x: U256, decimals: u8) -> f64 {
     whole(x, decimals)
 }
 
-/// A sum of UNB (a bond, an unbonding, the faucet's), in units, rounded down.
+/// A sum of UNB (a witness pledge, a coin buy, the faucet's), in units, rounded down.
 pub fn unb_units(x: f64) -> U256 {
     units(x, UNB_DECIMALS, Round::Down)
 }

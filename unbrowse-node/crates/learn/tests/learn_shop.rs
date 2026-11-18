@@ -13,6 +13,7 @@ use unbrowse_learn::provenance::At;
 use unbrowse_learn::{build, Class, Graph, Loc, Step};
 
 fn step<'a>(g: &'a Graph, method: &str, path_start: &str) -> &'a Step {
+
     g.steps
         .iter()
         .find(|s| s.method == method && s.url.split_once("//").unwrap().1.split_once('/').unwrap().1.starts_with(path_start))
@@ -58,7 +59,18 @@ fn learns_the_checkout_route_from_two_browsing_sessions() {
     let search = step(&g, "GET", "api/search");
     let cart = step(&g, "POST", "api/cart");
     let checkout = g.steps.last().unwrap();
-    assert!(home.fields.is_empty(), "the first page needs nothing");
+    // The first page needs nothing of the session or the caller: what it carries is the browser's own shape.
+    let browser_shape = |name: &str| {
+        matches!(name, "accept" | "accept-language" | "priority" | "dnt" | "upgrade-insecure-requests" | "cache-control" | "pragma")
+            || name.starts_with("sec-ch-")
+            || name.starts_with("sec-fetch-")
+    };
+    assert!(
+        home.fields.iter().all(|f| matches!(&f.loc, Loc::Header(name) if browser_shape(&name.to_ascii_lowercase()))
+            && matches!(f.class, Class::Constant { .. })),
+        "the first page carries only the browser's own shape: {:?}",
+        home.fields
+    );
 
     // Content type is a plain constant, not a link to an earlier response.
     for s in [login, search, cart, checkout] {

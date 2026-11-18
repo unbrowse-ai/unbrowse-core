@@ -86,17 +86,28 @@ pub(super) async fn owner_frame(State(door): State<Door>, headers: HeaderMap, Qu
 }
 
 /// `GET /owner/events`: what happens on the node as it happens, as server-sent events.
-pub(super) async fn owner_events(State(door): State<Door>, headers: HeaderMap) -> axum::response::Response {
+///
+/// Asked with a signed request, each event's `id` is its place in the stream and its signature (`event_id`), so a
+/// process between the node and the window can't add one, drop one from the middle, or move one.
+pub(super) async fn owner_events(State(door): State<Door>, headers: HeaderMap, by: Option<axum::Extension<SignedBy>>) -> axum::response::Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use axum::response::IntoResponse;
     if !is_owner(&door, &headers) {
         return refuse(StatusCode::UNAUTHORIZED, "the owner's token only").into_response();
     }
     let rx = door.node.events.0.subscribe();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+    let by = by.map(|axum::Extension(by)| by);
+    let stream = futures_util::stream::unfold((rx, by, 0u64), |(mut rx, by, seq)| async move {
         loop {
             match rx.recv().await {
-                Ok((name, data)) => return Some((Ok::<_, std::convert::Infallible>(Event::default().event(name).data(data.to_string())), rx)),
+                Ok((name, data)) => {
+                    let data = data.to_string();
+                    let mut event = Event::default().event(&name).data(&data);
+                    if let Some(by) = &by {
+                        event = event.id(event_id(by, seq, &name, &data));
+                    }
+                    return Some((Ok::<_, std::convert::Infallible>(event), (rx, by, seq + 1)));
+                }
                 // A watcher too slow to keep up misses some; it refetches on the next event.
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(_) => return None,

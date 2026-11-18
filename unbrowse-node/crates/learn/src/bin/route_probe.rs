@@ -231,6 +231,11 @@ struct Runner {
 }
 
 impl Fetch for Runner {
+    /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+    fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+        self.fetch(req)
+    }
+
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
         if let Some((exchange, ex)) = &self.seeded {
             if *exchange == req.exchange {

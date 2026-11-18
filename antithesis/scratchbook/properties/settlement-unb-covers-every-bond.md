@@ -1,5 +1,7 @@
 # settlement-unb-covers-every-bond
 
+**Retired (route coins, 11 November 2026):** there is no bond, so Settlement holds no UNB at all. The workload now checks `settlement-holds-no-unb` (`helper_invariants.py`, after `invariant_settlementHoldsNoUnb` in `unbrowse-settlement/test/lean/Invariants.t.sol`). What follows is the record of the bond-era property.
+
 **Focus:** 1 Data Integrity (with 6 Security Boundaries). **Confidence:** high. **Status:** confirmed defect (probe).
 
 ## Property

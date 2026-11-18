@@ -174,6 +174,13 @@ pub struct HarHop {
     answered_at: Option<f64>,
 }
 
+impl HarHop {
+    /// The DevTools session the request was seen on, when known.
+    pub(crate) fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+}
+
 /// Unbrowse fork: the `Network.*ExtraInfo` reports waiting for the hop they belong to. They name only the chain, and
 /// Chrome sends them as a stream of their own beside the main events: measured on Chrome 155, a three-hop redirect gives
 /// all three `requestWillBeSent` first and all three pairs of reports after, or the other way round. Within a chain they
@@ -2033,8 +2040,12 @@ impl DaemonState {
                     // The challenge platform smuggles its per-session payloads
                     // as image bytes; those are data, not decoration, so they
                     // are fetched even in text mode.
+                    // A reply the page's own script read (a fetch, an XHR) is the page's data whatever its type: a
+                    // binary answer (MessagePack, protobuf) is kept as its bytes, in base64, within the same caps.
                     HarContentMode::Text => {
-                        har_mime_is_text(&entry.mime_type) || is_challenge_channel(&entry.url)
+                        har_mime_is_text(&entry.mime_type)
+                            || is_challenge_channel(&entry.url)
+                            || read_by_script(&entry.resource_type)
                     }
                     HarContentMode::All => true,
                 };
@@ -2095,6 +2106,10 @@ impl DaemonState {
                 }
             }
             self.fetch_pending_post_bodies().await;
+            super::capture::flush(self, false);
+        } else if self.capture.as_ref().is_some_and(|log| log.has_pending()) {
+            // Nothing new finished, but what finished before may have settled since: a page gone quiet after its last
+            // call writes that call now, not when something else happens on it.
             super::capture::flush(self, false);
         }
 
@@ -3713,6 +3728,10 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         "title" => handle_title(state).await,
         "content" => handle_content(state).await,
         "evaluate" => handle_evaluate(cmd, state).await,
+        // Unbrowse fork: the tests' own way to set up and read a page in its own world. Never in a build: a caller's
+        // script runs only in its isolated world (`agent_world`).
+        #[cfg(test)]
+        "page_evaluate" => handle_page_evaluate(cmd, state).await,
         "close" => handle_close(state).await,
         "snapshot" => handle_snapshot(cmd, state).await,
         "screenshot" => handle_screenshot(cmd, state).await,
@@ -6477,27 +6496,52 @@ async fn handle_inspect(state: &mut DaemonState) -> Result<Value, String> {
     let proxy_handle = mgr.client.inspect_handle();
 
     let server = InspectServer::start(proxy_handle, target_id, chrome_hp).await?;
-    let url = server.url();
-    open_url_in_browser(&url);
+    let url = if mgr.debugger_serves_http() {
+        let url = server.url();
+        open_url_in_browser(&url);
+        url
+    } else {
+        // A browser this daemon launched keeps its debugger on a pipe, with no HTTP server to serve DevTools from:
+        // DevTools opens as a tab of that browser, from the copy it carries.
+        let url = server.frontend_in_browser();
+        mgr.client
+            .send_command("Target.createTarget", Some(json!({ "url": url })), None)
+            .await?;
+        url
+    };
 
     state.inspect_server = Some(server);
     Ok(json!({ "opened": true, "url": url }))
 }
 
+/// The program that opens `url` in the owner's browser, and its arguments: the URL is one argument, never a line a
+/// shell reads, so nothing in it (an `&`, a quote) is taken as a command. Only an http(s) URL is opened.
+fn url_opener(url: &str) -> Option<(&'static str, Vec<String>)> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let url = parsed.to_string();
+    if cfg!(target_os = "macos") {
+        Some(("open", vec![url]))
+    } else if cfg!(target_os = "windows") {
+        // `cmd /c start` splits its line at `&`; the URL protocol handler takes the URL as given.
+        Some(("rundll32.exe", vec!["url.dll,FileProtocolHandler".to_string(), url]))
+    } else if cfg!(target_os = "linux") {
+        Some(("xdg-open", vec![url]))
+    } else {
+        None
+    }
+}
+
 fn open_url_in_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(target_os = "linux")]
-    let result = std::process::Command::new("xdg-open").arg(url).spawn();
-    #[cfg(target_os = "windows")]
-    let result = std::process::Command::new("cmd")
-        .args(["/c", "start", "", url])
-        .spawn();
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let result: Result<std::process::Child, std::io::Error> = Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "unsupported platform",
-    ));
+    let result = match url_opener(url) {
+        Some((program, args)) => std::process::Command::new(program).args(args).spawn().map(drop),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "not an http(s) URL, or no opener on this platform",
+        )),
+    };
     if let Err(e) = result {
         let _ = writeln!(std::io::stderr(), "[inspect] Failed to open browser: {}", e);
     }
@@ -6530,16 +6574,10 @@ async fn handle_content(state: &DaemonState) -> Result<Value, String> {
 }
 
 async fn handle_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            let script = cmd
-                .get("script")
-                .and_then(|v| v.as_str())
-                .ok_or("Missing 'script' parameter")?;
-            let result = wb.evaluate(script).await?;
-            let url = wb.get_url().await.unwrap_or_default();
-            return Ok(json!({ "result": result, "origin": url }));
-        }
+    // Unbrowse fork: a caller's script runs only in its own isolated world (`agent_world`), where the site's session
+    // reads as `{session}`. A WebDriver backend has no such world, so it runs no caller's script at all.
+    if state.webdriver_backend.is_some() && state.browser.is_none() {
+        return Err("this browser can't run a script apart from the site's session, so it runs none".to_string());
     }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let script = cmd
@@ -6554,7 +6592,18 @@ async fn handle_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
         .and_then(Value::as_u64)
         .map(|ms| std::time::Duration::from_millis(ms.clamp(1, EVAL_TIMEOUT_MOST_MS)))
         .unwrap_or(super::cdp::client::COMMAND_TIMEOUT);
-    let result = mgr.evaluate_within(script, within).await.map_err(|e| eval_timed_out(&e, within))?;
+    let session = mgr.active_session_id()?.to_string();
+    let result = super::agent_world::evaluate(&mgr.client, &session, script, within).await.map_err(|e| eval_timed_out(&e, within))?;
+    let url = mgr.get_url().await.unwrap_or_default();
+    Ok(json!({ "result": result, "origin": url }))
+}
+
+/// Unbrowse fork: a script in the page's own world, for the tests' own setup and checks only.
+#[cfg(test)]
+async fn handle_page_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let script = cmd.get("script").and_then(|v| v.as_str()).ok_or("Missing 'script' parameter")?;
+    let result = mgr.evaluate(script, None).await?;
     let url = mgr.get_url().await.unwrap_or_default();
     Ok(json!({ "result": result, "origin": url }))
 }
@@ -7057,6 +7106,36 @@ fn record_click_animation(
     }
 }
 
+/// Unbrowse fork: before a dispatch that may activate an element, the activation guard's two checks (`agent_world`):
+/// the read of what `selector`'s element would reach (its message names the address), then the check at the moment of
+/// activation armed in every frame the dispatch can reach. Pass the dispatch's outcome to [`after_activation`].
+async fn before_activation(
+    client: &super::cdp::client::CdpClient,
+    session_id: &str,
+    ref_map: &super::element::RefMap,
+    iframe_sessions: &HashMap<String, String>,
+    selector: &str,
+    as_input: bool,
+) -> Result<(), String> {
+    let (object_id, target_session) = super::element::resolve_element_object_id(client, session_id, ref_map, selector, iframe_sessions).await?;
+    super::agent_world::no_script_target(client, &target_session, &object_id, as_input).await?;
+    super::agent_world::arm(client, session_id, iframe_sessions).await
+}
+
+/// Unbrowse fork: after the dispatch, the check at the moment of activation disarmed; an activation it cancelled is
+/// the command refused, whatever the dispatch said.
+async fn after_activation<T>(
+    client: &super::cdp::client::CdpClient,
+    session_id: &str,
+    iframe_sessions: &HashMap<String, String>,
+    dispatched: Result<T, String>,
+) -> Result<T, String> {
+    let checked = super::agent_world::disarm(client, session_id, iframe_sessions).await;
+    let out = dispatched?;
+    checked?;
+    Ok(out)
+}
+
 async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd
         .get("selector")
@@ -7109,6 +7188,7 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
                 )
             })?
             .to_string();
+        super::agent_world::no_script_target(&mgr.client, &effective_session_id, &object_id, false).await?;
 
         let domain_filter = state.domain_filter.read().await.clone();
         let has_proxy_creds = state.proxy_credentials.read().await.is_some();
@@ -7186,6 +7266,8 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .await?;
     }
 
+    // Unbrowse fork: no command activates an element whose target is a script address (`agent_world`).
+    before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, false).await?;
     let result = interaction::click(
         &mgr.client,
         &session_id,
@@ -7195,7 +7277,8 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         click_count,
         &state.iframe_sessions,
     )
-    .await?;
+    .await;
+    let result = after_activation(&mgr.client, &session_id, &state.iframe_sessions, result).await?;
     record_click_animation(
         &result,
         &mut state.per_browser.mouse_state,
@@ -7217,6 +7300,8 @@ async fn handle_dblclick(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
 
+    // Unbrowse fork: no command activates an element whose target is a script address (`agent_world`).
+    before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, false).await?;
     let result = interaction::dblclick(
         &mgr.client,
         &session_id,
@@ -7224,7 +7309,8 @@ async fn handle_dblclick(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         selector,
         &state.iframe_sessions,
     )
-    .await?;
+    .await;
+    let result = after_activation(&mgr.client, &session_id, &state.iframe_sessions, result).await?;
     record_click_animation(
         &result,
         &mut state.per_browser.mouse_state,
@@ -7271,7 +7357,7 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
-    interaction::fill(
+    let hosted_by = interaction::fill(
         &mgr.client,
         &session_id,
         &state.ref_map,
@@ -7282,8 +7368,13 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         kind,
     )
     .await?;
-    // Said back so a node that asked for the field's check knows this browser made it.
-    Ok(json!({ "filled": selector, "field_checked": kind.is_some() }))
+    // Said back so a node that asked for the field's check knows this browser made it, and, for a card that went
+    // into a payment provider's frame the checkout page holds, which origin that frame is.
+    let mut said = json!({ "filled": selector, "field_checked": kind.is_some() });
+    if let Some(origin) = hosted_by {
+        said["frame_origin"] = json!(origin);
+    }
+    Ok(said)
 }
 
 async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -7299,8 +7390,13 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         .ok_or("Missing 'text' parameter")?;
     let clear = cmd.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
     let delay = cmd.get("delay").and_then(|v| v.as_u64());
+    // Unbrowse fork: a newline typed is Enter, which submits the field's form: never to a script address.
+    let submits = text.contains(['\n', '\r']);
+    if submits {
+        before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, true).await?;
+    }
 
-    interaction::type_text(
+    let typed = interaction::type_text(
         &mgr.client,
         &session_id,
         &state.ref_map,
@@ -7310,7 +7406,12 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         delay,
         &state.iframe_sessions,
     )
-    .await?;
+    .await;
+    if submits {
+        after_activation(&mgr.client, &session_id, &state.iframe_sessions, typed).await?;
+    } else {
+        typed?;
+    }
     Ok(json!({ "typed": text }))
 }
 
@@ -7324,8 +7425,15 @@ async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
 
     // Parse modifier+key chords like "Control+a", "Shift+Enter", "Control+Shift+a"
     let (actual_key, modifiers) = parse_key_chord(key);
-
-    interaction::press_key_with_modifiers(&mgr.client, &session_id, &actual_key, modifiers).await?;
+    // Unbrowse fork: a key activates the focused element (Enter on a link, Enter or Space on a button, Enter in a
+    // field submits its form), and a chord with Alt or Control may activate any element by its access key (the
+    // modifier is the platform's: Alt, Alt+Shift, Control+Option): never one that reaches a script address
+    // (`agent_world`).
+    let access_keys = modifiers.is_some_and(|m| m & (1 | 2) != 0);
+    super::agent_world::no_script_target_of_press(&mgr.client, &session_id, &state.iframe_sessions, access_keys).await?;
+    super::agent_world::arm(&mgr.client, &session_id, &state.iframe_sessions).await?;
+    let pressed = interaction::press_key_with_modifiers(&mgr.client, &session_id, &actual_key, modifiers).await;
+    after_activation(&mgr.client, &session_id, &state.iframe_sessions, pressed).await?;
     Ok(json!({ "pressed": key }))
 }
 
@@ -7467,14 +7575,17 @@ async fn handle_check(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
 
-    if let Some(position) = interaction::check(
+    // Unbrowse fork: no command activates an element whose target is a script address (`agent_world`).
+    before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, false).await?;
+    let done = interaction::check(
         &mgr.client,
         &session_id,
         &state.ref_map,
         selector,
         &state.iframe_sessions,
     )
-    .await?
+    .await;
+    if let Some(position) = after_activation(&mgr.client, &session_id, &state.iframe_sessions, done).await?
     {
         (state.mouse_state.x, state.mouse_state.y) = position;
         if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
@@ -7492,14 +7603,17 @@ async fn handle_uncheck(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
 
-    if let Some(position) = interaction::uncheck(
+    // Unbrowse fork: no command activates an element whose target is a script address (`agent_world`).
+    before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, false).await?;
+    let done = interaction::uncheck(
         &mgr.client,
         &session_id,
         &state.ref_map,
         selector,
         &state.iframe_sessions,
     )
-    .await?
+    .await;
+    if let Some(position) = after_activation(&mgr.client, &session_id, &state.iframe_sessions, done).await?
     {
         (state.mouse_state.x, state.mouse_state.y) = position;
         if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
@@ -7566,18 +7680,15 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     }
 
     if let Some(fn_str) = cmd.get("function").and_then(|v| v.as_str()) {
-        let source = serde_json::to_string(fn_str).unwrap_or_default();
-        wait_in_active_frame(
-            &mgr.client,
-            &session_id,
-            state.active_frame_id.as_deref(),
-            &state.iframe_sessions,
-            &format!("!!({fn_str})"),
-            // A same-process frame has no session to evaluate in: its own window's `eval` is how to run there.
-            &format!("!!doc.defaultView.eval({source})"),
-            timeout_ms,
-        )
-        .await?;
+        // Unbrowse fork: the caller's function runs where its scripts do, in the frame's own isolated world
+        // (`agent_world`): a frame of its own process in its own session, a same-process frame by its id.
+        match state.active_frame_id.as_deref() {
+            Some(frame_id) => match state.iframe_sessions.get(frame_id) {
+                Some(frame_session) => super::agent_world::wait_for(&mgr.client, frame_session, None, fn_str, timeout_ms).await?,
+                None => super::agent_world::wait_for(&mgr.client, &session_id, Some(frame_id), fn_str, timeout_ms).await?,
+            },
+            None => super::agent_world::wait_for(&mgr.client, &session_id, None, fn_str, timeout_ms).await?,
+        }
         return Ok(json!({ "waited": "function" }));
     }
 
@@ -8960,7 +9071,14 @@ async fn restore_download_behavior(mgr: &BrowserManager) {
     }
 }
 
+/// `download`: clicks the selector and saves the resulting file at `path`. Only a browser this daemon launched may name
+/// files on the local filesystem: Chrome names the saved file by the guid its download event carries, and a remote
+/// endpoint (`--cdp`, `--auto-connect`, a provider) could send one that points the rename at any file the daemon can
+/// reach (upstream #2392).
 async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if state.browser.as_ref().is_some_and(BrowserManager::is_cdp_connection) {
+        return Err(DOWNLOAD_OVER_CDP_ERROR.to_string());
+    }
     let selector = cmd
         .get("selector")
         .and_then(|v| v.as_str())
@@ -9047,7 +9165,7 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     // With "allowAndName" behavior, Chrome saves the file using the GUID as filename.
     // Rename it to the user-requested filename.
     if let Some(guid) = downloaded_guid {
-        let guid_path = download_dir.join(&guid);
+        let guid_path = guid_download_path(&download_dir, &guid)?;
         // Chrome may still be flushing the file to disk after signalling
         // completion; wait briefly for it to appear.
         for _ in 0..10 {
@@ -9057,6 +9175,13 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
             tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
         }
         if guid_path.exists() {
+            if !resolves_inside(&guid_path, &download_dir) {
+                return Err(format!(
+                    "Refusing to move {}: it resolves outside {}",
+                    guid_path.display(),
+                    download_dir.display()
+                ));
+            }
             std::fs::rename(&guid_path, &dest)
                 .map_err(|e| format!("Failed to rename downloaded file: {}", e))?;
         } else {
@@ -9082,6 +9207,26 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
 
     let dest_str = dest.to_string_lossy().to_string();
     Ok(json!({ "path": dest_str }))
+}
+
+const DOWNLOAD_OVER_CDP_ERROR: &str = "download is not supported over --cdp, --auto-connect, or a provider: the remote endpoint names the saved file, so only a browser agent-browser launched can save to a local path";
+
+/// The file Chrome saved for `guid` in `download_dir`. The guid comes from a CDP event, so anything other than a single
+/// file name is refused.
+fn guid_download_path(download_dir: &std::path::Path, guid: &str) -> Result<PathBuf, String> {
+    let path = download_dir.join(guid);
+    if path.file_name() != Some(std::ffi::OsStr::new(guid)) {
+        return Err(format!("Refusing to move downloaded file: invalid download GUID {:?}", guid));
+    }
+    Ok(path)
+}
+
+/// Whether `path`, links followed, lies inside `dir`.
+fn resolves_inside(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(path), std::fs::canonicalize(dir)) {
+        (Ok(path), Ok(dir)) => path.starts_with(dir),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11046,22 +11191,10 @@ async fn handle_waitforfunction(cmd: &Value, state: &DaemonState) -> Result<Valu
         .ok_or("Missing 'expression' parameter")?;
     let timeout_ms = state.timeout_ms(cmd);
 
-    wait_for_function(&mgr.client, &session_id, expression, timeout_ms).await?;
-
-    let result: super::cdp::types::EvaluateResult = mgr
-        .client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: format!("({})", expression),
-                return_by_value: Some(true),
-                await_promise: Some(true),
-            },
-            Some(&session_id),
-        )
-        .await?;
-
-    Ok(json!({ "result": result.result.value.unwrap_or(Value::Null) }))
+    // Unbrowse fork: a caller's expression runs in its own isolated world (`agent_world`), as `evaluate` does.
+    super::agent_world::wait_for(&mgr.client, &session_id, None, expression, timeout_ms).await?;
+    let result = super::agent_world::evaluate(&mgr.client, &session_id, &format!("({})", expression), super::cdp::client::COMMAND_TIMEOUT).await?;
+    Ok(json!({ "result": result }))
 }
 
 // ---------------------------------------------------------------------------
@@ -11114,91 +11247,50 @@ async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
 
     let frame_tree = &tree_result["frameTree"];
 
-    // If selector is a ref (@e1), resolve the iframe element from the ref map
+    // The frame's owner element: a ref's node, or the element the selector finds in the top document. Either is found
+    // through the DOM, never by a script in the page, which could answer anything; and a frame another site serves
+    // (one with a process of its own, which the top document's frame tree may not name) is found by its owner too.
     if let Some(sel) = selector {
-        if let Some(ref_id) = super::element::parse_ref(sel) {
+        let ref_id = super::element::parse_ref(sel);
+        let mut owner = if let Some(ref_id) = ref_id.as_deref() {
             let entry = state
                 .per_browser.ref_map
-                .get(&ref_id)
+                .get(ref_id)
                 .ok_or_else(|| format!("Unknown ref: {}", ref_id))?;
-            super::element::ref_still_in_its_document(&mgr.client, &session_id, &ref_id, entry, &state.per_browser.iframe_sessions).await?;
+            super::element::ref_still_in_its_document(&mgr.client, &session_id, ref_id, entry, &state.per_browser.iframe_sessions).await?;
             let backend_node_id = entry
                 .backend_node_id
                 .ok_or_else(|| format!("Ref {} has no backend node id", ref_id))?;
-
-            // Use DOM.describeNode to resolve the child frame ID directly.
-            // This works reliably for all iframes, including those without
-            // name, id, or src attributes.
-            let describe: Value = mgr
+            json!({ "backendNodeId": backend_node_id })
+        } else {
+            let doc = mgr.client.send_command("DOM.getDocument", Some(json!({ "depth": 0 })), Some(&session_id)).await?;
+            let root = doc["root"]["nodeId"].as_i64().ok_or("the page has no document")?;
+            let found = mgr
                 .client
-                .send_command(
-                    "DOM.describeNode",
-                    Some(json!({ "backendNodeId": backend_node_id, "depth": 1 })),
-                    Some(&session_id),
-                )
+                .send_command("DOM.querySelector", Some(json!({ "nodeId": root, "selector": sel })), Some(&session_id))
                 .await?;
-
-            // Verify this is an iframe/frame element
-            let node_name = describe
-                .get("node")
-                .and_then(|n| n.get("nodeName"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if node_name != "IFRAME" && node_name != "FRAME" {
-                return Err("Ref does not point to an iframe element".to_string());
-            }
-
-            // Try contentDocument.frameId first (standard for iframes)
-            let frame_id = describe
-                .get("node")
-                .and_then(|n| n.get("contentDocument"))
-                .and_then(|cd| cd.get("frameId"))
-                .and_then(|v| v.as_str())
-                // Fallback: the node itself may carry a frameId
-                .or_else(|| {
-                    describe
-                        .get("node")
-                        .and_then(|n| n.get("frameId"))
-                        .and_then(|v| v.as_str())
-                })
-                .ok_or("Could not resolve frame ID for iframe element")?;
-
-            let label = describe
-                .get("node")
-                .and_then(|n| n.get("attributes"))
-                .and_then(|a| a.as_array())
-                .and_then(|attrs| {
-                    attrs
-                        .iter()
-                        .enumerate()
-                        .find(|(_, v)| v.as_str() == Some("name"))
-                        .and_then(|(i, _)| attrs.get(i + 1))
-                        .and_then(|v| v.as_str())
-                })
-                .unwrap_or(&ref_id);
-
-            state.active_frame_id = Some(frame_id.to_string());
-            return Ok(json!({ "frame": label }));
-        }
-
-        // CSS selector path
-        let js = format!(
-            r#"(() => {{
-                const el = document.querySelector({});
-                if (!el) return null;
-                if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {{
-                    return el.name || el.id || el.src || null;
-                }}
-                return null;
-            }})()"#,
-            serde_json::to_string(sel).unwrap_or_default()
-        );
-        let result = mgr.evaluate(&js, None).await?;
-        let frame_name = result.as_str().ok_or("Could not find frame for selector")?;
-        if let Some(frame_id) = find_frame(frame_tree, Some(frame_name), None) {
-            state.active_frame_id = Some(frame_id);
-            return Ok(json!({ "frame": frame_name }));
-        }
+            let node_id = found["nodeId"].as_i64().filter(|n| *n != 0).ok_or_else(|| format!("No frame found by selector {sel}"))?;
+            json!({ "nodeId": node_id })
+        };
+        owner["depth"] = json!(1);
+        let describe: Value = mgr.client.send_command("DOM.describeNode", Some(owner), Some(&session_id)).await?;
+        let frame_id = frame_of_owner(&describe)?;
+        let label = describe
+            .get("node")
+            .and_then(|n| n.get("attributes"))
+            .and_then(|a| a.as_array())
+            .and_then(|attrs| {
+                attrs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| v.as_str() == Some("name"))
+                    .and_then(|(i, _)| attrs.get(i + 1))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or(ref_id.as_deref().unwrap_or(sel))
+            .to_string();
+        state.active_frame_id = Some(frame_id);
+        return Ok(json!({ "frame": label }));
     }
 
     if let Some(frame_id) = find_frame(frame_tree, name, url) {
@@ -11213,6 +11305,22 @@ async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
 async fn handle_mainframe(state: &mut DaemonState) -> Result<Value, String> {
     state.active_frame_id = None;
     Ok(json!({ "frame": "main" }))
+}
+
+/// The frame an `<iframe>` or `<frame>` element holds, from `DOM.describeNode` of it at depth 1: its content
+/// document's frame, or for a frame another process holds, the frame the node itself names.
+fn frame_of_owner(describe: &Value) -> Result<String, String> {
+    let node = describe.get("node").ok_or("Could not resolve the frame's element")?;
+    let node_name = node.get("nodeName").and_then(|v| v.as_str()).unwrap_or("");
+    if node_name != "IFRAME" && node_name != "FRAME" {
+        return Err("That element is not an iframe: frame takes an iframe's ref or selector".to_string());
+    }
+    node.get("contentDocument")
+        .and_then(|cd| cd.get("frameId"))
+        .and_then(|v| v.as_str())
+        .or_else(|| node.get("frameId").and_then(|v| v.as_str()))
+        .map(String::from)
+        .ok_or_else(|| "Could not resolve frame ID for iframe element".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -11292,6 +11400,8 @@ async fn execute_subaction(
 
     match subaction {
         "click" => {
+            // Unbrowse fork: a `find` that clicks is held to the activation guard as `click` is (`agent_world`).
+            before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, false).await?;
             let result = interaction::click(
                 &mgr.client,
                 &session_id,
@@ -11301,7 +11411,8 @@ async fn execute_subaction(
                 1,
                 &state.iframe_sessions,
             )
-            .await?;
+            .await;
+            let result = after_activation(&mgr.client, &session_id, &state.iframe_sessions, result).await?;
             record_click_animation(
                 &result,
                 &mut state.per_browser.mouse_state,
@@ -11332,14 +11443,16 @@ async fn execute_subaction(
             Ok(json!({ "filled": selector }))
         }
         "check" => {
-            if let Some(position) = interaction::check(
+            before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, false).await?;
+            let done = interaction::check(
                 &mgr.client,
                 &session_id,
                 &state.ref_map,
                 selector,
                 &state.iframe_sessions,
             )
-            .await?
+            .await;
+            if let Some(position) = after_activation(&mgr.client, &session_id, &state.iframe_sessions, done).await?
             {
                 (state.mouse_state.x, state.mouse_state.y) = position;
                 if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
@@ -12012,20 +12125,17 @@ async fn handle_evalhandle(cmd: &Value, state: &DaemonState) -> Result<Value, St
         .and_then(|v| v.as_str())
         .ok_or("Missing 'script' parameter")?;
 
-    let result: super::cdp::types::EvaluateResult = mgr
+    // Unbrowse fork: a caller's script runs in its own isolated world (`agent_world`), as `evaluate` does.
+    let context = super::agent_world::context(&mgr.client, &session_id, None).await?;
+    let result = mgr
         .client
-        .send_command_typed(
+        .send_command(
             "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: script.to_string(),
-                return_by_value: Some(false),
-                await_promise: Some(true),
-            },
+            Some(json!({ "expression": script, "contextId": context, "returnByValue": false, "awaitPromise": true })),
             Some(&session_id),
         )
         .await?;
-
-    let handle = result.result.object_id.unwrap_or_default();
+    let handle = result["result"]["objectId"].as_str().unwrap_or_default().to_string();
     Ok(json!({ "handle": handle }))
 }
 
@@ -12862,6 +12972,12 @@ fn har_extract_headers(headers_val: Option<&Value>) -> Vec<(String, String)> {
 /// `/cdn-cgi/challenge-platform/…/ci/`. Small, and their bytes are the data.
 fn is_challenge_channel(url: &str) -> bool {
     url.contains("/cdn-cgi/challenge-platform/") && url.contains("/ci/")
+}
+
+/// Whether a request is one the page's own script made and read the reply of: a `fetch` or an XHR, as Chrome names
+/// its resource type.
+fn read_by_script(resource_type: &str) -> bool {
+    matches!(resource_type, "Fetch" | "XHR")
 }
 
 fn har_mime_is_text(mime: &str) -> bool {
@@ -15254,6 +15370,23 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 
 #[cfg(test)]
 mod tests {
+    /// A request that finished and then the page went quiet: no event after it, no command. It is written once its
+    /// settle has passed, by the next tick, not left waiting for something else to finish (an eval's own fetch on a
+    /// quiet page, or a click's last call before the page goes still, were written only by the agent's next command).
+    #[tokio::test]
+    async fn a_settled_request_is_written_on_a_quiet_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = super::DaemonState::new();
+        state.capture = crate::native::capture::CaptureLog::open_in(dir.path(), "quiet");
+        state.har_recording = true;
+        state.har_entries.push(super::test_har_entry("last-call", Some(200)));
+        state.capture.as_mut().unwrap().queue("last-call");
+        tokio::time::sleep(crate::native::capture::SETTLE + std::time::Duration::from_millis(50)).await;
+        state.apply_drained_events(super::DrainedEvents::default()).await.unwrap();
+        let log = std::fs::read_to_string(dir.path().join("quiet.jsonl")).unwrap_or_default();
+        assert!(log.contains("last-call"), "{log}");
+    }
+
     /// Unbrowse fork: what `diff snapshot` compares with (`snapshot_baseline`).
     mod diff_baseline {
         use super::super::{
@@ -15681,6 +15814,83 @@ mod tests {
 
         assert_eq!(ended, Ok(Some("mine".to_string())));
         assert!(rx.try_recv().is_err(), "the wait must end on this download's own completion, the last event");
+    }
+
+    /// Upstream #2392: the guid Chrome names a saved file by comes from a CDP event, and only a bare file name in the
+    /// download directory is taken.
+    #[test]
+    fn download_guid_must_name_a_file_in_the_download_dir() {
+        let dir = std::path::Path::new("/tmp/downloads");
+        assert_eq!(super::guid_download_path(dir, "8f3c-21ab").unwrap(), dir.join("8f3c-21ab"));
+        for guid in ["", ".", "..", "../secret", "a/b", "/etc/passwd", "8f3c/"] {
+            assert!(super::guid_download_path(dir, guid).is_err(), "accepted {guid:?}");
+        }
+    }
+
+    /// A file in the download directory that is a link to one outside it is not moved.
+    #[cfg(unix)]
+    #[test]
+    fn a_downloaded_file_is_moved_only_from_inside_its_directory() {
+        let downloads = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let secret = elsewhere.path().join("secret");
+        std::fs::write(&secret, "x").unwrap();
+        let saved = downloads.path().join("8f3c-21ab");
+        std::fs::write(&saved, "file").unwrap();
+        let link = downloads.path().join("link");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert!(super::resolves_inside(&saved, downloads.path()));
+        assert!(!super::resolves_inside(&link, downloads.path()));
+        assert!(!super::resolves_inside(&downloads.path().join("missing"), downloads.path()));
+    }
+
+    /// Upstream #2392: over an attached browser `download` fails before it clicks, sends anything or makes the
+    /// destination's directory.
+    #[tokio::test]
+    async fn an_attached_browsers_download_fails_before_anything_changes() {
+        use futures_util::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = ws.next().await {
+                if let Ok(text) = message.into_text() {
+                    let _ = seen_tx.send(text);
+                }
+            }
+        });
+        let mut state = super::DaemonState::new();
+        let client = super::CdpClient::connect(&url).await.unwrap();
+        state.browser = Some(super::BrowserManager::for_test(client, url));
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("new-directory").join("output.bin");
+
+        let error = super::handle_download(&serde_json::json!({ "selector": "#dl", "path": destination }), &mut state)
+            .await
+            .unwrap_err();
+
+        assert!(error.contains("--cdp"), "{error}");
+        assert!(!destination.parent().unwrap().exists());
+        assert!(seen_rx.try_recv().is_err(), "nothing is sent to the browser");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Chrome"]
+    async fn e2e_attached_download_fails_before_browser_or_filesystem_changes() {
+        let mut producer = super::BrowserManager::launch(super::LaunchOptions::default(), None).await.unwrap();
+        let mut state = super::DaemonState::new();
+        state.browser = Some(super::BrowserManager::connect_cdp(producer.get_cdp_url()).await.unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("new-directory").join("output.bin");
+
+        let error = super::handle_download(&serde_json::json!({ "selector": "#dl", "path": destination }), &mut state)
+            .await
+            .unwrap_err();
+        assert!(error.contains("--cdp"), "{error}");
+        assert!(!destination.parent().unwrap().exists());
+        let _ = producer.close().await;
     }
 
     #[test]
@@ -20699,5 +20909,24 @@ mod redirect_tests {
         assert!(drained.har_finished_requests.iter().any(|(id, _)| id == &post.request_id), "it is queued for the log");
         let landed = state.har_entries.iter().find(|e| e.url.ends_with("/secure")).unwrap();
         assert_eq!((landed.request_id.as_str(), landed.status), ("1", None), "the page it lands on carries on under the request's id");
+    }
+}
+
+#[cfg(test)]
+mod url_opener_tests {
+    use super::url_opener;
+
+    #[test]
+    fn a_url_with_ampersands_reaches_the_opener_whole() {
+        let url = "http://127.0.0.1:9/ab12?ws=127.0.0.1:9/ws/x&nonce=1&calc=1\"&x";
+        let (program, args) = url_opener(url).expect("an http URL opens");
+        assert!(!matches!(program, "cmd" | "cmd.exe" | "sh" | "bash" | "powershell"), "no shell reads it: {program}");
+        let last = args.last().unwrap();
+        assert!(last.contains("&nonce=1&calc=1"), "{last}");
+        assert_eq!(args.iter().filter(|a| a.contains("127.0.0.1")).count(), 1, "the URL is one argument: {args:?}");
+        // Nothing but a web address is handed to the opener.
+        assert!(url_opener("file:///etc/passwd").is_none());
+        assert!(url_opener("-a Calculator").is_none());
+        assert!(url_opener("javascript:alert(1)").is_none());
     }
 }

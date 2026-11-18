@@ -18,13 +18,15 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 TOOL_NAMES = (
     "unbrowse_search",
     "unbrowse_do",
+    "unbrowse_walk",
     "unbrowse_browse",
+    "unbrowse_challenge",
+    "unbrowse_observe",
     "unbrowse_logins",
     "unbrowse_open",
     "unbrowse_call",
+    "unbrowse_inspect",
     "unbrowse_judge",
-    "unbrowse_verify_candidates",
-    "unbrowse_verify",
     "unbrowse_whoami",
     "unbrowse_report",
 )

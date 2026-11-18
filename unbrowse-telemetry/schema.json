@@ -1,7 +1,8 @@
 {
-  "fields": ["event", "version", "os", "install_id", "tool", "outcome", "duration_ms", "error_class"],
+  "fields": ["event", "version", "os", "install_id", "tool", "outcome", "duration_ms", "error_class", "from"],
+  "from": { "event": "node_start", "pattern": "^[a-z0-9][a-z0-9-]{0,39}$", "max_chars": 40 },
   "required": ["event", "version", "os", "install_id", "outcome"],
-  "events": ["node_start", "tool_call"],
+  "events": ["node_start", "tool_call", "route_failed", "fetch_failed"],
   "tools": [
     "unbrowse_search",
     "unbrowse_do",
@@ -14,7 +15,10 @@
     "/v1/remote/call/{id}"
   ],
   "outcomes": ["ok", "failed", "error"],
-  "error_classes": ["bad_request", "unauthorized", "payment_required", "forbidden", "not_found", "conflict", "unavailable", "internal", "site", "other"],
+  "error_classes": [
+    "bad_request", "unauthorized", "payment_required", "forbidden", "not_found", "conflict", "unavailable", "internal", "site", "other",
+    "step_status", "door", "not_an_answer", "needs_browser", "source_missing", "unsupported_body", "breaks_body", "missing_input", "missing_minted", "shape_mismatch", "http", "transport", "bad_url", "refused", "refused_hop", "file", "socket", "no_body"
+  ],
   "oses": ["macos", "linux", "windows", "other"],
   "max_duration_ms": 86400000,
   "max_events": 100,
