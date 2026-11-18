@@ -1218,13 +1218,6 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
                         max_attempts,
                         last_err
                     );
-                    // DIAG-UNB208 (temporary): which test and which Chrome.
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[chrome-diag] thread={:?} path={}",
-                        std::thread::current().name(),
-                        chrome_path.display()
-                    );
                     std::thread::sleep(Duration::from_millis(500));
                 }
             }

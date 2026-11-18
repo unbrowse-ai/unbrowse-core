@@ -108,6 +108,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
           cargo llvm-cov --locked --no-fail-fast --no-report > "$RUNNER_TEMP/cov/rust-browser-core.log" 2>&1 || echo "::warning::some engine tests failed under coverage"
+          # ci.yml's second engine run: the walks in a real browser, one at a time.
+          cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 --skip windows_process >> "$RUNNER_TEMP/cov/rust-browser-core.log" 2>&1 || echo "::warning::an engine walk failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-core.json"
       # ci.yml's three CLI runs: the rest, the timed tests one at a time, and the signed-in-page tests in a real browser.
       - name: CLI tests, measured
