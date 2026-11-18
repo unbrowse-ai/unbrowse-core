@@ -379,7 +379,7 @@ read instead from `~/.unbrowse/networks/<name>.json` when that exists (`chain::n
 |---|---|---|
 | `chain_id` | 5042002 | 5042 |
 | `registry_from` (the block ERC-8004 registrations are read from) | 69,700,000 | 28,500,000 |
-| `deployment` | `null`: the deployment of the contracts before route coins (Settlement `0xdb93…272f`, 6 November 2026) is no longer read, and the route-coin contracts are not deployed yet | `null` |
+| `deployment` | the route-coin set, deployed 18 November 2026 from block 72,792,533 (Settlement `0x2043…1ca5`, test UNB `0x577e…c9d0`, stand-in pool `0xb680…5b13` seeded with 5 USDC and 370,000 UNB); the one before route coins (Settlement `0xdb93…272f`) is no longer read | `null` |
 | `existing.usdc` | Arc's USDC, `0x3600…0000` | Arc's USDC, `0x3600…0000` |
 | `existing.unb` | `null`: the deploy makes a test UNB | `null`: named on the deploying machine with `UNBROWSE_ARC_MAINNET_UNB` |
 | `existing.pool` | `null`: the deploy makes a stand-in pool | `null`: the same |
