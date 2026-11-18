@@ -292,6 +292,7 @@ pub struct CdpClient {
 /// it via `done`.
 struct PendingGuard {
     pending: PendingMap,
+    waiting_on: WaitingOn,
     id: u64,
     done: bool,
 }
@@ -301,6 +302,7 @@ impl Drop for PendingGuard {
         if self.done {
             return;
         }
+        self.waiting_on.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
         let pending = self.pending.clone();
         let id = self.id;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -685,6 +687,7 @@ impl CdpClient {
         // Cleans up the pending entry if this future is cancelled mid-await (#1528).
         let mut guard = PendingGuard {
             pending: self.pending.clone(),
+            waiting_on: self.waiting_on.clone(),
             id,
             done: false,
         };
@@ -700,6 +703,7 @@ impl CdpClient {
             }
             if let Err(error) = ws_tx.send(Message::Text(json)).await {
                 self.pending.lock().await.remove(&id);
+                self.waiting_on.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                 guard.done = true;
                 return Err(format!("Failed to send CDP command: {}", error));
             }
