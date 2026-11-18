@@ -9949,6 +9949,30 @@ mod tests {
         assert!(target.url.query_pairs().any(|(k, v)| k == "page" && v == "0"), "the first page is the route: {}", target.url);
     }
 
+    /// The walk that exposed it (WordPress.com's support search, UNB-208 step 8): the first page also asks for what it
+    /// shows once beside the list (`aggregations[...]=category.slug`, words), and each later page leaves that out and
+    /// sends the cursor the answer before it handed over (`page_handle`) instead. Read as two operations, the route
+    /// chained the first call to a later page and answered page five's titles as the search's first five: confidently
+    /// wrong. They are one call read on, and the first page is the route; a filter's word with no cursor beside it is
+    /// still another operation.
+    #[test]
+    fn a_first_page_that_asks_for_its_facets_once_is_the_same_call_as_its_later_pages() {
+        let first = walked(
+            "GET",
+            "https://api.shop.example/search?query=lamp&aggregations%5Bt0%5D%5Bfield%5D=category.slug&size=10",
+            r#"{"results":[{"id":"p1","title":"Lamp one"}],"page_handle":"ZnJvbT0xMCZhbGc9","aggregations":{"t0":[]}}"#,
+            false,
+        );
+        let later = walked("GET", "https://api.shop.example/search?query=lamp&size=10&page_handle=ZnJvbT0xMCZhbGc9", r#"{"results":[{"id":"p11","title":"Lamp eleven"}],"page_handle":"ZnJvbT0yMCZhbGc9","aggregations":{"t0":[]}}"#, false);
+        let fifth = walked("GET", "https://api.shop.example/search?query=lamp&size=10&page_handle=ZnJvbT0yMCZhbGc9", r#"{"results":[{"id":"p21","title":"Lamp twenty-one"}],"page_handle":"ZnJvbT0zMCZhbGc9","aggregations":{"t0":[]}}"#, false);
+        assert!(same_operation(&later, &first, &["lamp"]) && same_operation(&first, &later, &["lamp"]), "a later page is the first page's call");
+        let filter = walked("GET", "https://api.shop.example/search?query=lamp&aggregations%5Bt0%5D%5Bfield%5D=category.slug&size=10&brand=ikea", r#"{"results":[]}"#, false);
+        assert!(!same_operation(&filter, &first, &["lamp"]), "a filter's word, with no cursor beside it, is another operation");
+        let trace = Trace { exchanges: vec![first, later, fifth], inputs: Vec::new() };
+        let (target, _) = first_of_repeats(&trace, &trace.exchanges[2].clone());
+        assert!(target.url.query().unwrap_or_default().contains("aggregations"), "the first page is the route: {}", target.url);
+    }
+
     /// A search box's suggestion call is a hint: `autocomplete`/`suggest`/`typeahead` say so, and a call beside it that
     /// answers with results is the answer (itch.io, roblox).
     #[test]
