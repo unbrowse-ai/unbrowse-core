@@ -2632,6 +2632,7 @@ mod tests {
 
     /// The browser the node picks for walks is read back as set, and the engine's own pick prefers the Chrome it
     /// downloaded; neither names a browser that is not there.
+    #[cfg(unix)]
     #[test]
     fn the_browser_a_walk_launches_is_the_one_the_node_picked() {
         let _one = SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
