@@ -51,6 +51,8 @@ mod open;
 mod peers;
 mod mcp;
 mod signed;
+mod direct;
+pub(crate) use direct::Direct;
 pub(crate) mod asks;
 mod window;
 pub(crate) use signed::{event_id, SignedBy};
