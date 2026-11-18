@@ -376,6 +376,11 @@ pub fn held(site: &str) -> bool {
     HELD.locked().iter().any(|(s, _)| s == site)
 }
 
+/// Held by a test that keeps the one picture of the node's browser running, and by the test that runs every owner
+/// command (`hands_stop` among them), so the second never stops the first's picture midway.
+#[cfg(test)]
+pub(crate) static WATCH_FOR_TEST: Mutex<()> = Mutex::new(());
+
 /// The owner takes `site`'s page (`on`) or gives it back, for a test elsewhere in the node: no window, no flow.
 #[cfg(test)]
 pub(crate) fn hold_for_test(site: &str, on: bool) {
@@ -1556,5 +1561,201 @@ mod tests {
         .join();
         assert!(!held("never-held.example"));
         assert!(busy("never-held.example").is_none());
+    }
+
+    /// A DevTools endpoint that answers as a browser with one page open does, and keeps every command it was sent.
+    struct FakeBrowser {
+        ws: String,
+        seen: Arc<Mutex<Vec<(String, Value)>>>,
+        code_field: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FakeBrowser {
+        /// The params of every command named `method` it was sent, in order.
+        fn got(&self, method: &str) -> Vec<Value> {
+            self.seen.locked().iter().filter(|(m, _)| m == method).map(|(_, p)| p.clone()).collect()
+        }
+    }
+
+    /// The page it shows is `https://fakecdp.example/login`, 1000 x 500; once a screencast starts it sends pictures
+    /// of a 1200 x 600 page and, now and then, a move to `/code`. What the focus holds, as the page reads it, is `focus`.
+    async fn fake_browser(focus: Value) -> FakeBrowser {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let code_field = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (log, field) = (seen.clone(), code_field.clone());
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else { return };
+            let Ok(socket) = tokio_tungstenite::accept_async(stream).await else { return };
+            let (mut write, mut read) = socket.split();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            tokio::spawn(async move {
+                while let Some(m) = rx.recv().await {
+                    if write.send(Message::Text(m)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            while let Some(Ok(Message::Text(text))) = read.next().await {
+                let Ok(cmd) = serde_json::from_str::<Value>(&text) else { continue };
+                let method = cmd["method"].as_str().unwrap_or_default().to_string();
+                let params = cmd["params"].clone();
+                log.locked().push((method.clone(), params.clone()));
+                let result = match method.as_str() {
+                    "Target.getTargets" => json!({ "targetInfos": [{ "targetId": "T1", "type": "page", "url": "https://fakecdp.example/login", "attached": true }] }),
+                    "Target.attachToTarget" => json!({ "sessionId": "S1" }),
+                    "Page.getLayoutMetrics" => json!({ "cssVisualViewport": { "clientWidth": 1000.0, "clientHeight": 500.0 } }),
+                    "Runtime.evaluate" if params["expression"] == CODE_FIELD_JS => {
+                        let found = field.load(std::sync::atomic::Ordering::SeqCst);
+                        json!({ "result": { "type": "object", "value": { "found": found, "field": "otp", "boxes": 0 } } })
+                    }
+                    "Runtime.evaluate" => json!({ "result": { "type": "object", "value": focus.clone() } }),
+                    _ => json!({}),
+                };
+                let _ = tx.send(json!({ "id": cmd["id"], "result": result }).to_string());
+                if method == "Page.startScreencast" {
+                    let pictures = tx.clone();
+                    tokio::spawn(async move {
+                        for n in 0u64.. {
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            let frame = json!({ "method": "Page.screencastFrame", "sessionId": "S1",
+                                "params": { "data": "anBlZw==", "sessionId": n + 1, "metadata": { "deviceWidth": 1200, "deviceHeight": 600 } } });
+                            let moved = json!({ "method": "Page.frameNavigated", "sessionId": "S1", "params": { "frame": { "url": "https://fakecdp.example/code" } } });
+                            let sent = pictures.send(frame.to_string()).is_ok() && (n % 5 != 4 || pictures.send(moved.to_string()).is_ok());
+                            if !sent {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        FakeBrowser { ws, seen, code_field }
+    }
+
+    /// The owner takes a page of the node's browser from their window: they see its pictures and its moves, scroll
+    /// (which only looks), click (which takes the page), type and press keys. What they type into a secret field is
+    /// kept out of the walk record and said as theirs; a second device's code is typed the same way, only into a page
+    /// that has a field for it and an ask that still waits; and once stopped the pictures end and the browser is let go.
+    #[test]
+    fn the_owner_drives_the_page_and_what_they_type_is_kept_out_of_the_record() {
+        let _one = WATCH_FOR_TEST.locked();
+        let home = store::scratch_home("hands-fake-cdp");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        let site = "fakecdp.example";
+        rt.block_on(async {
+            let browser = fake_browser(json!({ "kind": "secret", "value": "hunter2" })).await;
+            let events = Events::default();
+            let mut heard = events.subscribe_for_test();
+            let shown = watch_on(site, &browser.ws, None, &events).await.unwrap();
+            assert_eq!((shown["url"].as_str(), shown["width"].as_f64(), shown["height"].as_f64(), shown["held"].as_bool()), (Some("https://fakecdp.example/login"), Some(1000.0), Some(500.0), Some(false)), "{shown}");
+            // Its pictures reach the window, and so does the page's move to another address.
+            let (mut frames, mut moved) = (0, None);
+            let until = tokio::time::Instant::now() + Duration::from_secs(10);
+            while frames == 0 || moved.is_none() {
+                match tokio::time::timeout_at(until, heard.recv()).await {
+                    Ok(Ok((event, payload))) => match event.as_str() {
+                        "hands_frame" => frames += 1,
+                        "hands" if payload["kind"] == "page" => moved = payload["url"].as_str().map(String::from),
+                        _ => {}
+                    },
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                    _ => break,
+                }
+            }
+            assert!(frames > 0, "pictures of the page reach the window");
+            assert_eq!(moved.as_deref(), Some("https://fakecdp.example/code"), "and the page's move");
+            // `watch` asks the node's own browser for the site, which a test has none of: the picture already shown is kept.
+            let now = watch(site, &events).await.unwrap();
+            assert_eq!((now["url"].as_str(), now["width"].as_f64(), now["height"].as_f64()), (Some("https://fakecdp.example/code"), Some(1200.0), Some(600.0)), "{now}");
+            assert!(frame(&walk_of(site)).is_some_and(|f| f == b"jpeg"), "the window fetches the latest picture");
+
+            // Scrolling only looks; a click takes the page, as many times as it says, up to a triple.
+            input(site, &json!({ "kind": "scroll", "x": 0.5, "y": 0.5, "dy": 99999 }), &events).await.unwrap();
+            assert_eq!(browser.got("Input.dispatchMouseEvent")[0]["deltaY"], 5000.0, "a scroll is held to what a page can take");
+            assert!(!held(site), "scrolling takes nothing");
+            input(site, &json!({ "kind": "click", "x": 0.25, "y": 0.5, "clicks": 2 }), &events).await.unwrap();
+            assert!(held(site), "a click takes the page");
+            let mouse = browser.got("Input.dispatchMouseEvent");
+            let pressed: Vec<(f64, f64, u64)> = mouse.iter().filter(|m| m["type"] == "mousePressed").map(|m| (m["x"].as_f64().unwrap(), m["y"].as_f64().unwrap(), m["clickCount"].as_u64().unwrap())).collect();
+            assert_eq!(pressed, [(300.0, 300.0, 1), (300.0, 300.0, 2)], "a double click is two presses at the point on the page the picture shows");
+            // Refused: a point off the picture, text a keyboard can't make, a key the window doesn't pass, anything else.
+            for bad in [json!({ "kind": "click", "x": 1.5, "y": 0.5 }), json!({ "kind": "text", "text": "a\nb" }), json!({ "kind": "text", "text": "" }), json!({ "kind": "key", "key": "F13" }), json!({ "kind": "drag" })] {
+                assert!(input(site, &bad, &events).await.is_err(), "{bad}");
+            }
+            assert!(browser.got("Input.insertText").is_empty(), "nothing refused was typed");
+
+            // What they type goes to the page; ending the typing reads the field, and a secret leaves the record.
+            input(site, &json!({ "kind": "text", "text": "hunter2" }), &events).await.unwrap();
+            assert_eq!(browser.got("Input.insertText"), [json!({ "text": "hunter2" })]);
+            input(site, &json!({ "kind": "key", "key": "Backspace" }), &events).await.unwrap();
+            input(site, &json!({ "kind": "key", "key": "Enter" }), &events).await.unwrap();
+            let keys: Vec<String> = browser.got("Input.dispatchKeyEvent").iter().map(|k| format!("{}:{}", k["type"].as_str().unwrap(), k["key"].as_str().unwrap())).collect();
+            assert_eq!(keys.len(), 4, "{keys:?}");
+            assert!(keys[2].ends_with(":Enter") && keys[3] == "keyUp:Enter", "{keys:?}");
+            assert!(crate::browse::secrets_of(site).iter().any(|(secret, name)| secret == "hunter2" && name == BY_OWNER), "what they typed is said as theirs");
+
+            // A code from the owner's other device: refused before anything is typed unless an ask for the page waits
+            // and the page has a field for it.
+            let waiting = tokio::spawn(async move { ask_alone(site, None, "type the two-step code", "claude-code", Duration::from_secs(30), |_| {}).await });
+            while !asks().iter().any(|a| a.site == site) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(owner_busy());
+            let id = asks().into_iter().find(|a| a.site == site).unwrap().id;
+            let listed = list().await;
+            assert_eq!(listed["watching"], site, "{listed}");
+            assert!(listed["asks"].as_array().unwrap().iter().any(|a| a["id"] == id.as_str()), "{listed}");
+            let refused = |why: Result<Value, String>| why.unwrap_err();
+            assert!(refused(answer_code(site, &id, "   ", false, "telegram", &events).await).contains("1 to 64"));
+            assert!(refused(answer_code(site, "ask-gone", "482913", false, "telegram", &events).await).contains("isn't waiting"));
+            browser.code_field.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert!(refused(answer_code(site, &id, "482913", false, "telegram", &events).await).contains("no field for a code"));
+            assert!(browser.got("Input.insertText").iter().all(|t| t["text"] != "482913"), "nothing was typed into a page with no field for it");
+            browser.code_field.store(true, std::sync::atomic::Ordering::SeqCst);
+            let paying = tokio::spawn(async move {
+                let pay = Pay { card: "visa (card ending 4242)".into(), merchant: "paycode.example".into(), route: None, inputs: Vec::new(), over: None, amount: None };
+                ask("paycode.example", None, "approve paying", "agent", Duration::from_secs(30), Some(pay), |_| {}).await
+            });
+            while !asks().iter().any(|a| a.site == "paycode.example") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let pay_id = asks().into_iter().find(|a| a.site == "paycode.example").unwrap().id;
+            assert!(refused(answer_code("paycode.example", &pay_id, "482913", false, "telegram", &events).await).contains("card payment"), "a code never approves a payment");
+            assert_eq!(answer("paycode.example", Answer::Declined), 1);
+            assert_eq!(paying.await.unwrap(), Answer::Declined);
+
+            let entered = |b: &FakeBrowser| b.got("Input.dispatchKeyEvent").iter().filter(|k| k["key"] == "Enter" && k["type"] == "keyUp").count();
+            let before = entered(&browser);
+            let given = answer_code(site, &id, "482913", true, "telegram", &events).await.unwrap();
+            assert_eq!((given["answered"].as_u64(), given["field"].as_str()), (Some(1), Some("otp")), "{given}");
+            assert_eq!(waiting.await.unwrap(), Some(Answer::Done), "the agent's ask hears the owner did it");
+            assert!(browser.got("Input.insertText").iter().any(|t| t["text"] == "482913"), "the code was typed");
+            assert_eq!(entered(&browser), before + 1, "and sent, with Enter");
+            assert!(!held(site), "the page went back to the agents");
+
+            // Stopped, the pictures end, the browser is let go, and the window can't drive a page that isn't shown.
+            stop();
+            let until = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut stopped = false;
+            while !stopped {
+                match tokio::time::timeout_at(until, heard.recv()).await {
+                    Ok(Ok((event, payload))) => stopped = event == "hands" && payload["kind"] == "stopped" && payload["why"] == "Asked",
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                    _ => break,
+                }
+            }
+            assert!(stopped, "the picture said why it stopped");
+            assert!(current(site).is_none());
+            assert!(!browser.got("Page.stopScreencast").is_empty() && !browser.got("Target.detachFromTarget").is_empty(), "the browser is let go of the page");
+            let err = input(site, &json!({ "kind": "click", "x": 0.5, "y": 0.5 }), &events).await.unwrap_err();
+            assert!(err.contains("isn't open"), "{err}");
+        });
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
