@@ -30,6 +30,8 @@ pub fn view(a: *App, c: *ui.Context) void {
         toggle(a, c, "Answer bounties for me", "The node takes the bounty steps, with your agent as the judge: it confirms your open bounty once your agent says an entry answers it and you agree, settles your bounties past their deadline, takes back what is yours, and releases by use the shares of entries you list.", s.bounty_auto, "bounty_auto");
     }
     look.rule(c);
+    remote(a, c);
+    look.rule(c);
     {
         const sec = section(c, "This computer", c.print("{s}, version {s}: how the node runs here and what its browser keeps.", .{ a.nodeName(), version }));
         defer sec.end();
@@ -69,6 +71,58 @@ pub fn view(a: *App, c: *ui.Context) void {
         look.small(c, "Launching your entries' coins, which spends your UNB by itself");
     }
     if (a.settings_advanced) devBuy(a, c, s.coin_dev_buy_bps);
+}
+
+/// This node's own remote MCP address (graph `gateway.relay-to-own`): on or off, the URL to copy, and the remote keys
+/// that open it. The node dials out to the gateway, so nothing here opens a port, and only a remote key opens it.
+fn remote(a: *App, c: *ui.Context) void {
+    const sec = section(c, "Use this node from anywhere", "An MCP address for this node at unbrowse.ai, for agents that can only take a URL: a hosted chat, a phone, another computer. They use this node through it, browser and logins included. The node dials out, so no port opens here, and only a remote key you make opens it.");
+    defer sec.end();
+    const r = a.store.get(.remote_status) orelse return look.body(c, a.store.err(.remote_status) orelse "Reading…");
+    if (r.public) return look.body(c, "This node is a public peer: it answers anyone at the gateway's /mcp, calls only. Set it up from its shell (`unbrowse-node remote public`).");
+    {
+        ui.key(c, "remote_on");
+        const row = ui.div(c).row().wFull().gap(16).itemsStart();
+        defer row.end();
+        const w = ui.div(c).column().grow().gap(2);
+        look.label(c, "Remote MCP address");
+        look.small(c, if (r.on) "On: the running node stays attached to the gateway." else "Off: nothing reaches this node from outside this computer.");
+        w.end();
+        var v = r.on;
+        if (look.toggle(c, &v)) a.store.actWith(.generic, "remote_set", "remote_set", .{ .on = v });
+    }
+    if (!r.on) return;
+    if (r.url) |url| {
+        // The address is long (a peer ID): it wraps in a box of its own, with its button under it, never pushed out.
+        look.well(c, url);
+        const row = ui.div(c).row().wFull().gap(8).itemsCenter();
+        defer row.end();
+        if (look.secondary(c, "Copy address", .{})) {
+            c.clipboard.write(c.clipboard.ctx, url);
+            a.toaster.push(.{ .status = .success, .title = "Copied", .duration = 2 });
+        }
+    }
+    if (a.remote_token) |token| {
+        look.label(c, "Your new remote key, shown once");
+        look.well(c, token);
+        if (a.remote_claude) |line| look.small(c, line);
+        const row = ui.div(c).row().wFull().gap(8).itemsCenter();
+        defer row.end();
+        if (look.secondary(c, "Copy key", .{})) {
+            c.clipboard.write(c.clipboard.ctx, token);
+            a.toaster.push(.{ .status = .success, .title = "Copied", .duration = 2 });
+        }
+        if (a.remote_claude) |line| if (look.secondary(c, "Copy Claude Code line", .{})) {
+            c.clipboard.write(c.clipboard.ctx, line);
+            a.toaster.push(.{ .status = .success, .title = "Copied", .duration = 2 });
+        };
+        if (look.ghost(c, "Done, hide it", .{})) a.wipeRemoteKey();
+    }
+    look.small(c, c.print("{d} remote key{s}. Each opens this node only through the gateway, spends up to 5 USDC a day and lasts 30 days.", .{ r.keys.len, if (r.keys.len == 1) "" else "s" }));
+    const row = ui.div(c).row().wFull().gap(8).itemsCenter();
+    defer row.end();
+    if (look.primary(c, "Make a remote key", .{ .loading = a.store.isBusy("remote_key_create") })) a.store.actWith(.remote_key, "remote_key_create", "remote_key_create", .{ .name = "Remote agents" });
+    if (r.keys.len > 0 and look.danger(c, "Revoke all remote keys", .{ .loading = a.store.isBusy("remote_revoke") })) a.store.act(.generic, "remote_revoke", "remote_revoke", "{}");
 }
 
 /// A linked wallet, which is optional: signed in with email or Google in the browser, linked to this node by one
