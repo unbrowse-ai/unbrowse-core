@@ -158,11 +158,6 @@ pub fn forget_refusal() {
     *REFUSED.writing() = None;
 }
 
-/// Why the gateway refused this node, if it has.
-pub fn refused() -> Option<String> {
-    REFUSED.reading().clone()
-}
-
 /// What the owner is told once when the gateway refuses the node.
 pub fn refused_note(why: &str) -> String {
     let at = base().unwrap_or_else(|| DEFAULT.to_string());
