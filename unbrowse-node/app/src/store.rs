@@ -57,8 +57,19 @@ pub fn has_scratch_home() -> bool {
     TEST_HOME.with(|h| h.borrow().is_some())
 }
 
-/// The folder of session jars, one file per host the node holds a session for.
+/// The folder of session jars, one file per host the node holds a session for. A public peer's calls keep theirs apart
+/// (`public-jars`): what they run with is never a session the owner's home held, whatever is in `owner_jars_dir`
+/// (graph `gateway.no-credentials`).
 pub fn jars_dir() -> PathBuf {
+    if crate::remote::public_home() {
+        return home().join("public-jars");
+    }
+    owner_jars_dir()
+}
+
+/// The folder of the owner's session jars: their sign-ins, imported or walked. A public peer refuses a home with any
+/// (`remote::credentials_held`).
+pub fn owner_jars_dir() -> PathBuf {
     home().join("jars")
 }
 
