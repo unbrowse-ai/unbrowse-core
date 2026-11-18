@@ -1014,6 +1014,7 @@ pub const VaultImport = struct {
     added: f64 = 0,
     codes: f64 = 0,
     known: f64 = 0,
+    restored: f64 = 0,
     skipped: []const Skipped = &.{},
 };
 
