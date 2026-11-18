@@ -2384,6 +2384,15 @@ impl DaemonState {
                                 }
                             }
                         }
+                        // Unbrowse fork: a download the page started. The browser never finishes loading it as
+                        // an answer, so the capture gets no exchange for it; this line says the step downloaded.
+                        "Page.downloadWillBegin" if self.capture.is_some() => {
+                            if let Some(line) = super::capture::download_line(&event.params) {
+                                if let Some(log) = self.capture.as_mut() {
+                                    log.write(line);
+                                }
+                            }
+                        }
                         "WebMCP.toolsAdded" => {
                             if let Some(session_id) = event.session_id.as_deref() {
                                 self.webmcp
