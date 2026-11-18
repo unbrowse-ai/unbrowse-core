@@ -48,8 +48,6 @@ SIGNING_SCRIPTS = (
     ".github/scripts/artifact-hashes.py",
     # Seals the Mac app with codesign, hdiutil and ditto: the system's tools only.
     ".github/scripts/package-macos.sh",
-    # Reads dist-tags and moves next with the runner's own npm, beside the dist-tag token only: installs nothing.
-    ".github/scripts/npm-next-follows.sh",
     # `python3 - <<'PY'`: code written in the workflow itself.
     "-",
 )
