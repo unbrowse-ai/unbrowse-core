@@ -253,6 +253,14 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
             if !matches!(field.class, Class::Computed | Class::Unconfirmed { .. }) {
                 continue;
             }
+            // A header that says what the body is or what answer is wanted, written as a plain media type, coding or
+            // language list, is the same on every call: the page's code writes it, but no code makes it up. It is no
+            // reason to run the page, whatever script names it.
+            if let (crate::slots::Loc::Header(name), Class::Unconfirmed { value }) = (&field.loc, &field.class) {
+                if says_what_the_body_is(name, value) {
+                    continue;
+                }
+            }
             // A value in the call's own address that reads as a hash: where the walks hold the call more than once,
             // its recipe is searched for among what the call itself carries, and kept when it rebuilds every sighting.
             if let crate::slots::Loc::Query(key) = &field.loc {
@@ -571,12 +579,15 @@ fn part_value(part: &Part, request: &crate::replay::Request, body: Option<&str>,
         },
         Part::Method => request.method.to_uppercase(),
         Part::Body => body.unwrap_or_default().to_string(),
-        Part::Cookie { name } => cookies.iter().find(|(k, _)| k == name).or_else(|| cookies.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))?.1.clone(),
+        // A cookie the session doesn't hold yet is signed over as nothing, as the page's own code signs before its
+        // gateway has handed it the token (`replay::resigned` sends the call again once it has). The expression a body
+        // carries reads it the same way (`Expr::Hash`).
+        Part::Cookie { name } => cookies.iter().find(|(k, _)| k == name).or_else(|| cookies.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))).map(|(_, v)| v.clone()).unwrap_or_default(),
         Part::Constant { value } => value.clone(),
         Part::Fresh { template } => render(template, now_ms, digits),
         Part::Query { key } => request.url.query_pairs().find(|(k, _)| k == key)?.1.into_owned(),
         Part::Header { name } => request.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name) && !k.eq_ignore_ascii_case("cookie"))?.1.clone(),
-        Part::CookiePiece { name, separator, index } => cookies.iter().find(|(k, _)| k == name)?.1.split(separator.as_str()).nth(*index)?.to_string(),
+        Part::CookiePiece { name, separator, index } => cookies.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()).unwrap_or_default().split(separator.as_str()).nth(*index)?.to_string(),
     })
 }
 
@@ -660,6 +671,28 @@ fn searched(method: &str, address: &str, key: &str, trace: &Trace, history: &[(T
         }
     }
     None
+}
+
+/// Whether a header is one that describes the body or the answer wanted (`content-type`, `accept`, their encodings and
+/// languages) and its value reads as such a description: media types, codings or language tags, each with short
+/// parameters, and no run of letters or digits long enough to be a token.
+pub(crate) fn says_what_the_body_is(name: &str, value: &str) -> bool {
+    const DESCRIBES: [&str; 6] = ["content-type", "content-encoding", "content-language", "accept", "accept-encoding", "accept-language"];
+    if !DESCRIBES.iter().any(|h| name.eq_ignore_ascii_case(h)) || value.trim().is_empty() || value.len() > 256 {
+        return false;
+    }
+    let token = |t: &str| !t.is_empty() && t.len() <= 64 && t.chars().all(|c| c.is_ascii_alphanumeric() || "-+._*!#$&^`|~".contains(c));
+    let longest_run = value.split(|c: char| !c.is_ascii_alphanumeric()).map(str::len).max().unwrap_or(0);
+    longest_run <= 24
+        && value.split(',').all(|item| {
+            let mut pieces = item.split(';').map(str::trim);
+            let head = pieces.next().unwrap_or_default();
+            let described = match head.split_once('/') {
+                Some((kind, sub)) => token(kind) && token(sub),
+                None => token(head),
+            };
+            described && pieces.all(|p| p.split_once('=').is_some_and(|(k, v)| token(k.trim()) && token(v.trim().trim_matches('"'))))
+        })
 }
 
 /// The most of a call's kin elsewhere on its site a signature's search is tried beside, one at a time.
@@ -1376,6 +1409,29 @@ mod tests {
         assert_eq!(graph.scripts.len(), 1);
         assert_eq!(graph.scripts[0].url, "https://cdn.example/app.js");
         assert!(graph.scripts[0].body.contains("x-sig"));
+    }
+
+    /// A header that only says what the body is (`content-type: application/x-www-form-urlencoded`), seen once, is no
+    /// value the page makes up, whatever script names it: the step stays a plain call. A value in such a header that
+    /// reads as a token, and a value the graph knows is computed, still go to the page.
+    #[test]
+    fn a_header_describing_the_body_never_needs_the_page() {
+        let body = r#"function send(t){t.headers["content-type"]="application/x-www-form-urlencoded";t.headers["x-sig"]=window.sign(t)}"#;
+        let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
+        // As the graph builds it: a value seen once is no computed one, so the step doesn't need a browser yet.
+        let plain_step = Step { needs_browser: false, ..step_with(Class::Unconfirmed { value: "application/x-www-form-urlencoded".into() }, "content-type") };
+        let mut graph = Graph { steps: vec![plain_step], provisional: false, page_origin: None, ..Graph::default() };
+        discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]);
+        assert!(!graph.steps[0].is_page_signed(), "{:?}", graph.steps[0].page_producers);
+        assert!(matches!(graph.steps[0].fields[0].class, Class::Unconfirmed { .. }), "left as it was");
+        for plain in ["application/json; charset=utf-8", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8", "en-SG,en;q=0.9", "gzip, deflate, br"] {
+            assert!(says_what_the_body_is(if plain.starts_with("en") { "accept-language" } else if plain.starts_with("gzip") { "accept-encoding" } else { "accept" }, plain), "{plain}");
+        }
+        assert!(!says_what_the_body_is("content-type", "application/json; sig=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"), "a token in a parameter");
+        assert!(!says_what_the_body_is("x-sig", "application/json"), "not a header that describes the body");
+        let mut computed = Graph { steps: vec![step_with(Class::Computed, "content-type")], provisional: false, page_origin: None, ..Graph::default() };
+        discover(&mut computed, &trace, &[], &crate::generated::Environment::default(), &[]);
+        assert!(computed.steps[0].is_page_signed(), "a value the graph knows is computed still needs the page");
     }
 
     /// A probe's value names the exchange that carried it, so each sighting is read with its own cookies and body —

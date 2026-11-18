@@ -50,6 +50,21 @@ impl Built {
             .unwrap_or_default()
     }
 
+    /// This request with each of `names` among its cookies, empty where it carries none of that name: what a signature
+    /// over a cookie the session doesn't hold yet reads.
+    pub fn with_blank_cookies(&self, names: &[String]) -> Built {
+        let mut cookies = self.cookies();
+        for name in names {
+            if !cookies.iter().any(|(k, _)| k == name) {
+                cookies.push((name.clone(), String::new()));
+            }
+        }
+        let mut built = self.clone();
+        built.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+        built.headers.push(("cookie".into(), cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")));
+        built
+    }
+
     /// The highest rung any of its holes needed.
     pub fn rung(&self) -> u8 {
         self.made.iter().map(|(_, rung)| *rung).max().unwrap_or(0)
