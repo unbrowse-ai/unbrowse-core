@@ -859,3 +859,14 @@ jobs:
           set -- ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz"
           [ "$WITH_UPDATES" != true ] || set -- "$@" ./updates/*.tgz
           sh .github/scripts/npm-publish.sh "$VERSION" release.yml "$@"
+      # npm install unbrowse@next must never get a candidate the shipped release has passed: after a production release,
+      # each package's next tag moves up to it when it is behind. Trusted publishing doesn't cover dist-tags, so this
+      # needs NPM_DIST_TAG_TOKEN; without it the step warns with the command an owner runs (unbrowse-core#629).
+      - name: Move next up to the release
+        if: env.CHANNEL == 'production'
+        env:
+          NPM_DIST_TAG_TOKEN: ${{ secrets.NPM_DIST_TAG_TOKEN }}
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin:$PATH"
+          names=$(for t in ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz"; do tar -xzOf "$t" package/package.json | node -p 'JSON.parse(require("fs").readFileSync(0)).name'; done)
+          sh .github/scripts/npm-next-follows.sh "$VERSION" $names
