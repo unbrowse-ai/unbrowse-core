@@ -1667,15 +1667,24 @@ pub(crate) mod tests {
         assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 1, "any other refusal is the answer, sent once");
     }
 
-    /// An RPC that compresses its answers (gzip, said in `content-encoding`) is read: some providers compress every
-    /// answer whether or not the request asked for it, and a body the node can't decode is no answer at all.
+    /// An RPC that compresses its answers (said in `content-encoding`) is read, in gzip or brotli: some providers
+    /// compress every answer whether or not the request asked, in whichever encoding their cache holds (Blockdaemon's
+    /// Arc testnet answers brotli to a request that asked for gzip), and a body the node can't decode is no answer.
     #[tokio::test]
     async fn an_rpc_that_compresses_its_answer_is_read() {
         use std::io::Write as _;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let json = br#"{"jsonrpc":"2.0","id":0,"result":"0x4cef52"}"#;
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gz.write_all(br#"{"jsonrpc":"2.0","id":0,"result":"0x4cef52"}"#).unwrap();
-        let body = gz.finish().unwrap();
+        gz.write_all(json).unwrap();
+        read_in("gzip", gz.finish().unwrap()).await;
+        let mut br = Vec::new();
+        brotli::BrotliCompress(&mut &json[..], &mut br, &brotli::enc::BrotliEncoderParams::default()).unwrap();
+        read_in("br", br).await;
+    }
+
+    /// A provider's request and a bounded read each read `body`, sent as `encoding`.
+    async fn read_in(encoding: &'static str, body: Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url: reqwest::Url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
         tokio::spawn(async move {
@@ -1683,16 +1692,16 @@ pub(crate) mod tests {
                 let Ok((mut conn, _)) = listener.accept().await else { return };
                 let mut buf = vec![0u8; 64 * 1024];
                 let _ = conn.read(&mut buf).await;
-                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-encoding: {encoding}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
                 let _ = conn.write_all(head.as_bytes()).await;
                 let _ = conn.write_all(&body).await;
                 let _ = conn.shutdown().await;
             }
         });
         let p = ProviderBuilder::new().connect_http(url.clone());
-        assert_eq!(p.get_chain_id().await.unwrap(), 5042002, "a provider's request");
+        assert_eq!(p.get_chain_id().await.unwrap(), 5042002, "a provider's request, in {encoding}");
         let got = crate::proof::fetch(&url, "eth_chainId", serde_json::json!([]), 1024).await.unwrap();
-        assert!(matches!(got, crate::proof::Answer::Value(ref v) if v == "0x4cef52"), "a bounded read: {got:?}");
+        assert!(matches!(got, crate::proof::Answer::Value(ref v) if v == "0x4cef52"), "a bounded read, in {encoding}: {got:?}");
     }
 
     /// A load-balanced RPC can answer from a node a block behind the one that mined a write; the read is sent again
