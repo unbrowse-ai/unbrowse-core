@@ -2070,6 +2070,10 @@ mod tests {
         };
         let secrets = ["4242", "01/30", "Ada Lovelace", "987"];
         let said_none = |v: &str| {
+            // When the card was added is a number of its own, and its digits are no secret said back: left out, or a
+            // run in the minutes whose time holds the code's digits fails.
+            let when = v.split("\"created\":").nth(1).map(|rest| rest.chars().take_while(char::is_ascii_digit).collect::<String>()).unwrap_or_default();
+            let v = &if when.is_empty() { v.to_string() } else { v.replace(&format!("\"created\":{when}"), "\"created\":0") };
             for s in &secrets[1..] {
                 assert!(!v.contains(s), "{v} says {s}");
             }

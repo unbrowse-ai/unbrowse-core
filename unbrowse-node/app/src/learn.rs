@@ -10025,9 +10025,15 @@ mod tests {
         assert!(by.body.as_ref().is_some_and(|b| unbrowse_learn::body::to_graph(b).is_err()), "the body no graph says is kept beside the classifier's");
         let by = serde_json::to_string(&by.shown()).unwrap();
         let off = serde_json::to_string(&route_of_by(&first, 2, "search the shop", root, true, &[], &history, None, false).unwrap()).unwrap();
-        assert_eq!(by, off);
+        // The routes are made a moment apart, and each says when it was learned: every field but that one is compared.
+        let but_when = |route: &str| {
+            let mut v: serde_json::Value = serde_json::from_str(route).unwrap();
+            v.as_object_mut().unwrap().remove("learned_at");
+            v
+        };
+        assert_eq!(but_when(&by), but_when(&off));
         if let Some(every) = as_every_caller_gets(&first, 2, root, &history) {
-            assert_eq!(off, every);
+            assert_eq!(but_when(&off), but_when(&every));
         }
     }
 
