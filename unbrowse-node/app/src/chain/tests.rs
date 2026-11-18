@@ -3890,3 +3890,47 @@ async fn a_gateway_that_doesnt_answer_leaves_the_node_on_the_public_rpc() {
     crate::gateway::forget_refusal();
     forget_live();
 }
+
+/// An HTTP server on this machine that gives every request the same `status` and JSON `body`: an RPC, or the gateway
+/// refusing a node, for as long as the test runs.
+async fn replying(status: u16, body: String) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let _ = s.read(&mut buf).await;
+                let head = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(body.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{at}")
+}
+
+/// A node the gateway refused (its owner hadn't signed in yet) reads the public RPC; once the gateway answers as the
+/// network (the owner signed in while the node ran), the node is taken back onto it, and while it still refuses the
+/// node stays where it is. Seen 2026-11-18 on the production gateway: a node linked after it started read the public
+/// RPC until it restarted, so it was never gassed.
+#[tokio::test]
+async fn a_node_the_gateway_refused_takes_it_again_once_it_answers() {
+    let net = arc::by_name("arc-testnet").unwrap();
+    let chain_id = format!(r#"{{"jsonrpc":"2.0","id":0,"result":"0x{:x}"}}"#, net.chain_id);
+    let public = replying(200, chain_id.clone()).await;
+    let on_public = Live { net, rpc: public.parse().unwrap() };
+
+    let refusing = replying(403, r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"this node isn't a member"}}"#.into()).await;
+    assert!(retaken(&on_public, &format!("{refusing}/arc-testnet/pass")).await.is_none(), "still refused: the node stays on the public RPC");
+
+    let taking = replying(200, chain_id).await;
+    let back = retaken(&on_public, &format!("{taking}/arc-testnet/pass")).await.expect("the gateway answers: back onto it");
+    assert_eq!(back.rpc.as_str(), format!("{taking}/arc-testnet/pass"));
+    assert_eq!(back.net.chain_id, net.chain_id);
+
+    let wrong = replying(200, r#"{"jsonrpc":"2.0","id":0,"result":"0x1"}"#.into()).await;
+    assert!(retaken(&on_public, &format!("{wrong}/arc-testnet/pass")).await.is_none(), "an answer as another chain is never taken");
+}
