@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s test-banks/gate -p 'test_*.py' -v
 import json
 import os
 import pathlib
+import re
 import stat
 import sys
 import tempfile
@@ -250,6 +251,30 @@ class TheBank(unittest.TestCase):
         sl = json.loads((HERE / "slice.json").read_text())
         self.assertTrue(set(sl["ids"]) <= ids)
         self.assertEqual(set(sl["reference"]["verdicts"]), set(sl["ids"]))
+
+    def test_each_check_agrees_with_what_a_person_found_on_the_site(self):
+        # The checks are read literally here (the judge reads the same words): an answer a person found right on
+        # the site meets its task's check, and the one they found wrong still misses it.
+        def meets(rule, ans):
+            texts = [ans.get("answer") or ""] + list(ans.get("items") or [])
+            for alt in re.split(r"\|(?=(?:contains|regex|count>=\d+|items_match>=\d+):)", rule):
+                kind, _, arg = alt.partition(":")
+                n = int(kind.split(">=")[1]) if ">=" in kind else 0
+                if kind == "regex" and any(re.search(arg, x) for x in texts):
+                    return True
+                if kind == "contains" and any(arg.lower() in x.lower() for x in texts):
+                    return True
+                if kind.startswith("items_match") and sum(bool(re.search(arg, x)) for x in ans["items"]) >= n:
+                    return True
+                if kind.startswith("count") and len(ans.get("items") or []) >= n:
+                    return True
+            return False
+
+        checks = {t["id"]: t["check"] for t in json.loads((HERE / "bank.json").read_text())["tasks"]}
+        audits = json.loads((HERE / "fixtures/hand-audits-2026-11-18.json").read_text())["audits"]
+        for a in audits:
+            with self.subTest(task=a["id"], audit=a["audit"]):
+                self.assertEqual(meets(checks[a["id"]], a["answer"]), a["audit"] == "right", checks[a["id"]])
 
 
 if __name__ == "__main__":
