@@ -1,63 +1,422 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {Test} from "forge-std/Test.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {LeanClaims} from "../utils/LeanClaims.sol";
+import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
+import {FixedDNSSEC} from "../../src/lean/dnssec/FixedDNSSEC.sol";
+import {CoinFetch} from "../../src/coins/CoinFetch.sol";
+import {CoinBounties} from "../../src/coins/CoinBounties.sol";
+import {ICoinStakes} from "../../src/coins/ICoins.sol";
+import {DeployCoins} from "../../script/DeployCoins.s.sol";
 import {DeployLean} from "../../script/DeployLean.s.sol";
-import {SP1MockVerifier} from "../../src/lean/ISP1Verifier.sol";
-import {SP1Verifier} from "../../src/lean/sp1/v6.1.0/SP1VerifierGroth16.sol";
 
-/// The deploy script's own choice of leak verifier, outside a broadcast.
-contract DeployLeanHarness is DeployLean {
-    function leakVerifierOf() external returns (address, bytes32) {
-        return leakVerifier();
+/// @dev A UNB pool with the pair but without its mean (`IUnbPoolMean`), which the bounties need.
+contract PoolWithoutMean {
+    address public unb;
+    address public usdc;
+
+    constructor(address unb_, address usdc_) {
+        (unb, usdc) = (unb_, usdc_);
     }
 }
 
-/// The deploy script's leak verifier (R6.15 (b), `fraud.proof_system`; audit H2, #178): SP1's mock takes empty proofs,
-/// so with it anyone could forfeit any bond. Only a local devnet (chain 31337) gets it; any other chain names SP1's
-/// Groth16 verifier and the pinned leak program, and is refused the mock even when it is named by address.
-contract DeployLeanTest is Test {
-    bytes32 constant PROGRAM = keccak256("the pinned leak program");
+/// @dev A contract the deployer makes when it shouldn't.
+contract Unplanned {}
 
-    /// One test, since the script reads process-wide environment variables and tests run side by side.
-    function test_onlyALocalDevnetGetsTheMockLeakVerifier() public {
-        DeployLeanHarness script = new DeployLeanHarness();
-        vm.setEnv("LEAK_VERIFIER", vm.toString(address(0)));
-        vm.setEnv("LEAK_PROGRAM", vm.toString(bytes32(0)));
+/// @notice The deployment with three test levers: send an unplanned transaction from the deployer at one of its
+///         steps (0 before Domains, 5 after it, 1 to 4 between the coin contracts, 6 before LeanSettlement), switch off
+///         its own nonce check to show the contracts' wiring checks still catch that, and call its devnet guard alone.
+contract DeployLeanHarness is DeployLean {
+    uint256 public unplannedAt = type(uint256).max;
+    bool public trustNonces;
 
-        // A local devnet that names neither gets the mock.
+    function sendUnplannedAt(uint256 step) external {
+        unplannedAt = step;
+    }
+
+    function skipNonceCheck() external {
+        trustNonces = true;
+    }
+
+    function devnetOnly() external view {
+        requireDevnet();
+    }
+
+    function _between(uint256 step) internal override {
+        if (step == unplannedAt) new Unplanned();
+    }
+
+    function _expectNonce(address deployer, uint64 expected, string memory what) internal view override {
+        if (!trustNonces) super._expectNonce(deployer, expected, what);
+    }
+}
+
+/// @notice `script/DeployLean.s.sol` run in-test on a fresh local chain: the whole set it deploys passes its own
+///         checks, it runs on a devnet only, an unplanned transaction from the deployer can't leave a mis-wired set,
+///         the checks bite, and the set it deploys works end to end through Settlement.
+contract DeployLeanTest is LeanClaims {
+    // The test tokens, the pool, its two faucets, two approvals and liquidity: eight transactions from a fresh deployer
+    // before the set, so Domains lands at its nonce 8 and LeanSettlement at 13.
+    uint64 private constant PREFIX = 8;
+    uint256 private constant FEE = 1e18; // one USDC, the devnet's 18 decimals
+    uint256 private constant PRICE = 10 * FEE;
+
+    DeployLeanHarness private script;
+
+    address private deployer = makeAddr("deployer");
+    address private payer = makeAddr("payer");
+    address private server = makeAddr("server");
+    address private alice = makeAddr("alice");
+    address private bob = makeAddr("bob");
+    address private carol = makeAddr("carol");
+    address private stranger = makeAddr("stranger");
+
+    function setUp() public {
+        vm.warp(1_800_000_000);
+        vm.roll(1_000_000);
+        script = new DeployLeanHarness();
+    }
+
+    // ─────────────────────────────────────────────── the chain
+
+    /// The script deploys test tokens with open faucets and a stand-in pool: it runs on a local devnet only, and a run
+    /// anywhere else is refused before it sends anything.
+    function test_theDeployScriptRunsOnADevnetOnly() public {
         vm.chainId(31337);
-        (address devnet, bytes32 none) = script.leakVerifierOf();
-        assertEq(devnet.codehash, keccak256(type(SP1MockVerifier).runtimeCode), "the devnet's mock");
-        assertEq(none, bytes32(0));
-
-        // Any other chain must name a verifier,
+        script.devnetOnly();
+        vm.chainId(1337);
+        script.devnetOnly();
         vm.chainId(5042002);
-        vm.expectRevert(bytes("name LEAK_VERIFIER and LEAK_PROGRAM"));
-        script.leakVerifierOf();
-        // one with code,
-        vm.setEnv("LEAK_VERIFIER", vm.toString(makeAddr("nothing here")));
-        vm.expectRevert(bytes("LEAK_VERIFIER has no code"));
-        script.leakVerifierOf();
-        // never the mock, even named by address,
-        vm.setEnv("LEAK_VERIFIER", vm.toString(address(new SP1MockVerifier())));
-        vm.setEnv("LEAK_PROGRAM", vm.toString(PROGRAM));
-        vm.expectRevert(bytes("LEAK_VERIFIER is the mock"));
-        script.leakVerifierOf();
-        // and the program its proofs must be of.
-        address groth16 = address(new SP1Verifier());
-        vm.setEnv("LEAK_VERIFIER", vm.toString(groth16));
-        vm.setEnv("LEAK_PROGRAM", vm.toString(bytes32(0)));
-        vm.expectRevert(bytes("name LEAK_PROGRAM"));
-        script.leakVerifierOf();
+        vm.expectRevert(bytes("DeployLean deploys test tokens: devnets only"));
+        script.devnetOnly();
+        vm.chainId(1);
+        vm.expectRevert(bytes("DeployLean deploys test tokens: devnets only"));
+        script.devnetOnly();
 
-        // Groth16 and the program: taken as named.
-        vm.setEnv("LEAK_PROGRAM", vm.toString(PROGRAM));
-        (address live, bytes32 program) = script.leakVerifierOf();
-        assertEq(live, groth16, "the named Groth16 verifier");
-        assertEq(program, PROGRAM);
+        vm.chainId(5042002);
+        vm.expectRevert(bytes("DeployLean deploys test tokens: devnets only"));
+        script.runFrom(deployer);
+        assertEq(vm.getNonce(deployer), 0, "nothing sent");
+        assertEq(vm.computeCreateAddress(deployer, 0).code.length, 0, "nothing created");
+    }
 
-        vm.setEnv("LEAK_VERIFIER", vm.toString(address(0)));
-        vm.setEnv("LEAK_PROGRAM", vm.toString(bytes32(0)));
+    // ─────────────────────────────────────────────── a clean deployment
+
+    function test_the_script_deploys_a_set_that_passes_every_check() public {
+        DeployLean.Lean memory l = script.runFrom(deployer); // which ran `check`, `checkLean` and the admin probe
+        DeployCoins.Plan memory p = script.planFrom(deployer, PREFIX + 1);
+
+        assertEq(address(l.domains), _at(deployer, PREFIX), "Domains at n");
+        assertEq(address(l.coins.routeCoins), p.routeCoins);
+        assertEq(address(l.coins.stakes), p.stakes);
+        assertEq(address(l.coins.fetch), p.fetch);
+        assertEq(address(l.coins.bounties), p.bounties);
+        assertEq(p.bounties, _at(deployer, PREFIX + 4), "the four coin contracts at n+1 to n+4");
+        assertEq(address(l.settlement), _at(deployer, PREFIX + 5), "LeanSettlement at n+5");
+        assertEq(vm.getNonce(deployer), PREFIX + 6, "six contracts after the prefix, nothing else");
+
+        // The checks pass again when a deployer runs them on what it was handed.
+        script.check(l.coins, _inputsOf(l, deployer));
+        script.checkLean(l);
+
+        // The devnet's tokens and pool, Domains on Settlement's clock, and the DNSSEC verifier's owner given up.
+        assertEq(l.usdc.decimals(), 18);
+        assertEq(l.pool.usdc(), address(l.usdc));
+        assertEq(l.pool.unb(), address(l.unb));
+        assertEq(l.domains.epochBlocks(), l.settlement.epochBlocks());
+        assertEq(FixedDNSSEC(l.settlement.dnssec()).owner(), address(0), "no one can change the oracle's algorithms");
+
+        // The network file's `deployment.coins`.
+        string memory json = script.artifact(l.coins);
+        assertEq(vm.parseJsonAddress(json, ".route_coins"), address(l.coins.routeCoins));
+        assertEq(vm.parseJsonAddress(json, ".coin_stakes"), address(l.coins.stakes));
+        assertEq(vm.parseJsonAddress(json, ".coin_fetch"), address(l.coins.fetch));
+        assertEq(vm.parseJsonAddress(json, ".coin_bounties"), address(l.coins.bounties));
+        assertEq(vm.parseJsonAddress(json, ".route_coin_implementation"), l.coins.implementation);
+        assertEq(vm.parseJsonUint(json, ".chain_id"), block.chainid);
+    }
+
+    // ─────────────────────────────────────────────── an unplanned transaction
+
+    /// @notice A transaction before Domains is harmless: the set's addresses are planned after it.
+    function test_a_transaction_before_the_set_moves_it_whole() public {
+        script.sendUnplannedAt(0);
+        DeployLean.Lean memory l = script.runFrom(deployer);
+        assertEq(address(l.domains), _at(deployer, PREFIX + 1), "Domains one later");
+        assertEq(address(l.settlement), _at(deployer, PREFIX + 6), "and LeanSettlement");
+        script.check(l.coins, _inputsOf(l, deployer));
+        script.checkLean(l);
+    }
+
+    function test_an_unplanned_transaction_after_domains_is_caught() public {
+        _expectCaught(5, 1, "RouteCoins");
+    }
+
+    function test_an_unplanned_transaction_after_route_coins_is_caught() public {
+        _expectCaught(1, 2, "CoinStakes");
+    }
+
+    function test_an_unplanned_transaction_after_coin_stakes_is_caught() public {
+        _expectCaught(2, 3, "CoinFetch");
+    }
+
+    function test_an_unplanned_transaction_after_coin_fetch_is_caught() public {
+        _expectCaught(3, 4, "CoinBounties");
+    }
+
+    /// @notice After CoinBounties, the last coin contract, and so before LeanSettlement.
+    function test_an_unplanned_transaction_before_lean_settlement_is_caught() public {
+        _expectCaught(6, 5, "LeanSettlement");
+    }
+
+    // With the script's own nonce check off, the contracts' constructors still refuse to be mis-wired: each later one
+    // checks it is the one the earlier ones name. (One reverted run per test: a reverted broadcast stays open.)
+
+    /// @notice After Domains: RouteCoins and CoinStakes land one late, CoinStakes where CoinFetch was planned, so
+    ///         CoinFetch is not the fetch CoinStakes names.
+    function test_unchecked_a_transaction_after_domains_is_refused_by_coin_fetch() public {
+        _expectRefused(5, abi.encodeWithSelector(CoinFetch.NotWired.selector, _at(deployer, PREFIX + 3)));
+    }
+
+    /// @notice After RouteCoins: CoinStakes lands where CoinFetch was planned, so CoinFetch is not the fetch it names.
+    function test_unchecked_a_transaction_after_route_coins_is_refused_by_coin_fetch() public {
+        _expectRefused(1, abi.encodeWithSelector(CoinFetch.NotWired.selector, _at(deployer, PREFIX + 3)));
+    }
+
+    /// @notice After CoinStakes: CoinFetch lands one past where CoinStakes names it.
+    function test_unchecked_a_transaction_after_coin_stakes_is_refused_by_coin_fetch() public {
+        _expectRefused(2, abi.encodeWithSelector(CoinFetch.NotWired.selector, _at(deployer, PREFIX + 3)));
+    }
+
+    /// @notice After CoinFetch: CoinBounties lands one past where RouteCoins names it.
+    function test_unchecked_a_transaction_after_coin_fetch_is_refused_by_coin_bounties() public {
+        _expectRefused(3, abi.encodeWithSelector(CoinBounties.NotWired.selector, _at(deployer, PREFIX + 4)));
+    }
+
+    /// @notice Before LeanSettlement: it lands past the address Domains and the coin contracts name.
+    function test_unchecked_a_transaction_before_lean_settlement_is_refused_by_lean_settlement() public {
+        _expectRefused(6, abi.encodeWithSelector(LeanSettlement.NotWired.selector));
+    }
+
+    // ─────────────────────────────────────────────── the post-deploy checks bite
+
+    function test_the_checks_refuse_a_set_that_is_not_wired_to_itself() public {
+        address other = makeAddr("another deployer");
+        DeployLean.Lean memory a = script.runFrom(deployer);
+        DeployLean.Lean memory b = script.runFrom(other);
+        DeployCoins.Inputs memory inputs = _inputsOf(a, deployer);
+        script.check(a.coins, inputs);
+        script.check(b.coins, _inputsOf(b, other));
+        script.checkLean(a);
+        script.checkLean(b);
+
+        DeployCoins.Deployment memory mixed = _copy(a.coins);
+        mixed.bounties = b.coins.bounties;
+        vm.expectRevert(bytes(_mismatch("RouteCoins.BOUNTIES", address(a.coins.bounties), address(b.coins.bounties))));
+        script.check(mixed, inputs);
+
+        // The coin set names its own Settlement and fee recipient.
+        DeployCoins.Inputs memory wrong = _inputsOf(a, deployer);
+        wrong.settlement = address(b.settlement);
+        vm.expectRevert(bytes(_mismatch("RouteCoins.SETTLEMENT", address(a.settlement), address(b.settlement))));
+        script.check(a.coins, wrong);
+        wrong = _inputsOf(a, deployer);
+        wrong.feeRecipient = stranger;
+        vm.expectRevert(bytes(_mismatch("RouteCoins.FEE_RECIPIENT", inputs.feeRecipient, stranger)));
+        script.check(a.coins, wrong);
+
+        // Settlement names its own Domains, coin contracts and tokens.
+        DeployLean.Lean memory m = _copyLean(a);
+        m.domains = b.domains;
+        vm.expectRevert(bytes(_mismatch("LeanSettlement.domains", address(a.domains), address(b.domains))));
+        script.checkLean(m);
+
+        m = _copyLean(a);
+        m.coins = b.coins;
+        vm.expectRevert(bytes(_mismatch("LeanSettlement.fetch", address(a.coins.fetch), address(b.coins.fetch))));
+        script.checkLean(m);
+
+        m = _copyLean(a);
+        m.settlement = b.settlement;
+        vm.expectRevert(bytes(_mismatch("LeanSettlement.usdc", address(b.usdc), address(a.usdc))));
+        script.checkLean(m);
+    }
+
+    /// @notice The coin set's inputs must carry it: UNB in 18 decimals, a pool trading this USDC for this UNB, and the
+    ///         pool's mean, which the bounties value their use cap at (audit round 2 M-1).
+    function test_inputs_that_cannot_carry_the_set_are_refused() public {
+        DeployLean.Lean memory l = script.runFrom(deployer);
+        DeployCoins.Inputs memory good = _inputsOf(l, deployer);
+        script.validate(good);
+        DeployCoins.Inputs memory bad = _inputsOf(l, deployer);
+        bad.unbPool = address(new PoolWithoutMean(address(l.unb), address(l.usdc)));
+        vm.expectRevert(bytes("DeployCoins: COINS_UNB_POOL must answer meanQuoteUnbOut (IUnbPoolMean)"));
+        script.validate(bad);
+        bad = _inputsOf(l, deployer);
+        bad.unbPool = address(new PoolWithoutMean(address(l.usdc), address(l.unb)));
+        vm.expectRevert(bytes("DeployCoins: COINS_UNB_POOL must trade COINS_USDC for COINS_UNB"));
+        script.validate(bad);
+        bad = _inputsOf(l, deployer);
+        bad.unb = makeAddr("no code");
+        vm.expectRevert(bytes("DeployCoins: COINS_UNB has no code on this chain"));
+        script.validate(bad);
+    }
+
+    /// @notice The admin probe finds an owner where one is: the devnet's test USDC and UNB (faucet owners) fail it, and
+    ///         none of the set does. The DNSSEC verifier keeps ENS's
+    ///         `owner` slot, given up at construction, so the probe would name it too: its owner is checked to be zero
+    ///         instead (`test_the_script_deploys_a_set_that_passes_every_check`).
+    function test_the_admin_probe_finds_an_owner_where_there_is_one() public {
+        DeployLean.Lean memory l = script.runFrom(deployer);
+        address oracle = l.settlement.dnssec();
+        vm.expectRevert(bytes("DeployCoins: UNB answers owner()"));
+        script.noAdmin(address(l.unb), "UNB");
+        vm.expectRevert(bytes("DeployCoins: USDC answers owner()"));
+        script.noAdmin(address(l.usdc), "USDC");
+        vm.expectRevert(bytes("DeployCoins: FixedDNSSEC answers owner()"));
+        script.noAdmin(oracle, "FixedDNSSEC");
+        script.noAdmin(address(l.coins.routeCoins), "RouteCoins");
+        script.noAdmin(address(l.coins.stakes), "CoinStakes");
+        script.noAdmin(address(l.settlement), "LeanSettlement");
+        script.noAdmin(address(l.domains), "Domains");
+    }
+
+    // ─────────────────────────────────────────────── end to end
+
+    /// @notice The deployed set, once through: an entry listed and its coin launched, a payer's deposit and a line
+    ///         claimed through Settlement whose route share buys the coin for the payer, trades on the curve, and, an epoch
+    ///         on, another payer's line paying the first payer's stake, which claims it.
+    function test_the_deployed_set_works_end_to_end() public {
+        _adopt(script.runFrom(deployer));
+        vm.roll(block.number + 2 * 900); // a price window on the pool, so its steady quotes answer
+        address lister = _wallet("lister");
+        bytes32 entry = _list(lister, "bafy-deploy-entry", "shop.example", FEE);
+
+        // The credited contributor launches the entry's coin. Past the snipe window and a price window, a payer's line
+        // another identity served is claimed through Settlement: 30% to the site, 5% to the burn, and the route share
+        // buys UNB in the pool and the coin with it, staked for the payer, who has checked the entry.
+        address coin = _launch(entry, lister, 3_000_000 ether);
+        vm.warp(vm.getBlockTimestamp() + 16 minutes);
+        vm.roll(vm.getBlockNumber() + 2); // two blocks on: the launch's price has settled (`settledPriceOf`)
+        _deposit(payer, 1_000 * FEE);
+        _authorize(payer, agent, 1_000 * FEE);
+        uint256 poolUsdc = usdc.balanceOf(address(pool));
+        _claimLines(payer, _one(_line(0, entry, PRICE, true, server)));
+        (, bytes32 site,,) = s.entry(entry);
+        assertEq(s.escrow(site), PRICE * 30 / 100, "30% to the site's escrow");
+        assertEq(s.burnBuffer(), PRICE * 5 / 100, "5% to the burn buffer");
+        assertEq(usdc.balanceOf(address(pool)) - poolUsdc, PRICE * 65 / 100, "the route share bought UNB in the pool");
+        assertEq(usdc.balanceOf(address(coinFetch)), 0, "the fetch keeps nothing");
+        assertEq(coinFetch.owedOf(lister), 0, "a launched coin's route share is not the contributor's");
+        assertEq(coinFetch.parked(coin, payer), 0, "nothing parked");
+        ICoinStakes.Lot[] memory lots = coinStakes.lotsOf(coin, payer);
+        assertEq(lots.length, 1, "the payer's coins, staked");
+        assertGt(lots[0].pending, 0, "earning from the next epoch");
+        assertTrue(coinStakes.checked(entry, payer), "checked by a line another identity served");
+
+        // Trades on the curve, which is the coin's market for good: a buy and a sale.
+        _unb(bob, 1_000_000 ether, address(coins));
+        vm.startPrank(bob);
+        uint256 bought = coins.buy(coin, 1_000_000 ether, 0, block.timestamp, bob);
+        IERC20(coin).approve(address(coins), bought / 2);
+        coins.sell(coin, bought / 2, 0, block.timestamp, bob);
+        vm.stopPrank();
+
+        // An epoch on, the payer's stake earns. Another payer's line pays it its part of the route share, at the part
+        // per coin of the fixed supply; the rest buys for that payer or waits parked.
+        vm.roll(block.number + s.epochBlocks());
+        vm.warp(block.timestamp + 1 days);
+        assertEq(coinStakes.earningOf(coin), lots[0].pending, "the payer's stake, the only one earning");
+        _deposit(carol, 1_000 * FEE);
+        _authorize(carol, agent, 1_000 * FEE);
+        uint256 holdersPart = (PRICE * 65 / 100) * coinStakes.earningOf(coin) / coins.SUPPLY();
+        assertGt(holdersPart, 0);
+        _claimLines(carol, _one(_line(0, entry, PRICE, true, server)));
+        assertTrue(
+            coinFetch.parked(coin, carol) > 0 || coinStakes.lotsOf(coin, carol).length == 1,
+            "carol's part bought her staked coins or waits parked"
+        );
+
+        // The payer's claim.
+        vm.prank(payer);
+        uint256 gotUsdc = coinStakes.claim(coin);
+        assertApproxEqAbs(gotUsdc, holdersPart, 1, "the payer's part of carol's line");
+        assertEq(usdc.balanceOf(payer), gotUsdc);
+    }
+
+    // ─────────────────────────────────────────────── helpers
+
+    /// @dev Where `who` creates a contract at `nonce`: a fresh deployer's Domains at `PREFIX`, LeanSettlement at
+    ///      `PREFIX + 6`.
+    function _at(address who, uint64 nonce) private pure returns (address) {
+        return vm.computeCreateAddress(who, nonce);
+    }
+
+    /// @dev An unplanned transaction at `step` leaves contract `k` of the set (0 Domains to 6 LeanSettlement) one
+    ///      late.
+    function _expectCaught(uint256 step, uint64 k, string memory next) private {
+        script.sendUnplannedAt(step);
+        vm.expectRevert(
+            bytes(
+                string.concat(
+                    "DeployCoins: the deployer's nonce moved before ",
+                    next,
+                    " (expected ",
+                    vm.toString(PREFIX + k),
+                    ", have ",
+                    vm.toString(PREFIX + k + 1),
+                    "); the set would not be wired to itself"
+                )
+            )
+        );
+        script.runFrom(deployer);
+    }
+
+    function _expectRefused(uint256 step, bytes memory reason) private {
+        script.skipNonceCheck();
+        script.sendUnplannedAt(step);
+        vm.expectRevert(reason);
+        script.runFrom(deployer);
+    }
+
+    function _inputsOf(DeployLean.Lean memory l, address who) private view returns (DeployCoins.Inputs memory) {
+        return DeployCoins.Inputs({
+            unb: address(l.unb),
+            usdc: address(l.usdc),
+            settlement: address(l.settlement),
+            unbPool: address(l.pool),
+            feeRecipient: vm.envOr("COINS_FEE_RECIPIENT", who)
+        });
+    }
+
+    function _mismatch(string memory what, address have, address want) private pure returns (string memory) {
+        return string.concat("DeployCoins: ", what, " is ", vm.toString(have), ", not ", vm.toString(want));
+    }
+
+    function _copy(DeployCoins.Deployment memory d) private pure returns (DeployCoins.Deployment memory) {
+        return abi.decode(abi.encode(d), (DeployCoins.Deployment));
+    }
+
+    function _copyLean(DeployLean.Lean memory l) private pure returns (DeployLean.Lean memory) {
+        return abi.decode(abi.encode(l), (DeployLean.Lean));
+    }
+
+    /// @dev The claim harness (`LeanClaims`) on the deployed set, its tokens' faucets handed to this test.
+    function _adopt(DeployLean.Lean memory l) private {
+        (unb, usdc, pool, s, dm) = (l.unb, l.usdc, l.pool, l.settlement, l.domains);
+        (coins, coinStakes, coinFetch, coinBounties) =
+        (l.coins.routeCoins, l.coins.stakes, l.coins.fetch, l.coins.bounties);
+        agent = vm.addr(agentPk);
+        vm.startPrank(deployer);
+        usdc.transferOwnership(address(this));
+        unb.transferOwnership(address(this));
+        vm.stopPrank();
+    }
+
+    function _unb(address who, uint256 amount, address spender) private {
+        unb.faucet(who, amount);
+        vm.prank(who);
+        unb.approve(spender, type(uint256).max);
     }
 }

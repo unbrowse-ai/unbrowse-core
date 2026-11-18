@@ -91,6 +91,10 @@ fn seed_running_dashboard(tmp: &TempDir, port: u16, allowed_origins: &[&str]) ->
     )
     .unwrap();
     std::fs::write(socket_dir.join("dashboard.pid"), child.id().to_string()).unwrap();
+    // A pid file alone names whatever now has that number: the launcher records beside it when its dashboard started,
+    // and only a process started at that moment is taken for the dashboard (`connection::is_dashboard`).
+    let started = agent_browser_core::process::started(child.id()).expect("the system says when a process started");
+    std::fs::write(socket_dir.join("dashboard.started"), started.to_string()).unwrap();
     RunningDashboard(child)
 }
 

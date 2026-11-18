@@ -7,6 +7,8 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IUnbPool} from "./IUnbPool.sol";
+import {IUnbPoolMean} from "../coins/IUnbPoolMean.sol";
+import {Twap} from "./Twap.sol";
 
 /// @title A stand-in UNB/USDC pool
 /// @notice A minimal constant-product market maker of UNB against USDC, with the launch fee of 4% a trade left in the
@@ -16,8 +18,9 @@ import {IUnbPool} from "./IUnbPool.sol";
 ///      price and is nobody's. Liquidity shares are this contract's own ERC-20; the first deposit locks
 ///      MINIMUM_LIQUIDITY of them at the burn address, as Uniswap v2 does, so the share price can't be inflated
 ///      against a later provider. Tokens that take a fee on transfer are not supported.
-contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
+contract UnbPool is IUnbPool, IUnbPoolMean, ERC20, ReentrancyGuard {
     using SafeERC20 for IERC20;
+    using Twap for Twap.State;
 
     /// @notice The liquidity providers' fee on every swap, in basis points: 4% at launch (R9.28).
     uint256 public constant FEE_BPS = 400;
@@ -31,6 +34,21 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
 
     uint256 public reserveUsdc;
     uint256 public reserveUnb;
+
+    /// @notice The most the price now may be below its mean over the window, against a buyer of UNB, for
+    ///         `steadyQuoteUnbOut` to quote, in basis points (OPEN, owner-tunable; 1%, the impact Settlement's own swaps
+    ///         are held to).
+    uint256 public constant MAX_DRIFT_BPS = 100;
+    /// @notice The blocks the reference price is averaged over (OPEN, owner-tunable): a price pushed against a buyer by
+    ///         `d` must be held about `(1 − 1%/d)` of them before Settlement buys at it (`Twap`).
+    uint64 public constant WINDOW_BLOCKS = 900;
+    /// @dev The price each block began at, summed over blocks (UNB per USDC, a 64-bit fraction).
+    Twap.State private _twap;
+    /// @dev The reserves as the block `_startBlock` began: taken at the first change of each block, so a transaction
+    ///      can't move what Settlement's quotes are held to.
+    uint256 private _startUsdc;
+    uint256 private _startUnb;
+    uint256 private _startBlock;
 
     event LiquidityAdded(address indexed provider, address indexed to, uint256 usdcIn, uint256 unbIn, uint256 shares);
     event LiquidityRemoved(
@@ -70,6 +88,7 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
         returns (uint256 shares, uint256 usdcIn, uint256 unbIn)
     {
         if (to == address(0)) revert ZeroAddress();
+        _snap();
         uint256 supply = totalSupply();
         if (supply == 0) {
             (usdcIn, unbIn) = (usdcMax, unbMax);
@@ -86,6 +105,7 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
         if (shares < minShares) revert BelowMinimum();
         reserveUsdc += usdcIn;
         reserveUnb += unbIn;
+        if (supply == 0) _twap.start(_price()); // priced from now: a mean once a whole window has passed
         _mint(to, shares);
         _usdc.safeTransferFrom(msg.sender, address(this), usdcIn);
         _unb.safeTransferFrom(msg.sender, address(this), unbIn);
@@ -101,6 +121,7 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
     {
         if (to == address(0)) revert ZeroAddress();
         if (shares == 0) revert ZeroAmount();
+        _snap();
         uint256 supply = totalSupply();
         usdcOut = shares * reserveUsdc / supply;
         unbOut = shares * reserveUnb / supply;
@@ -111,6 +132,53 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
         _usdc.safeTransfer(to, usdcOut);
         _unb.safeTransfer(to, unbOut);
         emit LiquidityRemoved(msg.sender, to, usdcOut, unbOut, shares);
+    }
+
+    // ─────────────────────────────────────────────────────────────── the block's start
+
+    /// @dev Keeps the reserves as this block began, before its first change.
+    ///      The pool sees every change to its price, so the price a block began at held over every block since the last
+    ///      change: it is noted exactly, once a block, before the block's first change.
+    function _snap() private {
+        if (_startBlock != block.number) {
+            (_startUsdc, _startUnb, _startBlock) = (reserveUsdc, reserveUnb, block.number);
+            if (reserveUsdc != 0) _twap.note(_price(), WINDOW_BLOCKS, true);
+        }
+    }
+
+    /// @dev UNB a USDC buys at the reserves, a 64-bit fraction: higher is better for a buyer.
+    function _price() private view returns (uint256) {
+        return (reserveUnb << 64) / reserveUsdc;
+    }
+
+    /// @notice The pool's price averaged over the last `WINDOW_BLOCKS` blocks or a little more, each block at the price
+    ///         it began at (UNB per USDC, a 64-bit fraction); zero until the pool has been priced a whole window.
+    function meanPrice() public view returns (uint256) {
+        return reserveUsdc == 0 ? 0 : _twap.mean(_price(), WINDOW_BLOCKS);
+    }
+
+    /// @notice The reserves as this block began.
+    function startOfBlock() public view returns (uint256 usdcReserve, uint256 unbReserve) {
+        return _startBlock == block.number ? (_startUsdc, _startUnb) : (reserveUsdc, reserveUnb);
+    }
+
+    function steadyReserveUsdc() external view returns (uint256) {
+        (uint256 u,) = startOfBlock();
+        return u < reserveUsdc ? u : reserveUsdc;
+    }
+
+    /// @notice `quoteUnbOut`, or zero when the price now gives a buyer of UNB less than its mean over the window
+    ///         (`meanPrice`) by more than MAX_DRIFT_BPS, or there is no mean yet.
+    function steadyQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
+        uint256 m = meanPrice();
+        if (m == 0 || _price() * BPS < m * (BPS - MAX_DRIFT_BPS)) return 0;
+        return _out(usdcIn, reserveUsdc, reserveUnb);
+    }
+
+    /// @notice The UNB `usdcIn` buys at the pool's mean price over its window, with no fee and no price impact: zero
+    ///         while there is no mean. What the route-coin bounties value their use cap at (`IUnbPoolMean`).
+    function meanQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
+        return Math.mulDiv(usdcIn, meanPrice(), 1 << 64);
     }
 
     // ─────────────────────────────────────────────────────────────── quotes
@@ -169,6 +237,7 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
     {
         if (to == address(0)) revert ZeroAddress();
         if (amountIn == 0) revert ZeroAmount();
+        _snap();
         (uint256 rIn, uint256 rOut) = usdcForUnb ? (reserveUsdc, reserveUnb) : (reserveUnb, reserveUsdc);
         amountOut = _out(amountIn, rIn, rOut);
         if (amountOut == 0) revert NoLiquidity();

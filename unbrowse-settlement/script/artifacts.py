@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Copies the forge artifacts the node embeds into ../unbrowse-node/app/contracts/, or checks them (`--check`).
 
-The node doesn't compile Solidity: it deploys and calls the contracts from these artifacts (README section 10), so an
-artifact copied from an older build deploys old code. Run after `forge build`. `--check` writes nothing and fails,
+The node doesn't compile Solidity: it deploys and calls the contracts from these artifacts (README "Building and
+testing"), so an artifact copied from an older build deploys old code. Run after `forge build`, or pass `--build` to
+run it first. `--check` writes nothing and fails,
 naming each artifact whose ABI or code differs from the build's. Compiler metadata (the CBOR block solc appends to
 every contract's code, nested contracts' too) is left out of the comparison: a comment changes it, and nothing a
 deployment does.
@@ -11,24 +12,32 @@ import json
 import pathlib
 import re
 import shutil
+import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 NODE = HERE.parent / "unbrowse-node/app/contracts"
 
 # Every artifact the node embeds: its file in app/contracts/, then forge's source file and contract name.
+# The coin contracts are listed in the order a deployment makes them (script/DeployLean.s.sol): Domains, RouteCoins,
+# CoinStakes, CoinFetch, CoinBounties, then LeanSettlement.
 ARTIFACTS = {
     "LeanSettlement": ("LeanSettlement.sol", "LeanSettlement"),
-    "RouteStakes": ("RouteStakes.sol", "RouteStakes"),
     "Domains": ("Domains.sol", "Domains"),
-    "Bounties": ("Bounties.sol", "Bounties"),
+    "RouteCoins": ("RouteCoins.sol", "RouteCoins"),
+    "CoinStakes": ("CoinStakes.sol", "CoinStakes"),
+    "CoinFetch": ("CoinFetch.sol", "CoinFetch"),
+    "CoinBounties": ("CoinBounties.sol", "CoinBounties"),
     "UNB": ("UNB.sol", "UNB"),
     "USDC": ("USDC.sol", "USDC"),
     "UnbPool": ("Pool.sol", "UnbPool"),
     "V4UnbPool": ("V4UnbPool.sol", "V4UnbPool"),
-    "SP1VerifierGroth16": ("SP1VerifierGroth16.sol", "SP1Verifier"),
-    "SP1MockVerifier": ("ISP1Verifier.sol", "SP1MockVerifier"),
 }
+
+
+def build():
+    """`forge build`."""
+    subprocess.run(["forge", "build"], cwd=HERE, check=True)
 
 # solc's metadata: a2 64 "ipfs" 58 22 <34 bytes> 64 "solc" 43 <3 bytes> 00 33.
 METADATA = re.compile(r"a264697066735822[0-9a-f]{68}64736f6c6343[0-9a-f]{6}0033")
@@ -57,6 +66,8 @@ def differs(name):
 
 
 def main():
+    if "--build" in sys.argv:
+        build()
     missing = [str(built(n).relative_to(HERE)) for n in ARTIFACTS if not built(n).exists()]
     if missing:
         raise SystemExit(f"run forge build first: no {', '.join(missing)}")
