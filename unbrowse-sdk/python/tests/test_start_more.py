@@ -18,6 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_start import STUB, TOKEN, answers, free_port  # noqa: E402
 
+from unittest import mock  # noqa: E402
+
+import unbrowse.start as start_module  # noqa: E402
 from unbrowse import UnbrowseError  # noqa: E402
 from unbrowse.start import Started, bring  # noqa: E402
 
@@ -157,16 +160,31 @@ class Answering(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == "win32", "the stub is a script with a shebang")
     def test_a_node_that_exits_having_lost_the_port_to_one_that_answers_is_not_an_error_and_nothing_is_left_to_stop(self):
-        # The listener hangs up on the first three asks: the one before starting, then two while the started node, which
-        # exits at once, is still running and then gone. The fourth, made because it is gone, is answered.
-        url, heard = self.serve(drop_first=3)
+        # Asked three times, in the order bring() asks: nothing answers before it starts a node; nothing answers when the
+        # started node, which has exited by then, is first looked for; then the other node answers. Which ask hears what
+        # is scripted, and the started node is waited for until it has exited, so no clock decides the order.
+        url = "http://127.0.0.1:9"
+        asks = []
+
+        def answers_in_order(asked):
+            asks.append(asked)
+            return len(asks) == 3
+
+        real_launch = start_module._launch
+
+        def launched_and_gone(*args, **kwargs):
+            s = real_launch(*args, **kwargs)
+            s._proc.wait(timeout=10)
+            return s
+
         with tempfile.TemporaryDirectory() as d:
             program = Path(d) / "unbrowse-node"
             program.write_text("#!/bin/sh\nexit 1\n")
             program.chmod(0o755)
-            got = bring(base_url=url, token="named-token", program=program, ready_timeout=20)
+            with mock.patch.object(start_module, "_answers", answers_in_order), mock.patch.object(start_module, "_launch", launched_and_gone):
+                got = bring(base_url=url, token="named-token", program=program, ready_timeout=20)
         self.assertEqual(got, (url, "named-token", None))
-        self.assertEqual(len(heard), 4)
+        self.assertEqual(asks, [url, url, url])
 
 
 if __name__ == "__main__":
