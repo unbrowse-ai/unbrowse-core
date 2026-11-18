@@ -4088,6 +4088,23 @@ fn main() {
         eprint!("unbrowse-node: no command {word:?}\n{out}");
         std::process::exit(2);
     }
+    // One node to a home, held from before it reads its key: a second one started while the first is still coming up
+    // (the window starting one each time nothing answers, while the first waits on the owner at the keystore's dialog)
+    // stops here, rather than ask the owner everything again and fight the first for the port. One an update or a
+    // restart starts waits for the node it replaces to let go.
+    let wait = if update::handed_over() { std::time::Duration::from_secs(60) } else { std::time::Duration::ZERO };
+    let _running = match store::hold_node(wait) {
+        Ok(Ok(held)) => Some(held),
+        Ok(Err(pid)) => {
+            let who = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+            eprintln!("unbrowse-node: a node is already running or starting here{who}: that one serves, and this one stops");
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("unbrowse-node: couldn't take the node's lock on its home ({e}): starting without it");
+            None
+        }
+    };
     // A newer release unpacked here runs instead of this one.
     update::run_newest();
     // Settings a newer node wrote stop this one from starting: run on the defaults instead, it could turn back on
