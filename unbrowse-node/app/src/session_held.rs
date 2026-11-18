@@ -19,8 +19,9 @@
 //!
 //! A value is masked whole however it is written (`trace::written_forms`, the one list of it: as itself, percent- or
 //! form-encoded, as JSON or markup escapes it, as base64). A flag or a value shorter than [`SHORTEST`] carries nothing that signs anyone in
-//! and would turn up everywhere, so it is left alone; one shorter than [`ANYWHERE`] is matched only as a whole word, so
-//! a short cookie (`theme=dark`) doesn't take a word out of every page.
+//! and would turn up everywhere, so it is left alone, and so is a short value of plain words, a site's setting
+//! ([`a_setting`]: `theme=dark`, `LANGUAGE=en-us`); any other shorter than [`ANYWHERE`] is matched only as a whole word,
+//! so a short id doesn't take a piece out of a longer word.
 
 use std::sync::Mutex;
 
@@ -43,6 +44,16 @@ const NOTED_MOST: usize = 4096;
 /// Session values the walks' captures held, the newest last.
 static NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Whether a short value is a site's setting rather than a credential: under [`ANYWHERE`] characters, and plain words
+/// only, joined by `-` or `_` (`en-us`, `en_US`, `none`, `dark`), as `provenance::a_plain_word` reads a word: letters
+/// written as a word is, no digits, no case at random. A jar holds a site's settings beside its session (a language
+/// cookie, a consent state, a stored `none`), and masking those took the same words out of the site's own answers
+/// (`/hc/en-us/articles`, an event's status `none`), while a word that short signs no one in. A token or an id, short
+/// or not, has digits or random case and is still masked.
+fn a_setting(v: &str) -> bool {
+    v.chars().count() < ANYWHERE && v.split(['-', '_']).all(unbrowse_learn::provenance::a_plain_word)
+}
+
 /// The session values the node holds now, ready to mask an answer with.
 pub(crate) struct Held {
     anywhere: Option<AhoCorasick>,
@@ -55,7 +66,7 @@ impl Held {
     pub(crate) fn of(values: impl IntoIterator<Item = String>) -> Result<Held, String> {
         let (mut anywhere, mut whole): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
         for v in values {
-            if unbrowse_learn::slots::bound_by_key(&v) || v.chars().count() < SHORTEST {
+            if unbrowse_learn::slots::bound_by_key(&v) || v.chars().count() < SHORTEST || a_setting(&v) {
                 continue;
             }
             let long = v.chars().count() >= ANYWHERE;
@@ -257,20 +268,35 @@ pub(crate) fn note(values: impl IntoIterator<Item = String>) {
 mod tests {
     use super::*;
 
+    /// A jar holds a site's settings beside its session: a short value of plain words (a language, a state, a theme)
+    /// signs no one in, and masking it took the same words out of the site's own answers. A short token, with digits or
+    /// random case, is still masked; so is a word as long as a token could be.
+    #[test]
+    fn a_sites_setting_is_left_in_its_answers() {
+        let held = Held::of(["en-us", "none", "en_US", "dark", "plno0t", "qZxWvK", "Authenticated"].map(String::from)).unwrap();
+        assert_eq!(
+            held.text("/hc/en-us/articles, status none, locale en_US, theme dark"),
+            "/hc/en-us/articles, status none, locale en_US, theme dark"
+        );
+        assert_eq!(held.text("id plno0t, k qZxWvK"), "id {session}, k {session}", "a short token is still masked");
+        assert_eq!(held.text("state Authenticated"), "state {session}", "a word as long as a token is still masked");
+        assert!(a_setting("en-us") && a_setting("NONE") && !a_setting("v14iv") && !a_setting("en--") && !a_setting("aBcD"));
+    }
+
     /// A long value goes wherever it stands and however it is written; a short one only as a whole word; a flag and
     /// a value under four characters stay, since they sign no one in and stand in every page.
     #[test]
     fn a_session_value_is_said_as_the_session_however_it_is_written() {
-        let held = Held::of(["Zq9xSessionToken77".to_string(), "dark".to_string(), "true".to_string(), "en".to_string()]).unwrap();
+        let held = Held::of(["Zq9xSessionToken77".to_string(), "k9ZpQ".to_string(), "true".to_string(), "en".to_string()]).unwrap();
         assert_eq!(held.text("sid=Zq9xSessionToken77; x"), "sid={session}; x");
         assert_eq!(held.text("abcZq9xSessionToken77def"), "abc{session}def", "a long one inside a longer word too");
         assert_eq!(held.text("t=Zq9xSessionToken77%3D"), "t={session}%3D");
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode("Zq9xSessionToken77");
         assert_eq!(held.text(&format!("blob {b64} end")), "blob {session} end", "as base64");
-        assert_eq!(held.text("theme dark, darkness"), "theme {session}, darkness", "a short one only whole");
+        assert_eq!(held.text("sid k9ZpQ, k9ZpQx"), "sid {session}, k9ZpQx", "a short one only whole");
         assert_eq!(held.text("true en"), "true en", "a flag and a two-letter value stay");
-        let v = held.value(serde_json::json!({ "Zq9xSessionToken77": ["dark", 1, { "a": "x Zq9xSessionToken77" }] }));
+        let v = held.value(serde_json::json!({ "Zq9xSessionToken77": ["k9ZpQ", 1, { "a": "x Zq9xSessionToken77" }] }));
         assert_eq!(v, serde_json::json!({ "{session}": ["{session}", 1, { "a": "x {session}" }] }));
     }
 }

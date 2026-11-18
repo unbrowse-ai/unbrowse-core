@@ -31,6 +31,12 @@ on:
         description: Build and sign, publish nothing
         type: boolean
         default: false
+      # Moves npm's next tag up to a release already shipped, and does nothing else: no build, no key, no publish
+      # (unbrowse-core#629). The version must be npm's latest.
+      next_to:
+        description: Only move npm's next tag up to this shipped version (e.g. 13.0.0)
+        type: string
+        default: ""
 
 # One release at a time, each reading the tags the last one made.
 concurrency:
@@ -49,7 +55,7 @@ jobs:
     # A CI run that passed for a push to staging or a release branch (not one for a pull request from a branch of that
     # name, nor a push from a fork), a release tag pushed, or a run by hand; release-version.sh refuses any other ref.
     if: >-
-      github.event_name == 'workflow_dispatch' || github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' && inputs.next_to == '' || github.event_name == 'push' ||
       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -290,12 +296,21 @@ jobs:
       - name: Load Developer ID and package
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          CHANNEL: ${{ needs.version.outputs.channel }}
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
+          # A production release is never signed ad hoc: an ad hoc build is quarantined on every machine that downloads it,
+          # and its programs' code identity changes every build, which the Keychain rule for the node's key checks
+          # (unbrowse-core#630).
+          if [ -z "$MACOS_CERTIFICATE" ] && [ "$CHANNEL" = production ]; then
+            echo "::error::MACOS_CERTIFICATE isn't set in the release environment, and a production release isn't signed ad hoc. Add the Developer ID Application certificate (.p12, base64) as MACOS_CERTIFICATE and its password as MACOS_CERTIFICATE_PASSWORD, with APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD to notarize, then rerun"
+            exit 1
+          fi
+          [ -n "$MACOS_CERTIFICATE" ] || echo "::warning::MACOS_CERTIFICATE isn't set: this $CHANNEL build is signed ad hoc"
           if [ -n "$MACOS_CERTIFICATE" ]; then
             keychain=$RUNNER_TEMP/signing.keychain-db
             pass=$(openssl rand -hex 16)
@@ -859,3 +874,40 @@ jobs:
           set -- ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz"
           [ "$WITH_UPDATES" != true ] || set -- "$@" ./updates/*.tgz
           sh .github/scripts/npm-publish.sh "$VERSION" release.yml "$@"
+
+  # npm install unbrowse@next must never get a candidate the shipped release has passed: after a production release, or
+  # by hand (`next_to`), unbrowse's next tag and its platform packages' move up to the release when they are behind
+  # (unbrowse-core#629). npm authenticates dist-tags by trusted publishing, this workflow's own identity in the release
+  # environment: no token, and no secret in this job. Each package's trusted publisher needs "Allow npm dist-tag" on.
+  npm-next:
+    name: Move npm's next tag up to the release
+    needs: [version, npm]
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'workflow_dispatch' && inputs.next_to != '' ||
+      needs.npm.result == 'success' && needs.version.outputs.channel == 'production' && inputs.dry_run != true) }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/tools/npm
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.2
+      # npm 12.2.0 or later takes dist-tags by trusted publishing; the lockfile pins 12.2.2.
+      - name: Install lockfile-pinned npm without lifecycle scripts
+        run: npm ci --ignore-scripts --prefix .github/tools/npm
+      - name: Move next up to the release
+        env:
+          VERSION: ${{ inputs.next_to || needs.version.outputs.version }}
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin:$PATH"
+          latest=$(npm view unbrowse dist-tags.latest)
+          if [ "$VERSION" != "$latest" ]; then echo "::error::$VERSION isn't npm's latest ($latest): next only moves up to a shipped release"; exit 1; fi
+          sh .github/scripts/npm-next-follows.sh "$VERSION" unbrowse

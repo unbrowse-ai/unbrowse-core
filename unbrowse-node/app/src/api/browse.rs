@@ -8,6 +8,10 @@ use super::*;
 /// browser still holds the session the route will run with.
 /// The browser made ready for `need` as `how` allows (`browsers::ensure`), else the failure saying what it lacks.
 pub(super) async fn ready(node: &Arc<Node>, need: crate::browsers::Need, how: crate::browsers::Use) -> Result<(), Fail> {
+    // A public peer never opens a browser, for anyone (`gateway.calls-only`): what needs one needs the caller's own node.
+    if crate::remote::public_home() || crate::remote::arrived_public() {
+        return Err((StatusCode::FORBIDDEN, crate::remote::NEEDS_OWN_NODE.into()));
+    }
     let n = node.clone();
     tokio::task::spawn_blocking(move || crate::browsers::ensure(&n, need, how)).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(browser_missing)
 }
@@ -105,8 +109,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     let verb = args.first().cloned().unwrap_or_default();
     let closes = verb == "close";
     let leaves = matches!(verb.as_str(), "open" | "goto" | "navigate");
-    // A command that acts on the page can send something: the reply waits for what it set off and for the learn, so
-    // a route it made is named in this very reply and the agent can call it from the next step.
+    // A command that acts on the page can send something, and the node learns from it after the reply, never before:
+    // learning is secondary to the step. A route it made is named in the session's next reply (`browse::learned`).
     let acts = matches!(verb.as_str(), "click" | "dblclick" | "press" | "fill" | "type" | "select" | "check" | "uncheck" | "upload");
     let learning = store::load_settings().map_while_browsing;
     let eye = {
@@ -193,17 +197,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         if learning && closes && done.is_ok() {
             learn::note_setups(&on);
         }
-        if learning && acts && done.is_ok() {
-            // The browser logs a finished request only once it has settled (most of a second, and the next event
-            // after): a click that may send what was typed waits long enough to see it, a fill less.
-            let sends = !matches!(verb2.as_str(), "fill" | "type") && crate::browse::typed_on(&on);
-            let quiet = std::time::Duration::from_millis(if sends { 2000 } else { 1000 });
-            crate::browse::settle(&on, quiet, std::time::Duration::from_secs(6));
-            if let Some((r, sent)) = learn::learn_now(&on, &session, &who2, &eye2) {
-                crate::browse::credit_learned(&on, &session, &r.id, sent);
-            }
-        } else if before.is_some() && done.is_ok() {
-            // What a click set off lands once the page goes quiet: the learn above waited for it; without one, this does.
+        // No learn here: the step's reply never waits for one (`learn_after` below runs it once the reply is out).
+        // A click alone waits, and only for the page: what it set off lands once the site goes quiet, and the reply
+        // says whether the click did anything (`browse::came_to`).
+        if before.is_some() && done.is_ok() {
             crate::browse::settle(&on, std::time::Duration::from_millis(1000), std::time::Duration::from_secs(6));
         }
         // What the step came to, and the words naming the page it returned on when it waited past a door, read from
@@ -306,12 +303,23 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             if leaves {
                 crate::browse::set_goal(&on, &session, &goal);
             }
-            // What the command set off lands in the log once it settles. A command that acts on the page was learned
-            // from before its reply; this catches what landed later still. A page just opened set nothing off: it is
-            // learned when the agent leaves it, under the goal it was opened for, and reported then.
+            // What the command set off lands in the log once it settles, and is learned from here, after the reply. A
+            // page just opened set nothing off: it is learned when the agent leaves it, under the goal it was opened
+            // for, and reported then.
             if !leaves {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                if let Some((r, sent)) = learn::learn_auto(&on, &session, None, &who, &eye) {
+                // One learn waits per session and site: steps that come faster than a learn takes are read together
+                // by the one already waiting, and the last step is never the one skipped.
+                if !learn_after(&on, &session) {
+                    n.events.emit("activity", ());
+                    return;
+                }
+                // The browser logs a finished request only once it has settled (most of a second, and the next event
+                // after): a step that may send what was typed waits long enough to see it, a fill less.
+                let sends = acts && !matches!(verb.as_str(), "fill" | "type") && crate::browse::typed_on(&on);
+                let quiet = std::time::Duration::from_millis(if sends || !acts { 2000 } else { 1000 });
+                crate::browse::settle(&on, quiet, std::time::Duration::from_secs(6));
+                learn_starts(&on, &session);
+                if let Some((r, sent)) = learn::learn_now(&on, &session, &who, &eye) {
                     crate::browse::credit_learned(&on, &session, &r.id, sent);
                 }
                 // The browser is the truth for the session: what a step did to it (signed in, signed out, chose a
@@ -400,6 +408,28 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
 /// What an open of a page that carries a check for a person among its own content says: it is the page, and the check
 /// is met when it stands in the way, with unbrowse_challenge.
 pub(super) const CARRIES_A_CHECK: &str = "This page carries a check for a person (a widget among its own fields): it is the page asked for. Fill and click as usual; when the check stands in the way (a submit stays disabled, or the check opens), meet it with unbrowse_challenge (look, click, done) before ask_owner.";
+
+/// The sessions with a learn waiting to start, by site: `learn_after` adds one, `learn_starts` takes it out as the
+/// learn begins reading, so a step that comes while a learn runs queues the next and one that comes before it starts
+/// is read by it.
+static LEARN_WAITING: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether this step is the one to run the learn after its reply: false when one already waits for the same session
+/// on the same site, which will read this step's calls too.
+fn learn_after(site: &str, session: &str) -> bool {
+    let mut waiting = LEARN_WAITING.lock().unwrap_or_else(|p| p.into_inner());
+    let key = (site.to_string(), session.to_string());
+    if waiting.contains(&key) {
+        return false;
+    }
+    waiting.push(key);
+    true
+}
+
+/// The waiting learn begins: a step from here on queues another.
+fn learn_starts(site: &str, session: &str) {
+    LEARN_WAITING.lock().unwrap_or_else(|p| p.into_inner()).retain(|(s, w)| !(s == site && w == session));
+}
 
 /// What the reply to the first script in a tab says: the tab takes no vault fill from then on, and the order that keeps
 /// one possible (`browse::no_secret_after_a_script`).
