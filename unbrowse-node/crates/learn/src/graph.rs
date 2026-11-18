@@ -544,6 +544,11 @@ pub struct Door {
     pub ttl: Option<u64>,
     /// What earns a fresh one.
     pub earn: Earn,
+    /// Where the wall stood in the walk: the address whose answer was the door. The route never asks it over its own
+    /// wire (a door is passed by a page's code, not by a request), and it is kept as the step the node's engine runs
+    /// again when the pass must be earned again: the page at this address, let run, earns it as the walk's did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
 }
 
 fn refused() -> Vec<u16> {
@@ -561,7 +566,7 @@ impl Door {
             (refused || challenge) && Door::kind_of(e).is_some()
         })?;
         let kind = Door::kind_of(gated).or_else(|| trace.exchanges.iter().find_map(Door::kind_of))?;
-        Some(Door::classified(trace, kind))
+        Some(Door { at: Some(gated.url.to_string()), ..Door::classified(trace, kind) })
     }
 
     /// The wall one answer a call just got belongs to: the same classification, over the response alone. None when
@@ -591,7 +596,7 @@ impl Door {
             k if k.device_bound() => Earn::BrowserOrOwner,
             _ => Earn::Recompute,
         };
-        Door { kind, statuses: refused(), credential, ttl, earn }
+        Door { kind, statuses: refused(), credential, ttl, earn, at: None }
     }
 
     /// The door in a sentence, for a person or an agent reading why a call or a walk stopped: what the wall is, the
@@ -2088,6 +2093,40 @@ impl Graph {
 mod tests {
     use super::*;
 
+    /// The door is kept as a step of the route: the address the wall stood at in the walk, which need not be the
+    /// page the walk began on. It is what the node's engine runs again to earn the pass; the route's own wire never
+    /// asks it, so it is no step of the chain.
+    #[test]
+    fn a_door_is_a_step_the_route_can_run_again() {
+        let answer = |url: &str, status: u16, headers: Vec<(&str, &str)>| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers: headers.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            response_body: Some("<html></html>".into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let walk = Trace {
+            exchanges: vec![
+                answer("https://shop.example/", 200, vec![]),
+                answer("https://shop.example/gate?to=%2Fsearch", 403, vec![("set-cookie", "_abck=abc; Path=/; Max-Age=3600")]),
+                answer("https://shop.example/search?q=lamp", 200, vec![]),
+            ],
+            inputs: vec![],
+        };
+        let door = Door::met(&walk, "shop.example").expect("a wall");
+        assert_eq!(door.at.as_deref(), Some("https://shop.example/gate?to=%2Fsearch"), "the address the wall stood at, not the walk's first page");
+        // It survives being written and read back, and a door kept before this was recorded reads with none.
+        let kept: Door = serde_json::from_value(serde_json::to_value(&door).unwrap()).unwrap();
+        assert_eq!(kept.at, door.at);
+        let old: Door = serde_json::from_value(serde_json::json!({"kind": "akamai", "earn": "browser_or_owner"})).unwrap();
+        assert_eq!(old.at, None);
+    }
+
     /// A wall is read from what it answered with, never from its host: the vendor's cookie, header or page names the
     /// class; the credential it issued is kept with the life its line gave; and a device-bound one is a browser's to
     /// earn, since the site's own answers never re-issue a working one.
@@ -2122,6 +2161,8 @@ mod tests {
         };
         let door = Door::met(&cloudflare, "shop.example").expect("a wall");
         assert_eq!(door.kind, DoorKind::Cloudflare);
+
+        assert_eq!(door.at.as_deref(), Some("https://shop.example/search?q=lamp"), "where the wall stood");
 
         // A refusal with no vendor's mark is the site's own rule: no door is claimed, and the values are what the
         // replay has to diagnose.

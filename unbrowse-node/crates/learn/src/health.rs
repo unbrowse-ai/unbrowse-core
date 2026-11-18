@@ -225,7 +225,7 @@ mod tests {
     }
 
     fn door(step: usize) -> ReplayError {
-        let door = crate::graph::Door { kind: crate::graph::DoorKind::Unknown, statuses: vec![403], credential: Some("pass".into()), ttl: None, earn: crate::graph::Earn::Recompute };
+        let door = crate::graph::Door { kind: crate::graph::DoorKind::Unknown, statuses: vec![403], credential: Some("pass".into()), ttl: None, earn: crate::graph::Earn::Recompute, at: None };
         ReplayError::Door { step, url: "https://shop.example.com/api/cart".into(), status: 403, door, wall: None }
     }
 
