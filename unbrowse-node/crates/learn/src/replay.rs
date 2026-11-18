@@ -1405,9 +1405,9 @@ fn cookie_parts(recipe: &crate::signing::Recipe) -> Vec<String> {
         .collect()
 }
 
-/// `req` again, signed over the cookies `answer` set that its signatures are over and it was sent without: the request
-/// a page's code sends once its gateway hands it the token. None when the step signs over no cookie it lacked, or the
-/// answer set none of them.
+/// `req` again, carrying every cookie `answer` set and signed over the ones its signatures are over and it was sent
+/// without: the request a page's code sends once its gateway hands it the token. None when the step signs over no
+/// cookie it lacked, or the answer set none of them.
 fn resigned(step: &Step, req: &Request, answer: &Exchange, now: u64) -> Option<Request> {
     let sent = sent_cookies(req);
     let lacked: Vec<String> = step
@@ -1431,9 +1431,11 @@ fn resigned(step: &Step, req: &Request, answer: &Exchange, now: u64) -> Option<R
             let (name, rest) = line.split_once('=')?;
             Some((name.trim().to_string(), rest.split(';').next().unwrap_or_default().trim().to_string()))
         })
-        .filter(|(name, value)| !value.is_empty() && lacked.contains(name))
+        .filter(|(_, value)| !value.is_empty())
         .collect();
-    if set.is_empty() {
+    // Only an answer that handed over what the signature is over; and then everything it set goes back with the call,
+    // as a page's next request carries it (a gateway hands its token over in a pair: the token and its check).
+    if !set.iter().any(|(name, _)| lacked.contains(name)) {
         return None;
     }
     // The cookie header with what the answer handed over in place of, or beside, what was sent.
@@ -1813,8 +1815,10 @@ mod tests {
                 let token = sent_cookies(req).into_iter().find(|(k, _)| k == "_tk").map(|(_, v)| v.split('_').next().unwrap_or_default().to_string()).unwrap_or_default();
                 let want: String = Md5::digest(format!("{token}&{}&{}&{}", q["t"], q["appKey"], q["data"]).as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
                 let (headers, body) = if token.is_empty() {
-                    let issued = if self.hands_over { vec![("set-cookie".to_string(), "_tk=9e107d9d372bb6826bd81d3542a419d6_1794402700000; Path=/".to_string())] } else { vec![] };
+                    let issued = if self.hands_over { vec![("set-cookie".to_string(), "_tk=9e107d9d372bb6826bd81d3542a419d6_1794402700000; Path=/".to_string()), ("set-cookie".to_string(), "_tk_enc=c0ffee; Path=/".to_string())] } else { vec![] };
                     (issued, r#"{"ret":["FAIL_SYS_TOKEN_EMPTY"],"data":{}}"#)
+                } else if !sent_cookies(req).iter().any(|(k, v)| k == "_tk_enc" && v == "c0ffee") {
+                    (vec![], r#"{"ret":["FAIL_SYS_TOKEN_ILLEGAL"],"data":{}}"#)
                 } else if q["sign"] == want {
                     (vec![], r#"{"ret":["SUCCESS"],"data":{"items":[{"title":"green lamp"}]}}"#)
                 } else {
