@@ -763,6 +763,26 @@ pub fn profile_dir(exe: &str) -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
+/// The keychain item a Chromium-family browser on macOS seals its cookies under: its "Safe Storage" password
+/// (service, account), named the way `profile_dir` names its folder. None for a program it doesn't know.
+pub fn safe_storage(exe: &str) -> Option<(&'static str, &'static str)> {
+    let lower = exe.to_ascii_lowercase();
+    let has = |name: &str| lower.contains(name);
+    Some(if has("brave") {
+        ("Brave Safe Storage", "Brave")
+    } else if has("edge") || has("msedge") {
+        ("Microsoft Edge Safe Storage", "Microsoft Edge")
+    } else if has("vivaldi") {
+        ("Vivaldi Safe Storage", "Vivaldi")
+    } else if has("chromium") {
+        ("Chromium Safe Storage", "Chromium")
+    } else if has("chrome") || has("google") {
+        ("Chrome Safe Storage", "Chrome")
+    } else {
+        return None;
+    })
+}
+
 /// Where a browser family's folder sits: the Mac's Application Support, Windows' LocalAppData, else the XDG config
 /// home.
 fn base_dir() -> Option<PathBuf> {

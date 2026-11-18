@@ -97,7 +97,8 @@ fn progress_stream(node: Arc<Node>, headers: HeaderMap, msg: Value, token: Value
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let key = ask_key(&headers, &id);
     let (tx, rx) = tokio::sync::mpsc::channel::<Event>(8);
-    let call = tokio::spawn(async move { mcp_answer(node, &headers, msg).await.1 .0 });
+    // The answer is worked out on a task of its own, which keeps how the message arrived (`remote::arrived_via`).
+    let call = tokio::spawn(crate::remote::keep_arrival(async move { mcp_answer(node, &headers, msg).await.1 .0 }));
     let aborts = call.abort_handle();
     let teller = tokio::spawn(async move {
         let mut call = call;
@@ -218,6 +219,12 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
     };
 
     match method {
+        "initialize" if crate::remote::arrived_public() => ok(json!({
+            "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "unbrowse-public-peer", "version": node.info.version },
+            "instructions": "Unbrowse turns websites into calls. This is a public Unbrowse peer: it calls routes only, with no browser and no sign-in. Say what you want with unbrowse_do, with the url of a page that does it: the peer calls a route that does it, from the network or one it keeps, straight to the site's own API. For many pages, make one unbrowse_do call with all of them in pages. A page that needs a browser or a sign-in needs the user's own node: tell them to install Unbrowse (unbrowse.ai) and run `unbrowse-node remote on`."
+        })),
         "initialize" => ok(json!({
             "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
             "capabilities": { "tools": {} },
@@ -225,6 +232,8 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
             "instructions": "Unbrowse turns websites into calls. Say what you want with unbrowse_do, with the url of a page that does it: the node calls the route that does it, or learns one from the page and calls that. Calls go straight to the site's own API, no browser. For many pages (one per item, coin or user, on one site or several), make one unbrowse_do call with all of them in pages: the node runs them side by side, and a route learned on a site's first page answers the rest. Only when unbrowse_do says the page needs hands (how: browse), drive it with unbrowse_browse, never another browser: the node learns from every step."
         })),
         "ping" => ok(json!({})),
+        // A public peer lists only the tools that find and call a route (`gateway.calls-only`).
+        "tools/list" if crate::remote::arrived_public() => ok(json!({ "tools": tools().as_array().map(|t| t.iter().filter(|t| t["name"].as_str().is_some_and(|n| crate::remote::PUBLIC_TOOLS.contains(&n))).cloned().collect::<Vec<_>>()).unwrap_or_default() })),
         "tools/list" => ok(json!({ "tools": tools() })),
         "tools/call" => {
             let a = match agent(&node, headers) {
@@ -232,6 +241,9 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
                 Err((_, m)) => return err(-32001, m),
             };
             let name = msg.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or_default();
+            if crate::remote::arrived_public() && !crate::remote::PUBLIC_TOOLS.contains(&name) {
+                return ok(text(json!({ "outcome": "not_allowed", "why": crate::remote::NEEDS_OWN_NODE }), true));
+            }
             let args = in_mcp_session(headers, msg.pointer("/params/arguments").cloned().unwrap_or(json!({})));
             let Some(p) = PRIMITIVES.iter().find(|p| p.tool == name) else { return err(-32602, format!("no tool {name}")) };
             if let Some(k) = missing_arg(p, &args) {

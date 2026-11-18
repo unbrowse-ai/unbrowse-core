@@ -45,6 +45,7 @@ mod primitives;
 mod prune;
 mod rank;
 mod recipe;
+mod remote;
 mod report;
 mod reserve;
 mod routelink;
@@ -63,6 +64,8 @@ mod telemetry;
 mod terms;
 #[cfg(test)]
 mod testchain;
+#[cfg(test)]
+mod test_alloc;
 mod update;
 mod vault;
 mod watchtower;
@@ -1833,7 +1836,8 @@ enum Handout {
 /// user's to read already: nothing is asked then, as for every command that uses it (`shell_owner_yes`).
 fn hand_out_token(keys: &dyn unbrowse_core::KeyStore, key_in_file: bool, index: Option<u32>) -> Result<String, Handout> {
     let now = store::now();
-    let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now).collect();
+    // A remote key is handed out by `remote`, never here: it opens the node only through its gateway.
+    let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now && a.gateway.is_none()).collect();
     let Some(agent) = (match index {
         Some(i) => live.iter().find(|a| a.index == i),
         None => live.iter().find(|a| a.auto).or_else(|| live.first()),
@@ -3949,8 +3953,8 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 27] = [
-    "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "coin", "max-fetch", "chain", "bounty",
+const NODE_COMMAND_WORDS: [&str; 28] = [
+    "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty",
     "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
@@ -4021,6 +4025,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("network") {
         std::process::exit(network_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("remote") {
+        std::process::exit(remote::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("coin") {
         std::process::exit(coin_cli(&args[2..]));
@@ -4098,6 +4105,7 @@ fn main() {
         Ok(Err(pid)) => {
             let who = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
             eprintln!("unbrowse-node: a node is already running or starting here{who}: that one serves, and this one stops");
+            update::reached(&format!("it stopped: a node was already running or starting here{who}"));
             std::process::exit(0);
         }
         Err(e) => {
@@ -4107,6 +4115,8 @@ fn main() {
     };
     // A newer release unpacked here runs instead of this one.
     update::run_newest();
+    // A release on trial notes each step of its start, so a start that doesn't last can be said to have stopped there.
+    update::reached("it started");
     // Settings a newer node wrote stop this one from starting: run on the defaults instead, it could turn back on
     // what the owner turned off there.
     if let Err(e) = store::settings_readable() {
@@ -4179,6 +4189,9 @@ fn main() {
             keep_opening(
                 || open_identity(n.keys.as_ref()),
                 |read| {
+                    if read.is_ok() {
+                        update::reached("it opened its key");
+                    }
                     *n.identity.writing() = Some(read);
                     n.events.emit("identity", ());
                 },
@@ -4248,6 +4261,10 @@ fn main() {
                 tokio::time::sleep(prune::EVERY).await;
             }
         });
+        // This node's own remote MCP address, while the owner has it on (`unbrowse-node remote on`). It needs no chain
+        // and no peer network: it starts with the node, not after the chain.
+        let remote = node.clone();
+        tokio::spawn(sync::keep_running("remote", move || remote::keep_attached(remote.clone())));
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
         // batched, always inside the payer's window). Each step that can fail at boot is tried again until it
         // works, so a node that booted while its chain didn't answer comes all the way up once it does.
@@ -4278,6 +4295,7 @@ fn main() {
             served = api::serve(node.clone(), port, owner_token) => {
                 if let Err(e) = served {
                     eprintln!("agent API: {e}");
+                    update::reached(&format!("it stopped: agent API: {e}"));
                     peers::leave(&node).await;
                     close_own_browsers();
                     std::process::exit(1);

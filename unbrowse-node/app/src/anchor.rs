@@ -100,25 +100,49 @@ pub trait Headers {
     fn by_hash(&self, hash: B256) -> impl Future<Output = Result<Option<alloy::consensus::Header>, String>> + Send;
 }
 
+/// Why a link down the chain wasn't made. An RPC that refused, rate-limited, timed out or hadn't a block yet said
+/// nothing (`Unanswered`): the chain is just not followed this time, and the node reads again on its next pass. An
+/// RPC whose answers contradict themselves or the checkpoints the node already took (`Contradicts`) can't be trusted,
+/// and that alone stops every write (`advance`, `rpc::halt`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Broken {
+    Unanswered(String),
+    Contradicts(String),
+}
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Broken::Unanswered(e) | Broken::Contradicts(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<Broken> for String {
+    fn from(b: Broken) -> String {
+        b.to_string()
+    }
+}
+
 /// Walks from the block `hash`, at height `number`, down to height `to`, by parent hashes: every header on the way is
 /// fetched by the hash the walk derived, rehashed here, and must be at the height the walk expects. The hash at `to`, as
-/// the walk derives it. An error for a header that doesn't rehash to the hash it was asked by, a height out of place, or
-/// a walk longer than `MAX_LINK`.
-pub async fn walk_down<H: Headers>(src: &H, hash: B256, number: u64, to: u64) -> Result<B256, String> {
+/// the walk derives it. A header that doesn't rehash to the hash it was asked by, or a height out of place, contradicts
+/// the walk; a header not served, or a walk longer than `MAX_LINK`, is only not linked.
+pub async fn walk_down<H: Headers>(src: &H, hash: B256, number: u64, to: u64) -> Result<B256, Broken> {
     if to > number {
-        return Err(format!("block {to} is above {number}"));
+        return Err(Broken::Unanswered(format!("block {to} is above {number}")));
     }
     if number - to > MAX_LINK {
-        return Err(format!("{} blocks to link, more than {MAX_LINK}", number - to));
+        return Err(Broken::Unanswered(format!("{} blocks to link, more than {MAX_LINK}", number - to)));
     }
     let (mut at, mut height) = (hash, number);
     while height > to {
-        let h = src.by_hash(at).await?.ok_or_else(|| format!("the RPC has no block {at:#x}"))?;
+        let h = src.by_hash(at).await.map_err(Broken::Unanswered)?.ok_or_else(|| Broken::Unanswered(format!("the RPC has no block {at:#x} yet")))?;
         if h.hash_slow() != at {
-            return Err(format!("the header the RPC gave for {at:#x} hashes otherwise"));
+            return Err(Broken::Contradicts(format!("the header the RPC gave for {at:#x} hashes otherwise")));
         }
         if h.number != height {
-            return Err(format!("the header for {at:#x} says it is block {}, not {height}", h.number));
+            return Err(Broken::Contradicts(format!("the header for {at:#x} says it is block {}, not {height}", h.number)));
         }
         at = h.parent_hash;
         height -= 1;
@@ -129,7 +153,7 @@ pub async fn walk_down<H: Headers>(src: &H, hash: B256, number: u64, to: u64) ->
 /// Takes the finalized head (`number`, `hash`) as the next checkpoint when the links from it reach the last one; one
 /// too far to link starts a new run. `witness` is who stands behind it now: none (a second RPC named but behind or not
 /// answering) and it is never taken. Whether the head was taken.
-pub async fn extend<H: Headers>(chain: &mut Anchored, number: u64, hash: B256, witness: Option<Witness>, src: &H) -> Result<bool, String> {
+pub async fn extend<H: Headers>(chain: &mut Anchored, number: u64, hash: B256, witness: Option<Witness>, src: &H) -> Result<bool, Broken> {
     let Some(witness) = witness else { return Ok(false) };
     match chain.head() {
         None => chain.runs.push(vec![(number, hash)]),
@@ -141,7 +165,7 @@ pub async fn extend<H: Headers>(chain: &mut Anchored, number: u64, hash: B256, w
         Some((m, hm)) => {
             let derived = walk_down(src, hash, number, m).await?;
             if derived != hm {
-                return Err(format!("the finalized block {number} ({hash:#x}) doesn't descend from block {m} ({hm:#x}), which the node had taken as final"));
+                return Err(Broken::Contradicts(format!("the finalized block {number} ({hash:#x}) doesn't descend from block {m} ({hm:#x}), which the node had taken as final")));
             }
             chain.runs.last_mut().expect("a head has a run").push((number, hash));
         }
@@ -155,13 +179,13 @@ pub async fn extend<H: Headers>(chain: &mut Anchored, number: u64, hash: B256, w
 /// checkpoint at or above it, in the same run, arrives at `hash` at that height. False for a block below every run,
 /// above every checkpoint, or in a gap between runs.
 #[cfg(test)]
-pub async fn anchored<H: Headers>(chain: &Anchored, number: u64, hash: B256, src: &H) -> Result<bool, String> {
+pub async fn anchored<H: Headers>(chain: &Anchored, number: u64, hash: B256, src: &H) -> Result<bool, Broken> {
     Ok(anchored_at(chain, number, hash, src).await?.is_some())
 }
 
 /// `anchored`, and whether the checkpoint it walked down from was one a witness other than the one RPC stood behind
 /// (`Witness::agrees`): `None` when the block isn't on the followed chain.
-pub async fn anchored_at<H: Headers>(chain: &Anchored, number: u64, hash: B256, src: &H) -> Result<Option<bool>, String> {
+pub async fn anchored_at<H: Headers>(chain: &Anchored, number: u64, hash: B256, src: &H) -> Result<Option<bool>, Broken> {
     for run in &chain.runs {
         let Some(&(start, _)) = run.first() else { continue };
         if number < start {
@@ -208,8 +232,9 @@ static ADVANCING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Takes the chain's finalized head as a checkpoint, if it links (`extend`), and says whether the node follows the chain
 /// now (`Followed::current`): only when the head was taken, or is the last checkpoint already, on this call. With a
 /// second RPC named, only once it has the same block there now: one behind, or not answering, leaves the chain
-/// unfollowed, and the node waits. A primary with no finalized head leaves it unfollowed too. A head that doesn't
-/// descend from the last checkpoint, or whose header doesn't rehash, stops every write (`rpc::halt`).
+/// unfollowed, and the node waits. A primary with no finalized head, or one that doesn't answer a header the link
+/// needs (a refusal, a rate limit), leaves it unfollowed too. A head that doesn't descend from the last checkpoint, or
+/// whose header doesn't rehash, stops every write (`rpc::halt`).
 pub async fn advance(chain_id: u64) -> Result<Followed, String> {
     let _one = ADVANCING.lock().await;
     let url = crate::chain::url();
@@ -260,7 +285,13 @@ pub async fn advance(chain_id: u64) -> Result<Followed, String> {
             }
             _ => false,
         },
-        Err(e) => {
+        // An RPC that didn't answer said nothing: the chain isn't followed this time, so nothing that needs it is
+        // signed, and the next pass reads again. Only answers that contradict stop every write.
+        Err(Broken::Unanswered(e)) => {
+            eprintln!("chain: not followed this pass, read again next: {e}");
+            false
+        }
+        Err(Broken::Contradicts(e)) => {
             crate::rpc::halt(&e);
             return Err(e);
         }
@@ -314,10 +345,39 @@ mod tests {
         assert!(!anchored(&a, 5, real[5].hash_slow(), &src).await.unwrap(), "a block before the node looked");
         assert!(!anchored(&a, 35, real[35].hash_slow(), &src).await.unwrap(), "a block past the last checkpoint");
         assert!(!extend(&mut a, 39, real[39].hash_slow(), None, &src).await.unwrap(), "a head the second RPC doesn't agree on");
-        assert!(extend(&mut a, 39, forged[39].hash_slow(), Some(Witness::Second), &src).await.is_err(), "a head that doesn't descend from the last checkpoint");
+        assert!(
+            matches!(extend(&mut a, 39, forged[39].hash_slow(), Some(Witness::Second), &src).await, Err(Broken::Contradicts(_))),
+            "a head that doesn't descend from the last checkpoint contradicts it"
+        );
         assert_eq!(a.head(), Some((30, real[30].hash_slow())), "and nothing of it was taken");
         // What a proof walks from says who stood behind it: block 20 walks from checkpoint 30, taken on one RPC's word.
         assert_eq!(anchored_at(&a, 20, real[20].hash_slow(), &src).await.unwrap(), Some(false), "anchored on one RPC's word");
         assert_eq!(anchored_at(&a, 10, real[10].hash_slow(), &src).await.unwrap(), Some(true), "anchored where a second RPC agreed");
+    }
+
+    /// An RPC that refuses one header of the walk (a public endpoint's rate limit), or hasn't it yet, has said nothing:
+    /// the head isn't taken and the walk is only not linked, never a contradiction that stops every write. The same
+    /// head links once the RPC answers again.
+    #[tokio::test]
+    async fn an_rpc_that_refuses_a_header_contradicts_nothing() {
+        struct Refusing(Mem, B256);
+        impl Headers for Refusing {
+            async fn by_hash(&self, hash: B256) -> Result<Option<alloy::consensus::Header>, String> {
+                if hash == self.1 {
+                    return Err(r#"{"code":-32005,"message":"rate limit exceeded"}"#.into());
+                }
+                self.0.by_hash(hash).await
+            }
+        }
+        let real = chain(40, 1);
+        let all = || Mem(real.iter().map(|h| (h.hash_slow(), h.clone())).collect());
+        let mut a = Anchored { chain_id: 1, ..Default::default() };
+        assert!(extend(&mut a, 10, real[10].hash_slow(), Some(Witness::One), &all()).await.unwrap());
+        let refusing = Refusing(all(), real[20].hash_slow());
+        assert!(matches!(extend(&mut a, 30, real[30].hash_slow(), Some(Witness::One), &refusing).await, Err(Broken::Unanswered(_))), "a refused header");
+        let missing = Mem(real.iter().filter(|h| h.number != 25).map(|h| (h.hash_slow(), h.clone())).collect());
+        assert!(matches!(extend(&mut a, 30, real[30].hash_slow(), Some(Witness::One), &missing).await, Err(Broken::Unanswered(_))), "a header not served yet");
+        assert_eq!(a.head(), Some((10, real[10].hash_slow())), "neither took the head");
+        assert!(extend(&mut a, 30, real[30].hash_slow(), Some(Witness::One), &all()).await.unwrap(), "the RPC answering again links it");
     }
 }

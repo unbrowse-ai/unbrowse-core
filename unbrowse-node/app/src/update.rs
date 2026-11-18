@@ -824,11 +824,14 @@ const PROVEN_AFTER: Duration = Duration::from_secs(120);
 /// How long a release gets to answer `--help` before the node goes through with leaving the network for it.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(30);
 
-/// A release being tried, and how many times it was started without yet staying up.
+/// A release being tried, how many times it was started without yet staying up, and what its latest start noted of
+/// how far it got (`reached`), so a release given up on can be said to have stopped there.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Trial {
     version: String,
     starts: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reached: Vec<String>,
 }
 
 /// What a start does with release `v`, given what stayed up here and what is on trial.
@@ -882,6 +885,7 @@ fn about_to_start(dir: &Path, v: &str) -> bool {
             let trial = serde_json::to_string(&Trial {
                 version: v.to_string(),
                 starts,
+                reached: Vec::new(),
             })
             .unwrap_or_default();
             if let Err(e) = put_whole(&dir.join(TRIAL), &trial) {
@@ -893,6 +897,34 @@ fn about_to_start(dir: &Path, v: &str) -> bool {
             give_up(dir, v);
             false
         }
+    }
+}
+
+/// Notes how far this start got, when this program is the release on trial: the start that gives up on it says so, since
+/// a release that stops (or is stopped) before it has proved itself can't say why itself.
+pub fn reached(step: &str) {
+    note_reached(&versions(), RUNNING, step);
+}
+
+fn note_reached(dir: &Path, running: &str, step: &str) {
+    let Some(mut trial) = word_in(dir, TRIAL).and_then(|t| serde_json::from_str::<Trial>(&t).ok()) else { return };
+    if trial.version != running {
+        return;
+    }
+    trial.reached.push(step.to_string());
+    if let Err(e) = put_whole(&dir.join(TRIAL), &serde_json::to_string(&trial).unwrap_or_default()) {
+        eprintln!("update: couldn't note how far {running} got: {e}");
+    }
+}
+
+/// What release `v`'s latest start noted of how far it got, to say beside giving up on it. Read before `about_to_start`,
+/// which clears the trial when it gives up.
+fn how_far(dir: &Path, v: &str) -> String {
+    match word_in(dir, TRIAL).and_then(|t| serde_json::from_str::<Trial>(&t).ok()) {
+        Some(t) if t.version == v && !t.reached.is_empty() => format!("its latest start noted: {}", t.reached.join("; ")),
+        _ => "its latest start noted nothing: it stopped before it began, or was stopped from outside (the system \
+              refusing its signature, a kill)"
+            .into(),
     }
 }
 
@@ -956,8 +988,9 @@ pub fn run_newest() {
             return;
         }
     }
+    let why = how_far(&dir, &v);
     if !about_to_start(&dir, &v) {
-        eprintln!("update: {v} didn't stay up in {STARTS_ALLOWED} starts, so this node stays on {RUNNING}");
+        eprintln!("update: {v} didn't stay up in {STARTS_ALLOWED} starts, so this node stays on {RUNNING} ({why})");
         return;
     }
     eprintln!("update: running {v}, the newest here");
@@ -1078,9 +1111,10 @@ fn restart_when_idle(node: &crate::Node, rt: &tokio::runtime::Handle, exe: PathB
             ));
             return;
         }
+        let why = how_far(&dir, &into);
         if !about_to_start(&dir, &into) {
             say_stayed(format!(
-                "{into} didn't stay up in {STARTS_ALLOWED} starts, so this node stays on {RUNNING}"
+                "{into} didn't stay up in {STARTS_ALLOWED} starts, so this node stays on {RUNNING} ({why})"
             ));
             return;
         }
@@ -1769,6 +1803,26 @@ mod tests {
         );
     }
 
+    /// A release that stops before it proves itself can't say why, so each start notes how far it got, and the start that
+    /// gives up on it says so. Its count starts afresh each start; what any other program notes is no part of it.
+    #[test]
+    fn giving_up_says_how_far_the_latest_start_got() {
+        let dir = tried("how-far", "2.0.0");
+        assert!(how_far(&dir, "2.0.0").contains("noted nothing"));
+        assert!(about_to_start(&dir, "2.0.0"));
+        note_reached(&dir, "2.0.0", "it started");
+        note_reached(&dir, "1.9.0", "not the release on trial");
+        note_reached(&dir, "2.0.0", "it stopped: a node was already running here (pid 7)");
+        assert!(about_to_start(&dir, "2.0.0"));
+        assert!(how_far(&dir, "2.0.0").contains("noted nothing"), "a new start's notes start empty");
+        note_reached(&dir, "2.0.0", "it started");
+        note_reached(&dir, "2.0.0", "it stopped: port 7788: address in use");
+        let why = how_far(&dir, "2.0.0");
+        assert_eq!(why, "its latest start noted: it started; it stopped: port 7788: address in use");
+        assert!(how_far(&dir, "2.0.1").contains("noted nothing"), "another release's notes aren't this one's");
+        assert!(!about_to_start(&dir, "2.0.0"));
+    }
+
     /// Staying up ends the trial: a proved release is started as often as a machine restarts, and counts nothing.
     #[test]
     fn a_release_that_stayed_up_is_never_counted_again() {
@@ -1795,7 +1849,8 @@ mod tests {
                 Some("2.0.0"),
                 &Trial {
                     version: "2.0.0".into(),
-                    starts: 9
+                    starts: 9,
+                    reached: Vec::new(),
                 }
             ),
             Turn::Try(1)
