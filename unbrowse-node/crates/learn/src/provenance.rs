@@ -103,6 +103,11 @@ pub fn session_values(trace: &Trace) -> Vec<String> {
     out
 }
 
+/// A text as read, not as escaped: a page's address the way a beacon sends it back, read back to plain text.
+fn percent_decode(s: &str) -> String {
+    percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()
+}
+
 /// How many traces' session readings are kept: a learn reads a few walks.
 const SESSION_READINGS_KEPT: usize = 16;
 
@@ -176,6 +181,14 @@ fn session_values_read(trace: &Trace) -> Vec<String> {
     // Every value a request sent (and each word of it), with the requests that sent it.
     let traceable = |v: &str| v.len() >= MIN_TRACEABLE && !a_plain_word(v);
     let mut sent: Vec<(usize, String, String)> = Vec::new();
+    // A request that sends the walked page's own address is reporting the page (an analytics hit, a tag saying where it
+    // fired), not using what the site handed this visitor: what it sends back is what the page says to anyone (its
+    // address, its title, the search it shows), and none of it is the session. Read as the session, those values were
+    // masked out of every answer an agent got, links and titles and the search word with them. Its cookies still are.
+    let page = trace.exchanges.iter().find(|e| e.is_main_document()).and_then(|e| Some(format!("{}{}", e.url.host_str()?, percent_decode(e.url.path())).to_lowercase()));
+    let reports_the_page = |ex: &crate::trace::Exchange| {
+        page.as_deref().is_some_and(|p| !ex.is_main_document() && (crate::trace::carries_text(ex.url.query().unwrap_or_default(), p) || ex.request_body.as_deref().is_some_and(|b| crate::trace::carries_text(b, p))))
+    };
     for (i, ex) in trace.exchanges.iter().enumerate() {
         for (_, v) in ex.cookies() {
             put(&v);
@@ -189,8 +202,14 @@ fn session_values_read(trace: &Trace) -> Vec<String> {
                 }
             }
         }
+        if reports_the_page(ex) {
+            continue;
+        }
         for slot in crate::slots::slots(ex) {
-            if matches!(slot.loc, crate::slots::Loc::Cookie(_)) || trace.inputs.iter().any(|t| t.value == slot.value) {
+            // A header the page's code can't set (`referer`, `origin`, a `sec-` header) is the browser's own word, saying
+            // where the request came from: the page's address, which the site shows anyone, never what it handed over.
+            let the_browsers = matches!(&slot.loc, crate::slots::Loc::Header(h) if crate::sandbox::forbidden_header(h));
+            if matches!(slot.loc, crate::slots::Loc::Cookie(_)) || the_browsers || trace.inputs.iter().any(|t| t.value == slot.value) {
                 continue;
             }
             if !ex.is_asset() {
@@ -1018,6 +1037,26 @@ mod tests {
         assert!(holders(&trace, "idValue12345").is_some(), "the inner memo's end kept the outer's");
         drop(outer);
         assert!(holders(&trace, "idValue12345").is_none(), "the outer memo's end forgets");
+    }
+
+    /// A request that sends the walked page's own address reports the page: what it sends back (the page's address, its
+    /// title, the search it shows) is what the page says to anyone, never the session, while a token an answer handed
+    /// over and an API call sent back still is.
+    #[test]
+    fn what_a_request_reporting_the_page_sends_back_is_not_the_session() {
+        let title = "Find tickets for lamps at Shop.example";
+        let mut page = exchange("GET", "https://www.shop.example/search?q=lamps", &[], None, &format!(r#"<html><head><title>{title}</title><link rel="canonical" href="https://www.shop.example/search?q=lamps"><meta property="og:site" content="https://www.shop.example"></head><body data-token="hnd0ver77Kq2">x</body></html>"#));
+        page.response_mime = "text/html".into();
+        page.resource_type = Some("Document".into());
+        let beacon = exchange("GET", &format!("https://metrics.example/hit?dl={}&dt={}", "https%3A%2F%2Fwww.shop.example%2Fsearch%3Fq%3Dlamps", title.replace(' ', "%20")), &[], None, "{}");
+        let api = exchange("GET", "https://www.shop.example/api/cart", &[("x-token", "hnd0ver77Kq2"), ("Referer", "https://www.shop.example/search?q=lamps"), ("Origin", "https://www.shop.example")], None, "{}");
+        let trace = Trace { exchanges: vec![page, beacon, api], inputs: vec![crate::trace::Input::new("q", "lamps")] };
+        assert!(trace.exchanges[0].is_main_document(), "the walked page");
+        let held = session_values(&trace);
+        assert!(held.iter().any(|h| h == "hnd0ver77Kq2"), "a handed-over token an API call sent back: {held:?}");
+        for said in ["https://www.shop.example/search?q=lamps", "https://www.shop.example", title] {
+            assert!(!held.iter().any(|h| h == said), "{said} is the page's, not the session's: {held:?}");
+        }
     }
 
     use crate::trace::Exchange;
