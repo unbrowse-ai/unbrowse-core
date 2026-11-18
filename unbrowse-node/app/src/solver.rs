@@ -241,6 +241,17 @@ mod tests {
         std::env::set_var("UNBROWSE_CAPTCHA_SOLVER", format!("{bad}|key"));
         assert!(clearance_token("s", "https://shop.example/punish", None).is_none());
 
+        // (d) a task still processing on the first poll, ready on the second — exercises the wait-and-retry path
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = polls.clone();
+        let slow = mock_solver(move |which| match which {
+            "createTask" => r#"{"errorId":0,"taskId":9}"#.to_string(),
+            _ if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => r#"{"errorId":0,"status":"processing"}"#.to_string(),
+            _ => r#"{"errorId":0,"status":"ready","solution":{"gRecaptchaResponse":"0cAFlate"}}"#.to_string(),
+        });
+        std::env::set_var("UNBROWSE_CAPTCHA_SOLVER", format!("{slow}|key"));
+        assert_eq!(clearance_token("s", "https://shop.example/punish", None).as_deref(), Some("0cAFlate"));
+
         // (c) no solver configured (blank env, a config dir with no solver.json) — an honest None
         std::env::set_var("UNBROWSE_CAPTCHA_SOLVER", "");
         let empty = std::env::temp_dir().join(format!("ub-no-solver-{}", std::process::id()));
