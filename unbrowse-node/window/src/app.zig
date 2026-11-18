@@ -278,6 +278,15 @@ pub const App = struct {
         a.hands_offer.len = 0;
     }
 
+    /// The login an agent asked for (`vault:ask:`): the vault's own dialog, with its site and account filled in and the
+    /// password the owner's to type. The node answers the agent once the vault holds it.
+    pub fn askedLogin(a: *App, site: []const u8, account: []const u8) void {
+        a.open(.add_login);
+        a.login_kind = 1;
+        a.fields[0].set(site);
+        a.fields[1].set(account);
+    }
+
     /// The browser's newest picture, fetched while the Live screen is open.
     pub fn fetchPicture(a: *App) void {
         if (a.screen != .live) return;

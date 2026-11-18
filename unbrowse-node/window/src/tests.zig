@@ -925,6 +925,38 @@ test "an agent's ask brings the owner to the page: clicks and keys on its pictur
     try std.testing.expectEqualStrings("hands_stop {}", a.store.lastLog());
 }
 
+test "an agent's ask for a login opens the vault's own form, never the agent's chat" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 860, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.now = 1000;
+    const ask = "{\"id\":\"ask-2\",\"site\":\"ticketing.example\",\"why\":\"add the login for me@example.com on ticketing.example to the vault\",\"agent\":\"Claude Code\",\"asked_at\":990,\"expires_at\":1290,\"login\":{\"site\":\"ticketing.example\",\"account\":\"me@example.com\"}}";
+    a.store.put(.hands, "{\"browsers\":[{\"site\":\"ticketing.example\",\"url\":\"https://ticketing.example/login\",\"held\":false,\"walk\":\"hands:ticketing.example\"}],\"asks\":[" ++ ask ++ "],\"watching\":null}");
+    a.event("hands", "{\"kind\":\"ask\",\"site\":\"ticketing.example\",\"ask\":" ++ ask ++ "}", s);
+    t.settle(1);
+    try t.clickText("Claude Code needs you on ticketing.example");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Claude Code needs your login for me@example.com on ticketing.example"));
+    snap(&t, "hands-ask-login");
+    try t.clickText("Enter password");
+    t.settle(0.5);
+    // The vault's Add login form, the password the owner's to type: a stored login for that site and account.
+    try std.testing.expect(a.dialog == .add_login and a.dialog_open);
+    try std.testing.expectEqualStrings("ticketing.example", a.fields[0].text());
+    try std.testing.expectEqualStrings("me@example.com", a.fields[1].text());
+    try std.testing.expect(a.login_kind == 1);
+    a.close();
+    t.settle(0.5);
+    // Can't do it tells the agent no.
+    try t.clickText("Can't do it");
+    t.settle(0.5);
+    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"ticketing.example\",\"done\":false}", a.store.lastLog());
+}
+
 test "Browser with no browser open says how one opens" {
     var t: ui.Tester = undefined;
     const a = try liveApp(1180, 860, &t);

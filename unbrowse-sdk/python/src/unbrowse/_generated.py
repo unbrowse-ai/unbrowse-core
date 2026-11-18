@@ -629,6 +629,12 @@ class _HandsAskRequired(TypedDict):
 
 class HandsAsk(_HandsAskRequired, total=False):
     pay: HandsAskPay
+    login: HandsAskLogin
+
+
+class HandsAskLogin(TypedDict):
+    site: str
+    account: str
 
 
 class _HandsAskPayRequired(TypedDict):

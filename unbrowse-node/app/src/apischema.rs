@@ -465,7 +465,10 @@ pub fn types() -> Map<String, Value> {
                     // A payment the owner is asked to approve: the card, where it goes, and for a route call what the
                     // route does and the other values it sends; the amount the agent says it costs, when it says, and
                     // why it asks though a limit is set.
-                    "pay": obj(json!({ "card": s(), "merchant": s(), "route": s(), "inputs": list(s()), "amount": num(), "over": s() }), &["card", "merchant"]) }),
+                    "pay": obj(json!({ "card": s(), "merchant": s(), "route": s(), "inputs": list(s()), "amount": num(), "over": s() }), &["card", "merchant"]),
+                    // A login the owner is asked to add to the vault (`vault:ask:`): its site and account, never a
+                    // password.
+                    "login": all(json!({ "site": s(), "account": s() })) }),
                 &["id", "site", "why", "agent", "asked_at", "expires_at"],
             ),
         ),
