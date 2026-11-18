@@ -18,6 +18,11 @@ an EIP-191 message, for at most two days ahead. The gateway recovers the signer,
 the network in the path, and relays only for members. A Privy token is checked against the keys Privy publishes for the
 app (`auth.privy.io/api/v1/apps/<app id>/jwks.json`): no Privy secret is needed.
 
+**Gas.** A member node's gas is Unbrowse's: the first time it reads a network here holding less than 0.05 USDC, the
+gateway sends it 0.10 from the gas wallet (`GAS_KEY`), once a node a network, within 20 USDC a network a day
+(`src/drip.js`). The send runs beside the node's call, one at a time in the `Members` Durable Object, recorded before it
+goes out.
+
 It relays only the methods a node calls (`METHODS`), `eth_getLogs` over at most 10,000 blocks, and each node at most 600
 calls a minute (the `PER_NODE` rate limit). It logs nothing: invocation logs would hold the passes in the URLs.
 
@@ -29,12 +34,14 @@ calls a minute (the `PER_NODE` rate limit). It logs nothing: invocation logs wou
 | Address | `rpc-staging.unbrowse.ai` | `rpc.unbrowse.ai` |
 | Members | its own | its own |
 
-Both are deployed by the release train (`.deploy/manifest.json`), never by hand. Each needs one secret, the Alchemy app's
-key (the "Unbrowse" team, Arc mainnet and testnet enabled, Pay As You Go):
+Both are deployed by the release train (`.deploy/manifest.json`), never by hand. Each needs two secrets: the Alchemy
+app's key (the "Unbrowse" team, Arc mainnet and testnet enabled, Pay As You Go) and the gas wallet's key:
 
 ```sh
 security find-generic-password -s unbrowse-alchemy -a arc -w | npx wrangler secret put ALCHEMY_KEY -c wrangler.staging.jsonc
 security find-generic-password -s unbrowse-alchemy -a arc -w | npx wrangler secret put ALCHEMY_KEY -c wrangler.jsonc
+security find-generic-password -s unbrowse-gas -a arc -w | npx wrangler secret put GAS_KEY -c wrangler.staging.jsonc
+security find-generic-password -s unbrowse-gas -a arc -w | npx wrangler secret put GAS_KEY -c wrangler.jsonc
 ```
 
 ```sh
