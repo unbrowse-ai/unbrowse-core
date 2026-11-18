@@ -308,7 +308,7 @@ fn a_walk_read_again_says_what_it_scored_picked_and_saved() {
             _ => "other".to_string(),
         })
     };
-    let (route, by) = pick_and_keep(&walks, &url, "search shop items", "You", "w1", &eye, None, true).ok().expect("a pick");
+    let (route, by) = pick_and_keep(&walks, &url, "search shop items", "You", "w1", &eye, None, true).unwrap_or_else(|_| panic!("a pick"));
     assert_eq!((route.path.as_str(), by), ("/api/search?q={q}", "the rule"));
     let said = said.into_inner().unwrap();
     assert_eq!(said.len(), 3, "{said:?}");
