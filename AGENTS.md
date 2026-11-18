@@ -325,25 +325,30 @@ CONTRIBUTING.md ("Branches and releases") says how each branch releases.
 ## Self-merging PRs
 
 Lewis, 18 November 2026: port poteto's workflow (pstack's Autopilot-full) so agents merge their own PRs, with the rules
-held by `/contract`, not by prose. The gate is `~/.claude/skills/self-merge` (`pr-gate`); this repo's additions to its
-policy are in `.github/self-merge.json`.
+held by `/contract`, not by prose. The gate is `~/.claude/skills/self-merge` (`pr-gate`, on PATH); setting it up on a
+repo is the `autopilot` skill. This repo's additions to the gate's policy are in `.github/self-merge.json`. It was
+proven first on `lekt9/hoysan-ops` (#22, #23, #24 merged through it).
 
-- **Running `gh pr merge` is closed to agents on Lewis's machine** by standing `/contract` tool-guards; the merge API
-  is closed too. `pr-gate merge` is the only way in. Lewis can still merge by hand in his own terminal.
-- **A PR merges itself only when all six cells hold at its head:** in scope (open, ready, into `staging` or a
-  `release/*` with a `fix:` title, not labelled `no-self-merge`); merge-ready (no conflicts, no open review threads,
-  no review still requested); CI green on the head; a PASS from a fresh agent that did not write it and ran the change,
-  for this exact patch (`git patch-id`); the body's Verification and Scorecard sections; and no gate loosened without
-  Lewis's countersign.
+- **Agents never run a merge, approve a PR, or edit branch rules here.** Standing `/contract` guards in every
+  checkout's `.claude/contracts.jsonl` (worktrees inherit their main checkout's) refuse `gh pr merge`, the merge API,
+  `gh pr review --approve` and writes to branch protection or rulesets. `pr-gate merge` is the only way in. Lewis
+  can still merge by hand in his own terminal.
+- **A PR merges itself only when all eight cells hold at its head:** in scope (open, ready, into `staging` or a
+  `release/*` with a `fix:` title, not labelled `no-self-merge`); merge-ready (no conflicts, no unresolved review
+  threads, no review still requested); fresh (nothing landed on `staging` since it branched touches its files or which
+  checks run); CI green on the head; a PASS from a fresh agent that did not write it and ran the change, for this
+  exact patch (`git patch-id`; a swarm of three for new behaviour over 300 lines of code); the body's Verification
+  and Scorecard sections; no gate loosened without Lewis's countersign; and no new code comments where the policy
+  bans them.
 - **What needs Lewis's countersign:** workflows and anything under `.github/`, AGENTS.md and CLAUDE.md, lint and
-  coverage configs, settlement, chain and contract code, the vault, the root key's keystore, logins, the macOS keychain, passkeys, cards and payment holds,
-  `.deploy/`, the requirements ledger and the coverage exclusions, and any added line that switches a check off
-  (`#[ignore`, `.skip(`, `continue-on-error: true`, `#[allow(`, …). He countersigns in his own terminal:
-  `CONTRACT_HUMAN=1 pr-gate countersign --pr N`.
-- **The author runs:** `gh pr create` (ready, never draft), then `pr-gate contract` (records the author and declares
-  the PR's funnel), `pr-gate verify` (a fresh verifier runs the change, base against head, and posts its verdict), then
-  `~/.claude/skills/contract/scripts/contract iterate` on each cell and `… _mark <funnel> satisfied` once all hold,
-  then `pr-gate merge`.
+  coverage configs, settlement, chain and contract code, the vault, the root key's keystore, logins, the macOS
+  keychain, passkeys, cards and payment holds, `.deploy/`, the requirements ledger and the coverage exclusions, and any
+  added line that switches a check off (`#[ignore`, `.skip(`, `continue-on-error: true`, `#[allow(`, …). He runs the
+  countersign in his own shell (`!` prefix in Claude Code); an agent never does.
+- **The author runs:** `gh pr create` (ready, never draft), then `pr-gate contract`. The supervisor
+  (`pr-gate tick`, under `/loop 1h`) verifies it with a fresh agent, reruns a red check once, reports what waits on
+  Lewis, and names READY PRs; the agent judges each cell (`contract iterate`, `contract _mark`) and runs
+  `pr-gate merge`.
 - **A PR that asks for a person's decision waits for it.** Requesting steefpls' review (see below) holds the PR at
   merge-ready until he answers.
 
