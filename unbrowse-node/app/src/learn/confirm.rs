@@ -304,15 +304,6 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
     if ours.is_empty() {
         return Err("its answer says nothing".into());
     }
-    let set = |v: &[String]| v.iter().cloned().collect::<std::collections::BTreeSet<String>>();
-    let (said, lines) = (set(&super::sighted::said_of(&read)), set(&super::sighted::marks_of(&read)));
-    let kept = super::sighted::first_answer(route);
-    let first = kept.as_ref().map(|h| (set(&h.said), set(&h.marks)));
-    // The first answer again says what it said in both: its values (a statement's figures differ for another company)
-    // and its lines (a narrower query's one item, beside the first's list), each no more than a tenth its own.
-    if first.as_ref().is_some_and(|(values, words)| !said.is_empty() && says_what_it_said(&said, values) && (words.is_empty() || says_what_it_said(&lines, words))) {
-        return Err("its answer is the first value's records again".into());
-    }
     let telling = telling_words(&now, &was);
     let place = records_place(&read, &telling);
     // Said back by the records, never by the page's lines: a results page says the value back in its heading, its
@@ -321,6 +312,18 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
         let (naming, all) = naming_at(&read, p, &telling);
         naming >= 2 && naming * 2 >= all
     });
+    let set = |v: &[String]| v.iter().cloned().collect::<std::collections::BTreeSet<String>>();
+    let (said, lines) = (set(&super::sighted::said_of(&read)), set(&super::sighted::marks_of(&read)));
+    let kept = super::sighted::first_answer(route);
+    let first = kept.as_ref().map(|h| (set(&h.said), set(&h.marks)));
+    // The first answer again says what it said in both: its values (a statement's figures differ for another company)
+    // and its lines (a narrower query's one item, beside the first's list), each no more than a tenth its own. Records
+    // that say the new value back, at the records' place, are not the first value's: a page's state says its menus,
+    // its footer and its translations again for every value, thousands of values beside twenty records, and a search
+    // for another word read as the first word's answer again though every one of its records named the new word.
+    if !by_records && first.as_ref().is_some_and(|(values, words)| !said.is_empty() && says_what_it_said(&said, values) && (words.is_empty() || says_what_it_said(&lines, words))) {
+        return Err("its answer is the first value's records again".into());
+    }
     // A value written in the site's search syntax (`repo:owner/name`) is said back by its terms, as the answer writes
     // them (`ethereum/go-ethereum` its full name, in its address): never the expression whole.
     let by_terms = now.iter().all(|v| terms_of(v).is_some_and(|terms| terms.iter().all(|t| ours.iter().filter(|l| l.contains(t.as_str())).count() >= 2)));
@@ -1675,6 +1678,24 @@ mod tests {
         let asked = HashMap::from([("q".to_string(), "tokyo hotels".to_string())]);
         assert!(by_its_call(&hotels, &asked, &offers).is_err(), "a strip naming only the word both values share");
         assert!(by_its_call(&route, &glass(), &serde_json::json!({ "query": "glass", "results": [] })).is_err(), "nothing found");
+    }
+
+    /// A page's state says its menus, its footer and its translations again for every value: thousands of values beside
+    /// a few records. A call whose records say the new value back is not the first value's answer again, however much
+    /// of the page around them is; one whose records are still the first value's is.
+    #[test]
+    fn records_that_say_the_new_value_back_are_not_the_first_answer_again_however_big_the_page_around_them() {
+        store::scratch_home("calls-first-page-state");
+        let frame: serde_json::Map<String, serde_json::Value> = (0..400).map(|n| (format!("label_{n}"), serde_json::json!(format!("Menu entry {n}")))).collect();
+        let page = |word: &str| {
+            let mut answer = records(word);
+            answer["translations"] = serde_json::Value::Object(frame.clone());
+            answer
+        };
+        let route = route();
+        super::super::sighted::called(&route, &HashMap::new(), Some(&page("brass")), true, 40, 0);
+        assert!(by_its_call(&route, &glass(), &page("glass")).is_ok(), "the new value's records, in the same page");
+        assert_eq!(by_its_call(&route, &glass(), &page("brass")), Err("its answer is the first value's records again".into()), "deaf: the first value's records, in the same page");
     }
 
     /// A value that names a thing (an id: a digit in it) is said back by the thing's own record once: such an answer
