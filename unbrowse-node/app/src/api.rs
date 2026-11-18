@@ -989,6 +989,7 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
             Err(e) => return Err(format!("port {port}: {e}")),
         }
     };
+    crate::update::reached(&format!("it listened on port {port}"));
     // The harness's first check that the SDK is in the build and its catalog reached Antithesis: every node gets here.
     sut_reachable!("a node's agent API listens on its port", &serde_json::json!({ "port": port }));
     // Only now, holding the port, is this the node the window should talk to. A write that fails (a full disk) doesn't
