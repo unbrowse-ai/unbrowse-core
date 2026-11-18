@@ -290,6 +290,14 @@ pub struct RouteStats {
     /// again on the next call, once, unless an agent set them.
     #[serde(default)]
     pub fields_rule: u32,
+    /// What each step last did when the route was called (`unbrowse_learn::health`): the step a refusal landed on,
+    /// how and when, and when each step last answered.
+    #[serde(default, skip_serializing_if = "health_is_empty")]
+    pub health: unbrowse_learn::health::Health,
+}
+
+fn health_is_empty(h: &unbrowse_learn::health::Health) -> bool {
+    h.steps.is_empty()
 }
 
 impl RouteStats {
