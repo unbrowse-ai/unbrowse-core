@@ -699,22 +699,43 @@ fn reports_an_event(e: &Exchange, site: &str) -> bool {
 /// one `own_json` a call. The decoder is kept on the route only where two walks bear it out (`lab::Lab::decoder`);
 /// this reading is what lets recognition see the ciphered call as an answer at all, on one walk.
 fn decoded_overlay_of(trace: &Trace, recording: Option<&unbrowse_learn::recording::Recording>, site: &str) -> Vec<String> {
+    decoded_overlay_of_for(trace, recording, site, &unbrowse_learn::sandbox::available)
+}
+
+/// Whether `e` is a call of the walk's own site whose reply the page's own code may have unpacked: a reply no standard
+/// reader reads, to a data call a script made rather than a resource the browser consumed or markup
+/// (`Exchange::could_be_unpacked_by_the_page`). Asked of the walk alone: what a learn decodes, and what it says is
+/// left to page code where no runtime can be held, are the same calls. The recording's sender is asked after this.
+fn page_code_may_unpack(e: &Exchange, site: &str) -> bool {
+    e.response_body.as_deref().is_some_and(|body| {
+        !body.trim().is_empty()
+            && unbrowse_learn::identity::on_site(e.url.host_str().unwrap_or_default(), site)
+            && !unbrowse_learn::trace::reads_by_a_standard_reader(body)
+            && e.could_be_unpacked_by_the_page()
+    })
+}
+
+/// [`decoded_overlay_of`], with whether this machine can run page code given (`held`). It is asked only once the walk
+/// shows a reply a script sent that the page's code may have unpacked, and at most once: a walk with none, the ordinary
+/// page, starts no child process for it.
+fn decoded_overlay_of_for(trace: &Trace, recording: Option<&unbrowse_learn::recording::Recording>, site: &str, held: &dyn Fn() -> bool) -> Vec<String> {
     let mut programs: Vec<String> = Vec::new();
-    let Some(rec) = recording.filter(|_| unbrowse_learn::sandbox::available()) else { return programs };
+    let Some(rec) = recording else { return programs };
     let mut seen_scripts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut runs: Option<bool> = None;
     for e in &trace.exchanges {
-        let Some(body) = e.response_body.as_deref().filter(|b| !b.trim().is_empty()) else { continue };
-        if !unbrowse_learn::identity::on_site(e.url.host_str().unwrap_or_default(), site) {
-            continue;
-        }
-        // Only a reply no standard reader reads, that a page script sent (and so read): a page or a plain JSON answer
-        // is read as it stands, and a reply nothing in the page fetched is not the page's to decode.
-        if unbrowse_learn::trace::reads_by_a_standard_reader(body) || unbrowse_learn::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), body) {
+        // Only a reply no standard reader reads, to a data call a page script sent (and so read): a page, a resource the
+        // browser loaded or a plain JSON answer is read as it stands, and a reply nothing in the page fetched is not the
+        // page's to decode.
+        if !page_code_may_unpack(e, site) {
             continue;
         }
         let Some((script, _)) = rec.sent_by_value(&e.method, e.url.as_str()) else { continue };
         if !seen_scripts.insert(script.url.clone()) {
             continue;
+        }
+        if !*runs.get_or_insert_with(held) {
+            return programs;
         }
         // The one script that sent (and so read) the call is run, not the page's whole bundle (a browser-internal
         // script among the rest would throw and take the decoder with it): its own code holds the decoder.
@@ -741,15 +762,7 @@ fn left_to_page_code_for(trace: &Trace, recording: Option<&unbrowse_learn::recor
     trace
         .exchanges
         .iter()
-        .any(|e| {
-            e.response_body.as_deref().is_some_and(|body| {
-                !body.trim().is_empty()
-                    && unbrowse_learn::identity::on_site(e.url.host_str().unwrap_or_default(), site)
-                    && !unbrowse_learn::trace::reads_by_a_standard_reader(body)
-                    && !unbrowse_learn::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), body)
-                    && rec.sent_by_value(&e.method, e.url.as_str()).is_some()
-            })
-        })
+        .any(|e| page_code_may_unpack(e, site) && rec.sent_by_value(&e.method, e.url.as_str()).is_some())
         .then_some(why)
 }
 
@@ -1185,7 +1198,7 @@ fn history_of(walks: &HashMap<String, Walk>, id: &str, url: &str) -> Vec<(Trace,
 /// built from the graph where the route had none), with the script's SHA on the answer step's test. Does nothing
 /// when the walk kept no recording, no runtime is on the machine, or the reply reads as it stands — most routes.
 fn attach_a_decoder(route: &mut Route, trace: &Trace, recording: Option<&unbrowse_learn::recording::Recording>) {
-    let Some(rec) = recording.filter(|_| unbrowse_learn::sandbox::available()) else { return };
+    let Some(rec) = recording else { return };
     let Some(answer_step) = route.graph.steps.last() else { return };
     // The answer step's exchange in this trace, by its call (the graph's own `exchange` indexes the lean trace the
     // route was built from, not the walk's full trace): the last matching call the walk made, with a reply.
@@ -1201,6 +1214,11 @@ fn attach_a_decoder(route: &mut Route, trace: &Trace, recording: Option<&unbrows
         return;
     }
     let Some((script, _)) = rec.sent_by_value(&e.method, e.url.as_str()) else { return };
+    // Whether page code can be run here is asked last, once the reply is one only the page's code reads: most routes
+    // start no child process for it.
+    if !unbrowse_learn::sandbox::available() {
+        return;
+    }
     let Some(body_js) = script.sha256.as_deref().and_then(|sha| rec.body(sha)) else { return };
     let Some(program) = unbrowse_learn::slice::assemble_decoder(&[(script.url.as_str(), &String::from_utf8_lossy(body_js))]) else { return };
     let Some(out) = unbrowse_learn::generated::decode(&program, body, &unbrowse_learn::generated::Environment::default()) else { return };
@@ -4404,6 +4422,10 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     let shown = page_shown(&trace.exchanges, &view.url, &[]);
     let mut held: Vec<(goal::Holding, f64, usize, Vec<String>)> = Vec::new();
     for (score, i, noise, reasons) in scores {
+        // An ask that gave up is answered by no pick: the learn returns rather than weigh the rest of the walk's calls.
+        if unbrowse_learn::mint::asked_to_stop() {
+            return Err(agent_browser_core::session::STOPPED.to_string());
+        }
         let (Some(c), false) = (view.candidates.iter().find(|c| c.index == i), noise) else { continue };
         let e = &trace.exchanges[i];
         let h = holding_of(e, &fields, query_values);
@@ -5707,6 +5729,8 @@ fn walk_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     }
     match rule_pick(trace, view, goal, query_values, scores) {
         Ok((i, reasons)) => Some((i, "the rule", reasons)),
+        // A stopped ask picks nothing, not the page in the call's place.
+        Err(_) if unbrowse_learn::mint::asked_to_stop() => None,
         // No call answers, but a page the agent opened that serves the answer in its own content is the answer
         // itself: for a server-rendered page the route is just the GET that returns the HTML.
         Err(_) => document_answer(trace).filter(|&i| passes(i)).map(|i| (i, "the page itself", vec!["the page the agent opened serves the answer in its own content; no call is needed".to_string()])),
@@ -8893,6 +8917,76 @@ mod tests {
     /// A walk whose answer is a reply only the page's own code reads (ciphered, sent and read by a script of the page)
     /// on a machine that runs no page code: why no call answers is the runtime, said as `sandbox::Unheld` says it, not
     /// a page that needs hands. With a runtime, or for a reply a standard reader reads, nothing is said.
+    /// Decoders are cut only for a data call a script sent and read, and whether page code can run here is asked only
+    /// then. An ordinary page (its document, three scripts and two stylesheets, a chunk, a worker's imported script and
+    /// one stylesheet sent by its own script, and one JSON data call) has no such reply: no decoder is cut and the runtime is never asked,
+    /// so the learn starts no child process for either. A page whose data call's answer only its own function unpacks
+    /// has one: the runtime is asked once, and that call's script is cut as the decoder.
+    #[test]
+    fn decoders_are_cut_only_for_a_reply_a_script_was_handed() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-decoder-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = "(function () {\n  function unpack(t) { var raw = atob(t), out = ''; for (var i = 0; i < raw.length; i++) out += String.fromCharCode(raw.charCodeAt(i) ^ 0x5a); return JSON.parse(out); }\n  window.searchCipher = function (q, done) {\n    fetch('/api/cipher/search?q=' + encodeURIComponent(q)).then(function (r) { return r.text(); }).then(function (t) { done(unpack(t)); });\n  };\n  import('/s/chunk.js'); var l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/s/late.css'; document.head.appendChild(l);\n})();\n";
+        let ciphered = "Zx9#q!w-ciphered*answer~that*no*reader*reads";
+        let sent = |url: &str, kind: &str, mime: &str, body: &str| serde_json::json!({"type": "exchange", "t": 3.0, "resourceType": kind, "entry": {
+            "_initiator": {"type": "script", "frames": [{"scriptId": "7", "url": "https://shop.example/s/app.js", "function": "load", "line": 0, "column": 20}]},
+            "request": {"method": "GET", "url": url, "headers": []},
+            "response": {"status": 200, "headers": [], "content": {"mimeType": mime, "text": body}}}});
+        let lines = [
+            sent("https://shop.example/s/chunk.js", "Script", "application/javascript", "export const x = 1;"),
+            sent("https://shop.example/s/pixel.js", "Other", "text/javascript", "self.track = function () {};"),
+            sent("https://shop.example/s/late.css", "Stylesheet", "text/css", "body{margin:0}"),
+            sent("https://shop.example/api/cipher/search?q=lamp", "Fetch", "text/plain", ciphered),
+            serde_json::json!({"type": "script", "t": 1.0, "scriptId": "7", "url": "https://shop.example/s/app.js", "language": "js", "sha256": unbrowse_learn::blobs::sha256_hex(app.as_bytes()), "length": app.len(), "source": app}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(agent_browser_core::session::capture_path(&dir, "w"), text).unwrap();
+        let rec = unbrowse_learn::recording::Recording::read(&dir, "w").expect("a recording");
+        let ex = |url: &str, kind: &str, mime: &str, body: &str| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), mime.into())],
+            response_body: Some(body.into()),
+            response_mime: mime.into(),
+            resource_type: Some(kind.into()),
+            main_frame: Some(true),
+        };
+        let ordinary = Trace {
+            exchanges: vec![
+                ex("https://shop.example/blogs/read/a-day-out", "Document", "text/html", "<!doctype html><html><head><title>A day out</title></head><body>A day out</body></html>"),
+                ex("https://shop.example/s/app.js", "Script", "application/javascript", app),
+                ex("https://shop.example/s/chunk.js", "Script", "application/javascript", "export const x = 1;"),
+                // A script a worker imported, which the recording says the page's script sent: `Other`, declared a script.
+                ex("https://shop.example/s/pixel.js", "Other", "text/javascript", "self.track = function () {};"),
+                ex("https://shop.example/s/theme.css", "Stylesheet", "text/css", "article{font:16px serif}"),
+                ex("https://shop.example/s/late.css", "Stylesheet", "text/css", "body{margin:0}"),
+                ex("https://shop.example/api/articles/a-day-out", "Fetch", "application/json", r#"{"title":"A day out"}"#),
+            ],
+            inputs: vec![],
+        };
+        let asked = std::cell::Cell::new(0);
+        let held = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert!(decoded_overlay_of_for(&ordinary, Some(&rec), "shop.example", &held).is_empty(), "no reply of the ordinary page is the page's code's to unpack");
+        assert_eq!(asked.get(), 0, "and the runtime was never asked: no child process");
+        let lacks = || unbrowse_learn::sandbox::Unheld::Lacks("has no permission model".into());
+        assert_eq!(left_to_page_code_for(&ordinary, Some(&rec), "shop.example", Some(lacks())), None);
+        let mut with_cipher = ordinary.clone();
+        with_cipher.exchanges.push(ex("https://shop.example/api/cipher/search?q=lamp", "Fetch", "text/plain", ciphered));
+        let programs = decoded_overlay_of_for(&with_cipher, Some(&rec), "shop.example", &held);
+        assert_eq!(asked.get(), 1, "the runtime is asked once, for the one reply a script was handed");
+        assert_eq!(programs.len(), 1, "the script that sent and read the ciphered call is cut as its decoder");
+        assert!(programs[0].contains("unpack"), "{}", programs[0]);
+        assert_eq!(left_to_page_code_for(&with_cipher, Some(&rec), "shop.example", Some(lacks())), Some(lacks()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_reply_only_the_pages_code_reads_on_a_machine_that_runs_none_says_why() {
         use unbrowse_learn::sandbox::Unheld;
