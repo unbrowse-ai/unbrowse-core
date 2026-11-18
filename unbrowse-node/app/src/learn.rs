@@ -4975,6 +4975,13 @@ pub(crate) fn stood_in_the_way(trace: &Trace, url: &str, why: Unlearned) -> Unle
     if last.is_some_and(|e| unbrowse_learn::challenge::asks_a_person(e.response_body.as_deref().unwrap_or_default(), &e.url)) {
         return Unlearned::Check(words(&why), "challenge.asks_a_person");
     }
+    // The page's own ask was answered with a failure code and the address of the site's check page
+    // (`answer::check_url`): the site turned the ask away to a check, so this is a check to pass, not a page that
+    // needs clicks — even when no check document loaded in the walk (the check lives at the named address).
+    let on_site = |e: &Exchange| e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, &site));
+    if trace.exchanges.iter().any(|e| on_site(e) && e.own_json().as_ref().and_then(unbrowse_learn::answer::check_url).is_some()) {
+        return Unlearned::Check(words(&why), "answer.check_url");
+    }
     if matches!(why, Unlearned::Door(..)) {
         return why;
     }
@@ -7835,6 +7842,26 @@ mod tests {
         // Asked again and answered with results, the page was answered.
         let answered = ask(r#"{"items":[{"name":"Lamp","price":"12.00"}]}"#);
         assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![sent, check, answered], inputs: vec![] }, page, "shop.example"), None);
+    }
+
+    /// A page's own ask answered with a failure code and the address of the site's check page is a check to pass
+    /// (`Outcome::Challenge`), not a page that "needs clicks or typing" — even when no check document loaded in the
+    /// walk, the check lives at the named address. General: read from `answer::check_url`; the site is a fixture.
+    #[test]
+    fn a_call_answered_with_a_failure_code_naming_its_check_page_is_a_check() {
+        let url = "https://www.shop.example/find/lamps/?q=lamps";
+        let walled = walked(
+            "GET",
+            "https://www.shop.example/find/lamps/?data=true&q=lamps",
+            r#"{"ret":["FAIL_SYS_USER_VALIDATE","GATE7_ERROR::SM::busy"],"data":{"url":"https://www.shop.example/find/lamps/hold/on?t=abc"}}"#,
+            false,
+        );
+        let refused = Unlearned::Hands("the site refused the page's own call for \"lamps\": FAIL_SYS_USER_VALIDATE".to_string());
+        let got = stood_in_the_way(&Trace { exchanges: vec![walled], inputs: vec![] }, url, refused);
+        assert!(matches!(got, Unlearned::Check(_, "answer.check_url")), "{got}");
+        // A healthy answer with records is no check: it stays what it was.
+        let ok = walked("GET", "https://www.shop.example/find/lamps/?data=true&q=lamps", r#"{"items":[{"name":"Lamp","price":"12.00"}]}"#, false);
+        assert!(matches!(stood_in_the_way(&Trace { exchanges: vec![ok], inputs: vec![] }, url, Unlearned::Hands("x".into())), Unlearned::Hands(_)));
     }
 
     /// The walk that exposed it: a server search whose call carried an installation id from an earlier call's answer.
