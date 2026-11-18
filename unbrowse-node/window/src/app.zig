@@ -79,6 +79,9 @@ pub const App = struct {
     setup: ?[]u8 = null,
     /// A setup string that arrived while another dialog was open: shown as soon as that one closes.
     setup_waiting: bool = false,
+    /// A remote key's token and the line that adds it to Claude Code, shown once after it is made; wiped on hide.
+    remote_token: ?[]u8 = null,
+    remote_claude: ?[]u8 = null,
     /// A revealed password and whose it is ("site|account"); wiped on hide.
     revealed: ?[]u8 = null,
     revealed_key: Text = .{},
@@ -182,7 +185,7 @@ pub const App = struct {
             .wallet => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .coin_holdings, .owner_nodes, .listings_to_sign },
             .vault => &.{ .sessions, .vault_list, .vault_cards, .card_limits },
             .board => &.{ .board, .entries, .wallet },
-            .settings => &.{ .browsers, .update_status, .link_status },
+            .settings => &.{ .browsers, .update_status, .link_status, .remote_status },
         };
     }
 
@@ -296,6 +299,12 @@ pub const App = struct {
         for (&a.fields) |*f| f.clear();
     }
 
+    /// Forgets a remote key's token once the owner has copied it or moved on: it is shown once.
+    pub fn wipeRemoteKey(a: *App) void {
+        a.wipe(&a.remote_token);
+        a.wipe(&a.remote_claude);
+    }
+
     pub fn wipeLink(a: *App) void {
         a.wipe(&a.link);
     }
@@ -364,6 +373,7 @@ pub const App = struct {
 
     pub fn forgetSecrets(a: *App) void {
         if (!a.setup_waiting) a.wipe(&a.setup);
+        a.wipeRemoteKey();
         a.hideReveal();
         a.hidePhrase();
     }
@@ -497,6 +507,15 @@ pub const App = struct {
                 // setup is shown.
                 a.setup_waiting = true;
                 a.showWaitingSetup();
+            },
+            .remote_key => {
+                const k = std.json.parseFromSliceLeaky(types.NewRemoteKey, d.arena, d.text, types.parse_options) catch return;
+                a.wipeRemoteKey();
+                a.remote_token = a.gpa.dupe(u8, k.token) catch null;
+                a.remote_claude = a.gpa.dupe(u8, k.claude) catch null;
+                std.crypto.secureZero(u8, @constCast(k.token));
+                std.crypto.secureZero(u8, @constCast(k.claude));
+                a.store.fetch(.remote_status);
             },
             .vault_reveal => {
                 const v = std.json.parseFromSliceLeaky([]const u8, d.arena, d.text, types.parse_options) catch return;

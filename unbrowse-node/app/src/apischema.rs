@@ -352,11 +352,15 @@ pub fn types() -> Map<String, Value> {
                 json!({ "index": int(), "name": s(), "address": s(), "cap_usdc": { "type": "number", "description": "The most the key spends a day, in USDC." },
                     "cap_unb": { "type": "number", "description": "@deprecated The same as cap_usdc, under its name from before fees were USDC." },
                     "expires": int(), "created": int(), "revoked": yes(), "tx": s_null(),
-                    "salt": s(), "auto": yes(), "cap_set": yes(), "payers": list(json!({ "type": "array" })) }),
+                    "salt": s(), "auto": yes(), "cap_set": yes(), "payers": list(json!({ "type": "array" })),
+                    "gateway": { "type": ["string", "null"], "description": "The gateway a remote key opens the node through (its host); none for a key of the node's own door." } }),
                 &["index", "name", "address", "cap_usdc", "cap_unb", "expires", "created", "revoked", "tx"],
             ),
         ),
         ("NewAgent", all(json!({ "agent": r("Agent"), "setup": s(), "token": s() }))),
+        // This node's own remote MCP address at a gateway (`remote.rs`, graph `gateway.relay-to-own`).
+        ("Remote", all(json!({ "on": yes(), "public": yes(), "gateway": s(), "url": s_null(), "peer": s_null(), "keys": list(r("Agent")) }))),
+        ("NewRemoteKey", all(json!({ "agent": r("Agent"), "token": s(), "url": s(), "claude": s() }))),
         ("AgentSpend", all(json!({ "index": int(), "spent": num(), "cap": num() }))),
         (
             "VaultLogin",

@@ -465,6 +465,57 @@ fn text_prefix(bytes: &[u8], max: usize) -> usize {
     }
 }
 
+/// The remote as the owner's window and API read it (`Remote` in agent-api.json): on or off, the gateway, this node's
+/// URL there, and the remote keys made for it, live ones only.
+pub fn status() -> Value {
+    let r = Remote::load();
+    let keys = r.arrival().map(|a| live_keys(&a)).unwrap_or_default();
+    json!({
+        "on": r.on,
+        "public": r.public,
+        "gateway": if r.gateway.is_empty() { DEFAULT_GATEWAY.to_string() } else { r.gateway.clone() },
+        "url": r.url(),
+        "peer": r.peer(),
+        "keys": keys,
+    })
+}
+
+/// Turns this node's own remote on or off from the window or the API, at `gateway` (the one it had, else
+/// `DEFAULT_GATEWAY`). Never makes a public peer: that is a home of its own, set up from its shell.
+pub fn set(on: bool, gateway: Option<&str>) -> Result<Value, String> {
+    if on {
+        let had = Remote::load().gateway;
+        let g = gateway.map(str::to_string).filter(|g| !g.trim().is_empty()).unwrap_or(if had.is_empty() { DEFAULT_GATEWAY.into() } else { had });
+        turn_on_as(&g, false)?;
+    } else {
+        turn_off()?;
+    }
+    Ok(status())
+}
+
+/// A new remote key for the gateway, with its token, shown once, and how an MCP client uses it
+/// (`NewRemoteKey` in agent-api.json).
+pub fn new_key(keys: &dyn unbrowse_core::KeyStore, name: &str) -> Result<Value, String> {
+    let r = Remote::load();
+    if r.public {
+        return Err("a public peer takes no remote keys: it answers anyone, as its own key".into());
+    }
+    let (host, url) = (r.host().ok_or("turn the remote on first")?, r.url().ok_or("turn the remote on first")?);
+    let name = if name.trim().is_empty() { "Remote agents" } else { name.trim() };
+    let (agent, token) = agents::create_for_gateway(keys, name, KEY_CAP_USDC, KEY_DAYS, &host)?;
+    let claude = format!("claude mcp add --transport http unbrowse-remote {url} --header \"Authorization: Bearer {token}\"");
+    Ok(json!({ "agent": agent, "token": token, "url": url, "claude": claude }))
+}
+
+/// Revokes every remote key for the gateway; answers the remote as it stands then.
+pub fn revoke_all() -> Result<Value, String> {
+    let arrival = Remote::load().arrival().unwrap_or_default();
+    for a in live_keys(&arrival) {
+        agents::revoke(a.index)?;
+    }
+    Ok(status())
+}
+
 /// `unbrowse-node remote …`: this node's own remote MCP URL.
 ///
 ///   unbrowse-node remote                    on or off, and the URL
@@ -525,16 +576,17 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             make_key(&r, words.get(1).copied().unwrap_or("Remote agents"))
         }
         ["revoke"] => {
-            let host = Remote::load().host().unwrap_or_default();
-            let keys = live_keys(&host);
-            for a in &keys {
-                if let Err(e) = agents::revoke(a.index) {
-                    eprintln!("couldn't revoke {}: {e}", a.name);
-                    return 1;
+            let before = status()["keys"].as_array().map(Vec::len).unwrap_or(0);
+            match revoke_all() {
+                Ok(_) => {
+                    println!("revoked {before} remote key{}", if before == 1 { "" } else { "s" });
+                    0
+                }
+                Err(e) => {
+                    eprintln!("couldn't revoke: {e}");
+                    1
                 }
             }
-            println!("revoked {} remote key{} for {host}", keys.len(), if keys.len() == 1 { "" } else { "s" });
-            0
         }
         _ => {
             eprintln!("usage: unbrowse-node remote [on [<gateway>]|public [<gateway>]|off|key [<name>]|revoke]");
@@ -614,15 +666,16 @@ fn make_key(r: &Remote, name: &str) -> i32 {
         eprintln!("{e}");
         return 1;
     }
-    match agents::create_for_gateway(keys.as_ref(), name, KEY_CAP_USDC, KEY_DAYS, &host) {
-        Ok((a, token)) => {
+    match new_key(keys.as_ref(), name) {
+        Ok(made) => {
+            let token = made["token"].as_str().unwrap_or_default();
             println!();
-            println!("Remote key \"{}\" (number {}), shown once:", a.name, a.index);
+            println!("Remote key \"{}\" (number {}), shown once:", made["agent"]["name"].as_str().unwrap_or_default(), made["agent"]["index"]);
             println!("  {token}");
             println!();
             println!("Claude Code:");
-            println!("  claude mcp add --transport http unbrowse-remote {url} --header \"Authorization: Bearer {token}\"");
-            println!("Any MCP client: the URL above, with the header  Authorization: Bearer {token}");
+            println!("  {}", made["claude"].as_str().unwrap_or_default());
+            println!("Any MCP client: {url}, with the header  Authorization: Bearer {token}");
             println!();
             println!("Whoever has this key can use this node through {host}, within {KEY_CAP_USDC} USDC a day, until it expires in {KEY_DAYS} days or you run `unbrowse-node remote revoke`.");
             0
