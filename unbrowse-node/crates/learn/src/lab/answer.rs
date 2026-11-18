@@ -600,4 +600,44 @@ mod tests {
         let lines = said_lines(&serde_json::json!({"title": "Brass lamps\nfor the hall", "n": 12, "tag": "ok", "who": "brass"}), &["brass"]);
         assert_eq!(lines.into_iter().collect::<Vec<_>>(), ["for the hall", "\u{a7} lamps"]);
     }
+
+    /// A call says back what its page was asked on as many lines as hold the word: the search that lists three records,
+    /// two of them brass, says it twice; a strip that lists nothing of it says it on none.
+    #[test]
+    fn a_call_says_back_the_word_on_as_many_lines_as_hold_it() {
+        let answer = |word: &str| format!(r#"{{"results":[{{"t":"{word} lamp one"}},{{"t":"{word} kettle two"}},{{"t":"copper pan"}}]}}"#);
+        let walked = |word: &str| trace(vec![get(&format!("https://shop.example/api/search?q={word}"), &answer(word)), get(&format!("https://shop.example/api/strip?q={word}"), STRIP)]);
+        let (first, second) = (walked("brass"), walked("glass"));
+        let (a, b) = (walk(&first, &[("q", "brass")]), walk(&second, &[("q", "glass")]));
+        let two = Two::of(&a, &b);
+        assert_eq!(two.says_back(0), 2);
+        assert_eq!(two.says_back(1), 0);
+        assert_eq!(says_back(&first, 0, &of("glass")), 0, "the other walk's word is not said in this walk's reply");
+    }
+
+    /// Each reason two walks settle nothing is said in words that carry its numbers.
+    #[test]
+    fn why_two_walks_settle_nothing_is_said_with_its_numbers() {
+        assert_eq!(Unsettled::OneWalk.to_string(), "one walk cannot say which call answers the caller");
+        assert_eq!(Unsettled::AskedAlike.to_string(), "the two walks were asked the same, so no reply could change with the value");
+        let heard = Unsettled::NoneHeard { deaf: 3 }.to_string();
+        assert!(heard.starts_with("no reply changed with the value (3 answered the same"), "{heard}");
+        assert_eq!(Unsettled::NoneSaysItBack { heard: 2, most: 1 }.to_string(), "2 replies changed with the value, and none says it back on two lines of its own (the most was 1)");
+    }
+
+    /// A record's words are read from all it holds, nested lists and objects as well as its top: a word two records
+    /// say inside a list of tags or an object of their own is shared, as one said at the top is.
+    #[test]
+    fn the_words_records_share_are_read_inside_their_lists_and_objects() {
+        let reply = serde_json::json!({ "results": [
+            { "name": "water tank", "tags": ["copper fitting"], "meta": { "note": "boxed" } },
+            { "name": "water pump", "tags": ["copper elbow"], "meta": { "note": "boxed" } },
+            { "name": "water filter", "tags": [], "meta": { "note": "stainless gasket kit" } },
+            { "name": "water valve", "tags": [], "meta": { "note": "stainless gasket ring" } },
+        ]});
+        let t = trace(vec![get("https://plumb.example/api/search?q=water", &reply.to_string())]);
+        let mut words = shared_words(&t, "https://plumb.example/search?q=water", &of("water"));
+        words.sort();
+        assert_eq!(words, ["copper", "gasket", "stainless"], "{words:?}");
+    }
 }

@@ -282,6 +282,9 @@ what broke staging that day.
 - **The merge scorecard.** No PR to staging merges if any of these is worse than staging: line coverage; the task
   gate; node memory on a fixed learn; first-learn time. Paste the scorecard in the PR: each number on staging and on
   the branch, with the commit and the date. A number that was not measured is written UNMEASURED and counts as worse.
+  Line coverage is checked for you: `Coverage, ratchet` (coverage.yml, `promotion_gate.py ratchet`) refuses a PR when
+  a gated part falls 0.05 points or more below the lowest of staging's last five runs, when the lines it adds or
+  changes in a gated part are under 98% covered, or when a part was not measured. It names the part, files and lines.
 - **A deconflicted merge re-runs the whole scorecard.** Lewis, 17 November 2026, named deconflicted merges as what
   broke staging. After any conflict resolution (a merge or rebase that needed hands), run every item of the scorecard
   again on the result before merging. The scorecard from before the conflict is void.

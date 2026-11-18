@@ -465,4 +465,35 @@ pub(crate) mod tests {
         let sessions = [walk(&t, &[("q", "lamp")]), Walk { session: 2, ..walk(&t, &[("q", "lamp")]) }];
         assert_eq!(axes(&sessions), Axes { word: false, session: true });
     }
+
+    /// The second address's value at a place is said whole as the first's is: its marks around the word it was asked.
+    #[test]
+    fn each_addresss_value_is_said_whole_with_the_pages_marks_around_it() {
+        let found = apart(&"https://a.example/search/chicken-?tab=all".parse().unwrap(), &"https://a.example/search/pasta-?tab=all".parse().unwrap());
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].first_whole().as_str(), found[0].second_whole().as_str()), ("chicken-", "pasta-"));
+        assert_eq!(within_marks("-pasta-"), ("-", "pasta", "-"));
+        assert_eq!(within_marks("--"), ("", "--", ""), "a piece of marks alone is all word");
+    }
+
+    /// A call's place is its method, host and path, read as a person reads them: the path in small letters and decoded,
+    /// what its walk was asked struck out of it when that is a word of two letters or more.
+    #[test]
+    fn a_calls_place_strikes_what_its_walk_was_asked_out_of_the_path() {
+        let e = call("GET", "https://Shop.example/Find/Desk%20Lamp/all?page=2", &[], None, "{}");
+        assert_eq!(place(&e, &["desk lamp"]), "GET shop.example/find/\u{a7}/all");
+        assert_eq!(place(&e, &[]), "GET shop.example/find/desk lamp/all");
+        assert_eq!(place(&e, &["d"]), "GET shop.example/find/desk lamp/all", "one letter is not a word to strike out");
+    }
+
+    /// A call the first walk never made has no sighting in any walk, and no walks have none to give.
+    #[test]
+    fn a_call_the_first_walk_never_made_is_sighted_nowhere() {
+        let first = trace(vec![call("GET", "https://shop.example/a", &[], None, "{}")]);
+        let second = trace(vec![call("GET", "https://shop.example/a", &[], None, "{}")]);
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        assert_eq!(sightings(&walks, 5), [None, None]);
+        assert_eq!(sightings(&walks, 0), [Some(0), Some(0)]);
+        assert!(sightings(&[], 0).is_empty());
+    }
 }

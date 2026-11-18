@@ -540,6 +540,21 @@ pub fn opens_with_a_read(goal: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// The owner's window says what an answer holds in words: how many records, which of the goal's fields, and
+    /// whether each says back the ask; one record is "1 record".
+    #[test]
+    fn what_an_answer_holds_is_said_in_words() {
+        let none = super::Holding { covered: vec![], shaped: 0, shaped_asked: 1, echoes: false, records: 4 };
+        assert_eq!(none.said(), "its answer holds none of the goal's fields (4 records)");
+        assert!(!none.has_shapes());
+        let one = super::Holding { covered: vec!["price".into(), "name".into()], shaped: 1, shaped_asked: 1, echoes: true, records: 1 };
+        assert_eq!(one.said(), "its answer holds 1 record with price, name, each saying back what was asked");
+        assert!(one.has_shapes());
+        let many = super::Holding { records: 12, echoes: false, ..one };
+        assert_eq!(many.said(), "its answer holds 12 records with price, name");
+    }
+
     use super::*;
 
     #[test]

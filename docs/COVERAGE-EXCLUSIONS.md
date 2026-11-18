@@ -15,3 +15,20 @@ system, or written by a generator, is the kind of thing that belongs here; code 
 
 | Path (glob) | Why | Approved by Lewis (date, where) |
 |---|---|---|
+| `unbrowse-sdk/typescript/src/types.ts` | Type declarations only: nothing in it runs, so no test can cover it | 18 Nov 2026, approved by Lewis (programme 7f35ecb8 plan, 09:10 SGT) |
+| `unbrowse-sdk/typescript/src/owner-types.ts` | Type declarations only: nothing in it runs, so no test can cover it | 18 Nov 2026, approved by Lewis (programme 7f35ecb8 plan, 09:10 SGT) |
+| `unbrowse-sdk/typescript/src/generated.ts` | Written by `unbrowse-sdk/codegen/generate.py` from `unbrowse-node/agent-api.json`; the codegen check guards it | 18 Nov 2026, approved by Lewis (programme 7f35ecb8 plan, 09:10 SGT) |
+| `unbrowse-sdk/python/src/unbrowse/_generated.py` | Written by `unbrowse-sdk/codegen/generate.py` from `unbrowse-node/agent-api.json`; the codegen check guards it | 18 Nov 2026, approved by Lewis (programme 7f35ecb8 plan, 09:10 SGT) |
+| `unbrowse-settlement/src/lean/v4/*.sol` | Uniswap v4's maths copied unchanged (its LICENSE is in the folder); tested upstream | 18 Nov 2026, approved by Lewis (programme 7f35ecb8 plan, 09:10 SGT) |
+
+## Not applied
+
+`unbrowse-node/crates/learn/src/generated.rs` was on the list Lewis approved on 18 Nov 2026 as generated code. It is
+not: it is the engine's own hand-written code that checks and runs the programs an agent writes for a header (the
+name means "a generated producer"). It stays in the count until Lewis says otherwise with that in view.
+
+## Where the count is read
+
+`coverage.yml`'s `Coverage, per part` job (the summary and the pull request's table) and `Coverage, ratchet` job (the
+check every pull request to staging must pass) both read this file, and the ratchet reads staging's numbers with it
+too, so a row added here is not counted as a fall.

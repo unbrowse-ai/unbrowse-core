@@ -813,6 +813,30 @@ mod tests {
         assert!(string_literal(r#""never closes"#).is_none());
     }
 
+    /// The control escapes a script writes (a tab, a line break, a form feed, a null) come back as those characters,
+    /// a backslash at a line's end joins the lines, and either quote or a backtick opens a string.
+    #[test]
+    fn a_strings_control_escapes_are_the_characters_they_name() {
+        let src = "'a\\tb\\nc\\rd\\be\\ff\\vg\\0h\\\nj' tail";
+        let (text, took) = string_literal(src).unwrap();
+        assert_eq!(text, "a\tb\nc\rd\u{8}e\u{c}f\u{b}g\u{0}hj");
+        assert_eq!(&src[took..], " tail");
+        assert_eq!(string_literal("`tick`").unwrap().0, "tick");
+    }
+
+    /// A page's `<option>` showing a label sends its own value; a select is offered by its name or its id.
+    #[test]
+    fn an_option_sends_its_value_and_a_select_is_offered_by_name_or_id() {
+        let body = r#"<form><select name="size" id="pick-size"><option value="">Choose</option><option value="m-42"> Medium </option><option>Large</option></select></form>"#;
+        assert_eq!(option_value(body, "medium").as_deref(), Some("m-42"), "the label read as shown, whatever its case and spaces");
+        assert_eq!(option_value(body, "Choose"), None, "an empty value sends nothing");
+        assert_eq!(option_value(body, "Large"), None, "an option with no value of its own");
+        assert_eq!(option_value(body, "Small"), None);
+        assert!(offers_a_choice(body, "size") && offers_a_choice(body, "pick-size"));
+        assert!(!offers_a_choice(body, "colour"));
+        assert!(!offers_a_choice(r#"<input name="size">"#, "size"), "a typed field is no choice held out");
+    }
+
     /// A small setting is no page's state, and neither is an attribute that only looks like JSON, or a comparison.
     #[test]
     fn a_setting_is_not_the_pages_state() {
