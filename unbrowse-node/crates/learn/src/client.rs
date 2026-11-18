@@ -981,7 +981,10 @@ impl RouteClient {
             eprintln!("   [call] failed before any heal: {}", e.to_string().chars().take(300).collect::<String>());
         }
         // What the caller or the rule got wrong, and a site that is down, a walk can't mend: no browser opens for it.
-        if first.as_ref().err().is_some_and(|e| !a_walk_can_mend(e)) {
+        // A door is the one of those with a mend of its own that is no walk: the site's page, asked again over this
+        // call's wire, may hand the pass back (`refresh_session`). It goes on to that, and no further (below).
+        let at_a_door = matches!(first, Err(ReplayError::Door { .. }));
+        if first.as_ref().err().is_some_and(|e| !a_walk_can_mend(e)) && !at_a_door {
             return (first, first_ledger);
         }
         // A write the site may already hold is not healed: a re-walk and a retry would send the commit twice.
@@ -1030,6 +1033,11 @@ impl RouteClient {
                 eprintln!("   [door] {:?}: the jar holds {}, still inside its life; no browser opened", door.kind, door.credential.as_deref().unwrap_or_default());
                 return (first, first_ledger);
             }
+        }
+        // A walk can't mend a wall (`a_walk_can_mend`): a fresh sighting is the same browser at the same wall, and a
+        // wall is not the site drifting, so the chain is neither walked again nor rebuilt for one.
+        if at_a_door {
+            return (first, first_ledger);
         }
         // Where the site drifted and the route can be learned again, it is not healed in place: the call fails here,
         // before any browser walks, and says so. The caller learns the route again as a new one.
@@ -5387,6 +5395,61 @@ mod strangers_tests {
         let mut read = RouteClient::new(get(false));
         read.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |_| (200, vec![]) }));
         assert!(read.call(&HashMap::new()).is_ok(), "released, a route goes");
+    }
+
+    /// A shop behind a door: its calls answer 403 until a request carries the pass, and its own page hands the pass out
+    /// to whoever asks for the page.
+    struct Gated {
+        seen: &'static Mutex<Seen>,
+    }
+
+    impl Fetch for Gated {
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            let path = req.url.path().to_string();
+            let cookie = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone()).unwrap_or_default();
+            self.seen.lock().unwrap().push((path.clone(), cookie.clone()));
+            let api = path.starts_with("/api");
+            let (status, set) = match (api, cookie.contains("pass=fresh")) {
+                (true, true) => (200, vec![]),
+                (true, false) => (403, vec![]),
+                (false, _) => (200, vec!["pass=fresh; Path=/"]),
+            };
+            Ok(Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: vec![],
+                request_body: None,
+                status,
+                response_headers: set.into_iter().map(|c| ("set-cookie".to_string(), c.to_string())).collect(),
+                response_body: Some(if api && status == 200 { r#"{"items":[1]}"#.into() } else { "<html></html>".into() }),
+                response_mime: if api && status == 200 { "application/json" } else { "text/html" }.into(),
+                resource_type: None,
+                main_frame: None,
+            })
+        }
+    }
+
+    /// A call refused at the site's door is mended where a door is mended: the route's page is asked again over the
+    /// call's own wire, the pass it hands back joins the jar, and the chain runs again. It does not give up before the
+    /// page was ever asked.
+    #[test]
+    fn a_door_refusal_reaches_its_own_mend() {
+        static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+        let mut graph = two_reads(false);
+        graph.door = Some(crate::graph::Door { kind: crate::graph::DoorKind::Unknown, statuses: vec![403, 429, 503], credential: Some("pass".into()), ttl: None, earn: crate::graph::Earn::Recompute });
+        let mut client = RouteClient::new(graph);
+        client.root = Some("https://shop.example.com/".into());
+        client.target = Some(("GET".into(), "/api/list".into()));
+        client.wire = Some(|| Box::new(Gated { seen: &SEEN }));
+        let (answer, _) = client.call_with_ledger(&HashMap::new());
+        let seen = SEEN.lock().unwrap().clone();
+        assert!(seen.iter().any(|(p, _)| p == "/"), "the door's page was never asked: {seen:?}");
+        assert!(answer.is_ok(), "the pass the page handed back opens the door: {answer:?}");
+        assert!(seen.iter().any(|(p, c)| p == "/api/list" && c.contains("pass=fresh")), "the chain ran again with the pass: {seen:?}");
     }
 
     /// A route that came from another node reads the owner's session and never writes it: a cookie its answers set,

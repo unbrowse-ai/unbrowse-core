@@ -17,6 +17,7 @@ pub mod fresh;
 pub mod generated;
 pub mod goal;
 pub mod graph;
+pub mod health;
 pub mod hold;
 pub mod http;
 pub mod identity;
