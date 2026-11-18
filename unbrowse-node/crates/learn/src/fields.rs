@@ -434,6 +434,15 @@ pub fn misses_the_records(chosen: &[String], all: &[Field]) -> bool {
     has_records && !chosen.is_empty() && chosen.iter().all(|p| records_of(p).is_empty())
 }
 
+/// Whether the records fields chosen as a route's defaults lead with (the list of their first field) are missing from an
+/// answer: present in none of its fields, or there with nothing in them. A search that answers one word with one kind of
+/// card and another word with listings answers the second in another list; defaults chosen on the first then hand back
+/// only what sits beside the records, the page's ads and menus, which every answer has.
+pub fn records_gone(chosen: &[String], all: &[Field]) -> bool {
+    let Some(list) = chosen.first().map(|p| records_of(p)).filter(|l| !l.is_empty()) else { return false };
+    !all.iter().any(|f| records_of(&f.path) == list && f.kind != "empty")
+}
+
 /// The list of records with the most fields, when one has enough to be records rather than a list of settings. A list
 /// only ever seen holding one record wraps the answer and is passed over for one that holds several: a page's state
 /// handed over as `clientData[0][1]` has every field of the page in that one "record", and its results in a list inside.
@@ -1499,6 +1508,21 @@ mod tests {
             assert!(d.iter().any(|p| p == want), "{want} in {d:?}");
         }
         assert!(!d.iter().any(|p| p.contains("photos[]")), "a record's link and date, not its photos': {d:?}");
+    }
+
+    /// Defaults chosen on one word's answer (its cards) are gone from another word's answer that lists its results
+    /// elsewhere (listings), however much of the page around them both answers share.
+    #[test]
+    fn defaults_whose_records_are_gone_from_an_answer_say_so() {
+        let page = |cards: serde_json::Value, listings: serde_json::Value| serde_json::json!({ "Ads": [{ "unit": "a" }, { "unit": "b" }, { "unit": "c" }], "Products": { "results": cards }, "Listings": { "cards": listings } });
+        let cards = serde_json::json!([{ "title": "iPhone 15", "price": "S$488" }, { "title": "iPhone 15 Pro", "price": "S$618" }]);
+        let listings = serde_json::json!([{ "title": "IKEA chair", "price": "S$20" }, { "title": "IKEA stool", "price": "S$9" }]);
+        let chosen = defaults(&paths(&page(cards.clone(), serde_json::json!(null))), "search listings with title and price", &["iphone 15".into()]);
+        assert!(chosen.first().is_some_and(|p| p.starts_with("Products.results[]")), "{chosen:?}");
+        assert!(!records_gone(&chosen, &paths(&page(cards, serde_json::json!(null)))), "the same word's answer holds them");
+        assert!(records_gone(&chosen, &paths(&page(serde_json::json!(null), listings.clone()))), "another word's answer lists elsewhere");
+        let again = defaults(&paths(&page(serde_json::json!(null), listings)), "search listings with title and price", &["ikea".into()]);
+        assert!(again.first().is_some_and(|p| p.starts_with("Listings.cards[]")), "chosen again on that answer: {again:?}");
     }
 
     /// Records keyed by their ids, alike in what they hold, are still read as one list, a field or two missing from some.

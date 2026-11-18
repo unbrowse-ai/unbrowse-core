@@ -755,7 +755,10 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             // Fields an agent said are the answer stay the defaults even on an answer that lacks them: a page that
             // came back without its records then reads as empty, for the agent to judge, never as other fields.
             // Defaults chosen before the rule could tell records from counts miss the records: they are chosen again.
-            let stale = !held || unbrowse_learn::fields::misses_the_records(&route.fields, &all) || route.stats.fields_rule < unbrowse_learn::fields::DEFAULTS_RULE;
+            let stale = !held
+                || unbrowse_learn::fields::misses_the_records(&route.fields, &all)
+                || unbrowse_learn::fields::records_gone(&route.fields, &all)
+                || route.stats.fields_rule < unbrowse_learn::fields::DEFAULTS_RULE;
             // What the call drew is what it answers with: the links of the markup it carried are the defaults,
             // whatever was chosen from the flags and notes around it, unless an agent said which fields are.
             let links_drawn: Vec<String> = drawn.iter().flat_map(|at| [format!("{at}.links[].text"), format!("{at}.links[].url")]).collect();
@@ -1429,7 +1432,10 @@ pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Valu
 /// the site; what the ask cost is written by `served_by_the_browser`.
 pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], v: serde_json::Value) -> serde_json::Value {
     let all = unbrowse_learn::fields::paths(&v);
-    let held = !route.fields.is_empty() && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len() && !unbrowse_learn::fields::misses_the_records(&route.fields, &all);
+    let held = !route.fields.is_empty()
+        && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len()
+        && !unbrowse_learn::fields::misses_the_records(&route.fields, &all)
+        && !unbrowse_learn::fields::records_gone(&route.fields, &all);
     let defaults = if held {
         route.fields.clone()
     } else {
