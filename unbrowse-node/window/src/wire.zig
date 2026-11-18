@@ -580,6 +580,7 @@ pub const Login = struct {
     ref: []const u8 = "",
     site: []const u8 = "",
     code: []const u8 = "",
+    from: []const u8 = "",
 };
 
 pub const Money = struct {
