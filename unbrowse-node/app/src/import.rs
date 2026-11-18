@@ -819,7 +819,7 @@ mod tests {
         assert_eq!(direct::open(&key, &seal(&key, &prefixed), true).as_deref(), Some(&b"s%3Asession-value"[..]));
         assert_eq!(direct::open(&key, &seal(&key, b"plain"), false).as_deref(), Some(&b"plain"[..]), "an older store has no prefix");
         let other = direct::derive(b"another browser's password");
-        assert!(direct::open(&other, &seal(&key, b"plain"), false).map_or(true, |p| p != b"plain"), "another key never opens it to the value");
+        assert!(direct::open(&other, &seal(&key, b"plain"), false).is_none_or(|p| p != b"plain"), "another key never opens it to the value");
         assert_eq!(direct::open(&key, b"v20abc", false), None, "another kind of seal isn't guessed at");
         let line = format!(".www.loom.example\x1fconnect.sid\x1f/\x1f{}\x1f1\x1f1\x1f1\x1f{}\x1f", 13_441_000_000_000_000i64 + 11_644_473_600_000_000, hex::encode_upper(seal(&key, &prefixed)));
         let c = direct::parse(&line).unwrap().cookie(&key, true).unwrap();
