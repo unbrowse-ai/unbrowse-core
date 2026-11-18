@@ -582,12 +582,12 @@ fn part_value(part: &Part, request: &crate::replay::Request, body: Option<&str>,
         // A cookie the session doesn't hold yet is signed over as nothing, as the page's own code signs before its
         // gateway has handed it the token (`replay::resigned` sends the call again once it has). The expression a body
         // carries reads it the same way (`Expr::Hash`).
-        Part::Cookie { name } => cookies.iter().find(|(k, _)| k == name).or_else(|| cookies.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))).map(|(_, v)| v.clone()).unwrap_or_default(),
+        Part::Cookie { name } => cookies.iter().find(|(k, _)| k == name).or_else(|| cookies.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))?.1.clone(),
         Part::Constant { value } => value.clone(),
         Part::Fresh { template } => render(template, now_ms, digits),
         Part::Query { key } => request.url.query_pairs().find(|(k, _)| k == key)?.1.into_owned(),
         Part::Header { name } => request.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name) && !k.eq_ignore_ascii_case("cookie"))?.1.clone(),
-        Part::CookiePiece { name, separator, index } => cookies.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()).unwrap_or_default().split(separator.as_str()).nth(*index)?.to_string(),
+        Part::CookiePiece { name, separator, index } => cookies.iter().find(|(k, _)| k == name)?.1.split(separator.as_str()).nth(*index)?.to_string(),
     })
 }
 
@@ -840,6 +840,27 @@ pub fn fit_by_search_by(sightings: &[Sighting<'_>], own: &str, constants: &[Stri
 pub fn compute_with(recipe: &Recipe, request: &crate::replay::Request, body: Option<&str>, cookies: &[(String, String)], now_ms: u64, mut digits: impl FnMut(usize) -> String) -> Option<String> {
     let parts: Option<Vec<String>> = recipe.parts.iter().map(|p| part_value(p, request, body, cookies, now_ms, &mut digits)).collect();
     Some(recipe.algo.hash(&parts?.join(&recipe.separator)))
+}
+
+/// The value a gateway's first call carries before the session holds the token it signs over: `compute_with` with each
+/// cookie the recipe reads and the call lacks taken as nothing in its place, as a page's own code signs before it has
+/// one. Only for that first call: a gateway that issues its own token answers it with the token, and the call is made
+/// again over what it handed over (`replay::resigned`). Every other part the call lacks still makes no value.
+pub fn compute_before_token(recipe: &Recipe, request: &crate::replay::Request, body: Option<&str>, cookies: &[(String, String)], now_ms: u64, digits: impl FnMut(usize) -> String) -> Option<String> {
+    let mut held = cookies.to_vec();
+    for part in &recipe.parts {
+        // Found as `part_value` finds it: a whole cookie by name ignoring case as a second chance, a piece by name.
+        let lacked = match part {
+            Part::Cookie { name } => !held.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)),
+            Part::CookiePiece { name, .. } => !held.iter().any(|(k, _)| k == name),
+            _ => continue,
+        };
+        let (Part::Cookie { name } | Part::CookiePiece { name, .. }) = part else { continue };
+        if lacked {
+            held.push((name.clone(), String::new()));
+        }
+    }
+    compute_with(recipe, request, body, &held, now_ms, digits)
 }
 
 /// The same, on the clock and a page's own random: what a call sends.
@@ -2039,6 +2060,24 @@ mod tests {
         assert_eq!(compute_with(&with(Part::Cookie { name: "sid".into() }), &req, None, &[], 0, |_| String::new()), None);
         assert_eq!(compute_with(&with(Part::Query { key: "nope".into() }), &req, None, &jar, 0, |_| String::new()), None);
         assert_eq!(compute_with(&with(Part::Header { name: "x-ts".into() }), &req, None, &jar, 0, |_| String::new()), None);
+    }
+
+    /// A gateway's first call, before the session holds the token its signature is over, is signed over nothing in the
+    /// token's place, whole or as a piece, as the page's own code does; a token it holds is used as it is; and any
+    /// other part the call lacks still makes no value.
+    #[test]
+    fn a_first_call_before_its_token_is_signed_over_nothing_in_its_place() {
+        let req = crate::replay::Request { method: "GET".into(), url: "https://api.shop.example/h5/list?t=17&data=%7B%7D".parse().unwrap(), exchange: 0, headers: vec![], body: None };
+        let piece = Part::CookiePiece { name: "_tk".into(), separator: "_".into(), index: 0 };
+        let with = |part: Part| Recipe { algo: Algo::Md5, separator: "&".into(), parts: vec![part, Part::Query { key: "t".into() }, Part::Query { key: "data".into() }] };
+        let none = |_: usize| String::new();
+        assert_eq!(compute_with(&with(piece.clone()), &req, None, &[], 0, none), None, "the general rule holds: no value from a gap");
+        assert_eq!(compute_before_token(&with(piece.clone()), &req, None, &[], 0, none), Some(Algo::Md5.hash("&17&{}")));
+        assert_eq!(compute_before_token(&with(Part::Cookie { name: "_tk".into() }), &req, None, &[], 0, none), Some(Algo::Md5.hash("&17&{}")));
+        let held = vec![("_tk".to_string(), "abc_999".to_string())];
+        assert_eq!(compute_before_token(&with(piece.clone()), &req, None, &held, 0, none), Some(Algo::Md5.hash("abc&17&{}")), "a held token is used");
+        assert_eq!(compute_before_token(&with(Part::Cookie { name: "_TK".into() }), &req, None, &held, 0, none), Some(Algo::Md5.hash("abc_999&17&{}")), "found ignoring case, not blanked");
+        assert_eq!(compute_before_token(&with(Part::Query { key: "nope".into() }), &req, None, &[], 0, none), None, "only a cookie is taken as nothing");
     }
 
     /// What a call sends is made on the real clock and fresh random digits: a recipe of constants is the same value
