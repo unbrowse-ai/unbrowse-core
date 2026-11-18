@@ -36,6 +36,9 @@ FAKE = textwrap.dedent(r'''
         final = sc.get("final", "")
         if sc.get("answer") is not None:
             final += "\n```json\n" + json.dumps(sc["answer"]) + "\n```"
+        if sc.get("sleep"):
+            import time
+            time.sleep(sc["sleep"])
         say({"type": "result", "result": final, "total_cost_usd": 0.01, "num_turns": 2})
     else:
         say({"type": "result", "result": os.environ["FAKE_JUDGE"], "total_cost_usd": 0.001})
@@ -66,11 +69,11 @@ class Fixture(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_bank(self, client, judge_text=judged(True), ids="u6:t1"):
+    def run_bank(self, client, judge_text=judged(True), ids="u6:t1", more=()):
         os.environ["FAKE_CLIENT"] = json.dumps(client)
         os.environ["FAKE_JUDGE"] = judge_text
         run_gate.main(["run", "--mcp", "mcp.json", "--out", str(self.out), "--claude", str(self.claude),
-                       "--bank", str(self.bank), "--ids", ids, "--jobs", "1", "--timeout", "60"])
+                       "--bank", str(self.bank), "--ids", ids, "--jobs", "1", "--timeout", "60", *more])
         return run_gate.load_results(str(self.out))
 
     def calls(self):
@@ -138,6 +141,51 @@ class Runner(Fixture):
         self.assertIn("--strict-mcp-config", args)
         for tool in ("Bash", "WebFetch", "WebSearch", "Read", "Write"):
             self.assertIn(tool, args[args.index("--disallowedTools") + 1].split(","))
+
+
+# A stand-in node: a process that holds `mb` MB, its pid in a file the way scratch-node.sh writes node.pid.
+NODE = "import sys, time\nheld = bytearray(int(sys.argv[1]) << 20)\nfor i in range(0, len(held), 4096):\n    held[i] = 1\ntime.sleep(120)\n"
+
+
+class TheNodesMemory(Fixture):
+    """G09 (UNB-208): the bank records each task's peak node memory, and a node killed at the cap is a fail: memory."""
+
+    def node(self, mb):
+        import subprocess
+        p = subprocess.Popen([sys.executable, "-c", NODE, str(mb)])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        pid = pathlib.Path(self.tmp.name) / "node.pid"
+        pid.write_text(f"{p.pid}\n")
+        for _ in range(100):
+            if (run_gate.rss_mb(p.pid) or 0) >= mb:
+                break
+            import time
+            time.sleep(0.05)
+        return p, pid
+
+    def test_each_task_records_the_nodes_peak_memory(self):
+        _, pid = self.node(64)
+        res = self.run_bank({"tool_text": "rows", "answer": ANSWERED, "sleep": 1},
+                            more=["--node-pid-file", str(pid), "--rss-every", "0.2"])
+        self.assertEqual(res["u6:t1"]["outcome"], "right")
+        self.assertGreaterEqual(res["u6:t1"]["node_peak_rss_mb"], 64)
+        self.assertLess(res["u6:t1"]["node_peak_rss_mb"], run_gate.RSS_CAP_MB)
+
+    def test_a_node_killed_at_the_cap_is_a_fail_for_memory_never_a_rerun(self):
+        p, pid = self.node(96)
+        res = self.run_bank({"tool_text": "rows", "answer": ANSWERED, "sleep": 2}, ids="u6:t1,u6:t2",
+                            more=["--node-pid-file", str(pid), "--rss-every", "0.2", "--rss-cap-mb", "64"])
+        self.assertIsNotNone(p.poll(), "the node over its cap was stopped")
+        killed = [r for r in res.values() if r.get("fail_reason") == "memory"]
+        self.assertEqual(len(killed), 1, res)
+        self.assertEqual(killed[0]["outcome"], "error")
+        self.assertGreaterEqual(killed[0]["node_peak_rss_mb"], 64)
+        self.assertEqual([c for c in self.calls() if not c["client"]], [], "a memory kill goes to no judge")
+        self.assertEqual(len(res), 1, "no task starts on a node that was stopped")
+
+    def test_no_node_named_records_nothing(self):
+        res = self.run_bank({"tool_text": "rows", "answer": ANSWERED})
+        self.assertNotIn("node_peak_rss_mb", res["u6:t1"])
 
 
 # The step in .github/workflows/gate-bank.yml that holds the credential runs each .args file with this, and nothing of

@@ -2457,7 +2457,7 @@ fn each_mcp_client_browses_in_its_own_session() {
         h.insert("mcp-session-id", sid.parse().unwrap());
         h
     };
-    let a = Agent { auto: false, index: 3, name: "a".into(), address: String::new(), cap_usdc: 0.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, cap_set: false, payers: vec![] };
+    let a = Agent { auto: false, index: 3, name: "a".into(), address: String::new(), cap_usdc: 0.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, cap_set: false, payers: vec![], gateway: None };
     let session = |h: &HeaderMap, args: Value| browse_session(&a, &text_arg(&in_mcp_session(h, args), "session"));
     let (s1, s2) = (session(&with(&one), json!({ "do": ["snapshot"] })), session(&with(&two), json!({ "do": ["snapshot"] })));
     assert_ne!(s1, s2, "two clients on one key are two sessions");
@@ -2549,6 +2549,22 @@ fn an_agent_shown_no_login_is_told_how_to_make_one() {
         let text = PRIMITIVES.iter().find(|p| p.tool == tool).unwrap().description;
         assert!(text.contains("vault:new:<site>:<account>"), "{tool}: {text}");
     }
+}
+
+/// A web login the owner saved in the login keychain is listed for an agent to fill, by name and never its password,
+/// until the vault holds it: then it is the vault's, listed once.
+#[test]
+fn a_login_keychain_login_is_listed_until_the_vault_keeps_it() {
+    let home = store::scratch_home("keychain-listed");
+    store::use_home(&home);
+    crate::keychain_logins::keep_in_test(&[("github.com", "me", Some("not-shown")), ("listed-twice.example", "me", Some("x"))]);
+    store::write_json(&home.join("vault.json"), &unbrowse_files::VAULT, &json!([{ "site": "listed-twice.example", "account": "me", "kind": "stored", "created": 0 }])).unwrap();
+    let view = logins_view();
+    assert!(!view.to_string().contains("not-shown"), "{view}");
+    assert_eq!(view["logins"], json!([{ "ref": "vault:listed-twice.example:me", "site": "listed-twice.example" }, { "ref": "vault:github.com:me", "site": "github.com", "from": "login keychain" }]));
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_logins").unwrap();
+    crate::apischema::check(&(p.returns)(), &view, &crate::apischema::types()).unwrap();
+    crate::keychain_logins::keep_in_test(&[]);
 }
 
 /// An agent is told before it asks whether the owner can be asked at all, and that a check asking for a person is one

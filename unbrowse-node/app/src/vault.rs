@@ -767,14 +767,65 @@ pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Zeroizing
         let key = unbrowse_core::CodeKey::parse(&key).ok_or("the kept one-time code key no longer reads")?;
         return Ok(Zeroizing::new(key.now().to_string()));
     }
-    if list().iter().any(|l| l.site == r.site && l.account == r.account) {
+    if let Some(l) = list().into_iter().find(|l| l.site == r.site && l.account == r.account) {
+        // A stored login whose secret the vault no longer holds (one an older build kept in the system's keystore) is
+        // given its password back from the login keychain when the keychain has it.
+        if l.kind != "derived" && keep.find(Slot::Password, &r.site, &r.account)?.is_none() {
+            if let Some(password) = from_login_keychain(keep, r, true)? {
+                return Ok(password);
+            }
+        }
         return reveal(keep, keys, &r.site, &r.account);
     }
     if !r.new {
-        return Err(missing(r));
+        return from_login_keychain(keep, r, false)?.ok_or_else(|| missing(r));
     }
     let root = RootKey::load(keys).map_err(|e| e.to_string())?;
     Ok(derived(&root, &r.site, &r.account, next_counter(&list(), &r.site), DERIVATION))
+}
+
+/// A password the vault doesn't hold, from the owner's login keychain (`keychain_logins`, `vault.from-login-keychain`),
+/// kept in the vault as it is used: sealed under the node's key before it goes anywhere, so the keychain is asked for
+/// each login once and every later use is the vault's. `listed`: the vault lists the login already and has lost its
+/// password (an older build kept it in the system's keystore), so only the password is sealed, under the login it has.
+/// `None` when the keychain lists no such login. Its callers have already held the login to its own site
+/// (`Ref::fits_page` for a page, `fill_inputs`' checks for a route).
+fn from_login_keychain(keep: &Keep, r: &Ref, listed: bool) -> Result<Option<Zeroizing<String>>, String> {
+    let Some(saved) = crate::keychain_logins::find(&r.site, &r.account) else { return Ok(None) };
+    let Some(password) = crate::keychain_logins::password(&saved)? else { return Ok(None) };
+    if password.is_empty() {
+        return Ok(None);
+    }
+    if !listed {
+        add(keep, &r.site, &r.account, "stored", Some(&password), "Login keychain")?;
+        return Ok(Some(password));
+    }
+    keep.put(Slot::Password, &r.site, &r.account, &password)?;
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "Login keychain".into(),
+        site: r.site.clone(),
+        what: "Gave a login back the password it had lost".into(),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(Some(password))
+}
+
+/// Takes `account` on `site` from the login keychain into the vault now, on the owner's word (`vault keychain take`),
+/// rather than on its first use.
+pub fn take_from_login_keychain(keep: &Keep, site: &str, account: &str) -> Result<Login, String> {
+    let r = Ref::parse(&format!("vault:{site}:{account}")).ok_or("enter the site's address and the account, like github.com me")?;
+    let listed = list().iter().any(|l| l.site == r.site && l.account == r.account);
+    if listed && keep.find(Slot::Password, &r.site, &r.account)?.is_some() {
+        return Err(format!("{} is already in the vault", r.name()));
+    }
+    from_login_keychain(keep, &r, listed)?.ok_or_else(|| format!("the login keychain lists no web login for {} on {}", r.account, r.site))?;
+    list().into_iter().find(|l| l.site == r.site && l.account == r.account).ok_or_else(|| "the login didn't stay in the vault".into())
 }
 
 /// The secret `r` names, when the vault holds one: `None` for a stored login whose secret isn't sealed here (one an
@@ -783,7 +834,9 @@ pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Zeroizing
 pub fn held_secret(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Option<Zeroizing<String>>, String> {
     match list().into_iter().find(|l| l.site == r.site && l.account == r.account) {
         Some(l) if l.kind != "derived" && !r.code => keep.find(Slot::Password, &r.site, &r.account),
-        _ => secret_for(keep, keys, r).map(Some),
+        Some(_) => secret_for(keep, keys, r).map(Some),
+        // Nothing held: never the login keychain, which would ask the owner for a password only to hide it.
+        None => Ok(None),
     }
 }
 
@@ -997,6 +1050,9 @@ pub struct Imported {
     pub codes: usize,
     /// Already in the vault, or in the file twice: the vault's own is kept.
     pub known: usize,
+    /// In the vault with no password it can read (an older build kept it in the system's keystore): the export's
+    /// password now fills it.
+    pub restored: usize,
     pub skipped: Vec<Skipped>,
 }
 
@@ -1272,8 +1328,16 @@ pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported
     let mut all = list();
     let mut done = Imported::default();
     for l in logins {
-        if all.iter().any(|k| k.site == l.site && k.account == l.account) {
-            done.known += 1;
+        if let Some(had) = all.iter().find(|k| k.site == l.site && k.account == l.account) {
+            // A stored login whose password the vault can't read (one an older build kept in the system's keystore,
+            // which `vault.unlock-once` never reads) isn't in the vault in any way that fills a page: the export's
+            // password is sealed for it, under the login it already has.
+            let unreadable = had.kind == "stored" && matches!(keep.find(Slot::Password, &l.site, &l.account), Ok(None));
+            if unreadable && keep.put(Slot::Password, &l.site, &l.account, &l.password).is_ok() {
+                done.restored += 1;
+            } else {
+                done.known += 1;
+            }
             continue;
         }
         if keep.put(Slot::Password, &l.site, &l.account, &l.password).is_err() {
@@ -1297,13 +1361,13 @@ pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported
         at: store::now(),
         who: who.into(),
         site: String::new(),
-        what: format!("Imported {} logins", done.added),
+        what: format!("Imported {} logins", done.added + done.restored),
         kind: "vault".into(),
         result: "done".into(),
         ms: None,
         unb: None,
         tx: None,
-        note: (done.known > 0).then(|| format!("{} already in the vault", done.known)),
+        note: (done.known + done.restored > 0).then(|| format!("{} already in the vault, {} of them given back the password they had lost", done.known + done.restored, done.restored)),
     });
     Ok(done)
 }
@@ -1379,6 +1443,47 @@ mod tests {
         assert!(said.contains("sign-up") && said.contains("already exists"), "{said}");
         let named = Ref::parse("vault:new:new-shop.example:someone").unwrap();
         assert!(secret_for(&keep, &keys, &named).is_ok(), "the reference the error names makes the login's password");
+    }
+
+    /// A login the vault doesn't hold but the login keychain does is read from the keychain on its first use and kept
+    /// in the vault, so its next use reads the vault: the keychain is asked for it once. One the owner refused is
+    /// missing, and the vault keeps nothing for it; the hiding pass never asks the keychain at all.
+    #[test]
+    fn a_login_keychain_login_is_kept_in_the_vault_on_first_use() {
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        crate::keychain_logins::keep_in_test(&[("accounts.keychain-site.example", "me@example.com", Some("from-the-keychain")), ("keychain-site.example", "denied", None)]);
+        let r = Ref::parse("vault:keychain-site.example:me@example.com").unwrap();
+        assert!(held_secret(&keep, &keys, &r).unwrap().is_none(), "hiding never reads the keychain");
+        assert!(!list().iter().any(|l| l.account == "me@example.com"));
+        assert_eq!(secret_for(&keep, &keys, &r).unwrap().as_str(), "from-the-keychain");
+        let kept = list().into_iter().find(|l| l.site == "keychain-site.example" && l.account == "me@example.com").expect("kept in the vault");
+        assert_eq!(kept.kind, "stored");
+        crate::keychain_logins::keep_in_test(&[]);
+        assert_eq!(secret_for(&keep, &keys, &r).unwrap().as_str(), "from-the-keychain", "the second use is the vault's");
+        crate::keychain_logins::keep_in_test(&[("keychain-site.example", "denied", None)]);
+        let refused = secret_for(&keep, &keys, &Ref::parse("vault:keychain-site.example:denied").unwrap()).unwrap_err();
+        assert!(refused.contains("said no"), "{refused}");
+        assert!(!list().iter().any(|l| l.account == "denied"));
+    }
+
+    /// A login the vault lists but lost the password of (an older build kept it in the system's keystore) gets it back
+    /// from the login keychain on its next use, under the same login: no second login, and the next use is the vault's.
+    #[test]
+    fn a_login_that_lost_its_password_gets_it_back_from_the_login_keychain() {
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        let lost = Login { site: "lost-pw.example".into(), account: "me".into(), kind: "stored".into(), counter: 0, created: 0, code: false, derivation: DERIVATION };
+        let mut all = list();
+        all.push(lost);
+        store::write_json(&path(), &unbrowse_files::VAULT, &all).unwrap();
+        let r = Ref::parse("vault:lost-pw.example:me").unwrap();
+        assert!(secret_for(&keep, &keys, &r).unwrap_err().contains("import the login again"), "nothing in the keychain: still lost");
+        crate::keychain_logins::keep_in_test(&[("lost-pw.example", "me", Some("found-again"))]);
+        assert_eq!(secret_for(&keep, &keys, &r).unwrap().as_str(), "found-again");
+        assert_eq!(list().iter().filter(|l| l.site == "lost-pw.example").count(), 1, "the same login, not a second");
+        crate::keychain_logins::keep_in_test(&[]);
+        assert_eq!(secret_for(&keep, &keys, &r).unwrap().as_str(), "found-again", "the next use is the vault's");
     }
 
     /// Two accounts on one site are two logins: one found out says nothing of the other, and rotating one moves it past
@@ -1541,6 +1646,29 @@ mod tests {
         assert!(read_export(r#"{"encrypted":true,"encKeyValidation_DO_NOT_EDIT":"x","data":"y"}"#).unwrap_err().contains("encrypted"));
         assert_eq!(read_export(r#"{"credentialId":"x","relyingParty":"a.example","privateKey":"k"}"#).unwrap().0, []);
         assert!(is_json(" {") && is_json("\u{feff}[") && !is_json("url,username,password\n"));
+    }
+
+    /// A login an older build kept in the system's keystore is in the index with no password the vault can read: an
+    /// import used to skip it as "already in the vault", so re-importing the owner's export never repaired it. Now the
+    /// export's password fills it, once; a derived login (its password is made, never stored) is left as it is.
+    #[test]
+    fn an_import_gives_back_a_password_the_vault_could_not_read() {
+        let home = crate::store::scratch_home("vault-import-restores");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let keep = Keep::sealed(&keys, &home).unwrap();
+        let old = |site: &str, kind: &str| Login { site: site.into(), account: "me".into(), kind: kind.into(), counter: 0, created: 1, code: false, derivation: DERIVATION };
+        store::write_json(&path(), &unbrowse_files::VAULT, &vec![old("lost.example", "stored"), old("made.example", "derived")]).unwrap();
+        assert!(keep.find(Slot::Password, "lost.example", "me").unwrap().is_none(), "the older build's password isn't readable");
+        let csv = "name,url,username,password,note\nLost,https://lost.example/login,me,pw-lost,\nMade,https://made.example/,me,pw-made,\nNew,https://new.example/,me,pw-new,\n";
+        let done = import(&keep, csv, "You", &mut |_: &App| None).unwrap();
+        assert_eq!((done.added, done.restored, done.known), (1, 1, 1), "new added, the lost one restored, the derived one kept");
+        assert_eq!(keep.get(Slot::Password, "lost.example", "me").unwrap().as_str(), "pw-lost");
+        assert!(keep.find(Slot::Password, "made.example", "me").unwrap().is_none(), "a derived login is given no stored password");
+        assert_eq!(list().len(), 3, "the restored login is the one already listed, not a second");
+        let again = import(&keep, csv, "You", &mut |_: &App| None).unwrap();
+        assert_eq!((again.added, again.restored, again.known), (0, 0, 3), "once restored, it is simply in the vault");
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// External security review round 3, 2026-11-04. Any site can claim an app on its own page, so the owner sees each
