@@ -510,7 +510,7 @@ class UnbrowseNode:
     def logins(self) -> List[Login]:
         """Logins saved on the node, as references (``vault:<site>:<account>``). Values never leave the node."""
         r: wire.LoginsResult = self._primitive("unbrowse_logins", {})
-        return [Login(ref=x.get("ref", ""), site=x.get("site", ""), code=x.get("code")) for x in (r or {}).get("logins") or []]
+        return [Login(ref=x.get("ref", ""), site=x.get("site", ""), code=x.get("code"), from_=x.get("from")) for x in (r or {}).get("logins") or []]
 
     def cards(self) -> List[Card]:
         """Payment cards saved on the node, each by its label and last four digits, with a reference for every field a

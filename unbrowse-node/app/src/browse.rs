@@ -1531,7 +1531,16 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         note: (!out.ok).then(|| err.chars().take(200).collect()),
     });
     if !out.ok {
-        return Err(if err.is_empty() { text } else { err });
+        let said = if err.is_empty() { text } else { err };
+        // A ref that went stale, or an element something covers: the page's elements now come with the error, so the
+        // next step is one that works, not the same click again (UNB-144).
+        let fresh = needs_fresh_refs(&said)
+            .then(|| run(&site, Some(&tab), &["snapshot", "-i"]).ok())
+            .flatten()
+            .map(Said::of)
+            .filter(|s| s.ok)
+            .map(|s| unsaid(&site, s.out).trim_end().to_string());
+        return Err(with_fresh_refs(said, fresh.as_deref()));
     }
     if let (Some("fill" | "type"), Some(value)) = (args.first().map(String::as_str), args.get(2).filter(|v| v.trim().len() >= 2)) {
         let mut typed = TYPED.locked();
@@ -1554,6 +1563,50 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         }
     }
     Ok(text)
+}
+
+/// Whether a failed command's error is one a fresh look at the page answers: a ref from a snapshot the page has
+/// moved on from, or an element another one covers.
+fn needs_fresh_refs(said: &str) -> bool {
+    said.contains("Unknown ref: ") || said.contains("is covered by <")
+}
+
+/// A stale or covered ref's error, said with the next step that works. Measured on the Deck's sessions (1 to 15 Nov):
+/// "Unknown ref" came after a click or `open` that loaded another page, the agent still holding the refs of the one
+/// before; a covered element was most often under a banner, a dialog or a cookie notice, whose control the agent
+/// never got. `snapshot` is the page's elements now (`snapshot -i`), when the browser could give them: the refs in it
+/// are the ones the browser holds from here on.
+fn with_fresh_refs(said: String, snapshot: Option<&str>) -> String {
+    let mut out = said.clone();
+    if said.contains("Unknown ref: ") {
+        out.push_str(": the page changed since the snapshot that ref came from (a click or a page load renumbers its elements), so that ref is gone.");
+    } else if said.contains("is covered by <") {
+        if said.contains("(a cookie or consent banner)") {
+            out.push_str("\nIt is a cookie or consent banner: accept or close it, then try again.");
+        }
+        if let Some(r) = covering_ref(&said, snapshot.unwrap_or_default()) {
+            out.push_str(&format!("\nThe cover's control is {r}: click it to get the cover out of the way, then try again."));
+        }
+    } else {
+        return said;
+    }
+    match snapshot.filter(|s| !s.trim().is_empty()) {
+        Some(s) => out.push_str(&format!("\nThe page's elements now, with the refs to use:\n{s}")),
+        None => out.push_str(" Take a new snapshot (snapshot -i) for the page's elements now."),
+    }
+    out
+}
+
+/// The ref, in `snapshot`, of the control the browser says the cover holds (`which holds button "Accept all"`):
+/// the first element of that role and name.
+fn covering_ref(said: &str, snapshot: &str) -> Option<String> {
+    let held = said.split(", which holds ").nth(1)?;
+    let (role, rest) = held.split_once(' ')?;
+    let name = rest.strip_prefix('"')?.split('"').next()?;
+    let line = snapshot.lines().find(|l| l.trim_start().starts_with(&format!("- {role} \"{name}\"")))?;
+    let at = line.find("ref=")? + 4;
+    let r: String = line[at..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    (!r.is_empty()).then(|| format!("@{r}"))
 }
 
 /// What the browser said to one command: whether it did it, and what it printed.
@@ -3133,6 +3186,38 @@ fn exchange_lines(lines: &str) -> impl Iterator<Item = (String, serde_json::Valu
     })
 }
 
+/// The file a step downloaded, when it did. The browser says so itself (a `download` line of the browsing log, with
+/// the name it saves the file under): it never finishes loading a download as an answer, so a live download leaves no
+/// exchange. Failing that, an answer the site sent as an attachment (`Content-Disposition: attachment`), named as the
+/// site named it, else by the last piece of its address. A click that sets one off leaves the page as it was, and is
+/// done, not a control that did nothing.
+pub fn downloaded_in(lines: &str) -> Option<String> {
+    let last_piece = |address: &str| url::Url::parse(address).ok()?.path_segments()?.next_back().filter(|s| !s.is_empty()).map(String::from);
+    let said = lines.lines().filter(|l| l.contains("\"download\"")).find_map(|l| {
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        (v["type"] == "download").then(|| {
+            let named = v["name"].as_str().filter(|n| !n.is_empty()).map(String::from);
+            named.or_else(|| last_piece(v["url"].as_str()?)).unwrap_or_else(|| "a file".into())
+        })
+    });
+    if said.is_some() {
+        return said;
+    }
+    exchange_lines(lines).find_map(|(_, v)| {
+        let headers = v["entry"]["response"]["headers"].as_array()?;
+        let disposition = headers.iter().find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("content-disposition")))?["value"].as_str()?.to_string();
+        if !disposition.trim_start().to_ascii_lowercase().starts_with("attachment") {
+            return None;
+        }
+        let named = disposition.split(';').map(str::trim).find_map(|p| p.strip_prefix("filename=").map(|f| f.trim_matches('"').to_string())).filter(|f| !f.is_empty());
+        let by_address = || {
+            let url = url::Url::parse(v["entry"]["request"]["url"].as_str()?).ok()?;
+            url.path_segments()?.next_back().filter(|s| !s.is_empty()).map(String::from)
+        };
+        Some(named.or_else(by_address).unwrap_or_else(|| "a file".into()))
+    })
+}
+
 /// The main document at `at` among a step's lines of the browsing log, the last one if it was loaded more than once:
 /// the page the step landed on, with its status and body. A frame's document at another address is not it.
 pub fn landed_in(lines: &str, at: &str) -> Option<unbrowse_learn::trace::Exchange> {
@@ -3377,6 +3462,28 @@ mod tests {
 
     /// The same rule on another site's walk: a registrar's control panel, opened signed out, landed on its sign-in on
     /// another host of the site, which names the panel by its path alone.
+    /// A click that downloads a file (Apple's "Download" for a new certificate) leaves the page as it was, and used to
+    /// read as a control that did nothing, needing a sign-in. A step's own traffic says it downloaded: an answer sent as
+    /// an attachment, named as the site named it, else by its address; an ordinary answer downloaded nothing.
+    #[test]
+    fn a_click_that_downloaded_a_file_did_something() {
+        let line = |url: &str, headers: serde_json::Value| format!("{}\n", serde_json::json!({ "type": "exchange", "resourceType": "Document", "entry": { "request": { "method": "GET", "url": url, "headers": [] }, "response": { "status": 200, "headers": headers, "content": { "mimeType": "application/octet-stream" } } } }));
+        let cert = line("https://developer.apple.example/services-account/download?type=cer", serde_json::json!([{ "name": "Content-Disposition", "value": "attachment; filename=\"developerID_application.cer\"" }]));
+        assert_eq!(downloaded_in(&cert).as_deref(), Some("developerID_application.cer"));
+        let unnamed = line("https://files.example/reports/q3.pdf", serde_json::json!([{ "name": "content-disposition", "value": "attachment" }]));
+        assert_eq!(downloaded_in(&unnamed).as_deref(), Some("q3.pdf"), "named by its address when the site names nothing");
+        let page = line("https://files.example/reports", serde_json::json!([{ "name": "Content-Disposition", "value": "inline" }]));
+        assert_eq!(downloaded_in(&page), None, "an answer shown in the page is no download");
+        assert_eq!(downloaded_in(&line("https://files.example/", serde_json::json!([]))), None);
+        // Live, the browser writes no exchange for a download (GitHub's release files, sent through a redirect to
+        // another host, left only the redirect): its own word that it started one is what the step goes on.
+        let redirect = line("https://code.example/releases/download/v2/checksums.txt", serde_json::json!([{ "name": "location", "value": "https://assets.example/blob/82d5?sig=x" }]));
+        let said = |name: &str| format!("{redirect}{}\n", serde_json::json!({ "type": "download", "t": 1.0, "url": "https://assets.example/blob/82d5?sig=x", "name": name }));
+        assert_eq!(downloaded_in(&redirect), None, "a redirect alone downloaded nothing");
+        assert_eq!(downloaded_in(&said("checksums.txt")).as_deref(), Some("checksums.txt"));
+        assert_eq!(downloaded_in(&said("")).as_deref(), Some("82d5"), "unnamed, it goes by its address");
+    }
+
     #[test]
     fn a_page_opened_onto_a_sign_in_that_names_it_needs_the_owner() {
         use super::{came_to, Came, Look};
@@ -3558,6 +3665,25 @@ mod tests {
         assert!(browser_went(true, true), "it said it closed, and its door lingers a moment");
         assert!(browser_went(false, false), "the close failed on a browser that died");
         assert!(!browser_went(false, true), "still running, every hold stands");
+    }
+
+    /// UNB-144, the Deck's cases replayed on what the browser says: a stale ref comes back with the page's elements
+    /// now, and a covered one with what covers it and the ref of the control that moves it.
+    #[test]
+    fn a_stale_or_covered_ref_comes_back_with_the_next_step() {
+        let now = "- link \"Homepage\" [ref=e1]\n- button \"Accept all\" [ref=e7]\n- button \"Sign in\" [ref=e8]";
+        let said = with_fresh_refs("✗ Unknown ref: e33".into(), Some(now));
+        assert!(said.starts_with("✗ Unknown ref: e33: the page changed") && said.ends_with(now), "{said}");
+        let said = with_fresh_refs("✗ Unknown ref: e33".into(), None);
+        assert!(said.contains("snapshot -i"), "{said}");
+        let covered = "✗ Element '@e8' is covered by <div.cc-window inside div#cookieConsent (a cookie or consent banner), which holds button \"Accept all\"> at its click point, so the input would land on that element instead.";
+        let said = with_fresh_refs(covered.into(), Some(now));
+        assert!(said.contains("It is a cookie or consent banner") && said.contains("The cover's control is @e7") && said.ends_with(now), "{said}");
+        let plain = "✗ Element '@e81' is covered by <div.r7fnGb inside div#yDmH0d> at its click point";
+        let said = with_fresh_refs(plain.into(), Some(now));
+        assert!(!said.contains("cover's control") && said.ends_with(now), "no control named, none guessed: {said}");
+        assert_eq!(with_fresh_refs("✗ Element not found: #x".into(), Some(now)), "✗ Element not found: #x");
+        assert!(needs_fresh_refs("✗ Unknown ref: e3") && needs_fresh_refs(plain) && !needs_fresh_refs("✗ Timeout"));
     }
 
     /// A tab the node closed itself is said to its session, by the command that would otherwise have found a new, empty

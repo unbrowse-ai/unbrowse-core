@@ -2755,6 +2755,9 @@
         },
         "code": {
           "type": "string"
+        },
+        "from": {
+          "type": "string"
         }
       },
       "required": [
@@ -4921,6 +4924,9 @@
         "known": {
           "type": "integer"
         },
+        "restored": {
+          "type": "integer"
+        },
         "skipped": {
           "type": "array",
           "items": {
@@ -4945,6 +4951,7 @@
         "added",
         "codes",
         "known",
+        "restored",
         "skipped"
       ],
       "additionalProperties": false
@@ -5743,7 +5750,7 @@
     },
     {
       "tool": "unbrowse_logins",
-      "description": "Vault logins and cards as refs, never a password, code or number: fill <ref> in unbrowse_browse and the node types it. Login: ref vault:<site>:<account>, code vault:code:<site>:<account> if the vault makes its two-step codes. Card: label, last four, refs for number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only if the owner has the vault keep codes. New account, no login needed: on sign-up fill the password box (and its repeat) with vault:new:<site>:<account> (account: the username or email used); the node makes, types and keeps it, listed from then on. You never see or write a password (as the reply's sign_up says). Not listed for an existing account, or a card (only ever the owner's): ask the owner.",
+      "description": "Vault logins and cards as refs, never a password, code or number: fill <ref> in unbrowse_browse and the node types it. Login: ref vault:<site>:<account>, code vault:code:<site>:<account> if the vault makes its two-step codes; from: login keychain for one saved in the owner's macOS login keychain (filled the same way; macOS may ask the owner once, then the vault keeps it). Card: label, last four, refs for number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only if the owner has the vault keep codes. New account, no login needed: on sign-up fill the password box (and its repeat) with vault:new:<site>:<account> (account: the username or email used); the node makes, types and keeps it, listed from then on. You never see or write a password (as the reply's sign_up says). Not listed for an existing account, or a card (only ever the owner's): ask the owner.",
       "method": "GET",
       "path": "/v1/logins",
       "renamed": [],

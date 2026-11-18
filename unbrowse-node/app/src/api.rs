@@ -532,7 +532,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "GET",
         path: "/v1/logins",
         renamed: &[],
-        description: "Vault logins and cards as refs, never a password, code or number: fill <ref> in unbrowse_browse and the node types it. Login: ref vault:<site>:<account>, code vault:code:<site>:<account> if the vault makes its two-step codes. Card: label, last four, refs for number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only if the owner has the vault keep codes. New account, no login needed: on sign-up fill the password box (and its repeat) with vault:new:<site>:<account> (account: the username or email used); the node makes, types and keeps it, listed from then on. You never see or write a password (as the reply's sign_up says). Not listed for an existing account, or a card (only ever the owner's): ask the owner.",
+        description: "Vault logins and cards as refs, never a password, code or number: fill <ref> in unbrowse_browse and the node types it. Login: ref vault:<site>:<account>, code vault:code:<site>:<account> if the vault makes its two-step codes; from: login keychain for one saved in the owner's macOS login keychain (filled the same way; macOS may ask the owner once, then the vault keeps it). Card: label, last four, refs for number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only if the owner has the vault keep codes. New account, no login needed: on sign-up fill the password box (and its repeat) with vault:new:<site>:<account> (account: the username or email used); the node makes, types and keeps it, listed from then on. You never see or write a password (as the reply's sign_up says). Not listed for an existing account, or a card (only ever the owner's): ask the owner.",
         schema: || json!({ "type": "object", "properties": {} }),
         returns: || json!({ "type": "object", "properties": { "logins": list(r("Login")), "cards": list(r("Card")), "sign_up": { "type": "string" } }, "required": ["logins", "cards", "sign_up"], "additionalProperties": false }),
         sdk: &["logins", "cards"],
@@ -925,13 +925,21 @@ pub(super) const SIGN_UP: &str = "To make a new account, fill the sign-up page's
 /// login's password and its one-time code are typed by the node, never told, and so is a card.
 fn logins_view() -> Value {
     let codes = store::load_settings().keep_card_codes;
-    json!({ "sign_up": SIGN_UP, "logins": vault::list().into_iter().map(|l| {
+    let kept = vault::list();
+    // The owner's login keychain's web logins the vault doesn't hold yet, by name only (listing them reads no password,
+    // so it asks nothing): filling one reads it from the keychain once and keeps it in the vault (`keychain_logins`).
+    let in_keychain: Vec<Value> = crate::keychain_logins::listed()
+        .into_iter()
+        .filter(|s| !kept.iter().any(|l| l.site == s.server && l.account == s.account))
+        .map(|s| json!({ "ref": format!("vault:{}:{}", s.server, s.account), "site": s.server, "from": "login keychain" }))
+        .collect();
+    json!({ "sign_up": SIGN_UP, "logins": kept.into_iter().map(|l| {
             let mut v = json!({ "ref": format!("vault:{}:{}", l.site, l.account), "site": l.site });
             if l.code {
                 v["code"] = json!(format!("vault:code:{}:{}", l.site, l.account));
             }
             v
-        }).collect::<Vec<_>>(),
+        }).chain(in_keychain).collect::<Vec<_>>(),
         // A card by its label and last four digits, with the reference for each field a checkout asks for. Filling one
         // asks the owner to approve the payment first. The security code's reference only for a card kept with one, while
         // the owner keeps them (#185): otherwise the owner types it on the page.
