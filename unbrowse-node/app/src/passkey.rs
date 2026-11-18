@@ -998,6 +998,9 @@ struct Page {
     held: Option<usize>,
     /// The page script's id in the browser, so a new count replaces it.
     script: Option<String>,
+    /// Whether its authenticator answers with no one present, as last set: off while the site's passkeys wait on the
+    /// owner's yes, except for the moment an approval lets one sign-in through.
+    presence: Option<bool>,
 }
 
 /// The page function the page script reports each passkey request through.
@@ -1236,7 +1239,7 @@ impl Watcher<'_> {
         if !lost {
             let _ = self.cdp.send_command("Runtime.addBinding", Some(json!({ "name": BINDING })), Some(&session)).await;
         }
-        let mut page = Page { session, authenticator, held: None, script: None };
+        let mut page = Page { session, authenticator, held: None, script: None, presence: None };
         let held = list_in(self.dir).iter().filter(|p| fits(&p.site, self.site())).count();
         self.tell(&mut page, held).await;
         Ok(page)
@@ -1428,16 +1431,37 @@ impl Watcher<'_> {
         });
     }
 
+    /// Has every page's authenticator answer with no one present only where it may: never while the site's passkeys wait
+    /// on the owner's yes, save a page an approval is open for. A page whose authenticator was armed before such a
+    /// passkey was kept (a tab already open) is brought in line too, or its sign-in, the autofill kind included, would
+    /// go through unasked.
+    async fn presence_in_line(&mut self) {
+        let alone = !needs_approval(self.dir, self.site());
+        let mut changes = Vec::new();
+        for page in self.pages.values() {
+            let on = alone || self.presence_on.contains_key(&page.session);
+            if page.presence != Some(on) && !page.authenticator.is_empty() {
+                changes.push((page.session.clone(), page.authenticator.clone(), on));
+            }
+        }
+        for (session, authenticator, on) in changes {
+            let set = self.cdp.send_command("WebAuthn.setAutomaticPresenceSimulation", Some(json!({ "authenticatorId": authenticator, "enabled": on })), Some(&session)).await;
+            if set.is_ok() {
+                if let Some(p) = self.pages.values_mut().find(|p| p.session == session) {
+                    p.presence = Some(on);
+                }
+            }
+        }
+    }
+
     /// Lets a page's authenticator sign again only by the owner's yes: after the sign-in it was for, or once `stale`
     /// a while has passed with none.
     async fn presence_off(&mut self, stale: bool) {
         let ids: Vec<String> = self.presence_on.iter().filter(|(_, at)| !stale || at.elapsed() > APPROVED_FOR).map(|(s, _)| s.clone()).collect();
         for session in ids {
             self.presence_on.remove(&session);
-            if let Some(p) = self.pages.values().find(|p| p.session == session) {
-                let _ = self.cdp.send_command("WebAuthn.setAutomaticPresenceSimulation", Some(json!({ "authenticatorId": p.authenticator, "enabled": false })), Some(&session)).await;
-            }
         }
+        self.presence_in_line().await;
     }
 
     /// After a sign-in with the owner's own phone or key: for the next few minutes a passkey the site offers is kept,
@@ -1469,10 +1493,8 @@ impl Watcher<'_> {
             // The page's authenticator holds the site's passkeys before it may sign: a tab opened a moment ago may not
             // have been given them yet.
             let _ = self.reconcile().await;
-            if let Some(p) = self.pages.values().find(|p| p.session == session) {
-                let _ = self.cdp.send_command("WebAuthn.setAutomaticPresenceSimulation", Some(json!({ "authenticatorId": p.authenticator, "enabled": true })), Some(session)).await;
-                self.presence_on.insert(session.to_string(), Instant::now());
-            }
+            self.presence_on.insert(session.to_string(), Instant::now());
+            self.presence_in_line().await;
         }
         let signed_in = matches!(&say, ToPage::Done(c) if c["response"]["signature"].is_string());
         let expression = format!(
@@ -1590,6 +1612,7 @@ impl Watcher<'_> {
             return Ok(());
         }
         let kept: HashSet<String> = list_in(self.dir).into_iter().filter(|p| fits(&p.site, self.site())).map(|p| p.id).collect();
+        self.presence_in_line().await;
 
         // What each page's authenticator holds now: short name -> (credential id, counter).
         let mut fetched = Vec::new();
@@ -1609,6 +1632,7 @@ impl Watcher<'_> {
                     let Ok(authenticator) = self.arm(&session).await else { continue };
                     if let Some(p) = self.pages.get_mut(&target) {
                         p.authenticator = authenticator;
+                        p.presence = None;
                     }
                     Vec::new()
                 }
@@ -2460,6 +2484,7 @@ const signin = (n = 5) => tries(n, async (signal) => {
         assert_eq!(list_in(&dir).len(), 1, "the vault keeps it: {}", std::fs::read_to_string(dir.join("activity.jsonl")).unwrap_or_default());
         let kept = &list_in(&dir)[0];
         assert_eq!((kept.how, kept.approve), (How::Phone, true), "kept as standing in for the owner's key");
+
 
         // Each sign-in waits on the owner: answered here as the window or the owner SDK would.
         let answer_next = |how: crate::hands::Answer| {
