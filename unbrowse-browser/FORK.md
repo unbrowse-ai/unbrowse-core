@@ -2,14 +2,14 @@
 
 The Unbrowse node's browser sidecar. Upstream: `vercel-labs/agent-browser` (remote `upstream`), forked at `dac13bb` (0.39.1).
 
-The fork stays a thin patch so upstream updates rebase cleanly. Upstream code is left in place and refused where it would take effect.
+The fork stays a thin patch so upstream updates rebase cleanly. Upstream code is left in place and refused where it would take effect, except code no input can reach, which is removed (UNB-208, 18 Nov 2026): the remote browser providers, and functions nothing calls.
 
 ## What the fork refuses (`cli/src/unbrowse_policy.rs`)
 
 | Feature | Why | Checked in |
 | --- | --- | --- |
 | Obscura engine | Disguises itself as Chrome on Windows and fakes its fingerprint; doesn't report request headers or bodies | `native/browser.rs` launch |
-| Remote browser providers (Browserbase, Browserless, Browser Use, Kernel, AgentCore, plugin providers) | The user's sessions and traffic would leave their machine | `native/providers.rs` |
+| Remote browser providers (Browserbase, Browserless, Browser Use, Kernel, AgentCore, plugin providers) | The user's sessions and traffic would leave their machine. Their code is removed (`native/providers.rs`, provider sessions, direct-page CDP connections; upstream `dac13bb` has it). A launch naming one, on the command or in `AGENT_BROWSER_PROVIDER`, is refused before it changes the session | `native/actions.rs` `handle_launch`, `auto_launch` |
 | `launch.mutate` plugins | How stealth and captcha plugins attach | `plugins.rs` |
 | `human` input mode | Moves the pointer along eased curves to look like a person | `native/actions.rs` `execute_command` |
 
