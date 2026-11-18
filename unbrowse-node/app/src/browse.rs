@@ -3133,10 +3133,23 @@ fn exchange_lines(lines: &str) -> impl Iterator<Item = (String, serde_json::Valu
     })
 }
 
-/// The file a step's own traffic downloaded, when it did: an answer the site sent as an attachment (`Content-Disposition:
-/// attachment`), named as the site named it, else by the last piece of its address. A click that sets one off leaves
-/// the page as it was, and is done, not a control that did nothing.
+/// The file a step downloaded, when it did. The browser says so itself (a `download` line of the browsing log, with
+/// the name it saves the file under): it never finishes loading a download as an answer, so a live download leaves no
+/// exchange. Failing that, an answer the site sent as an attachment (`Content-Disposition: attachment`), named as the
+/// site named it, else by the last piece of its address. A click that sets one off leaves the page as it was, and is
+/// done, not a control that did nothing.
 pub fn downloaded_in(lines: &str) -> Option<String> {
+    let last_piece = |address: &str| url::Url::parse(address).ok()?.path_segments()?.next_back().filter(|s| !s.is_empty()).map(String::from);
+    let said = lines.lines().filter(|l| l.contains("\"download\"")).find_map(|l| {
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        (v["type"] == "download").then(|| {
+            let named = v["name"].as_str().filter(|n| !n.is_empty()).map(String::from);
+            named.or_else(|| last_piece(v["url"].as_str()?)).unwrap_or_else(|| "a file".into())
+        })
+    });
+    if said.is_some() {
+        return said;
+    }
     exchange_lines(lines).find_map(|(_, v)| {
         let headers = v["entry"]["response"]["headers"].as_array()?;
         let disposition = headers.iter().find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("content-disposition")))?["value"].as_str()?.to_string();
@@ -3409,6 +3422,13 @@ mod tests {
         let page = line("https://files.example/reports", serde_json::json!([{ "name": "Content-Disposition", "value": "inline" }]));
         assert_eq!(downloaded_in(&page), None, "an answer shown in the page is no download");
         assert_eq!(downloaded_in(&line("https://files.example/", serde_json::json!([]))), None);
+        // Live, the browser writes no exchange for a download (GitHub's release files, sent through a redirect to
+        // another host, left only the redirect): its own word that it started one is what the step goes on.
+        let redirect = line("https://code.example/releases/download/v2/checksums.txt", serde_json::json!([{ "name": "location", "value": "https://assets.example/blob/82d5?sig=x" }]));
+        let said = |name: &str| format!("{redirect}{}\n", serde_json::json!({ "type": "download", "t": 1.0, "url": "https://assets.example/blob/82d5?sig=x", "name": name }));
+        assert_eq!(downloaded_in(&redirect), None, "a redirect alone downloaded nothing");
+        assert_eq!(downloaded_in(&said("checksums.txt")).as_deref(), Some("checksums.txt"));
+        assert_eq!(downloaded_in(&said("")).as_deref(), Some("82d5"), "unnamed, it goes by its address");
     }
 
     #[test]
