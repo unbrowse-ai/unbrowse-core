@@ -27,7 +27,42 @@ pub fn is_markup(content_type: &str, body: &str) -> bool {
 /// The page, read: `{ title, state, text, links }`. `state` is the largest JSON object the page embeds for its own
 /// scripts, or null when it embeds none or the one it embeds doesn't hold what the page shows (`holds_the_page`):
 /// then the page's answer is what it renders, its text and its links.
+///
+/// A page is read once: every question a learn asks of the walk's page (does it answer like the goal, does it fail
+/// one, what does the call's answer hold) reads the same body, and parsing a large page took most of the node's own
+/// time before its first reply (seven reads of one 350 KB page). The last few pages read are kept, by their bytes and
+/// address, so a second read of one is a copy.
 pub fn read(body: &str, base: &url::Url) -> Value {
+    use std::hash::{Hash, Hasher};
+    static READ: std::sync::Mutex<Vec<(u64, Value)>> = std::sync::Mutex::new(Vec::new());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (body.len(), body, base.as_str()).hash(&mut h);
+    let key = h.finish();
+    if let Some((_, v)) = READ.lock().ok().and_then(|kept| kept.iter().find(|(k, _)| *k == key).cloned()) {
+        return v;
+    }
+    let v = read_once(body, base);
+    if let Ok(mut kept) = READ.lock() {
+        if kept.len() >= PAGES_KEPT {
+            kept.remove(0);
+        }
+        kept.push((key, v.clone()));
+    }
+    v
+}
+
+/// How many pages [`read`] keeps read: a learn's page, its second look's and a few the try opened.
+const PAGES_KEPT: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// The pages this thread has parsed, for a test to count.
+    static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_once(body: &str, base: &url::Url) -> Value {
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
     let doc = Html::parse_document(body);
     let sel = |s: &str| Selector::parse(s).expect("static selector");
     let title = doc.select(&sel("title")).next().map(|t| squash(&t.text().collect::<String>())).unwrap_or_default();
@@ -50,8 +85,7 @@ pub fn read(body: &str, base: &url::Url) -> Value {
     // The page's chrome is not its answer: a search's results sit below a header's menu and a footer's links, and a
     // menu of a hundred labels would spend the text budget before the results are reached (Food Network's search
     // answered with its own navigation). Scripts and styles were already out; nav, header, footer and aside go too.
-    let skip = sel("script, style, noscript, template, svg, nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo]");
-    let skipped: std::collections::HashSet<_> = doc.select(&skip).flat_map(|e| e.descendants().map(|n| n.id())).collect();
+    let skipped = chrome(&doc, CHROME);
     let text_under = |root: scraper::ElementRef<'_>| {
         let mut text = String::new();
         for node in root.descendants() {
@@ -76,12 +110,7 @@ pub fn read(body: &str, base: &url::Url) -> Value {
     // pages use for it, or an article; the body when a page names none. A region is the page's main one for what it
     // holds, not for its name: one that sits in the page's chrome or reads nothing (a "skip to main content" link,
     // a header called `navbar-main`) is passed over, or a page full of results would read as empty.
-    let (main, mut text) = doc
-        .select(&sel("main, [role=main], #main, #content, #main-content, [id*=main], article"))
-        .filter(|e| !skipped.contains(&e.id()))
-        .map(|e| (Some(e.id()), text_under(e)))
-        .find(|(_, text)| !text.is_empty())
-        .unwrap_or((None, String::new()));
+    let (main, mut text) = main_region(&doc, &skipped).map(|e| (Some(e.id()), text_under(e))).unwrap_or((None, String::new()));
     if main.is_none() {
         if let Some(body) = doc.select(&sel("body")).next() {
             text = text_under(body);
@@ -115,6 +144,80 @@ pub fn read(body: &str, base: &url::Url) -> Value {
     let text = text.trim_end();
     let state = state.filter(|v| holds_the_page(v, text));
     json!({ "title": title, "state": state, "text": text, "links": links })
+}
+
+/// What frames a page rather than says it: its scripts and styles, and the navigation, header, footer and asides
+/// every page of the site repeats.
+const CHROME: &str = "script, style, noscript, template, svg, nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo]";
+
+/// The page's controls: what a reader works rather than reads (a form's fields, their labels, its buttons).
+const CONTROLS: &str = "label, option, select, button, textarea, input";
+
+/// The elements a page sets its text in blocks of: one block is one thing it says (a line of a result, a heading).
+const BLOCKS: [&str; 26] = ["p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th", "dd", "dt", "div", "section", "article", "tr", "ul", "ol", "table", "main", "figure", "figcaption", "blockquote", "pre", "dl", "form"];
+
+/// Every node under an element `selector` names.
+fn chrome(doc: &Html, selector: &str) -> std::collections::HashSet<ego_tree::NodeId> {
+    let sel = Selector::parse(selector).expect("static selector");
+    doc.select(&sel).flat_map(|e| e.descendants().map(|n| n.id())).collect()
+}
+
+/// The page's main region: `main`, its ARIA role, the ids pages use for it, or an article, the first that sits outside
+/// the page's chrome (`skipped`) and reads something. None when the page names none.
+fn main_region<'d>(doc: &'d Html, skipped: &std::collections::HashSet<ego_tree::NodeId>) -> Option<scraper::ElementRef<'d>> {
+    let sel = Selector::parse("main, [role=main], #main, #content, #main-content, [id*=main], article").expect("static selector");
+    doc.select(&sel).filter(|e| !skipped.contains(&e.id())).find(|e| e.descendants().any(|n| !skipped.contains(&n.id()) && n.value().as_text().is_some_and(|t| !t.trim().is_empty())))
+}
+
+/// Whether a page, as served, says nothing but the ask back: in its content (its main region where it marks one,
+/// else its body; never its chrome, nor its controls) every block of text is a heading or says back a value it was
+/// asked (`asked`, three characters or more), one or two blocks say it back (a value named at [`crate::shown::RECORDS`]
+/// places or more is listed), and no link stands as a thing of its own: each sits inside a heading's words (`Filter by
+/// <a>category</a>`). A results page sets each record in a block of its own, a line or a card, most often a link; a
+/// page that found nothing for the value says so, naming it, under its headings, and links only from its frame. So
+/// the page is judged by how it is built, never by the words it uses to say it found nothing.
+pub fn says_only_the_ask(body: &str, asked: &[&str]) -> bool {
+    let asked: Vec<String> = asked.iter().map(|a| squash(a).to_lowercase()).filter(|a| a.chars().count() >= 3).collect();
+    if asked.is_empty() || !is_html(body) {
+        return false;
+    }
+    let doc = Html::parse_document(body);
+    let skipped = chrome(&doc, CHROME);
+    let controls = chrome(&doc, CONTROLS);
+    let hidden = |id: ego_tree::NodeId| skipped.contains(&id) || controls.contains(&id);
+    let Some(region) = main_region(&doc, &skipped).or_else(|| doc.select(&Selector::parse("body").expect("static selector")).next()) else { return false };
+    let is = |n: &ego_tree::NodeRef<'_, scraper::Node>, names: &[&str]| n.value().as_element().is_some_and(|e| names.contains(&e.name()));
+    const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
+    // The block a node's text belongs to (the region itself at the top), and whether it sits in a heading.
+    let block_of = |n: ego_tree::NodeRef<'_, scraper::Node>| n.ancestors().take_while(|a| a.id() != region.id()).find(|a| is(a, &BLOCKS)).map_or(region.id(), |a| a.id());
+    let in_heading = |n: ego_tree::NodeRef<'_, scraper::Node>| n.ancestors().take_while(|a| a.id() != region.id()).any(|a| is(&a, &HEADINGS)) || is(&region, &HEADINGS);
+    let mut blocks: Vec<(ego_tree::NodeId, String, bool)> = Vec::new();
+    let mut at_block: std::collections::HashMap<ego_tree::NodeId, usize> = std::collections::HashMap::new();
+    for n in region.descendants().filter(|n| !hidden(n.id())) {
+        let Some(t) = n.value().as_text() else { continue };
+        let at = block_of(n);
+        match at_block.get(&at) {
+            Some(&i) => {
+                blocks[i].1.push(' ');
+                blocks[i].1.push_str(t);
+            }
+            None => {
+                at_block.insert(at, blocks.len());
+                blocks.push((at, t.to_string(), in_heading(n)));
+            }
+        }
+    }
+    let blocks_read: Vec<String> = blocks.iter().map(|(_, t, _)| squash(t).to_lowercase()).collect();
+    let blocks: Vec<(String, bool)> = blocks_read.iter().zip(&blocks).map(|(t, (_, _, h))| (t.clone(), *h)).filter(|(t, _)| t.chars().any(char::is_alphanumeric)).collect();
+    let says_back = |t: &str| asked.iter().any(|a| t.contains(a.as_str()));
+    let anchor = Selector::parse("a[href]").expect("static selector");
+    let a_record = region.select(&anchor).filter(|a| !hidden(a.id())).any(|a| {
+        let label = squash(&a.descendants().filter(|n| !hidden(n.id())).filter_map(|n| n.value().as_text().map(|t| t.to_string())).collect::<Vec<_>>().join(" ")).to_lowercase();
+        let whole = at_block.get(&block_of(*a)).map(|&i| blocks_read[i].as_str()).unwrap_or_default();
+        !label.is_empty() && (!in_heading(*a) || a.descendants().skip(1).any(|n| is(&n, &BLOCKS)) || label == whole)
+    });
+    let echoes = blocks.iter().filter(|(t, _)| says_back(t)).count();
+    !a_record && (1..crate::shown::RECORDS).contains(&echoes) && blocks.iter().all(|(t, heading)| *heading || says_back(t))
 }
 
 /// The fewest words a page's text must have for its state to be judged against it: an app shell's text ("Loading…")
@@ -266,6 +369,29 @@ pub fn a_door(status: u16, body: &str, at: &url::Url) -> bool {
     if !is_html(body) {
         return false;
     }
+    // Asked of the same answers again and again (the trace's door, each graph's steps, each call's check): a verdict
+    // is kept, by the answer's bytes and address, so a page is parsed for it once.
+    use std::hash::{Hash, Hasher};
+    static SAID: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (body.len(), body, at.as_str()).hash(&mut h);
+    let key = h.finish();
+    if let Some(said) = SAID.lock().ok().and_then(|kept| kept.iter().find(|(k, _)| *k == key).map(|(_, d)| *d)) {
+        return said;
+    }
+    let door = an_html_door(body, at);
+    if let Ok(mut kept) = SAID.lock() {
+        if kept.len() >= 64 {
+            kept.remove(0);
+        }
+        kept.push((key, door));
+    }
+    door
+}
+
+fn an_html_door(body: &str, at: &url::Url) -> bool {
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
     let sel = |s: &str| Selector::parse(s).expect("static selector");
     let doc = Html::parse_document(body);
     let runs_code = doc.select(&sel("script")).next().is_some();
@@ -428,9 +554,68 @@ fn squash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Whether a document runs code of its own while it is parsed: a `<script>` with code in it (not one that only names a
+/// file, and not a block of data such as JSON), an attribute that is a handler (`onload=`), a frame written inline
+/// (`srcdoc`), or an address that is code (`javascript:`). Such code can run before
+/// anything the document names is fetched, so nothing fetched after it is known to be the parser's.
+pub fn runs_code_as_parsed(document: &str) -> bool {
+    let doc = scraper::Html::parse_document(document);
+    let Ok(scripts) = scraper::Selector::parse("script") else { return true };
+    let code = doc.select(&scripts).any(|s| {
+        let kind = s.value().attr("type").unwrap_or_default().trim().to_ascii_lowercase();
+        let runs = kind.is_empty() || kind == "module" || kind.contains("javascript") || kind.contains("ecmascript");
+        runs && s.value().attr("src").is_none() && !s.text().collect::<String>().trim().is_empty()
+    });
+    let Ok(all) = scraper::Selector::parse("*") else { return true };
+    // A handler (`onload=`), a frame whose document is written inline (`srcdoc`, which may hold code of its own), or an
+    // address that is code (`javascript:`) runs code too.
+    code || doc.select(&all).any(|e| {
+        e.value().attrs().any(|(name, value)| {
+            let name = name.to_ascii_lowercase();
+            (name.len() > 2 && name.starts_with("on")) || name == "srcdoc" || value.trim_start().to_ascii_lowercase().starts_with("javascript:")
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A document runs code as it is parsed when it holds code of its own in any form: a script with code in it, a
+    /// handler, a frame written inline, an address that is code. One that only names its scripts, or holds data, doesn't.
+    #[test]
+    fn a_document_that_holds_code_of_its_own_runs_it_as_it_is_parsed() {
+        assert!(!runs_code_as_parsed(r#"<html><head><script src="/app.js"></script><script type="application/json">{"a":1}</script></head><body></body></html>"#));
+        for code in [
+            "<script>var t = location.hash;</script>",
+            r#"<body onload="go()"></body>"#,
+            r#"<iframe srcdoc="<script>parent.x = location.hash</script>"></iframe>"#,
+            r#"<iframe src="javascript:parent.go()"></iframe>"#,
+        ] {
+            assert!(runs_code_as_parsed(&format!("<html><body>{code}</body></html>")), "{code}");
+        }
+    }
     use super::*;
+
+    /// A page asked about twice is parsed once, and the second answer is the first's; another page, or the same page at
+    /// another address, is read for itself.
+    #[test]
+    fn a_page_is_parsed_once_however_often_it_is_read() {
+        let base = url::Url::parse("https://shop.example/search?q=kettle").unwrap();
+        let body = format!("<html><title>Kettles {}</title><body><main><a href='/k/1'>Kettle one</a></main></body></html>", std::process::id());
+        let parses = || PARSES.with(|n| n.get());
+        let before = parses();
+        let first = read(&body, &base);
+        let second = read(&body, &base);
+        assert_eq!(first, second);
+        assert_eq!(parses() - before, 1, "the second read is a copy");
+        read(&body.replace("one", "two"), &base);
+        read(&body, &url::Url::parse("https://other.example/search?q=kettle").unwrap());
+        assert_eq!(parses() - before, 3, "another page, or another address, is read for itself");
+        let door = "<html><script>check()</script><body>One moment</body></html>";
+        let before = parses();
+        assert_eq!(a_door(200, door, &base), a_door(200, door, &base));
+        assert_eq!(parses() - before, 2, "a door's verdict is parsed for once (and its text read once)");
+    }
 
     /// A page's main region is the one that holds its content, whatever is named like one: a "skip to main content"
     /// link and a header called `navbar-main` come first in the document and read nothing, and the results below them
@@ -685,6 +870,15 @@ mod tests {
         for (why, page) in pages {
             assert!(!a_door(200, page, &at), "{why}");
         }
+    }
+
+    /// A page whose whole body is a notice for a browser without scripts, an error kept hidden until its loader fails,
+    /// and an inline script that loads more code: it waits on its own code, so it is a door whatever its status.
+    #[test]
+    fn a_page_that_only_loads_its_own_code_is_a_door() {
+        let at = url::Url::parse("https://shop.example/items/none-such").unwrap();
+        let door = r#"<!DOCTYPE html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1" /><link href="/_x/assets/styles.css" rel="stylesheet" /><title>One moment</title><style>#loading-error { display: none; }</style></head><body><noscript><div><img src="/_x/icon.svg" alt="" role="presentation" /><span>JavaScript is disabled in your browser.</span><p>Please enable JavaScript to proceed.</p></div></noscript><div id="loading-error" role="alert" aria-live="polite">A required part of this site couldn't load. This may be due to a browser extension, network issues, or browser settings. Please check your connection, disable any ad blockers, or try using a different browser.</div><script>function loadScript(src) { return new Promise((resolve, reject) => { const s = document.createElement('script'); s.onload = resolve; s.onerror = reject; s.src = src; document.body.appendChild(s); }); } loadScript('/_x/errors.js').then(() => loadScript('/_x/script.js?reload=true'));</script></body></html>"#;
+        assert!(a_door(200, door, &at));
     }
 
     /// Checked against pages that aren't the ones this rule was written from: every document in the walks the node

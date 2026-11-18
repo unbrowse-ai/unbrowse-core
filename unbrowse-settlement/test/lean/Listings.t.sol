@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {Test, Vm} from "forge-std/Test.sol";
+import {Test} from "forge-std/Test.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {LeanStack} from "../utils/LeanStack.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
-import {RouteStakes} from "../../src/lean/RouteStakes.sol";
-import {FraudCourt} from "../../src/lean/FraudCourt.sol";
-import {booksFor, JUROR_STAKE} from "../utils/Stakes.sol";
 import {Domains} from "../../src/lean/Domains.sol";
 import {Listings, IIdentityRegistry} from "../../src/lean/Listings.sol";
 import {UNB} from "../../src/lean/UNB.sol";
@@ -30,13 +29,73 @@ contract MockIdentityRegistry is IIdentityRegistry {
     }
 }
 
-/// What the listing tests share: a Settlement on a seeded pool, a funded payer with an agent key, contributors' keys,
-/// and the means to sign listings, post roots and claim lines on what they list.
-abstract contract ListingsBase is Test {
+/// A minimal ERC-1271 smart account (the shape of Safe, Kernel, SimpleAccount): a signature is valid while it is by the
+/// current owner, in the 65-byte form, so rotating the owner voids every signature the old owner made.
+contract RotatingAccount {
+    address public owner;
+
+    constructor(address o) {
+        owner = o;
+    }
+
+    function isValidSignature(bytes32 h, bytes calldata sig) external view returns (bytes4) {
+        (address r, ECDSA.RecoverError e,) = ECDSA.tryRecover(h, sig);
+        return e == ECDSA.RecoverError.NoError && r == owner ? bytes4(0x1626ba7e) : bytes4(0xffffffff);
+    }
+
+    function rotate(address o) external {
+        require(msg.sender == owner);
+        owner = o;
+    }
+}
+
+/// An ERC-1271 account that takes its owner's signature in the 64-byte ERC-2098 form (`r`, `vs`) only.
+contract CompactAccount {
+    address public immutable owner;
+
+    constructor(address o) {
+        owner = o;
+    }
+
+    function isValidSignature(bytes32 h, bytes calldata sig) external view returns (bytes4) {
+        if (sig.length != 64) return bytes4(0xffffffff);
+        (address r, ECDSA.RecoverError e,) = ECDSA.tryRecover(h, bytes32(sig[:32]), bytes32(sig[32:]));
+        return e == ECDSA.RecoverError.NoError && r == owner ? bytes4(0x1626ba7e) : bytes4(0xffffffff);
+    }
+}
+
+/// The retired fraud court's terms parser, copied verbatim from its `_price` at commit a41172163: the reference
+/// `Listings.priceOf` must agree with on every input, since the node's terms were priced by it.
+contract OldCourtPrice {
+    function price(bytes calldata t) external pure returns (bool, uint256 p) {
+        uint256 n = t.length;
+        if (n < 16 || bytes16(t[:16]) != bytes16('{"description":"')) return (false, 0);
+        // The description's closing quote: inside a string every quote and backslash is escaped by a backslash.
+        uint256 i = 16;
+        while (true) {
+            if (i >= n) return (false, 0);
+            bytes1 c = t[i];
+            if (c == '"') break;
+            i += c == "\\" ? 2 : 1;
+        }
+        if (i + 21 > n || bytes21(t[i:i + 21]) != bytes21('","price":{"amount":"')) return (false, 0);
+        i += 21;
+        uint256 j = i;
+        while (j < n && t[j] >= "0" && t[j] <= "9" && j - i < 39) {
+            p = p * 10 + (uint8(t[j]) - 48);
+            ++j;
+        }
+        // One written form: digits only, no leading zero, small enough not to overflow.
+        if (j == i || j - i > 38 || (t[i] == "0" && j - i > 1)) return (false, 0);
+        if (j + 19 > n || bytes19(t[j:j + 19]) != bytes19('","currency":"USDC"')) return (false, 0);
+        return (true, p);
+    }
+}
+
+/// What the listing tests share: the whole set (`LeanStack`) on a seeded pool, a funded payer with an agent key,
+/// contributors' keys, and the means to sign listings, post roots and claim lines on what they list.
+abstract contract ListingsBase is LeanStack {
     uint64 constant EPOCH = 1 days;
-    /// The stake each lister tops up at the start, on a route of its own that nobody calls (`HOME`): its bond.
-    uint256 constant OWN_STAKE = 10 ether;
-    uint64 constant UNBOND = 30;
     uint256 constant SEED = 1_000_000 ether;
     uint256 constant AGENT_PK = 0xA11CE;
     uint256 constant ALICE_PK = 0xA71CE;
@@ -47,23 +106,19 @@ abstract contract ListingsBase is Test {
     USDC usdc;
     UnbPool pool;
     LeanSettlement s;
+    Domains dm;
     Listings ls;
-    /// A route nobody calls, which the listers' own top-ups are staked on.
-    bytes32 constant HOME = keccak256("unbrowse/entry/home");
     address payer = makeAddr("payer");
-    uint256 constant PAYER_PK = uint256(keccak256("payer"));
-    address platform = makeAddr("platform");
     address agent;
     address alice;
     address copier;
     address mallory;
 
     string constant CONTENT = "sha256:abababababababababababababababababababababababababababababababab";
-    /// A listing's terms in full, as the node writes them (`listing.rs`, canonical JSON): a price of one unit, so every
-    /// paid line carrying the listing is a check (R6.29).
+    /// A listing's terms in full, as the node writes them (`listing.rs`, canonical JSON): a price of one unit.
     bytes constant TERMS =
         '{"description":"a route","price":{"amount":"1","currency":"USDC","kind":"detail_fee"},"response":null}';
-    /// entry id => the first listing posted of its content, which claims carry as the entry's (R6.29).
+    /// entry id => the first listing posted of its content.
     mapping(bytes32 => Listings.Shown) internal _shownFor;
     string constant SITE = "Shop.Example.";
 
@@ -72,12 +127,6 @@ abstract contract ListingsBase is Test {
 
     function _registry() internal virtual returns (IIdentityRegistry) {
         return IIdentityRegistry(address(0));
-    }
-
-    /// The route stakes Settlement is made with, as the deployer's next contract but one; their court checks leak
-    /// proofs with SP1's mock verifier unless a suite names another.
-    function _books() internal virtual returns (RouteStakes, Domains) {
-        return booksFor(address(this), EPOCH, TestZone.anchors(), 14);
     }
 
     function setUp() public virtual {
@@ -91,9 +140,10 @@ abstract contract ListingsBase is Test {
         usdc.approve(address(pool), type(uint256).max);
         unb.approve(address(pool), type(uint256).max);
         pool.addLiquidity(SEED, SEED, 0, address(this));
+        // Settlement swaps through a pool once its price has a mean over a whole window (`UnbPool.WINDOW_BLOCKS`).
+        vm.roll(vm.getBlockNumber() + 2 * 900);
         IIdentityRegistry registry = _registry();
-        (RouteStakes books, Domains dm) = _books();
-        s = new LeanSettlement(usdc, unb, EPOCH, UNBOND, platform, pool, registry, books, dm, address(0));
+        (s, dm) = _deployLean(usdc, unb, pool, EPOCH, TestZone.anchors(), 14, registry);
         ls = s.listings();
         agent = vm.addr(AGENT_PK);
         alice = vm.addr(ALICE_PK);
@@ -105,18 +155,6 @@ abstract contract ListingsBase is Test {
         s.deposit(1_000 ether);
         s.authorizeAgent(agent, 1_000 ether, 0);
         vm.stopPrank();
-        // Each lister tops up a bond of its own, staked on `HOME` (R6.23). Half of every claim of a wallet that lists is
-        // withheld and staked on its routes all the same (R6.8): `earned` counts it with what vests.
-        RouteStakes st_ = s.stakes();
-        for (uint256 i; i < 3; ++i) {
-            address w = [alice, copier, mallory][i];
-            unb.faucet(w, OWN_STAKE);
-            vm.startPrank(w);
-            unb.approve(address(s), type(uint256).max);
-            st_.stakeOn(HOME, OWN_STAKE);
-            vm.stopPrank();
-        }
-        vm.recordLogs();
     }
 
     // ── listings
@@ -158,7 +196,8 @@ abstract contract ListingsBase is Test {
         vm.roll(block.number + 1);
         out = new Listings.Shown[](listings.length);
         for (uint256 i; i < listings.length; ++i) {
-            out[i] = Listings.Shown(listings[i], _sig(pks[i], ls.digest(listings[i])), root, i, PosMerkle.proof(leaves, i));
+            out[i] =
+                Listings.Shown(listings[i], _sig(pks[i], ls.digest(listings[i])), root, i, PosMerkle.proof(leaves, i));
             bytes32 id = _id(listings[i].contentId);
             if (_shownFor[id].root == 0) _shownFor[id] = out[i];
         }
@@ -208,10 +247,18 @@ abstract contract ListingsBase is Test {
         bytes32[][] proofs;
     }
 
-    /// A batch of one passed line of `amount` on `entryId`, under a voucher running on from the epoch's last.
+    /// A batch of one passed line of `amount` on `entryId`, served by no other node, under a voucher running on from
+    /// the epoch's last.
     function _batch(bytes32 entryId, uint256 amount) internal returns (Batch memory b) {
+        return _batchServed(entryId, amount, address(0));
+    }
+
+    /// The same, with the line served by `server` (its first holder), none when zero.
+    function _batchServed(bytes32 entryId, uint256 amount, address server) internal returns (Batch memory b) {
+        address[] memory holders = new address[](server == address(0) ? 0 : 1);
+        if (server != address(0)) holders[0] = server;
         b.lines = new LeanSettlement.Line[](1);
-        b.lines[0] = LeanSettlement.Line(nextIndex++, entryId, amount, true, new address[](0), 0);
+        b.lines[0] = LeanSettlement.Line(nextIndex++, entryId, amount, true, holders, 0);
         bytes32[] memory leaves = new bytes32[](1);
         leaves[0] = s.lineLeaf(b.lines[0]);
         uint64 e = s.epoch();
@@ -235,37 +282,24 @@ abstract contract ListingsBase is Test {
         ls.showAndClaim(shown, terms, b.vs, b.sigs, b.lines, b.proofs);
     }
 
-    /// The payer pays one line of `amount` on `entryId` and submits it through the court's `check`, carrying listing
-    /// `l` signed by `signerPk` and `terms` (R6.29); reverts with `err` when it isn't zero.
-    function _courtCheck(bytes32 entryId, uint256 amount, Listings.Listing memory l, uint256 signerPk, bytes memory terms, bytes4 err)
-        internal
-    {
-        Batch memory b = _batch(entryId, amount);
-        FraudCourt court_ = s.stakes().court();
-        bytes memory stakerSig = _sig(PAYER_PK, s.stakes().court().payerDigest(payer, payer));
-        bytes memory lsig = _sig(signerPk, ls.digest(l));
-        vm.prank(payer);
-        if (err != bytes4(0)) vm.expectRevert(err);
-        court_.check(b.vs[0], b.sigs[0], b.lines[0], b.proofs[0], payer, stakerSig, l, lsig, terms);
-    }
-
-    /// What claims credit `w`: what vests, plus the USDC withheld from them and staked on their routes as UNB (R6.9),
-    /// read from Settlement's `BondWithheld` logs since the last read.
-    function earned(address w) internal returns (uint256) {
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        for (uint256 i; i < logs.length; ++i) {
-            if (logs[i].emitter != address(s) || logs[i].topics[0] != LeanSettlement.BondWithheld.selector) continue;
-            (uint256 usdcIn,,) = abi.decode(logs[i].data, (uint256, uint256, uint256));
-            _withheldUsdc[address(uint160(uint256(logs[i].topics[1])))] += usdcIn;
+    /// Claims `n` plain lines of `amount` on `id`, carrying no listing.
+    function _claimN(bytes32 id, uint256 n, uint256 amount) internal {
+        for (uint256 i; i < n; ++i) {
+            Batch memory b = _batch(id, amount);
+            s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
         }
-        return s.vestingOf(w) + s.vestedOf(w) + _withheldUsdc[w];
     }
 
-    mapping(address => uint256) internal _withheldUsdc;
+    /// Claims one plain line of `amount` on `id`, served by `server`.
+    function _claimServed(bytes32 id, uint256 amount, address server) internal {
+        Batch memory b = _batchServed(id, amount, server);
+        s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
+    }
 
-    /// `w`'s bond: its stake on routes, all its own (R6.16 forfeits it, R6.32 pays a quarter of it).
-    function _own(address w) internal view returns (uint256 o) {
-        (o,,,,) = s.bondOf(w);
+    /// What claims credit `w` as an entry's contributor: the route share, 65% of each line, which `CoinFetch` owes the
+    /// credited contributor while the entry has no coin (`coin.split`). No entry here launches one.
+    function earned(address w) internal view returns (uint256) {
+        return coinFetch.owedOf(w);
     }
 
     function _id(string memory content) internal pure returns (bytes32) {
@@ -277,7 +311,7 @@ contract ListingsTest is ListingsBase {
     // ─────────────────────────────────────────── first claim
 
     /// A listing nobody wrote to the chain is learned at its first claim: the claim carries it, its signature and its
-    /// place in a posted root, and the line pays its contributor, the escrow of the site it names and the rest.
+    /// place in a posted root, and the line pays its contributor, the escrow of the site it names and the burn.
     function test_firstClaim_creditsTheSignedListing_andPaysItsContributor() public {
         Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
         bytes32 id = _id(CONTENT);
@@ -295,11 +329,10 @@ contract ListingsTest is ListingsBase {
         assertEq(cc, alice);
         assertEq(at, s.rootBlock(a.root));
         assertEq(leaf, 1);
-        assertEq(earned(alice), 5.5 ether);
+        assertEq(earned(alice), 6.5 ether, "the route share, owed to the contributor while no coin is launched");
         assertEq(s.escrow(keccak256("shop.example")), 3 ether);
-        assertEq(usdc.balanceOf(platform), 0.5 ether);
-        (,,, bool joined,) = s.bondOf(alice);
-        assertTrue(joined, "the first credit joins the contributor, paying nothing (R6.8)");
+        assertEq(s.burnBuffer(), 0.5 ether, "the remainder joins the burn buffer");
+        assertFalse(ls.pinned(ls.pinKey(alice, ls.digest(a.listing), a.sig)), "an EOA's listing isn't pinned");
     }
 
     /// Later claims need no listing: the entry is known.
@@ -309,7 +342,7 @@ contract ListingsTest is ListingsBase {
         _claimWith(_none(), _id(CONTENT), 10 ether);
         Batch memory b = _batch(_id(CONTENT), 10 ether);
         s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
-        assertEq(earned(alice), 16.5 ether);
+        assertEq(earned(alice), 19.5 ether);
     }
 
     /// A line on a content nobody has shown a listing for is refused, as an unknown entry always was.
@@ -317,6 +350,18 @@ contract ListingsTest is ListingsBase {
         Batch memory b = _batch(_id(CONTENT), 10 ether);
         vm.expectRevert(LeanSettlement.UnknownEntry.selector);
         ls.showAndClaim(_none(), new bytes[](0), b.vs, b.sigs, b.lines, b.proofs);
+    }
+
+    /// `showAndClaim` still takes one terms entry per listing shown, as the node sends them, though it reads none.
+    function test_showAndClaim_takesOneTermsPerListing() public {
+        Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
+        Batch memory b = _batch(_id(CONTENT), 10 ether);
+        vm.expectRevert(Listings.LengthMismatch.selector);
+        ls.showAndClaim(_one(a), new bytes[](0), b.vs, b.sigs, b.lines, b.proofs);
+        vm.expectRevert(Listings.LengthMismatch.selector);
+        ls.showAndClaim(_none(), new bytes[](1), b.vs, b.sigs, b.lines, b.proofs);
+        ls.showAndClaim(_one(a), new bytes[](1), b.vs, b.sigs, b.lines, b.proofs);
+        assertEq(earned(alice), 6.5 ether, "terms of any bytes: none is read");
     }
 
     // ─────────────────────────────────────────── earliest root wins
@@ -329,7 +374,7 @@ contract ListingsTest is ListingsBase {
         bytes32 id = _id(CONTENT);
 
         _claimWith(_one(copy), id, 10 ether);
-        assertEq(earned(copier), 5.5 ether);
+        assertEq(earned(copier), 6.5 ether);
 
         vm.expectEmit(address(ls));
         emit Listings.Credited(id, alice, original.root, s.rootBlock(original.root), 1, copier);
@@ -339,8 +384,8 @@ contract ListingsTest is ListingsBase {
         (address c,,,) = s.entry(id);
         assertEq(c, alice);
         _claimWith(_none(), id, 10 ether);
-        assertEq(earned(alice), 5.5 ether, "the next claim pays the original");
-        assertEq(earned(copier), 5.5 ether, "what the copy was paid stays");
+        assertEq(earned(alice), 6.5 ether, "the next claim pays the original");
+        assertEq(earned(copier), 6.5 ether, "what the copy was paid stays");
 
         // The copy can't take it back: its root is later.
         vm.expectRevert(Listings.NotEarlier.selector);
@@ -358,10 +403,10 @@ contract ListingsTest is ListingsBase {
         bytes32 id = _id(CONTENT);
         _claimWith(_one(copy), id, 10 ether);
         _claimWith(_one(original), id, 10 ether);
-        assertEq(earned(alice), 5.5 ether);
+        assertEq(earned(alice), 6.5 ether);
         _claimWith(_one(copy), id, 10 ether);
-        assertEq(earned(alice), 11 ether);
-        assertEq(earned(copier), 5.5 ether);
+        assertEq(earned(alice), 13 ether);
+        assertEq(earned(copier), 6.5 ether);
     }
 
     /// A later listing isn't checked at all: a claim that carries one with a bad signature still claims.
@@ -371,7 +416,7 @@ contract ListingsTest is ListingsBase {
         forged.sig = _sig(MALLORY_PK, ls.digest(forged.listing));
         _claimWith(_one(original), _id(CONTENT), 10 ether);
         _claimWith(_one(forged), _id(CONTENT), 10 ether);
-        assertEq(earned(alice), 11 ether);
+        assertEq(earned(alice), 13 ether);
     }
 
     /// In one root, the lower leaf index is the earlier listing (R2.18's tie-break).
@@ -430,6 +475,26 @@ contract ListingsTest is ListingsBase {
         vm.expectRevert(Listings.BadSignature.selector);
         ls.show(_one(a));
     }
+
+    /// Alice's own signature in its malleable twin form (`s` replaced by `n - s`, `v` flipped) recovers to her through
+    /// the precompile, and is still refused: a signature has one form (`ListingTerms.signedFor`, low `s`).
+    function test_aHighSTwinOfTheContributorsSignature_isRejected() public {
+        Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
+        bytes32 d = ls.digest(a.listing);
+        (uint8 v, bytes32 r, bytes32 low) = vm.sign(ALICE_PK, d);
+        bytes32 high = bytes32(SECP256K1_N - uint256(low));
+        uint8 flipped = v == 27 ? 28 : 27;
+        assertEq(ecrecover(d, flipped, r, high), alice, "the twin is Alice's to the precompile");
+        a.sig = abi.encodePacked(r, high, flipped);
+        vm.expectRevert(Listings.BadSignature.selector);
+        ls.show(_one(a));
+        a.sig = abi.encodePacked(r, low, v);
+        ls.show(_one(a));
+        (address c,,,) = s.entry(_id(CONTENT));
+        assertEq(c, alice, "the one low-s form is taken");
+    }
+
+    uint256 constant SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
     /// Mallory signs a listing of Alice's content under her own identity: that is a copy, credited to Mallory and only
     /// while it is the earliest; changing the identity it names after signing breaks the signature.
@@ -500,116 +565,175 @@ contract ListingsTest is ListingsBase {
         ls.show(_one(a));
     }
 
-    // ─────────────────────────────────────────── the route pools (R6.24 to R6.27)
-
-    function _claimN(bytes32 id, uint256 n, uint256 amount) internal {
-        for (uint256 i; i < n; ++i) {
-            Batch memory b = _batch(id, amount);
-            s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
-        }
+    /// Every listing names the site its route calls (`skills.none`): one that names none is refused (`NoSite`), shown
+    /// alone or carried by a first claim, and nothing is credited.
+    function test_aListingNamingNoSite_isRejected() public {
+        Listings.Listing[] memory l = new Listings.Listing[](1);
+        uint256[] memory pks = new uint256[](1);
+        l[0] = _listing(alice, CONTENT);
+        l[0].site = "";
+        pks[0] = ALICE_PK;
+        Listings.Shown memory a = _post(l, pks)[0];
+        vm.expectRevert(Listings.NoSite.selector);
+        ls.show(_one(a));
+        Batch memory b = _batch(_id(CONTENT), 10 ether);
+        bytes[] memory terms = new bytes[](1);
+        terms[0] = TERMS;
+        vm.expectRevert(Listings.NoSite.selector);
+        ls.showAndClaim(_one(a), terms, b.vs, b.sigs, b.lines, b.proofs);
+        (address c,,,) = s.entry(_id(CONTENT));
+        assertEq(c, address(0), "nothing is credited");
     }
 
-    /// A listing's entry feeds the pool of the route it names, under the key the node lists and holds the route by.
-    function test_aListingsEntryServesTheRouteItNames() public {
-        Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
-        _claimWith(_one(a), _id(CONTENT), 10 ether);
-        bytes32 route = s.entryRoute(_id(CONTENT));
-        assertEq(route, ls.routeKeyOf("a1b2c3"));
-        assertEq(route, keccak256("unbrowse/entry/a1b2c3"), "chain::entry_id(route_id)");
+    /// The digest a listing is signed over is EIP-712 under Settlement's own voucher domain, read from Settlement itself
+    /// (EIP-5267): "Unbrowse Settlement", "1", this chain, Settlement's address. So the node signs both under one
+    /// domain, and a listing's signature holds for this deployment on this chain only.
+    function test_aListingIsSignedUnderSettlementsOwnDomain() public view {
+        (, string memory name, string memory version, uint256 chainId, address at,,) = s.eip712Domain();
+        assertEq(name, "Unbrowse Settlement");
+        assertEq(version, "1");
+        assertEq(chainId, block.chainid);
+        assertEq(at, address(s));
+        bytes32 separator = keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256(bytes(name)),
+                keccak256(bytes(version)),
+                chainId,
+                at
+            )
+        );
+        // The separator is the one Settlement's vouchers are signed under.
+        LeanSettlement.Voucher memory v = LeanSettlement.Voucher(payer, agent, 7, 22, 3, 2, keccak256("root"));
+        bytes32 voucherStruct = keccak256(
+            abi.encode(
+                s.VOUCHER_TYPEHASH(), v.payer, v.agent, v.epoch, v.cumulative, v.lines, v.passedLines, v.receiptsRoot
+            )
+        );
+        assertEq(s.voucherDigest(v), keccak256(abi.encodePacked(hex"1901", separator, voucherStruct)));
+        // And a listing's.
+        Listings.Listing memory l = _listing(alice, CONTENT);
+        bytes32 listingStruct = keccak256(
+            abi.encode(
+                keccak256(
+                    "Listing(string routeId,string site,string contentId,string agentId,uint64 version,string supersedes,bytes32 terms)"
+                ),
+                keccak256(bytes(l.routeId)),
+                keccak256(bytes(l.site)),
+                keccak256(bytes(l.contentId)),
+                keccak256(bytes(l.agentId)),
+                l.version,
+                keccak256(bytes(l.supersedes)),
+                l.terms
+            )
+        );
+        assertEq(ls.LISTING_TYPEHASH(), 0xca56d3e7dac17e3cbe507c268d882b6e51b1001db696a71314333635c5b39a15);
+        assertEq(ls.digest(l), keccak256(abi.encodePacked(hex"1901", separator, listingStruct)));
     }
 
-    /// Two wallets with entries on one route, each verifying it by serving, share its pool in proportion to their weight
-    /// (their stake, the withheld halves weighing early, R6.38), from any entry's lines (R6.26, R6.27,
-    /// `UnbPool.pool_payouts_within_pool`).
-    function test_twoStakersShareTheRoutesPoolProRata() public {
-        bytes32 route = ls.routeKeyOf("a1b2c3");
-        Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
-        Listings.Shown memory c = _postOne(COPIER_PK, "sha256:a-copy-with-other-bytes");
-        _claimWith(_one(a), _id(CONTENT), 1 ether);
-        _claimWith(_one(c), _id("sha256:a-copy-with-other-bytes"), 1 ether);
-        RouteStakes sta3 = s.stakes();
-        unb.faucet(alice, 3 ether);
+    // ─────────────────────────────────────────── smart accounts (ERC-1271)
+
+    /// A smart account's listing is checked by ERC-1271, credited, and pinned as it is credited (`Pinned`,
+    /// `pinned(pinKey(...))`). When the account later rotates its owner key, the old signature is no longer valid for it
+    /// now, and the pin, the credit and the payments stay the account's.
+    function test_aSmartAccountsListingIsPinnedAndOutlivesItsKey() public {
+        RotatingAccount w = new RotatingAccount(alice);
+        string memory content = "sha256:0101010101010101010101010101010101010101010101010101010101010101";
+        Listings.Listing[] memory one = new Listings.Listing[](1);
+        one[0] = _listing(address(w), content);
+        uint256[] memory pks = new uint256[](1);
+        pks[0] = ALICE_PK;
+        Listings.Shown memory x = _post(one, pks)[0];
+        bytes32 d = ls.digest(x.listing);
+        bytes32 key = ls.pinKey(address(w), d, x.sig);
+        assertEq(key, keccak256(abi.encode(address(w), d, keccak256(x.sig))), "the court's pin key, unchanged");
+        assertFalse(ls.pinned(key));
+
+        Batch memory b = _batch(_id(content), 10 ether);
+        bytes[] memory terms = new bytes[](1);
+        terms[0] = TERMS;
+        vm.expectEmit(address(ls));
+        emit Listings.Pinned(address(w), d);
+        ls.showAndClaim(_one(x), terms, b.vs, b.sigs, b.lines, b.proofs);
+        (address c,,,) = s.entry(_id(content));
+        assertEq(c, address(w), "credited to the account");
+        assertTrue(ls.pinned(key), "credited, so pinned");
+        assertEq(earned(address(w)), 6.5 ether);
+
         vm.prank(alice);
-        sta3.stakeOn(route, 3 ether);
-        unb.faucet(copier, 1 ether);
-        vm.prank(copier);
-        sta3.stakeOn(route, 1 ether);
-        // Each entry serving a claimed line is its wallet's check on the route.
-        _claimN(_id(CONTENT), 1, 1 ether);
-        _claimN(_id("sha256:a-copy-with-other-bytes"), 1, 1 ether);
-        vm.roll(vm.getBlockNumber() + EPOCH);
-
-        // Each holds what it staked and the withheld halves of its earlier claims, staked there too (R6.9).
-        (uint256 aliceStake,,) = s.stakes().weightOf(route, alice);
-        (uint256 copierStake,,) = s.stakes().weightOf(route, copier);
-        uint256 aliceBefore = earned(alice);
-        uint256 copierBefore = earned(copier);
-        _claimN(_id(CONTENT), 1, 100 ether); // c = 55: 38.5 to alice's entry, 16.5 to the pool
-        assertEq(earned(alice) - aliceBefore, 38.5 ether);
-        assertEq(earned(copier), copierBefore, "the copier's entry served nothing");
-        (,, uint256 aliceOwed) = s.stakes().stakeOf(route, alice);
-        (,, uint256 copierOwed) = s.stakes().stakeOf(route, copier);
-        assertApproxEqAbs(aliceOwed, 16.5 ether * aliceStake / (aliceStake + copierStake), 2, "pro rata to alice's weight");
-        assertApproxEqAbs(copierOwed, 16.5 ether * copierStake / (aliceStake + copierStake), 2, "and the copier's");
-        (,,, uint256 held) = s.stakes().routePool(route);
-        assertLe(aliceOwed + copierOwed, held);
-        // R6.28: alice took at most c on the line, as server and staker together.
-        assertLe(38.5 ether + aliceOwed, 55 ether);
+        w.rotate(makeAddr("new owner key"));
+        assertFalse(ls.signedFor(address(w), d, x.sig), "not the account's signature now");
+        assertTrue(ls.pinned(key), "still pinned");
+        // Pinned now, a signature the account no longer answers for can't be pinned anew.
+        vm.expectRevert(Listings.BadSignature.selector);
+        ls.pin(address(w), d, x.sig);
+        // Showing it again changes nothing and isn't checked; the account keeps its entry and is paid for it.
+        ls.show(_one(x));
+        _claimN(_id(content), 1, 10 ether);
+        (c,,,) = s.entry(_id(content));
+        assertEq(c, address(w));
+        assertEq(earned(address(w)), 13 ether);
     }
 
-    /// A credit moved to an earlier listing moves the entry's lines, and so the checks they make, to the original's
-    /// wallet. The copier's stake is its own and stays; it counts until its last check lapses (R6.27).
-    function test_aCreditMovedAwayEndsTheCopiersChecks() public {
-        bytes32 route = ls.routeKeyOf("a1b2c3");
+    /// Anyone may pin a signature the wallet answers for now, an EOA's included; nothing it doesn't answer for.
+    function test_aPinNeedsASignatureValidNow() public {
+        Listings.Listing memory b = _listing(alice, "sha256:other");
+        bytes32 d = ls.digest(b);
+        bytes memory bad = _sig(MALLORY_PK, d);
+        vm.expectRevert(Listings.BadSignature.selector);
+        ls.pin(alice, d, bad);
+        bytes memory good = _sig(ALICE_PK, d);
+        vm.prank(makeAddr("anyone"));
+        ls.pin(alice, d, good);
+        assertTrue(ls.pinned(ls.pinKey(alice, d, good)));
+    }
+
+    // ─────────────────────────────────────────── checks follow the credit (`coin.check`)
+
+    /// A credit moved to an earlier listing moves the entry's lines to the original's wallet, and with them the checks
+    /// a credited contributor's serving makes (`CoinStakes.noteLine`): a line served by the entry's contributor checks
+    /// that server. The copier's check, made while it held the credit, is its own and never lapses.
+    function test_aCreditMovedAwayChecksTheOriginalsServingFromThenOn() public {
         Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
         Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
         bytes32 id = _id(CONTENT);
         _claimWith(_one(copy), id, 1 ether);
-        RouteStakes stc2 = s.stakes();
-        unb.faucet(copier, 2 ether);
-        vm.prank(copier);
-        stc2.stakeOn(route, 2 ether);
-        _claimN(id, 1, 1 ether); // the copier's check
-        vm.roll(vm.getBlockNumber() + EPOCH);
-        // Its weight there: the 2 it staked and the withheld half of its first claim (R6.9), weighing early (R6.38).
-        (uint256 copierStake,,) = stc2.weightOf(route, copier);
-        (uint256 counted,,,) = s.stakes().routePool(route);
-        assertEq(counted, copierStake);
+        assertFalse(coinStakes.checked(id, payer), "a line served by nobody else checks nothing");
+        _claimServed(id, 1 ether, copier);
+        assertTrue(coinStakes.checked(id, copier), "the credited contributor's serving checks it");
+        assertTrue(coinStakes.checked(id, payer), "and the payer");
 
         ls.correctCredit(original);
-        (counted,,,) = s.stakes().routePool(route);
-        assertEq(counted, copierStake, "the stake is the copier's, and its check still holds");
-        // Alice's entry serves from now on; the copier no longer checks the route, and its stake keeps counting: a
-        // check is not a timer (spec §91).
-        vm.roll(vm.getBlockNumber() + 3 * EPOCH);
-        (counted,,,) = s.stakes().routePool(route);
-        assertEq(counted, copierStake, "checked once, its stake still counts");
+        assertFalse(coinStakes.checked(id, alice));
         uint256 before = earned(alice);
-        _claimN(id, 1, 10 ether);
-        assertEq(earned(alice) - before, 5.5 ether * 7000 / 10_000, "the entry takes 70% of c, the pool the rest");
+        uint256 copierBefore = earned(copier);
+        _claimServed(id, 10 ether, alice);
+        assertTrue(coinStakes.checked(id, alice), "the original's serving checks it from now on");
+        assertTrue(coinStakes.checked(id, copier), "a check never lapses");
+        assertEq(earned(alice) - before, 6.5 ether, "the entry's lines pay the original");
+        assertEq(earned(copier), copierBefore, "and nothing more to the copier");
     }
 
     /// Only Listings credits entries on Settlement.
     function test_creditEntry_isListingsAlone() public {
         vm.prank(mallory);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
-        s.creditEntry(_id(CONTENT), mallory, keccak256("shop.example"), keccak256("unbrowse/entry/r"));
+        s.creditEntry(_id(CONTENT), mallory, keccak256("shop.example"));
     }
 
     // ─────────────────────────────────────────── gas
 
     /// What listing costs each way, for docs/LISTINGS.md, as the gas each call used (`vm.lastCallGas`, the callee's own,
-    /// without the 21,000 a transaction starts at or its calldata): before, a listEntry per listing; after, one root for
-    /// any number of listings and a first claim that carries the listing.
+    /// without the 21,000 a transaction starts at or its calldata): one root for any number of listings and a first
+    /// claim that carries the listing.
     function test_gas_listingBeforeAndAfter() public {
-        // After: a root, then the first claim on a listing of an identity that has joined, and of one that hasn't.
         s.postRoot(keccak256("a root"));
         emit log_named_uint("postRoot", vm.lastCallGas().gasTotalUsed);
         Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
         Listings.Shown memory c = _postOne(COPIER_PK, "sha256:another");
 
-        // A claim on a listed entry, once to warm what every claim of the epoch writes (the earner's vesting bucket,
-        // the site's escrow, the pool), then measured.
+        // A claim on a listed entry, once to warm what every claim of the epoch writes (the site's escrow, the burn
+        // buffer, the coin contracts' books), then measured.
         _listAs(ALICE_PK, "plain-route", SITE, "sha256:plain");
         Batch memory b = _batch(_id("sha256:plain"), 10 ether);
         s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
@@ -621,12 +745,12 @@ contract ListingsTest is ListingsBase {
         b = _batch(_id(CONTENT), 10 ether);
         ls.showAndClaim(_one(a), new bytes[](1), b.vs, b.sigs, b.lines, b.proofs);
         uint256 first = vm.lastCallGas().gasTotalUsed;
-        emit log_named_uint("showAndClaim, first claim carrying the listing (joined)", first);
+        emit log_named_uint("showAndClaim, first claim carrying the listing", first);
         emit log_named_uint("  of which the listing", first - plain);
 
         b = _batch(_id("sha256:another"), 10 ether);
         ls.showAndClaim(_one(c), new bytes[](1), b.vs, b.sigs, b.lines, b.proofs);
-        emit log_named_uint("showAndClaim, first claim carrying the listing (joins)", vm.lastCallGas().gasTotalUsed);
+        emit log_named_uint("showAndClaim, first claim carrying another listing", vm.lastCallGas().gasTotalUsed);
 
         b = _batch(_id(CONTENT), 10 ether);
         s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
@@ -638,7 +762,7 @@ contract ListingsTest is ListingsBase {
 
         Listings.Shown memory o = _postOne(ALICE_PK, "sha256:third");
         ls.show(_one(o));
-        emit log_named_uint("show alone (joined)", vm.lastCallGas().gasTotalUsed);
+        emit log_named_uint("show alone", vm.lastCallGas().gasTotalUsed);
         emit log_named_uint("calldata bytes of one listing shown", abi.encode(_one(a)).length);
     }
 
@@ -660,7 +784,8 @@ contract ListingsTest is ListingsBase {
             Listings.Listing[] memory l = new Listings.Listing[](width);
             uint256[] memory pks = new uint256[](width);
             for (uint256 j; j < width; ++j) {
-                l[j] = _listing(vm.addr(pk), j == at ? CONTENT : string.concat("sha256:filler-", vm.toString(i * 8 + j)));
+                l[j] =
+                    _listing(vm.addr(pk), j == at ? CONTENT : string.concat("sha256:filler-", vm.toString(i * 8 + j)));
                 pks[j] = pk;
             }
             // Some roots share a block.
@@ -788,15 +913,46 @@ contract ListingsTest is ListingsBase {
         assertEq(c, alice, "no clock started: the original takes its content back");
     }
 
+    /// Argus M21: a copier that sets its own fee to one unit and pays one line of it from a second wallet, one the chain
+    /// can't link to it, starts no clock: the window opens only once others' paid use reaches the protocol's
+    /// `CREDIT_OPEN_USDC`, a sum the copier doesn't set. Long after a window would have closed, the original's earlier
+    /// listing still takes its content back; and once paid use reaches the sum, the credit goes final as before.
+    function test_aCopiersOwnFeeFloorNeverStartsItsCreditClock() public {
+        Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
+        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
+        Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
+        bytes32 id = _id(CONTENT);
+        vm.prank(copier);
+        s.setFee(1); // the copier's own fee floor: one unit
+        // `payer` is a wallet the chain can't link to the copier: its second wallet, paying the floor.
+        _claimWith(_one(copy), id, 1);
+        uint256 open = ls.CREDIT_OPEN_USDC() * 10 ** usdc.decimals();
+        assertEq(ls.paidUse(id), 1, "counted, short of the protocol's sum");
+        _claimWith(_none(), id, open - 2); // still one unit short
+        vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
+        uint256 snap = vm.snapshotState();
+        ls.correctCredit(original);
+        (address c,,,) = s.entry(id);
+        assertEq(c, alice, "no clock started: the original takes its content back");
+        // Paid use reaching the protocol's sum opens the window, and seven epochs on the credit is final.
+        vm.revertToState(snap);
+        _claimWith(_none(), id, 1);
+        assertEq(ls.paidUse(id), open);
+        vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
+        vm.expectRevert(Listings.NotEarlier.selector);
+        ls.correctCredit(original);
+    }
+
     /// `creditPaid` is Settlement's: nobody else starts a content's clock.
     function test_onlySettlementOpensACreditsWindow() public {
         vm.expectRevert(Listings.NotCredited.selector);
-        ls.creditPaid(_id(CONTENT));
+        ls.creditPaid(_id(CONTENT), 1e30);
     }
 
-    /// An earlier listing of the contributor's own, naming no site, doesn't turn its route's entry into a skill's: the
-    /// site's share of every later line would go to the author (R4.9, R4.13).
-    function test_anEarlierListingOfItsOwnNeverChangesAnEntrysKind() public {
+    /// An earlier listing of the contributor's own that names no site can't turn its route's entry into a skill's,
+    /// whose lines would pay the site's share to nobody's escrow (R4.9, R4.13): every listing names its site
+    /// (`skills.none`), so the correction is refused (`NoSite`) and the entry keeps its site.
+    function test_anEarlierListingNamingNoSiteIsRefused_theEntryKeepsItsSite() public {
         Listings.Listing[] memory one = new Listings.Listing[](1);
         one[0] = _listing(alice, CONTENT);
         one[0].site = "";
@@ -809,7 +965,10 @@ contract ListingsTest is ListingsBase {
         ls.show(_one(route));
         (, bytes32 before,,) = s.entry(id);
         assertTrue(before != 0, "a route's entry");
+        vm.expectRevert(Listings.NoSite.selector);
         ls.correctCredit(skill);
+        vm.expectRevert(Listings.NoSite.selector);
+        ls.show(_one(skill));
         (, bytes32 dh,,) = s.entry(id);
         assertEq(dh, before, "still the route's, for its site");
     }
@@ -828,13 +987,13 @@ contract ListingsTest is ListingsBase {
         ls.show(_one(copy)); // free, and nothing paid
         vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
         _claimWith(_none(), id, 10 ether); // the first paid use, for the copier, with no listing carried: the clock starts
-        assertEq(earned(copier), 5.5 ether);
+        assertEq(earned(copier), 6.5 ether);
 
         ls.correctCredit(original);
         (address c,,,) = s.entry(id);
         assertEq(c, alice, "the original takes its content back");
         _claimWith(_none(), id, 10 ether);
-        assertEq(earned(alice), 5.5 ether, "and is paid from then on");
+        assertEq(earned(alice), 6.5 ether, "and is paid from then on");
 
         vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
         vm.expectRevert(Listings.NotEarlier.selector);
@@ -890,40 +1049,6 @@ contract ListingsErc8004Test is ListingsBase {
         ls.show(_one(a));
     }
 
-    /// R6.16, R6.21: a wallet can't sell or burn its way out of a proof. Moving the identity token between the fraud and
-    /// the reveal changes whose key speaks for the identity, not who signed: the wallet the entry is credited to answers.
-    function test_anIdentityMovedBeforeTheRevealDoesntEscapeTheProof() public {
-        _claimWith(_one(_postOne(ALICE_PK, CONTENT)), _id(CONTENT), 10 ether);
-        (uint256 before,,,,) = s.bondOf(alice);
-        assertGt(before, 0);
-        (uint256 theirs,,,,) = s.bondOf(mallory);
-        Listings.Listing memory a = _listing(alice, CONTENT);
-        Listings.Listing memory b = _listing(alice, "sha256:another-body");
-        bytes memory sa = _sig(ALICE_PK, ls.digest(a));
-        bytes memory sb = _sig(ALICE_PK, ls.digest(b));
-        reg.mint(42, mallory);
-        s.stakes().court().reveal(a, sa, b, sb);
-        (, uint256 filled,,,) = s.bondOf(alice);
-        assertEq(filled, 0, "her bond is forfeited");
-        (uint256 kept,,,,) = s.bondOf(mallory);
-        assertEq(kept, theirs, "and nothing falls on the identity's new owner");
-    }
-
-    /// The other side of it: a key that holds neither the identity nor the credit proves nothing against anyone.
-    function test_aMovedIdentityFramesNobody() public {
-        _claimWith(_one(_postOne(ALICE_PK, CONTENT)), _id(CONTENT), 10 ether);
-        Listings.Listing memory a = _listing(alice, CONTENT);
-        Listings.Listing memory b = _listing(alice, "sha256:another-body");
-        bytes memory sa = _sig(MALLORY_PK, ls.digest(a));
-        bytes memory sb = _sig(MALLORY_PK, ls.digest(b));
-        FraudCourt court = s.stakes().court();
-        vm.expectRevert(FraudCourt.BadSignature.selector);
-        court.reveal(a, sa, b, sb);
-        reg.mint(42, mallory); // now the identity's owner, of an entry credited to Alice
-        vm.expectRevert(FraudCourt.NotTheirEntry.selector);
-        court.reveal(a, sa, b, sb);
-    }
-
     function test_anUnknownOrMiswrittenIdentity_isRejected() public {
         vm.expectRevert(Listings.BadIdentity.selector);
         ls.walletOf("99");
@@ -939,557 +1064,93 @@ contract ListingsErc8004Test is ListingsBase {
     }
 }
 
-/// Fraud proofs (R6.15 (a), R6.16, R6.31 to R6.34, spec §73.1 items 6 to 9 and §73.5): two listings one key signed for
-/// one route and one version with different bodies, committed and then revealed to the court.
-contract ListingsFraudTest is ListingsBase {
-    string constant OTHER = "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
-    uint256 constant FRESH_PK = 0xF2E5;
-    bytes32 route;
-    RouteStakes st;
-    FraudCourt court;
-    address reporter = makeAddr("reporter");
+/// A listing's price, read from its terms in full (`Listings.priceOf`, `listedPrice`, moved unchanged from the retired
+/// fraud court), and what makes a line count as a check now: its contributor's fee (R4.33, `CoinStakes.noteLine`).
+contract ListingsPriceTest is ListingsBase {
+    bytes constant REAL =
+        '{"description":"a route","price":{"amount":"1000000000000000000","currency":"USDC","kind":"detail_fee"},"response":null}';
+    bytes constant DUST =
+        '{"description":"a route","price":{"amount":"1","currency":"USDC","kind":"detail_fee"},"response":null}';
 
-    function setUp() public override {
-        super.setUp();
-        route = ls.routeKeyOf("a1b2c3");
-        st = s.stakes();
-        court = st.court();
-        // Alice's listing of the route is credited and serves lines, so she has claims vesting.
-        _claimWith(_one(_postOne(ALICE_PK, CONTENT)), _id(CONTENT), 10 ether);
-        // The payer is also a verifier: it stakes on the route, and its lines are its checks.
-        unb.faucet(payer, 10 ether);
-        vm.startPrank(payer);
-        unb.approve(address(s), type(uint256).max);
-        st.stakeOn(route, 6 ether);
-        st.stakeOn(HOME, 4 ether); // the rest of its 10, on a route nobody calls
-        vm.stopPrank();
-    }
-
-    // ── helpers
-
-    /// Claims `n` lines on `id`, carrying the entry's listing and terms where it has one, so each is the payer's check.
-    function _claimN(bytes32 id, uint256 n, uint256 amount) internal {
-        for (uint256 i; i < n; ++i) {
-            if (_shownFor[id].root != 0) {
-                _claimWith(_one(_shownFor[id]), id, amount);
-            } else {
-                Batch memory b = _batch(id, amount);
-                s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
-            }
-        }
-    }
-
-    function _warp(uint64 epochs) internal {
-        vm.roll(vm.getBlockNumber() + uint256(epochs) * EPOCH);
-    }
-
-    function _conflict(uint256 pk, string memory content)
+    /// Alice lists "sha256:dusty-body" at 1 USDC, credited; the copier signs the same body with a dust price, under a
+    /// later root.
+    function _dusty()
         internal
-        view
-        returns (Listings.Listing memory a, bytes memory sa, Listings.Listing memory b, bytes memory sb)
+        returns (bytes32 id, Listings.Listing memory hers, Listings.Shown memory own, Listings.Shown memory cp)
     {
-        a = _listing(vm.addr(pk), content);
-        b = _listing(vm.addr(pk), OTHER);
-        sa = _sig(pk, ls.digest(a));
-        sb = _sig(pk, ls.digest(b));
-    }
-
-    function _pair(uint256 pk, string memory content) internal view returns (bytes32) {
-        (Listings.Listing memory a,, Listings.Listing memory b,) = _conflict(pk, content);
-        return court.pairOf(ls.digest(a), ls.digest(b));
-    }
-
-    function _commit(uint256 pk, string memory content, address by) internal {
-        (,bytes memory sa,, bytes memory sb) = _conflict(pk, content);
-        bytes32 c = court.commitment(_pair(pk, content), by, court.evidenceOf(sa, sb));
-        vm.prank(by);
-        court.commit(c);
-    }
-
-    function _reveal(uint256 pk, string memory content, address by) internal {
-        (Listings.Listing memory a, bytes memory sa, Listings.Listing memory b, bytes memory sb) = _conflict(pk, content);
-        vm.prank(by);
-        court.reveal(a, sa, b, sb);
-    }
-
-    /// Commits, waits the reveal delay, and reveals: Alice's equivocation, by `by`.
-    function _prove(address by) internal {
-        _commit(ALICE_PK, CONTENT, by);
-        _warp(1);
-        _reveal(ALICE_PK, CONTENT, by);
-    }
-
-    function _revealExpecting(Listings.Listing memory a, uint256 pa, Listings.Listing memory b, uint256 pb, bytes4 err)
-        internal
-    {
-        bytes memory sa = _sig(pa, ls.digest(a));
-        bytes memory sb = _sig(pb, ls.digest(b));
-        vm.expectRevert(err);
-        court.reveal(a, sa, b, sb);
-    }
-
-    /// Closes a case once its vote is over and no earlier commitment can still be revealed: both steps at once.
-    function _close(bytes32 pair) internal {
-        _warp(court.VEST_EPOCHS() + 1);
-        court.close(pair);
-    }
-
-    /// `w` stakes `amount` on `r`: its free UNB first, the rest a top-up it is given here (R6.23, R6.24).
-    function _stake(address w, bytes32 r, uint256 amount) internal {
-        unb.faucet(w, amount);
-        vm.prank(w);
-        st.stakeOn(r, amount);
-    }
-
-    function _filled(address w) internal view returns (uint256 f) {
-        (, f,,,) = s.bondOf(w);
-    }
-
-    // ── the fraudster (R6.16, R6.32; §73.5 item 3)
-
-    /// The fraudster loses its whole bond and every claim still vesting; its entries stop being live. The reporter's
-    /// share is a quarter of that whole bond, all of it the fraudster's own (R6.16, R6.32): it waits in the court and
-    /// goes to the earliest commitment revealed when the case closes; everything else is burned.
-    function test_fraud_forfeitsTheWholeBondAndPaysTheCommittedReporter() public {
-        _stake(alice, route, 30 ether);
-        uint256 vesting = s.vestingOf(alice);
-        assertGt(vesting, 0);
-        uint256 supply = unb.totalSupply();
-        uint256 buffer = s.burnBuffer();
-        uint256 bond = st.assigned(alice);
-        assertGe(bond, 30 ether, "the top-up and the withheld stake, every route");
-        _prove(reporter);
-        assertEq(unb.balanceOf(address(court)), bond / 4, "a quarter of her whole bond, held for the reporter");
-        assertEq(supply - unb.totalSupply(), bond - bond / 4, "the rest of it burned");
-        (uint256 f,,,, bool left) = s.bondOf(alice);
-        assertEq(f, 0);
-        assertTrue(left);
-        assertEq(s.vestingOf(alice), 0, "claims still vesting are forfeited");
-        assertGe(s.burnBuffer() - buffer, vesting, "and burned through the buffer");
-        (,,, bool live) = s.entry(_id(CONTENT));
-        assertFalse(live, "her entries stop being live");
-        assertEq(st.frauds(alice), 1);
-        _close(_pair(ALICE_PK, CONTENT));
-        assertEq(unb.balanceOf(reporter), bond / 4);
-    }
-
-    /// A proof revealed with no commitment still convicts, and its share is burned (§73.5 item 3).
-    function test_fraud_aRevealWithNoCommitmentConvictsAndBurnsTheShare() public {
-        uint256 own = _own(alice);
-        _reveal(ALICE_PK, CONTENT, reporter);
-        assertEq(_filled(alice), 0, "convicted");
-        uint256 supply = unb.totalSupply();
-        _close(_pair(ALICE_PK, CONTENT));
-        assertEq(unb.balanceOf(reporter), 0);
-        assertEq(supply - unb.totalSupply(), own / 4, "the share is burned");
-    }
-
-    /// The first valid commitment wins the share: a bot that copies a revealed proof, or commits after the reporter,
-    /// takes nothing, even if it reveals first; and a reveal before the delay is refused.
-    function test_fraud_theFirstValidCommitmentWinsTheShare() public {
-        address bot = makeAddr("bot");
-        uint256 own = _own(alice);
-        _commit(ALICE_PK, CONTENT, reporter);
-        vm.roll(block.number + 1);
-        _commit(ALICE_PK, CONTENT, bot);
-        (Listings.Listing memory a, bytes memory sa, Listings.Listing memory b, bytes memory sb) = _conflict(ALICE_PK, CONTENT);
-        vm.prank(bot);
-        vm.expectRevert(FraudCourt.TooEarly.selector);
-        court.reveal(a, sa, b, sb);
-        _warp(1);
-        _reveal(ALICE_PK, CONTENT, bot); // the bot reveals first
-        _reveal(ALICE_PK, CONTENT, reporter); // the earlier commitment, revealed later
-        _close(_pair(ALICE_PK, CONTENT));
-        assertEq(unb.balanceOf(reporter), own / 4);
-        assertEq(unb.balanceOf(bot), 0);
-    }
-
-    /// R6.16: a commitment not revealed within `claims.vest` of committing is void: its reveal convicts as one with no
-    /// commitment, and the share is burned. The court's window is Settlement's vesting.
-    function test_fraud_aCommitmentNotRevealedWithinTheVestIsVoid() public {
-        assertEq(court.VEST_EPOCHS(), s.VEST_EPOCHS(), "claims.vest, as Settlement vests");
-        uint256 own = _own(alice);
-        _commit(ALICE_PK, CONTENT, reporter);
-        _warp(court.VEST_EPOCHS() + 1);
-        uint256 supply = unb.totalSupply();
-        _reveal(ALICE_PK, CONTENT, reporter);
-        assertEq(st.frauds(alice), 1, "the proof still convicts");
-        (,,,, address rep,,,,,,,) = court.cases(_pair(ALICE_PK, CONTENT));
-        assertEq(rep, address(0), "the stale commitment names nobody");
-        _close(_pair(ALICE_PK, CONTENT));
-        assertEq(unb.balanceOf(reporter), 0);
-        assertEq(supply - unb.totalSupply(), own, "the whole own bond burned, the share with it");
-    }
-
-    /// R6.16: the share is paid once no earlier commitment can still be revealed. The vote's end decides the backers,
-    /// but an earlier commitment revealed after it, within its window, still takes the share.
-    function test_fraud_anEarlierCommitmentRevealedAfterTheVoteStillTakesTheShare() public {
-        address bot = makeAddr("late bot");
-        uint256 own = _own(alice);
-        _commit(ALICE_PK, CONTENT, reporter);
-        vm.roll(block.number + 1);
-        _commit(ALICE_PK, CONTENT, bot);
-        _warp(1);
-        _reveal(ALICE_PK, CONTENT, bot); // the later commitment, revealed first
-        bytes32 pair = _pair(ALICE_PK, CONTENT);
-        _warp(court.VOTE_EPOCHS());
-        court.close(pair); // the vote is over: the backers are decided, the share waits
-        (,,,,,,,,, bool decided, bool closed,) = court.cases(pair);
-        assertTrue(decided);
-        assertFalse(closed, "an earlier commitment may still be revealed");
-        assertEq(unb.balanceOf(bot), 0);
-        _reveal(ALICE_PK, CONTENT, reporter); // inside its window
-        _warp(court.VEST_EPOCHS() - court.VOTE_EPOCHS());
-        court.close(pair);
-        assertEq(unb.balanceOf(bot), 0, "not paid before the window ends");
-        _warp(1);
-        court.close(pair);
-        assertEq(unb.balanceOf(reporter), own / 4, "the earliest commitment revealed takes it");
-        assertEq(unb.balanceOf(bot), 0);
-        vm.expectRevert(FraudCourt.Closed_.selector);
-        court.close(pair);
-    }
-
-    // ── the backers (R6.31, R6.33; §73.5 items 1 and 4)
-
-    /// The proof reaches only stake whose last check in the window went through the fraudulent entry, as of the fraud,
-    /// cooling included; the submitter isn't exempt; the backers' total is at most ten times the fraudster's own bond,
-    /// pro rata; and only backers whose stake is taken are marked, from the vote's end.
-    function test_fraud_burnsOnlyStakeThatCheckedThroughTheEntryUpToTheCap() public {
-        // The copier serves a copy on the route and stakes there: its checks go through its own entry.
-        Listings.Shown memory cp = _postOne(COPIER_PK, "sha256:a-copy");
-        _stake(copier, route, 4 ether);
-        _claimWith(_one(cp), _id("sha256:a-copy"), 1 ether); // the copier's check; the payer's, through the copy
-        // Mallory stakes on the route and never checks it.
-        _stake(mallory, route, 3 ether);
-        // The payer's last check goes through Alice's entry; then it takes 2 off, which cools.
-        _claimN(_id(CONTENT), 1, 1 ether);
-        vm.prank(payer);
-        st.unstakeFrom(route, 2 ether);
-        uint256 own = _own(alice);
-        (uint256 copierOn,,) = st.stakeOf(route, copier); // its 4 and its claim's withheld half
-        _prove(payer); // a backer that reports is not exempt
-        (uint32 count, uint32 k) = st.proofsOn(route, _id(CONTENT));
-        assertEq(count, 1);
-        (,,,,, uint256 cap) = st.proofOf(route, k);
-        assertEq(cap, 10 * own, "ten times her own bond");
-        st.register(route, payer, k);
-        st.register(route, copier, k);
-        st.register(route, mallory, k);
-        (uint256 fp,,) = st.frozenOf(route, k, payer);
-        (uint256 fc,,) = st.frozenOf(route, k, copier);
-        (uint256 fm,,) = st.frozenOf(route, k, mallory);
-        assertEq(fp, 6 ether, "4 staked and 2 still cooling at the fraud");
-        assertEq(fc, 0, "its checks went through another entry");
-        assertEq(fm, 0, "a backer that never checked loses nothing");
-        _close(_pair(ALICE_PK, CONTENT));
-        uint256 supply = unb.totalSupply();
-        st.unfreeze(route, k, payer);
-        assertEq(supply - unb.totalSupply(), 6 ether, "under the cap, all of it");
-        assertEq(_filled(payer), 4 ether);
-        assertTrue(st.marked(payer));
-        (uint64 until,) = st.markOf(payer);
-        // `_close` closed it once the reporter's share was due, `VEST_EPOCHS + 1` after the reveal; the vote ended at
-        // `VOTE_EPOCHS`.
-        assertEq(until, s.epoch() - court.VEST_EPOCHS() - 1 + court.VOTE_EPOCHS() + 90, "from the vote's end");
-        assertFalse(st.marked(copier));
-        assertFalse(st.marked(mallory));
-        (uint256 onRoute,,) = st.stakeOf(route, copier);
-        assertEq(onRoute, copierOn, "untouched");
-    }
-
-    /// A fraudster with almost nothing filled burns at most ten times that of anyone else's stake, whoever reports it
-    /// (§73.5 item 1). A check must pay at least `MIN_CHECK_CENTS` (R-8), so the fresh entry a payer checks through
-    /// always fills its contributor's bond a little; the self-report takes back at most a quarter of that.
-    function test_fraud_aDustBondSelfReportBurnsAtMostTenTimesIt() public {
-        address fresh = vm.addr(FRESH_PK);
-        Listings.Shown memory f = _postOne(FRESH_PK, CONTENT);
-        ls.show(_one(f)); // credited without a line: nothing withheld into a bond
-        // Wait: Alice's listing is earlier, so the fresh wallet lists its own content on the route instead.
-        Listings.Listing[] memory l = new Listings.Listing[](1);
-        uint256[] memory pks = new uint256[](1);
-        l[0] = _listing(fresh, "sha256:fresh-body");
-        pks[0] = FRESH_PK;
-        ls.show(_post(l, pks));
-        (address c,,,) = s.entry(_id("sha256:fresh-body"));
-        assertEq(c, fresh);
-        assertEq(_filled(fresh), 0);
-        // The payer checks the route through the fresh entry with the smallest line that is a check.
-        _claimN(_id("sha256:fresh-body"), 1, court.MIN_CHECK_CENTS() * 10 ** (usdc.decimals() - 2));
-        uint256 dust = _filled(fresh);
-        assertLt(dust, 0.01 ether, "a dust bond");
-        address sybil = makeAddr("fresh's sybil");
-        Listings.Listing memory a = _listing(fresh, "sha256:fresh-body");
-        Listings.Listing memory b = _listing(fresh, OTHER);
-        bytes32 pair = court.pairOf(ls.digest(a), ls.digest(b));
-        bytes memory sa = _sig(FRESH_PK, ls.digest(a));
-        bytes memory sb = _sig(FRESH_PK, ls.digest(b));
-        vm.prank(sybil);
-        court.commit(court.commitment(pair, sybil, court.evidenceOf(sa, sb)));
-        _warp(1);
-        vm.prank(sybil);
-        court.reveal(a, sa, b, sb);
-        (, uint32 k) = st.proofsOn(route, _id("sha256:fresh-body"));
-        st.register(route, payer, k);
-        (uint256 fp,,) = st.frozenOf(route, k, payer);
-        assertEq(fp, 6 ether, "frozen while the vote runs");
-        _warp(court.VOTE_EPOCHS());
-        court.close(pair);
-        uint256 supply = unb.totalSupply();
-        st.unfreeze(route, k, payer);
-        assertLe(supply - unb.totalSupply(), 10 * dust, "at most ten times the fraudster's bond burned");
-        assertGe(_filled(payer), 10 ether - 10 * dust);
-        assertLe(unb.balanceOf(sybil), dust / 4, "and the sybil takes back at most a quarter of its own bond");
-    }
-
-    /// An equivocation spares its backers when the contributor marked the version broken before any commitment, and
-    /// not when it marked it after (§73.5 item 4). The fraudster's bond is forfeited either way.
-    function test_fraud_aVersionMarkedBrokenFirstSparesTheBackers() public {
-        _claimN(_id(CONTENT), 1, 1 ether); // the payer's check through Alice's entry
-        vm.prank(alice);
-        court.markBroken("a1b2c3", 1);
-        vm.roll(block.number + 1);
-        _prove(reporter);
-        assertEq(_filled(alice), 0, "her bond is forfeited either way");
-        (, uint32 k) = st.proofsOn(route, _id(CONTENT));
-        st.register(route, payer, k);
-        _close(_pair(ALICE_PK, CONTENT));
-        (,, uint8 state,,,) = st.proofOf(route, k);
-        assertEq(state, 2, "spared");
-        st.unfreeze(route, k, payer);
-        assertEq(_filled(payer), 10 ether);
-        assertFalse(st.marked(payer));
-    }
-
-    /// A mark spares against the earliest commitment revealed, and one earlier than the first reveal may still come after
-    /// the vote: a decision resting on the mark waits for it, so a fraudster that marks once a proof is committed and has
-    /// a friend reveal without a commitment spares no backer.
-    function test_fraud_aMarkBeatenByALateRevealedCommitmentSparesNobody() public {
-        _claimN(_id(CONTENT), 1, 1 ether);
-        _commit(ALICE_PK, CONTENT, reporter);
-        vm.roll(vm.getBlockNumber() + 1);
-        vm.prank(alice);
-        court.markBroken("a1b2c3", 1);
-        vm.roll(vm.getBlockNumber() + 1);
-        _warp(1);
-        address friend = makeAddr("friend");
-        _reveal(ALICE_PK, CONTENT, friend); // no commitment: the case's earliest stands after the mark for now
-        (, uint32 k) = st.proofsOn(route, _id(CONTENT));
-        st.register(route, payer, k);
-        bytes32 pair = _pair(ALICE_PK, CONTENT);
-        _warp(court.VOTE_EPOCHS());
-        court.close(pair);
-        (,, uint8 state,,,) = st.proofOf(route, k);
-        assertEq(state, 0, "the mark alone decides nothing yet");
-        _reveal(ALICE_PK, CONTENT, reporter); // inside its window: the earliest commitment
-        _warp(court.VEST_EPOCHS());
-        court.close(pair);
-        (,, state,,,) = st.proofOf(route, k);
-        assertEq(state, 1, "the burn stands");
-    }
-
-    /// With nothing earlier revealed the mark spares them, once nothing earlier can be.
-    function test_fraud_aMarkDecidesOnceNoEarlierCommitmentCanCome() public {
-        _claimN(_id(CONTENT), 1, 1 ether);
-        vm.prank(alice);
-        court.markBroken("a1b2c3", 1);
-        vm.roll(vm.getBlockNumber() + 1);
-        _prove(reporter);
-        (, uint32 k) = st.proofsOn(route, _id(CONTENT));
-        st.register(route, payer, k);
-        bytes32 pair = _pair(ALICE_PK, CONTENT);
-        _warp(court.VOTE_EPOCHS());
-        court.close(pair);
-        (,, uint8 state,,,) = st.proofOf(route, k);
-        assertEq(state, 0);
-        _warp(court.VEST_EPOCHS());
-        court.close(pair);
-        (,, state,,,) = st.proofOf(route, k);
-        assertEq(state, 2, "spared");
-    }
-
-    function test_fraud_aVersionMarkedBrokenAfterTheCommitmentSparesNobody() public {
-        _claimN(_id(CONTENT), 1, 1 ether);
-        _commit(ALICE_PK, CONTENT, reporter);
-        vm.roll(block.number + 1);
-        vm.prank(alice);
-        court.markBroken("a1b2c3", 1);
-        _warp(1);
-        _reveal(ALICE_PK, CONTENT, reporter);
-        (, uint32 k) = st.proofsOn(route, _id(CONTENT));
-        st.register(route, payer, k);
-        _close(_pair(ALICE_PK, CONTENT));
-        st.unfreeze(route, k, payer);
-        assertEq(_filled(payer), 4 ether);
-        assertTrue(st.marked(payer));
-    }
-
-    /// While marked, a backer's pool earnings on any route are burned when collected, all of them, until the mark ends.
-    function test_fraud_aMarkedBackersEarningsAreBurned() public {
-        // The payer also verifies an honest route of the copier's.
-        Listings.Listing[] memory l = new Listings.Listing[](1);
-        uint256[] memory pks = new uint256[](1);
-        l[0] = _listing(copier, "sha256:honest");
-        l[0].routeId = "honest";
-        pks[0] = COPIER_PK;
-        Listings.Shown memory h = _post(l, pks)[0];
-        bytes32 honest = ls.routeKeyOf("honest");
-        _stake(payer, honest, 10 ether);
-        _claimWith(_one(h), _id("sha256:honest"), 1 ether); // its check on the honest route
-        _claimN(_id(CONTENT), 1, 1 ether); // and its last check on Alice's route
-        _prove(reporter);
-        (, uint32 k) = st.proofsOn(route, _id(CONTENT));
-        st.register(route, payer, k);
-        _close(_pair(ALICE_PK, CONTENT));
-        st.unfreeze(route, k, payer);
-        assertTrue(st.marked(payer));
-        // The honest route's stake is still counted (spec §91), so its pool earnings keep coming.
-        _claimN(_id("sha256:honest"), 1, 1 ether);
-        _warp(1);
-        _claimN(_id("sha256:honest"), 2, 10 ether);
-        (,, uint256 owed) = st.stakeOf(honest, payer);
-        assertGt(owed, 0);
-        uint256 vesting = s.vestingOf(payer);
-        uint256 buffer = s.burnBuffer();
-        vm.prank(payer);
-        assertEq(s.collectPool(honest), 0);
-        assertEq(s.vestingOf(payer), vesting, "nothing paid");
-        assertGe(s.burnBuffer() - buffer, owed, "burned");
-        _warp(90);
-        assertFalse(st.marked(payer));
-    }
-
-    /// Self-reporting never pays (R6.32, `UnbVerify.self_report_loses`): the reporter's share is a quarter of the
-    /// fraudster's bond, all of it its own, so a fraudster that proves its own fraud from another wallet loses at least
-    /// three quarters of it, however much it staked.
-    function testFuzz_fraud_selfReportNeverProfits(uint96 own) public {
-        uint256 o = bound(own, 1, 10_000_000 ether);
-        address sybil = makeAddr("alice's sybil");
-        _stake(alice, route, o);
-        uint256 bond = st.assigned(alice);
-        uint256 groupBefore = unb.balanceOf(alice) + unb.balanceOf(sybil) + _filled(alice);
-        _prove(sybil);
-        _close(_pair(ALICE_PK, CONTENT));
-        uint256 groupAfter = unb.balanceOf(alice) + unb.balanceOf(sybil);
-        assertEq(unb.balanceOf(sybil), bond * 2500 / 10_000, "the share is of her whole bond");
-        assertLt(groupAfter, groupBefore, "never profits");
-        assertLe(groupAfter + bond - bond * 2500 / 10_000, groupBefore);
-    }
-
-    // ── what proves (R6.15 (a))
-
-    function test_fraud_needsAnEntryOfTheSignersOnTheRoute() public {
-        (Listings.Listing memory a,, Listings.Listing memory b,) = _conflict(MALLORY_PK, CONTENT);
-        _revealExpecting(a, MALLORY_PK, b, MALLORY_PK, FraudCourt.NotTheirEntry.selector);
-    }
-
-    function test_fraud_onlyConflictingListingsProve() public {
-        Listings.Listing memory a = _listing(alice, CONTENT);
-        Listings.Listing memory b = _listing(alice, CONTENT);
-        b.terms = keccak256("other terms");
-        _revealExpecting(a, ALICE_PK, b, ALICE_PK, FraudCourt.NotConflicting.selector);
-        b = _listing(alice, OTHER);
-        b.version = 2;
-        _revealExpecting(a, ALICE_PK, b, ALICE_PK, FraudCourt.NotConflicting.selector);
-        b.version = 1;
-        _revealExpecting(a, ALICE_PK, b, MALLORY_PK, FraudCourt.BadSignature.selector);
-    }
-
-    /// A closed case takes no reveal, and a wallet already convicted can't be convicted again on entries of its old
-    /// tenure, so no replay freezes the route's new backers.
-    function test_fraud_aProofCantBeReplayed() public {
-        _prove(reporter);
-        _close(_pair(ALICE_PK, CONTENT));
-        (Listings.Listing memory a,, Listings.Listing memory b,) = _conflict(ALICE_PK, CONTENT);
-        _revealExpecting(a, ALICE_PK, b, ALICE_PK, FraudCourt.Closed_.selector);
-        Listings.Listing memory c = _listing(alice, "sha256:a-third-body");
-        _revealExpecting(a, ALICE_PK, c, ALICE_PK, FraudCourt.NotTheirEntry.selector);
-    }
-
-    // ── per-entry checks and the listed price (R6.29, R6.31; fixes to core #116)
-
-    /// The evasion case: the payer checks Alice's entry, Alice equivocates, and the payer's next check goes through
-    /// another entry on the route before the proof is revealed. The proof still reaches it: its check through Alice's
-    /// entry fell in the window before the fraud, and is kept for that entry whatever came after.
-    function test_fraud_aBackerThatThenChecksAnotherEntryIsStillReached() public {
-        Listings.Shown memory y = _postOne(COPIER_PK, "sha256:entry-y");
-        _claimWith(_one(y), _id("sha256:entry-y"), 1 ether); // the copier's entry Y, on the same route
-        _claimN(_id(CONTENT), 1, 1 ether); // the payer checks X, Alice's entry
-        uint64 checkedX = s.epoch();
-        _commit(ALICE_PK, CONTENT, reporter); // the fraud's epoch
-        _warp(1);
-        _claimN(_id("sha256:entry-y"), 1, 1 ether); // and then Y
-        (, uint64 lastX,,) = st.seenOf(route, payer, _id(CONTENT));
-        (, uint64 lastY,,) = st.seenOf(route, payer, _id("sha256:entry-y"));
-        assertEq(lastX, checkedX, "its check through X is kept");
-        assertEq(lastY, checkedX, "its check through Y, kept per entry as X's is");
-        (, uint64 lastOnRoute,,) = st.checkOf(route, payer);
-        assertEq(lastOnRoute, s.epoch(), "its last check on the route went through Y");
-        _reveal(ALICE_PK, CONTENT, reporter);
-        (, uint32 k) = st.proofsOn(route, _id(CONTENT));
-        (,, bool pending) = st.frozenOf(route, k, payer);
-        assertTrue(pending, "the proof reaches it");
-        st.register(route, payer, k);
-        (uint256 fp,,) = st.frozenOf(route, k, payer);
-        assertEq(fp, 6 ether, "frozen");
-        _close(_pair(ALICE_PK, CONTENT));
-        st.unfreeze(route, k, payer);
-        assertEq(_filled(payer), 4 ether, "and burned: the vote didn't spare it");
-    }
-
-    /// A copy whose terms list a dust price never sets the price a check is held to: only the entry's own signed
-    /// listing does, and a line under its price is no check (R6.29, §73.5 item 2).
-    function test_check_aDustPricedCopyDoesntCountAgainstTheListedPrice() public {
-        bytes memory real = bytes(
-            '{"description":"a route","price":{"amount":"1000000000000000000","currency":"USDC","kind":"detail_fee"},"response":null}'
-        );
-        bytes memory dust =
-            '{"description":"a route","price":{"amount":"1","currency":"USDC","kind":"detail_fee"},"response":null}';
-        // Alice lists a route at 1 USDC; her entry is credited.
         Listings.Listing[] memory l = new Listings.Listing[](1);
         uint256[] memory pks = new uint256[](1);
         l[0] = _listing(alice, "sha256:dusty-body");
         l[0].routeId = "dusty";
-        l[0].terms = keccak256(real);
+        l[0].terms = keccak256(REAL);
         pks[0] = ALICE_PK;
-        Listings.Shown memory own = _post(l, pks)[0];
-        bytes32 id = _id("sha256:dusty-body");
-        bytes32 dusty = ls.routeKeyOf("dusty");
-        _claimWith(_one(own), id, 1 ether);
-        _stake(payer, dusty, 4 ether); // beside its 6 on Alice's route
-        Listings.Listing memory hers = _listing(alice, "sha256:dusty-body");
-        hers.routeId = "dusty";
-        hers.terms = keccak256(real);
-        // The copier signs the same body and route with a dust price, under a later root.
+        own = _post(l, pks)[0];
+        hers = l[0];
+        id = _id("sha256:dusty-body");
+        ls.show(_one(own));
         Listings.Listing[] memory c = new Listings.Listing[](1);
         c[0] = _listing(copier, "sha256:dusty-body");
         c[0].routeId = "dusty";
-        c[0].terms = keccak256(dust);
+        c[0].terms = keccak256(DUST);
         pks[0] = COPIER_PK;
-        Listings.Shown memory cp = _post(c, pks)[0];
-        // A dust line on Alice's entry, carrying the copy and its terms: claimed and paid, but no check.
+        cp = _post(c, pks)[0];
+    }
+
+    /// The price a check is held to is no longer read from a listing on chain: a line counts, and checks, when it pays at
+    /// least its contributor's fee (R4.33). A dust line on Alice's entry, carrying a dust-priced copy and its terms, is
+    /// claimed and paid but checks nobody; a line at her fee, served by her, checks the payer and her.
+    function test_check_aLineUnderTheContributorsFeeIsNoCheck() public {
+        (bytes32 id,,, Listings.Shown memory cp) = _dusty();
+        vm.prank(alice);
+        s.setFee(1 ether);
         (uint256 deposit,,) = s.account(payer);
-        Batch memory b = _batch(id, 1);
+        Batch memory b = _batchServed(id, 1, alice);
         bytes[] memory terms = new bytes[](1);
-        terms[0] = dust;
+        terms[0] = DUST;
         ls.showAndClaim(_one(cp), terms, b.vs, b.sigs, b.lines, b.proofs);
         (uint256 left,,) = s.account(payer);
         assertEq(deposit - left, 1, "the line is claimed");
-        (, uint64 seen,,) = st.seenOf(dusty, payer, id);
-        assertEq(seen, 0, "not a check");
-        // Through the court: the copy's listing isn't the entry's, Alice's listing with the dust terms isn't what she
-        // signed, and her own terms hold the line to 1 USDC.
-        Listings.Listing memory copyListing = c[0];
-        _courtCheck(id, 1, copyListing, COPIER_PK, dust, FraudCourt.BadSignature.selector);
-        _courtCheck(id, 1, hers, ALICE_PK, dust, FraudCourt.BadTerms.selector);
-        _courtCheck(id, 0.5 ether, hers, ALICE_PK, real, FraudCourt.NotACheck.selector);
-        _warp(1);
-        (, bool counts,) = st.stakeOf(dusty, payer);
-        assertFalse(counts, "nothing under the listed price counted");
-        _courtCheck(id, 1 ether, hers, ALICE_PK, real, bytes4(0));
-        (, seen,,) = st.seenOf(dusty, payer, id);
-        assertEq(seen, s.epoch(), "at the listed price: a check");
-        assertEq(court.listedPrice(id, hers, _sig(ALICE_PK, ls.digest(hers)), real), 1 ether);
+        (address c,,,) = s.entry(id);
+        assertEq(c, alice, "the later copy changed nothing");
+        assertFalse(coinStakes.checked(id, payer), "not a check");
+        assertFalse(coinStakes.checked(id, alice));
+        _claimServed(id, 0.5 ether, alice);
+        assertFalse(coinStakes.checked(id, payer), "under the fee: not a check");
+        _claimServed(id, 1 ether, alice);
+        assertTrue(coinStakes.checked(id, payer), "at the fee: a check");
+        assertTrue(coinStakes.checked(id, alice), "and the contributor that served it");
+    }
+
+    /// `listedPrice` reads only the entry's own signed listing (§73.5 item 2): the copy's listing isn't the entry's
+    /// contributor's, Alice's listing with the dust terms isn't what she signed, a listing of another content isn't this
+    /// entry's, and her own terms list 1 USDC. The refusals come in the old court's order.
+    function test_listedPrice_readsOnlyTheEntrysOwnSignedTerms() public {
+        (bytes32 id, Listings.Listing memory hers,, Listings.Shown memory cp) = _dusty();
+        bytes memory herSig = _sig(ALICE_PK, ls.digest(hers));
+        assertEq(ls.listedPrice(id, hers, herSig, REAL), 1 ether);
+        vm.expectRevert(Listings.BadSignature.selector);
+        ls.listedPrice(id, cp.listing, cp.sig, DUST);
+        vm.expectRevert(Listings.BadTerms.selector);
+        ls.listedPrice(id, hers, herSig, DUST);
+        vm.expectRevert(Listings.NotThisEntry.selector);
+        ls.listedPrice(_id(CONTENT), hers, herSig, REAL);
+        // The entry a route's key names is no listing's entry: `routeKeyOf` and `listEntry` are gone.
+        vm.expectRevert(Listings.NotThisEntry.selector);
+        ls.listedPrice(keccak256("unbrowse/entry/dusty"), hers, herSig, REAL);
+        // A content nobody has shown is credited to nobody.
+        Listings.Listing memory unknown = _listing(alice, "sha256:never-shown");
+        bytes memory unknownSig = _sig(ALICE_PK, ls.digest(unknown));
+        vm.expectRevert(Listings.BadSignature.selector);
+        ls.listedPrice(_id("sha256:never-shown"), unknown, unknownSig, TERMS);
+        // Another entry and other terms: the entry is judged first; other terms and another signer: the terms first.
+        bytes memory byMallory = _sig(MALLORY_PK, ls.digest(hers));
+        vm.expectRevert(Listings.NotThisEntry.selector);
+        ls.listedPrice(_id(CONTENT), hers, herSig, DUST);
+        vm.expectRevert(Listings.BadTerms.selector);
+        ls.listedPrice(id, hers, byMallory, DUST);
+        // Her signed terms, signed by a key that isn't hers.
+        vm.expectRevert(Listings.BadSignature.selector);
+        ls.listedPrice(id, hers, byMallory, REAL);
     }
 
     /// Terms are read as the node writes them: the description is skipped as a JSON string, escapes and all, so a
@@ -1498,8 +1159,10 @@ contract ListingsFraudTest is ListingsBase {
         bytes memory tricky = bytes(
             '{"description":"fake \\"price\\":{\\"amount\\":\\"1\\"} and a \\\\","price":{"amount":"42","currency":"USDC","kind":"detail_fee"},"response":{"price":{"amount":"0"}}}'
         );
-        assertEq(court.priceOf(tricky), 42);
-        assertEq(court.priceOf(TERMS), 1);
+        assertEq(ls.priceOf(tricky), 42);
+        assertEq(ls.priceOf(TERMS), 1);
+        assertEq(ls.priceOf(REAL), 1 ether);
+        assertEq(ls.priceOf(DUST), 1);
         bytes[5] memory bad = [
             bytes('{"description":"a","price":{"amount":"042","currency":"USDC","kind":"detail_fee"},"response":null}'),
             bytes('{"description":"a","price":{"currency":"USDC","kind":"detail_fee"},"response":null}'),
@@ -1508,286 +1171,397 @@ contract ListingsFraudTest is ListingsBase {
             bytes('{"description":"a \\"')
         ];
         for (uint256 i; i < bad.length; ++i) {
-            try court.priceOf(bad[i]) returns (uint256) {
+            try ls.priceOf(bad[i]) returns (uint256) {
                 revert("read a price from bad terms");
             } catch (bytes memory why) {
-                assertEq(bytes4(why), FraudCourt.BadTerms.selector);
+                assertEq(bytes4(why), Listings.BadTerms.selector);
             }
         }
-    }
-
-    // ── checks (R6.27, R6.29; §73.5 items 2 and 5)
-
-    /// A staker checks from a fresh payer wallet: the payer claims its own line through the court, carrying the
-    /// staker's signature over it, and the line checks the route for the staker.
-    function test_check_fromAFreshPayerWallet() public {
-        uint256 freshPk = 0xFEE5;
-        address fresh = vm.addr(freshPk);
-        uint256 freshAgentPk = 0xFEE6;
-        usdc.faucet(fresh, 10 ether);
-        vm.startPrank(fresh);
-        usdc.approve(address(s), type(uint256).max);
-        s.deposit(10 ether);
-        s.authorizeAgent(vm.addr(freshAgentPk), 10 ether, 0);
-        vm.stopPrank();
-        _stake(copier, route, 5 ether);
-        LeanSettlement.Line memory l = LeanSettlement.Line(0, _id(CONTENT), 1 ether, true, new address[](0), 0);
-        uint64 e = s.epoch();
-        LeanSettlement.Voucher memory v = LeanSettlement.Voucher(fresh, vm.addr(freshAgentPk), e, 1 ether, 0, 0, s.lineLeaf(l));
-        bytes memory agentSig = _sig(freshAgentPk, s.voucherDigest(v));
-        bytes memory stakerSig = _sig(COPIER_PK, st.court().payerDigest(copier, fresh));
-        uint256 before = s.vestingOf(alice);
-        Listings.Listing memory al = _listing(alice, CONTENT);
-        bytes memory alSig = _sig(ALICE_PK, ls.digest(al));
-        vm.prank(copier);
-        vm.expectRevert(FraudCourt.NotThePayer.selector);
-        court.check(v, agentSig, l, new bytes32[](0), copier, stakerSig, al, alSig, TERMS);
-        vm.prank(fresh);
-        court.check(v, agentSig, l, new bytes32[](0), copier, stakerSig, al, alSig, TERMS);
-        assertGt(s.vestingOf(alice), before, "the line paid the payees");
-        (, uint64 last,,) = st.checkOf(route, copier);
-        assertEq(last, e);
-        (, uint64 through,,) = st.seenOf(route, copier, _id(CONTENT));
-        assertEq(through, e, "kept for the entry it went through");
-        _warp(1);
-        (, bool counts,) = st.stakeOf(route, copier);
-        assertTrue(counts);
-        // A staker can't check its own entry from a fresh wallet either.
-        bytes memory aliceSig = _sig(ALICE_PK, st.court().payerDigest(alice, fresh));
-        vm.prank(fresh);
-        vm.expectRevert(FraudCourt.NotACheck.selector);
-        court.check(v, agentSig, l, new bytes32[](0), alice, aliceSig, al, alSig, TERMS);
     }
 }
 
-/// The accident vote (R6.34, §73.5 item 6): twenty eligible jurors, each bonded for ninety epochs with lines from ten
-/// distinct payers and nothing on the route.
-contract ListingsVoteTest is ListingsBase {
-    string constant OTHER = "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
-    RouteStakes st;
-    FraudCourt court;
-    bytes32 route;
-    address[20] jurors;
-    bytes32[20] jurorIds;
-    bytes32 pair;
-    uint32 k;
+/// The node's signers build listing digests off chain and must keep matching the contract byte for byte: the EIP-712
+/// domain binding (`"Unbrowse Settlement"`, `"1"`, the chain id, Settlement's address), the listing type, the leaf, and
+/// the one-form signature check (low `s`, `v` of 27 or 28, OpenZeppelin `SignatureChecker`). These are fixed vectors,
+/// checked against a `Listings` made for a fixed Settlement address on a fixed chain.
+///
+/// The listing is the node's own test fixture (`unbrowse-node/app/src/listing.rs`, `tests::listing(1)`: route
+/// "a1b2c3", site "shop.example", content "sha256:" and "ab" 32 times, identity "42", version 1, no supersedes, terms
+/// "Search the shop" with response `{"items":[{"id":"number"}]}`) under the node's test deployment there
+/// (`domain(5042002, Address::repeat_byte(0x11))`). Its terms are written as `SignedListing::terms_bytes` writes them
+/// (`recipe::canonical_json`: keys sorted, no space; `Price::default` has no amount, `Price::listed(1000)` has). The
+/// node's own tests sign with random keys and pin no digest, so these vectors were built on its code path, outside the
+/// contract, with Foundry's `cast` (alloy, the library the node signs with), and signed with the old suites' fixed key
+/// 0xA71CE: `cast wallet sign --data` over the typed data the node's `typed_data` hands a wallet gives the same
+/// signature as `cast wallet sign --no-hash` over the digest built by hand (`cast keccak`, `cast abi-encode`), so the
+/// digest is alloy's EIP-712 hash of the node's listing; the signature is what `SignedListing::signed` (alloy's
+/// `PrivateKeySigner`, RFC 6979) makes with that key.
+contract ListingVectorsTest is Test {
+    uint256 constant CHAIN_ID = 5042002;
+    address constant SETTLEMENT_AT = 0x1111111111111111111111111111111111111111;
+    uint256 constant ALICE_PK = 0xA71CE;
+    address constant ALICE = 0x61A1D7fD8C9bbd82932D99DFD47bD2581C23b08c;
+    uint256 constant NODE_PK = 0x90DE;
+    uint256 constant N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
-    function setUp() public override {
-        super.setUp();
-        st = s.stakes();
-        court = st.court();
-        route = ls.routeKeyOf("a1b2c3");
-        // Ten payers, each with a deposit and a key.
-        address[10] memory payers;
-        uint256[10] memory keys;
-        for (uint256 p; p < 10; ++p) {
-            keys[p] = 0x5000 + p;
-            payers[p] = makeAddr(string.concat("payer-", vm.toString(p)));
-            usdc.faucet(payers[p], 100 ether);
-            vm.startPrank(payers[p]);
-            usdc.approve(address(s), type(uint256).max);
-            s.deposit(100 ether);
-            s.authorizeAgent(vm.addr(keys[p]), 100 ether, 0);
-            vm.stopPrank();
+    string constant CONTENT = "sha256:abababababababababababababababababababababababababababababababab";
+    bytes32 constant CONTENT_ENTRY = 0xf79cd57e378c10098c9ff7227c4912d5bd1ef9ee37141576746281b636143de5;
+    bytes32 constant TYPEHASH = 0xca56d3e7dac17e3cbe507c268d882b6e51b1001db696a71314333635c5b39a15;
+    bytes32 constant SEPARATOR = 0x14c33c658efd2ec112e7e3b880df69ccc61db26c44e9d261cb2d573bfba4a1c5;
+
+    bytes constant TERMS_UNPRICED =
+        '{"description":"Search the shop","price":{"currency":"USDC","kind":"detail_fee"},"response":{"items":[{"id":"number"}]}}';
+    bytes32 constant TERMS_UNPRICED_HASH = 0x46e41e9a47582870b375abdb34dd4799e623b94259760a5f474973a0ab5ef58e;
+    bytes32 constant DIGEST_UNPRICED = 0x2516472c57d37b695a7f63f294101c86af7d5b8269c9fe700f3a7e2a37fc6e7a;
+    bytes32 constant LEAF_UNPRICED = 0x1cb88186f9941c3e2c86cd6d2c692f93e2637882c6eb8c7c86780b5093516cd9;
+    bytes constant SIG_UNPRICED =
+        hex"58e1a76f66406fd49cd6f240e2679952ee844fbbd548e6704e97ac6aa8e55e5c549db8f93fba49e07d8428f963234c162021f906f8f357aab68e1d581cda86c31b";
+
+    bytes constant TERMS_PRICED =
+        '{"description":"Search the shop","price":{"amount":"1000","currency":"USDC","kind":"detail_fee"},"response":{"items":[{"id":"number"}]}}';
+    bytes32 constant TERMS_PRICED_HASH = 0xb107d106bb7b9d417652fd59585a2317e0d0572121cef709493f03c1acadb582;
+    bytes32 constant STRUCT_PRICED = 0xa35fc74c060cdb56e100772f92664dc4f852367cfac90ab4b9c5b2ff786bbc8b;
+    bytes32 constant DIGEST_PRICED = 0x5d67a298138704fa29c229fd23b69e07b754ad6a71fc672fa67461d387021581;
+    bytes32 constant LEAF_PRICED = 0x22d58095a245bf7e54f04101bfdc5cad38069c9089d8bd78cded4762cb7995f6;
+    bytes constant SIG_PRICED =
+        hex"87461c56a95a3625393bf2c8edf3ae68ac06dfd5ad8dafbab2272dc2cf8ef8ad65f9dedfe1a027551c5bd4297aefa5e56edae5e50bbde5781c2353e1cc622f8a1b";
+    /// `pinKey(ALICE, DIGEST_PRICED, SIG_PRICED)`: `keccak256(abi.encode(wallet, digest, keccak256(sig)))`.
+    bytes32 constant PIN_PRICED = 0x332236ec957720a84f41871404c7248a5a057da4eb48c424c4a1b37eb5a137b2;
+
+    /// The priced listing on a devnet with no registry, naming its identity as Alice's wallet in lowercase hex.
+    string constant ALICE_HEX = "0x61a1d7fd8c9bbd82932d99dfd47bd2581c23b08c";
+    bytes32 constant DIGEST_DEVNET = 0xd7754b7938b92360543915f7d397b107cbf40d9e414f37445dee49d7087f24de;
+    bytes32 constant LEAF_DEVNET = 0x6c7ba252a0e320e95437385b88a77c140098f314f427100ae9469335516ed180;
+    bytes constant SIG_DEVNET =
+        hex"919c09e4fe72531596e99ee54a9c971ffc80e70d1981163e296918c20c30fd186ba86d090b0d23bb31fb7093384b876bc0529c8c2e074f5b47ccd7e7786f38811c";
+
+    /// The node's positional-root fixture (`tests::a_positional_proof_climbs_to_its_root_from_its_place`): five leaves,
+    /// each a byte repeated (0 to 4), its root built by hand.
+    bytes32 constant FIVE_ROOT = 0xcd6aa9b267d828576a16fa2d9d96db210570da52adb7433236c0cf20f8720a1d;
+
+    MockIdentityRegistry reg;
+    /// Listings on the node's test deployment, with an ERC-8004 registry in which identity 42 is Alice's.
+    Listings ls;
+    /// The same deployment on a devnet with no registry.
+    Listings dev;
+    OldCourtPrice court;
+
+    function setUp() public {
+        vm.chainId(CHAIN_ID);
+        reg = new MockIdentityRegistry();
+        reg.mint(42, ALICE);
+        ls = new Listings(LeanSettlement(SETTLEMENT_AT), reg);
+        dev = new Listings(LeanSettlement(SETTLEMENT_AT), IIdentityRegistry(address(0)));
+        court = new OldCourtPrice();
+        // Settlement is only read by `listedPrice` (`entry`), which tests mock.
+        vm.etch(SETTLEMENT_AT, hex"00");
+    }
+
+    function _nodeListing(string memory agentId, bytes32 terms) internal pure returns (Listings.Listing memory) {
+        return Listings.Listing({
+            routeId: "a1b2c3",
+            site: "shop.example",
+            contentId: CONTENT,
+            agentId: agentId,
+            version: 1,
+            supersedes: "",
+            terms: terms
+        });
+    }
+
+    function _split(bytes memory sig) internal pure returns (bytes32 r, bytes32 s, uint8 v) {
+        assembly ("memory-safe") {
+            r := mload(add(sig, 0x20))
+            s := mload(add(sig, 0x40))
+            v := byte(0, mload(add(sig, 0x60)))
         }
-        // Twenty jurors, each with an entry of its own served by all ten payers, and a full bond.
-        for (uint256 j; j < 20; ++j) {
-            jurors[j] = makeAddr(string.concat("juror-", vm.toString(j)));
-            string memory name = string.concat("juror-", vm.toString(j));
-            bytes32 id = _listAs(uint256(keccak256(bytes(name))), name, "juror.example", string.concat("juror-body-", vm.toString(j)));
-            unb.faucet(jurors[j], JUROR_STAKE);
-            vm.startPrank(jurors[j]);
-            unb.approve(address(s), type(uint256).max);
-            st.stakeOn(ls.routeKeyOf(name), JUROR_STAKE);
-            vm.stopPrank();
-            for (uint256 p; p < 10; ++p) {
-                _pay(payers[p], keys[p], id, 0.01 ether, j * 10 + p);
+    }
+
+    function _entryIs(bytes32 id, address contributor) internal {
+        vm.mockCall(
+            SETTLEMENT_AT,
+            abi.encodeCall(LeanSettlement.entry, (id)),
+            abi.encode(contributor, keccak256("shop.example"), uint256(0), contributor != address(0))
+        );
+    }
+
+    // ─────────────────────────────────────────── the digest
+
+    /// The type, the domain and the digest of each vector are the node's, byte for byte, and so are the terms hash, the
+    /// leaf and the entry id.
+    function test_vector_aListingsDigestIsTheNodes() public view {
+        assertEq(vm.addr(ALICE_PK), ALICE, "the vectors' key");
+        assertEq(ls.LISTING_TYPEHASH(), TYPEHASH);
+        assertEq(
+            TYPEHASH,
+            keccak256(
+                "Listing(string routeId,string site,string contentId,string agentId,uint64 version,string supersedes,bytes32 terms)"
+            ),
+            "the node's typed::Listing, field for field"
+        );
+        assertEq(
+            SEPARATOR,
+            keccak256(
+                abi.encode(
+                    keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                    keccak256("Unbrowse Settlement"),
+                    keccak256("1"),
+                    CHAIN_ID,
+                    SETTLEMENT_AT
+                )
+            )
+        );
+        assertEq(DIGEST_PRICED, keccak256(abi.encodePacked(hex"1901", SEPARATOR, STRUCT_PRICED)));
+        assertEq(keccak256(TERMS_UNPRICED), TERMS_UNPRICED_HASH, "terms_hash, unpriced");
+        assertEq(keccak256(TERMS_PRICED), TERMS_PRICED_HASH, "terms_hash, priced");
+        assertEq(ls.digest(_nodeListing("42", TERMS_UNPRICED_HASH)), DIGEST_UNPRICED);
+        assertEq(ls.digest(_nodeListing("42", TERMS_PRICED_HASH)), DIGEST_PRICED);
+        assertEq(dev.digest(_nodeListing(ALICE_HEX, TERMS_PRICED_HASH)), DIGEST_DEVNET);
+        assertEq(ls.leafOf(DIGEST_UNPRICED), LEAF_UNPRICED);
+        assertEq(ls.leafOf(DIGEST_PRICED), LEAF_PRICED);
+        assertEq(dev.leafOf(DIGEST_DEVNET), LEAF_DEVNET);
+        assertEq(ls.entryIdOf(CONTENT), CONTENT_ENTRY, "chain::content_entry_id");
+        assertEq(ls.entryIdOf("sha256:ab"), keccak256("unbrowse/content/sha256:ab"), "tests::an_entry_is_its_bodys");
+    }
+
+    /// The domain binds the digest to one chain and one deployment, and every field of the listing is signed: any of
+    /// them changed, or another chain or Settlement, and the vector's signature no longer speaks for Alice
+    /// (`tests::a_listing_with_any_field_changed_fails_its_signature`).
+    function test_vector_theDomainBindsChainAndDeployment() public {
+        Listings.Listing memory l = _nodeListing("42", TERMS_PRICED_HASH);
+        assertTrue(ls.signedFor(ALICE, ls.digest(l), SIG_PRICED));
+        Listings.Listing[] memory changed = new Listings.Listing[](7);
+        for (uint256 i; i < 7; ++i) {
+            changed[i] = _nodeListing("42", TERMS_PRICED_HASH);
+        }
+        changed[0].routeId = "a1b2c3x";
+        changed[1].site = "other.example";
+        changed[2].contentId = "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+        changed[3].agentId = "43";
+        changed[4].version = 2;
+        changed[5].supersedes = "sha256:00";
+        changed[6].terms = TERMS_UNPRICED_HASH;
+        for (uint256 i; i < 7; ++i) {
+            bytes32 d = ls.digest(changed[i]);
+            assertTrue(d != DIGEST_PRICED);
+            assertFalse(ls.signedFor(ALICE, d, SIG_PRICED));
+        }
+        Listings other = new Listings(LeanSettlement(address(0x2222222222222222222222222222222222222222)), reg);
+        assertTrue(other.digest(l) != DIGEST_PRICED, "another deployment");
+        assertFalse(other.signedFor(ALICE, other.digest(l), SIG_PRICED));
+        vm.chainId(1);
+        assertTrue(ls.digest(l) != DIGEST_PRICED, "another chain");
+        assertFalse(ls.signedFor(ALICE, ls.digest(l), SIG_PRICED));
+    }
+
+    /// Listing roots climb as the node builds them (`listing::positional`): the node's five-leaf fixture's root, and
+    /// each leaf at its own place only.
+    function test_vector_aPositionalRootIsTheNodes() public view {
+        bytes32[] memory leaves = new bytes32[](5);
+        for (uint256 i; i < 5; ++i) {
+            leaves[i] = bytes32(uint256(0x0101010101010101010101010101010101010101010101010101010101010101) * i);
+        }
+        assertEq(PosMerkle.root(leaves), FIVE_ROOT);
+        for (uint256 i; i < 5; ++i) {
+            bytes32[] memory p = PosMerkle.proof(leaves, i);
+            assertEq(ls.rootOf(leaves[i], i, p), FIVE_ROOT);
+            assertTrue(ls.rootOf(leaves[i], (i + 1) % 5, p) != FIVE_ROOT, "at another place");
+        }
+    }
+
+    // ─────────────────────────────────────────── the signature
+
+    /// The vectors' signatures verify for Alice, and are exactly what `vm.sign` makes with her key: the signatures every
+    /// other listing test makes are the node's.
+    function test_vector_theSignaturesVerify() public view {
+        assertTrue(ls.signedFor(ALICE, DIGEST_UNPRICED, SIG_UNPRICED));
+        assertTrue(ls.signedFor(ALICE, DIGEST_PRICED, SIG_PRICED));
+        assertTrue(dev.signedFor(ALICE, DIGEST_DEVNET, SIG_DEVNET));
+        assertFalse(ls.signedFor(ALICE, DIGEST_UNPRICED, SIG_PRICED), "one listing's signature is no other's");
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(ALICE_PK, DIGEST_PRICED);
+        assertEq(abi.encodePacked(r, s, v), SIG_PRICED, "RFC 6979, low s, v of 27 or 28");
+        (v, r, s) = vm.sign(ALICE_PK, DIGEST_DEVNET);
+        assertEq(abi.encodePacked(r, s, v), SIG_DEVNET);
+    }
+
+    /// The malleable twin of the vector's signature (`s` replaced by `n - s`, `v` flipped) recovers to Alice through
+    /// the precompile, and is refused: OpenZeppelin's check takes the low-`s` form only.
+    function test_vector_aHighSTwinIsRefused() public view {
+        (bytes32 r, bytes32 s, uint8 v) = _split(SIG_PRICED);
+        assertLe(uint256(s), N / 2, "the vector's s is low");
+        bytes32 high = bytes32(N - uint256(s));
+        uint8 flipped = v == 27 ? 28 : 27;
+        assertEq(ecrecover(DIGEST_PRICED, flipped, r, high), ALICE, "the twin is a valid signature to the precompile");
+        bytes memory twin = abi.encodePacked(r, high, flipped);
+        assertFalse(ls.signedFor(ALICE, DIGEST_PRICED, twin));
+        (, ECDSA.RecoverError err,) = ECDSA.tryRecover(DIGEST_PRICED, twin);
+        assertEq(uint8(err), uint8(ECDSA.RecoverError.InvalidSignatureS));
+        // High s with the original v recovers to nobody's key here, and is refused too.
+        assertFalse(ls.signedFor(ALICE, DIGEST_PRICED, abi.encodePacked(r, high, v)));
+    }
+
+    /// A wrong `v` is refused: the other parity with the low `s`, a wallet's raw 0 or 1 (which the node turns into 27 or
+    /// 28 before a listing carries it, `listing_sig`), and anything else.
+    function test_vector_aWrongVIsRefused() public view {
+        (bytes32 r, bytes32 s, uint8 v) = _split(SIG_PRICED);
+        uint8[6] memory wrong = [v == 27 ? 28 : 27, v - 27, v == 27 ? 1 : 0, 26, 29, 0xff];
+        for (uint256 i; i < wrong.length; ++i) {
+            assertFalse(ls.signedFor(ALICE, DIGEST_PRICED, abi.encodePacked(r, s, wrong[i])));
+        }
+        assertTrue(ls.signedFor(ALICE, DIGEST_PRICED, abi.encodePacked(r, s, v)));
+    }
+
+    /// The 64-byte form follows OpenZeppelin's rules (5.7): an EOA's signature must be the 65-byte `r`, `s`, `v`, so the
+    /// ERC-2098 compact form of the vector, though it is Alice's to `ECDSA.recover(hash, r, vs)`, is refused, as is
+    /// `r`, `s` with no `v`, or a byte too many. An ERC-1271 wallet is handed the bytes as they are and answers for
+    /// itself: one that takes the compact form is accepted with it, one that doesn't is refused. Each form is pinned
+    /// under its own key.
+    function test_vector_aCompactSignatureFollowsOpenZeppelin() public {
+        (bytes32 r, bytes32 s, uint8 v) = _split(SIG_PRICED);
+        bytes32 vs = bytes32(uint256(s) | (uint256(v - 27) << 255));
+        bytes memory compact = abi.encodePacked(r, vs);
+        assertEq(compact.length, 64);
+        assertEq(ECDSA.recover(DIGEST_PRICED, r, vs), ALICE, "the compact form is Alice's");
+        assertFalse(ls.signedFor(ALICE, DIGEST_PRICED, compact), "an EOA takes 65 bytes only");
+        assertFalse(ls.signedFor(ALICE, DIGEST_PRICED, abi.encodePacked(r, s)), "no v");
+        assertFalse(ls.signedFor(ALICE, DIGEST_PRICED, abi.encodePacked(SIG_PRICED, uint8(0))), "a byte too many");
+        assertFalse(ls.signedFor(ALICE, DIGEST_PRICED, ""), "none");
+
+        CompactAccount ca = new CompactAccount(ALICE);
+        RotatingAccount ra = new RotatingAccount(ALICE);
+        assertTrue(ls.signedFor(address(ca), DIGEST_PRICED, compact), "a wallet that takes the compact form");
+        assertFalse(ls.signedFor(address(ca), DIGEST_PRICED, SIG_PRICED));
+        assertFalse(ls.signedFor(address(ra), DIGEST_PRICED, compact), "a wallet that doesn't");
+        assertTrue(ls.signedFor(address(ra), DIGEST_PRICED, SIG_PRICED));
+        ls.pin(address(ca), DIGEST_PRICED, compact);
+        assertTrue(ls.pinned(ls.pinKey(address(ca), DIGEST_PRICED, compact)));
+        assertFalse(ls.pinned(ls.pinKey(address(ca), DIGEST_PRICED, SIG_PRICED)), "pinned under its own form only");
+    }
+
+    /// An ERC-1271 wallet whose owner is Alice answers for the vector, is pinned under the court's key, and stays
+    /// pinned when it rotates its owner key, though the signature is no longer valid for it now. An EOA's pin key is
+    /// the vector's.
+    function test_vector_anErc1271WalletIsPinnedAndStaysPinned() public {
+        assertEq(ls.pinKey(ALICE, DIGEST_PRICED, SIG_PRICED), PIN_PRICED);
+        RotatingAccount w = new RotatingAccount(ALICE);
+        assertTrue(ls.signedFor(address(w), DIGEST_PRICED, SIG_PRICED));
+        bytes32 key = ls.pinKey(address(w), DIGEST_PRICED, SIG_PRICED);
+        assertEq(key, keccak256(abi.encode(address(w), DIGEST_PRICED, keccak256(SIG_PRICED))));
+        vm.expectEmit(address(ls));
+        emit Listings.Pinned(address(w), DIGEST_PRICED);
+        ls.pin(address(w), DIGEST_PRICED, SIG_PRICED);
+        assertTrue(ls.pinned(key));
+        vm.prank(ALICE);
+        w.rotate(vm.addr(NODE_PK));
+        assertFalse(ls.signedFor(address(w), DIGEST_PRICED, SIG_PRICED), "not valid for it now");
+        assertTrue(ls.pinned(key), "still pinned");
+        vm.expectRevert(Listings.BadSignature.selector);
+        ls.pin(address(w), DIGEST_PRICED, SIG_PRICED);
+    }
+
+    /// Only the wallet's own key speaks for it: the same digest signed by another key (the old suites' node key, which
+    /// Alice grants as an agent key elsewhere) is refused, for her and for an account she owns.
+    function test_vector_anotherKeyIsRefused() public {
+        bytes memory byNode = _sig(NODE_PK, DIGEST_PRICED);
+        assertFalse(ls.signedFor(ALICE, DIGEST_PRICED, byNode));
+        RotatingAccount w = new RotatingAccount(ALICE);
+        assertFalse(ls.signedFor(address(w), DIGEST_PRICED, byNode));
+        vm.expectRevert(Listings.BadSignature.selector);
+        ls.pin(ALICE, DIGEST_PRICED, byNode);
+    }
+
+    function _sig(uint256 pk, bytes32 d) internal pure returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, d);
+        return abi.encodePacked(r, s, v);
+    }
+
+    // ─────────────────────────────────────────── the price
+
+    /// `priceOf` reads the node's terms as the old court did: the priced fixture lists 1000; the unpriced one, as every
+    /// listing written before prices were, lists no amount and is refused.
+    function test_vector_priceOfReadsTheNodesTerms() public {
+        assertEq(ls.priceOf(TERMS_PRICED), 1000);
+        vm.expectRevert(Listings.BadTerms.selector);
+        ls.priceOf(TERMS_UNPRICED);
+        _same(TERMS_PRICED);
+        _same(TERMS_UNPRICED);
+    }
+
+    /// `listedPrice` on the node's signed listing, its contributor Alice: the listed 1000. Refused, in the old court's
+    /// order, for another entry (`NotThisEntry`), terms that aren't the ones signed (`BadTerms`, and the unpriced
+    /// listing's own terms, which list no amount), a signer that isn't the entry's contributor or a contributor of none
+    /// (`BadSignature`), and the vector's high-s twin.
+    function test_vector_listedPriceOnTheNodesListing() public {
+        Listings.Listing memory priced = _nodeListing("42", TERMS_PRICED_HASH);
+        Listings.Listing memory unpriced = _nodeListing("42", TERMS_UNPRICED_HASH);
+        _entryIs(CONTENT_ENTRY, ALICE);
+        assertEq(ls.listedPrice(CONTENT_ENTRY, priced, SIG_PRICED, TERMS_PRICED), 1000);
+        vm.expectRevert(Listings.BadTerms.selector);
+        ls.listedPrice(CONTENT_ENTRY, unpriced, SIG_UNPRICED, TERMS_UNPRICED);
+        vm.expectRevert(Listings.BadTerms.selector);
+        ls.listedPrice(CONTENT_ENTRY, priced, SIG_PRICED, TERMS_UNPRICED);
+        vm.expectRevert(Listings.NotThisEntry.selector);
+        ls.listedPrice(keccak256("unbrowse/content/sha256:ab"), priced, SIG_PRICED, TERMS_PRICED);
+        vm.expectRevert(Listings.NotThisEntry.selector);
+        ls.listedPrice(keccak256("unbrowse/entry/a1b2c3"), priced, SIG_PRICED, TERMS_PRICED);
+        (bytes32 r, bytes32 s, uint8 v) = _split(SIG_PRICED);
+        bytes memory twin = abi.encodePacked(r, bytes32(N - uint256(s)), v == 27 ? 28 : 27);
+        vm.expectRevert(Listings.BadSignature.selector);
+        ls.listedPrice(CONTENT_ENTRY, priced, twin, TERMS_PRICED);
+        vm.expectRevert(Listings.BadSignature.selector);
+        ls.listedPrice(CONTENT_ENTRY, priced, _sig(NODE_PK, DIGEST_PRICED), TERMS_PRICED);
+        _entryIs(CONTENT_ENTRY, vm.addr(NODE_PK));
+        vm.expectRevert(Listings.BadSignature.selector);
+        ls.listedPrice(CONTENT_ENTRY, priced, SIG_PRICED, TERMS_PRICED);
+        _entryIs(CONTENT_ENTRY, address(0));
+        vm.expectRevert(Listings.BadSignature.selector);
+        ls.listedPrice(CONTENT_ENTRY, priced, SIG_PRICED, TERMS_PRICED);
+    }
+
+    /// `priceOf` agrees with the old court's parser on any bytes at all.
+    function testFuzz_priceOf_matchesTheOldCourt(bytes calldata t) public view {
+        _same(t);
+    }
+
+    /// And on terms shaped as the node writes them, with a description of any bytes (quotes and backslashes included),
+    /// any amount, and the mutations the parser must refuse: a leading zero, no digits, a non-digit, another currency,
+    /// the price object's keys in another order, too many digits, or the bytes cut short anywhere.
+    function testFuzz_priceOf_matchesTheOldCourtOnTermsShapes(
+        bytes calldata description,
+        uint256 amount,
+        uint8 shape,
+        uint256 cut
+    ) public view {
+        bytes memory a = bytes(vm.toString(amount));
+        shape %= 8;
+        if (shape == 1) a = bytes.concat("0", a);
+        if (shape == 2) a = "";
+        if (shape == 3) a = bytes.concat(a, "x");
+        if (shape == 6) a = bytes.concat(a, a);
+        bytes memory price = shape == 4
+            ? bytes.concat('","price":{"amount":"', a, '","currency":"UNB","kind":"detail_fee"}')
+            : shape == 5
+                ? bytes.concat('","price":{"currency":"USDC","amount":"', a, '","kind":"detail_fee"}')
+                : bytes.concat('","price":{"amount":"', a, '","currency":"USDC","kind":"detail_fee"}');
+        bytes memory t = bytes.concat('{"description":"', description, price, ',"response":null}');
+        if (shape == 7) {
+            uint256 n = cut % (t.length + 1);
+            assembly ("memory-safe") {
+                mstore(t, n)
             }
-            jurorIds[j] = id;
         }
-        // Each juror's stake counts in every epoch of the next 93: a payer's line served by its entry every third epoch
-        // is its check, renewed before the stake would lapse (R6.27).
-        // The clock is kept here, not read back: under via-IR a loop may reuse one read of `block.number`.
-        uint256 clock = vm.getBlockNumber();
-        for (uint256 t; t < 31; ++t) {
-            clock += 3 * EPOCH;
-            vm.roll(clock);
-            for (uint256 j; j < 20; ++j) {
-                _pay(payers[t % 10], keys[t % 10], jurorIds[j], 0.01 ether, 1_000 + t * 20 + j);
-            }
+        _same(t);
+    }
+
+    /// `ls.priceOf(t)` returns what the old court read, or refuses `BadTerms` where it read nothing.
+    function _same(bytes memory t) internal view {
+        (bool ok, uint256 p) = court.price(t);
+        try ls.priceOf(t) returns (uint256 q) {
+            assertTrue(ok, "a price the old court didn't read");
+            assertEq(q, p, "another price than the old court's");
+        } catch (bytes memory why) {
+            assertFalse(ok, "refused a price the old court read");
+            assertEq(bytes4(why), Listings.BadTerms.selector);
         }
-        // Alice's entry on the route; the payer stakes, checks through it, and the equivocation is proven.
-        _claimWith(_one(_postOne(ALICE_PK, CONTENT)), _id(CONTENT), 1 ether);
-        unb.faucet(payer, 10 ether);
-        vm.startPrank(payer);
-        unb.approve(address(s), type(uint256).max);
-        st.stakeOn(route, 6 ether);
-        st.stakeOn(HOME, 4 ether); // the rest of its 10, on a route nobody calls
-        vm.stopPrank();
-        _claimWith(_one(_shownFor[_id(CONTENT)]), _id(CONTENT), 1 ether); // the payer's check through Alice's entry
-        // A claim once its stake counts: the route's pool pays it, and the proof holds what it earned.
-        vm.roll(vm.getBlockNumber() + EPOCH);
-        Batch memory b = _batch(_id(CONTENT), 10 ether);
-        s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
-        Listings.Listing memory la = _listing(alice, CONTENT);
-        Listings.Listing memory lb = _listing(alice, OTHER);
-        pair = court.pairOf(ls.digest(la), ls.digest(lb));
-        bytes memory sa = _sig(ALICE_PK, ls.digest(la));
-        bytes memory sb = _sig(ALICE_PK, ls.digest(lb));
-        court.reveal(la, sa, lb, sb);
-        (, k) = st.proofsOn(route, _id(CONTENT));
-        st.register(route, payer, k);
-    }
-
-    function _pay(address p, uint256 pk, bytes32 id, uint256 amount, uint256 index) internal {
-        LeanSettlement.Line[] memory l = new LeanSettlement.Line[](1);
-        l[0] = LeanSettlement.Line(index, id, amount, true, new address[](0), 0);
-        uint64 e = s.epoch();
-        address a = vm.addr(pk);
-        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
-        vs[0] = LeanSettlement.Voucher(p, a, e, s.claimedOf(p, a, e) + amount, 0, 0, s.lineLeaf(l[0]));
-        bytes[] memory sigs = new bytes[](1);
-        sigs[0] = _sig(pk, s.voucherDigest(vs[0]));
-        s.claimBatch(vs, sigs, l, new bytes32[][](1));
-    }
-
-    /// R6.34: a juror has no stake on the route when its vote counts. One that stakes there after it committed has taken
-    /// a side, and its vote is refused at the reveal.
-    function test_aJurorThatTookASideSinceItCommittedCantReveal() public {
-        bytes32 c = court.voteCommitment(pair, true, bytes32(0), jurors[0]);
-        bytes32[] memory rs = _routesOf(0);
-        vm.prank(jurors[0]);
-        court.commitVote(pair, c, rs);
-        unb.faucet(jurors[0], 1 ether);
-        vm.prank(jurors[0]);
-        st.stakeOn(route, 1 ether);
-        vm.roll(vm.getBlockNumber() + (court.VOTE_EPOCHS() - 1) * EPOCH);
-        vm.prank(jurors[0]);
-        vm.expectRevert(FraudCourt.NotAJuror.selector);
-        court.revealVote(pair, true, bytes32(0));
-    }
-
-    function _vote(uint256 n, uint256 accidental) internal {
-        for (uint256 j; j < n; ++j) {
-            bytes32 c = court.voteCommitment(pair, j < accidental, bytes32(j), jurors[j]);
-            bytes32[] memory rsj = _routesOf(j);
-            vm.prank(jurors[j]);
-            court.commitVote(pair, c, rsj);
-        }
-        uint64 ve = court.VOTE_EPOCHS();
-        vm.roll(vm.getBlockNumber() + (ve - 1) * EPOCH);
-        for (uint256 j; j < n; ++j) {
-            vm.prank(jurors[j]);
-            court.revealVote(pair, j < accidental, bytes32(j));
-        }
-        vm.roll(vm.getBlockNumber() + EPOCH);
-        court.close(pair);
-    }
-
-    /// The route juror `j`'s own stake has counted on: its entry's.
-    function _routesOf(uint256 j) internal view returns (bytes32[] memory rs) {
-        rs = new bytes32[](1);
-        rs[0] = st_routeOf(j);
-    }
-
-    function st_routeOf(uint256 j) internal view returns (bytes32) {
-        return s.entryRoute(jurorIds[j]);
-    }
-
-    function _filled(address w) internal view returns (uint256 f) {
-        (, f,,,) = s.bondOf(w);
-    }
-
-    function test_vote_jurorsAreEligibleAndOthersAreNot() public view {
-        for (uint256 j; j < 20; ++j) {
-            assertTrue(court.isJuror(pair, jurors[j], _routesOf(j)));
-        }
-        bytes32[] memory onRoute = new bytes32[](1);
-        onRoute[0] = route;
-        assertFalse(court.isJuror(pair, payer, onRoute), "a backer of the route");
-        assertFalse(court.isJuror(pair, alice, onRoute), "the fraudster");
-        assertFalse(court.isJuror(pair, copier, onRoute), "too few payers");
-    }
-
-    /// A quorum finding it accidental releases the backers, and nobody is marked; the fraudster's bond is gone either way.
-    /// The backer's earnings on the route are held while the vote runs, and paid to it when the vote spares it
-    /// (R6.34, §73.5 item 6).
-    function test_vote_aQuorumFindingItAccidentalReleasesTheBackers() public {
-        (uint256 frozen, uint256 held,) = st.frozenOf(route, k, payer);
-        assertEq(frozen, 6 ether);
-        assertGt(held, 0, "what it had earned on the route is held");
-        (,, uint256 takeable) = st.stakeOf(route, payer);
-        assertEq(takeable, 0, "and can't be taken while the vote runs");
-        _vote(20, 11);
-        (,, uint8 state,,,) = st.proofOf(route, k);
-        assertEq(state, 2);
-        st.unfreeze(route, k, payer);
-        assertEq(_filled(payer), 10 ether);
-        assertFalse(st.marked(payer));
-        assertEq(_filled(alice), 0);
-        (,, uint256 earned) = st.stakeOf(route, payer);
-        assertEq(earned, held, "spared: its held earnings are its own again");
-        uint256 vesting = s.vestingOf(payer);
-        vm.prank(payer);
-        assertEq(s.collectPool(route), held);
-        assertEq(s.vestingOf(payer) - vesting, held, "and paid as a claim");
-    }
-
-    /// Without a majority, or without a quorum, the burn stands: a vote can only lower a penalty.
-    function test_vote_noMajorityTheBurnStands() public {
-        (, uint256 held,) = st.frozenOf(route, k, payer);
-        _vote(20, 10);
-        (,, uint8 state,,,) = st.proofOf(route, k);
-        assertEq(state, 1);
-        st.unfreeze(route, k, payer);
-        assertEq(_filled(payer), 4 ether);
-        assertTrue(st.marked(payer));
-        (,, uint256 earned) = st.stakeOf(route, payer);
-        assertEq(earned, 0, "its held earnings burn with its stake");
-        uint256 buffer = s.burnBuffer();
-        vm.prank(payer);
-        assertEq(s.collectPool(route), 0);
-        assertGe(s.burnBuffer() - buffer, held, "handed to the burn");
-    }
-
-    /// The juror rule is exact (R6.34): a wallet with a live entry on the route can't vote while the entry is live,
-    /// whether or not it stakes there, and can once it is delisted.
-    function test_vote_aWalletWithAnEntryOnTheRouteIsNoJuror() public {
-        bytes32 own = _listAs(uint256(keccak256("juror-0")), "a1b2c3", SITE, "sha256:a-juror's-own-body");
-        assertEq(s.entriesOn(jurors[0], route), 1);
-        assertFalse(court.isJuror(pair, jurors[0], _routesOf(0)), "an entry on the route");
-        vm.prank(jurors[0]);
-        s.delistEntry(own);
-        assertEq(s.entriesOn(jurors[0], route), 0);
-        assertTrue(court.isJuror(pair, jurors[0], _routesOf(0)));
-    }
-
-    function test_vote_belowQuorumTheBurnStands() public {
-        _vote(19, 19);
-        (,, uint8 state,,,) = st.proofOf(route, k);
-        assertEq(state, 1);
-    }
-
-    /// Votes are committed first and revealed in the vote's last epoch; one per juror.
-    function test_vote_commitThenReveal() public {
-        bytes32 c = court.voteCommitment(pair, true, bytes32(0), jurors[0]);
-        bytes32[] memory rs0 = _routesOf(0);
-        vm.prank(jurors[0]);
-        court.commitVote(pair, c, rs0);
-        vm.prank(jurors[0]);
-        vm.expectRevert(FraudCourt.NotAJuror.selector);
-        court.commitVote(pair, bytes32(uint256(1)), rs0);
-        vm.prank(jurors[0]);
-        vm.expectRevert(FraudCourt.TooEarly.selector);
-        court.revealVote(pair, true, bytes32(0));
-        uint64 ve = court.VOTE_EPOCHS();
-        vm.roll(vm.getBlockNumber() + (ve - 1) * EPOCH);
-        vm.prank(jurors[0]);
-        vm.expectRevert(FraudCourt.BadVote.selector);
-        court.revealVote(pair, false, bytes32(0));
-        bytes32[] memory rs1 = _routesOf(1);
-        vm.prank(jurors[1]);
-        vm.expectRevert(FraudCourt.Closed_.selector);
-        court.commitVote(pair, bytes32(uint256(2)), rs1);
     }
 }

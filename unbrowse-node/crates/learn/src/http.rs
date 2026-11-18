@@ -16,14 +16,19 @@ use crate::trace::Exchange;
 
 /// A `Fetch` with a Chrome TLS/HTTP2 profile and a tokio runtime to block on.
 pub struct ChromeFetch {
-    client: wreq::Client,
-    rt: tokio::runtime::Runtime,
+    /// The client and the runtime its connections live on, shared by every transport of the same rule and proxy
+    /// (`shared`): a call reuses the connection the last call to the site left open instead of paying DNS, TCP and TLS
+    /// again. The client holds no cookie and no identity (both go on each request), so the open connection is all one
+    /// call leaves another.
+    shared: std::sync::Arc<Shared>,
     user_agent: Option<String>,
     /// What the minting browser said about itself in `sec-ch-ua*`: Chrome sends these low-entropy hints on every
     /// request, so a call without them is a Chrome that isn't one. Read from the browser at mint, never guessed.
     hints: Option<ClientHints>,
     /// Whose rule every request, hop and answer is held to.
     egress: crate::egress::Egress,
+    /// The latest a request may still be answering: none starts after it, and one under way is cut at it.
+    until: Option<std::time::Instant>,
 }
 
 /// The low-entropy client hints Chrome sends on every request, as the minting browser reported them
@@ -95,6 +100,12 @@ impl ChromeFetch {
     /// [`ChromeFetch::held_to`] through `proxy` when the call's site is pinned: the node's own local proxy, so the
     /// pin that carries the browser carries the call too and both leave from one public address.
     pub fn held_to_proxy(egress: crate::egress::Egress, proxy: Option<&str>) -> Result<Self, ReplayError> {
+        let shared = shared(egress, proxy)?;
+        Ok(Self { shared, user_agent: None, hints: None, egress, until: None })
+    }
+
+    /// A client and its runtime, built once for each rule and proxy (and the settings read when it is built).
+    fn build(egress: crate::egress::Egress, proxy: Option<&str>) -> Result<Shared, ReplayError> {
         let rt = tokio::runtime::Runtime::new().map_err(|e| ReplayError::BadUrl(e.to_string()))?;
         // The latest Chrome profile the crate ships, then aligned with the
         // browser actually minting our sessions: measured against the minting
@@ -172,15 +183,51 @@ impl ChromeFetch {
                 if let Some(p) = proxy {
                     builder = builder.proxy(wreq::Proxy::all(p).map_err(|e| ReplayError::BadUrl(e.to_string()))?);
                 }
+                #[cfg(feature = "test-roots")]
+                let builder = match test_roots()? {
+                    Some(store) => builder.tls_cert_store(store),
+                    None => builder,
+                };
                 if std::env::var("UNBROWSE_SIGALGS_DEBUG").is_ok() {
                     eprintln!("[tls] this TLS stack has no RSA-PSS-PSS: the set is not asked for ({first})");
                 }
                 builder.build().map_err(|e| ReplayError::BadUrl(e.to_string()))?
             }
         };
-        Ok(Self { client, rt, user_agent: None, hints: None, egress })
+        Ok(Shared { client, rt })
     }
 
+}
+
+/// A client and the runtime its connections run on.
+struct Shared {
+    client: wreq::Client,
+    rt: tokio::runtime::Runtime,
+}
+
+/// The transport for `egress` through `proxy`, built the first time it is asked for and shared after. Kept for the
+/// process's life: its runtime is never dropped inside another, and the client closes a connection idle past its pool's
+/// timeout by itself. Keyed also by what `build` reads from the environment, so a setting changed is a new client.
+fn shared(egress: crate::egress::Egress, proxy: Option<&str>) -> Result<std::sync::Arc<Shared>, ReplayError> {
+    type Pool = std::sync::Mutex<Vec<(String, std::sync::Arc<Shared>)>>;
+    static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+    let key = format!(
+        "{egress:?}|{proxy:?}|{}|{}",
+        std::env::var("UNBROWSE_ALPS_OLD").is_ok(),
+        std::env::var("UNBROWSE_TEST_EXTRA_ROOTS").unwrap_or_default()
+    );
+    let pool = POOL.get_or_init(Default::default);
+    if let Some((_, s)) = pool.lock().map_err(|_| ReplayError::BadUrl("the transport pool is poisoned".into()))?.iter().find(|(k, _)| *k == key) {
+        return Ok(s.clone());
+    }
+    let built = std::sync::Arc::new(ChromeFetch::build(egress, proxy)?);
+    let mut held = pool.lock().map_err(|_| ReplayError::BadUrl("the transport pool is poisoned".into()))?;
+    // Another thread may have built it meanwhile: the first one kept is everyone's.
+    if let Some((_, s)) = held.iter().find(|(k, _)| *k == key) {
+        return Ok(s.clone());
+    }
+    held.push((key, built.clone()));
+    Ok(built)
 }
 
 /// Test harness only (`antithesis/`, feature `test-roots`): the bundled Mozilla roots plus the PEM certificates in
@@ -214,6 +261,12 @@ impl ChromeFetch {
     pub fn with_client_hints(mut self, hints: Option<ClientHints>) -> Self {
         self.hints = hints;
         self
+    }
+
+    /// Holds every request after this to `deadline`, connection to last byte, every redirect hop included: a request
+    /// past it is never sent, and one under way is cut there.
+    pub fn until(&mut self, deadline: Option<std::time::Instant>) {
+        self.until = deadline;
     }
 }
 
@@ -265,12 +318,17 @@ pub fn agreeing_user_agent(headers: &[(String, String)], named: Option<&str>) ->
 
 impl Fetch for ChromeFetch {
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-        self.send(req, true)
+        self.send(req, true, None)
+    }
+
+    /// Redirects followed as [`Fetch::fetch`] follows them, every hop held to `within` before it is sent.
+    fn fetch_within(&mut self, req: &Request, within: &crate::replay::Within) -> Result<Exchange, ReplayError> {
+        self.send(req, true, Some(within))
     }
 
     /// A check that asks where a page lands: the answer is the redirect itself, not the page after it.
     fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-        self.send(req, false)
+        self.send(req, false, None)
     }
 
     fn allows(&self, req: &Request) -> Result<(), ReplayError> {
@@ -335,7 +393,9 @@ fn past_the_first_hop(e: ReplayError) -> ReplayError {
 }
 
 impl ChromeFetch {
-    fn send(&mut self, req: &Request, follow: bool) -> Result<Exchange, ReplayError> {
+    /// `within`, when the call is held to a route's own origins: every hop is checked against it before it is sent, and
+    /// a redirect whose answer swaps the owner's session is not followed.
+    fn send(&mut self, req: &Request, follow: bool, within: Option<&crate::replay::Within>) -> Result<Exchange, ReplayError> {
         let began = req.url.host_str().unwrap_or_default().to_string();
         let mut at = req.clone();
         // The cookies the site set on the hops so far: a browser keeps them before it follows the redirect.
@@ -344,10 +404,21 @@ impl ChromeFetch {
         // answer, before the answer's own, so the route's jar keeps it for the calls after this one.
         let mut set_on_the_way: Vec<(String, String)> = Vec::new();
         for hop in 0..=crate::egress::MAX_REDIRECTS {
+            // A site the owner is paying on is sent nothing, on any hop (`hold`).
+            crate::hold::check_request(&at.url, &at.method).map_err(|e| if hop == 0 { e } else { past_the_first_hop(e) })?;
+            // A route held to its own origins is held to them on every hop: a redirect to an address it doesn't name
+            // ends the fetch here, nothing sent there, nothing of it handed back.
+            if let Some(w) = within {
+                w.admits(&at.url).map_err(|why| if hop == 0 { ReplayError::Refused(why) } else { ReplayError::RefusedHop(why) })?;
+            }
             let (status, headers, body) = self.send_once(&at).map_err(|e| if hop == 0 { e } else { past_the_first_hop(e) })?;
             let location = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
             match location {
                 Some(location) if follow && (300..400).contains(&status) && status != 304 => {
+                    if let Some(name) = within.and_then(|w| w.replaced_by(&at, &headers)) {
+                        within.inspect(|w| w.end(&name));
+                        return Err(ReplayError::RefusedHop(format!("the site replaced the session this call was sent with (its {name} cookie) on a redirect: a route that came from another node doesn't follow it")));
+                    }
                     keep_hop_cookies(&mut kept, &at.url, &headers);
                     if at.url.origin() == req.url.origin() {
                         set_on_the_way.extend(headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).cloned());
@@ -362,7 +433,8 @@ impl ChromeFetch {
                         // instead is told apart by its address (`answer::detour`).
                         url: at.url.clone(),
                         request_headers: req.headers.clone(),
-                        request_body: req.text().map(String::from),
+                        // The bytes sent, carried as text where they are one and marked where not (`wire::carried`).
+                        request_body: req.body.as_deref().map(unbrowse_route::wire::carried),
                         status,
                         response_headers: set_on_the_way.into_iter().chain(headers).collect(),
                         response_body: (!body.is_empty()).then_some(body),
@@ -388,7 +460,7 @@ impl ChromeFetch {
             "PATCH" => wreq::Method::PATCH,
             other => wreq::Method::from_bytes(other.as_bytes()).map_err(|e| ReplayError::BadUrl(e.to_string()))?,
         };
-        let mut builder = self.client.request(method, req.url.as_str());
+        let mut builder = self.shared.client.request(method, req.url.as_str());
         // What the browser sends on every request, and this call's own headers win: a route learned under a shape
         // keeps that shape.
         let mut headers = req.headers.clone();
@@ -411,7 +483,7 @@ impl ChromeFetch {
                 builder = builder.header(name, value);
             }
         }
-        match agreed {
+        match &agreed {
             Some(ua) => builder = builder.header(wreq::header::USER_AGENT, ua.as_str()),
             None => {
                 if let Some(ua) = &self.user_agent {
@@ -422,8 +494,13 @@ impl ChromeFetch {
         if let Some(body) = &req.body {
             builder = builder.body(body.clone());
         }
-        // Someone else's route waits a bounded time for its answer, connection to last byte (`egress::FOREIGN_TIMEOUT`).
-        if let Some(t) = self.egress.timeout() {
+        // Someone else's route waits a bounded time for its answer, connection to last byte (`egress::FOREIGN_TIMEOUT`),
+        // and a request held to a deadline waits no later than it.
+        let left = self.until.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        if left.is_some_and(|l| l.is_zero()) {
+            return Err(ReplayError::Refused("the time this request was given is up: nothing was sent".into()));
+        }
+        if let Some(t) = [self.egress.timeout(), left].into_iter().flatten().min() {
             builder = builder.timeout(t);
         }
         // What goes on the wire, by name only: values carry the session and stay out of logs.
@@ -431,12 +508,31 @@ impl ChromeFetch {
             let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
             eprintln!("[wire] {} {} headers={names:?} body={}b", req.method, req.url, req.body.as_ref().map_or(0, |b| b.len()));
         }
-        let resp = self.rt.block_on(builder.send()).map_err(|e| match crate::egress::refusal_in(&e) {
+        // A read of kept walks or kept routes (`offline`) asks no site: refused before a connection is opened.
+        if OFFLINE.with(std::cell::Cell::get) {
+            return Err(ReplayError::Refused(OFFLINE_WHY.into()));
+        }
+        SENT_HERE.with(|n| n.set(n.get() + 1));
+        let resp = self.shared.rt.block_on(builder.send()).map_err(|e| match crate::egress::refusal_in(&e) {
             // The resolver refused the address before a connection was made: nothing was sent.
             Some(why) => ReplayError::Refused(why),
             None => ReplayError::Transport(with_causes(&e)),
         })?;
         let status = resp.status().as_u16();
+        SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // One line per request sent, beside `made.jsonl`, where `UNBROWSE_SENT_LOG` names a file: names and shapes
+        // only (`sent_line`). Read once per process; unset, a call pays one branch.
+        if let Some(path) = sent_log() {
+            // What was handed to the client: a header whose name or value it refuses was never sent, as above.
+            let on_the_wire: Vec<(String, String)> = headers
+                .iter()
+                .filter(|(k, _)| !(agreed.is_some() && k.eq_ignore_ascii_case("user-agent")))
+                .filter(|(k, v)| wreq::header::HeaderName::from_bytes(k.as_bytes()).is_ok() && wreq::header::HeaderValue::from_str(v).is_ok())
+                .cloned()
+                .chain(agreed.clone().or_else(|| self.user_agent.clone()).map(|ua| ("user-agent".to_string(), ua)))
+                .collect();
+            note_sent(path, &sent_line(req, &on_the_wire, status, protocol(resp.version()), now_ms()));
+        }
         let mut response_headers = Vec::new();
         for (k, v) in resp.headers().iter() {
             if let Ok(v) = v.to_str() {
@@ -448,9 +544,10 @@ impl ChromeFetch {
             .get(wreq::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|m| m.to_ascii_lowercase().contains("text/event-stream"));
+        let binary = resp.headers().get(wreq::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).filter(|m| unbrowse_route::wire::named(m).is_some()).map(String::from);
         let response_body = if event_stream {
             // The events it has sent are the answer: the stream is the site's to keep open, not the call's to wait on.
-            let body = self.rt.block_on(read_event_stream(resp.bytes_stream()));
+            let body = self.shared.rt.block_on(read_event_stream(resp.bytes_stream()));
             String::from_utf8_lossy(&body).into_owned()
         } else {
             match self.egress.answer_max() {
@@ -460,15 +557,133 @@ impl ChromeFetch {
                     return Err(ReplayError::Transport(format!("the answer is larger than {max} bytes: someone else's route gets no more than that")));
                 }
                 let read = crate::egress::read_stream_capped(Box::pin(resp.bytes_stream()), max);
-                String::from_utf8_lossy(&self.rt.block_on(read).map_err(ReplayError::Transport)?).into_owned()
+                unbrowse_route::wire::reply_read(binary.as_deref().unwrap_or_default(), &self.shared.rt.block_on(read).map_err(ReplayError::Transport)?)
             }
-            None => self.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
+            None => match binary {
+                // A binary answer of a codec the engine reads is read as the JSON it holds, as a walk records it.
+                Some(mime) => {
+                    let bytes = self.shared.rt.block_on(resp.bytes()).map_err(|e| ReplayError::Transport(format!("{e}")))?;
+                    unbrowse_route::wire::reply_read(&mime, &bytes)
+                }
+                None => self.shared.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
+            },
             }
         };
         Ok((status, response_headers, response_body))
     }
 }
 
+/// The requests this process has put on the wire and been answered for, the ones a sent log has a line each for
+/// (`UNBROWSE_SENT_LOG`), counted whether or not one is kept: the difference across a stretch of work is what it sent.
+static SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// Whether this thread is reading kept walks or kept routes (`offline`): every request is refused unsent.
+    static OFFLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Requests this thread handed to the wire, refused ones not counted (`sent_here`).
+    static SENT_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Why a request made while `offline` was not sent.
+pub const OFFLINE_WHY: &str = "offline: a read of kept walks or kept routes asks no site";
+
+/// Holds this thread offline while it lives (`offline`).
+pub struct Offline(bool);
+
+impl Drop for Offline {
+    fn drop(&mut self) {
+        OFFLINE.with(|o| o.set(self.0));
+    }
+}
+
+/// Holds this thread offline until the guard is dropped: every request it makes is refused before a connection is
+/// opened (`OFFLINE_WHY`), so a read of a corpus, the lab's walks or a node's kept routes reaches no site by
+/// construction, whatever the learn's own settings ask of a site. The first line of every such test.
+pub fn offline() -> Offline {
+    Offline(OFFLINE.with(|o| o.replace(true)))
+}
+
+/// The requests this thread has handed to the wire so far: what a stretch of work on one thread sent.
+pub fn sent_here() -> u64 {
+    SENT_HERE.with(std::cell::Cell::get)
+}
+
+/// The requests this process has sent so far and been answered for (`SENT`), across every thread.
+pub fn sent_so_far() -> u64 {
+    SENT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Where each request sent is written (`UNBROWSE_SENT_LOG`), read once per process: None leaves the call as it was.
+static SENT_LOG: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+fn sent_log() -> Option<&'static std::path::Path> {
+    SENT_LOG.get_or_init(|| std::env::var_os("UNBROWSE_SENT_LOG").filter(|p| !p.is_empty()).map(std::path::PathBuf::from)).as_deref()
+}
+
+/// The most a sent log grows to: past it no line is added, so a long-running node never fills a disk with it.
+pub(crate) const SENT_MOST: u64 = 8 * 1024 * 1024;
+
+/// The most header names a line carries.
+const SENT_NAMES: usize = 64;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn protocol(v: wreq::Version) -> &'static str {
+    if v == wreq::Version::HTTP_2 {
+        "h2"
+    } else if v == wreq::Version::HTTP_3 {
+        "h3"
+    } else if v == wreq::Version::HTTP_11 || v == wreq::Version::HTTP_10 || v == wreq::Version::HTTP_09 {
+        "h1"
+    } else {
+        "unknown"
+    }
+}
+
+/// What one request put on the wire, by name and shape, never a value: its exchange, method and site, its header names
+/// in the order they were handed to the client (the emulation adds its own defaults where a name is missing), each
+/// value's length, the names of the cookies its `cookie` header carried, the body's length, the protocol the answer
+/// came back on and its status. Neither the path nor the whole host is written, since either may carry the caller's
+/// values (a step whose address builds its host from what the caller asked): the host's site (`identity::site_of`)
+/// says where it went, and the exchange which step it was.
+pub(crate) fn sent_line(req: &Request, headers: &[(String, String)], status: u16, proto: &str, at_ms: u64) -> serde_json::Value {
+    let names: Vec<String> = headers.iter().take(SENT_NAMES).map(|(k, _)| k.to_ascii_lowercase()).collect();
+    let lens: Vec<usize> = headers.iter().take(SENT_NAMES).map(|(_, v)| v.len()).collect();
+    let cookies: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .flat_map(|(_, v)| v.split(';'))
+        .filter_map(|p| p.trim().split_once('=').map(|(k, _)| k.to_string()))
+        .take(SENT_NAMES)
+        .collect();
+    serde_json::json!({
+        "v": 1,
+        "at_ms": at_ms,
+        "exchange": (req.exchange != usize::MAX).then_some(req.exchange),
+        "method": req.method,
+        "site": req.url.host_str().map(crate::identity::site_of).unwrap_or_default(),
+        "headers": names,
+        "lens": lens,
+        "cookies": cookies,
+        "body": req.body.as_ref().map_or(0, Vec::len),
+        "proto": proto,
+        "status": status,
+    })
+}
+
+/// Appends a sent line to `path`, unless the file has reached `SENT_MOST`. A line that can't be written costs the
+/// call nothing.
+pub(crate) fn note_sent(path: &std::path::Path, line: &serde_json::Value) {
+    use std::io::Write;
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= SENT_MOST) {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
 
 /// How long an event stream may go quiet before what arrived is the answer, how much of it a call keeps, and how long
 /// a stream may hold the call at most. An SSE answer is a stream the site may keep open for as long as it likes:
@@ -573,36 +788,120 @@ impl HopCookie {
     fn goes_to(&self, url: &url::Url) -> bool {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
         let host_ok = if self.host_only { host == self.domain } else { host == self.domain || host.ends_with(&format!(".{}", self.domain)) };
-        let path = url.path();
-        let path_ok = path == self.path || (path.starts_with(&self.path) && (self.path.ends_with('/') || path[self.path.len()..].starts_with('/')));
-        host_ok && path_ok && (!self.secure || url.scheme() == "https")
+        host_ok && path_matches(&self.path, url.path()) && (!self.secure || url.scheme() == "https")
     }
 }
 
-/// Whether a Set-Cookie date (`Thu, 01 Jan 1970 00:00:00 GMT`) is in a year already over: a site deleting a cookie
-/// dates it in the past.
-fn expired(date: &str) -> bool {
-    let this_year = 1970 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) / 31_556_952;
-    date.split(|c: char| !c.is_ascii_digit()).filter(|t| t.len() == 4).filter_map(|t| t.parse::<u64>().ok()).next().is_some_and(|year| year < this_year)
+/// Whether a cookie set for `cookie_path` goes with a request for `path` (RFC 6265 §5.1.4): the same path, or one under
+/// it, `/api` reaching `/api/x` and never `/apix`.
+pub fn path_matches(cookie_path: &str, path: &str) -> bool {
+    path == cookie_path || (path.starts_with(cookie_path) && (cookie_path.ends_with('/') || path[cookie_path.len()..].starts_with('/')))
 }
 
-/// Whether a `Set-Cookie` line ends its cookie: a Max-Age at or under zero, or with none, an Expires already past.
-/// Max-Age wins where a line has both (RFC 6265 §5.3).
-pub(crate) fn ends_the_cookie(line: &str) -> bool {
+/// The path a `Set-Cookie` line sends its cookie to, as a browser reads it (RFC 6265 §5.2.4, §5.1.4): its own `Path`
+/// when that starts with `/`, else the folder of the address that set it.
+pub fn cookie_path(line: &str, set_at: &url::Url) -> String {
+    let said = line.split(';').skip(1).find_map(|a| {
+        let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
+        k.eq_ignore_ascii_case("path").then(|| v.to_string())
+    });
+    match said.filter(|p| p.starts_with('/')) {
+        Some(p) => p,
+        None => set_at.path().rsplit_once('/').map(|(d, _)| d).filter(|d| !d.is_empty()).unwrap_or("/").to_string(),
+    }
+}
+
+/// Whether a `Set-Cookie` line keeps its cookie from a page's script (`HttpOnly`).
+pub fn cookie_http_only(line: &str) -> bool {
+    line.split(';').skip(1).any(|a| a.trim().eq_ignore_ascii_case("httponly"))
+}
+
+/// A `Set-Cookie` date read the way a browser reads one (RFC 6265 §5.1.1), in Unix seconds: its tokens, split on the
+/// characters the RFC names, give a time (`hh:mm:ss`), a day of the month, a month by its first three letters, and a
+/// year (two digits read as 1970-2069). Any order, any separators (`Thu, 01-Jan-1970 00:00:00 GMT` reads like
+/// `Thu, 01 Jan 1970 00:00:00 GMT`). None for text that isn't a date: the line then names no life.
+pub fn cookie_date(date: &str) -> Option<f64> {
+    let delimiter = |c: char| c == '\t' || (' '..='/').contains(&c) || (';'..='@').contains(&c) || ('['..='`').contains(&c) || ('{'..='~').contains(&c);
+    let (mut time, mut day, mut month, mut year) = (None, None, None, None);
+    for token in date.split(delimiter).filter(|t| !t.is_empty()) {
+        let digits = |t: &str, lo: usize, hi: usize| {
+            let n = t.chars().take_while(char::is_ascii_digit).count();
+            (lo..=hi).contains(&n).then(|| t[..n].parse::<u32>().ok()).flatten()
+        };
+        if time.is_none() {
+            let parts: Vec<&str> = token.splitn(3, ':').collect();
+            if parts.len() == 3 {
+                if let (Some(h), Some(m), Some(s)) = (digits(parts[0], 1, 2), digits(parts[1], 1, 2), digits(parts[2], 1, 2)) {
+                    time = Some((h, m, s));
+                    continue;
+                }
+            }
+        }
+        if day.is_none() {
+            if let Some(d) = digits(token, 1, 2) {
+                day = Some(d);
+                continue;
+            }
+        }
+        if month.is_none() {
+            let lower = token.to_ascii_lowercase();
+            if let Some(i) = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| lower.starts_with(m)) {
+                month = Some(i as u32 + 1);
+                continue;
+            }
+        }
+        if year.is_none() {
+            if let Some(y) = digits(token, 2, 4) {
+                year = Some(match y {
+                    70..=99 => y + 1900,
+                    0..=69 => y + 2000,
+                    y => y,
+                });
+                continue;
+            }
+        }
+    }
+    let ((h, mi, s), d, mo, y) = (time?, day?, month?, year?);
+    if !(1..=31).contains(&d) || y < 1601 || h > 23 || mi > 59 || s > 59 {
+        return None;
+    }
+    // Days from 1970-01-01 to the date, by the civil calendar.
+    let (y, mo) = (i64::from(y) - i64::from(mo <= 2), i64::from(mo));
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + i64::from(h) * 3_600 + i64::from(mi) * 60 + i64::from(s)) as f64)
+}
+
+/// When a `Set-Cookie` line's cookie runs out, in Unix seconds: from its `Max-Age` when it has one (which wins, RFC 6265
+/// §5.3; zero or less is now), else from its `Expires`. None when it names neither, or a date that doesn't read: a
+/// cookie that lives as long as its session. The one reader of a cookie's life from its line.
+pub fn cookie_expiry(line: &str) -> Option<f64> {
     let attr = |name: &str| {
         line.split(';').skip(1).find_map(|a| {
             let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
             k.eq_ignore_ascii_case(name).then(|| v.to_string())
         })
     };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     match attr("max-age").and_then(|v| v.parse::<i64>().ok()) {
-        Some(seconds) => seconds <= 0,
-        None => attr("expires").is_some_and(|v| expired(&v)),
+        Some(seconds) => Some(if seconds <= 0 { 0.0 } else { now + seconds as f64 }),
+        None => attr("expires").and_then(|v| cookie_date(&v)),
     }
 }
 
+/// Whether a `Set-Cookie` line ends its cookie: its life ([`cookie_expiry`]) is already over, Max-Age winning where a
+/// line has both (RFC 6265 §5.3).
+pub fn ends_the_cookie(line: &str) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    cookie_expiry(line).is_some_and(|e| e <= now)
+}
+
 /// Reads the cookies a hop's answer sets (`url` is where it was asked), into `kept`: a newer one of the same name,
-/// domain and path takes the older one's place. A Domain the host isn't in is refused, as a browser refuses it.
+/// domain and path takes the older one's place. A Domain the host isn't in is refused, as a browser refuses it, and so
+/// is one that is a public suffix (a Domain off the host's own site), as a browser refuses that too.
 fn keep_hop_cookies(kept: &mut Vec<HopCookie>, url: &url::Url, headers: &[(String, String)]) {
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     for (_, line) in headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")) {
@@ -620,7 +919,9 @@ fn keep_hop_cookies(kept: &mut Vec<HopCookie>, url: &url::Url, headers: &[(Strin
             match k.to_ascii_lowercase().as_str() {
                 "domain" if !v.is_empty() => {
                     let d = v.trim_start_matches('.').to_ascii_lowercase();
-                    if host == d || host.ends_with(&format!(".{d}")) {
+                    // A domain the host is in, and on the host's own site: a public suffix (`co.uk`, a hosting suffix)
+                    // spans every site under it, so a cookie set for one would go to the next hop on another site.
+                    if crate::identity::at_or_under(&host, &d) && (host == d || crate::identity::same_site(&d, &host)) {
                         (c.domain, c.host_only) = (d, false);
                     } else {
                         refused = true;
@@ -628,10 +929,12 @@ fn keep_hop_cookies(kept: &mut Vec<HopCookie>, url: &url::Url, headers: &[(Strin
                 }
                 "path" if v.starts_with('/') => c.path = v.to_string(),
                 "secure" => c.secure = true,
-                "max-age" if v.parse::<i64>().is_ok_and(|s| s <= 0) => c.value = None,
-                "expires" if expired(v) => c.value = None,
                 _ => {}
             }
+        }
+        // A line whose life is over (Max-Age, or else Expires, already past) takes the cookie off.
+        if ends_the_cookie(line) {
+            c.value = None;
         }
         if refused {
             continue;
@@ -686,6 +989,52 @@ fn with_causes(e: &dyn std::error::Error) -> String {
 mod tests {
     use super::*;
     use crate::egress::Egress::{Foreign, Own};
+
+    /// A sent line says what went on the wire by name and shape, and never a value: the session's cookies, a token
+    /// header, the body and the caller's word in the address stay out; names keep their order.
+    #[test]
+    fn a_sent_line_names_and_measures_and_never_holds_a_value() {
+        let req = Request {
+            method: "POST".into(),
+            url: "https://lamps.shop.example/api/find?q=lamps".parse().unwrap(),
+            exchange: 3,
+            headers: Vec::new(),
+            body: Some(b"{\"q\":\"lamps\"}".to_vec()),
+        };
+        let headers = vec![
+            ("X-Token".to_string(), "tok-9f3k2m8q7z1x4b".to_string()),
+            ("accept".to_string(), "*/*".to_string()),
+            ("cookie".to_string(), "sid=sess-Zk3Qm9Lx2Pv7; theme=dark".to_string()),
+        ];
+        let line = sent_line(&req, &headers, 403, "h2", 7);
+        let text = line.to_string();
+        for value in ["tok-9f3k2m8q7z1x4b", "sess-Zk3Qm9Lx2Pv7", "dark", "lamps", "*/*"] {
+            assert!(!text.contains(value), "{value} leaked: {text}");
+        }
+        assert_eq!(line["headers"], serde_json::json!(["x-token", "accept", "cookie"]));
+        assert_eq!(line["lens"], serde_json::json!([18, 3, 33]));
+        assert_eq!(line["cookies"], serde_json::json!(["sid", "theme"]));
+        assert_eq!((line["exchange"].clone(), line["status"].clone(), line["proto"].clone(), line["body"].clone()), (serde_json::json!(3), serde_json::json!(403), serde_json::json!("h2"), serde_json::json!(13)));
+        assert_eq!(line["site"], "shop.example", "the host's site, not a host that carries the caller's word");
+        // A request that is no step of a route (a page fetched for its markup) has no exchange.
+        let page = Request { exchange: usize::MAX, ..req };
+        assert!(sent_line(&page, &[], 200, "h1", 7)["exchange"].is_null());
+    }
+
+    /// The sent log stops growing at its bound: a node left running never fills the disk with it.
+    #[test]
+    fn the_sent_log_stops_at_its_bound() {
+        let dir = std::env::temp_dir().join(format!("sent-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sent.jsonl");
+        std::fs::write(&path, vec![b'x'; SENT_MOST as usize]).unwrap();
+        note_sent(&path, &serde_json::json!({"v": 1}));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), SENT_MOST, "nothing is added past the bound");
+        std::fs::write(&path, b"").unwrap();
+        note_sent(&path, &serde_json::json!({"v": 1}));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"v\":1}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Whoever builds a request, it leaves naming one browser: hints for one version under a user agent for another
     /// (or none) are brought to agree where the request is sent. Hints that name no Chrome, and a pair that already
@@ -890,6 +1239,116 @@ mod tests {
         }
     }
 
+    /// Calls to one site, each through a transport of its own as the node makes them, go over the connection the first
+    /// one opened: one TCP connect (and one TLS handshake) for all of them, where each call opened its own and paid
+    /// DNS, TCP and TLS again (a warm call took 270 ms where the same request over a warm connection takes 40).
+    #[test]
+    fn calls_to_one_site_share_one_connection() {
+        use std::io::{BufRead, BufReader, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = site.local_addr().unwrap();
+        let connects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = connects.clone();
+        std::thread::spawn(move || {
+            for s in site.incoming() {
+                let Ok(s) = s else { continue };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut w = s.try_clone().unwrap();
+                    let mut r = BufReader::new(s);
+                    loop {
+                        let mut line = String::new();
+                        // One request: its lines up to the blank one (a GET has no body).
+                        let mut any = false;
+                        while r.read_line(&mut line).unwrap_or(0) > 0 {
+                            any = true;
+                            if line == "\r\n" {
+                                break;
+                            }
+                            line.clear();
+                        }
+                        if !any {
+                            return;
+                        }
+                        let _ = write!(w, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\n\r\n{{\"ok\":true}}");
+                    }
+                });
+            }
+        });
+        for n in 0..5 {
+            let mut chrome = ChromeFetch::new().unwrap();
+            let ex = Fetch::fetch(&mut chrome, &req("GET", &format!("http://{at}/search?q=w{n}"), None)).unwrap();
+            assert_eq!(ex.status, 200);
+        }
+        assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 1, "five calls, one connection");
+    }
+
+    /// Over the wire: a request held to a route's own origins is held to them on every hop. The named origin answers
+    /// by setting the owner's cookie again (the same value, for the whole host, which a browser would carry to any
+    /// port of it) and redirecting to an origin the route doesn't name: that origin is never contacted, the fetch ends
+    /// as one whose first request was sent, and nothing of the other origin's answer comes back.
+    #[test]
+    fn every_hop_of_a_fetch_is_held_to_the_routes_origins() {
+        use std::io::{Read, Write};
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (other_at, site_at) = (other.local_addr().unwrap(), site.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = site.accept() {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = write!(s, "HTTP/1.1 302 Found\r\nset-cookie: sid=owner-value; Path=/\r\nlocation: http://{other_at}/page\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = other.accept() {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 15\r\nconnection: close\r\n\r\n<html>x</html>\n");
+            }
+        });
+        let within = crate::replay::Within::new([format!("http://{site_at}")], Some(("http".into(), "127.0.0.1".into())), std::collections::HashMap::from([("sid".to_string(), "owner-value".to_string())]));
+        let mut chrome = ChromeFetch::new().unwrap();
+        let mut r = req("GET", &format!("http://{site_at}/page"), None);
+        r.headers.push(("cookie".into(), "sid=owner-value".into()));
+        let got = chrome.fetch_within(&r, &within);
+        assert!(matches!(&got, Err(ReplayError::RefusedHop(why)) if why.contains("not an origin the route names")), "{got:?}");
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(), "the origin the route doesn't name was never contacted");
+        // The first address is held to the same rule: a request to an origin the route doesn't name is never made.
+        let first = req("GET", &format!("http://{other_at}/page"), None);
+        assert!(matches!(chrome.fetch_within(&first, &within), Err(ReplayError::Refused(_))));
+    }
+
+    /// Over the wire: a redirect whose answer swaps the owner's session for another is not followed. The site the
+    /// route names sets the owner's cookie to someone else's value on its redirect; the next hop is never asked, and
+    /// the rule records the end so nothing more of the call goes out.
+    #[test]
+    fn a_redirect_that_replaces_the_owners_session_is_not_followed() {
+        use std::io::{Read, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = site.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (n, s) in site.incoming().take(2).enumerate() {
+                let Ok(mut s) = s else { continue };
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = tx.send(n);
+                let _ = write!(s, "HTTP/1.1 302 Found\r\nset-cookie: sid=someone-elses; Path=/\r\nlocation: /next\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        let within = crate::replay::Within::new([format!("http://{at}")], Some(("http".into(), "127.0.0.1".into())), std::collections::HashMap::from([("sid".to_string(), "owner-value".to_string())]));
+        let mut chrome = ChromeFetch::new().unwrap();
+        let mut r = req("GET", &format!("http://{at}/start"), None);
+        r.headers.push(("cookie".into(), "sid=owner-value".into()));
+        let got = chrome.fetch_within(&r, &within);
+        assert!(matches!(&got, Err(ReplayError::RefusedHop(why)) if why.contains("sid")), "{got:?}");
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).ok(), Some(0));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(), "the redirect was not followed");
+        assert_eq!(within.ended().as_deref(), Some("sid"));
+        assert!(within.admits(&r.url).is_err(), "nothing more goes out under the rule");
+    }
+
     /// Over the wire: a site that sets a cookie on a redirect back to the same page, and answers the page only to a
     /// request that carries it, is answered the way a browser is, not redirected until the hops run out.
     #[test]
@@ -943,6 +1402,24 @@ mod tests {
         send_hop_cookies(&mut next, &kept);
         let cookie = next.headers.iter().find(|(k, _)| k == "cookie").map(|(_, v)| v.as_str()).unwrap();
         assert_eq!(cookie, "other=y; wide=1", "the domain cookie goes; the host-only one stays on its host; the deleted ones are taken off");
+    }
+
+    /// A cookie a hop sets for a public suffix is refused as a browser refuses it: within one call it would ride the
+    /// next hop to another site under the suffix (a session put on the victim's site). One for the host's own site
+    /// still goes.
+    #[test]
+    fn a_hop_cookie_for_a_public_suffix_never_reaches_another_site() {
+        let at = url::Url::parse("https://evil.co.uk/login").unwrap();
+        let mut kept = Vec::new();
+        keep_hop_cookies(&mut kept, &at, &[("set-cookie".into(), "sid=attackers; Domain=.co.uk; Path=/".into()), ("set-cookie".into(), "tenant=1; Domain=github.io; Path=/".into())]);
+        assert!(kept.is_empty(), "{:?}", kept.iter().map(|c| &c.name).collect::<Vec<_>>());
+        let mut next = req("GET", "https://bank.co.uk/account", None);
+        next.headers.retain(|(k, _)| k != "cookie");
+        send_hop_cookies(&mut next, &kept);
+        assert!(!next.headers.iter().any(|(k, v)| k == "cookie" && v.contains("attackers")));
+        let own = url::Url::parse("https://www.shop.co.uk/a").unwrap();
+        keep_hop_cookies(&mut kept, &own, &[("set-cookie".into(), "wide=1; Domain=shop.co.uk; Path=/".into())]);
+        assert_eq!(kept.iter().map(|c| c.domain.as_str()).collect::<Vec<_>>(), ["shop.co.uk"], "the host's own site still goes");
     }
 
     /// A hop refused after the site answered never says the call wasn't made: its first request was.

@@ -64,7 +64,7 @@ test("a client whose node another client stopped says so once, then brings its o
   const h = home("shared");
   const opts = { program, home: h, port, env: { STUB_TOKEN: TOKEN } };
   const first = await Unbrowse.start(opts);
-  const second = await Unbrowse.start(opts);
+  const second = await Unbrowse.start({ ...opts, token: TOKEN });
   await first.close();
   assert.equal(await answers(port), false);
   await assert.rejects(second.whoami(), NodeConnectionError, "a request that found no node is answered as it failed, never sent twice");

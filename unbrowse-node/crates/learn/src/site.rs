@@ -89,7 +89,8 @@ impl Site {
         let home = unbrowse_files::private::home();
         Self {
             profile_root: home.join("profiles"),
-            capture_root: std::env::temp_dir().join("unbrowse-captures"),
+            // A walk's log is read back as what the site said: it is kept where only the owner can write.
+            capture_root: home.join("tmp").join("captures"),
             jar_root: home.join("jars"),
             // An empty value is no endpoint: a scratch sets the variable on every run.
             cdp_endpoint: std::env::var("UNBROWSE_CDP").ok().filter(|s| !s.trim().is_empty()),
@@ -254,7 +255,10 @@ impl Site {
         let host = parsed.host_str().unwrap_or_default().to_string();
         let session = format!("{}_{}", host.replace('.', "_"), tag);
         let capture_dir = self.capture_root.clone();
-        let _ = std::fs::create_dir_all(&capture_dir);
+        if let Some(parent) = capture_dir.parent() {
+            let _ = unbrowse_files::private::dir_at(parent).and_then(|()| unbrowse_files::private::narrow(parent));
+        }
+        let _ = unbrowse_files::private::dir_at(&capture_dir);
         let _ = std::fs::remove_file(agent_browser_core::session::capture_path(&capture_dir, &session));
 
         // 1. the walk

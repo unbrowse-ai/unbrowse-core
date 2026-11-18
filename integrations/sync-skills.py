@@ -25,13 +25,14 @@ SOURCE = HERE.parent / "skills" / "unbrowse" / "SKILL.md"
 
 CODEX_CONNECT = """## Connect (once)
 
-In Codex, the Unbrowse plugin (or `integrations/codex/install.sh`) adds the node's MCP server as `unbrowse`, at
-`http://127.0.0.1:7788/mcp`. Codex reads your key's token from `UNBROWSE_AGENT_TOKEN` and sends it as the bearer
-token, so it must be set where Codex starts. `unbrowse agent token` prints the token of the key the node made on its
+In Codex, the Unbrowse plugin (or `integrations/codex/install.sh`) adds the node's MCP server as `unbrowse`: the
+`unbrowse mcp` command (`npm install -g unbrowse`), which reaches the node at `UNBROWSE_NODE` (default
+`http://127.0.0.1:7788`). It reads your key's token from `UNBROWSE_AGENT_TOKEN` and signs each request with it, never
+sending it, so the token must be set where Codex starts. `unbrowse agent token` prints the token of the key the node made on its
 first run; the owner makes another with `unbrowse agent new <name>` or in the app (Money, Add agent):
 
 ```sh
-export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
+export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
 ```
 
 `codex mcp list` (or `/mcp` in a session) shows the server. Use the `unbrowse_*` tools rather than `unb` in the shell:
@@ -55,15 +56,9 @@ token of the key the node made on its first run; the owner makes another with `u
 app (Money, Add agent).
 """
 
+# No env the skill asks for: an add-on takes its own agent token from its plugin config (`agentToken`), never a token
+# the whole process holds (32f47d9c).
 OPENCLAW_META = """homepage: https://unbrowse.ai
-metadata:
-  {
-    "openclaw":
-      {
-        "requires": { "env": ["UNBROWSE_AGENT_TOKEN"] },
-        "primaryEnv": "UNBROWSE_AGENT_TOKEN",
-      },
-  }
 """
 
 HERMES_META = """version: 0.1.0

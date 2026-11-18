@@ -21,7 +21,9 @@ library PosMerkle {
             index /= 2;
         }
         out = new bytes32[](n);
-        for (uint256 i; i < n; ++i) out[i] = buf[i];
+        for (uint256 i; i < n; ++i) {
+            out[i] = buf[i];
+        }
     }
 
     function _up(bytes32[] memory level) private pure returns (bytes32[] memory next) {
