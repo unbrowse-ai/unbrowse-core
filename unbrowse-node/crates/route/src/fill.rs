@@ -380,45 +380,13 @@ fn body(step: &Step, values: &[(Place, String)], unset: &[&Place]) -> Result<Opt
 mod tests {
     use super::*;
     use crate::body::{Form, Part};
-    use crate::expr::{Clock, Expr, FileFact};
+    use crate::expr::tests::Desk;
+    use crate::expr::Expr;
     use serde_json::json;
-    use std::collections::HashMap;
 
     /// A world with only what the caller wrote.
-    struct Caller(HashMap<String, String>);
-
-    impl World for Caller {
-        fn slot(&self, name: &str) -> Option<String> {
-            self.0.get(name).cloned()
-        }
-        fn cookie(&self, _: &str) -> Option<String> {
-            None
-        }
-        fn read(&self, _: &str, _: &crate::expr::At) -> Option<String> {
-            None
-        }
-        fn answered(&self, _: &str) -> bool {
-            false
-        }
-        fn fresh(&mut self, _: &str, _: Clock) -> String {
-            String::new()
-        }
-        fn now_ms(&self) -> u64 {
-            0
-        }
-        fn digits(&mut self, n: usize) -> String {
-            "0".repeat(n)
-        }
-        fn file(&self, _: &str, _: FileFact) -> Result<String, String> {
-            Err("no files".into())
-        }
-        fn same_site(&self, a: &str, b: &str) -> bool {
-            a == b
-        }
-    }
-
-    fn said(pairs: &[(&str, &str)]) -> Caller {
-        Caller(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+    fn said(pairs: &[(&str, &str)]) -> Desk {
+        Desk::saying(pairs)
     }
 
     fn hole(at: Place, slot: &str) -> Hole {

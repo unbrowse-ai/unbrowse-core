@@ -1000,20 +1000,27 @@ impl Expr {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::HashMap;
 
     /// A world that answers from tables a test fills in, and, like the node's default world, runs no program and holds
-    /// no storage or list until a test gives it one.
+    /// no storage or list until a test gives it one. `fill`'s tests use it too.
     #[derive(Default)]
-    struct Desk {
+    pub(crate) struct Desk {
         slots: HashMap<String, String>,
         jar: HashMap<String, String>,
         lists: HashMap<(String, String), Vec<serde_json::Value>>,
         answered: Vec<String>,
         program: Option<String>,
+    }
+
+    impl Desk {
+        /// A desk that knows only what the caller wrote.
+        pub(crate) fn saying(pairs: &[(&str, &str)]) -> Desk {
+            Desk { slots: pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), ..Desk::default() }
+        }
     }
 
     impl World for Desk {
