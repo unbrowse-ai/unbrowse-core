@@ -61,7 +61,7 @@ pub fn hold(keys: &(dyn unbrowse_core::KeyStore + Sync), network: &str) -> Resul
 /// The gateway's address for `network` with the pass the node holds, unless the gateway is off, the node holds no pass
 /// for that network, or the gateway has refused it.
 pub fn url_for(network: &str) -> Option<String> {
-    if REFUSED.reading().is_some() {
+    if refused().is_some() {
         return None;
     }
     url_held(network)
