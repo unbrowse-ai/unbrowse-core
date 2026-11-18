@@ -1218,7 +1218,7 @@ mod tests {
         assert_eq!(searched("GET", &address, "sign", &trace, &[]).map(|r| r.parts), Some(piece), "beside a sibling that carries it");
         // Every call without the token: nothing to fit a recipe over the token from.
         let none = Trace { exchanges: vec![before, call("shop.recommend", "1794402629232", r#"{"page":1}"#, None)], inputs: vec![] };
-        assert!(searched("GET", &none.exchanges[1].url.to_string(), "sign", &none, &[]).is_none());
+        assert!(searched("GET", none.exchanges[1].url.as_ref(), "sign", &none, &[]).is_none());
     }
 
     #[test]
