@@ -253,9 +253,16 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // controls, where a check that stands in for the page shows little but its widget.
         if let (true, crate::browse::Came::Check { at }) = (leaves, &came) {
             if is_the_page_asked(args.get(1).map(String::as_str), at) {
-                let rendered = crate::browse::act(&["snapshot".to_string(), "-i".to_string()], named, &who2, &session).unwrap_or_default();
-                if renders_a_page_of_its_own(&rendered) {
-                    came = crate::browse::Came::CarriesCheck { at: at.clone() };
+                // An app draws its page after its shell loads: looked at a few times over a few seconds, not once.
+                for look in 0..RENDER_LOOKS {
+                    if look > 0 {
+                        std::thread::sleep(RENDER_PAUSE);
+                    }
+                    let rendered = crate::browse::act(&["snapshot".to_string(), "-i".to_string()], named, &who2, &session).unwrap_or_default();
+                    if renders_a_page_of_its_own(&rendered) {
+                        came = crate::browse::Came::CarriesCheck { at: at.clone() };
+                        break;
+                    }
                 }
             }
         }
@@ -453,6 +460,11 @@ fn is_the_page_asked(asked: Option<&str>, at: &str) -> bool {
 /// The controls a rendered page needs before it reads as a page of its own rather than a check standing in for one:
 /// a check's own page has its widget and a button or two; a working page has its navigation, search and lists.
 const A_PAGES_OWN_CONTROLS: usize = 12;
+
+/// How many times, and how far apart, a check at the address asked for is looked at for a page of its own: an app's
+/// shell draws the page a moment after it loads (Loom's library: a handful of controls at first, 34 a few seconds on).
+const RENDER_LOOKS: usize = 6;
+const RENDER_PAUSE: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// Whether a page's interactive snapshot (`snapshot -i`) shows a working page of its own: enough controls
 /// ([`A_PAGES_OWN_CONTROLS`]) besides any frame a check sits in.
