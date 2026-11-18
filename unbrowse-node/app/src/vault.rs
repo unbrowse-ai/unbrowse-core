@@ -997,6 +997,9 @@ pub struct Imported {
     pub codes: usize,
     /// Already in the vault, or in the file twice: the vault's own is kept.
     pub known: usize,
+    /// In the vault with no password it can read (an older build kept it in the system's keystore): the export's
+    /// password now fills it.
+    pub restored: usize,
     pub skipped: Vec<Skipped>,
 }
 
@@ -1272,8 +1275,16 @@ pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported
     let mut all = list();
     let mut done = Imported::default();
     for l in logins {
-        if all.iter().any(|k| k.site == l.site && k.account == l.account) {
-            done.known += 1;
+        if let Some(had) = all.iter().find(|k| k.site == l.site && k.account == l.account) {
+            // A stored login whose password the vault can't read (one an older build kept in the system's keystore,
+            // which `vault.unlock-once` never reads) isn't in the vault in any way that fills a page: the export's
+            // password is sealed for it, under the login it already has.
+            let unreadable = had.kind == "stored" && matches!(keep.find(Slot::Password, &l.site, &l.account), Ok(None));
+            if unreadable && keep.put(Slot::Password, &l.site, &l.account, &l.password).is_ok() {
+                done.restored += 1;
+            } else {
+                done.known += 1;
+            }
             continue;
         }
         if keep.put(Slot::Password, &l.site, &l.account, &l.password).is_err() {
@@ -1297,13 +1308,13 @@ pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported
         at: store::now(),
         who: who.into(),
         site: String::new(),
-        what: format!("Imported {} logins", done.added),
+        what: format!("Imported {} logins", done.added + done.restored),
         kind: "vault".into(),
         result: "done".into(),
         ms: None,
         unb: None,
         tx: None,
-        note: (done.known > 0).then(|| format!("{} already in the vault", done.known)),
+        note: (done.known + done.restored > 0).then(|| format!("{} already in the vault, {} of them given back the password they had lost", done.known + done.restored, done.restored)),
     });
     Ok(done)
 }
@@ -1541,6 +1552,29 @@ mod tests {
         assert!(read_export(r#"{"encrypted":true,"encKeyValidation_DO_NOT_EDIT":"x","data":"y"}"#).unwrap_err().contains("encrypted"));
         assert_eq!(read_export(r#"{"credentialId":"x","relyingParty":"a.example","privateKey":"k"}"#).unwrap().0, []);
         assert!(is_json(" {") && is_json("\u{feff}[") && !is_json("url,username,password\n"));
+    }
+
+    /// A login an older build kept in the system's keystore is in the index with no password the vault can read: an
+    /// import used to skip it as "already in the vault", so re-importing the owner's export never repaired it. Now the
+    /// export's password fills it, once; a derived login (its password is made, never stored) is left as it is.
+    #[test]
+    fn an_import_gives_back_a_password_the_vault_could_not_read() {
+        let home = crate::store::scratch_home("vault-import-restores");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let keep = Keep::sealed(&keys, &home).unwrap();
+        let old = |site: &str, kind: &str| Login { site: site.into(), account: "me".into(), kind: kind.into(), counter: 0, created: 1, code: false, derivation: DERIVATION };
+        store::write_json(&path(), &unbrowse_files::VAULT, &vec![old("lost.example", "stored"), old("made.example", "derived")]).unwrap();
+        assert!(keep.find(Slot::Password, "lost.example", "me").unwrap().is_none(), "the older build's password isn't readable");
+        let csv = "name,url,username,password,note\nLost,https://lost.example/login,me,pw-lost,\nMade,https://made.example/,me,pw-made,\nNew,https://new.example/,me,pw-new,\n";
+        let done = import(&keep, csv, "You", &mut |_: &App| None).unwrap();
+        assert_eq!((done.added, done.restored, done.known), (1, 1, 1), "new added, the lost one restored, the derived one kept");
+        assert_eq!(keep.get(Slot::Password, "lost.example", "me").unwrap().as_str(), "pw-lost");
+        assert!(keep.find(Slot::Password, "made.example", "me").unwrap().is_none(), "a derived login is given no stored password");
+        assert_eq!(list().len(), 3, "the restored login is the one already listed, not a second");
+        let again = import(&keep, csv, "You", &mut |_: &App| None).unwrap();
+        assert_eq!((again.added, again.restored, again.known), (0, 0, 3), "once restored, it is simply in the vault");
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// External security review round 3, 2026-11-04. Any site can claim an app on its own page, so the owner sees each
