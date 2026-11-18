@@ -137,6 +137,58 @@ async fn walk(session: &str) -> (Vec<serde_json::Value>, String) {
     (read_capture(&capture_path(dir.path(), session)), url)
 }
 
+/// Walks the fixture page with the browser launched by the walk itself, as the node does (no endpoint to attach to, a
+/// fresh profile), and returns its capture's lines and the page's address.
+async fn walk_launched(session: &str, start: &[&str]) -> (Vec<serde_json::Value>, String) {
+    let (address, stopped, handle) = site();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("http://{address}/");
+    let result = mint(MintOptions {
+        url: url.clone(),
+        session: session.to_string(),
+        capture_dir: Some(dir.path().to_path_buf()),
+        profile: Some(profile.path().to_string_lossy().into_owned()),
+        windowless: true,
+        args: start.iter().map(|a| a.to_string()).collect(),
+        settle_ms: 2_000,
+        ..Default::default()
+    })
+    .await;
+    stopped.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(address);
+    handle.join().unwrap();
+    assert!(result.is_ok(), "the fixture page is an ordinary page: {result:?}");
+    (read_capture(&capture_path(dir.path(), session)), url)
+}
+
+/// A walk on a browser it launched itself, with a fresh profile, records the page it was sent to: its document and its
+/// call, never only what the browser's own start page loaded.
+#[tokio::test]
+#[ignore = "requires installed Chrome"]
+async fn a_walk_on_a_fresh_browser_records_its_own_page() {
+    for n in 0..3 {
+        let (lines, url) = walk_launched(&format!("fresh{n}"), &[]).await;
+        let requests = of_type(&lines, "request");
+        let urls: Vec<&str> = requests.iter().filter_map(|r| r["url"].as_str()).collect();
+        assert!(urls.contains(&url.as_str()), "walk {n}: the page's own document is in the capture: {urls:?}");
+        assert!(urls.iter().any(|u| u.contains("/api/data")), "walk {n}: the page's call is in the capture: {urls:?}");
+    }
+}
+
+/// The same when the browser starts on a page of its own (its new-tab page, as a fresh profile's first tab can be): the
+/// walk's capture holds the page it was sent to, not the start page's traffic.
+#[tokio::test]
+#[ignore = "requires installed Chrome"]
+async fn a_walk_records_its_own_page_when_the_browser_starts_on_its_own() {
+    for n in 0..2 {
+        let (lines, url) = walk_launched(&format!("ntp{n}"), &["chrome://new-tab-page/"]).await;
+        let urls: Vec<&str> = of_type(&lines, "request").iter().filter_map(|r| r["url"].as_str()).collect();
+        assert!(urls.contains(&url.as_str()), "walk {n}: the page's own document is in the capture: {urls:?}");
+        assert!(urls.iter().any(|u| u.contains("/api/data")), "walk {n}: the page's call is in the capture: {urls:?}");
+    }
+}
+
 fn of_type<'a>(lines: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_json::Value> {
     lines.iter().filter(|l| l["type"] == kind).collect()
 }
