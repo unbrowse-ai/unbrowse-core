@@ -3762,8 +3762,9 @@ async fn hold_gateway_pass(n: &Arc<Node>) {
             }
             if let Some(url) = crate::gateway::url_held(network) {
                 if chain::retake(&url).await {
+                    let was = if crate::gateway::refused().is_some() { " (it had refused it: its owner signed in since)" } else { "" };
                     crate::gateway::unrefuse();
-                    eprintln!("chain: {network} is read through Unbrowse's RPC again: it takes this node now");
+                    eprintln!("chain: {network} is read through Unbrowse's RPC again: it takes this node now{was}");
                 }
             }
         }

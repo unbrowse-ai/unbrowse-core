@@ -80,6 +80,11 @@ pub fn url_held(network: &str) -> Option<String> {
 /// 2026-11-18 a refusal held until the node restarted, so a node linked after it started was never gassed.
 pub const RETAKE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
+/// Why the gateway refused this node, if it has.
+pub fn refused() -> Option<String> {
+    REFUSED.reading().clone()
+}
+
 /// Forgets the gateway's refusal: it took the node since.
 pub fn unrefuse() {
     *REFUSED.writing() = None;
