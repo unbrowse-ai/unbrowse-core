@@ -907,6 +907,49 @@ mod tests {
         release(&["long-poll.invalid"]);
     }
 
+    /// A site that ends its answer by closing the connection (HTTP/1.0, or HTTP/1.1 with neither a length nor chunks)
+    /// is heard to close by the browser, through the browser's proxy: the browser reads the whole answer and then the end,
+    /// as it does with no proxy. Before, the site-to-page copy stopped at the site's end without passing it on, so the
+    /// browser waited for the rest of an answer that had ended: the page never loaded and the next `Page.navigate` timed
+    /// out (EU TARIC, UNB-208 step 8).
+    #[test]
+    fn a_site_that_ends_its_answer_by_closing_is_heard_to_close_by_the_browser() {
+        let host = "close-delimited.invalid".to_string();
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = target.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = target.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            s.write_all(b"HTTP/1.0 200 OK\r\ncontent-type: text/html\r\n\r\n<html>the whole page</html>").unwrap();
+            // The answer ends here: the site closes, and keeps the socket's other half open, as a server that
+            // lingers for the client's close does.
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            std::thread::sleep(Duration::from_secs(15));
+        });
+        TARGETS.lock().unwrap().push((host.clone(), addr));
+        let proxy = start(Carries::Browser, Some(std::sync::Arc::from("close-site"))).expect("the proxy starts");
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(&[5, 1, 0]).unwrap();
+        let mut two = [0u8; 2];
+        s.read_exact(&mut two).unwrap();
+        let mut req = vec![5u8, 1, 0, 3, host.len() as u8];
+        req.extend_from_slice(host.as_bytes());
+        req.extend_from_slice(&80u16.to_be_bytes());
+        s.write_all(&req).unwrap();
+        let mut answer = [0u8; 10];
+        s.read_exact(&mut answer).unwrap();
+        assert_eq!(answer[1], 0, "the tunnel opens");
+        s.write_all(b"GET / HTTP/1.0\r\nhost: close-delimited.invalid\r\n\r\n").unwrap();
+        let mut page = Vec::new();
+        let ended = s.read_to_end(&mut page);
+        TARGETS.lock().unwrap().retain(|(h, _)| *h != host);
+        assert!(ended.is_ok(), "the browser hears the site's close within 5 s, not a wait for more: {ended:?}, read {:?}", String::from_utf8_lossy(&page));
+        assert!(String::from_utf8_lossy(&page).ends_with("<html>the whole page</html>"), "and the whole answer before it: {:?}", String::from_utf8_lossy(&page));
+    }
+
     /// A SOCKS5 upstream that asks for a user and password, takes `user:pass` only, and answers each connect in turn
     /// with the status and address form in `replies`. It keeps the methods offered and each address asked.
     fn fake_upstream_with_login(user: &'static str, pass: &'static str, replies: Vec<(u8, u8)>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
