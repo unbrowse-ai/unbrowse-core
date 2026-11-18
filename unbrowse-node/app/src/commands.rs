@@ -338,7 +338,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("Remote"),
         sdk_ts: "setRemote",
         sdk_py: "remote_set",
-        run: |_, a| Box::pin(async move { out(crate::remote::set(arg::<bool>(a, "on")?, a.get("gateway").and_then(Value::as_str))?) }),
+        run: |_, a| Box::pin(async move { out(crate::remote::set(arg::<bool>(a, "on")?, arg::<Option<String>>(a, "gateway")?.as_deref())?) }),
     },
     OwnerCommand {
         name: "remote_key_create",
@@ -347,7 +347,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("NewRemoteKey"),
         sdk_ts: "createRemoteKey",
         sdk_py: "remote_key_create",
-        run: |node, a| Box::pin(async move { out(crate::remote::new_key(node.keys.as_ref(), a.get("name").and_then(Value::as_str).unwrap_or_default())?) }),
+        run: |node, a| Box::pin(async move { out(crate::remote::new_key(node.keys.as_ref(), &arg::<Option<String>>(a, "name")?.unwrap_or_default())?) }),
     },
     OwnerCommand {
         name: "remote_revoke",
@@ -1674,7 +1674,7 @@ mod tests {
         let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
         asked.sort_unstable();
         let want = [
-            "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_dev_buy", "import_session", "link_wallet", "passkey_remove", "report_send",
+            "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_dev_buy", "import_session", "link_wallet", "passkey_remove", "remote_key_create", "report_send",
             "save_settings", "vault_card_remove", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];
         assert_eq!(asked, want, "the commands the node asks the owner about");
