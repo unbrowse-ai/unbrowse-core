@@ -1111,8 +1111,12 @@ pub(super) fn said_with_another_value<'a>(routes: &'a [store::Route], goal: &str
             let [at] = at[..] else { return None };
             let (before, after) = (&what[..at], &what[at + own.len()..]);
             let fits = before.len() + after.len() >= 2 && said.len() > before.len() + after.len() && said.starts_with(before) && said.ends_with(after);
+            // Only a goal that says more than the words around the value has a value in their place to read.
+            if !fits {
+                return None;
+            }
             let value = asked[before.len()..asked.len() - after.len()].join(" ");
-            (fits && !value.eq_ignore_ascii_case(i.default.as_deref()?)).then(|| (r, i.name.clone(), value))
+            (!value.eq_ignore_ascii_case(i.default.as_deref()?)).then(|| (r, i.name.clone(), value))
         })
     }).collect();
     if !learn::wants_one(goal) {
