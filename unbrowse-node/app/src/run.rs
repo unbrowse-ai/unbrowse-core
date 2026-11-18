@@ -2164,6 +2164,25 @@ mod tests {
     /// Every call leaves one line saying what it cost (`learn.rung`): the highest rung it reached, each answering
     /// step's rung, whether a browser ran and how many requests it sent to a model. A plain route against a site that
     /// answers is the first rung, with no browser and no model; the line names the route and site, nothing it sent.
+    /// The answer that exposed it (Carousell's search page, UNB-208 step 8): the page's own state files the site's
+    /// category directory as a map of 725 small members keyed by id, beside the listings. Each member got a share of the
+    /// reply smaller than itself, none could be cut, and the reply went out at 111 KB, three times what a reply carries,
+    /// saying it was cut with nothing cut. A map of many members keeps its first ones that fit, as a list does, and says
+    /// how many of them it kept; a member the caller named is kept first.
+    #[test]
+    fn an_object_of_many_small_members_is_cut_to_what_a_reply_carries() {
+        let directory: serde_json::Map<String, serde_json::Value> = (0..725).map(|i| (format!("{}", 1000 + i), serde_json::json!({ "deep_link": format!("https://www.shop.example/categories/category-number-{i}/"), "image_url": format!("https://media.shop.example/categories/photos/{i}_thumbnail.png") }))).collect();
+        let answer = serde_json::json!({ "Collection": { "collections": directory }, "Listing": { "results": [{ "title": "Desk lamp", "price": "S$20" }] } });
+        assert!(size(&answer) > REPLY_BUDGET * 3, "{}", size(&answer));
+        let (kept, cut) = fit_reply(answer, REPLY_BUDGET, &["Listing.results[].title".to_string()]);
+        let (kept_bytes, total, cuts, _) = cut.expect("cut");
+        assert!(kept_bytes <= REPLY_BUDGET + REPLY_BUDGET / 10, "{kept_bytes} of {total}: {cuts:?}");
+        let members = kept["Collection"]["collections"].as_object().unwrap().len();
+        assert!(members > 0 && members < 725, "{members} members kept");
+        assert!(cuts.iter().any(|c| c.at == "/Collection/collections" && c.kept == members && c.total == 725), "{cuts:?}");
+        assert_eq!(kept["Listing"]["results"][0]["title"], "Desk lamp", "the named field is kept");
+    }
+
     #[test]
     fn a_calls_log_line_says_its_highest_rung_and_whether_a_browser_ran() {
         let home = store::scratch_home("run-made");
