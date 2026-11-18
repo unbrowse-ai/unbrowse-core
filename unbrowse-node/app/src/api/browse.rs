@@ -394,6 +394,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     }
     // A page that needs a person may be one the agent can see and finish itself: say so before it asks the owner.
     if reply.get("needs_owner").and_then(|v| v.as_bool()) == Some(true) {
+        if crate::solver::configured().is_some() {
+            notes.push(SOLVER_CONFIGURED);
+        }
         notes.push("Before ask_owner, try unbrowse_challenge: it shows you the page's check as a picture and takes your clicks one step at a time (look, click, drag, type, press, done). What the picture can't settle (a sign-in, a code only a person has) is the owner's.");
     }
     if !notes.is_empty() {
@@ -407,6 +410,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
 
 /// What an open of a page that carries a check for a person among its own content says: it is the page, and the check
 /// is met when it stands in the way, with unbrowse_challenge.
+/// Said when a clearable check needs clearing and the owner configured a captcha solver: the node has a last
+/// source for the wall beyond a person. The owner is still never asked to solve it.
+pub(super) const SOLVER_CONFIGURED: &str = "A captcha solver is configured: the node can meet this check with it, no person needed.";
+
 pub(super) const CARRIES_A_CHECK: &str = "This page carries a check for a person (a widget among its own fields): it is the page asked for. Fill and click as usual; when the check stands in the way (a submit stays disabled, or the check opens), meet it with unbrowse_challenge (look, click, done) before ask_owner.";
 
 /// The sessions with a learn waiting to start, by site: `learn_after` adds one, `learn_starts` takes it out as the
