@@ -26,7 +26,7 @@ calls a minute (the `PER_NODE` rate limit). It logs nothing: invocation logs wou
 | | Staging | Production |
 |---|---|---|
 | Config | `wrangler.staging.jsonc` | `wrangler.jsonc` |
-| Address | `unbrowse-rpc-staging.$CF_WORKERS_SUBDOMAIN.workers.dev` | `rpc.unbrowse.ai` |
+| Address | `rpc-staging.unbrowse.ai` | `rpc.unbrowse.ai` |
 | Members | its own | its own |
 
 Both are deployed by the release train (`.deploy/manifest.json`), never by hand. Each needs one secret, the Alchemy app's
