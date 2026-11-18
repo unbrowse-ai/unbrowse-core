@@ -1531,7 +1531,16 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         note: (!out.ok).then(|| err.chars().take(200).collect()),
     });
     if !out.ok {
-        return Err(if err.is_empty() { text } else { err });
+        let said = if err.is_empty() { text } else { err };
+        // A ref that went stale, or an element something covers: the page's elements now come with the error, so the
+        // next step is one that works, not the same click again (UNB-144).
+        let fresh = needs_fresh_refs(&said)
+            .then(|| run(&site, Some(&tab), &["snapshot", "-i"]).ok())
+            .flatten()
+            .map(Said::of)
+            .filter(|s| s.ok)
+            .map(|s| unsaid(&site, s.out).trim_end().to_string());
+        return Err(with_fresh_refs(said, fresh.as_deref()));
     }
     if let (Some("fill" | "type"), Some(value)) = (args.first().map(String::as_str), args.get(2).filter(|v| v.trim().len() >= 2)) {
         let mut typed = TYPED.locked();
@@ -1554,6 +1563,50 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         }
     }
     Ok(text)
+}
+
+/// Whether a failed command's error is one a fresh look at the page answers: a ref from a snapshot the page has
+/// moved on from, or an element another one covers.
+fn needs_fresh_refs(said: &str) -> bool {
+    said.contains("Unknown ref: ") || said.contains("is covered by <")
+}
+
+/// A stale or covered ref's error, said with the next step that works. Measured on the Deck's sessions (1 to 15 Nov):
+/// "Unknown ref" came after a click or `open` that loaded another page, the agent still holding the refs of the one
+/// before; a covered element was most often under a banner, a dialog or a cookie notice, whose control the agent
+/// never got. `snapshot` is the page's elements now (`snapshot -i`), when the browser could give them: the refs in it
+/// are the ones the browser holds from here on.
+fn with_fresh_refs(said: String, snapshot: Option<&str>) -> String {
+    let mut out = said.clone();
+    if said.contains("Unknown ref: ") {
+        out.push_str(": the page changed since the snapshot that ref came from (a click or a page load renumbers its elements), so that ref is gone.");
+    } else if said.contains("is covered by <") {
+        if said.contains("(a cookie or consent banner)") {
+            out.push_str("\nIt is a cookie or consent banner: accept or close it, then try again.");
+        }
+        if let Some(r) = covering_ref(&said, snapshot.unwrap_or_default()) {
+            out.push_str(&format!("\nThe cover's control is {r}: click it to get the cover out of the way, then try again."));
+        }
+    } else {
+        return said;
+    }
+    match snapshot.filter(|s| !s.trim().is_empty()) {
+        Some(s) => out.push_str(&format!("\nThe page's elements now, with the refs to use:\n{s}")),
+        None => out.push_str(" Take a new snapshot (snapshot -i) for the page's elements now."),
+    }
+    out
+}
+
+/// The ref, in `snapshot`, of the control the browser says the cover holds (`which holds button "Accept all"`):
+/// the first element of that role and name.
+fn covering_ref(said: &str, snapshot: &str) -> Option<String> {
+    let held = said.split(", which holds ").nth(1)?;
+    let (role, rest) = held.split_once(' ')?;
+    let name = rest.strip_prefix('"')?.split('"').next()?;
+    let line = snapshot.lines().find(|l| l.trim_start().starts_with(&format!("- {role} \"{name}\"")))?;
+    let at = line.find("ref=")? + 4;
+    let r: String = line[at..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    (!r.is_empty()).then(|| format!("@{r}"))
 }
 
 /// What the browser said to one command: whether it did it, and what it printed.
@@ -3612,6 +3665,25 @@ mod tests {
         assert!(browser_went(true, true), "it said it closed, and its door lingers a moment");
         assert!(browser_went(false, false), "the close failed on a browser that died");
         assert!(!browser_went(false, true), "still running, every hold stands");
+    }
+
+    /// UNB-144, the Deck's cases replayed on what the browser says: a stale ref comes back with the page's elements
+    /// now, and a covered one with what covers it and the ref of the control that moves it.
+    #[test]
+    fn a_stale_or_covered_ref_comes_back_with_the_next_step() {
+        let now = "- link \"Homepage\" [ref=e1]\n- button \"Accept all\" [ref=e7]\n- button \"Sign in\" [ref=e8]";
+        let said = with_fresh_refs("✗ Unknown ref: e33".into(), Some(now));
+        assert!(said.starts_with("✗ Unknown ref: e33: the page changed") && said.ends_with(now), "{said}");
+        let said = with_fresh_refs("✗ Unknown ref: e33".into(), None);
+        assert!(said.contains("snapshot -i"), "{said}");
+        let covered = "✗ Element '@e8' is covered by <div.cc-window inside div#cookieConsent (a cookie or consent banner), which holds button \"Accept all\"> at its click point, so the input would land on that element instead.";
+        let said = with_fresh_refs(covered.into(), Some(now));
+        assert!(said.contains("It is a cookie or consent banner") && said.contains("The cover's control is @e7") && said.ends_with(now), "{said}");
+        let plain = "✗ Element '@e81' is covered by <div.r7fnGb inside div#yDmH0d> at its click point";
+        let said = with_fresh_refs(plain.into(), Some(now));
+        assert!(!said.contains("cover's control") && said.ends_with(now), "no control named, none guessed: {said}");
+        assert_eq!(with_fresh_refs("✗ Element not found: #x".into(), Some(now)), "✗ Element not found: #x");
+        assert!(needs_fresh_refs("✗ Unknown ref: e3") && needs_fresh_refs(plain) && !needs_fresh_refs("✗ Timeout"));
     }
 
     /// A tab the node closed itself is said to its session, by the command that would otherwise have found a new, empty
