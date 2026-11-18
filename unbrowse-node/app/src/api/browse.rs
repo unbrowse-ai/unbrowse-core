@@ -260,6 +260,13 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                 None => {}
             }
         }
+        // A click that downloaded a file leaves the page as it was: it did what it was for.
+        if let (true, crate::browse::Came::Unchanged, Ok(_)) = (clicks, &came, &done) {
+            if let Some(name) = crate::browse::downloaded_in(&crate::browse::lines_since(&on, mark)) {
+                came = crate::browse::Came::Done;
+                done = Ok(format!("✓ Downloaded {name}: the browser saved it to its downloads folder"));
+            }
+        }
         let unreached = leaves && matches!(&done, Err(e) if crate::browse::never_reached(e));
         let done = match done {
             Err(e) if unreached => Ok(e),

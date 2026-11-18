@@ -458,7 +458,7 @@ export type ListingToSign = {
   typed_data: Record<string, unknown>;
 };
 export type ListingsSign = { url: string | null; opened: boolean; asked: number };
-export type Login = { ref: string; site: string; code?: string };
+export type Login = { ref: string; site: string; code?: string; from?: string };
 export type Money = {
   balance: string;
   available_to_spend: string;
@@ -748,7 +748,13 @@ export type UpdateStatus = {
   update_root_warning: string | null;
 };
 export type VaultCard = { label: string; last4: string; created: number; code: boolean };
-export type VaultImport = { added: number; codes: number; known: number; skipped: { why: string; count: number }[] };
+export type VaultImport = {
+  added: number;
+  codes: number;
+  known: number;
+  restored: number;
+  skipped: { why: string; count: number }[];
+};
 export type VaultLogin = {
   site: string;
   account: string;

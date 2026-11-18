@@ -219,7 +219,7 @@ pub fn types() -> Map<String, Value> {
                 "next": s()
             })),
         ),
-        ("Login", obj(json!({ "ref": s(), "site": s(), "code": s() }), &["ref", "site"])),
+        ("Login", obj(json!({ "ref": s(), "site": s(), "code": s(), "from": s() }), &["ref", "site"])),
         (
             "Card",
             // `cvv` only for a card kept with its security code, which the vault keeps only when the owner chose to (#185).
@@ -367,7 +367,7 @@ pub fn types() -> Map<String, Value> {
             all(json!({ "site": s(), "account": s(), "kind": one_of(&["derived", "stored"]), "counter": int(), "created": int(), "code": yes(), "derivation": int() })),
         ),
         ("VaultCard", all(json!({ "label": s(), "last4": s(), "created": int(), "code": yes() }))),
-        ("VaultImport", all(json!({ "added": int(), "codes": int(), "known": int(), "skipped": list(all(json!({ "why": s(), "count": int() }))) }))),
+        ("VaultImport", all(json!({ "added": int(), "codes": int(), "known": int(), "restored": int(), "skipped": list(all(json!({ "why": s(), "count": int() }))) }))),
         ("BrowserFound", all(json!({ "name": s(), "path": s(), "downloaded": yes() }))),
         (
             "Browsers",

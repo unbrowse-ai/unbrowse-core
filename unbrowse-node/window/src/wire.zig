@@ -580,6 +580,7 @@ pub const Login = struct {
     ref: []const u8 = "",
     site: []const u8 = "",
     code: []const u8 = "",
+    from: []const u8 = "",
 };
 
 pub const Money = struct {
@@ -1014,6 +1015,7 @@ pub const VaultImport = struct {
     added: f64 = 0,
     codes: f64 = 0,
     known: f64 = 0,
+    restored: f64 = 0,
     skipped: []const Skipped = &.{},
 };
 

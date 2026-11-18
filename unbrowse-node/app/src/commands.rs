@@ -1674,7 +1674,8 @@ mod tests {
         let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
         asked.sort_unstable();
         let want = [
-            "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_dev_buy", "import_session", "link_wallet", "passkey_remove", "remote_key_create", "report_send",
+            "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_dev_buy", "import_session", "link_wallet", "passkey_remove", "remote_key_create",
+            "report_send",
             "save_settings", "vault_card_remove", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];
         assert_eq!(asked, want, "the commands the node asks the owner about");
@@ -1940,6 +1941,11 @@ mod tests {
             ("payment_approver", json!({ "approver": "dialog" })),
             ("remote_answers", json!({ "on": null })),
             ("remote_answers", json!({ "on": false })),
+            ("remote_status", json!({})),
+            ("remote_set", json!({ "on": true, "gateway": "https://gateway.example" })),
+            ("remote_key_create", json!({ "name": "laptop" })),
+            ("remote_revoke", json!({})),
+            ("remote_set", json!({ "on": false })),
             ("vault_reveal", json!({ "site": "a.example", "account": "me" })),
             ("vault_rotate", json!({ "site": "b.example", "account": "me" })),
             ("vault_code", json!({ "site": "a.example", "account": "me", "key": "JBSWY3DPEHPK3PXP" })),
@@ -1998,7 +2004,9 @@ mod tests {
         assert!(store::load_routes().iter().all(|r| r.body.is_some()), "the routes keep their bodies on the node");
         assert_eq!(routes[0]["share"], json!(true));
         let agents = rt.block_on(owner(&node, "agents_list", json!({}))).ok().unwrap();
-        assert_eq!(agents.as_array().map(Vec::len), Some(2), "{agents}");
+        // The two made above and the remote key, which remote_revoke revoked.
+        assert_eq!(agents.as_array().map(Vec::len), Some(3), "{agents}");
+        assert_eq!(agents[2]["revoked"], json!(true), "{agents}");
         let vault = rt.block_on(owner(&node, "vault_list", json!({}))).ok().unwrap();
         assert!(vault.as_array().is_some_and(|v| v.iter().any(|l| l["code"] == true)), "{vault}");
 
