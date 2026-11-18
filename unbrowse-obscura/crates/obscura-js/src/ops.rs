@@ -4634,6 +4634,13 @@ async fn fetch_url_inner(
     let custom_headers: std::collections::HashMap<String, String> =
         override_headers.unwrap_or_else(|| serde_json::from_str(&headers_json).unwrap_or_default());
 
+    // The User-Agent scripted requests send: the one navigation sends, so an override (Emulation or
+    // Network.setUserAgentOverride) reaches fetch()/XHR too instead of the built-in default.
+    let engine_ua = match &http_client {
+        Some(client) => client.user_agent.read().await.clone(),
+        None => String::new(),
+    };
+
     // What the request is sent with, for CDP Network events: the page's headers, the ones the engine adds on the
     // first hop, and the body.
     if let Some(event) = network_guard.event.as_mut() {
@@ -4641,11 +4648,8 @@ async fn fetch_url_inner(
         if sends_origin_header(req_method.as_str(), is_cross_origin) {
             sent.entry("Origin".to_string()).or_insert_with(|| page_origin.clone());
         }
-        if let Some(client) = &http_client {
-            let ua = client.user_agent.read().await.clone();
-            if !ua.is_empty() {
-                sent.entry("User-Agent".to_string()).or_insert(ua);
-            }
+        if !engine_ua.is_empty() {
+            sent.entry("User-Agent".to_string()).or_insert_with(|| engine_ua.clone());
         }
         event.url = url.clone();
         event.method = method.clone();
@@ -4831,6 +4835,12 @@ async fn fetch_url_inner(
                     let cookie_header = jar.get_cookie_header_in_context(&parsed_url, context);
                     if !cookie_header.is_empty() {
                         req = req.header("Cookie", &cookie_header);
+                        // The first hop's cookies, for Network.requestWillBeSentExtraInfo.
+                        if redirects_followed == 0 {
+                            if let Some(event) = network_guard.event.as_mut() {
+                                event.request_headers.insert("Cookie".to_string(), cookie_header.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -4845,7 +4855,11 @@ async fn fetch_url_inner(
         {
             req = req.header(
                 "User-Agent",
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+                if engine_ua.is_empty() {
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+                } else {
+                    engine_ua.as_str()
+                },
             );
         }
 

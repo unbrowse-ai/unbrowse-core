@@ -22,9 +22,11 @@ async fn serve() -> String {
                 let _ = socket.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..]);
                 let (ct, body) = if req.starts_with("POST /api/search") {
-                    ("application/json", r#"{"hits":[1,2,3]}"#.to_string())
+                    // What the POST carried, echoed back so the test can compare the wire with the events.
+                    let ua = req.lines().find_map(|l| l.strip_prefix("user-agent: ").or_else(|| l.strip_prefix("User-Agent: "))).unwrap_or("").to_string();
+                    ("application/json", serde_json::json!({"hits": [1, 2, 3], "ua": ua}).to_string())
                 } else {
-                    ("text/html", format!(
+                    ("text/html\r\nSet-Cookie: sid=s-42; Path=/", format!(
                         r#"<html><body><script>
 window.__done = fetch("/api/search", {{
   method: "POST",
@@ -64,6 +66,7 @@ async fn script_post_reports_its_headers_and_body() {
     let session_id = "session-1";
     ctx.sessions.insert(session_id.to_string(), page_id.clone());
 
+    cdp(&mut ctx, 0, "Network.setUserAgentOverride", json!({"userAgent": "UnbrowseTest/1.0"}), session_id).await;
     cdp(&mut ctx, 1, "Page.navigate", json!({"url": base, "waitUntil": "networkidle0"}), session_id).await;
 
     let event = ctx
@@ -96,7 +99,27 @@ async fn script_post_reports_its_headers_and_body() {
         "the body as bytes: {request}"
     );
 
+    assert_eq!(header("User-Agent").as_deref(), Some("UnbrowseTest/1.0"), "the overriding UA: {request}");
+    assert_eq!(header("Cookie"), None, "Cookie goes in extra info only, as Chrome reports it: {request}");
+
     let request_id = event["requestId"].as_str().unwrap().to_string();
+    let extra = ctx
+        .pending_events
+        .iter()
+        .find(|e| e.method == "Network.requestWillBeSentExtraInfo" && e.params["requestId"] == request_id.as_str())
+        .expect("the POST must emit Network.requestWillBeSentExtraInfo")
+        .params
+        .clone();
+    let wire = |name: &str| {
+        extra["headers"].as_object().and_then(|h| h.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))).and_then(|(_, v)| v.as_str()).map(str::to_string)
+    };
+    assert_eq!(wire("Cookie").as_deref(), Some("sid=s-42"), "the cookie sent: {extra}");
+    assert_eq!(wire("X-Api-Key").as_deref(), Some("k-123"), "every header sent: {extra}");
     let posted = cdp(&mut ctx, 2, "Network.getRequestPostData", json!({"requestId": request_id}), session_id).await;
     assert_eq!(posted["postData"], SENT);
+
+    // The UA in the event is the one on the wire.
+    let answered = cdp(&mut ctx, 3, "Network.getResponseBody", json!({"requestId": request_id}), session_id).await;
+    let answered: Value = serde_json::from_str(answered["body"].as_str().unwrap()).unwrap();
+    assert_eq!(answered["ua"], "UnbrowseTest/1.0", "the UA the server saw");
 }
