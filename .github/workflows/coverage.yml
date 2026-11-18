@@ -115,7 +115,8 @@ jobs:
           cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 --skip windows_process >> "$RUNNER_TEMP/cov/rust-browser-core.log" 2>&1 || echo "::warning::an engine walk failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-core.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-core.lcov"
-      # ci.yml's three CLI runs: the rest, the timed tests one at a time, and the signed-in-page tests in a real browser.
+      # ci.yml's three CLI runs: the rest, the timed tests one at a time, and every #[ignore]d test in a real browser
+      # less tests/ignored-not-run.txt.
       - name: CLI tests, measured
         working-directory: unbrowse-browser/cli
         env:
@@ -132,21 +133,7 @@ jobs:
             test_failed_lightpanda_initialization_disconnects_before_retry \
             cross_origin_command_post_is_rejected_without_relaying_to_daemon \
             same_origin_command_post_relays_without_wildcard_cors >> "$log" 2>&1 || echo "::warning::a timed CLI test failed under coverage"
-          cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 \
-            e2e_a_callers_script_reads_the_session_as_a_stand_in \
-            e2e_an_access_key_reaches_no_script_address_in_any_frame \
-            e2e_the_race_between_the_guard_and_the_click \
-            e2e_what_the_agents_world_reaches_beyond_its_setters \
-            e2e_no_markup_or_code_sink_reaches_the_pages_world \
-            e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_world \
-            e2e_hostile_page_capture_listener_and_builtin_poisoning \
-            e2e_same_origin_reflection_runs_site_code_and_records_cookie >> "$log" 2>&1 || echo "::warning::a signed-in-page CLI test failed under coverage"
-          cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 \
-            e2e_a_fill_reaches_react_and_vue_inputs_and_an_empty_field_is_no_success \
-            e2e_a_label_or_a_part_of_the_control_over_it_is_not_a_cover \
-            e2e_fill_and_type_reach_a_model_bound_to_typing_events \
-            e2e_click_reports_covering_overlay \
-            e2e_a_part_of_the_targets_own_control_is_not_a_cover >> "$log" 2>&1 || echo "::warning::a fill or click CLI test failed under coverage"
+          cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 $(sed -n 's/^\([a-z][a-z0-9_]*\)$/--skip \1/p' tests/ignored-not-run.txt) >> "$log" 2>&1 || echo "::warning::a CLI test in a real browser failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-cli.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-cli.lcov"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
