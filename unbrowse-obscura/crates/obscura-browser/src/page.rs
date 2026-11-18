@@ -183,6 +183,8 @@ pub struct NetworkEvent {
     pub resource_type: String,
     pub status: u16,
     pub headers: std::collections::HashMap<String, String>,
+    /// The request body as sent (CDP `postData`), when there is one.
+    pub post_data: Option<Arc<Vec<u8>>>,
     pub response_headers: Arc<std::collections::HashMap<String, String>>,
     pub body_size: usize,
     pub timestamp: f64,
@@ -331,6 +333,10 @@ pub struct Page {
     pub network_events: Vec<NetworkEvent>,
     response_bodies: std::collections::HashMap<String, StoredResponseBody>,
     response_body_order: std::collections::VecDeque<String>,
+    /// Request bodies by request id, for `Network.getRequestPostData` after the events have gone out. Bounded like
+    /// the response bodies.
+    request_bodies: std::collections::HashMap<String, Arc<Vec<u8>>>,
+    request_body_order: std::collections::VecDeque<String>,
     network_event_counter: u32,
     pub intercept_enabled: bool,
     pub intercept_block_patterns: Vec<String>,
@@ -1162,6 +1168,8 @@ impl Page {
             pending_history_traversal: std::sync::Mutex::new(None),
             network_events: Vec::new(),
             response_bodies: std::collections::HashMap::new(),
+            request_bodies: std::collections::HashMap::new(),
+            request_body_order: std::collections::VecDeque::new(),
             response_body_order: std::collections::VecDeque::new(),
             network_event_counter: 0,
             intercept_enabled: false,
@@ -4524,6 +4532,10 @@ impl Page {
             None => return,
         };
         for ev in events {
+            let post_data = ev.post_data.map(Arc::new);
+            if let Some(body) = &post_data {
+                self.store_request_body(ev.request_id.clone(), body.clone());
+            }
             self.network_events.push(NetworkEvent {
                 request_id: ev.request_id,
                 intercepted: ev.intercepted,
@@ -4531,7 +4543,8 @@ impl Page {
                 method: ev.method,
                 resource_type: ev.resource_type,
                 status: ev.status,
-                headers: std::collections::HashMap::new(),
+                headers: ev.request_headers,
+                post_data,
                 response_headers: Arc::new(ev.response_headers),
                 body_size: ev.body_size,
                 timestamp: ev.timestamp,
@@ -4888,6 +4901,7 @@ impl Page {
             resource_type: resource_type.to_string(),
             status,
             headers: std::collections::HashMap::new(),
+            post_data: None,
             response_headers: Arc::new(response_headers.clone()),
             body_size,
             timestamp,
@@ -4915,6 +4929,25 @@ impl Page {
                 self.response_bodies.remove(&oldest);
             }
         }
+    }
+
+    fn store_request_body(&mut self, request_id: String, body: Arc<Vec<u8>>) {
+        let max_entries = response_body_entry_limit();
+        if max_entries == 0 || body.len() > response_body_byte_limit() {
+            return;
+        }
+        self.request_bodies.insert(request_id.clone(), body);
+        self.request_body_order.push_back(request_id);
+        while self.request_body_order.len() > max_entries {
+            if let Some(oldest) = self.request_body_order.pop_front() {
+                self.request_bodies.remove(&oldest);
+            }
+        }
+    }
+
+    /// The body a request was sent with (CDP `Network.getRequestPostData`).
+    pub fn get_request_post_data(&self, request_id: &str) -> Option<Arc<Vec<u8>>> {
+        self.request_bodies.get(request_id).cloned()
     }
 
     pub fn get_response_body(&self, request_id: &str) -> Option<StoredResponseBody> {
@@ -4983,6 +5016,8 @@ impl Page {
     pub fn clear_response_bodies(&mut self) {
         self.response_bodies.clear();
         self.response_body_order.clear();
+        self.request_bodies.clear();
+        self.request_body_order.clear();
         if let Some(js) = &self.js {
             js.clear_network_response_bodies();
         }

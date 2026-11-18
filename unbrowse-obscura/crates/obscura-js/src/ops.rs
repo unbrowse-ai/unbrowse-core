@@ -97,6 +97,11 @@ pub struct JsNetworkEvent {
     pub method: String,
     pub resource_type: String,
     pub status: u16,
+    /// The request headers as sent on the first hop: the page's own plus the ones the engine adds (Origin,
+    /// User-Agent). CDP clients read a call's auth and content type from these.
+    pub request_headers: HashMap<String, String>,
+    /// The request body as sent, when there is one (CDP `postData`).
+    pub post_data: Option<Vec<u8>>,
     pub response_headers: HashMap<String, String>,
     pub body_size: usize,
     pub timestamp: f64,
@@ -4464,7 +4469,7 @@ async fn fetch_url_inner(
     let _page_in_flight = PageInFlightGuard(page_in_flight);
     let mut network_guard = FetchNetworkGuard {
         state: Rc::downgrade(state.borrow().borrow::<SharedState>()),
-        event: Some(JsNetworkEvent {
+        event: Some(JsNetworkEvent { request_headers: HashMap::new(), post_data: None,
             request_id: request_id.clone(), intercepted: false,
             url: url.clone(), method: method.clone(), status: 0,
             resource_type: resource_type_name.to_string(),
@@ -4511,6 +4516,7 @@ async fn fetch_url_inner(
                     let encoded = !bb.is_empty();
                     let body_size = if encoded { bb.trim_end_matches('=').len() * 3 / 4 } else { b.len() };
                     record_js_network_completion(&state, JsNetworkEvent {
+                        request_headers: custom_headers.clone(), post_data: None,
                         request_id: request_id.clone(), intercepted: true,
                         error_text: None,
                         url: url.clone(), method: method.clone(), status,
@@ -4627,6 +4633,25 @@ async fn fetch_url_inner(
 
     let custom_headers: std::collections::HashMap<String, String> =
         override_headers.unwrap_or_else(|| serde_json::from_str(&headers_json).unwrap_or_default());
+
+    // What the request is sent with, for CDP Network events: the page's headers, the ones the engine adds on the
+    // first hop, and the body.
+    if let Some(event) = network_guard.event.as_mut() {
+        let mut sent = custom_headers.clone();
+        if sends_origin_header(req_method.as_str(), is_cross_origin) {
+            sent.entry("Origin".to_string()).or_insert_with(|| page_origin.clone());
+        }
+        if let Some(client) = &http_client {
+            let ua = client.user_agent.read().await.clone();
+            if !ua.is_empty() {
+                sent.entry("User-Agent".to_string()).or_insert(ua);
+            }
+        }
+        event.url = url.clone();
+        event.method = method.clone();
+        event.request_headers = sent;
+        event.post_data = (!body.is_empty()).then(|| body.to_vec());
+    }
 
     // Passive request observation (non-blocking). Fires for every request that
     // reaches the network (Fulfill/Fail from the interception channel short-
@@ -5023,7 +5048,11 @@ async fn fetch_url_inner(
             }
         }
         if let Some(state) = body_state.upgrade() {
+            // The request's own event: it holds the headers and body the request was sent with.
+            let sent = network_guard.event.take();
             record_js_network_completion(&state, JsNetworkEvent {
+                request_headers: sent.as_ref().map(|e| e.request_headers.clone()).unwrap_or_default(),
+                post_data: sent.and_then(|e| e.post_data),
                 request_id, intercepted: was_intercepted,
                 error_text: None,
                 url: current_url, method: current_method.as_str().to_string(), status,

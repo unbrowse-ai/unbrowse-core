@@ -380,6 +380,7 @@ async fn fetch_module(
             let mut network_guard = page_state.as_ref().map(|state| FetchNetworkGuard {
                 state: state.clone(), cancel: None,
                 event: Some(JsNetworkEvent {
+                    request_headers: Default::default(), post_data: None,
                     request_id: request_id.clone(), intercepted: false,
                     url: url.clone(), method: "GET".to_string(),
                     resource_type: "Script".to_string(), status: 0,
@@ -433,6 +434,7 @@ async fn fetch_module(
                         io_err("Module loader page state is already borrowed".to_string())
                     })?;
                     record_network_completion(&mut state, JsNetworkEvent {
+                    request_headers: Default::default(), post_data: None,
                         request_id, intercepted: false,
                         url: resp.url.to_string(), method: "GET".to_string(),
                         resource_type: "Script".to_string(), status: resp.status,
