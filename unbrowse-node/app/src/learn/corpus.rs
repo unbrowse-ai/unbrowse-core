@@ -36,7 +36,10 @@ pub(super) struct Learned {
 }
 
 /// The learn of `pick_and_keep`, from the walk alone: no model, no agent's rejection, no trial against the site.
-pub(super) fn read(url: &str, goal: &str, mut trace: Trace, probes: &[unbrowse_learn::trace::Probe]) -> Learned {
+///
+/// `visited` is what the kept capture records of where its browser was (`walk::addresses_from_walk`), read as a live
+/// walk's is: a capture without a whole record is None, a walk that may have been at an address with a fragment.
+pub(super) fn read(url: &str, goal: &str, mut trace: Trace, probes: &[unbrowse_learn::trace::Probe], visited: Option<&[String]>) -> Learned {
     let none = |why: String| Learned { none: Some(why), ..Learned::default() };
     let Some(host) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)) else { return none("not a URL".into()) };
     if let Err(why) = by_loading(goal) {
@@ -57,11 +60,14 @@ pub(super) fn read(url: &str, goal: &str, mut trace: Trace, probes: &[unbrowse_l
     };
     let Some((index, by, _)) = pick else { return none(NEEDS_HANDS.into()) };
     let picked = trace.exchanges[index].clone();
-    trace.inputs = walk_inputs(url, &in_path);
-    let route = match route_of(&trace, index, goal, url, true, probes, &[]) {
+    trace.inputs = walk_inputs(url, &in_path, &trace.exchanges);
+    let route = match route_of(&trace, index, goal, url, true, probes, &[], visited) {
         Ok(route) => route,
         Err(why) => return none(why),
     };
+    if let Some(why) = the_walk_found_nothing(&trace, index, &route, url, &query_values) {
+        return none(why);
+    }
     // The fields, as a first call of the route chooses them (`run`): from the answer, by what the caller asked for.
     let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| i.default.clone()).filter(|v| !unbrowse_learn::slots::bound_by_key(v)).collect();
     let fields = picked.own_json().map(|v| unbrowse_learn::fields::defaults_on(&unbrowse_learn::fields::paths(&v), goal, &asked, &route.root)).unwrap_or_default();
@@ -84,11 +90,14 @@ fn read_case(dir: &std::path::Path) -> Result<(Learned, Option<Learned>), String
     let trace = trace_from_walk(dir, session).ok_or("the capture holds no walk")?;
     let probes = unbrowse_learn::walk::probes_from_walk(dir, session);
     let kept = std::fs::read_to_string(dir.join("learned.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
-    Ok((read(&url, &goal, trace, &probes), kept))
+    // Where the kept walk's browser was, as its capture records it: never assumed clean.
+    let visited = unbrowse_learn::walk::addresses_from_walk(dir, session);
+    Ok((read(&url, &goal, trace, &probes, visited.as_deref()), kept))
 }
 
 #[test]
 fn the_corpus_reads_as_it_was_kept() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     let keep = std::env::var_os("UNBROWSE_CORPUS_KEEP").is_some();
     store::scratch_home("corpus");
@@ -123,6 +132,7 @@ fn the_corpus_reads_as_it_was_kept() {
 /// them, and what the first walk alone picked. Prints; it judges nothing. `UNBROWSE_CORPUS` as above.
 #[test]
 fn what_a_second_walk_says_of_each_sites_calls() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-pairs");
     let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
@@ -140,7 +150,9 @@ fn what_a_second_walk_says_of_each_sites_calls() {
         let (a, b) = experiment::asked_apart(url, other_url);
         let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
         let view = view_of("pairs", url, &walked_site(&first.exchanges, &host), first, 0);
-        let picked = read(url, goal, first.clone(), &[]);
+        // No record of where the kept walk's browser was is handed on: the route read here is guarded, as a walk
+        // that can't say is, and is only compared, never kept or listed.
+        let picked = read(url, goal, first.clone(), &[], None);
         let mut tally = [0usize; 3];
         let mut hears = Vec::new();
         for c in &view.candidates {
@@ -164,6 +176,7 @@ fn what_a_second_walk_says_of_each_sites_calls() {
 /// second walk's recording where the second walk was asked one of those words, and otherwise it cannot tell. Prints.
 #[test]
 fn what_the_records_offer_where_the_trial_finds_no_word() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-shared-words");
     let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
@@ -176,7 +189,7 @@ fn what_the_records_offer_where_the_trial_finds_no_word() {
         let Some(trace) = capture.file_stem().and_then(|s| s.to_str()).and_then(|s| trace_from_walk(&dir, s)) else { continue };
         by_site.entry(said("site")).or_default().push((said("url"), said("goal"), trace));
     }
-    let asked_of = |url: &str, goal: &str, trace: &Trace| -> Vec<String> { walk_inputs(url, &path_inputs(url, goal, trace).0).into_iter().map(|i| i.value).collect() };
+    let asked_of = |url: &str, goal: &str, trace: &Trace| -> Vec<String> { walk_inputs(url, &path_inputs(url, goal, trace).0, &trace.exchanges).into_iter().map(|i| i.value).collect() };
     let (mut sites, mut none_today, mut now_one, mut said_back, mut not_said_back, mut cannot_tell) = (0usize, 0usize, 0usize, Vec::new(), Vec::new(), 0usize);
     for (site, walks) in &by_site {
         let [(url, goal, first), (other_url, other_goal, second), ..] = &walks[..] else { continue };
@@ -225,6 +238,7 @@ fn what_the_records_offer_where_the_trial_finds_no_word() {
 /// (`trial::callers_own`). Prints.
 #[test]
 fn the_page_a_bodys_plan_writes_for_the_second_word() {
+    let _offline = unbrowse_learn::http::offline();
     use unbrowse_learn::lab::{compile, kept, sighting::Walk, synth::Lab};
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-plans");
@@ -255,7 +269,7 @@ fn the_page_a_bodys_plan_writes_for_the_second_word() {
         // What the node asks the page, as `route_of_by` takes it: the address's own values and the path's.
         let asked_of = |case: &kept::Case| -> Vec<(String, String)> {
             let goal = goals.get(&case.url).cloned().unwrap_or_default();
-            walk_inputs(&case.url, &path_inputs(&case.url, &goal, &case.trace).0).into_iter().map(|i| (i.name, i.value)).collect()
+            walk_inputs(&case.url, &path_inputs(&case.url, &goal, &case.trace).0, &case.trace.exchanges).into_iter().map(|i| (i.name, i.value)).collect()
         };
         let asked = asked_of(first);
         let goal = goals.get(&first.url).cloned().unwrap_or_default();
@@ -302,6 +316,7 @@ fn the_page_a_bodys_plan_writes_for_the_second_word() {
 /// this counts what would be tried shorter, not what a site then bears out. Prints; it judges nothing.
 #[test]
 fn how_many_kept_routes_the_least_chain_would_shorten() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-chains");
     let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&corpus).expect("the corpus folder").flatten().map(|f| f.path()).filter(|p| p.join("case.json").exists()).collect();
@@ -313,12 +328,12 @@ fn how_many_kept_routes_the_least_chain_would_shorten() {
         let (url, goal) = (said("url"), said("goal"));
         let Some(capture) = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "jsonl"))) else { continue };
         let Some(trace) = capture.file_stem().and_then(|s| s.to_str()).and_then(|s| trace_from_walk(&dir, s)) else { continue };
-        let learned = read(&url, &goal, trace.clone(), &[]);
+        let learned = read(&url, &goal, trace.clone(), &[], None);
         let Some(index) = trace.exchanges.iter().rposition(|e| format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), e.url.path()) == learned.call) else { continue };
         let mut walked = trace.clone();
         let (in_path, _) = path_inputs(&url, &goal, &walked);
-        walked.inputs = walk_inputs(&url, &in_path);
-        let Ok(route) = route_of(&walked, index, &goal, &url, true, &[], &[]) else { continue };
+        walked.inputs = walk_inputs(&url, &in_path, &[]);
+        let Ok(route) = route_of(&walked, index, &goal, &url, true, &[], &[], None) else { continue };
         routes += 1;
         let n = route.graph.steps.len();
         signed += usize::from(route.graph.steps.iter().any(|s| s.is_page_signed()));
@@ -341,6 +356,7 @@ fn how_many_kept_routes_the_least_chain_would_shorten() {
 /// site's two walks, beside what the learner made of each from the first walk alone. Prints; it judges nothing.
 #[test]
 fn what_the_picked_call_changes_between_two_values() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-params");
     let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
@@ -369,7 +385,9 @@ fn what_the_picked_call_changes_between_two_values() {
     for (site, walks) in &by_site {
         let [(url, goal, first), (other_url, _, second)] = &walks[..] else { continue };
         let (a, b) = experiment::asked_apart(url, other_url);
-        let (one, two) = (read(url, goal, first.clone(), &[]), read(other_url, goal, second.clone(), &[]));
+        // No record of where either kept walk's browser was is handed on: the routes read here are guarded, and only
+        // compared.
+        let (one, two) = (read(url, goal, first.clone(), &[], None), read(other_url, goal, second.clone(), &[], None));
         if one.none.is_some() || two.none.is_some() {
             println!("{site}: NOPICK");
             continue;
@@ -383,8 +401,8 @@ fn what_the_picked_call_changes_between_two_values() {
         let (Some(i), Some(j)) = (find(first, &one), find(second, &two)) else { continue };
         let mut trace = first.clone();
         let (in_path, _) = path_inputs(url, goal, &trace);
-        trace.inputs = walk_inputs(url, &in_path);
-        let Ok(route) = route_of(&trace, i, goal, url, true, &[], &[]) else { continue };
+        trace.inputs = walk_inputs(url, &in_path, &trace.exchanges);
+        let Ok(route) = route_of(&trace, i, goal, url, true, &[], &[], None) else { continue };
         let fields: Vec<serde_json::Value> = route.graph.steps.last().and_then(|s| serde_json::to_value(s).ok()).and_then(|s| s.get("fields").and_then(|f| f.as_array()).cloned()).unwrap_or_default();
         let (pa, pb) = (parts(&first.exchanges[i]), parts(&second.exchanges[j]));
         let mut lines = Vec::new();
@@ -425,6 +443,7 @@ fn what_the_picked_call_changes_between_two_values() {
 /// alone picked. Prints; it judges nothing. `UNBROWSE_CORPUS` as above.
 #[test]
 fn what_two_walks_agree_the_answer_is() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-agree");
     let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
@@ -449,7 +468,7 @@ fn what_two_walks_agree_the_answer_is() {
             experiment::answer_of_two(t, &candidates, asked, other, other_asked).map(|i| format!("{} {}{}", t.exchanges[i].method, t.exchanges[i].url.host_str().unwrap_or_default(), t.exchanges[i].url.path()))
         };
         let (from_a, from_b) = (agreed(url, first, &a, second, &b), agreed(other_url, second, &b, first, &a));
-        let (one_a, one_b) = (read(url, goal, first.clone(), &[]).call, read(other_url, goal, second.clone(), &[]).call);
+        let (one_a, one_b) = (read(url, goal, first.clone(), &[], None).call, read(other_url, goal, second.clone(), &[], None).call);
         let same = |x: &Option<String>, y: &Option<String>| matches!((x, y), (Some(x), Some(y)) if strike(x, &a) == strike(y, &b));
         let verdict = match (&from_a, &from_b) {
             (None, None) => "NOTHING",
@@ -465,6 +484,7 @@ fn what_two_walks_agree_the_answer_is() {
 /// other walk as an earlier sighting, and each field it made a recipe. Prints; it judges nothing.
 #[test]
 fn the_recipes_a_second_walk_fits() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     let only = std::env::var("UNBROWSE_GRAPH_SITES").unwrap_or_default();
     store::scratch_home("corpus-recipes");
@@ -483,11 +503,11 @@ fn the_recipes_a_second_walk_fits() {
     }
     for (site, walks) in &by_site {
         let [(url, goal, first), (_, _, second)] = &walks[..] else { continue };
-        let one = read(url, goal, first.clone(), &[]);
+        let one = read(url, goal, first.clone(), &[], None);
         let Some(i) = first.exchanges.iter().rposition(|e| format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), e.url.path()) == one.call) else { continue };
         let mut trace = first.clone();
-        trace.inputs = walk_inputs(url, &path_inputs(url, goal, &trace).0);
-        let Ok(route) = route_of(&trace, i, goal, url, true, &[], &[(second.clone(), Vec::new())]) else { continue };
+        trace.inputs = walk_inputs(url, &path_inputs(url, goal, &trace).0, &trace.exchanges);
+        let Ok(route) = route_of(&trace, i, goal, url, true, &[], &[(second.clone(), Vec::new())], None) else { continue };
         let recipes: Vec<String> = route.graph.steps.iter().flat_map(|s| s.fields.iter().map(move |f| (s, f))).filter_map(|(s, f)| match &f.class {
             unbrowse_learn::Class::Recipe { recipe } => Some(format!("{} at {} of {}: {:?} joined by {:?} over {:?}", if f.loc.to_string().starts_with("query") { "QUERY" } else { "header" }, f.loc, s.url.split('?').next().unwrap_or_default(), recipe.algo, recipe.separator, recipe.parts)),
             _ => None,
@@ -501,6 +521,7 @@ fn the_recipes_a_second_walk_fits() {
 /// renders it, the address's value is the caller's, and the records' names are what a call hands back.
 #[test]
 fn a_kept_walk_reads_its_call_its_inputs_and_its_fields() {
+    let _offline = unbrowse_learn::http::offline();
     store::scratch_home("corpus-reader");
     let walked = |method: &str, url: &str, body: &str, doc: bool| Exchange {
         method: method.into(),
@@ -523,9 +544,96 @@ fn a_kept_walk_reads_its_call_its_inputs_and_its_fields() {
         ],
         inputs: Vec::new(),
     };
-    let learned = read(url, "search the shop for lamps", trace, &[]);
+    let learned = read(url, "search the shop for lamps", trace, &[], None);
     assert_eq!(learned.none, None);
     assert_eq!((learned.call.as_str(), learned.by.as_str()), ("GET shop.example/api/search", "the rule"));
     assert_eq!(learned.inputs, vec!["q".to_string()]);
     assert!(learned.fields.iter().any(|f| f == "results[].title"), "the records' names are handed back: {:?}", learned.fields);
 }
+
+/// Arm B over the corpus: for every site walked twice, the route the learner keeps from the first walk alone, and what
+/// a confirming browse would say of it where the second walk is the browser's walk for the agent's next value
+/// (`confirm::as_a_kept_walk_says`: the route's answer is the second walk's recording of the same call). Beside it the
+/// call each walk alone picks. Prints one line a site and the counts; it judges nothing: a person reads whether an
+/// agreed route answers what was asked. `UNBROWSE_CORPUS` as above.
+#[test]
+fn what_a_confirming_browse_says_of_each_route_learned_from_one_walk() {
+    let _offline = unbrowse_learn::http::offline();
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
+    store::scratch_home("corpus-confirm");
+    let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, String, Trace)>> = Default::default();
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&corpus).expect("the corpus folder").flatten().map(|f| f.path()).filter(|p| p.join("case.json").exists()).collect();
+    dirs.sort_by_key(|d| std::fs::metadata(d.join("case.json")).and_then(|m| m.modified()).ok());
+    for dir in dirs {
+        let Ok(case) = std::fs::read_to_string(dir.join("case.json")).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string())) else { continue };
+        let said = |key: &str| case.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let Some(capture) = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "jsonl"))) else { continue };
+        let Some(trace) = capture.file_stem().and_then(|s| s.to_str()).and_then(|s| trace_from_walk(&dir, s)) else { continue };
+        let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        by_site.entry(said("site")).or_default().push((name, said("url"), said("goal"), trace));
+    }
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for (site, walks) in &by_site {
+        let [(case, url, goal, first), (_, other_url, _, second), ..] = &walks[..] else { continue };
+        let mut trace = first.clone();
+        let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+        let view = view_of("corpus", url, &walked_site(&trace.exchanges, &host), &trace, 0);
+        let (in_path, _) = path_inputs(url, goal, &trace);
+        let query_values = asked_values(url, &in_path);
+        let scores = rule_scores(&trace, &view, goal, &query_values, &[]);
+        let shown = page_shown(&trace.exchanges, url, &[]);
+        let passes = |i: usize| may_answer(&trace, i, goal, url, &query_values, &shown, &view.site);
+        let Some((index, _, _)) = walk_pick(&trace, &view, goal, &query_values, scores, &passes, None) else {
+            *counts.entry("no pick".into()).or_default() += 1;
+            println!("{site} ({case}): no pick");
+            continue;
+        };
+        trace.inputs = walk_inputs(url, &in_path, &trace.exchanges);
+        let Ok(route) = route_of(&trace, index, goal, url, true, &[], &[], None) else { continue };
+        // The agent's next value: the second walk's, by the route's input names.
+        let (other_path, _) = path_inputs(other_url, goal, second);
+        let given: HashMap<String, String> = walk_inputs(other_url, &other_path, &second.exchanges).into_iter().filter(|i| route.inputs.iter().any(|r| r.name == i.name)).map(|i| (i.name, i.value)).collect();
+        let verdict = confirm::as_a_kept_walk_says(&trace, &route, second, &given);
+        let picked = &trace.exchanges[index];
+        *counts.entry(verdict.word().into()).or_default() += 1;
+        let keys: Vec<String> = picked.url.query_pairs().map(|(k, _)| k.into_owned()).collect();
+        println!("{site} ({case}): {} {}{} [{}] -> {}{}", picked.method, picked.url.host_str().unwrap_or_default(), picked.url.path(), keys.join(","), verdict.word(), verdict.why().map(|w| format!(": {w}")).unwrap_or_default());
+    }
+    println!("confirm over the corpus: {counts:?}");
+}
+
+/// A read of kept walks reaches no site whatever the learn's settings ask of one: two walks of a search page on a
+/// listener that counts every connection made to it, learned by example (whose tests would ask the site), under the
+/// guard every offline read takes (`http::offline`), opens no connection on any thread.
+#[test]
+fn a_read_of_kept_walks_opens_no_connection() {
+    let _offline = unbrowse_learn::http::offline();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let walk = |w: &str, kinds: [&str; 3]| {
+        let rows: Vec<serde_json::Value> = (0..6).map(|n| serde_json::json!({ "id": n, "title": format!("{w} {} {n}", kinds[n % 3]) })).collect();
+        let call = |url: String, body: String, mime: &str| Exchange { method: "GET".into(), url: url::Url::parse(&url).unwrap(), request_headers: Vec::new(), request_body: None, status: 200, response_headers: Vec::new(), response_body: Some(body), response_mime: mime.into(), resource_type: Some("XHR".into()), main_frame: Some(true) };
+        let page = format!("http://127.0.0.1:{port}/search?q={w}");
+        let mut t = Trace { exchanges: vec![call(page.clone(), format!("<html><body><h1>Results for {w}</h1></body></html>"), "text/html"), call(format!("http://127.0.0.1:{port}/api/search?q={w}"), serde_json::json!({ "query": w, "results": rows }).to_string(), "application/json")], inputs: Vec::new() };
+        t.inputs = walk_inputs(&page, &[], &[]);
+        (page, t)
+    };
+    let (page, first) = walk("brass", ["lamp", "knocker", "frame"]);
+    let (_, second) = walk("glass", ["bowl", "jar", "vase"]);
+    let sent = unbrowse_learn::http::sent_here();
+    let route = route_of_by(&first, 1, "search items", &page, true, &[], &[(second, Vec::new())], None, true).expect("a route");
+    // The site's own asks a learn makes (its tests, its trials) go through the route's client: asked here, offline.
+    assert!(!call_answers(&route.graph, &HashMap::from([("q".to_string(), "jar".to_string())])), "refused, not answered");
+    assert_eq!(unbrowse_learn::http::sent_here(), sent, "nothing went to the wire from this thread");
+    assert!(listener.accept().is_err(), "no connection was opened to the walked site, from any thread");
+    // Without the guard the same call reaches the listener: the test sees a connection when one is made.
+    drop(_offline);
+    let graph = route.graph.clone();
+    let unguarded = std::thread::spawn(move || call_answers(&graph, &HashMap::from([("q".to_string(), "jar".to_string())])));
+    listener.set_nonblocking(false).unwrap();
+    let (conn, _) = listener.accept().expect("the unguarded call connected");
+    drop(conn);
+    let _ = unguarded.join();
+}
+

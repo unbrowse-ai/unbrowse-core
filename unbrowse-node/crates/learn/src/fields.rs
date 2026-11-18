@@ -433,6 +433,133 @@ fn menus_of(fields: &[Field], page: &url::Url) -> Vec<String> {
     out
 }
 
+/// A part of an answer's records that says one of the record's own fields again with markup added (`copies`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarkedCopy {
+    /// The part's path: the copy itself (`items[].titleMarked`), the part named for the field it copies and holding
+    /// what it says of the match beside it (`hits[]._marked.title`), or the part that holds one such part for each of
+    /// the record's fields (`hits[]._marked`).
+    pub part: String,
+    /// The field it copies (`hits[].title`).
+    pub of: String,
+    /// The part holds a copy for each of several of the record's fields, each under that field's name.
+    pub echo: bool,
+}
+
+/// `s` with its markup's tags taken out (`go <em>rust</em>` is `go rust`). A `<` that opens no tag stays.
+fn unmarked(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let name = tail.strip_prefix('/').unwrap_or(tail);
+        match tail.find('>') {
+            Some(end) if name.starts_with(|c: char| c.is_ascii_alphabetic()) && !tail[..end].contains('<') => rest = &tail[end + 1..],
+            _ => {
+                out.push('<');
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The part a path sits in: `hits[]._marked.title` is in `hits[]._marked`, `hits[].title` in `hits[]`. None at the top.
+fn parent(path: &str) -> Option<&str> {
+    path.rsplit_once('.').map(|(p, _)| p)
+}
+
+/// Whether `path` is `part` or sits inside it.
+fn under(path: &str, part: &str) -> bool {
+    path.strip_prefix(part).is_some_and(|r| r.is_empty() || r.starts_with('.') || r.starts_with("[]") || r.starts_with("{}"))
+}
+
+/// The members of the part at `at`, each with the keys it holds: `hits[]._marked` holds `title` (value, words) and
+/// `url` (value, words).
+fn members<'f>(fields: &'f [Field], at: &str) -> Vec<(&'f str, std::collections::BTreeSet<&'f str>)> {
+    let mut out: Vec<(&str, std::collections::BTreeSet<&str>)> = Vec::new();
+    for f in fields {
+        let Some(rest) = f.path.strip_prefix(at).and_then(|r| r.strip_prefix('.')) else { continue };
+        let mut keys = rest.split('.').map(|k| k.trim_end_matches("[]").trim_end_matches("{}"));
+        let Some(k) = keys.next() else { continue };
+        let i = match out.iter().position(|(m, _)| *m == k) {
+            Some(i) => i,
+            None => {
+                out.push((k, std::collections::BTreeSet::new()));
+                out.len() - 1
+            }
+        };
+        out[i].1.extend(keys.next());
+    }
+    out
+}
+
+/// The parts of an answer's records that say one of the record's fields again with markup added, as a search echoes
+/// each field with the words it matched marked: a field whose text, its tags taken out, is the text of another field
+/// of the same record. The copy is the part named for the field it copies when it sits in one (`_marked.title`, with
+/// the match's level and words beside it), and the part around those when every member of it is laid out the same way
+/// and most are named for the record's own fields (`_marked`, holding `title`, `url`, `author`). A field equal to
+/// another with no markup added (an id said twice) is no copy: nothing tells which of the two is the record's. Nothing
+/// here knows a site: it reads the record's own values.
+pub fn copies(fields: &[Field]) -> Vec<MarkedCopy> {
+    let mut out: Vec<MarkedCopy> = Vec::new();
+    for f in fields {
+        let Some(marked) = f.whole.as_deref() else { continue };
+        let plain = unmarked(marked);
+        if plain == marked || plain.trim().is_empty() || out.iter().any(|c| under(&f.path, &c.part)) {
+            continue;
+        }
+        let record = records_of(&f.path);
+        let inside = |p: &str| p.len() > record.len();
+        // The field it copies: the record's, outside the part the copy sits in.
+        let around = parent(&f.path).filter(|&p| inside(p));
+        let Some(of) = fields
+            .iter()
+            .find(|g| g.path != f.path && records_of(&g.path) == record && g.whole.as_deref() == Some(plain.as_str()) && !around.is_some_and(|p| under(&g.path, p)))
+        else {
+            continue;
+        };
+        let mut copy = MarkedCopy { part: f.path.clone(), of: of.path.clone(), echo: false };
+        if let Some(named) = around.filter(|&p| leaf(p) == leaf(&of.path)) {
+            copy.part = named.to_string();
+            if let Some(holder) = parent(named).filter(|&p| inside(p) && !under(&of.path, p)) {
+                let held = members(fields, holder);
+                let laid_out = held.iter().find(|(k, _)| *k == leaf(named)).map(|(_, keys)| keys.clone()).unwrap_or_default();
+                let alike = held.iter().all(|(_, keys)| !keys.is_empty() && keys.is_subset(&laid_out));
+                let named_for = held.iter().filter(|(k, _)| fields.iter().any(|x| x.path == join(record, k))).count();
+                if held.len() >= 2 && alike && named_for * 2 > held.len() {
+                    copy.part = holder.to_string();
+                    copy.echo = true;
+                }
+            }
+        }
+        out.retain(|c| !under(&c.part, &copy.part));
+        out.push(copy);
+    }
+    out
+}
+
+/// Whether the goal asks for a copy by a word of the part's own name that the field it copies lacks (`marked`, in
+/// `search stories with their marked titles`): a copy the goal names is one of its fields.
+fn asked_for_copy(c: &MarkedCopy, wanted: &[goal::Field]) -> bool {
+    let own = name_words(leaf(&c.of));
+    let words: Vec<String> = name_words(leaf(&c.part)).into_iter().filter(|w| !own.contains(w)).collect();
+    wanted.iter().any(|w| words.iter().any(|k| singular(k) == singular(&w.word)))
+}
+
+/// The field a path under the copy `c` stands in for: the record's field of the same name, for a part that copies
+/// several (`hits[]._marked.url.value` is `hits[].url`), else the one it copies.
+fn original(c: &MarkedCopy, path: &str, fields: &[Field]) -> Option<String> {
+    if !c.echo {
+        return Some(c.of.clone());
+    }
+    let k = path.get(c.part.len() + 1..)?.split('.').next()?.trim_end_matches("[]").trim_end_matches("{}");
+    let p = join(records_of(&c.of), k);
+    fields.iter().any(|f| f.path == p && f.kind != "empty").then_some(p)
+}
+
 /// The fields a call hands back by default, for a route that does `goal` and was asked `asked` (its inputs' values):
 /// every field the goal names, by a key of its path or, for a field with a look of its own (a price, a link, a day),
 /// by values of that look; then each matching record's name; then what says back the caller's search. An answer the
@@ -447,7 +574,12 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     let asked: Vec<String> = asked.iter().map(|a| a.to_lowercase()).filter(|a| a.chars().count() >= 2).collect();
     let menus = url::Url::parse(page).map(|p| menus_of(fields, &p)).unwrap_or_default();
     let in_a_menu = |f: &Field| menus.iter().any(|m| f.path.starts_with(m.as_str()));
-    let usable: Vec<&Field> = fields.iter().filter(|f| f.kind != "empty" && f.kind != "object" && (f.kind != "address" || goal_says(goal_text, &f.path)) && !in_a_menu(f)).collect();
+    // A record's field said again with markup added (`copies`) is that field, not another: it is no default unless the
+    // goal asks for it by a word of its own. It says the search back, so it was kept ahead of the record's other fields.
+    let copied: Vec<MarkedCopy> = copies(fields).into_iter().filter(|c| !asked_for_copy(c, &wanted)).collect();
+    let a_copy = |f: &Field| copied.iter().any(|c| under(&f.path, &c.part));
+    let usable: Vec<&Field> =
+        fields.iter().filter(|f| f.kind != "empty" && f.kind != "object" && (f.kind != "address" || goal_says(goal_text, &f.path)) && !in_a_menu(f) && !a_copy(f)).collect();
     let mut keep: Vec<&str> = Vec::new();
     // An answer with a list of records answers with them: the richest such list is its answer, and what sits outside
     // every list (the request said back, the session, settings) is about the call.
@@ -806,12 +938,19 @@ pub struct Shown {
     /// How to ask for more, when something was left out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub add: Option<&'static str>,
+    /// The parts of the records left out as another of their fields said again with markup added (`copies`), each by
+    /// its path, so nothing is left out unsaid: the fields under them are not listed in `more`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<String>,
 }
 
 /// The most left-out fields a reply lists.
 pub const MORE_LISTED: usize = 20;
 
 const ADD: &str = "data holds the fields in returned. To get others, call again with fields: the paths you want from more (a path ending in a list or an object brings all of it), or [\"*\"] for the whole answer.";
+
+/// `ADD`, for a reply that left out copies.
+const ADD_WITH_COPIES: &str = "data holds the fields in returned. To get others, call again with fields: the paths you want from more (a path ending in a list or an object brings all of it), or [\"*\"] for the whole answer. copies names parts that say a record's field again with markup added: name one in fields to have it back.";
 
 /// The records of `answer`'s lists that name one of `subject` (at the start of a word, any case), when some do and
 /// some don't: a page for one thing (`/prices/bitcoin`) answered by a list of every thing gets back its own.
@@ -859,14 +998,37 @@ fn figures(text: &str) -> String {
 /// route's `defaults` and the fields the caller added in `asked_for`. A path the caller added that the answer
 /// doesn't hold is kept anyway: the next answer may hold it.
 pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Value, Shown) {
+    shown_for(answer, defaults, asked_for, "")
+}
+
+/// [`shown`], for a route that does `goal_text`: a default that sits in a copy of one of its record's fields with
+/// markup added (`copies`) is left out, and the field it copies comes back in its place, unless the goal names the copy
+/// by a word of its own or the caller asked for it. The copies left out are named in the reply's `copies`.
+pub fn shown_for(answer: &Value, defaults: &[String], asked_for: &[String], goal_text: &str) -> (Value, Shown) {
     let all = paths(answer);
     let small = answer.to_string().len() < WHOLE_UNDER;
     // A page read off its rendered text (title, text, links, and no state) is its text: trimming it leaves nothing.
     let rendered = answer.get("text").is_some() && answer.get("title").is_some() && answer.get("state").is_none_or(Value::is_null);
     if small || rendered || asked_for.iter().any(|a| a == ALL) || defaults.is_empty() {
-        return (answer.clone(), Shown { returned: vec![ALL.to_string()], more: Vec::new(), more_total: 0, whole: true, add: None });
+        return (answer.clone(), Shown { returned: vec![ALL.to_string()], more: Vec::new(), more_total: 0, whole: true, add: None, copies: Vec::new() });
     }
-    let mut keep: Vec<String> = defaults.to_vec();
+    let wanted = goal::fields(goal_text);
+    let copied: Vec<MarkedCopy> = copies(&all).into_iter().filter(|c| !asked_for_copy(c, &wanted)).collect();
+    let mut keep: Vec<String> = Vec::new();
+    for d in defaults {
+        // A copy the caller asked for by its path is the caller's: it stays as asked, with nothing in its place.
+        let stands_for = match copied.iter().find(|c| under(d, &c.part)).filter(|_| !asked_for.contains(d)) {
+            Some(c) => original(c, d, &all),
+            None => Some(d.clone()),
+        };
+        if let Some(p) = stands_for.filter(|p| !keep.contains(p)) {
+            keep.push(p);
+        }
+    }
+    // Defaults that are only copies, of fields the answer lacks, still come back: a call is never empty by default.
+    if keep.is_empty() {
+        keep = defaults.to_vec();
+    }
     for a in asked_for {
         let a = a.trim();
         if !a.is_empty() && !keep.iter().any(|k| k == a) {
@@ -884,7 +1046,10 @@ pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Valu
     }
     let covered = |p: &str| keep.iter().any(|k| p == k || p.starts_with(&format!("{k}.")) || p.starts_with(&format!("{k}[]")) || p.starts_with(&format!("{k}{{}}")));
     let lists: Vec<&str> = keep.iter().map(|k| records_of(k)).collect();
-    let mut more: Vec<Field> = all.into_iter().filter(|f| !covered(&f.path) && f.kind != "empty").collect();
+    // The copies left out are named once each, by their part, not field by field in `more`.
+    let left_out: Vec<String> = copied.iter().map(|c| c.part.clone()).filter(|p| !covered(p)).collect();
+    let in_a_copy = |p: &str| left_out.iter().any(|c| under(p, c));
+    let mut more: Vec<Field> = all.into_iter().filter(|f| !covered(&f.path) && f.kind != "empty" && !in_a_copy(&f.path)).collect();
     // The lists of records first: the ones that came back, then the richest, each record's name before its other
     // fields. Then what sits outside any list: an answer with a list of hits shows them here, however much it says about
     // the request first.
@@ -899,7 +1064,8 @@ pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Valu
     });
     let more_total = more.len();
     more.truncate(MORE_LISTED);
-    (kept, Shown { returned: keep, more, more_total, whole: false, add: Some(ADD) })
+    let add = if left_out.is_empty() { ADD } else { ADD_WITH_COPIES };
+    (kept, Shown { returned: keep, more, more_total, whole: false, add: Some(add), copies: left_out })
 }
 
 #[cfg(test)]
@@ -1323,4 +1489,80 @@ mod tests {
         assert_eq!(with_markup_read(Value::String(prose.clone()), &base), Value::String(prose), "markup that links nowhere stays text");
     }
 
+    /// A search's hits, each echoed field by field with the words it matched marked (`_marked`), beside the hit's own
+    /// fields, a page number and a cursor for the next page. Invented, from the shape of a search API's answer.
+    fn marked_hits() -> Value {
+        let hit = |n: u32| {
+            json!({ "title": format!("Rust story number {n}"), "url": format!("https://news.example/{n}-rust"), "story_id": 1000 + n, "object_id": format!("{}", 1000 + n), "author": format!("writer{n}"),
+                    "_marked": { "title": { "value": format!("<em>Rust</em> story number {n}"), "level": "full", "words": ["rust"] },
+                                 "url": { "value": format!("https://news.example/{n}-<em>rust</em>"), "level": "full", "words": ["rust"] },
+                                 "author": { "value": format!("writer{n}"), "level": "none", "words": [] } } })
+        };
+        json!({ "hits": (0..30).map(hit).collect::<Vec<_>>(), "page": 0, "cursor": "next-page-token" })
+    }
+
+    #[test]
+    fn a_highlight_copy_of_a_field_is_left_out_by_default() {
+        let answer = marked_hits();
+        let all = paths(&answer);
+        assert_eq!(copies(&all), [MarkedCopy { part: "hits[]._marked".into(), of: "hits[].title".into(), echo: true }]);
+        // The copies say the search back, as the hit's own title does: the rule keeps the title and leaves the copy.
+        let d = defaults(&all, "search stories", &["rust".into()]);
+        assert!(d.contains(&"hits[].title".to_string()), "{d:?}");
+        assert!(!d.iter().any(|p| p.starts_with("hits[]._marked")), "{d:?}");
+        // Defaults chosen before (or named by a proposer) that hold the copy: the field it copies comes back instead,
+        // and the reply names the part it left out rather than listing its fields.
+        let named: Vec<String> = ["hits[]._marked.title.value", "hits[]._marked.url.words", "hits[].story_id", "cursor"].map(String::from).to_vec();
+        let (kept, s) = shown_for(&answer, &named, &[], "search stories");
+        assert_eq!(s.returned, ["hits[].title", "hits[].url", "hits[].story_id", "cursor"]);
+        assert_eq!(kept["hits"][0], json!({ "title": "Rust story number 0", "url": "https://news.example/0-rust", "story_id": 1000 }));
+        assert_eq!(kept["cursor"], "next-page-token", "a paging cursor named is kept");
+        assert_eq!(s.copies, ["hits[]._marked"]);
+        assert!(!s.more.iter().any(|f| f.path.starts_with("hits[]._marked")), "{:?}", s.more);
+        assert!(s.more.iter().any(|f| f.path == "hits[].object_id"), "an id said twice is no copy: {:?}", s.more);
+        assert!(kept.to_string().len() * 2 < answer.to_string().len());
+    }
+
+    #[test]
+    fn a_field_the_goal_names_is_always_kept() {
+        let answer = marked_hits();
+        let goal = "search stories with their marked titles";
+        let d = defaults(&paths(&answer), goal, &["rust".into()]);
+        assert!(d.iter().any(|p| p.starts_with("hits[]._marked.title")), "{d:?}");
+        let (kept, s) = shown_for(&answer, &d, &[], goal);
+        assert_eq!(kept["hits"][0]["_marked"]["title"]["value"], "<em>Rust</em> story number 0");
+        assert!(s.copies.is_empty(), "{:?}", s.copies);
+        // A goal that names the field it copies asks for the field, not the copy.
+        let (kept, s) = shown_for(&answer, &["hits[]._marked.title.value".to_string()], &[], "search stories with their titles");
+        assert_eq!(kept["hits"][0], json!({ "title": "Rust story number 0" }));
+        assert_eq!(s.copies, ["hits[]._marked"]);
+    }
+
+    #[test]
+    fn all_fields_come_back_when_asked() {
+        let answer = marked_hits();
+        let d = vec!["hits[].title".to_string()];
+        let (kept, s) = shown_for(&answer, &d, &[ALL.into()], "search stories");
+        assert!(s.whole && kept == answer && s.copies.is_empty());
+        // A copy asked for by its path comes back, and is no longer said to be left out.
+        let (kept, s) = shown_for(&answer, &d, &["hits[]._marked".into()], "search stories");
+        assert_eq!(kept["hits"][3]["_marked"]["url"]["value"], "https://news.example/3-<em>rust</em>");
+        assert!(s.copies.is_empty(), "{:?}", s.copies);
+        assert!(serde_json::to_value(&s).unwrap().get("copies").is_none(), "nothing left out, nothing said");
+        // A copy an agent judged to be the answer (run.rs passes judged fields as asked for) comes back as judged.
+        let judged = vec!["hits[]._marked.title.value".to_string()];
+        let (kept, _) = shown_for(&answer, &judged, &judged, "search stories");
+        assert_eq!(kept["hits"][0], json!({ "_marked": { "title": { "value": "<em>Rust</em> story number 0" } } }));
+    }
+
+    /// Only the copy goes: a part that holds a copy of the record's title beside a field of its own keeps that field.
+    #[test]
+    fn only_the_copy_is_left_out_not_the_part_around_it() {
+        let item = |n: u32| json!({ "title": format!("Desk lamp {n}"), "seo": { "title": { "value": format!("<b>Desk lamp {n}</b>") }, "blurb": format!("A lamp for reading, model {n}") } });
+        let answer = json!({ "items": (0..5).map(item).collect::<Vec<_>>() });
+        assert_eq!(copies(&paths(&answer)), [MarkedCopy { part: "items[].seo.title".into(), of: "items[].title".into(), echo: false }]);
+        // A formatted label with no plain twin is a value, and a value said twice with no markup is no copy.
+        assert!(copies(&paths(&json!({ "items": [{ "label": "<b>New</b>", "id": "7", "key": "7" }, { "label": "<b>Old</b>", "id": "8", "key": "8" }] }))).is_empty());
+        assert_eq!(unmarked("go <em>rust</em> & a < b"), "go rust & a < b");
+    }
 }

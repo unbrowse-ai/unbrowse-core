@@ -1,0 +1,7 @@
+{
+ "build": null,
+ "note": "No build has been promoted under the task gate yet. Before the first promotion, run the full bank on the last promoted build (v13.18.1) and record it with `promotion_gate.py record`, in a PR Lewis approves. Until then the gate refuses: there is nothing to compare against.",
+ "pass_count": null,
+ "recorded": null,
+ "verdicts": {}
+}

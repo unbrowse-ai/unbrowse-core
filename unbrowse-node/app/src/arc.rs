@@ -140,6 +140,19 @@ mod tests {
         }
     }
 
+    /// Arc's block headers rehash in this build, so the node proves its receipts there against their blocks
+    /// (`proof`); if they don't, every receipt there is only its RPC's word, and the node keeps the slower rules for
+    /// what it can't prove. Read only. Needs the network: `cargo test -p unbrowse-node-app arc_headers -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs the network"]
+    async fn arc_headers_rehash_in_this_build() {
+        for n in NETWORKS {
+            let p = ProviderBuilder::new().connect_http(n.rpc.parse().unwrap());
+            let b = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await.unwrap().unwrap();
+            assert_eq!(b.header.inner.hash_slow(), b.header.hash, "{} headers rehash", n.name);
+        }
+    }
+
     /// Arc's own contracts are where the table says, on the network it says: code at each, none at the other
     /// network's (the ERC-8004 registries and CCTP differ between them), and USDC's EIP-3009 domain is ("USDC", "2").
     /// Read only: nothing is sent. Needs the network: `cargo test -p unbrowse-node-app arc -- --ignored`

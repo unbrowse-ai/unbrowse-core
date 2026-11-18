@@ -27,8 +27,6 @@ TOOL_NAMES = (
     "unbrowse_call",
     "unbrowse_inspect",
     "unbrowse_judge",
-    "unbrowse_verify_candidates",
-    "unbrowse_verify",
     "unbrowse_whoami",
     "unbrowse_report",
 )

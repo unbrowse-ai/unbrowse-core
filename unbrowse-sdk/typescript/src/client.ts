@@ -1,7 +1,7 @@
 import { Browser, type BrowserOptions } from "./browser.js";
 import { CALL_WAIT_MS, primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type PrimitiveResult } from "./generated.js";
 import type * as W from "./generated.js";
-import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
+import { DEFAULT_NODE, errorFor, env, keepOutOfLogs, proveNode, send, trimBase, type Line } from "./http.js";
 import type { StartOptions } from "./start.js";
 import type { LinkPreview, BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
@@ -134,6 +134,15 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
 
 const inputStrings = (inputs: Record<string, string | number | boolean>) => Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, String(v)]));
 
+/** The browse command a reply's `next` names (`{tool: "unbrowse_browse", args: {do: [...]}}`); a node from before `next`
+ * was a call sent the command bare. */
+function browseCommand(next: unknown): string[] | null {
+  const call = next as { tool?: unknown; args?: { do?: unknown } } | null | undefined;
+  const command = Array.isArray(next) ? next : call?.tool === "unbrowse_browse" ? call.args?.do : null;
+  const words = Array.isArray(command) ? command.filter((x: unknown): x is string => typeof x === "string") : [];
+  return words.length ? words : null;
+}
+
 function toLearned(r: W.LearnedRoute): LearnedRoute {
   return { routeId: r.route_id, what: r.what ?? "", inputs: r.inputs ?? [], write: r.write === true };
 }
@@ -168,6 +177,7 @@ export class UnbrowseNode {
     const { autoStart, baseUrl, ...rest } = opts;
     const named = baseUrl ?? env("UNBROWSE_NODE");
     this.autoStart = autoStart ? { ...rest, ...(named && { baseUrl: named }), ...(typeof autoStart === "object" ? autoStart : {}) } : null;
+    keepOutOfLogs(this, "line", "autoStart");
   }
 
   /**
@@ -263,6 +273,7 @@ export class UnbrowseNode {
       node: r.node,
       ...(r.browser !== undefined && { browser: r.browser }),
       ...(typeof r.browser_fetch === "boolean" && { browserFetch: r.browser_fetch }),
+      ...(r.owner !== undefined && { owner: r.owner }),
     };
   }
 
@@ -274,20 +285,6 @@ export class UnbrowseNode {
   async capabilities(): Promise<Capabilities> {
     const w = await this.whoami();
     return { browser: w.browser ?? "unknown", fetchesBrowser: w.browserFetch === true, browserOption: w.browser !== undefined };
-  }
-
-  /**
-   * Routes this agent could verify to earn from their pools (spec §74), when the owner turned on Earn from routes I
-   * use: ranked by what a UNB staked there can expect from the pool over the next window, less one check
-   * (`net_per_unb`), each with the live entries to check through. The entry picked is the one the wallet answers for.
-   */
-  async candidates() {
-    return this.primitive("unbrowse_verify_candidates", {});
-  }
-
-  /** Stakes `amount` UNB of the owner's bond on `route` and checks it through `entry`; `amount` 0 takes it off. */
-  async verify(route: string, entry: string, amount: number) {
-    return this.primitive("unbrowse_verify", { route, entry, amount });
   }
 
   /**
@@ -379,11 +376,21 @@ export class UnbrowseNode {
         throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
       }
     }
-    const r = await this.primitive(
-      "unbrowse_do",
-      { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }) },
-      opts.signal,
-    );
+    const waitMs = opts.waitMs === undefined ? {} : { wait_ms: Math.trunc(opts.waitMs) };
+    let r = opts.ask
+      ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
+      : await this.primitive(
+          "unbrowse_do",
+          { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...waitMs },
+          opts.signal,
+        );
+    // A caller that said no wait is answered as before: the ask is collected while the node still works on it, within
+    // the client's own wait.
+    const until = Date.now() + this.line.timeoutMs;
+    while (opts.waitMs === undefined && r.how === "working" && r.ask && Date.now() < until) {
+      r = await this.primitive("unbrowse_do", { ask: r.ask, session: this.session }, opts.signal);
+    }
+    if (r.how === "working") return { how: "working", ask: r.ask ?? "", phase: r.phase ?? "" };
     // One url asked is never answered as several pages.
     if (r.how === "pages") throw errorFor("the node answered several pages to one", 0, "unsupported");
     const routeFailed = toFailure(r.route_failed);
@@ -401,14 +408,22 @@ export class UnbrowseNode {
    * first, so a route learned there answers the site's other pages (another coin's, item's or user's) in one call
    * each. Each answer is cut to how it went, its time and its data; a page that needs clicks or typing says so
    * (`how: "browse"`) and isn't opened: ask `do` for it alone. At most 100 pages.
+   *
+   * The batch is one ask (`ask`) and each page an ask of its own (each page's `ask`). Answered within `waitMs` (the
+   * node's 40 s unsaid) while pages are still being learned, it says `stillWorking`, with the pages answered so far and
+   * the rest `how: "working"`, listed in `pending`: `doPages("", [], { ask })` collects the whole batch, and
+   * `do("", { ask: page.ask })` that page alone.
    */
   async doPages<T = Json>(goal: string, pages: PageAsk[], opts: DoPagesOptions = {}): Promise<PagesResult<T>> {
     const asked = pages.map((p) => (typeof p === "string" ? { url: p } : { url: p.url, ...(p.goal && { goal: p.goal }), ...(p.inputs && { inputs: inputStrings(p.inputs) }) }));
-    const r = await this.primitive(
-      "unbrowse_do",
-      { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }) },
-      opts.signal,
-    );
+    const waitMs = opts.waitMs === undefined ? {} : { wait_ms: Math.trunc(opts.waitMs) };
+    const r = opts.ask
+      ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
+      : await this.primitive(
+          "unbrowse_do",
+          { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...waitMs },
+          opts.signal,
+        );
     if (r.how !== "pages") throw errorFor("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported");
     return {
       ms: r.ms,
@@ -423,9 +438,12 @@ export class UnbrowseNode {
         error: p.error ?? null,
         why: p.why ?? null,
         routeFailed: toFailure(p.route_failed),
+        ask: p.ask ?? null,
       })),
       fields: Object.fromEntries(Object.entries(r.fields).map(([id, f]) => [id, f.map((x) => ({ path: x.path, kind: x.kind, ...(x.example !== undefined && { example: x.example }) }))])),
       pending: r.pending ?? [],
+      ask: r.ask ?? null,
+      stillWorking: r.outcome === "still_working",
     };
   }
 
@@ -532,14 +550,13 @@ export class UnbrowseNode {
   }
 
   /**
-   * Answer what a call's `bounties` asked (spec §88), once each. `intent` (an `intent_id` from `bounties.judge`) with
-   * `right`: this route does that bounty's intent, and the node reports it for the bounty, free. `bounty` and `report`
-   * (from `bounties.release` or `bounties.owed`) with `right`: the reported route's answer does your owner's bounty, and
-   * your next paid call to the entry names it, so the bounty is released to the builder once that call is claimed (spec
-   * §84): call the entry once more. `wrong` declines that report.
+   * Answer what a call's `bounties.confirm` asked (spec ch. 8), once each, with its `bounty` and `entry`: `right` when
+   * the answer you got from that entry does your owner's bounty, and the node asks your owner, confirming the bounty
+   * (it buys that entry's coin) only on their yes; `wrong` when it doesn't, and you won't be asked about that entry
+   * again. Never call an entry only to answer: calls are paid.
    */
-  async answerBounty(a: { routeId: string; verdict: "right" | "wrong"; intent?: string; bounty?: number; report?: number }, opts: { signal?: AbortSignal } = {}): Promise<W.BountyAnswer> {
-    const x = await this.primitive("unbrowse_judge", { route_id: a.routeId, verdict: a.verdict, intent: a.intent, bounty: a.bounty, report: a.report }, opts.signal);
+  async answerBounty(a: { routeId: string; verdict: "right" | "wrong"; bounty: number; entry: string }, opts: { signal?: AbortSignal } = {}): Promise<W.BountyAnswer> {
+    const x = await this.primitive("unbrowse_judge", { route_id: a.routeId, verdict: a.verdict, bounty: a.bounty, entry: a.entry }, opts.signal);
     return x as W.BountyAnswer;
   }
 
@@ -563,16 +580,21 @@ export class UnbrowseNode {
       owner: r.owner === "done" || r.owner === "declined" || r.owner === "no_answer" ? r.owner : null,
       url: str(r.url),
       needsOwner: r.needs_owner === true,
-      next: Array.isArray(r.next) ? r.next.filter((x: unknown): x is string => typeof x === "string") : null,
+      next: browseCommand(r.next),
     };
   }
 
   /**
-   * The node as an MCP server (Streamable HTTP), for agent frameworks that take one: tools `unbrowse_do`,
-   * `unbrowse_browse`, `unbrowse_search`, `unbrowse_call` and `unbrowse_report`. Carries the token: keep it out of logs.
+   * The node as an MCP server, for agent frameworks that take one: tools `unbrowse_do`, `unbrowse_browse`,
+   * `unbrowse_search`, `unbrowse_call` and `unbrowse_report`. It is `unbrowse mcp` over stdio, which signs each message
+   * with the token: the framework never sends the token, so it never reaches a process that took or relays the node's
+   * address. The config carries the token in the bridge's environment: keep it out of logs.
    */
-  mcpServer(): { type: "http"; url: string; headers: Record<string, string> } {
-    if (!this.line.token) throw errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");
-    return { type: "http", url: `${this.baseUrl}/mcp`, headers: { Authorization: `Bearer ${this.line.token}` } };
+  async mcpServer(): Promise<{ type: "stdio"; command: string; args: string[]; env: Record<string, string> }> {
+    await this.ensureStarted();
+    const token = this.line.token;
+    if (!token) throw errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");
+    await proveNode(this.line, token, this.line.timeoutMs);
+    return { type: "stdio", command: "unbrowse", args: ["mcp"], env: { UNBROWSE_NODE: this.baseUrl, UNBROWSE_AGENT_TOKEN: token } };
   }
 }

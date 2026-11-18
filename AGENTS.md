@@ -117,6 +117,7 @@ so nothing showed until someone timed a call or read an answer.
   | What JSON did this call answer with? | `Exchange::own_json` (the body, inside a callback, behind a guard, a stream's events); `json_body_like` adds a page's embedded state; `trace::body_json` where only the text is at hand |
   | Did the site say the request failed? | `answer::not_an_answer`, and `replayed_not_an_answer` at call time |
   | What does this page's address ask for? | `trace::asked_pairs` (its query, and a fragment written as one) |
+  | Did a value from the address's fragment act as a credential? | `trace::fragment_credential` (sent where a credential goes, or sent and never said back) |
   | Which browser does this request say it is? | `ChromeFetch::as_sampled` (the walk's client hints and user agent together); the transport itself brings the two to agree on every request (`http::agreeing_user_agent`) |
   | Is this the same call on another walk? | `graph::the_same_call_there` (`align`): each is the other's best match, and a path piece that differs is one the walk can source; a step against a request is `same_call` in the node |
   | Where did this value come from? | `graph::unsourced_among`, under a `provenance::Memo` whenever more than one value is asked |
@@ -213,8 +214,20 @@ weird deterministic code".
   counting words is the bank's reader by another name: it misreads right answers and cannot follow up.
 - **Judge by reading.** Open the data: the names, the prices, the picture. "ok: true" and a byte count are not a
   verdict. Say what you read.
+- **Read the route against the engine before naming a cause.** After a learn, run `UB_DIR=<scratch node>
+  scripts/xray/xray.sh`: the live x-ray of that node (README beside it). Each hole is strung to where its value comes
+  from, with the findings on it; a click on a hole or a finding lists the engine's functions that write its kind and
+  branch on it, read from your checkout as it stands, and `WHY`'s line for it. The pick panel shows each walk's
+  candidates and why each was dropped, including a learn that kept no route. Read those functions before saying why a
+  site failed. Without a browser: `xray.sh state` (the same state as JSON) or `xray.sh --text`. In a handback, paste
+  `xray.sh diff <home before> <home after>`, not prose; it exits 1 on a new break. A fresh learn's x-ray must not show
+  the finding. Its pages and snapshots name sites and stay outside the repository.
 - **A helper sends one call.** A small script that sends one tool call, or prints one route or one stretch of the
   node's log, is fine. One that decides what to ask next, or whether an answer is right, is not.
+- **The release task gate is the one exception, and only for the release.** It is not a way to investigate a site; see
+  "Tests, requirements and the merge scorecard" below for how it keeps this section's rules (the agent calls and
+  judges; a changed verdict is re-read by hand, one site at a time). Amended 17 November 2026 (UNB-208), merged by
+  Lewis in PR #606.
 - **Comparing two builds** is the same thing twice: the same site, by hand, on each build, one after the other. A
   difference is checked again by hand before it is called a regression: a site's door moves between two asks.
 - **A wait is for one thing.** Waiting for one learn's background check is fine. Parking a turn on a run over many
@@ -226,6 +239,74 @@ weird deterministic code".
   to say what it knows. The proof is a fresh learn on a fresh node where the agent types only the ask and the calls
   that read the result, and then the same build on a site that did not expose the gap. Driving by hand finds a gap
   and judges a result; it never closes one.
+
+## Run it end to end before any pull request
+
+Lewis, 18 November 2026: "stop using ci as a usage test. we need to actually run the application end to end before you
+make any pr." That day a change to the browse reply path (#645) went up, and was merged, on a clean clippy alone, with
+CI named as the first run of its tests.
+
+- **No pull request before the change has run in the real application, on your machine.** Build the node from the
+  branch, start it on a scratch home (`UB_DIR`, its own port), and drive it as an agent does, through its own tools
+  against a real site (the section above says how). Exercise the path the change touches. "It compiles", a clean
+  clippy and passing unit tests are necessary and say nothing about use.
+- **CI is a gate, never the first run.** It checks what you have already seen work. Don't push to find out.
+- **Baseline, then treatment.** State the claim so it can fail: what, measured how, by how much ("a `fill` replies in
+  under 500 ms; it took 3 s"). Run the same steps on the build before the change and on the build with it, and compare
+  the raw output: timings, replies, the node's log.
+- **The pull request carries the evidence:** the commands run, the before and after, and one verdict: verified, not
+  verified or inconclusive. A negative result is said plainly, not softened.
+- **If it can't be run** (no disk, no browser, a missing secret), say what blocks it and stop there. Free the blocker
+  or ask. A draft pull request is not a way round this.
+- A docs-only change needs no run; its pull request says it is docs-only.
+
+## Tests, requirements and the merge scorecard
+
+Lewis, 17 November 2026: "full test and task coverage on staging; don't cut to public without it hitting 98%" (UNB-208),
+and "prep our codebase agents md to encourage this sort of behaviour in the future". He named deconflicted merges as
+what broke staging that day.
+
+- **A behaviour Lewis asks for is a row and a test, in the same PR.** Add one row to the requirements ledger
+  (`docs/REQUIREMENTS.md`: his words, the date, the source, and the test that holds it) and the test that fails when
+  the behaviour is gone. A change with no row, or a row with no test, is not finished. A row Lewis later replaces is
+  marked SUPERSEDED, never deleted.
+- **Red first.** stif, 17 November 2026. A test for a known bug runs on staging and fails there before the fix goes in;
+  the red output is pasted in the PR. A coverage test for code that already works is shown failing once, by breaking
+  the code on purpose, and the PR says what was broken. A test that passes whatever the code does does not count, and
+  neither does one that asserts nothing or exists only to touch lines.
+- **Experiments are short and behind a flag.** Branch from staging, put the change behind a flag, and merge or delete
+  it within a week. No long-lived experiment branches: a branch that drifts for weeks is a deconflicted merge waiting
+  to happen.
+- **One area per PR, one agent per area.** Never several agents editing the same files at once. If two changes need
+  the same files, the second waits for the first to merge and then branches from staging.
+- **The merge scorecard.** No PR to staging merges if any of these is worse than staging: line coverage; the task
+  gate; node memory on a fixed learn; first-learn time. Paste the scorecard in the PR: each number on staging and on
+  the branch, with the commit and the date. A number that was not measured is written UNMEASURED and counts as worse.
+- **A deconflicted merge re-runs the whole scorecard.** Lewis, 17 November 2026, named deconflicted merges as what
+  broke staging. After any conflict resolution (a merge or rebase that needed hands), run every item of the scorecard
+  again on the result before merging. The scorecard from before the conflict is void.
+- **Staging is promoted to public only at 98% line coverage and with no task lost.** UNB-208; Lewis, 17 November
+  2026 21:47 SGT: 98% stays for code, and the task gate is no regression, not a percentage. Line coverage is at or
+  above 98% in each of the Rust workspaces and both SDKs. The task gate refuses when a task right on the last promoted
+  build is wrong now, when any answer is confidently wrong (that number is 0), or when fewer tasks pass than at the
+  last promotion (the floor, which only rises). A task the site blocked is set aside and counted apart, never as a
+  pass. Every exclusion from the coverage count (generated code, code built only on another OS) is listed in one file,
+  `docs/COVERAGE-EXCLUSIONS.md`, with a reason, and Lewis approves that file. Never exclude silently to reach the
+  number. `.github/scripts/promotion_gate.py` is the check; release.yml runs it before a tag publishes.
+
+**The task gate and the 13 November rule.** The gate is a fixed bank of real tasks run through the MCP, scored against
+each task's own check. It runs before a promotion and on a PR's scorecard. It keeps "Testing against sites" intact:
+
+- **The agent is the caller and the judge.** A model is the client: it calls the node's tools as an agent would and
+  reads each answer against the task's check. No script counts words or scores an answer. A script may start the
+  agent on each task and write down its verdict; it never decides what is right.
+- **A site that blocks the task is set aside, never passed.** A wall or an outage is counted separately. A task that
+  needs clicks counts only if the agent finishes it. A confident wrong answer is its own number and is 0.
+- **A changed verdict is read by hand before it is a regression.** If a task's verdict differs between two builds,
+  take that site alone, on each build, one after the other, and read the data, as "Testing against sites" says. Until
+  then it is "changed", not "regressed" and not "fixed".
+- **The gate is not how a site is investigated.** To find out why a site fails, drive it one call at a time. A bank run
+  started to see what falls out is still not allowed.
 
 ## Branching rules (mandatory)
 
@@ -246,10 +327,10 @@ The papers repo's `AGENTS.md` says the same.
 
 - **Ping him only for an important decision.** Important means it sets the direction, it's hard to undo, and Lewis
   hasn't decided it: what Unbrowse builds or sells and for whom, the launch gates, customer prices, the token's supply
-  and allocation, the fee split, the bond and the burn, and the constitution.
+  and allocation, the fee split, route coins and the burn, and the constitution.
 - **Everything else is Lewis's, even when it touches money.** That covers building a decision Lewis already made (an
   adopted spec section, or his word in a session) into the node, the contracts or the SDKs; a parameter, cap or rule
-  detail inside a direction already set (a bounty's size, a free-failure count, who may call a setter); how to build a
+  detail inside a direction already set (a bounty's size, a key's cap, who may call a setter); how to build a
   rule; a design or security trade-off; and a gap you found. Ask Lewis in the session.
 - **If you're unsure whether it's important, it isn't.** Ask Lewis; he brings steefpls in when it needs him.
 - **One ping per PR.** @-mention steefpls once, in the PR's description, with every question he needs to answer listed
@@ -270,3 +351,6 @@ The papers repo's `AGENTS.md` says the same.
 - Trusting what a peer says about itself, or a listing because a peer sent it.
 - Testing sites in a batch, or with a script that scores answers, instead of driving one site at a time and
   reading what it answers.
+- A test written after the fix that never failed, or one that passes whatever the code does.
+- Merging a conflict resolution on the strength of a scorecard taken before it.
+- Excluding code from the coverage count to reach 98%, or calling a task the site blocked a pass.

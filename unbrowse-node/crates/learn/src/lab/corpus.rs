@@ -42,6 +42,9 @@ impl crate::replay::Fetch for Answering<'_> {
             Said::Refused(why) => Err(ReplayError::Transport(why)),
         }
     }
+    fn fetch_unredirected(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, crate::replay::ReplayError> {
+        self.fetch(req)
+    }
     fn minted(&self, name: &str) -> Option<String> {
         self.jar.get(name).cloned()
     }
@@ -49,6 +52,7 @@ impl crate::replay::Fetch for Answering<'_> {
 
 #[test]
 fn what_two_walks_say_of_each_place_of_each_kept_call() {
+    let _offline = crate::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
     let sites = by_site(&corpus);
     let mut totals: BTreeMap<Kind, usize> = BTreeMap::new();
@@ -124,6 +128,7 @@ fn what_two_walks_say_of_each_place_of_each_kept_call() {
 /// It does hold the learner to one thing: written again from the same walks, a body is the same bytes.
 #[test]
 fn a_route_the_learner_writes_from_two_walks_is_called_against_each_walks_recording() {
+    let _offline = crate::http::offline();
     use crate::lab::call::{call, Stopped};
     use crate::lab::compile;
     use crate::lab::site::Recorded;
@@ -231,6 +236,7 @@ fn a_route_the_learner_writes_from_two_walks_is_called_against_each_walks_record
 /// many lines say the value back, whether it is the page) and so which of them it favours, and why.
 #[test]
 fn which_call_two_walks_say_is_the_answer_beside_the_kept_call() {
+    let _offline = crate::http::offline();
     use crate::lab::answer::{answer, Told, Two};
     use crate::lab::sighting::place;
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
@@ -318,6 +324,7 @@ fn which_call_two_walks_say_is_the_answer_beside_the_kept_call() {
 /// fails this test. Prints; the gates fail the test only where a request differs.
 #[test]
 fn a_learned_body_said_as_a_graph_is_run_by_the_nodes_caller_as_by_the_learners() {
+    let _offline = crate::http::offline();
     use crate::body::tests::{differs, Hand};
     use crate::body::to_graph;
     use crate::lab::call::call;
@@ -425,6 +432,7 @@ fn a_learned_body_said_as_a_graph_is_run_by_the_nodes_caller_as_by_the_learners(
 /// own graph lays nothing: a graph says every hole of it. Prints the counts; a difference fails the test.
 #[test]
 fn a_learned_body_runs_as_the_graph_it_says_runs() {
+    let _offline = crate::http::offline();
     use crate::body::to_graph;
     use crate::lab::compile;
     use crate::replay::{replay, replay_body, HttpReplay, ReplayError};
@@ -509,6 +517,7 @@ fn a_learned_body_runs_as_the_graph_it_says_runs() {
 /// `UNBROWSE_CORPUS=<folder> cargo test -p unbrowse-node-app ... ` is the node's; here it is the learn crate's own.
 #[test]
 fn the_sites_tests_over_each_walks_recording() {
+    let _offline = crate::http::offline();
     use crate::lab::verify::{verify, Outcome, Test};
 
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
@@ -564,6 +573,7 @@ fn the_sites_tests_over_each_walks_recording() {
 /// no site asked: the candidate list alone, by kind, and beside it the parts a door reads that are never tried. Prints.
 #[test]
 fn what_shrinking_would_try_of_each_learned_body() {
+    let _offline = crate::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
     let sites = by_site(&corpus);
     let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();

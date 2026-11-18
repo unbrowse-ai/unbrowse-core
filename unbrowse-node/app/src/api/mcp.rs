@@ -1,4 +1,6 @@
-//! MCP over Streamable HTTP, answered as plain JSON: the same primitives as tools.
+//! MCP over Streamable HTTP: the same primitives as tools, answered as plain JSON, or, for a tool call that asks to
+//! hear its progress (`_meta.progressToken`), as an event stream: a progress event every `PROGRESS_EVERY` with what
+//! the ask is doing, then the answer.
 
 use super::*;
 
@@ -6,7 +8,19 @@ use super::*;
 
 /// The MCP tools: the primitives, as MCP lists them.
 pub(super) fn tools() -> Value {
-    Value::Array(PRIMITIVES.iter().map(|p| json!({ "name": p.tool, "description": p.description, "inputSchema": (p.schema)() })).collect())
+    Value::Array(PRIMITIVES.iter().map(|p| json!({ "name": p.tool, "description": p.description, "inputSchema": listed((p.schema)()) })).collect())
+}
+
+/// A primitive's input as a model's tool schema takes it: without a combinator at its top level (`anyOf`, `oneOf`,
+/// `allOf`), which the Anthropic API refuses there (OpenAI's strict mode too). What one said (a call has a goal or an
+/// ask) is checked where the call is answered, and the SDKs and plugins read it from the manifest.
+pub(crate) fn listed(mut schema: Value) -> Value {
+    if let Some(o) = schema.as_object_mut() {
+        for k in ["anyOf", "oneOf", "allOf"] {
+            o.remove(k);
+        }
+    }
+    schema
 }
 
 /// A tool's object of values, each as a string (a number sent bare is its text).
@@ -41,6 +55,11 @@ pub(super) async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(
     use axum::response::IntoResponse;
     // Every client gets its own session at `initialize`, and its browsing runs in a tab of its own (`in_mcp_session`).
     let fresh = msg.get("method").and_then(|m| m.as_str()) == Some("initialize") && msg.get("id").is_some();
+    // A client that says what it accepts and leaves out event streams is answered in JSON, progress token or not.
+    let streams = headers.get("accept").and_then(|v| v.to_str().ok()).is_none_or(|a| a.contains("text/event-stream") || a.contains("*/*"));
+    if let Some(token) = progress_token(&msg).filter(|_| streams) {
+        return progress_stream(node, headers, msg, token).into_response();
+    }
     let answer = mcp_answer(node, &headers, msg).await;
     if fresh {
         let sid = new_mcp_session();
@@ -49,44 +68,163 @@ pub(super) async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(
     answer.into_response()
 }
 
-/// The picture a challenge's reply names (`image`), read and then removed: it shows a signed-in page and has no use
-/// after this. Only `unbrowse_challenge` writes one, under the node's own `shots`; any other reply is what a site
-/// said, and an `image` in it naming a file of the owner's would otherwise be read and handed to the agent.
-fn shot_bytes(tool: &str, v: &Value, home: &std::path::Path) -> Option<Vec<u8>> {
+/// How often a tool call that asked to hear its progress is told it: well under any client's reset window, one small
+/// event each time.
+const PROGRESS_EVERY: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(40) } else { std::time::Duration::from_secs(5) };
+
+/// The progress token a tool call carries (`params._meta.progressToken`), when it asks to hear its progress.
+fn progress_token(msg: &Value) -> Option<Value> {
+    let call = msg.get("method").and_then(Value::as_str) == Some("tools/call") && msg.get("id").is_some();
+    msg.pointer("/params/_meta/progressToken").filter(|t| call && (t.is_string() || t.is_number())).cloned()
+}
+
+/// Aborts its tasks when dropped: a client that hangs up drops the stream, and the call it made is dropped unanswered,
+/// so its ask's stop flag is set (`StopsUnlessAnswered`).
+struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.iter().for_each(tokio::task::AbortHandle::abort);
+    }
+}
+
+/// A tool call answered as an event stream (Streamable HTTP lets a POST's reply be one): `notifications/progress` every
+/// `PROGRESS_EVERY` with the call's progress token, a count that grows, and what its ask is doing (`asks::Ask::phase`),
+/// then the JSON-RPC answer as the last event.
+fn progress_stream(node: Arc<Node>, headers: HeaderMap, msg: Value, token: Value) -> axum::response::Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use axum::response::IntoResponse;
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let key = ask_key(&headers, &id);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Event>(8);
+    // The answer is worked out on a task of its own, which keeps how the message arrived (`remote::arrived_via`).
+    let call = tokio::spawn(crate::remote::keep_arrival(async move { mcp_answer(node, &headers, msg).await.1 .0 }));
+    let aborts = call.abort_handle();
+    let teller = tokio::spawn(async move {
+        let mut call = call;
+        let mut tick = tokio::time::interval(PROGRESS_EVERY);
+        tick.tick().await;
+        let mut progress = 0u64;
+        loop {
+            tokio::select! {
+                answer = &mut call => {
+                    let answer = answer.unwrap_or_else(|e| json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": format!("the call stopped: {e}") } }));
+                    let _ = tx.send(Event::default().data(answer.to_string())).await;
+                    return;
+                }
+                _ = tick.tick() => {
+                    progress += 1;
+                    let stop = ASKS.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(k, _)| *k == key).map(|(_, s)| s.clone());
+                    let phase = stop.and_then(|s| super::asks::by_stop(&s)).map(|a| a.phase_now()).unwrap_or("working");
+                    let note = json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": token, "progress": progress, "message": phase } });
+                    if tx.send(Event::default().data(note.to_string())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    let guard = AbortOnDrop(vec![aborts, teller.abort_handle()]);
+    let events = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move { rx.recv().await.map(|e| (Ok::<_, std::convert::Infallible>(e), (rx, guard))) });
+    Sse::new(events).keep_alive(KeepAlive::default()).into_response()
+}
+
+/// The tool calls being answered, by the client's session and the call's id, with their stop flags: what a
+/// `notifications/cancelled` names. A client that sends no session is one session of its own.
+static ASKS: std::sync::Mutex<Vec<((String, String), Arc<std::sync::atomic::AtomicBool>)>> = std::sync::Mutex::new(Vec::new());
+
+fn ask_key(headers: &HeaderMap, id: &Value) -> (String, String) {
+    let session = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    (session, id.to_string())
+}
+
+/// The stop flag of the ask this task works for (`asks::current`): the tool call's, set when the agent cancels it
+/// (`notifications/cancelled`) or its request goes (the connection dropped), and handed to every walk the call starts;
+/// or, outside one, a flag of its own nobody sets.
+pub(super) fn ask_stop() -> Arc<std::sync::atomic::AtomicBool> {
+    super::asks::current().map(|a| a.stop.clone()).unwrap_or_default()
+}
+
+/// Sets an ask's stop flag when dropped unanswered: an agent that hangs up drops the request's future, and the work it
+/// waited on has no one to answer.
+pub(super) struct StopsUnlessAnswered(pub(super) Option<Arc<std::sync::atomic::AtomicBool>>);
+
+impl StopsUnlessAnswered {
+    pub(super) fn answered(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StopsUnlessAnswered {
+    fn drop(&mut self) {
+        if let Some(stop) = self.0.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Sets the stop flag of the call `notifications/cancelled` names, when it is still being answered. True if one was.
+fn cancel(headers: &HeaderMap, params: Option<&Value>) -> bool {
+    let Some(id) = params.and_then(|p| p.get("requestId")) else { return false };
+    let key = ask_key(headers, id);
+    let asks = ASKS.lock().unwrap_or_else(|p| p.into_inner());
+    asks.iter().filter(|(k, _)| *k == key).inspect(|(_, stop)| stop.store(true, std::sync::atomic::Ordering::Relaxed)).count() > 0
+}
+
+/// The picture a tool's reply carries, as bytes for an MCP image block: only the reply of the tool that takes pictures
+/// (`unbrowse_challenge`, whose `image` is the file it just wrote for this agent's own session), and only a file that
+/// tool took (`challenge::picture`). Any other reply carries none, whatever its `image` says: a field a site's answer
+/// or a listing could fill never reads a file, another agent's picture included, into this agent's answer. The picture
+/// shows a signed-in page and has no use once handed over, so it is removed then.
+fn picture_of(tool: &str, v: &Value) -> Option<Vec<u8>> {
     if tool != "unbrowse_challenge" {
         return None;
     }
-    // Both as the system resolves them: a `..` or a link out of the folder is not under it.
-    let path = std::fs::canonicalize(v.get("image")?.as_str()?).ok()?;
-    if !path.starts_with(std::fs::canonicalize(home.join("shots")).ok()?) {
-        return None;
-    }
-    let bytes = std::fs::read(&path).ok()?;
-    let _ = std::fs::remove_file(&path);
+    let path = v.get("image").and_then(|i| i.as_str())?;
+    let bytes = crate::challenge::picture(path)?;
+    let _ = std::fs::remove_file(path);
     Some(bytes)
 }
 
 pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value) -> (StatusCode, Json<Value>) {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or_default();
-    // Notifications get no answer.
-    let Some(id) = id else { return (StatusCode::ACCEPTED, Json(Value::Null)) };
+    // Notifications get no answer. A cancel stops the call it names: its walks end, and what they held goes back.
+    let Some(id) = id else {
+        if method == "notifications/cancelled" && cancel(headers, msg.get("params")) {
+            eprintln!("mcp: a call was cancelled by its agent: its walks stop");
+        }
+        return (StatusCode::ACCEPTED, Json(Value::Null));
+    };
     let ok = |result: Value| (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id.clone(), "result": result })));
     let err = |code: i64, message: String| (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id.clone(), "error": { "code": code, "message": message } })));
-    let text = |v: Value, is_error: bool| json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }], "isError": is_error });
+    // Compact: an agent pays for every character of the text, and indentation was 44% of a search's reply.
+    // Each reply's size goes to the log by the tool's name (`reply {…}`), for the x-ray's cost strip: a size, never a value.
+    let tool = msg.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or(method).to_string();
+    let sized = |text: String| {
+        eprintln!("reply {}", json!({ "tool": tool, "bytes": text.len() }));
+        text
+    };
+    let text = |v: Value, is_error: bool| json!({ "content": [{ "type": "text", "text": sized(serde_json::to_string(&v).unwrap_or_default()) }], "isError": is_error });
     // The reply, with the page's picture as an image content block when it carries one (`image`, a path the node
-    // wrote: `shot_bytes`): the agent's own model sees the page as a picture, beside the JSON that names it.
+    // wrote): the agent's own model sees the page as a picture, beside the JSON that names it.
     let shot = |tool: &str, v: Value| {
-        let Some(bytes) = shot_bytes(tool, &v, &crate::store::home()) else { return text(v, false) };
+        let Some(bytes) = picture_of(tool, &v) else { return text(v, false) };
         let mime = v.get("mime").and_then(|m| m.as_str()).unwrap_or("image/png").to_string();
         let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
         json!({ "content": [
             { "type": "image", "data": data, "mimeType": mime },
-            { "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }
+            { "type": "text", "text": sized(serde_json::to_string(&v).unwrap_or_default()) }
         ], "isError": false })
     };
 
     match method {
+        "initialize" if crate::remote::arrived_public() => ok(json!({
+            "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "unbrowse-public-peer", "version": node.info.version },
+            "instructions": "Unbrowse turns websites into calls. This is a public Unbrowse peer: it calls routes only, with no browser and no sign-in. Say what you want with unbrowse_do, with the url of a page that does it: the peer calls a route that does it, from the network or one it keeps, straight to the site's own API. For many pages, make one unbrowse_do call with all of them in pages. A page that needs a browser or a sign-in needs the user's own node: tell them to install Unbrowse (unbrowse.ai) and run `unbrowse-node remote on`."
+        })),
         "initialize" => ok(json!({
             "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
             "capabilities": { "tools": {} },
@@ -94,6 +232,8 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
             "instructions": "Unbrowse turns websites into calls. Say what you want with unbrowse_do, with the url of a page that does it: the node calls the route that does it, or learns one from the page and calls that. Calls go straight to the site's own API, no browser. For many pages (one per item, coin or user, on one site or several), make one unbrowse_do call with all of them in pages: the node runs them side by side, and a route learned on a site's first page answers the rest. Only when unbrowse_do says the page needs hands (how: browse), drive it with unbrowse_browse, never another browser: the node learns from every step."
         })),
         "ping" => ok(json!({})),
+        // A public peer lists only the tools that find and call a route (`gateway.calls-only`).
+        "tools/list" if crate::remote::arrived_public() => ok(json!({ "tools": tools().as_array().map(|t| t.iter().filter(|t| t["name"].as_str().is_some_and(|n| crate::remote::PUBLIC_TOOLS.contains(&n))).cloned().collect::<Vec<_>>()).unwrap_or_default() })),
         "tools/list" => ok(json!({ "tools": tools() })),
         "tools/call" => {
             let a = match agent(&node, headers) {
@@ -101,17 +241,34 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
                 Err((_, m)) => return err(-32001, m),
             };
             let name = msg.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or_default();
+            if crate::remote::arrived_public() && !crate::remote::PUBLIC_TOOLS.contains(&name) {
+                return ok(text(json!({ "outcome": "not_allowed", "why": crate::remote::NEEDS_OWN_NODE }), true));
+            }
             let args = in_mcp_session(headers, msg.pointer("/params/arguments").cloned().unwrap_or(json!({})));
             let Some(p) = PRIMITIVES.iter().find(|p| p.tool == name) else { return err(-32602, format!("no tool {name}")) };
             if let Some(k) = missing_arg(p, &args) {
                 return err(-32602, format!("{name} needs {k}"));
             }
-            let r = run_primitive(p, &node, &a, args, p.tool).await;
+            let ask = super::asks::Ask::begin(p.tool);
+            let stop = ask.stop.clone();
+            let key = ask_key(headers, &id);
+            ASKS.lock().unwrap_or_else(|p| p.into_inner()).push((key.clone(), stop.clone()));
+            /// Takes the call off `ASKS` however it ends, answered or dropped.
+            struct Listed((String, String), Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Listed {
+                fn drop(&mut self) {
+                    ASKS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(k, s)| !(*k == self.0 && Arc::ptr_eq(s, &self.1)));
+                }
+            }
+            let listed = Listed(key, stop);
+            let r = run_as_ask(p, &node, &a, args, p.tool, ask).await;
+            drop(listed);
             match r {
                 // A reply that carries a picture of a page is given to the agent as an MCP image content block beside
                 // its text: the agent's own model looks at it (`unbrowse_challenge`).
-                Ok(v) => ok(shot(name, v)),
-                Err((s, m)) => ok(text(answer_of(s, &m).1, true)),
+                Ok(v) => ok(shot(p.tool, v)),
+                // A failure keeps what it came to (`outcome`, `outcome_from`, `next`) beside its words.
+                Err(f) => ok(text(answer_of(&f).1, true)),
             }
         }
         other => err(-32601, format!("method not found: {other}")),
@@ -119,36 +276,127 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
 }
 
 #[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    /// `notifications/cancelled` stops the call it names, in the session that sent it, and no other.
+    #[test]
+    fn a_cancel_stops_only_the_call_it_names() {
+        let mut mine = HeaderMap::new();
+        mine.insert("mcp-session-id", "cancel-test-a".parse().unwrap());
+        let mut theirs = HeaderMap::new();
+        theirs.insert("mcp-session-id", "cancel-test-b".parse().unwrap());
+        let (a, b, c) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        {
+            let mut asks = ASKS.lock().unwrap();
+            asks.push((ask_key(&mine, &json!(7)), a.clone()));
+            asks.push((ask_key(&theirs, &json!(7)), b.clone()));
+            asks.push((ask_key(&mine, &json!(8)), c.clone()));
+        }
+        assert!(cancel(&mine, Some(&json!({ "requestId": 7, "reason": "timed out" }))));
+        let set = |f: &Arc<std::sync::atomic::AtomicBool>| f.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(set(&a) && !set(&b) && !set(&c), "only session a's call 7");
+        assert!(!cancel(&mine, Some(&json!({ "requestId": 99 }))), "a call no longer answered is nothing to stop");
+        ASKS.lock().unwrap().retain(|(k, _)| !k.0.starts_with("cancel-test-"));
+    }
+
+    /// A request dropped before it is answered (the agent hung up) stops what it started; one answered stops nothing.
+    #[test]
+    fn a_request_dropped_unanswered_stops_its_work() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drop(StopsUnlessAnswered(Some(dropped.clone())));
+        assert!(dropped.load(std::sync::atomic::Ordering::Relaxed));
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        StopsUnlessAnswered(Some(answered.clone())).answered();
+        assert!(!answered.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!ask_stop().load(std::sync::atomic::Ordering::Relaxed), "outside a call, a flag nobody sets");
+    }
+
+    /// A tool call whose params carry a progress token is answered as an event stream: progress events, each with the
+    /// token, a growing count and what its ask is doing, before the JSON-RPC answer as the last event. Without a token
+    /// the answer is plain JSON. The handler is driven in-process, its tool a learn made slow by a test (`goal::slow`).
+    #[test]
+    fn a_call_with_a_progress_token_hears_progress_before_its_answer() {
+        let home = crate::store::scratch_home("progress-stream");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || crate::store::use_home(&h)).build().unwrap();
+        crate::store::use_home(&home);
+        crate::store::save_settings(&crate::store::Settings { fetch_browser: false, ..crate::store::Settings::default() }).unwrap();
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let (a, _) = crate::agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+        let token = crate::agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &a);
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: crate::chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        headers.insert("mcp-session-id", "progress-test".parse().unwrap());
+        let page = "https://slow.example/items?case=progress";
+        super::super::goal::slow::make(page, Some(std::time::Duration::from_millis(400)));
+        let ask = |id: u64, meta: Value| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": "unbrowse_do", "arguments": { "goal": "list the items", "url": page, "wait_ms": 5000 }, "_meta": meta } });
+        let answered = |n: &Arc<Node>, h: &HeaderMap, msg: Value| {
+            let (n, h) = (n.clone(), h.clone());
+            rt.block_on(async move {
+                let r = mcp(State(n), h, Json(msg)).await;
+                let kind = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+                (kind, String::from_utf8(body.to_vec()).unwrap())
+            })
+        };
+        let (kind, body) = answered(&node, &headers, ask(7, json!({ "progressToken": "tok-1" })));
+        assert!(kind.starts_with("text/event-stream"), "{kind}");
+        let events: Vec<Value> = body.split("\n\n").filter_map(|e| e.lines().find_map(|l| l.strip_prefix("data: ")).and_then(|d| serde_json::from_str(d).ok())).collect();
+        let (last, progress) = events.split_last().expect("events");
+        assert!(progress.len() >= 2, "progress before the answer: {body}");
+        for (n, p) in progress.iter().enumerate() {
+            assert_eq!((p["method"].as_str(), p["params"]["progressToken"].as_str(), p["params"]["progress"].as_u64()), (Some("notifications/progress"), Some("tok-1"), Some(n as u64 + 1)), "{p}");
+        }
+        assert!(progress.iter().any(|p| p["params"]["message"] == "walk"), "it says what the ask is doing: {body}");
+        assert_eq!(last["id"], 7, "the answer last: {last}");
+        let said: Value = serde_json::from_str(last["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(said["outcome"], "answered", "{said}");
+        // Without a token: plain JSON, as always; and so for a client that accepts no event stream.
+        let (kind, body) = answered(&node, &headers, ask(8, json!({})));
+        assert!(kind.starts_with("application/json"), "{kind}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["id"], 8);
+        let mut json_only = headers.clone();
+        json_only.insert("accept", "application/json".parse().unwrap());
+        let (kind, _) = answered(&node, &json_only, ask(9, json!({ "progressToken": 2 })));
+        assert!(kind.starts_with("application/json"), "{kind}");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A reply's `image` is a file's path, and a reply may be what a site said. Only the challenge tool's reply names
-    /// a picture, only one the node wrote under its own `shots` folder, and it is gone once it has been handed over.
+    /// A picture goes into an answer only from the reply of the tool that took it: the same `image`, naming a real
+    /// picture the challenge tool took, in any other tool's reply reads nothing.
     #[test]
-    fn only_a_challenges_own_picture_is_read_and_then_it_is_gone() {
-        let home = crate::store::scratch_home("mcp-shot");
-        let shots = home.join("shots");
-        std::fs::create_dir_all(&shots).unwrap();
-        let shot = shots.join("challenge-s-1.png");
+    fn only_the_challenge_reply_carries_its_picture() {
+        let _home = crate::store::scratch_home("mcp-picture");
+        let dir = crate::store::home().join("shots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("challenge-1-a-1.png");
         std::fs::write(&shot, b"png").unwrap();
-        let secret = home.join("root.key");
-        std::fs::write(&secret, b"key").unwrap();
-        let names = |p: &std::path::Path| json!({ "image": p.to_string_lossy() });
-        // Another tool's reply is a site's answer: whatever path it names is not read.
-        assert_eq!(shot_bytes("unbrowse_do", &names(&shot), &home), None);
-        assert!(shot.exists());
-        // The challenge tool's reply names only what is under the node's shots, however the path is written.
-        assert_eq!(shot_bytes("unbrowse_challenge", &names(&secret), &home), None);
-        assert_eq!(shot_bytes("unbrowse_challenge", &names(&shots.join("..").join("root.key")), &home), None);
-        #[cfg(unix)]
-        {
-            let link = shots.join("challenge-link.png");
-            std::os::unix::fs::symlink(&secret, &link).unwrap();
-            assert_eq!(shot_bytes("unbrowse_challenge", &names(&link), &home), None);
+        let reply = json!({ "image": shot.to_string_lossy(), "mime": "image/png" });
+        for tool in PRIMITIVES.iter().map(|p| p.tool).filter(|t| *t != "unbrowse_challenge") {
+            assert!(picture_of(tool, &reply).is_none(), "{tool} carried a picture");
         }
-        assert!(secret.exists());
-        assert_eq!(shot_bytes("unbrowse_challenge", &names(&shot), &home).as_deref(), Some(&b"png"[..]));
+        assert!(shot.exists(), "another tool's reply removes nothing");
+        assert_eq!(picture_of("unbrowse_challenge", &reply).as_deref(), Some(&b"png"[..]));
         assert!(!shot.exists(), "the picture is still there after it was handed over");
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

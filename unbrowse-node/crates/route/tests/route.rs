@@ -105,7 +105,7 @@ fn header<'a>(built: &'a Built, name: &str) -> Option<&'a str> {
 #[test]
 fn a_body_read_back_is_the_body_written() {
     let route = Route {
-        v: VERSION, tests: Vec::new(), plan: None,
+        v: VERSION, tests: Vec::new(), plan: None, meaning: Default::default(),
         site: "shop.example".into(),
         slots: vec![unbrowse_route::Slot { name: "q".into(), secret: false, example: Some("lamp".into()), choices: vec![] }],
         steps: vec![
@@ -142,7 +142,7 @@ fn a_body_read_back_is_the_body_written() {
                 )
             },
         ],
-        answer: Answer { step: "search".into(), page: false },
+        answer: Answer { step: "search".into(), page: false, decode: None },
     };
     assert_eq!(route.refused(), None);
     let written = serde_json::to_string(&route).unwrap();
@@ -174,7 +174,7 @@ fn a_body_with_an_expression_this_node_does_not_know_does_not_read() {
 #[test]
 fn a_read_of_a_step_that_does_not_come_before_is_refused() {
     let read = |from: &str| hole(Place::Query("t".into()), Expr::Read { step: from.into(), at: At::Json { pointer: "/t".into() } });
-    let route = |first: Step, second: Step| Route { v: VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![], steps: vec![first, second], answer: Answer { step: "search".into(), page: false } };
+    let route = |first: Step, second: Step| Route { v: VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: vec![], steps: vec![first, second], answer: Answer { step: "search".into(), page: false, decode: None } };
     let token = Step { id: "token".into(), ..step("GET", "https://shop.example/t", vec![]) };
     assert_eq!(route(token.clone(), step("GET", "https://shop.example/s", vec![read("token")])).refused(), None);
     assert!(route(step("GET", "https://shop.example/s", vec![read("token")]), token).refused().is_some_and(|why| why.contains("does not come before")));
@@ -464,7 +464,7 @@ fn a_program_runs_only_where_the_world_runs_one() {
     let s = step("GET", "https://shop.example/search", vec![Hole { at: Place::Header("x-sig".into()), ways: vec![Way { rung: 2, expr: Expr::Program { source: "function sign(ctx) {}".into(), evidence: None } }], over: false, open: false }]);
     let no_runner = stuck(&s, &mut Hand::default());
     assert_eq!((no_runner.at, no_runner.why), (Some(Place::Header("x-sig".into())), Why::Needs(2)));
-    let route = Route { v: VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![], steps: vec![s], answer: Answer { step: "search".into(), page: false } };
+    let route = Route { v: VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: vec![], steps: vec![s], answer: Answer { step: "search".into(), page: false, decode: None } };
     assert!(route.holds_code(), "a body that holds a program is never shared");
 }
 
@@ -509,7 +509,7 @@ fn a_pick_reads_back_and_an_unknown_condition_does_not_read() {
 fn searched(secret: bool) -> Route {
     let s = step("GET", "https://shop.example/search", vec![Hole { at: Place::Query("q".into()), ways: vec![Way { rung: 0, expr: Expr::Slot { name: "q".into(), or: None, optional: false } }], over: false, open: false }]);
     let slot = unbrowse_route::Slot { name: "q".into(), secret, example: None, choices: Vec::new() };
-    Route { v: VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![slot], steps: vec![s], answer: Answer { step: "search".into(), page: false } }
+    Route { v: VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: vec![slot], steps: vec![s], answer: Answer { step: "search".into(), page: false, decode: None } }
 }
 
 fn plan(page: &str) -> unbrowse_route::Plan {

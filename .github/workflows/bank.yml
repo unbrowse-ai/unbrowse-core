@@ -7,48 +7,41 @@
 #
 # The agent reads pages anyone can write, so its job holds what QA's does: a read-only token kept off the disk, no shell,
 # no web of its own, and a report scrubbed before it leaves.
-#
-# A pull request runs it when someone gives it the `bank` label, never on each push: the agent's part spends the Claude
-# subscription's weekly allowance, and a day of pushes once spent all of it. The result is then also a comment there,
-# one that each later run rewrites; for a later commit, take the label off and put it back. A second job posts it: the
-# job the agent ran in never holds a token that can write.
 name: Bank
 
 on:
   schedule:
     - cron: '17 19 * * *'
   workflow_dispatch:
-  pull_request:
-    types: [labeled]
 
-# Another label put on the pull request starts a run of this workflow that does nothing: in a group of its own, so it
-# never cancels the bank that is running.
 concurrency:
-  group: bank-${{ github.ref }}-${{ github.event.label.name || 'run' }}
+  group: bank-${{ github.ref }}
   cancel-in-progress: true
 
 permissions: {}
 
 jobs:
   bank:
+    if: github.ref == 'refs/heads/staging'
     name: Lundy bank
-    if: github.event_name != 'pull_request' || github.event.label.name == 'bank'
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 150
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # The page sandbox and scratch-node.sh need Node 25 or later (26 is the LTS): older Nodes let a page's scripts reach the network
       # under --permission.
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
       # Restored, never saved: the tree this job ends with has been in reach of the agent's Write.
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: vendor
         with:
           path: unbrowse-node/vendor
@@ -56,17 +49,36 @@ jobs:
       - if: steps.vendor.outputs.cache-hit != 'true'
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The build's folders are restored here and saved straight after the build, before anything that reads the web
+      # or an agent with Write runs: a cache this job saves holds only what the build made. A key is saved once, for a
+      # lockfile, by the first run that misses it, and no other workflow restores it.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: build-cache
         with:
-          key: bank
-          workspaces: |
-            unbrowse-node -> target
-            unbrowse-browser/cli -> target
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            unbrowse-node/target
+            unbrowse-browser/cli/target
+          key: bank-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}
+          restore-keys: bank-${{ runner.os }}-rust-1.99.1-
       - name: Build the node and its browser
         run: |
           cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
-          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
 
+      - name: Save the build's folders before anything else runs
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            unbrowse-node/target
+            unbrowse-browser/cli/target
+          key: bank-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}
       - name: Start a scratch node
         run: |
           dir="$RUNNER_TEMP/b"
@@ -78,8 +90,9 @@ jobs:
             unbrowse-node/target/debug/unbrowse-node vault add the-internet.herokuapp.com tomsmith --stored; then
             echo "Demo login in the vault"
           fi
-          jq -n --arg auth "Bearer $token" \
-            '{mcpServers: {unbrowse: {type: "http", url: "http://127.0.0.1:17810/mcp", headers: {Authorization: $auth}}}}' \
+          # The node's MCP server as a shipped setup gives it: `unb mcp`, which signs each message.
+          jq -n --arg unb "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" --arg token "$token" \
+            '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: "http://127.0.0.1:17810", UNBROWSE_AGENT_TOKEN: $token}}}}' \
             > "$RUNNER_TEMP/mcp.json"
 
       # Five sites a batch, as the bank's limits say. A batch that stops short leaves its sites untested, which the
@@ -111,10 +124,14 @@ jobs:
           python3 test-banks/popular-sites/run_bank.py census --node-home "$SCRATCH/home/node" --out "$RUNNER_TEMP/reads.json" \
             --commit "$GITHUB_SHA" --census "$RUNNER_TEMP/census.json" | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # The Claude CLI the credential is asked with: the locked one, its lifecycle scripts off, in a step with no secret.
+      - name: Install the pinned Claude CLI
+        run: npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
       # A token that is set can still refuse (a weekly limit): the Writes use the first one that answers.
       - name: Pick the Claude credential that answers
         id: credential
         env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
           TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -123,7 +140,7 @@ jobs:
       - name: Writes
         id: writes
         continue-on-error: true
-        uses: anthropics/claude-code-action@d70510b174a1244958df0b03166a54912811f3e6 # v1
+        uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed # v1.0.271
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           claude_code_oauth_token: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -147,7 +164,7 @@ jobs:
           ' writes-report.md
           cat writes-report.md >> "$GITHUB_STEP_SUMMARY"
       - if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bank
           path: |
@@ -157,88 +174,14 @@ jobs:
             ${{ runner.temp }}/b/guard.log
           if-no-files-found: ignore
 
-      # What the pull request is told: both halves and where to read more. Scrubbed as the report was, and cut to what
-      # a comment holds.
-      - name: Write the comment
-        id: comment
-        if: always() && github.event_name == 'pull_request'
-        env:
-          READS: ${{ steps.reads.outcome }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/comment"
-          out="$RUNNER_TEMP/comment/bank-comment.md"
-          if [ "$READS" = success ]; then reads="pass"; else reads="**fail**"; fi
-          if jq -e '.pass == true' writes-verdict.json > /dev/null 2>&1; then writes="pass"; else writes="**fail, or no verdict**"; fi
-          {
-            echo "<!-- lundy-bank -->"
-            echo "## Lundy bank"
-            echo
-            echo "Reads: $reads. Writes: $writes. [The run]($RUN_URL), on \`$(printf %.8s "$SHA")\`."
-            echo
-            echo "### Reads"
-            echo
-            cat "$RUNNER_TEMP/reads.md" 2> /dev/null || echo "No comparison: see the run's log."
-            echo
-            echo "### Writes"
-            echo
-            sed 's/^# /#### /' writes-report.md
-          } > "$out"
-          perl -pi -e '
-            s/\bunb_[A-Za-z0-9_.-]+/[redacted]/g;
-            s/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/[redacted]/g;
-            s/\bsk-ant-[A-Za-z0-9_-]+/[redacted]/g;
-          ' "$out"
-          if [ "$(wc -c < "$out")" -gt 60000 ]; then
-            head -c 60000 "$out" > "$out.cut"
-            printf '\n\n_Cut short: the rest is in [the run](%s)._\n' "$RUN_URL" >> "$out.cut"
-            mv "$out.cut" "$out"
-          fi
-      - if: always() && steps.comment.outcome == 'success'
-        uses: actions/upload-artifact@v7
-        with:
-          name: bank-comment
-          path: ${{ runner.temp }}/comment/bank-comment.md
-
       - name: Verdict
         if: always()
         env:
           READS: ${{ steps.reads.outcome }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           [ "$READS" = success ] || { echo "::error::A check that passed now answers wrong: see the summary"; failed=1; }
-          jq -e '.pass == true' writes-verdict.json > /dev/null || { echo "::error::A write failed, or wrote no verdict: see the summary"; failed=1; }
-          exit "${failed:-0}"
-
-  # The comment on the pull request, rewritten by each run: found by its marker, since QA's comment is the same
-  # author's and "the last one" may be either.
-  report:
-    name: Lundy bank report
-    needs: bank
-    if: always() && github.event_name == 'pull_request' && github.event.label.name == 'bank'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions:
-      pull-requests: write
-    steps:
-      - uses: actions/download-artifact@v8
-        continue-on-error: true
-        with:
-          name: bank-comment
-          path: ${{ runner.temp }}/comment
-      - name: Report
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          body="$RUNNER_TEMP/comment/bank-comment.md"
-          mkdir -p "$RUNNER_TEMP/comment"
-          [ -f "$body" ] || printf '<!-- lundy-bank -->\n## Lundy bank\n\nThe bank stopped before it had a result: see [the run](%s).\n' "$RUN_URL" > "$body"
-          id=$(gh api "repos/$GH_REPO/issues/$PR/comments" --paginate \
-            --jq '.[] | select(.body | startswith("<!-- lundy-bank -->")) | .id' | tail -1)
-          if [ -n "$id" ]; then
-            gh api -X PATCH "repos/$GH_REPO/issues/comments/$id" -F body=@"$body" > /dev/null
-          else
-            gh api -X POST "repos/$GH_REPO/issues/$PR/comments" -F body=@"$body" > /dev/null
+          if [ "$EVENT_NAME" != pull_request ]; then
+            jq -e '.pass == true' writes-verdict.json > /dev/null || { echo "::error::A write failed, or wrote no verdict: see the summary"; failed=1; }
           fi
+          exit "${failed:-0}"
