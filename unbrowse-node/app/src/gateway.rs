@@ -61,7 +61,7 @@ pub fn hold(keys: &(dyn unbrowse_core::KeyStore + Sync), network: &str) -> Resul
 /// The gateway's address for `network` with the pass the node holds, unless the gateway is off, the node holds no pass
 /// for that network, or the gateway has refused it.
 pub fn url_for(network: &str) -> Option<String> {
-    if REFUSED.reading().is_some() {
+    if refused().is_some() {
         return None;
     }
     url_held(network)
@@ -79,6 +79,11 @@ pub fn url_held(network: &str) -> Option<String> {
 /// the node runs, on this machine or another, has it reading through the gateway within this, with no restart: until
 /// 2026-11-18 a refusal held until the node restarted, so a node linked after it started was never gassed.
 pub const RETAKE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Why the gateway refused this node, if it has.
+pub fn refused() -> Option<String> {
+    REFUSED.reading().clone()
+}
 
 /// Forgets the gateway's refusal: it took the node since.
 pub fn unrefuse() {
@@ -169,6 +174,24 @@ pub fn refused_note(why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The address the node reads through names the network and carries the pass held for it, and there is none for a
+    /// network the node holds no pass for. (A test elsewhere has the gateway refuse the node for a moment, and a refused
+    /// node has no address: either answer holds then.)
+    #[test]
+    fn the_gateway_address_carries_the_pass_held_for_its_network() {
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        hold(&keys, "pass-test-net").unwrap();
+        let held = url_held("pass-test-net");
+        let prefix = base().map(|b| format!("{b}/pass-test-net/0x"));
+        assert_eq!(held.is_some(), prefix.is_some(), "an address exactly when the gateway is on: {held:?}");
+        assert!(held.iter().zip(prefix.iter()).all(|(u, p)| u.starts_with(p.as_str())), "{held:?}");
+        let used = url_for("pass-test-net");
+        assert!(used == held || refused().is_some(), "{used:?}");
+        assert_eq!(url_held("another-net"), None);
+        assert_eq!(url_for("another-net"), None);
+    }
 
     /// A pass the node signs is the one the gateway reads: the same message, and a signature that recovers to the
     /// node's address (the gateway's own test reads a pass `cast wallet sign` made the same way).
