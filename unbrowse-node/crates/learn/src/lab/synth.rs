@@ -583,6 +583,12 @@ impl<'a> Lab<'a> {
                 if form.chars().count() < 2 {
                     continue;
                 }
+                // The caller's value goes where it stands as a word of its own, on every sighting: one that turns up
+                // only inside a longer word (a key name such as `search_params`) does not make the literal the
+                // caller's, however it was written.
+                if !values.iter().enumerate().all(|(k, v)| theirs.get(k).is_some_and(|t| route::expr::stands_as_a_word(v, &written(t, hows)))) {
+                    continue;
+                }
                 // A writing is read from every sighting, not the first alone: two writings of the first value can be
                 // the same text (a word with no space, plain or with a plus for each space), and only a later
                 // sighting's value tells them apart. A writing some sighting does not hold is not how it was written.
@@ -1386,6 +1392,29 @@ pub(crate) mod tests {
             the_way(at(&holes, &query("s"))),
             &Expr::Wrapped { of: Box::new(Expr::Join { parts: vec![Expr::text(r#"{"query":""#), slot(), Expr::text(r#"","rows":24}"#)], with: String::new() }), how: route::Wrap::Base64 }
         );
+    }
+
+    /// A caller's value that turns up in a longer literal only inside a longer word (here the page's address word
+    /// `search`, inside the key `search_params` of a cursor the page carried) does not make that literal the caller's:
+    /// the literal is not split around it, and the place is not the caller's. Where the value stands as a word of its
+    /// own in the same literal, it is still written into its place.
+    #[test]
+    fn a_callers_value_inside_a_longer_word_does_not_make_the_literal_the_callers() {
+        let cursor = Wrap::Base64.close(r#"{"search_params":{"page":2},"offset":48,"session_id":"0f3c9a7e-11aa-4b2c-9d41-5e6f7a8b9c0d"}"#);
+        let first = trace(vec![call("POST", "https://shop.example/api/search", &[], Some(&format!(r#"{{"query":"desk lamp","session":"{cursor}"}}"#)), "{}")]);
+        let walks = [walk(&first, &[("part0", "search"), ("q", "desk lamp")])];
+        let holes = Lab::new(&walks).holes(0);
+        let session = at(&holes, &Loc::Json("/session".into()));
+        assert_ne!(session.kind, Kind::Callers, "a key name holding the word is not the caller's place: {:?}", session.ways);
+        let names_a_slot = |e: &Expr| serde_json::to_string(e).unwrap().contains("\"slot\"");
+        assert!(!session.ways.iter().any(|w| names_a_slot(&w.expr)), "{:?}", session.ways);
+        assert_eq!(the_way(at(&holes, &Loc::Json("/query".into()))), &Expr::Slot { name: "q".into(), or: Some("desk lamp".into()), optional: false });
+        // The same word standing as a word of its own in a literal is still the caller's, spliced into its place.
+        let named = Wrap::Base64.close(r#"{"mode":"search","offset":48}"#);
+        let second = trace(vec![call("POST", "https://shop.example/api/search", &[], Some(&format!(r#"{{"query":"desk lamp","session":"{named}"}}"#)), "{}")]);
+        let walks = [walk(&second, &[("part0", "search"), ("q", "desk lamp")])];
+        let holes = Lab::new(&walks).holes(0);
+        assert!(at(&holes, &Loc::Json("/session".into())).ways.iter().any(|w| names_a_slot(&w.expr)), "a word of its own is still spliced in");
     }
 
     /// A tie is real when it holds on every walk: each walk's own reply, at the same place, holds what that walk
