@@ -240,6 +240,26 @@ weird deterministic code".
   that read the result, and then the same build on a site that did not expose the gap. Driving by hand finds a gap
   and judges a result; it never closes one.
 
+## Run it end to end before any pull request
+
+Lewis, 18 November 2026: "stop using ci as a usage test. we need to actually run the application end to end before you
+make any pr." That day a change to the browse reply path (#645) went up, and was merged, on a clean clippy alone, with
+CI named as the first run of its tests.
+
+- **No pull request before the change has run in the real application, on your machine.** Build the node from the
+  branch, start it on a scratch home (`UB_DIR`, its own port), and drive it as an agent does, through its own tools
+  against a real site (the section above says how). Exercise the path the change touches. "It compiles", a clean
+  clippy and passing unit tests are necessary and say nothing about use.
+- **CI is a gate, never the first run.** It checks what you have already seen work. Don't push to find out.
+- **Baseline, then treatment.** State the claim so it can fail: what, measured how, by how much ("a `fill` replies in
+  under 500 ms; it took 3 s"). Run the same steps on the build before the change and on the build with it, and compare
+  the raw output: timings, replies, the node's log.
+- **The pull request carries the evidence:** the commands run, the before and after, and one verdict: verified, not
+  verified or inconclusive. A negative result is said plainly, not softened.
+- **If it can't be run** (no disk, no browser, a missing secret), say what blocks it and stop there. Free the blocker
+  or ask. A draft pull request is not a way round this.
+- A docs-only change needs no run; its pull request says it is docs-only.
+
 ## Tests, requirements and the merge scorecard
 
 Lewis, 17 November 2026: "full test and task coverage on staging; don't cut to public without it hitting 98%" (UNB-208),
