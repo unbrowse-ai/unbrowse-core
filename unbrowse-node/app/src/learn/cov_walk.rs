@@ -432,8 +432,8 @@ fn a_chain_the_site_answers_only_without_its_page_is_kept_without_it() {
     let _old = crate::learn::own_asks::as_the_old_node();
     let (route, trace) = a_walled_search("https://stay.example", "sensor");
     // The site walls the page, and wants the sensor's post beside the call.
-    let mut site = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| g.steps.iter().any(|s| s.url.ends_with("/sensor")) && !g.steps.iter().any(|s| s.reads_page);
-    let out = mint_trial(route.clone(), &trace, &mut site);
+    let mut answers = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| g.steps.iter().any(|s| s.url.ends_with("/sensor")) && !g.steps.iter().any(|s| s.reads_page);
+    let out = mint_trial(route.clone(), &trace, &mut answers);
     assert_eq!((out.graph.steps.len(), out.steps, out.plain_trial, out.browser_assisted), (2, 2, Some(true), false), "the page is left out, the sensor stays");
     assert!(out.graph.provisional, "what it took from the page is the walk's, seen once");
     let target = out.graph.steps.last().unwrap();
