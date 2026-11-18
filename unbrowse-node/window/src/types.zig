@@ -116,6 +116,9 @@ pub const Agent = struct {
 };
 pub const AgentSpend = wire.AgentSpend;
 pub const NewAgent = wire.NewAgent;
+/// This node's own remote MCP address at a gateway, and a remote key made for it (`remote.rs`).
+pub const Remote = wire.Remote;
+pub const NewRemoteKey = wire.NewRemoteKey;
 
 /// `code`: the Keychain keeps the login's one-time code key (two-step sign-in).
 pub const Login = struct { site: []const u8 = "", account: []const u8 = "", kind: []const u8 = "derived", counter: f64 = 0, created: f64 = 0, code: bool = false };
@@ -365,6 +368,7 @@ pub const Res = enum {
     share_status,
     funding,
     link_status,
+    remote_status,
     earnings,
     owner_nodes,
     listings_to_sign,
@@ -397,6 +401,7 @@ pub const Res = enum {
             .share_status => ShareStatus,
             .funding => Funding,
             .link_status => OwnerLink,
+            .remote_status => Remote,
             .earnings => Earnings,
             .owner_nodes => OwnerNodes,
             .listings_to_sign => []const ListingToSign,

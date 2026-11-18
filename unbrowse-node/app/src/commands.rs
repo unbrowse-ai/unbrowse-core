@@ -181,6 +181,11 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             "Something on this computer is asking Unbrowse to let a program holding the owner token approve card payments without this dialog: one that asks you on another device, such as the daemon hub's Telegram bot. Each payment is still asked and logged, one at a time, but any program running as you on this computer could then approve one an agent waits on. `unbrowse-node vault card approver dialog` turns it off. {only}"
         )),
         // Letting a device away from the machine answer sign-in and code asks is asked once; turning it off asks nothing.
+        // A remote key lets an agent anywhere use this node through the gateway, browser and logins included.
+        "remote_key_create" => Some(format!(
+            "Something on this computer is asking Unbrowse to make a remote key: whoever holds it can use this node from anywhere through its gateway, browser and logins included, spending up to {} USDC a day for {} days. {only}",
+            crate::remote::KEY_CAP_USDC, crate::remote::KEY_DAYS
+        )),
         "remote_answers" if a.get("on").and_then(Value::as_bool) == Some(true) => Some(format!(
             "Something on this computer is asking Unbrowse to let a program holding the owner token answer agents' sign-in and code asks from another device, such as the daemon hub's Telegram bot: a code you send there is typed into the page, never shown to the agent. Any program running as you on this computer could then answer an ask that waits. `remote_answers` off turns it back. {only}"
         )),
@@ -316,6 +321,42 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "linkWallet",
         sdk_py: "link_wallet",
         run: |node, a| Box::pin(async move { out(link::link_wallet(node, &arg::<String>(a, "owner")?, &arg::<String>(a, "nonce")?, &arg::<String>(a, "signature")?)?) }),
+    },
+    OwnerCommand {
+        name: "remote_status",
+        description: "This node's own remote MCP address at a gateway: on or off, the URL, and the live remote keys for it.",
+        input: none,
+        returns: || r("Remote"),
+        sdk_ts: "remoteStatus",
+        sdk_py: "remote_status",
+        run: |_, _| Box::pin(async move { out(crate::remote::status()) }),
+    },
+    OwnerCommand {
+        name: "remote_set",
+        description: "Turns this node's own remote MCP address on or off, at the gateway named or the one it had (https://unbrowse.ai by default). The running node attaches or leaves within a few seconds.",
+        input: || args(json!({ "on": yes(), "gateway": s() }), &["on"]),
+        returns: || r("Remote"),
+        sdk_ts: "setRemote",
+        sdk_py: "remote_set",
+        run: |_, a| Box::pin(async move { out(crate::remote::set(arg::<bool>(a, "on")?, a.get("gateway").and_then(Value::as_str))?) }),
+    },
+    OwnerCommand {
+        name: "remote_key_create",
+        description: "Makes a remote key for the gateway, which opens this node only through it, and answers its token once with how an MCP client uses it.",
+        input: || args(json!({ "name": s() }), &[]),
+        returns: || r("NewRemoteKey"),
+        sdk_ts: "createRemoteKey",
+        sdk_py: "remote_key_create",
+        run: |node, a| Box::pin(async move { out(crate::remote::new_key(node.keys.as_ref(), a.get("name").and_then(Value::as_str).unwrap_or_default())?) }),
+    },
+    OwnerCommand {
+        name: "remote_revoke",
+        description: "Revokes every remote key for the gateway.",
+        input: none,
+        returns: || r("Remote"),
+        sdk_ts: "revokeRemoteKeys",
+        sdk_py: "remote_revoke",
+        run: |_, _| Box::pin(async move { out(crate::remote::revoke_all()?) }),
     },
     OwnerCommand {
         name: "unlink",

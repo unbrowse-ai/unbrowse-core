@@ -38,6 +38,8 @@ pub const Agent = struct {
     auto: bool = false,
     cap_set: bool = false,
     payers: []const []const std.json.Value = &.{},
+    /// The gateway a remote key opens the node through (its host); none for a key of the node's own door.
+    gateway: ?[]const u8 = null,
 };
 
 pub const AgentSpend = struct {
@@ -650,6 +652,13 @@ pub const NewAgent = struct {
     token: []const u8 = "",
 };
 
+pub const NewRemoteKey = struct {
+    agent: Agent = .{},
+    token: []const u8 = "",
+    url: []const u8 = "",
+    claude: []const u8 = "",
+};
+
 pub const Next = struct {
     pub const Tool = enum { unbrowse_do, unbrowse_call, unbrowse_browse, unbrowse_challenge, unbrowse_search };
     tool: []const u8 = "",
@@ -761,6 +770,15 @@ pub const Pricing = struct {
     epoch: f64 = 0,
     block: f64 = 0,
     lines: f64 = 0,
+};
+
+pub const Remote = struct {
+    on: bool = false,
+    public: bool = false,
+    gateway: []const u8 = "",
+    url: ?[]const u8 = null,
+    peer: ?[]const u8 = null,
+    keys: []const Agent = &.{},
 };
 
 pub const ReportContents = struct {
@@ -1131,6 +1149,7 @@ pub const Command = enum {
     forget_session,
     funding,
     hands,
+    hands_answer,
     hands_give_back,
     hands_input,
     hands_stop,
@@ -1156,6 +1175,11 @@ pub const Command = enum {
     passkey_use,
     passkeys,
     payment_approver,
+    remote_answers,
+    remote_key_create,
+    remote_revoke,
+    remote_set,
+    remote_status,
     report_discard,
     report_send,
     reports_waiting,
@@ -1254,6 +1278,7 @@ pub fn Returns(comptime c: Command) type {
         .forget_session => ?std.json.Value,
         .funding => Funding,
         .hands => Hands,
+        .hands_answer => std.json.Value,
         .hands_give_back => std.json.Value,
         .hands_input => HandsPage,
         .hands_stop => std.json.Value,
@@ -1279,6 +1304,11 @@ pub fn Returns(comptime c: Command) type {
         .passkey_use => std.json.Value,
         .passkeys => Passkeys,
         .payment_approver => PaymentApprover,
+        .remote_answers => std.json.Value,
+        .remote_key_create => NewRemoteKey,
+        .remote_revoke => Remote,
+        .remote_set => Remote,
+        .remote_status => Remote,
         .report_discard => ?std.json.Value,
         .report_send => ReportResult,
         .reports_waiting => []const std.json.Value,
@@ -1378,6 +1408,7 @@ pub fn Input(comptime c: Command) type {
         .forget_session => struct { host: ?[]const u8 = null },
         .funding => struct {},
         .hands => struct {},
+        .hands_answer => struct { site: ?[]const u8 = null, ask: ?[]const u8 = null, text: ?[]const u8 = null, submit: ?bool = null, via: ?[]const u8 = null },
         .hands_give_back => struct { site: ?[]const u8 = null, done: ?bool = null, ask: ?[]const u8 = null, via: ?[]const u8 = null },
         .hands_input => struct {},
         .hands_stop => struct {},
@@ -1403,6 +1434,11 @@ pub fn Input(comptime c: Command) type {
         .passkey_use => struct { site: ?[]const u8 = null, cdp: ?[]const u8 = null, minutes: ?f64 = null },
         .passkeys => struct {},
         .payment_approver => struct { approver: ?std.json.Value = null },
+        .remote_answers => struct { on: ?bool = null, via: ?[]const u8 = null },
+        .remote_key_create => struct { name: ?[]const u8 = null },
+        .remote_revoke => struct {},
+        .remote_set => struct { on: ?bool = null, gateway: ?[]const u8 = null },
+        .remote_status => struct {},
         .report_discard => struct { fingerprint: ?[]const u8 = null },
         .report_send => struct { fingerprint: ?[]const u8 = null },
         .reports_waiting => struct {},
