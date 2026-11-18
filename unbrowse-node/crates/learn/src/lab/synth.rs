@@ -1440,6 +1440,22 @@ pub(crate) mod tests {
         assert_eq!(at(&holes, &Loc::Header("x-nonce".into())).kind, Kind::Fixed, "an earlier answer handed it over");
     }
 
+    /// One walk cannot say where a header came from, so it is open; a request's content type is not, since it says how
+    /// the body is written (ieeexplore.ieee.org: open, jQuery's own `"Content-Type"` read as its producer, and every
+    /// call went to the browser). A multipart boundary is made for each call, and is not fixed.
+    #[test]
+    fn a_content_type_seen_once_is_fixed_and_a_multipart_boundary_is_not() {
+        let json = trace(vec![call("POST", "https://shop.example/rest/search", &[("content-type", "application/json"), ("x-app-width", "1280")], Some(r#"{"q":"lamp"}"#), "{}")]);
+        let walks = [walk(&json, &[("q", "lamp")])];
+        let holes = Lab::new(&walks).holes(0);
+        let kind = at(&holes, &Loc::Header("content-type".into()));
+        assert_eq!((kind.kind, the_way(kind)), (Kind::Fixed, &Expr::text("application/json")));
+        assert_ne!(at(&holes, &Loc::Header("x-app-width".into())).kind, Kind::Fixed, "no other header one walk shows is fixed by it");
+        let form = trace(vec![call("POST", "https://shop.example/rest/upload", &[("content-type", "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxk")], Some("------WebKitFormBoundary7MA4YWxk--"), "{}")]);
+        let walks = [walk(&form, &[])];
+        assert_ne!(at(&Lab::new(&walks).holes(0), &Loc::Header("content-type".into())).kind, Kind::Fixed, "a boundary is no fixed text");
+    }
+
     #[test]
     fn a_reading_of_the_clock_is_read_anew() {
         // The replies are dated Wed, 11 Nov 2026 12:00:00 GMT: 1794398400 seconds.
