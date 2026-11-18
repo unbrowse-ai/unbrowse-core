@@ -659,7 +659,7 @@ fn searched(method: &str, address: &str, key: &str, trace: &Trace, history: &[(T
         .filter_map(|e| sighting_of(e).map(|s| (keys_of(&e.url).intersection(&keys).count(), s)))
         .filter(|(_, s)| s.0 != value && shape(&s.0) == shape(value))
         .collect();
-    kin.sort_by(|a, b| b.0.cmp(&a.0));
+    kin.sort_by_key(|k| std::cmp::Reverse(k.0));
     let rebuilds = |recipe: &Recipe, s: &Seen| match compute_with(recipe, &s.1, s.2.as_deref(), &s.3, 0, |_| String::new()) {
         Some(made) => made == s.0,
         None => true,
