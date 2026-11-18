@@ -954,10 +954,32 @@ impl Expr {
                     None => Is(value),
                 }
             }
-            Expr::Hash { algo, of } => match of.eval(cx)? {
-                Is(v) => Is(algo.hash(&v)),
-                other => other,
-            },
+            Expr::Hash { algo, of } => {
+                // A digest over a cookie the request doesn't carry yet is over nothing in its place, as a page's own code
+                // signs before its session holds the token: a gateway that issues its own token answers that call with
+                // it, and the node signs again with what it handed over. Only inside a digest: a cookie read for its
+                // own value is still missing.
+                let absent: Vec<String> = match cx.sent {
+                    Some(built) => of
+                        .all()
+                        .into_iter()
+                        .filter_map(|e| match e {
+                            Expr::Sent { part: Sent::Cookie(name) } if built.part(&Sent::Cookie(name.clone())).is_none() => Some(name.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let blank = cx.sent.filter(|_| !absent.is_empty()).map(|built| built.with_blank_cookies(&absent));
+                let made = match &blank {
+                    Some(built) => of.eval(&mut Cx { world: &mut *cx.world, host: cx.host, sent: Some(built) })?,
+                    None => of.eval(cx)?,
+                };
+                match made {
+                    Is(v) => Is(algo.hash(&v)),
+                    other => other,
+                }
+            }
             Expr::Hmac { algo, key, of } => match (key.eval(cx)?, of.eval(cx)?) {
                 (Is(k), Is(v)) => Is(algo.keyed(&k, &v)),
                 (Is(_), other) | (other, _) => other,
