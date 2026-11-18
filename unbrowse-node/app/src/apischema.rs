@@ -219,7 +219,7 @@ pub fn types() -> Map<String, Value> {
                 "next": s()
             })),
         ),
-        ("Login", obj(json!({ "ref": s(), "site": s(), "code": s() }), &["ref", "site"])),
+        ("Login", obj(json!({ "ref": s(), "site": s(), "code": s(), "from": s() }), &["ref", "site"])),
         (
             "Card",
             // `cvv` only for a card kept with its security code, which the vault keeps only when the owner chose to (#185).
