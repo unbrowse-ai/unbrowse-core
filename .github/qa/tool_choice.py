@@ -115,13 +115,18 @@ def main(argv=None):
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--tasks", type=Path, default=Path(__file__).with_name("tool-choice.json"))
     parser.add_argument("--claude", default="claude", help="the command that runs Claude Code")
+    parser.add_argument("--score-only", action="store_true", help="score session records made by a separate, credentialed CLI step")
     args = parser.parse_args(argv)
     plan = json.loads(args.tasks.read_text())
     args.out.mkdir(parents=True, exist_ok=True)
     results = []
     for task in plan["tasks"]:
         record = args.out / f"{task['id']}.jsonl"
-        session(args.claude.split(), task["prompt"], args.mcp_config.resolve(), record)
+        if not args.score_only:
+            session(args.claude.split(), task["prompt"], args.mcp_config.resolve(), record)
+        if not record.exists():
+            print(f"{task['id']}: no session record was produced", file=sys.stderr)
+            return 1
         lines = record.read_text(errors="replace").splitlines()
         if not reached_the_node(lines):
             print(f"{task['id']}: the session never had the node's tools, so this says nothing of what the agent would choose", file=sys.stderr)

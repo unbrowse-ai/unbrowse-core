@@ -45,13 +45,20 @@ pub(super) async fn reserve_roots(State(node): State<Arc<Node>>, Query(q): Query
 #[derive(Deserialize)]
 pub(super) struct ProofQuery {
     challenge: String,
+    /// The key the asker holds and wants this node to prove itself to: an agent's `token_key` (32 bytes, hex), or the
+    /// owner's address another node read from this node's ad.
+    #[serde(default)]
+    key: Option<String>,
 }
 
-/// `GET /v1/node/proof?challenge=<32 bytes, hex>`: this node, proving it is the node a client means before the client
-/// sends it anything: the owner's key signs the challenge with the port (`network::proven`, for other nodes), and
-/// each live agent's token answers it (`unbrowse_core::node_proof`, for the node's own agents). Neither tells the
-/// asker anything it can use.
-pub(super) async fn node_proof(State(node): State<Arc<Node>>, Query(q): Query<ProofQuery>) -> Reply {
+/// `GET /v1/node/proof?challenge=<32 bytes, hex>&key=<the key the asker holds>`: this node, proving it is the node a
+/// client means before the client sends it anything, to the key the client names and no other. An agent names its
+/// token's `token_key` and gets back `agents: [node_proof(token, port, challenge)]`, which only the node that made the
+/// token can answer; another node names the owner's address it read from this node's ad and gets back `address` and
+/// the owner key's `signature` over the challenge and port (`network::proven`). A key this node doesn't hold, or none,
+/// gets `agents: []` and nothing else: the answer names no owner and counts no keys for whoever asks.
+pub(super) async fn node_proof(State(door): State<super::window::Door>, Query(q): Query<ProofQuery>) -> Reply {
+    let node = door.node.clone();
     use alloy::signers::SignerSync;
     let challenge: alloy::primitives::FixedBytes<32> = match q.challenge.parse() {
         Ok(c) => c,
@@ -64,13 +71,64 @@ pub(super) async fn node_proof(State(node): State<Arc<Node>>, Query(q): Query<Pr
     let (Ok(owner), Ok(root)) = (chain::owner_signer(node.keys.as_ref()), unbrowse_core::RootKey::load(node.keys.as_ref())) else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, crate::WAITING_FOR_KEY);
     };
-    let Ok(sig) = owner.sign_hash_sync(&network::endpoint_digest(port, &challenge)) else {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, "couldn't sign");
-    };
-    let agents: Vec<String> = agents::list()
-        .into_iter()
-        .filter(|a| !a.revoked && a.expires > store::now())
-        .map(|a| hex::encode(unbrowse_core::node_proof(&agents::token_of(&root, &a), port, challenge.as_slice())))
-        .collect();
-    (StatusCode::OK, Json(json!({ "address": format!("{:#x}", owner.address()), "signature": format!("0x{}", hex::encode(sig.as_bytes())), "agents": agents })))
+    let named = q.key.as_deref().map(|k| k.trim().trim_start_matches("0x").to_ascii_lowercase()).unwrap_or_default();
+    let mut answer = proof_for(&named, port, &challenge, owner.address(), &door.owner, agents::list().into_iter().filter(|a| !a.revoked && a.expires > store::now() && a.gateway.is_none()).map(|a| agents::token_of(&root, &a)));
+    if answer.get("address").is_some() {
+        let Ok(sig) = owner.sign_hash_sync(&network::endpoint_digest(port, &challenge)) else {
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, "couldn't sign");
+        };
+        answer["signature"] = json!(format!("0x{}", hex::encode(sig.as_bytes())));
+    }
+    (StatusCode::OK, Json(answer))
+}
+
+/// The proof for the key `named` (bare lowercase hex), among the owner's `address`, the owner's token and the live
+/// agents' `tokens`: the owner's address when that is the key named (the signature is added by the caller), the owner
+/// token's proof (`owner`) when its key is, the one agent's proof when its token's key is, and nothing else either way.
+fn proof_for(named: &str, port: u16, challenge: &alloy::primitives::FixedBytes<32>, address: alloy::primitives::Address, owner_token: &str, tokens: impl Iterator<Item = String>) -> Value {
+    let mut answer = json!({ "agents": [] });
+    if named.is_empty() {
+        return answer;
+    }
+    if named == hex::encode(address.as_slice()) {
+        answer["address"] = json!(format!("{address:#x}"));
+        return answer;
+    }
+    if !owner_token.is_empty() && named == hex::encode(unbrowse_core::token_key(owner_token)) {
+        answer["owner"] = json!(hex::encode(unbrowse_core::node_proof(owner_token, port, challenge.as_slice())));
+        return answer;
+    }
+    for token in tokens {
+        if hex::encode(unbrowse_core::token_key(&token)) == named {
+            answer["agents"] = json!([hex::encode(unbrowse_core::node_proof(&token, port, challenge.as_slice()))]);
+            break;
+        }
+    }
+    answer
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    /// The proof answers the key the asker names and no other: an agent's proof for its token's key, the owner's
+    /// address for another node that names it, and for anyone naming nothing (or a key this node doesn't hold) no
+    /// address and no count of keys.
+    #[test]
+    fn a_proof_reveals_no_count_of_keys() {
+        let challenge = alloy::primitives::FixedBytes::from([7u8; 32]);
+        let owner: alloy::primitives::Address = "0x00000000000000000000000000000000000000aa".parse().unwrap();
+        let tokens = || ["unb_one", "unb_two", "unb_three"].into_iter().map(String::from);
+        for nobody in ["", "00", &hex::encode([9u8; 32])] {
+            let a = proof_for(nobody, 7788, &challenge, owner, "owner-tok", tokens());
+            assert_eq!(a, json!({ "agents": [] }), "naming {nobody:?} learns nothing");
+        }
+        let two = hex::encode(unbrowse_core::token_key("unb_two"));
+        let a = proof_for(&two, 7788, &challenge, owner, "owner-tok", tokens());
+        assert_eq!(a, json!({ "agents": [hex::encode(unbrowse_core::node_proof("unb_two", 7788, challenge.as_slice()))] }), "one proof, the named key's");
+        let a = proof_for(&hex::encode(owner.as_slice()), 7788, &challenge, owner, "owner-tok", tokens());
+        assert_eq!(a, json!({ "agents": [], "address": format!("{owner:#x}") }), "another node that names the owner");
+        let a = proof_for(&hex::encode(unbrowse_core::token_key("owner-tok")), 7788, &challenge, owner, "owner-tok", tokens());
+        assert_eq!(a, json!({ "agents": [], "owner": hex::encode(unbrowse_core::node_proof("owner-tok", 7788, challenge.as_slice())) }), "the window, holding the owner's token");
+    }
 }

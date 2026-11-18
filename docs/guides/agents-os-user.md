@@ -68,8 +68,9 @@ that password in your Credential Manager at install.
 The agent user has its own home, so:
 
 - **The harness logs in again as that user.** The first `run -- claude` asks you to sign in to Claude Code there.
-- **MCP over HTTP needs nothing installed for it:**
-  `unbrowse-node agent-user run -- claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Authorization: Bearer $UNBROWSE_AGENT_TOKEN"`.
+- **MCP goes through `unb mcp`, which signs each request with the token (the token never goes over the wire):**
+  `unbrowse-node agent-user run -- claude mcp add --scope user unbrowse -- unb mcp` (the agent user's own environment
+  file gives `unb mcp` its token as Claude starts it: the token is in no command line and no config).
 - **`unb` and the harness must be where it can run them.** Use a system-wide install (`/usr/local/bin`,
   `C:\Program Files`), not one inside your home, which it can't open.
 - **It can't read your project folders.** That is the point. To work on one, give the folder to a group you share with

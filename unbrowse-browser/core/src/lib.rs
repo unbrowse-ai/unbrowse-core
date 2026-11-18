@@ -14,6 +14,7 @@ pub mod connection;
 pub mod fingerprint;
 pub mod intercept;
 pub mod paths;
+pub mod process;
 pub mod screencast;
 pub mod session;
 pub mod cdp;
