@@ -54,8 +54,8 @@ pub const SETTLED: alloy::eips::BlockId = alloy::eips::BlockId::Number(BlockNumb
 /// many windows meets that limit in bursts. Without this, one refusal failed the whole read, and the reader went on with
 /// nothing (first contact found no seeds, so the node met no one). A refused request did nothing, so sending it again is
 /// safe, a signed write included: the same raw transaction twice is one transaction.
-const RATE_LIMIT_RETRIES: u32 = 10;
-const RATE_LIMIT_BACKOFF_MS: u64 = 1_000;
+pub(crate) const RATE_LIMIT_RETRIES: u32 = 10;
+pub(crate) const RATE_LIMIT_BACKOFF_MS: u64 = 1_000;
 /// The rate the retries are spaced for, in alloy's compute units a second (about 20 a request): ten requests a second.
 const RATE_LIMIT_UNITS_PER_SECOND: u64 = 200;
 
@@ -1646,6 +1646,62 @@ pub(crate) mod tests {
         let p = ProviderBuilder::new().connect_http(url);
         assert_eq!(p.get_block_number().await.unwrap(), 42);
         assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 3, "an HTTP 429 and a JSON-RPC rate-limit error, each sent again");
+    }
+
+    /// The node's bounded reads (`proof::fetch`: the headers between finalized heads, a window of logs) are held to the
+    /// same rule as a provider's request: a refusal for the RPC's rate is waited out, and only another refusal is the
+    /// answer. One rate-limited header used to fail a whole link between heads.
+    #[tokio::test]
+    async fn a_bounded_read_turned_away_for_the_rpcs_rate_is_sent_again() {
+        let limited = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limit exceeded"}}"#.to_string();
+        let answer = r#"{"jsonrpc":"2.0","id":1,"result":"0x2a"}"#.to_string();
+        let (url, taken) = scripted_rpc(vec![(429, limited.clone()), (200, limited), (200, answer)]).await;
+        let got = crate::proof::fetch(&url, "eth_blockNumber", serde_json::json!([]), 1024).await.unwrap();
+        assert!(matches!(got, crate::proof::Answer::Value(ref v) if v == "0x2a"), "{got:?}");
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 3, "an HTTP 429 and a JSON-RPC rate-limit error, each sent again");
+
+        let reverted = r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted"}}"#.to_string();
+        let (url, taken) = scripted_rpc(vec![(200, reverted)]).await;
+        let got = crate::proof::fetch(&url, "eth_call", serde_json::json!([]), 1024).await.unwrap();
+        assert!(matches!(got, crate::proof::Answer::Refused(_)), "{got:?}");
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 1, "any other refusal is the answer, sent once");
+    }
+
+    /// An RPC that compresses its answers (said in `content-encoding`) is read, in gzip or brotli: some providers
+    /// compress every answer whether or not the request asked, in whichever encoding their cache holds (Blockdaemon's
+    /// Arc testnet answers brotli to a request that asked for gzip), and a body the node can't decode is no answer.
+    #[tokio::test]
+    async fn an_rpc_that_compresses_its_answer_is_read() {
+        use std::io::Write as _;
+        let json = br#"{"jsonrpc":"2.0","id":0,"result":"0x4cef52"}"#;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(json).unwrap();
+        read_in("gzip", gz.finish().unwrap()).await;
+        let mut br = Vec::new();
+        brotli::BrotliCompress(&mut &json[..], &mut br, &brotli::enc::BrotliEncoderParams::default()).unwrap();
+        read_in("br", br).await;
+    }
+
+    /// A provider's request and a bounded read each read `body`, sent as `encoding`.
+    async fn read_in(encoding: &'static str, body: Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: reqwest::Url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = listener.accept().await else { return };
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = conn.read(&mut buf).await;
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-encoding: {encoding}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                let _ = conn.write_all(head.as_bytes()).await;
+                let _ = conn.write_all(&body).await;
+                let _ = conn.shutdown().await;
+            }
+        });
+        let p = ProviderBuilder::new().connect_http(url.clone());
+        assert_eq!(p.get_chain_id().await.unwrap(), 5042002, "a provider's request, in {encoding}");
+        let got = crate::proof::fetch(&url, "eth_chainId", serde_json::json!([]), 1024).await.unwrap();
+        assert!(matches!(got, crate::proof::Answer::Value(ref v) if v == "0x4cef52"), "a bounded read, in {encoding}: {got:?}");
     }
 
     /// A load-balanced RPC can answer from a node a block behind the one that mined a write; the read is sent again
