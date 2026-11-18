@@ -198,6 +198,7 @@ fn a_close_with_nothing_to_close_starts_no_daemon() {
 
 /// Whether `pid` is a process still running: gone, or dead and not yet reaped (a zombie: a container's first process
 /// may never reap what it inherits), is not running.
+#[cfg(target_os = "linux")]
 fn running(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
@@ -206,6 +207,7 @@ fn running(pid: u32) -> bool {
 }
 
 /// The running processes whose command line names `dir`: the browsers a daemon launched with its profile under it.
+#[cfg(target_os = "linux")]
 fn browsers_under(dir: &Path) -> Vec<u32> {
     let dir = dir.to_string_lossy().to_string();
     std::fs::read_dir("/proc")
@@ -249,8 +251,10 @@ fn a_daemon_goes_when_the_program_it_works_for_does() {
 }
 
 /// Whatever a test found, the daemon and browsers it started under `.0` are stopped when it ends.
+#[cfg(target_os = "linux")]
 struct LeavesNothing(PathBuf);
 
+#[cfg(target_os = "linux")]
 impl Drop for LeavesNothing {
     fn drop(&mut self) {
         let daemon = std::fs::read_to_string(self.0.join(format!("{SESSION}.pid"))).unwrap_or_default();
@@ -263,6 +267,7 @@ impl Drop for LeavesNothing {
 
 /// B10 (UNB-208), with a browser: the daemon a node's command started, and the Chrome under it, are gone once the node
 /// is, and nothing of either is left running.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_browser_of_a_daemon_goes_with_the_program_it_works_for() {
     let tmp = TempDir::new().unwrap();

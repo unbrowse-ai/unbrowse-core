@@ -581,9 +581,15 @@ pub async fn watch(site: &str, events: &Events) -> Result<Value, String> {
     }
     stop();
     let ws = ws.ok_or_else(|| format!("{site}'s browser isn't open: it opens when an agent browses the site (unbrowse_browse open <url>)"))?;
-    let client = Arc::new(CdpClient::connect(&ws).await?);
+    watch_on(site, &ws, front.as_deref(), events).await
+}
+
+/// Shows the owner `site`'s page in the browser at DevTools address `ws`: the tab `front` names, else the one attached,
+/// else the first.
+async fn watch_on(site: &str, ws: &str, front: Option<&str>, events: &Events) -> Result<Value, String> {
+    let client = Arc::new(CdpClient::connect(ws).await?);
     let targets = client.send_command("Target.getTargets", Some(json!({})), None).await?;
-    let target = pick_page(&targets, front.as_deref()).ok_or("no page is open in that browser")?;
+    let target = pick_page(&targets, front).ok_or("no page is open in that browser")?;
     let attached = client.send_command("Target.attachToTarget", Some(json!({ "targetId": target, "flatten": true })), None).await?;
     let session = attached["sessionId"].as_str().ok_or("the browser didn't let the window attach")?.to_string();
     let _ = client.send_command("Page.enable", None, Some(&session)).await;
@@ -1408,6 +1414,100 @@ mod tests {
         assert_eq!(field_of(&v(json!({ "kind": "plain" }))), Field::Plain);
         assert_eq!(field_of(&v(json!({ "kind": "none" }))), Field::None);
         assert_eq!(field_of(&json!({ "exceptionDetails": {} })), Field::Unknown, "a page that won't say is taken as holding a secret");
+    }
+
+    /// W03: the owner's live view follows the site's page across a navigation to another site (its own process under
+    /// site isolation): the window hears the new address, and pictures of the new page keep coming. Before, a view that
+    /// lost its page on such a move showed the last picture of the old one.
+    #[test]
+    #[ignore = "drives Chrome: cargo test -p unbrowse-node-app --bin unbrowse-node the_live_view_follows -- --ignored"]
+    fn the_live_view_follows_the_page_to_another_site() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                // Each page paints, and keeps painting, so a live view of it has pictures to send.
+                let (title, colour) = if req.starts_with("GET /second") { ("second", "#36c") } else { ("first", "#c63") };
+                let body = format!(
+                    r#"<!doctype html><html><head><title>{title}</title></head><body style="background:{colour}"><h1 id="n">0</h1>
+<script>let n = 0; setInterval(() => document.getElementById('n').textContent = ++n, 100);</script></body></html>"#
+                );
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let path = agent_browser_core::cdp::chrome::find_chrome().expect("Chrome, or Chrome for Testing from `agent-browser install`");
+        let profile = std::env::temp_dir().join(format!("live-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&profile);
+        let mut chrome = std::process::Command::new(path)
+            .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--site-per-process", "--no-sandbox"])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!("http://127.0.0.1:{port}/first"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut ws = None;
+        for _ in 0..150 {
+            if let Some((p, path)) = agent_browser_core::cdp::chrome::read_devtools_active_port(&profile) {
+                ws = Some(format!("ws://127.0.0.1:{p}{path}"));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let ws = ws.expect("Chrome opened its DevTools");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let result: Result<(), String> = rt.block_on(async {
+            let events = Events::default();
+            let mut heard = events.subscribe_for_test();
+            let site = "live-view.example";
+            // The first page has loaded and painted before the view starts.
+            let cdp = CdpClient::connect(&ws).await?;
+            for _ in 0..100 {
+                let t = cdp.send_command("Target.getTargets", Some(json!({})), None).await?;
+                if t["targetInfos"].as_array().is_some_and(|ts| ts.iter().any(|t| t["type"] == "page" && t["title"] == "first")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            watch_on(site, &ws, None, &events).await?;
+            let mut before = 0;
+            let until = tokio::time::Instant::now() + Duration::from_secs(10);
+            while before < 3 {
+                let Ok(Ok((event, _))) = tokio::time::timeout_at(until, heard.recv()).await else { break };
+                before += usize::from(event == "hands_frame");
+            }
+            assert!(before >= 3, "the view shows the first page: {before} pictures in 10 s");
+            // The page moves itself to another site: 127.0.0.1 and localhost are two sites, so two processes.
+            let targets = cdp.send_command("Target.getTargets", Some(json!({})), None).await?;
+            let page = targets["targetInfos"].as_array().and_then(|ts| ts.iter().find(|t| t["type"] == "page")).and_then(|t| t["targetId"].as_str()).unwrap().to_string();
+            let s = cdp.send_command("Target.attachToTarget", Some(json!({ "targetId": page, "flatten": true })), None).await?;
+            let session = s["sessionId"].as_str().unwrap().to_string();
+            cdp.send_command("Runtime.evaluate", Some(json!({ "expression": format!("location.href = 'http://localhost:{port}/second'") })), Some(&session)).await?;
+            let mut moved = None;
+            let mut after = 0;
+            let until = tokio::time::Instant::now() + Duration::from_secs(15);
+            while after < 3 {
+                let Ok(Ok((event, payload))) = tokio::time::timeout_at(until, heard.recv()).await else { break };
+                match event.as_str() {
+                    "hands" if payload["kind"] == "page" => moved = payload["url"].as_str().map(String::from),
+                    "hands_frame" if moved.is_some() => after += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(moved.as_deref(), Some(format!("http://localhost:{port}/second").as_str()), "the window hears the page's new address");
+            assert!(after >= 3, "pictures of the new page keep coming: {after} in 15 s after the move");
+            assert_eq!(current(site).map(|w| w.url.locked().clone()), moved, "and the view says where the page is");
+            stop();
+            Ok(())
+        });
+        let _ = chrome.kill();
+        let _ = chrome.wait();
+        let _ = std::fs::remove_dir_all(&profile);
+        result.unwrap();
     }
 
     #[test]
