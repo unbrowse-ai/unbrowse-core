@@ -2528,7 +2528,9 @@ pub(crate) fn holds_records(v: &serde_json::Value) -> bool {
 fn parts_on_records(walk: &Trace, at: Option<usize>, other: &Trace) -> bool {
     let asked: Vec<String> = walk.inputs.iter().filter(|i| !i.secret && i.value.trim().chars().count() >= 2).map(|i| i.value.to_lowercase()).collect();
     let sends = |e: &Exchange| unbrowse_learn::slots::slots(e).iter().any(|s| asked.iter().any(|v| s.value.to_lowercase().contains(v.as_str())));
-    let holds = |e: &Exchange| if (200..300).contains(&e.status) { e.own_json().map(|v| holds_records(&v)) } else { None };
+    // An answer that is no answer (a refusal, the site's challenge, one that says it failed: a wall's own page asked at
+    // an address that names the word) says nothing of what the ask found, records or none.
+    let holds = |e: &Exchange| if (200..300).contains(&e.status) && unbrowse_learn::answer::not_an_answer(e, false).is_none() { e.own_json().map(|v| holds_records(&v)) } else { None };
     (0..walk.exchanges.len())
         .filter(|&i| Some(i) == at || (!walk.exchanges[i].is_asset() && sends(&walk.exchanges[i])))
         .filter_map(|i| Some((i, holds(&walk.exchanges[i])?)))
@@ -2807,7 +2809,12 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     if by_example {
         use unbrowse_learn::lab::compile::{body_by_example_stored, counted, counted_body};
         // Every walk of the page in hand that made the call, not the newest alone.
-        let made_it = |t: &&Trace| t.exchanges.iter().any(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status));
+        // The same call by the one reader for that (`graph::the_same_call_there`): a walk for another word asks it at an
+        // address that names that word (`/tag/airpods/` beside `/tag/mechanical-keyboard/`), and is a sighting all the same.
+        let made_it = |t: &&Trace| {
+            t.exchanges.iter().any(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status))
+                || here.and_then(|i| unbrowse_learn::graph::the_same_call_there(trace, i, t, &[], None)).is_some_and(|j| (200..300).contains(&t.exchanges[j].status))
+        };
         let others: Vec<&Trace> = sighted.iter().copied().filter(made_it).collect();
         let others_stored: Vec<Option<unbrowse_learn::sandbox::Storage>> = THE_OTHERS_STORED.with(|s| others.iter().map(|t| s.borrow().iter().find(|(k, _)| *k == walked_as(t)).map(|(_, v)| v.clone())).collect());
         let learned = THE_RECORDING.with(|rec| body_by_example_stored(trace, root, &others, is_target, rec.borrow().as_ref(), &others_stored));
@@ -10369,6 +10376,41 @@ mod tests {
             ],
             inputs: walk_inputs(&root, &[], &[]),
         }
+    }
+
+    /// A call that sends the word and is answered by the site's wall, saying it failed (a challenge asked at an address
+    /// that names the word), says nothing of what the ask found: two walks that both found records are two sightings,
+    /// whatever their walls said.
+    #[test]
+    fn a_walls_failure_parts_no_walks() {
+        let walk = |word: &str, wall: &str| {
+            let mut t = a_search_walk(word, true);
+            t.exchanges.push(walked("GET", &format!("https://shop.example/search/{word}/_check/verify"), wall, false));
+            t
+        };
+        let (blocked, through) = (walk("lantern", r#"{"ret":["FAIL_SYS_USER_VALIDATE::the request was refused"],"data":{"url":"https://shop.example/_check"}}"#), walk("kettle", &records("kettle")));
+        assert!(unbrowse_learn::answer::not_an_answer(&blocked.exchanges[3], false).is_some(), "the wall's answer says it failed");
+        assert!(!parts_on_records(&blocked, Some(1), &through), "a wall's failure is no answer to part on");
+        assert!(parts_on_records(&blocked, Some(1), &a_search_walk("qzxvorb", false)), "an empty answer still parts");
+    }
+
+    /// The learner by example takes a walk of the page for another word as a sighting of the same call even where the
+    /// word sits in the call's path (`/tag/red-lamp/` beside `/tag/blue-sofa/`): what both walks sent alike is the
+    /// call's own, settled, not left unconfirmed.
+    #[test]
+    fn a_word_in_the_path_still_makes_two_sightings() {
+        store::scratch_home("word-in-path");
+        let walk = |word: &str| {
+            let root = format!("https://shop.example/catalog/?q={}", word.replace(' ', "+"));
+            let call = format!("https://shop.example/tag/{}/?ajax=true&page=1&q={}", word.replace(' ', "-"), word.replace(' ', "%20"));
+            Trace { exchanges: vec![walked("GET", &root, "<html><body>a shop</body></html>", true), walked("GET", &call, &records(word), false)], inputs: walk_inputs(&root, &[], &[]) }
+        };
+        let (first, history) = (walk("red lamp"), vec![(walk("blue sofa"), Vec::new())]);
+        let route = route_of_by(&first, 1, "search the shop", "https://shop.example/catalog/?q=red+lamp", true, &[], &history, None, true).unwrap();
+        let class = |key: &str| route.graph.steps.last().unwrap().fields.iter().find(|f| f.loc == unbrowse_learn::Loc::Query(key.into())).map(|f| f.class.clone());
+        assert!(matches!(class("ajax"), Some(unbrowse_learn::Class::Constant { .. })), "{:?}", class("ajax"));
+        assert!(matches!(class("page"), Some(unbrowse_learn::Class::Constant { .. })), "{:?}", class("page"));
+        assert!(!route.graph.provisional, "nothing left unconfirmed");
     }
 
     /// The page walked for a word nobody searches for found nothing: its results call answered an empty list where
