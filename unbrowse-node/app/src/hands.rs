@@ -227,8 +227,20 @@ async fn waits_on_owner(site: &str, tab: Option<&str>, why: &str, agent: &str, w
         }
     }
     let _leaves = Leaves(a.id.clone());
+    // The agent's call can be cancelled while its request stays open (MCP `notifications/cancelled` sets its stop
+    // flag): the wait ends then, with no answer, and the page is the agents' again (B07).
+    let stop = crate::api::asks::current().map(|c| c.stop.clone());
+    let cancelled = async move {
+        let Some(stop) = stop else { return std::future::pending().await };
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
     told(&a);
-    Some(tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok).unwrap_or(Answer::NoAnswer))
+    Some(tokio::select! {
+        answer = tokio::time::timeout(wait, rx) => answer.ok().and_then(Result::ok).unwrap_or(Answer::NoAnswer),
+        () = cancelled => Answer::NoAnswer,
+    })
 }
 
 /// How long an ask waits for the owner's window to come up, once it has been opened, before saying the owner can't
@@ -345,12 +357,12 @@ fn answer_where(site: &str, how: Answer, which: impl Fn(&Ask) -> bool) -> usize 
 /// Why an agent's command on `site` waits, if the page is the owner's now: they hold it, or an agent asked for them.
 pub fn busy(site: &str) -> Option<String> {
     if held(site) {
-        return Some(format!("the owner has {site}'s page in the node's window: wait until they give it back (ask_owner answers when they do)"));
+        return Some(format!("the owner has {site}'s page in the node's window: you can read it (snapshot, screenshot, get url/title/text), and anything that would change it waits until they give it back (ask_owner answers when they do)"));
     }
     ASKS.locked()
         .iter()
         .find(|(a, _)| a.site == site)
-        .map(|(a, _)| format!("{site}'s page is waiting on the owner ({}: \"{}\"): ask_owner answers when they give it back", a.agent, a.why))
+        .map(|(a, _)| format!("{site}'s page is waiting on the owner ({}: \"{}\"): you can read it (snapshot, screenshot, get url/title/text), and anything that would change it waits until ask_owner answers", a.agent, a.why))
 }
 
 /// The tab of `site`'s browser an ask waiting on the owner is about: the asking session's.

@@ -158,7 +158,7 @@ picture cannot settle — a password, a one-time code — is the owner's, below.
 
 - Only the owner's window drives the page: the commands are `/owner/hands*`, behind the owner's token. An agent can
   only ask.
-- The owner's first click or key takes the page: agents' commands on that site wait until it's given back.
+- The owner's first click or key takes the page: agents still read it (snapshot, screenshot, its address, title and text), and every command that would change it waits until it's given back.
 - What the owner types into a password or one-time-code field (or a frame from another site that the page can't
   see into) leaves the walk record before the form can send it, and anything the browser returns to an agent says
   `[typed by the owner]` instead. No agent script runs on that page while it may hold it. Nothing typed is logged.
