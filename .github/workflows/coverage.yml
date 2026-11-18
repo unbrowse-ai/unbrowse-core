@@ -73,6 +73,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
           cargo llvm-cov --workspace --locked --no-fail-fast --no-report > "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::some node tests failed under coverage: see the log artifact"
+          cargo llvm-cov --locked -p unbrowse-node-app --bin unbrowse-node --no-fail-fast --no-report -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::the live view test failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-node.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-node.lcov"
           grep -E '^test result:' "$RUNNER_TEMP/cov/rust-node.log" | awk '{p+=$4; f+=$6; i+=$8} END {print "node tests under coverage: " p " passed, " f " failed, " i " ignored"}' | tee "$RUNNER_TEMP/cov/rust-node.tests"
@@ -140,6 +141,12 @@ jobs:
             e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_world \
             e2e_hostile_page_capture_listener_and_builtin_poisoning \
             e2e_same_origin_reflection_runs_site_code_and_records_cookie >> "$log" 2>&1 || echo "::warning::a signed-in-page CLI test failed under coverage"
+          cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 \
+            e2e_a_fill_reaches_react_and_vue_inputs_and_an_empty_field_is_no_success \
+            e2e_a_label_or_a_part_of_the_control_over_it_is_not_a_cover \
+            e2e_fill_and_type_reach_a_model_bound_to_typing_events \
+            e2e_click_reports_covering_overlay \
+            e2e_a_part_of_the_targets_own_control_is_not_a_cover >> "$log" 2>&1 || echo "::warning::a fill or click CLI test failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-cli.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-cli.lcov"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

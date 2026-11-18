@@ -244,6 +244,12 @@ impl Events {
         let _ = self.0.send((event.to_string(), serde_json::to_value(payload).unwrap_or(Value::Null)));
     }
 
+    /// The node's events from now on, as a window watching them hears them, for a test elsewhere in the node.
+    #[cfg(test)]
+    pub(crate) fn subscribe_for_test(&self) -> tokio::sync::broadcast::Receiver<(String, Value)> {
+        self.0.subscribe()
+    }
+
     /// How many watch the node's events now (`GET /owner/events`): the owner's windows, native or web.
     pub fn watchers(&self) -> usize {
         self.0.receiver_count()
