@@ -333,13 +333,14 @@ policy are in `.github/self-merge.json`.
   for this exact patch (`git patch-id`); the body's Verification and Scorecard sections; and no gate loosened without
   Lewis's countersign.
 - **What needs Lewis's countersign:** workflows and anything under `.github/`, AGENTS.md and CLAUDE.md, lint and
-  coverage configs, settlement, chain and contract code, the vault, logins, passkeys, cards and payment holds,
+  coverage configs, settlement, chain and contract code, the vault, logins, the macOS keychain, passkeys, cards and payment holds,
   `.deploy/`, the requirements ledger and the coverage exclusions, and any added line that switches a check off
   (`#[ignore`, `.skip(`, `continue-on-error: true`, `#[allow(`, …). He countersigns in his own terminal:
   `CONTRACT_HUMAN=1 pr-gate countersign --pr N`.
 - **The author runs:** `gh pr create` (ready, never draft), then `pr-gate contract` (records the author and declares
   the PR's funnel), `pr-gate verify` (a fresh verifier runs the change, base against head, and posts its verdict), then
-  `contract iterate` on each cell and `contract _mark <funnel> satisfied` once all hold, then `pr-gate merge`.
+  `~/.claude/skills/contract/scripts/contract iterate` on each cell and `… _mark <funnel> satisfied` once all hold,
+  then `pr-gate merge`.
 - **A PR that asks for a person's decision waits for it.** Requesting steefpls' review (see below) holds the PR at
   merge-ready until he answers.
 
