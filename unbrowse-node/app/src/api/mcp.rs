@@ -55,8 +55,9 @@ pub(super) async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(
     use axum::response::IntoResponse;
     // Every client gets its own session at `initialize`, and its browsing runs in a tab of its own (`in_mcp_session`).
     let fresh = msg.get("method").and_then(|m| m.as_str()) == Some("initialize") && msg.get("id").is_some();
-    // A client that says what it accepts and leaves out event streams is answered in JSON, progress token or not.
-    let streams = headers.get("accept").and_then(|v| v.to_str().ok()).is_none_or(|a| a.contains("text/event-stream") || a.contains("*/*"));
+    // Only a client that says it reads an event stream is sent one. Any other (no accept, `*/*`, JSON alone) is answered
+    // in JSON, progress token or not: a relay that checks one signed body (`unb mcp`) can't read a stream.
+    let streams = reads_streams(&headers);
     if let Some(token) = progress_token(&msg).filter(|_| streams) {
         return progress_stream(node, headers, msg, token).into_response();
     }
@@ -66,6 +67,11 @@ pub(super) async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(
         return ([(axum::http::HeaderName::from_static("mcp-session-id"), sid)], answer).into_response();
     }
     answer.into_response()
+}
+
+/// Whether the client named event streams among what it accepts.
+fn reads_streams(headers: &HeaderMap) -> bool {
+    headers.get_all("accept").iter().filter_map(|v| v.to_str().ok()).any(|a| a.split(',').any(|t| t.split(';').next().is_some_and(|t| t.trim().eq_ignore_ascii_case("text/event-stream"))))
 }
 
 /// How often a tool call that asked to hear its progress is told it: well under any client's reset window, one small
@@ -340,6 +346,8 @@ mod stop_tests {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
         headers.insert("mcp-session-id", "progress-test".parse().unwrap());
+        let plain = headers.clone();
+        headers.insert("accept", "application/json, text/event-stream".parse().unwrap());
         let page = "https://slow.example/items?case=progress";
         super::super::goal::slow::make(page, Some(std::time::Duration::from_millis(400)));
         let ask = |id: u64, meta: Value| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
@@ -373,6 +381,15 @@ mod stop_tests {
         json_only.insert("accept", "application/json".parse().unwrap());
         let (kind, _) = answered(&node, &json_only, ask(9, json!({ "progressToken": 2 })));
         assert!(kind.starts_with("application/json"), "{kind}");
+        // A client that names no event stream (no accept, or anything at all) is answered in JSON too: unb's relay,
+        // which checks one signed body, sends reqwest's `*/*` (UNB-221).
+        let mut any = plain.clone();
+        any.insert("accept", "*/*".parse().unwrap());
+        for (h, n) in [(&plain, 10), (&any, 11)] {
+            let (kind, body) = answered(&node, h, ask(n, json!({ "progressToken": n })));
+            assert!(kind.starts_with("application/json"), "{kind}");
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["id"], n);
+        }
         drop(rt);
         let _ = std::fs::remove_dir_all(&home);
     }
