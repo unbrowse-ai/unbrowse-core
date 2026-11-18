@@ -7345,6 +7345,11 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 }
 
 mod checked;
+// Tests of the walk and keep path, apart from `tests` so two writers don't share one module (UNB-208).
+#[cfg(test)]
+mod cov_walk;
+#[cfg(test)]
+mod cov_pick;
 pub(crate) mod confirm;
 pub(crate) mod sighted;
 mod experiment;
