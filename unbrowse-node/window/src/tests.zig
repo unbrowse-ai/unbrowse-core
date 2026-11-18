@@ -2430,3 +2430,31 @@ test "no screen reaches past the narrowest window" {
     }
     try std.testing.expectEqual(@as(usize, 0), over);
 }
+
+test "My routes shows only routes the node sent: none before it answers or when it has none, and each one it sends" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    // The node's facts but its routes: the window has nothing of its own to show in their place.
+    inline for (canned) |entry| if (entry[0] != .routes) a.store.put(entry[0], entry[1]);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 1400 });
+    defer t.deinit();
+    a.go(.routes);
+    t.settle(1);
+    try std.testing.expect(t.containsText("No routes yet."));
+    try std.testing.expect(t.hasText("Nothing learned yet."));
+    try std.testing.expect(!t.containsText("route learned") and !t.containsText("routes learned"));
+    // The node answers none: the same.
+    a.store.put(.routes, "[]");
+    t.settle(1);
+    try std.testing.expect(t.containsText("No routes yet.") and t.hasText("Nothing learned yet."));
+    // The node answers one: that one, by what the node named it, and no other.
+    a.store.put(.routes, "[{\"id\":\"w01\",\"site\":\"w01.example\",\"what\":\"a route only the node named\",\"method\":\"GET\",\"path\":\"/w01\",\"root\":\"w01.example\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":0,\"passed\":0,\"last_ms\":null,\"last_at\":null,\"last_error\":null},\"listing\":null}]");
+    t.settle(1);
+    try std.testing.expect(t.containsText("a route only the node named"));
+    try std.testing.expect(t.containsText("1 route learned"));
+    try std.testing.expect(!t.containsText("No routes yet.") and !t.hasText("Nothing learned yet."));
+    try std.testing.expect(!t.containsText("search Rust crates") and !t.containsText("search npm packages"));
+}
