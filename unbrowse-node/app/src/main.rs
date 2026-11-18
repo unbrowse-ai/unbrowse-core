@@ -3771,6 +3771,8 @@ async fn start_chain(n: &Arc<Node>) {
                 return;
             }
             Err(e) => {
+                // The chain's status is read by anyone on this machine (`health`), and the log is kept: no pass in either.
+                let e = crate::gateway::scrub(&e);
                 eprintln!("chain: {e}; trying again in {}s", wait.as_secs());
                 *n.chain_error.locked() = Some(e);
                 n.events.emit("chain", ());

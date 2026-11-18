@@ -87,6 +87,45 @@ pub fn shown(url: &str) -> String {
     }
 }
 
+/// `text` as it may be shown or logged: the pass the node holds, and the pass segment of any gateway address in it,
+/// replaced by `<pass>`. An HTTP client's error repeats the whole URL it asked, so an error from the gateway carries
+/// the pass unless it goes through here (UNB-223).
+pub fn scrub(text: &str) -> String {
+    let held = PASS.reading().as_ref().map(|(_, pass)| pass.clone()).filter(|p| !p.is_empty());
+    scrub_with(text, base().as_deref(), held.as_deref())
+}
+
+fn scrub_with(text: &str, base: Option<&str>, held: Option<&str>) -> String {
+    let mut out = match held {
+        Some(pass) => text.replace(pass, "<pass>"),
+        None => text.to_string(),
+    };
+    if let Some(base) = base {
+        let prefix = format!("{base}/");
+        let mut scrubbed = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(at) = rest.find(&prefix) {
+            let (before, after) = rest.split_at(at + prefix.len());
+            scrubbed.push_str(before);
+            // `<network>/<pass>`: the network stays, the segment after it goes, up to whatever ends a URL in prose.
+            let Some(slash) = after.find('/').filter(|&i| i > 0 && after[..i].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) else {
+                rest = after;
+                continue;
+            };
+            scrubbed.push_str(&after[..=slash]);
+            let tail = &after[slash + 1..];
+            let end = tail.find(|c: char| c.is_whitespace() || matches!(c, ')' | '(' | '"' | '\'' | '<' | '>' | ',' | ';' | '/' | '?' | '#')).unwrap_or(tail.len());
+            if end > 0 {
+                scrubbed.push_str("<pass>");
+            }
+            rest = &tail[end..];
+        }
+        scrubbed.push_str(rest);
+        out = scrubbed;
+    }
+    out
+}
+
 /// Whether an RPC error is the gateway saying this node isn't one it serves: not a member, or a pass it won't take.
 pub fn refusal(error: &str) -> bool {
     error.contains("-32001") || error.contains("isn't a member") || error.contains("not a member's pass")
@@ -137,6 +176,28 @@ mod tests {
         assert_eq!(base_from(Some("https://unbrowse-rpc-staging.example.dev/")).as_deref(), Some("https://unbrowse-rpc-staging.example.dev"));
         assert_eq!(base_from(Some("off")), None);
         assert_eq!(base_from(Some(" ")), None);
+    }
+
+    /// An HTTP client's error names the URL it asked in full; what is logged or kept as the chain's status names the
+    /// gateway and the network, never the pass (UNB-223). Text with no gateway address in it is left as it was.
+    #[test]
+    fn an_error_from_the_gateway_never_carries_its_pass() {
+        let base = "https://rpc.unbrowse.ai";
+        let pass = "0x2a5784cb375def9a20c63fa54d7b6deceba7a0c6.1795091264.0x7ca5e0412cb5d156840c159be4b3776eacec2736c0115adde5cf5062882f9b8b";
+        let said = format!("arc-testnet doesn't answer at {base}/arc-testnet/<pass>: error sending request for url ({base}/arc-testnet/{pass})");
+        let shown = scrub_with(&said, Some(base), None);
+        assert_eq!(shown, format!("arc-testnet doesn't answer at {base}/arc-testnet/<pass>: error sending request for url ({base}/arc-testnet/<pass>)"));
+        for part in pass.split('.') {
+            assert!(!shown.contains(part), "{shown}");
+        }
+        // The pass the node holds goes wherever it appears, in a URL or not.
+        assert_eq!(scrub_with(&format!("rejected {pass}"), Some(base), Some(pass)), "rejected <pass>");
+        assert_eq!(scrub_with(&format!("rejected {pass}"), None, Some(pass)), "rejected <pass>", "with the gateway turned off too");
+        // Another RPC's error, a gateway address with no pass, and plain text stay as they were.
+        let other = "arc-testnet doesn't answer at https://rpc.testnet.arc.io/: error sending request for url (https://rpc.testnet.arc.io/)";
+        assert_eq!(scrub_with(other, Some(base), None), other);
+        assert_eq!(scrub_with(&format!("{base}/ is down"), Some(base), None), format!("{base}/ is down"));
+        assert_eq!(scrub_with("nothing to hide", Some(base), Some(pass)), "nothing to hide");
     }
 
     #[test]
