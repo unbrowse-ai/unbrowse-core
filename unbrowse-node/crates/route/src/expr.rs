@@ -498,7 +498,10 @@ pub fn stamped(form: &str, now_ms: u64, digits: &mut dyn FnMut(usize) -> String)
     let mut rest = form;
     while let Some(at) = rest.find('{') {
         out.push_str(&rest[..at]);
-        let Some(end) = rest[at..].find('}') else { break };
+        let Some(end) = rest[at..].find('}') else {
+            rest = &rest[at..];
+            break;
+        };
         let token = &rest[at + 1..at + end];
         match token {
             "ms" => out.push_str(&now_ms.to_string()),
