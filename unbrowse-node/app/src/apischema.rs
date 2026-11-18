@@ -409,7 +409,7 @@ pub fn types() -> Map<String, Value> {
         ("ListingsSign", all(json!({ "url": s_null(), "opened": yes(), "asked": int() }))),
         (
             "Passkey",
-            all(json!({ "id": s(), "site": s(), "account": s(), "created": int(), "used": int_null(), "how": one_of(&["auto", "manual"]) })),
+            all(json!({ "id": s(), "site": s(), "account": s(), "created": int(), "used": int_null(), "how": one_of(&["auto", "manual", "phone"]), "approve": yes() })),
         ),
         ("Passkeys", all(json!({ "on": yes(), "never": list(s()), "passkeys": list(r("Passkey")) }))),
         ("PasskeyArmed", all(json!({ "site": s(), "until": int(), "how": s() }))),
