@@ -40,8 +40,11 @@ url = "2"
 psl = "2"
 percent-encoding = "2"
 aho-corasick = "1"
-alloy = { version = "1", features = ["full"] }
+alloy = { version = "1", features = ["full", "json-rpc"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }
+# The reqwest alloy's HTTP transport sends every RPC request through (0.13), named only to turn on `gzip`: some RPC
+# providers compress every answer whether or not the request asked, and a body the node can't decode is no answer.
+rpc-reqwest = { package = "reqwest", version = "0.13", default-features = false, features = ["gzip"] }
 # Updates: the release key's signature, the packages' sha512, and their tarballs.
 ed25519-dalek = "3"
 sha2 = "0.10"
