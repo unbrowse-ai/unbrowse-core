@@ -799,6 +799,18 @@ pub(crate) fn may_picture(site: &str, tab: &str, shown: impl FnOnce() -> Option<
     Err(format!("this page holds a secret the node filled from the vault or the owner typed by hand, and the node can't say the secret is painted nowhere on it (a field showing it as text, the page saying it, a frame of the site's it can't read), so it takes no picture of it: a picture shows what is painted. Mask the field again (the page's own show/hide), or meet the check before the fill next time. {HOLD_RELEASES}"))
 }
 
+/// Whether a command only reads the page, and so goes on while the owner has it (`page_policy`): its address, its
+/// title, its text, a count, a box or a style, whether an element is visible, enabled or checked, a snapshot, a
+/// picture. Not a field's value, its markup or an attribute (the owner may be typing into that field), a `find` (it can
+/// click or fill), a wait, or a script.
+fn only_reads(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("snapshot" | "screenshot" | "is") => true,
+        Some("get") => matches!(args.get(1).map(String::as_str), Some("url" | "title" | "text" | "count" | "box" | "styles")),
+        _ => false,
+    }
+}
+
 /// Whether a command's answer says what is on the page: its fields, its markup, its text, or the address a form sent by
 /// GET leaves a value in. A count, a box or a style says nothing a field holds, and the node's own replay of a sign-in
 /// reads a count.
@@ -1574,11 +1586,14 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         let _ = std::fs::write(page_file(&site), u.as_str());
     }
     let closes = args.first().is_some_and(|v| v == "close");
+    // A read while the owner has the page (`page_policy` let it by) leaves their window as it is: no tab is closed
+    // under them, and the page they see stays in front.
+    let owners = crate::hands::busy(&site).is_some();
     let out = if closes {
         close(&site, &tab)?
     } else {
         // Tabs gone idle close, and a new one finds room, before this one acts.
-        if session != HEAL {
+        if session != HEAL && !owners {
             sweep(&site, Some(&tab));
         }
         let out = Said::of(run(&site, Some(&tab), &script_timeout_first(args))?);
@@ -1588,8 +1603,8 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
                 opened.push(site.clone());
             }
             drop(opened);
-            // The node's own heal is never the page the owner is shown.
-            if session != HEAL {
+            // The node's own heal is never the page the owner is shown, nor is an agent's read while they have it.
+            if session != HEAL && !owners {
                 in_front(&site, session);
             }
         }
@@ -2067,9 +2082,12 @@ pub(crate) fn page_policy(site: &str, session: &str, args: &[String]) -> Result<
     if let Some(why) = tab_taken_from(&tab, args) {
         return Err(why);
     }
-    // The owner has the page: it is theirs until they give it back.
+    // The owner has the page: it is theirs to change until they give it back. An agent still reads it (B04, Lewis, 18
+    // Nov 2026): a read changes nothing the owner sees, and the holds below still keep a secret out of what it reads.
     if let Some(why) = crate::hands::busy(site) {
-        return Err(why);
+        if !only_reads(args) {
+            return Err(why);
+        }
     }
     let settings = store::load_settings();
     if settings.paused {
@@ -4676,18 +4694,39 @@ mod tests {
         assert_eq!(FILLED.locked().iter().filter(|(s, ..)| s == "h.example").count(), 2, "nothing typed, nothing kept");
     }
 
-    /// While the owner holds a site's page, or an agent's ask waits on them, agents' commands on that site wait.
+    /// B04 (Lewis, 18 Nov 2026: yes): while the owner holds a site's page, or an agent's ask waits on them, an agent
+    /// still reads the page (its address, its title, its text, a snapshot, a picture), and reading leaves the ask
+    /// waiting. What would change the page, run a script in it or read a field's value waits for the owner.
     #[test]
-    fn an_agent_waits_while_the_owner_has_the_page() {
-        let held = tokio::runtime::Runtime::new().unwrap();
-        let waiting = held.spawn(crate::hands::ask("busy.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
+    fn an_agent_reads_but_does_not_act_while_the_owner_has_the_page() {
+        let reads: &[&[&str]] = &[&["get", "url"], &["get", "title"], &["get", "text", "h1"], &["snapshot", "-i"], &["screenshot"], &["is", "visible", "@e1"]];
+        let steps: &[&[&str]] = &[&["click", "@e1"], &["fill", "@e2", "hello"], &["press", "Enter"], &["goto", "https://busy.example/next"], &["eval", "1"], &["get", "value", "@e2"], &["find", "role", "button", "click"]];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let waiting = rt.spawn(crate::hands::ask("busy.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
         while !crate::hands::asks().iter().any(|a| a.site == "busy.example") {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let refused = act(&args(&["snapshot", "-i"]), Some("busy.example"), "agent", "1:").unwrap_err();
-        assert!(refused.contains("waiting on the owner"), "{refused}");
+        for read in reads {
+            assert_eq!(page_policy("busy.example", "1:", &args(read)), Ok(None), "{read:?} reads on while an ask waits");
+        }
+        for step in steps {
+            let refused = page_policy("busy.example", "1:", &args(step)).unwrap_err();
+            assert!(refused.contains("waiting on the owner"), "{step:?}: {refused}");
+        }
+        assert!(crate::hands::asks().iter().any(|a| a.site == "busy.example"), "a read leaves the ask waiting");
         crate::hands::answer("busy.example", crate::hands::Answer::Done);
-        assert_eq!(held.block_on(waiting).unwrap(), crate::hands::Answer::Done);
+        assert_eq!(rt.block_on(waiting).unwrap(), crate::hands::Answer::Done);
+
+        // The owner took the page by hand in the node's window: the same.
+        crate::hands::hold_for_test("held.example", true);
+        for read in reads {
+            assert_eq!(page_policy("held.example", "1:", &args(read)), Ok(None), "{read:?} reads on while the owner holds the page");
+        }
+        for step in steps {
+            let refused = page_policy("held.example", "1:", &args(step)).unwrap_err();
+            assert!(refused.contains("the owner has held.example's page"), "{step:?}: {refused}");
+        }
+        crate::hands::hold_for_test("held.example", false);
     }
 
     /// An ask left on a site whose browser has gone doesn't lock the site: opening its page again ends the ask.
