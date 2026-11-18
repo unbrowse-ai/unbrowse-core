@@ -757,6 +757,12 @@ fn is_v8_free_method(method: &str) -> bool {
             | "Network.clearBrowserCookies"
             | "Network.getResponseBody"
             | "Network.getRequestPostData"
+            | "DOMStorage.enable"
+            | "DOMStorage.disable"
+            | "DOMStorage.getDOMStorageItems"
+            | "DOMStorage.setDOMStorageItem"
+            | "DOMStorage.removeDOMStorageItem"
+            | "DOMStorage.clear"
             | "Fetch.continueRequest"
             | "Fetch.fulfillRequest"
             | "Fetch.failRequest"
@@ -866,6 +872,7 @@ pub(crate) async fn dispatch_with_deferred(
         "Browser" => domains::browser::handle(method, &req.params).await,
         "Page" => domains::page::handle(method, &req.params, ctx, &req.session_id).await,
         "DOM" => domains::dom::handle(method, &req.params, ctx, &req.session_id).await,
+        "DOMStorage" => domains::domstorage::handle(method, &req.params, ctx, &req.session_id).await,
         "DOMSnapshot" => {
             domains::domsnapshot::handle(method, &req.params, ctx, &req.session_id).await
         }

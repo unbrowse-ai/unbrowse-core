@@ -1,6 +1,7 @@
 pub mod accessibility;
 pub mod browser;
 pub mod dom;
+pub mod domstorage;
 pub mod domsnapshot;
 pub mod emulation;
 pub mod fetch;
