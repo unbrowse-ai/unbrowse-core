@@ -96,26 +96,43 @@ pub fn refused_at(e: &ReplayError, steps: usize) -> Option<(usize, Refused, Opti
     })
 }
 
+/// What one call said of the route's steps, kept apart from the error it came from so it can be held past the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    /// Every step answered.
+    Answered,
+    /// The step at this place (counted from one) was refused, this way, with this status.
+    Refused(usize, Refused, Option<u16>),
+    /// The failure says nothing of the site.
+    Nothing,
+}
+
+/// What a call's outcome says of a route of `steps` steps.
+pub fn said<T>(outcome: &Result<T, ReplayError>, steps: usize) -> Said {
+    match outcome {
+        Ok(_) => Said::Answered,
+        Err(e) => refused_at(e, steps).map_or(Said::Nothing, |(n, how, status)| Said::Refused(n, how, status)),
+    }
+}
+
 impl Health {
     /// Writes one call's outcome onto the steps it reached. A call that passed says every step answered. A call
     /// refused at step `n` says the steps before it answered and `n` was refused; the steps after it were never asked
     /// and keep what they had. A failure that says nothing of the site writes nothing.
-    pub fn note<T>(&mut self, graph: &Graph, outcome: &Result<T, ReplayError>, at: u64) {
-        let reached = match outcome {
-            Ok(_) => graph.steps.len(),
-            Err(e) => match refused_at(e, graph.steps.len()) {
-                Some((n, how, status)) => {
-                    if let Some(step) = n.checked_sub(1).and_then(|i| graph.steps.get(i)) {
-                        let h = self.steps.entry(key(step)).or_default();
-                        h.refused_at = Some(at);
-                        h.how = Some(how);
-                        h.status = status;
-                        h.refusals += 1;
-                    }
-                    n.saturating_sub(1)
+    pub fn note(&mut self, graph: &Graph, said: Said, at: u64) {
+        let reached = match said {
+            Said::Answered => graph.steps.len(),
+            Said::Refused(n, how, status) => {
+                if let Some(step) = n.checked_sub(1).and_then(|i| graph.steps.get(i)) {
+                    let h = self.steps.entry(key(step)).or_default();
+                    h.refused_at = Some(at);
+                    h.how = Some(how);
+                    h.status = status;
+                    h.refusals += 1;
                 }
-                None => return,
-            },
+                n.saturating_sub(1)
+            }
+            Said::Nothing => return,
         };
         for step in graph.steps.iter().take(reached) {
             let h = self.steps.entry(key(step)).or_default();
@@ -209,7 +226,7 @@ mod tests {
 
     fn door(step: usize) -> ReplayError {
         let door = crate::graph::Door { kind: crate::graph::DoorKind::Unknown, statuses: vec![403], credential: Some("pass".into()), ttl: None, earn: crate::graph::Earn::Recompute };
-        ReplayError::Door { step, url: "https://shop.example.com/api/cart".into(), status: 403, door }
+        ReplayError::Door { step, url: "https://shop.example.com/api/cart".into(), status: 403, door, wall: None }
     }
 
     /// A refusal is written on the step that got it, with how and when: the steps before it answered, the steps after
@@ -218,16 +235,16 @@ mod tests {
     fn a_refusal_lands_on_the_step_that_got_it() {
         let g = chain();
         let mut h = Health::default();
-        h.note(&g, &Ok(()), 100);
+        h.note(&g, said::<()>(&Ok(()), g.steps.len()), 100);
         assert!(g.steps.iter().all(|s| h.of(s).unwrap().answered_at == Some(100)), "a call that passed says every step answered");
-        h.note::<()>(&g, &Err(door(2)), 200);
+        h.note(&g, said::<()>(&Err(door(2)), g.steps.len()), 200);
         let cart = h.of(&g.steps[1]).unwrap();
         assert_eq!((cart.how, cart.status, cart.refused_at, cart.refusals, cart.answered_at), (Some(Refused::Door), Some(403), Some(200), 1, Some(100)));
         assert_eq!(h.of(&g.steps[0]).unwrap().answered_at, Some(200), "the step before it answered in that call");
         assert_eq!(h.of(&g.steps[2]).unwrap().answered_at, Some(100), "the step after it was never asked");
-        h.note::<()>(&g, &Err(door(2)), 300);
+        h.note(&g, said::<()>(&Err(door(2)), g.steps.len()), 300);
         assert_eq!(h.of(&g.steps[1]).unwrap().refusals, 2, "refusals in a row are counted");
-        h.note(&g, &Ok(()), 400);
+        h.note(&g, said::<()>(&Ok(()), g.steps.len()), 400);
         let cart = h.of(&g.steps[1]).unwrap();
         assert_eq!((cart.how, cart.refusals, cart.answered_at, cart.refused_at), (None, 0, Some(400), Some(300)), "an answer clears the refusal and keeps when it was");
     }
@@ -238,17 +255,17 @@ mod tests {
     fn a_refusal_reopens_only_what_stands_on_it() {
         let g = chain();
         let mut h = Health::default();
-        h.note(&g, &Ok(()), 100);
+        h.note(&g, said::<()>(&Ok(()), g.steps.len()), 100);
         assert_eq!(h.stale(&g), Vec::<usize>::new());
         assert_eq!(h.mend_from(&g), None);
-        h.note::<()>(&g, &Err(door(2)), 200);
+        h.note(&g, said::<()>(&Err(door(2)), g.steps.len()), 200);
         assert_eq!(h.stale(&g), vec![1, 2, 3], "the cart, the order that reads it and the receipt that reads the order");
         assert_eq!(h.mend_from(&g), Some(1), "the mend starts at the refused step");
         assert!(!h.of(&g.steps[0]).unwrap().stale(), "the settings read nothing from them: their record stands");
         assert_eq!(session_values_of(&g.steps[1]), vec!["pass".to_string()], "what the refused step was sending of the session is what the mend earns again");
         // A refusal at the last step reopens that step alone.
         let mut h = Health::default();
-        h.note::<()>(&g, &Err(ReplayError::NotAnAnswer { status: 200, why: "a check".into(), challenge: true }), 300);
+        h.note(&g, said::<()>(&Err(ReplayError::NotAnAnswer { status: 200, why: "a check".into(), challenge: true }), g.steps.len()), 300);
         assert_eq!(h.stale(&g), vec![3]);
         assert_eq!(h.of(&g.steps[3]).unwrap().how, Some(Refused::Challenge));
     }
@@ -258,8 +275,8 @@ mod tests {
     fn a_failure_that_is_not_the_sites_writes_nothing() {
         let g = chain();
         let mut h = Health::default();
-        h.note::<()>(&g, &Err(ReplayError::MissingInput("q".into())), 100);
-        h.note::<()>(&g, &Err(ReplayError::Transport("reset".into())), 100);
+        h.note(&g, said::<()>(&Err(ReplayError::MissingInput("q".into())), g.steps.len()), 100);
+        h.note(&g, said::<()>(&Err(ReplayError::Transport("reset".into())), g.steps.len()), 100);
         assert!(h.steps.is_empty());
     }
 
@@ -269,7 +286,7 @@ mod tests {
     fn a_steps_record_follows_the_step_not_its_place() {
         let g = chain();
         let mut h = Health::default();
-        h.note::<()>(&g, &Err(door(2)), 200);
+        h.note(&g, said::<()>(&Err(door(2)), g.steps.len()), 200);
         let mut rebuilt = chain();
         rebuilt.steps.insert(0, step(9, "/api/hello"));
         assert_eq!(h.of(&rebuilt.steps[2]).unwrap().how, Some(Refused::Door));

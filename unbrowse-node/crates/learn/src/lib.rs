@@ -30,6 +30,7 @@ pub mod paging;
 pub mod provenance;
 pub mod proxy;
 pub mod recording;
+pub mod refusal;
 pub mod replay;
 pub mod rung;
 pub mod robots;

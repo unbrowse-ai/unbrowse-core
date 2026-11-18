@@ -529,6 +529,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // variant and status alone (`failure_variant`), the only words of it a bug report may carry.
     let mut refused = None;
     let mut variant = None;
+    // What the call said of the route's steps (`health::Said`): nothing, until a replay of its chain says.
+    let mut said = unbrowse_learn::health::Said::Nothing;
     // The chain a heal found and a retry proved: the route from now on.
     let mut healed = None;
     // What the site answered that says it drifted, where the call learns the route again rather than heal it.
@@ -679,6 +681,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         let steps = route.graph.steps.len();
         variant = answer.as_ref().err().map(|e| failure_variant(e, steps));
+        said = unbrowse_learn::health::said(&answer, steps);
         (answer.map_err(|e| (told(&e, steps), e.to_string())), ledger)
     };
     let ms = t0.elapsed().as_millis() as u64;
@@ -785,7 +788,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
     };
-    record(&route, socket_before, ok, ms, whole.clone(), learned_fields, healed);
+    // A call whose replay passed and whose answer was then found to hold none of the route's records was refused at
+    // its target: the site answered, with no answer.
+    let said = match (said, ok) {
+        (unbrowse_learn::health::Said::Answered, false) => unbrowse_learn::health::Said::Refused(route.graph.steps.len(), unbrowse_learn::health::Refused::NotAnAnswer, None),
+        (said, _) => said,
+    };
+    record(&route, socket_before, ok, ms, whole.clone(), learned_fields, healed, said);
     log_made(&CallMade::of(&route, ok, ms, &made, unbrowse_learn::judge::requests_made() - model_before));
     // The sighting reads the answer whole, as the site sent it, as a later call for another value is read
     // (`learn::confirm::by_its_call`), never the reply's view of it.
@@ -1272,7 +1281,7 @@ fn writes(route: &store::Route) -> bool {
 /// a listed route or the owner's own is repaired too and keeps its place: a listing names a body already published,
 /// which this leaves alone. A route deleted while the call ran stays deleted, and a listing set or ended meanwhile
 /// stays as it was set.
-fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>) {
+fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>, said: unbrowse_learn::health::Said) {
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
     let graph_before = serde_json::to_value(&route.graph).ok();
     let kept = store::update_route(&route.id, |now| {
@@ -1293,6 +1302,8 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
         now.stats.last_ms = Some(ms);
         now.stats.last_at = Some(store::now());
         now.stats.last_error = error;
+        // The call's word on each step it reached, written on the chain as it now stands (a heal's, when it healed).
+        now.stats.health.note(&now.graph, said, store::now());
         if let Some(h) = healed {
             if now.socket.as_ref().and_then(|s| serde_json::to_value(s).ok()) == socket_before {
                 now.socket = Some(h);
@@ -1828,18 +1839,54 @@ mod tests {
         r.listing = Some(store::Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
         store::save_route(&r).unwrap();
 
-        record(&r, None, true, 1, None, None, Some(chain("https://shop.example/new")));
+        record(&r, None, true, 1, None, None, Some(chain("https://shop.example/new")), unbrowse_learn::health::Said::Nothing);
         let kept = store::load_route("healed").unwrap();
         assert_eq!(kept.graph.steps[0].url, "https://shop.example/new");
         assert!(kept.listing.is_some_and(|l| l.live), "the route keeps its place");
 
         // The copy this call ran is older than what's on disk now.
-        record(&r, None, true, 1, None, None, Some(chain("https://shop.example/late")));
+        record(&r, None, true, 1, None, None, Some(chain("https://shop.example/late")), unbrowse_learn::health::Said::Nothing);
         assert_eq!(store::load_route("healed").unwrap().graph.steps[0].url, "https://shop.example/new", "a route changed meanwhile keeps the change");
 
         let now = store::load_route("healed").unwrap();
-        record(&now, None, false, 1, None, None, None);
+        record(&now, None, false, 1, None, None, None, unbrowse_learn::health::Said::Nothing);
         assert_eq!(store::load_route("healed").unwrap().graph.steps[0].url, "https://shop.example/new", "a call with no proved heal changes nothing");
+    }
+
+    /// A refusal is written on the step that got it, in the route's own record: which step, how, with what status and
+    /// when. The step before it answered in that call; the route's last error alone no longer has to say all of that.
+    /// The next call that passes clears it and keeps when it was.
+    #[test]
+    fn a_refusal_is_recorded_on_the_step_that_got_it() {
+        use unbrowse_learn::health::{Refused, Said};
+        store::scratch_home("run-step-health");
+        let mut r = route();
+        r.id = "stepped".into();
+        r.graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/me", "fields": [], "needs_browser": false },
+            { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/list?q=lamp", "fields": [], "needs_browser": false }
+        ]}))
+        .unwrap();
+        store::save_route(&r).unwrap();
+
+        record(&r, None, false, 1, Some("step 2 met the site's door".into()), None, None, Said::Refused(2, Refused::Door, Some(403)));
+        let kept = store::load_route("stepped").unwrap();
+        let (me, list) = (kept.stats.health.of(&kept.graph.steps[0]).expect("the first step"), kept.stats.health.of(&kept.graph.steps[1]).expect("the refused step"));
+        assert!(me.answered_at.is_some() && !me.stale(), "the step before the refusal answered: {me:?}");
+        assert_eq!((list.how, list.status, list.refusals), (Some(Refused::Door), Some(403), 1), "{list:?}");
+        assert!(list.refused_at.is_some() && list.answered_at.is_none());
+        assert_eq!(kept.stats.health.stale(&kept.graph), vec![1]);
+        assert!(kept.stats.health.steps.keys().any(|k| k == "GET https://shop.example/api/list"), "a step is named without the values it was asked with: {:?}", kept.stats.health.steps.keys());
+
+        record(&kept, None, true, 1, None, None, None, Said::Answered);
+        let kept = store::load_route("stepped").unwrap();
+        let list = kept.stats.health.of(&kept.graph.steps[1]).unwrap();
+        assert!(!list.stale() && list.answered_at.is_some() && list.refused_at.is_some() && list.refusals == 0, "{list:?}");
+
+        // A failure that says nothing of the site leaves the record as it was.
+        let before = kept.stats.health.clone();
+        record(&kept, None, false, 1, Some("no value given".into()), None, None, Said::Nothing);
+        assert_eq!(store::load_route("stepped").unwrap().stats.health, before);
     }
 
     /// A route's body is learned from the walks its graph is: a heal's chain, found on a walk of its own, takes the
@@ -1864,9 +1911,9 @@ mod tests {
         let r = bodied("https://shop.example/old");
         store::save_route(&r).unwrap();
         assert_eq!(store::load_route("bodied").unwrap().body, r.body, "a body is kept on the route's record");
-        record(&r, None, true, 1, None, None, None);
+        record(&r, None, true, 1, None, None, None, unbrowse_learn::health::Said::Nothing);
         assert!(store::load_route("bodied").unwrap().body.is_some(), "a call that healed nothing keeps it");
-        record(&store::load_route("bodied").unwrap(), None, true, 1, None, None, Some(chain("https://shop.example/new")));
+        record(&store::load_route("bodied").unwrap(), None, true, 1, None, None, Some(chain("https://shop.example/new")), unbrowse_learn::health::Said::Nothing);
         let healed = store::load_route("bodied").unwrap();
         assert_eq!(healed.graph.steps[0].url, "https://shop.example/new");
         assert!(healed.body.is_none(), "the heal's chain is from another walk, and the body goes");
@@ -2024,7 +2071,7 @@ mod tests {
         let mut r = read_route("once", url);
         r.provisional = true;
         store::save_route(&r).unwrap();
-        let mark = |ok: bool| record(&r, None, ok, 1, None, None, None);
+        let mark = |ok: bool| record(&r, None, ok, 1, None, None, None, unbrowse_learn::health::Said::Nothing);
         let provisional = || store::load_route("once").unwrap().provisional;
         mark(true);
         mark(true);
@@ -2342,12 +2389,12 @@ mod tests {
         store::save_route(&r).unwrap();
         // The call began with `r`; meanwhile the owner delisted it.
         store::update_route("r1", |now| now.listing.as_mut().unwrap().live = false).unwrap();
-        record(&r, None, true, 10, None, None, None);
+        record(&r, None, true, 10, None, None, None, unbrowse_learn::health::Said::Nothing);
         let now = store::load_route("r1").unwrap();
         assert!(!now.listing.unwrap().live);
         assert_eq!(now.stats.calls, 1);
         store::delete_route("r1").unwrap();
-        record(&r, None, true, 10, None, None, None);
+        record(&r, None, true, 10, None, None, None, unbrowse_learn::health::Said::Nothing);
         assert!(store::load_route("r1").is_none());
     }
 
