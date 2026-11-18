@@ -705,6 +705,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // of the call that read it too.
     let mut secrets = filled.secrets.clone();
     secrets.extend(crate::browse::secrets_of(&unbrowse_learn::identity::site_of(&route.site)));
+    // Nor a session the site's jar filled in at call time, which a site may say back (a debug block, a "signed in
+    // as" line): the agent reads the jar entry's name in its place. A value too short to be a session is left alone.
+    secrets.extend(jar_secrets(&route.graph));
     let scrub = Scrub(&secrets);
     let mut truncated = None;
     let mut shown = None;
@@ -1368,6 +1371,18 @@ pub fn failure_variant(e: &unbrowse_learn::ReplayError, steps: usize) -> String 
 
 /// Puts the reference back wherever a call's answer or error says a secret the vault filled in: as it was sent, or
 /// as an address, a form or a JSON string carries it.
+/// The shortest jar value read as a session: shorter ones (`en`, `1`, a currency) are a site's settings, and taking them
+/// out of an answer would change what it says.
+const JAR_SECRET_LEN: usize = 12;
+
+/// The values the jar of `graph`'s site holds that a call may send as a session, each with the name the reply shows
+/// in its place (`jar:<name>`).
+fn jar_secrets(graph: &unbrowse_learn::Graph) -> Vec<(String, String)> {
+    let Some(host) = unbrowse_learn::client::jar_name(graph) else { return Vec::new() };
+    let jar: HashMap<String, String> = store::read_json(&store::jar_path(&host), &unbrowse_files::JAR);
+    jar.into_iter().filter(|(_, v)| v.chars().count() >= JAR_SECRET_LEN).map(|(name, v)| (v, format!("jar:{name}"))).collect()
+}
+
 struct Scrub<'a>(&'a [(String, String)]);
 
 impl Scrub<'_> {
@@ -2437,5 +2452,259 @@ mod tests {
         let text = got.data.as_ref().unwrap()["text"].as_str().unwrap_or_default().to_string();
         assert!(text.contains("Open Government Partnership"), "{:?}", got.data);
         assert!(store::load_route("page").unwrap().fields.iter().any(|f| f == "text"), "the new fields are kept");
+    }
+
+    /// A local site that answers by what it was asked: `answer(path and query, the Cookie header)` is the status, the
+    /// extra header lines and the body of its reply. The log holds each request as `path?query | cookie`. Its port.
+    fn site_by(answer: fn(&str, &str) -> (u16, &'static str, String)) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in site.incoming().flatten() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut cookie = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("cookie:") {
+                        cookie = line[7..].trim().to_string();
+                    }
+                }
+                let at = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                log.lock().unwrap().push(format!("{at} | {cookie}"));
+                let (status, header, body) = answer(&at, &cookie);
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{header}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (port, seen)
+    }
+
+    /// Every way a call can fail is said to its caller in its own words, with the step it failed at, and a bug report
+    /// gets only the variant: the door says what it is and what earns a way through, a value the node's session lacks
+    /// says the page must be walked again, a refusal says the call wasn't made.
+    #[test]
+    fn each_failure_is_told_in_its_own_words_and_counted_under_its_variant() {
+        use unbrowse_learn::ReplayError as E;
+        let url = || "https://shop.example/api/x".to_string();
+        let door = unbrowse_learn::graph::Door { kind: unbrowse_learn::graph::DoorKind::Cloudflare, statuses: vec![403], credential: Some("cf_clearance".into()), ttl: None, earn: unbrowse_learn::graph::Earn::BrowserOrOwner };
+        let loc = || unbrowse_learn::Loc::Header("x-sig".into());
+        let said = |e: E| told(&e, 3);
+        let door_said = said(E::Door { step: 2, url: url(), status: 403, door: door.clone() });
+        assert!(door_said.starts_with("step 2 of 3 answered 403: the site's door") && door_said.contains("cf_clearance") && door_said.contains("the owner's hand"), "{door_said}");
+        assert_eq!(said(E::NeedsBrowser { step: 1, url: url(), loc: loc() }), "step 1 of 3 needs a browser: the page computes a value it sends");
+        assert_eq!(said(E::MissingInput("city".into())), "no value given for input `city`");
+        assert_eq!(said(E::MissingMinted("sid".into())), "the node's session holds no `sid`; the site's page must be walked again");
+        assert_eq!(said(E::SourceMissing { step: 2, url: url(), loc: loc() }), "step 2 of 3 takes a value from an earlier answer, and it wasn't there");
+        assert_eq!(said(E::UnsupportedBody { step: 1, url: url() }), "step 1 of 3 has a body that can't be replayed yet");
+        assert_eq!(said(E::BreaksBody { step: 2, url: url(), part: "file".into() }), "step 2 of 3: the value for `file` would break the request's body, so it wasn't sent");
+        assert_eq!(said(E::ShapeMismatch { expected: serde_json::json!({}), got: serde_json::json!([]) }), "the target answered, but not in the recorded shape");
+        assert_eq!(said(E::NotAnAnswer { status: 200, why: "an empty page".into(), challenge: false }), "an empty page");
+        assert_eq!(said(E::Transport("EOF".into())), "a request did not complete");
+        assert_eq!(said(E::BadUrl("x".into())), "a request of the route couldn't be made");
+        assert_eq!(said(E::File { input: "photo".into(), reason: "not in the file root".into() }), "file input `photo`: not in the file root");
+        assert_eq!(said(E::Refused("excluded".into())), "the call wasn't made: excluded");
+        assert_eq!(said(E::RefusedHop("a private address".into())), "the site answered, and where it sent the call was refused: a private address");
+        assert_eq!(said(E::Failed { step: 2, url: url(), status: 401, body: String::new() }), "step 2 of 3 answered 401");
+        assert_eq!(said(E::Failed { step: 3, url: url(), status: 503, body: String::new() }), "the site answered 503");
+        let variant = |e: E| failure_variant(&e, 3);
+        assert_eq!(variant(E::Door { step: 2, url: url(), status: 403, door }), "Door: step 2 of 3 answered 403 (Cloudflare)");
+        assert_eq!(variant(E::SourceMissing { step: 2, url: url(), loc: loc() }), "SourceMissing: step 2 of 3");
+        assert_eq!(variant(E::UnsupportedBody { step: 1, url: url() }), "UnsupportedBody: step 1 of 3");
+        assert_eq!(variant(E::BreaksBody { step: 2, url: url(), part: "file".into() }), "BreaksBody: step 2 of 3");
+        assert_eq!(variant(E::ShapeMismatch { expected: serde_json::json!({}), got: serde_json::json!([]) }), "ShapeMismatch");
+        assert_eq!(variant(E::BadUrl("x".into())), "BadUrl");
+        assert_eq!(variant(E::RefusedHop("a private address".into())), "RefusedHop");
+        assert_eq!(variant(E::File { input: "photo".into(), reason: "r".into() }), "File");
+        assert_eq!(variant(E::Refused("excluded".into())), "Refused");
+    }
+
+    /// A page served without the data its script would fetch says 200 and holds the request's key: the call fails
+    /// and says the list is not there, rather than handing back the frame as if it were the answer.
+    #[test]
+    fn an_answer_with_none_of_the_records_the_route_returns_is_a_failure_that_says_so() {
+        store::scratch_home("run-frame-lacks");
+        let port = test_site(vec![
+            ("/frame", 200, "application/json", serde_json::json!({ "request": { "key": "abc" } }).to_string()),
+            ("/full", 200, "application/json", serde_json::json!({ "request": { "key": "abc" }, "rows": [{ "name": "a" }] }).to_string()),
+        ]);
+        for id in ["frame", "full"] {
+            let mut r = read_route(id, &format!("http://127.0.0.1:{port}/{id}"));
+            r.fields = vec!["rows[].name".into()];
+            store::save_route(&r).unwrap();
+        }
+        let lacks = call("frame", &HashMap::new(), "You").unwrap();
+        assert!(!lacks.ok && lacks.data.is_none(), "{:?}", lacks.data);
+        assert_eq!(lacks.error.as_deref(), Some("the site answered with the frame of its answer and none of the records this route returns: its list is not there at all"));
+        let has = call("full", &HashMap::new(), "You").unwrap();
+        assert!(has.ok, "{:?}", has.error);
+    }
+
+    /// A route that hears its caller, asked another value than it was learned on, is first asked plainly (no browser
+    /// to heal it): a plain answer is the call's, asked once; the site's "not found" for that value, while it still
+    /// answers the route's own, is its answer, after one more ask for the value it was learned on and no more.
+    #[test]
+    fn a_route_that_hears_its_caller_is_asked_plainly_before_a_browser_mends_it() {
+        store::scratch_home("run-plain-ask");
+        let (port, seen) = site_by(|at, _| match at {
+            a if a.contains("q=cats") => (200, "", serde_json::json!({ "rows": [{ "name": "cat" }] }).to_string()),
+            a if a.contains("q=dogs") => (200, "", serde_json::json!({ "rows": [{ "name": "dog" }] }).to_string()),
+            _ => (404, "", serde_json::json!({ "error": "not found" }).to_string()),
+        });
+        let url = format!("http://127.0.0.1:{port}/rows?q=cats");
+        let mut r: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "hears", "site": "127.0.0.1", "what": "list rows", "method": "GET", "path": "/rows?q={q}",
+            "root": url, "inputs": [{ "name": "q", "secret": false, "default": "cats" }], "steps": 1, "browser_assisted": false, "walk_without_fragment": true,
+            "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/rows?q={{q}}"), "needs_browser": false,
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "cats" }] }] }
+        }))
+        .unwrap();
+        r.heard.probed = true;
+        r.fields = vec!["rows[].name".into()];
+        store::save_route(&r).unwrap();
+        let ask = |q: &str| call("hears", &HashMap::from([("q".to_string(), q.to_string())]), "You").unwrap();
+        let dogs = ask("dogs");
+        assert!(dogs.ok, "{:?}", dogs.error);
+        assert_eq!(dogs.data.as_ref().unwrap()["rows"][0]["name"], "dog");
+        assert_eq!(seen.lock().unwrap().len(), 1, "a plain answer is the call's answer, asked once: {:?}", seen.lock().unwrap());
+        seen.lock().unwrap().clear();
+        let none = crate::learn::own_asks::asking(&[crate::learn::own_asks::Ask::Recheck], || ask("zzz"));
+        assert!(!none.ok && none.error.as_deref().unwrap_or_default().starts_with("the site answered 404"), "{:?}", none.error);
+        let asks = seen.lock().unwrap().clone();
+        assert!(asks.len() == 2 && asks[0].contains("q=zzz") && asks[1].contains("q=cats"), "asked its value, then its own once more, and no more: {asks:?}");
+    }
+
+    /// One plain ask of a route's graph, as a learn-time probe makes it: the site's answer when it answers, nothing
+    /// when it refuses.
+    #[test]
+    fn a_plain_ask_gives_the_sites_answer_or_nothing() {
+        store::scratch_home("run-asked-plainly");
+        let port = test_site(vec![("/ok", 200, "application/json", serde_json::json!({ "rows": [1, 2] }).to_string()), ("/bad", 500, "application/json", "{}".to_string())]);
+        let ok = read_route("ok", &format!("http://127.0.0.1:{port}/ok"));
+        let bad = read_route("bad", &format!("http://127.0.0.1:{port}/bad"));
+        assert_eq!(asked_plainly(&ok.graph, &HashMap::new()), Some(serde_json::json!({ "rows": [1, 2] })));
+        assert_eq!(asked_plainly(&bad.graph, &HashMap::new()), None);
+    }
+
+    /// The whole answers a cut reply points to are kept for the newest few only: the oldest are removed as new ones
+    /// are written, so the folder never grows without end.
+    #[test]
+    fn only_the_newest_whole_answers_are_kept() {
+        let home = store::scratch_home("run-keep-whole");
+        let mut paths = Vec::new();
+        for i in 0..24 {
+            paths.push(keep_whole(&format!("route-{i:02}"), &serde_json::json!({ "n": i })).expect("kept"));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let left = std::fs::read_dir(home.join("answers")).unwrap().flatten().count();
+        assert_eq!(left, 20, "the newest twenty");
+        assert!(!std::path::Path::new(&paths[0]).exists() && std::path::Path::new(&paths[23]).exists(), "the oldest went, the newest stays");
+    }
+
+    /// A reply a do wraps (its `result` is a call's answer) that is over the ceiling is cut again, and its outcome
+    /// says it was cut and where that was read.
+    #[test]
+    fn a_wrapped_answer_over_the_ceiling_is_cut_and_says_where() {
+        store::scratch_home("run-wrapped-cut");
+        let rows: Vec<serde_json::Value> = (0..2000).map(|i| serde_json::json!({ "id": i, "text": "w".repeat(60) })).collect();
+        let mut reply = serde_json::json!({ "ok": true, "result": { "ok": true, "outcome": "answered", "data": { "rows": rows }, "route_id": "r1" } });
+        held_to_ceiling(&mut reply);
+        assert!(size(&reply) <= REPLY_BUDGET + REPLY_BUDGET / 10, "{}", size(&reply));
+        let answer = &reply["result"];
+        assert_eq!(answer["outcome"], crate::outcome::Outcome::AnsweredCut.word());
+        assert_eq!(answer["outcome_from"], "result.truncated");
+        assert!(answer["truncated"]["cuts"].as_array().is_some_and(|c| c.iter().any(|c| c["at"] == "/rows" && c["total"] == 2000)), "{}", answer["truncated"]);
+        assert_eq!(reply["outcome"], serde_json::Value::Null, "only the answer's own outcome says it");
+    }
+
+    /// The owner is shown a route's session values, a piece of their value and a form body as they are sent; a body
+    /// too long to show means the owner is not asked at all.
+    #[test]
+    fn the_consent_question_shows_a_session_value_a_piece_and_a_form_body() {
+        let step = |fields: serde_json::Value, body: serde_json::Value| -> unbrowse_learn::Graph {
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{ "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/api/order", "needs_browser": false, "foreign": true, "fields": fields, "body": body }] })).unwrap()
+        };
+        let fields = serde_json::json!([
+            { "loc": { "in": "cookie", "key": "sid" }, "class": "minted", "name": "sid" },
+            { "loc": { "in": "query", "key": "day" }, "class": "piece", "input": "when", "from": 0, "len": 10 }
+        ]);
+        let q = consent_question("shop.example", "https://shop.example/", &step(fields.clone(), serde_json::json!({ "kind": "form", "fields": [["item", "lamp"], ["note", null]] }))).expect("described");
+        assert!(q.contains("cookie sid: your session's sid"), "{q}");
+        assert!(q.contains("query day: characters 1 to 10 of your agent's value for when"), "{q}");
+        assert!(q.contains("form body: item=lamp&note={value above}"), "{q}");
+        let long = "x".repeat(ASK_BODY_CHARS);
+        assert_eq!(consent_question("shop.example", "https://shop.example/", &step(fields, serde_json::json!({ "kind": "form", "fields": [["item", long]] }))), None, "a form body too long to show");
+    }
+
+    /// A shared route the question can't describe runs with none of the owner's session, and they are never asked.
+    #[test]
+    fn a_shared_route_the_owner_cannot_be_shown_whole_is_never_asked_about() {
+        store::scratch_home("run-undescribable");
+        let mut r = route();
+        r.site = "shop.example.com".into();
+        r.graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{ "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example.com/api/x", "needs_browser": false, "foreign": true,
+            "fields": [{ "loc": { "in": "header", "key": "x-sig" }, "class": "computed" }] }] })).unwrap();
+        r.fetched = Some(store::Fetched { entry_id: "0x1".into(), route_id: "r".into(), agent_id: "7".into(), content_id: "sha256:ab".into(), listed_as: "x".into(), fetched_at: 1 });
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        store::write_json(&store::jar_path("shop.example.com"), &unbrowse_files::JAR, &HashMap::from([("sid", "owners")])).unwrap();
+        let asked = std::cell::Cell::new(false);
+        assert!(owner_session_for(&r, &run_graph(&r), &mut |_| { asked.set(true); Ok(()) }).is_none());
+        assert!(!asked.get(), "the owner is not asked about what can't be shown them");
+    }
+
+    /// A route of one step that sends the session cookie `sid` the jar holds, on the test site at `port`.
+    fn session_route(id: &str, port: u16, path: &str) -> store::Route {
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let r: store::Route = serde_json::from_value(serde_json::json!({
+            "id": id, "site": "127.0.0.1", "what": "read my account", "method": "GET", "path": path,
+            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url, "needs_browser": false,
+                "fields": [{ "loc": { "in": "cookie", "key": "sid" }, "class": "minted", "name": "sid" }] }] }
+        }))
+        .unwrap();
+        store::save_route(&r).unwrap();
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        store::write_json(&store::jar_path("127.0.0.1"), &unbrowse_files::JAR, &HashMap::from([("sid", "JAR-SESSION-7f3a91")])).unwrap();
+        r
+    }
+
+    /// A site that turns a call away because the session is not good any more (401) is told to the caller as what it
+    /// answered, in the site's words, and never with the session value the call sent.
+    #[test]
+    fn a_call_the_site_turns_away_says_what_the_site_answered_and_never_the_session_it_sent() {
+        store::scratch_home("run-turned-away");
+        let (port, seen) = site_by(|_, cookie| (401, "", serde_json::json!({ "error": "session expired", "you_sent": cookie }).to_string()));
+        session_route("gone", port, "/me");
+        let r = call("gone", &HashMap::new(), "You").unwrap();
+        assert!(seen.lock().unwrap().iter().any(|s| s.contains("sid=JAR-SESSION-7f3a91")), "the call carried the jar's session: {:?}", seen.lock().unwrap());
+        assert!(!r.ok && r.data.is_none());
+        let said = r.error.unwrap_or_default();
+        assert!(said.contains("401") && said.contains("session expired"), "{said}");
+        assert!(!said.contains("JAR-SESSION-7f3a91"), "the error carries the session value: {said}");
+    }
+
+    /// The session the jar filled in at call time never reaches the agent, though the site's answer says it back (a
+    /// debug block, a "signed in as" line): the reply names the jar's entry in its place. A value too short to be a
+    /// session is the site's own word and stays.
+    #[test]
+    fn a_session_the_jar_filled_in_never_comes_back_in_the_reply_though_the_site_echoes_it() {
+        store::scratch_home("run-jar-echo");
+        let (port, seen) = site_by(|_, cookie| (200, "", serde_json::json!({ "hello": "owner", "lang": "en", "debug": { "cookie": cookie }, "rows": [{ "name": format!("seen {cookie}") }] }).to_string()));
+        session_route("echo", port, "/me");
+        store::write_json(&store::jar_path("127.0.0.1"), &unbrowse_files::JAR, &HashMap::from([("sid", "JAR-SESSION-7f3a91"), ("lang", "en")])).unwrap();
+        let r = call("echo", &HashMap::new(), "You").unwrap();
+        assert!(seen.lock().unwrap().iter().any(|s| s.contains("sid=JAR-SESSION-7f3a91")), "the call carried the jar's session: {:?}", seen.lock().unwrap());
+        assert!(r.ok, "{:?}", r.error);
+        let reply = serde_json::to_string(&r).unwrap();
+        assert!(!reply.contains("JAR-SESSION-7f3a91"), "the jar's session came back to the agent: {reply}");
+        assert_eq!(r.data.as_ref().unwrap()["lang"], "en", "a short value is the site's word, not a session: {reply}");
     }
 }
