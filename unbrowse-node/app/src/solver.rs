@@ -118,7 +118,6 @@ impl Solver {
         let task_id = created.get("taskId").cloned().ok_or("createTask: no taskId in the answer")?;
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            std::thread::sleep(Duration::from_secs(3));
             let res: Value = http
                 .post(format!("{}/getTaskResult", self.url))
                 .json(&json!({ "clientKey": self.key, "taskId": task_id }))
@@ -132,6 +131,7 @@ impl Solver {
                     if Instant::now() > deadline {
                         return Err("solver did not answer in time".into());
                     }
+                    std::thread::sleep(Duration::from_secs(3));
                 }
             }
         }
@@ -193,12 +193,76 @@ mod tests {
         assert!(matches!(token_from_result(&json!({ "errorId": 0, "status": "ready", "solution": {} })), Poll::Failed(_)), "ready with no token is a failure");
         // the alternate token field names the compatible services use
         assert!(matches!(token_from_result(&json!({ "errorId": 0, "status": "ready", "solution": { "token": "T" } })), Poll::Ready(t) if t == "T"));
+        // an unknown status is a failure, not a silent pass
+        assert!(matches!(token_from_result(&json!({ "errorId": 0, "status": "queued" })), Poll::Failed(e) if e.contains("queued")));
     }
 
-    /// Absent config, there is no solver source: `clearance_token` is `None`, never a prompt, never a panic.
+    /// A tiny HTTP stand-in for a solver: it answers `createTask` and `getTaskResult` with whatever the responder
+    /// returns for each, one TCP connection per request (the client sends `Connection: close`).
+    fn mock_solver(responder: impl Fn(&str) -> String + Send + 'static) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let which = if req.contains("createTask") { "createTask" } else { "getTaskResult" };
+                let body = responder(which);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        url
+    }
+
+    /// The solver end to end through the config pointer: a configured endpoint drives a token; a solver that refuses
+    /// the task is an honest `None`; absent config is an honest `None`. No vendor, no site, no owner prompt.
     #[test]
-    fn no_config_means_no_solver_source() {
-        // the env is not set in the test process; HOME may hold a real config, so this asserts only the env path's shape
+    fn the_configured_solver_drives_clearance_end_to_end() {
         assert!(from_pair("").is_none());
+
+        // (a) a configured solver that makes a task and returns a ready token
+        let ok = mock_solver(|which| match which {
+            "createTask" => r#"{"errorId":0,"taskId":7}"#.to_string(),
+            _ => r#"{"errorId":0,"status":"ready","solution":{"gRecaptchaResponse":"0cAFok"}}"#.to_string(),
+        });
+        std::env::set_var("UNBROWSE_CAPTCHA_SOLVER", format!("{ok}|key"));
+        assert_eq!(clearance_token("6LeKEY", "https://shop.example/punish", Some("walk")).as_deref(), Some("0cAFok"));
+
+        // (b) a solver that refuses the task — an honest None, never a prompt
+        let bad = mock_solver(|_| r#"{"errorId":1,"errorCode":"ERROR_KEY_DOES_NOT_EXIST"}"#.to_string());
+        std::env::set_var("UNBROWSE_CAPTCHA_SOLVER", format!("{bad}|key"));
+        assert!(clearance_token("s", "https://shop.example/punish", None).is_none());
+
+        // (d) a task still processing on the first poll, ready on the second — exercises the wait-and-retry path
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = polls.clone();
+        let slow = mock_solver(move |which| match which {
+            "createTask" => r#"{"errorId":0,"taskId":9}"#.to_string(),
+            _ if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => r#"{"errorId":0,"status":"processing"}"#.to_string(),
+            _ => r#"{"errorId":0,"status":"ready","solution":{"gRecaptchaResponse":"0cAFlate"}}"#.to_string(),
+        });
+        std::env::set_var("UNBROWSE_CAPTCHA_SOLVER", format!("{slow}|key"));
+        assert_eq!(clearance_token("s", "https://shop.example/punish", None).as_deref(), Some("0cAFlate"));
+
+        // (c) no solver configured (blank env, a config dir with no solver.json) — an honest None
+        std::env::set_var("UNBROWSE_CAPTCHA_SOLVER", "");
+        let empty = std::env::temp_dir().join(format!("ub-no-solver-{}", std::process::id()));
+        std::env::set_var("XDG_CONFIG_HOME", &empty);
+        assert!(configured().is_none());
+        assert!(clearance_token("s", "u", None).is_none());
+
+        // config_dir prefers XDG, and falls back to HOME when XDG is unset
+        assert_eq!(config_dir(), Some(empty.clone()));
+        std::env::remove_var("XDG_CONFIG_HOME");
+        assert!(config_dir().is_some()); // HOME is set in any normal environment
+        std::env::remove_var("UNBROWSE_CAPTCHA_SOLVER");
     }
 }
