@@ -70,7 +70,7 @@
       },
       {
         "name": "deployed rpc gateway: answers, refuses a membership without a Privy token, a non-member's pass and a pass for another network",
-        "cmd": "cd unbrowse-rpc && npm ci && node gate.mjs https://unbrowse-rpc-staging.lewistham9x.workers.dev",
+        "cmd": "cd unbrowse-rpc && npm ci && node gate.mjs https://rpc-staging.unbrowse.ai",
         "marker": "RPC_GATE_OK",
         "timeout_s": 180
       }
@@ -121,7 +121,7 @@
         },
         {
           "name": "the deployed staging rpc gateway's refusals",
-          "cmd": "cd unbrowse-rpc && npm ci && node gate.mjs https://unbrowse-rpc-staging.lewistham9x.workers.dev",
+          "cmd": "cd unbrowse-rpc && npm ci && node gate.mjs https://rpc-staging.unbrowse.ai",
           "marker": "RPC_GATE_OK",
           "timeout_s": 180
         }
