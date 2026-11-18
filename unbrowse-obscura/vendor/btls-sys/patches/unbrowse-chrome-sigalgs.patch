@@ -1,0 +1,96 @@
+diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
+index dd81949..21826a8 100644
+--- a/include/openssl/ssl.h
++++ b/include/openssl/ssl.h
+@@ -5263,6 +5263,11 @@ OPENSSL_EXPORT void SSL_set_retain_only_sha256_of_client_certs(SSL *ssl,
+ OPENSSL_EXPORT void SSL_CTX_set_retain_only_sha256_of_client_certs(SSL_CTX *ctx,
+                                                                    int enable);
+ 
++// SSL_CTX_set_chrome_sigalg_prefix (Unbrowse) configures whether a ClientHello from |ctx| starts its
++// signature_algorithms the way Chrome's does: GREASE (when enabled), then ML-DSA-44/65/87. They are advertised
++// only; a server selecting one is refused.
++OPENSSL_EXPORT void SSL_CTX_set_chrome_sigalg_prefix(SSL_CTX *ctx, int enabled);
++
+ // SSL_CTX_set_grease_enabled configures whether sockets on |ctx| should enable
+ // GREASE. See RFC 8701.
+ OPENSSL_EXPORT void SSL_CTX_set_grease_enabled(SSL_CTX *ctx, int enabled);
+diff --git a/ssl/extensions.cc b/ssl/extensions.cc
+index 1240cc6..4c0dd2f 100644
+--- a/ssl/extensions.cc
++++ b/ssl/extensions.cc
+@@ -994,8 +994,23 @@ static bool ext_sigalgs_add_clienthello(const SSL_HANDSHAKE *hs, CBB *out,
+   CBB contents, sigalgs_cbb;
+   if (!CBB_add_u16(out_compressible, TLSEXT_TYPE_signature_algorithms) ||
+       !CBB_add_u16_length_prefixed(out_compressible, &contents) ||
+-      !CBB_add_u16_length_prefixed(&contents, &sigalgs_cbb) ||
+-      !tls12_add_verify_sigalgs(hs, &sigalgs_cbb) ||
++      !CBB_add_u16_length_prefixed(&contents, &sigalgs_cbb)) {
++    return false;
++  }
++  // Unbrowse: Chrome's prefix (see SSL_CTX_set_chrome_sigalg_prefix).
++  if (hs->ssl->ctx->chrome_sigalg_prefix) {
++    if (hs->ssl->ctx->grease_enabled &&
++        !CBB_add_u16(&sigalgs_cbb, ssl_get_grease_value(hs, ssl_grease_sigalg))) {
++      return false;
++    }
++    static const uint16_t kChromeMLDSA[] = {0x0904, 0x0905, 0x0906};
++    for (uint16_t sigalg : kChromeMLDSA) {
++      if (!CBB_add_u16(&sigalgs_cbb, sigalg)) {
++        return false;
++      }
++    }
++  }
++  if (!tls12_add_verify_sigalgs(hs, &sigalgs_cbb) ||
+       !CBB_flush(out_compressible)) {
+     return false;
+   }
+diff --git a/ssl/internal.h b/ssl/internal.h
+index c80e565..e8e2a25 100644
+--- a/ssl/internal.h
++++ b/ssl/internal.h
+@@ -1612,7 +1612,9 @@ enum ssl_grease_index_t {
+   ssl_grease_version,
+   ssl_grease_ticket_extension,
+   ssl_grease_ech_config_id,
+-  ssl_grease_last_index = ssl_grease_ech_config_id,
++  // Unbrowse: Chrome sends a GREASE value first in signature_algorithms.
++  ssl_grease_sigalg,
++  ssl_grease_last_index = ssl_grease_sigalg,
+ };
+ 
+ enum tls12_server_hs_state_t {
+@@ -4047,6 +4049,11 @@ struct ssl_ctx_st : public bssl::RefCounted<ssl_ctx_st> {
+   bool grease_enabled : 1;
+ 
+   // permute_extensions is whether to permute extensions when sending messages.
++  // Unbrowse: chrome_sigalg_prefix is whether the ClientHello's signature_algorithms starts the way Chrome's does:
++  // a GREASE value (when GREASE is on), then ML-DSA-44/65/87. Advertised only: a server that picks ML-DSA is
++  // refused by tls12_check_peer_sigalg, which checks against the verify list without them.
++  bool chrome_sigalg_prefix : 1;
++
+   bool permute_extensions : 1;
+ 
+   // As a client by default we will send a non post-quantum share and
+diff --git a/ssl/ssl_lib.cc b/ssl/ssl_lib.cc
+index 117b9c9..1e78014 100644
+--- a/ssl/ssl_lib.cc
++++ b/ssl/ssl_lib.cc
+@@ -397,6 +397,7 @@ ssl_ctx_st::ssl_ctx_st(const SSL_METHOD *ssl_method)
+       channel_id_enabled(false),
+       grease_enabled(false),
+       permute_extensions(false),
++      chrome_sigalg_prefix(false),
+       disable_second_keyshare(false),
+       allow_unknown_alpn_protos(false),
+       false_start_allowed_without_alpn(false),
+@@ -3148,6 +3149,10 @@ void SSL_CTX_set_retain_only_sha256_of_client_certs(SSL_CTX *ctx, int enabled) {
+   ctx->retain_only_sha256_of_client_certs = !!enabled;
+ }
+ 
++void SSL_CTX_set_chrome_sigalg_prefix(SSL_CTX *ctx, int enabled) {
++  ctx->chrome_sigalg_prefix = !!enabled;
++}
++
+ void SSL_CTX_set_grease_enabled(SSL_CTX *ctx, int enabled) {
+   ctx->grease_enabled = !!enabled;
+ }

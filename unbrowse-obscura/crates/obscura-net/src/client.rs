@@ -297,7 +297,8 @@ impl ResourceRequest {
 
     pub(crate) fn accept(&self) -> &'static str {
         match self.resource_type {
-            ResourceType::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+            // Unbrowse: Chrome 158's navigation accept (it advertises JPEG XL); a document's own body is HTML either way.
+            ResourceType::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
             ResourceType::Stylesheet => "text/css,*/*;q=0.1",
             // AVIF is intentionally omitted until obscura's decoder can paint
             // it. Advertising a format and then discarding the selected body

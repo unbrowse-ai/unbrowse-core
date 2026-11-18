@@ -12,7 +12,7 @@ members = [
     "crates/obscura-cli",
     "crates/obscura",
 ]
-exclude = ["vendor/taffy", "vendor/cosmic-text", "vendor/wreq-util"]
+exclude = ["vendor/taffy", "vendor/cosmic-text", "vendor/wreq-util", "vendor/wreq", "vendor/btls-sys"]
 
 [workspace.package]
 version = "0.1.0"
@@ -72,3 +72,9 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# Unbrowse: wreq vendored for the trust_anchors TLS extension Chrome sends (vendor/wreq/src/tls.rs).
+[patch.crates-io]
+wreq = { path = "vendor/wreq" }
+# Unbrowse: btls-sys vendored for patches/unbrowse-chrome-sigalgs.patch (Chrome's ML-DSA + GREASE sigalgs).
+btls-sys = { path = "vendor/btls-sys" }

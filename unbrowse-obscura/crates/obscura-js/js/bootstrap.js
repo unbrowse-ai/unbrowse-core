@@ -879,6 +879,58 @@ const _consoleObjectId = (value) => {
   store[objectId] = value;
   return objectId;
 };
+// Unbrowse: what console may read of a value without running page code. Only own data properties are read; an
+// accessor (a getter a page planted to see whether it is logged) is never called.
+const _ownData = (obj, key) => {
+  try {
+    const d = Object.getOwnPropertyDescriptor(obj, key);
+    return d && Object.prototype.hasOwnProperty.call(d, 'value') ? d.value : undefined;
+  } catch { return undefined; }
+};
+const _protoData = (obj, key) => {
+  try {
+    for (let o = obj; o; o = Object.getPrototypeOf(o)) {
+      const d = Object.getOwnPropertyDescriptor(o, key);
+      if (d) return Object.prototype.hasOwnProperty.call(d, 'value') ? d.value : undefined;
+    }
+  } catch {}
+  return undefined;
+};
+const _className = (value) => {
+  const ctor = _protoData(value, 'constructor');
+  const name = typeof ctor === 'function' ? _ownData(ctor, 'name') : undefined;
+  return typeof name === 'string' && name ? name : 'Object';
+};
+const _errorText = (err) => {
+  // Materialising a stack runs Error.prepareStackTrace: a page's hook must not see console read it.
+  const pst = Error.prepareStackTrace;
+  if (pst !== undefined) Error.prepareStackTrace = undefined;
+  let stack;
+  try { stack = _ownData(err, 'stack'); } finally { if (pst !== undefined) Error.prepareStackTrace = pst; }
+  if (typeof stack === 'string') return stack;
+  const message = _protoData(err, 'message');
+  return _className(err) + (typeof message === 'string' && message ? ': ' + message : '');
+};
+// JSON-like text of plain data, for console text only: own enumerable data properties, a few levels deep.
+const _safeText = (value, depth, seen) => {
+  if (value === null) return 'null';
+  const type = typeof value;
+  if (type === 'string') return depth === 0 ? value : JSON.stringify(value);
+  if (type !== 'object') return type === 'function' ? 'function' : String(value);
+  if (value instanceof Error) return _errorText(value);
+  if (seen.has(value) || depth > 3) return '[' + _className(value) + ']';
+  seen.add(value);
+  let keys;
+  try { keys = Object.keys(value); } catch { return '[' + _className(value) + ']'; }
+  const parts = [];
+  for (const key of keys.slice(0, 50)) {
+    let d;
+    try { d = Object.getOwnPropertyDescriptor(value, key); } catch { continue; }
+    if (!d || !Object.prototype.hasOwnProperty.call(d, 'value')) continue;
+    parts.push(Array.isArray(value) ? _safeText(d.value, depth + 1, seen) : JSON.stringify(key) + ':' + _safeText(d.value, depth + 1, seen));
+  }
+  return Array.isArray(value) ? '[' + parts.join(',') + ']' : '{' + parts.join(',') + '}';
+};
 const _consoleRemoteObject = (value) => {
   const type = typeof value;
   if (value === null) return { type: "object", subtype: "null", value: null, description: "null" };
@@ -897,24 +949,18 @@ const _consoleRemoteObject = (value) => {
   }
   if (type === "symbol") return { type, description: String(value) };
   if (value instanceof Error) {
-    const _pst = Error.prepareStackTrace;
-    if (_pst !== undefined) Error.prepareStackTrace = undefined;
-    const description = value.stack || value.message || String(value);
-    if (_pst !== undefined) Error.prepareStackTrace = _pst;
     return {
       type: "object", subtype: "error",
-      className: (value.constructor && value.constructor.name) || "Error",
-      description, objectId: _consoleObjectId(value)
+      className: _className(value),
+      description: _errorText(value), objectId: _consoleObjectId(value)
     };
   }
-  const className = type === "function"
-    ? "Function"
-    : ((value.constructor && value.constructor.name) || "Object");
-  const remote = { type, className, description: type === "function" ? String(value) : className };
+  const className = type === "function" ? "Function" : _className(value);
+  const remote = { type, className, description: type === "function" ? _origToString.call(value) : className };
   if (Array.isArray(value)) {
     remote.subtype = "array";
     remote.description = "Array(" + value.length + ")";
-  } else if (type === "object" && typeof value._nid === "number") {
+  } else if (type === "object" && typeof _ownData(value, "_nid") === "number") {
     remote.subtype = "node";
     remote.description = value.tagName ? value.tagName.toLowerCase() : (value.nodeName || "node");
   }
@@ -924,22 +970,9 @@ const _consoleRemoteObject = (value) => {
 const _consoleFn = (level, args) => {
   try {
     const text = args.map(a => {
-      if (a === null) return "null";
       if (a === undefined) return "undefined";
-      if (a instanceof Error) {
-        const _pst = Error.prepareStackTrace;
-        if (_pst !== undefined) Error.prepareStackTrace = undefined;
-        const _s = a.stack || a.message || String(a);
-        if (_pst !== undefined) Error.prepareStackTrace = _pst;
-        return _s;
-      }
-      if (typeof a === "object") {
-        try {
-          const s = JSON.stringify(a);
-          return s === "{}" && a.message ? a.message : s;
-        } catch { return String(a); }
-      }
-      return String(a);
+      if (typeof a === "symbol") return a.toString();
+      return _safeText(a, 0, new Set());
     }).join(" ");
     const eventArgs = __obscuraCore.ops.op_runtime_events_enabled()
       ? JSON.stringify(args.map(a => {
@@ -8427,16 +8460,21 @@ globalThis.navigator = {
     get platform() { return globalThis.__obscura_ua_platform || "Windows"; },
     getHighEntropyValues(hints) {
       var brands = _uaBrands();
+      // Unbrowse: Chrome reports its real full version for its own brands and N.0.0.0 for the GREASE brand.
+      var full = globalThis.__obscura_ua_full_version;
+      var major = String(_chromeMajor());
       return Promise.resolve({
-        architecture: "x86",
+        architecture: globalThis.__obscura_ua_arch || "x86",
         bitness: "64",
         brands: brands,
-        fullVersionList: brands.map(function(b) { return {brand: b.brand, version: b.version + ".0.0.0"}; }),
+        fullVersionList: brands.map(function(b) {
+          return {brand: b.brand, version: (full && b.version === major) ? full : b.version + ".0.0.0"};
+        }),
         mobile: false,
         model: "",
         platform: globalThis.__obscura_ua_platform || "Windows",
         platformVersion: globalThis.__obscura_ua_platform_version || "15.0.0",
-        uaFullVersion: _chromeMajor() + ".0.0.0",
+        uaFullVersion: (globalThis.__obscura_ua_full_version && String(_chromeMajor()) === globalThis.__obscura_ua_full_version.split('.')[0]) ? globalThis.__obscura_ua_full_version : _chromeMajor() + ".0.0.0",
         wow64: false,
       });
     },

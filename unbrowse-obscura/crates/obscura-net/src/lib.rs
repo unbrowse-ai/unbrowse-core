@@ -24,7 +24,7 @@ pub use blocklist::is_blocked as is_tracker_blocked;
 #[cfg(feature = "stealth")]
 pub use wreq_client::{
     StealthHttpClient, STEALTH_NAVIGATOR_PLATFORM, STEALTH_UA_PLATFORM,
-    STEALTH_UA_PLATFORM_VERSION, STEALTH_USER_AGENT,
+    stealth_ua_architecture, stealth_ua_platform_version, STEALTH_CHROME_FULL_VERSION, STEALTH_USER_AGENT,
 };
 
 mod operator_hint;
