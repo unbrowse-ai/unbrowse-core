@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,10 +72,10 @@ test("a skill that can't be written is said, and the install still ends well", (
   assert.match(r.stderr.toString(), /the skill wasn't put in ~\/\.claude\/skills\/unbrowse \(.+\); `unbrowse skill` does it\./);
 });
 
-test("a program whose mode can't be changed still runs with the mode it came with", { skip: process.getuid?.() === 0 && "root can change any mode" }, () => {
+test("a program whose mode can't be changed still runs with the mode it came with", { skip: (process.getuid?.() === 0 && "root can change any mode") || (!["/bin/true", "/usr/bin/true"].some((p) => existsSync(p)) && "no `true` program here") }, () => {
   const bin = tmp("bin");
   // A link to a program this user doesn't own: chmod is refused, and the program runs as it is.
-  symlinkSync("/bin/true", join(bin, "unb"));
+  symlinkSync(["/bin/true", "/usr/bin/true"].find((p) => existsSync(p)), join(bin, "unb"));
   const r = spawnSync(process.execPath, [cli, "whoami"], { env: clean({ UNBROWSE_BIN: bin }) });
   assert.equal(r.status, 0, r.stderr.toString());
 });
