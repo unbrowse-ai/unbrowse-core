@@ -868,14 +868,29 @@ jobs:
           set -- ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz"
           [ "$WITH_UPDATES" != true ] || set -- "$@" ./updates/*.tgz
           sh .github/scripts/npm-publish.sh "$VERSION" release.yml "$@"
-      # npm install unbrowse@next must never get a candidate the shipped release has passed: after a production release,
-      # each package's next tag moves up to it when it is behind. Trusted publishing doesn't cover dist-tags, so this
-      # needs NPM_DIST_TAG_TOKEN; without it the step warns with the command an owner runs (unbrowse-core#629).
+
+  # npm install unbrowse@next must never get a candidate the shipped release has passed: after a production release,
+  # unbrowse's next tag, and its platform packages', move up to it when they are behind (unbrowse-core#629). Trusted
+  # publishing doesn't cover dist-tags, so this reads NPM_DIST_TAG_TOKEN, and every secret in this workflow is held to
+  # the signing jobs' rules: a job of its own, the scripts only, nothing installed. It runs the runner's own npm; without
+  # the token it warns with the command an owner runs.
+  npm-next:
+    name: Move npm's next tag up to the release
+    needs: [version, npm]
+    if: ${{ !cancelled() && needs.npm.result == 'success' && needs.version.outputs.channel == 'production' && inputs.dry_run != true }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
       - name: Move next up to the release
-        if: env.CHANNEL == 'production'
         env:
+          VERSION: ${{ needs.version.outputs.version }}
           NPM_DIST_TAG_TOKEN: ${{ secrets.NPM_DIST_TAG_TOKEN }}
-        run: |
-          export PATH="$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin:$PATH"
-          names=$(for t in ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz"; do tar -xzOf "$t" package/package.json | node -p 'JSON.parse(require("fs").readFileSync(0)).name'; done)
-          sh .github/scripts/npm-next-follows.sh "$VERSION" $names
+        run: sh .github/scripts/npm-next-follows.sh "$VERSION" unbrowse
