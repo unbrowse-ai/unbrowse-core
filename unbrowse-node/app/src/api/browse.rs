@@ -252,7 +252,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // Its session is taken in and the page opened once more, so the owner isn't asked for what it already holds.
         let (mut done, mut mark) = (done, mark);
         if let (true, Some(at)) = (leaves && !card_held, signed_out_at(&came, args.get(1).map(String::as_str)).map(String::from)) {
-            match crate::import::when_signed_out(&on) {
+            // The page's own host, not the site: a session cookie set for www.example.com is never sent to example.com,
+            // so an import for the site alone finds none where the owner is signed in.
+            let host = args.get(1).and_then(|u| url::Url::parse(u).ok()).and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| on.clone());
+            match crate::import::when_signed_out(&host) {
                 Some(Ok(kept)) => {
                     eprintln!("   [browse] {on} sent the page to {at}; took in the owner's browser session ({} cookies) and opened it again", kept.cookies);
                     mark = crate::browse::log_mark(&on);
@@ -808,6 +811,8 @@ mod observe_tests {
         assert_eq!(signed_out_at(&own, asked), None, "the page's own check names nothing to come back to");
         assert_eq!(signed_out_at(&checked, None), None, "no page asked, nothing to come back to");
         assert_eq!(signed_out_at(&Came::Done, asked), None);
+        let real = Came::Check { at: "https://www.loom.com/login?redirect_after=%2Flooms%2Fvideos".into() };
+        assert_eq!(signed_out_at(&real, Some("https://www.loom.com/looms/videos")), Some("https://www.loom.com/login?redirect_after=%2Flooms%2Fvideos"), "the live landing");
     }
 
     /// A snapshot line is an action: its ref, role, name, state and what it takes. A line with no ref is text.
