@@ -1571,6 +1571,7 @@ class VaultImport(TypedDict):
     added: int
     codes: int
     known: int
+    restored: int
     skipped: List[VaultImportSkippedItem]
 
 

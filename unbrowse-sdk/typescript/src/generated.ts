@@ -737,7 +737,13 @@ export type UpdateStatus = {
   update_root_warning: string | null;
 };
 export type VaultCard = { label: string; last4: string; created: number; code: boolean };
-export type VaultImport = { added: number; codes: number; known: number; skipped: { why: string; count: number }[] };
+export type VaultImport = {
+  added: number;
+  codes: number;
+  known: number;
+  restored: number;
+  skipped: { why: string; count: number }[];
+};
 export type VaultLogin = {
   site: string;
   account: string;
