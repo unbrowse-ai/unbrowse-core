@@ -767,27 +767,52 @@ pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Zeroizing
         let key = unbrowse_core::CodeKey::parse(&key).ok_or("the kept one-time code key no longer reads")?;
         return Ok(Zeroizing::new(key.now().to_string()));
     }
-    if list().iter().any(|l| l.site == r.site && l.account == r.account) {
+    if let Some(l) = list().into_iter().find(|l| l.site == r.site && l.account == r.account) {
+        // A stored login whose secret the vault no longer holds (one an older build kept in the system's keystore) is
+        // given its password back from the login keychain when the keychain has it.
+        if l.kind != "derived" && keep.find(Slot::Password, &r.site, &r.account)?.is_none() {
+            if let Some(password) = from_login_keychain(keep, r, true)? {
+                return Ok(password);
+            }
+        }
         return reveal(keep, keys, &r.site, &r.account);
     }
     if !r.new {
-        return from_login_keychain(keep, r)?.ok_or_else(|| missing(r));
+        return from_login_keychain(keep, r, false)?.ok_or_else(|| missing(r));
     }
     let root = RootKey::load(keys).map_err(|e| e.to_string())?;
     Ok(derived(&root, &r.site, &r.account, next_counter(&list(), &r.site), DERIVATION))
 }
 
-/// A login the vault doesn't hold, from the owner's login keychain (`keychain_logins`, `vault.from-login-keychain`),
+/// A password the vault doesn't hold, from the owner's login keychain (`keychain_logins`, `vault.from-login-keychain`),
 /// kept in the vault as it is used: sealed under the node's key before it goes anywhere, so the keychain is asked for
-/// each login once and every later use is the vault's. `None` when the keychain lists no such login. Its callers have
-/// already held the login to its own site (`Ref::fits_page` for a page, `fill_inputs`' checks for a route).
-fn from_login_keychain(keep: &Keep, r: &Ref) -> Result<Option<Zeroizing<String>>, String> {
+/// each login once and every later use is the vault's. `listed`: the vault lists the login already and has lost its
+/// password (an older build kept it in the system's keystore), so only the password is sealed, under the login it has.
+/// `None` when the keychain lists no such login. Its callers have already held the login to its own site
+/// (`Ref::fits_page` for a page, `fill_inputs`' checks for a route).
+fn from_login_keychain(keep: &Keep, r: &Ref, listed: bool) -> Result<Option<Zeroizing<String>>, String> {
     let Some(saved) = crate::keychain_logins::find(&r.site, &r.account) else { return Ok(None) };
     let Some(password) = crate::keychain_logins::password(&saved)? else { return Ok(None) };
     if password.is_empty() {
         return Ok(None);
     }
-    add(keep, &r.site, &r.account, "stored", Some(&password), "Login keychain")?;
+    if !listed {
+        add(keep, &r.site, &r.account, "stored", Some(&password), "Login keychain")?;
+        return Ok(Some(password));
+    }
+    keep.put(Slot::Password, &r.site, &r.account, &password)?;
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "Login keychain".into(),
+        site: r.site.clone(),
+        what: "Gave a login back the password it had lost".into(),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
     Ok(Some(password))
 }
 
@@ -795,10 +820,11 @@ fn from_login_keychain(keep: &Keep, r: &Ref) -> Result<Option<Zeroizing<String>>
 /// rather than on its first use.
 pub fn take_from_login_keychain(keep: &Keep, site: &str, account: &str) -> Result<Login, String> {
     let r = Ref::parse(&format!("vault:{site}:{account}")).ok_or("enter the site's address and the account, like github.com me")?;
-    if list().iter().any(|l| l.site == r.site && l.account == r.account) {
+    let listed = list().iter().any(|l| l.site == r.site && l.account == r.account);
+    if listed && keep.find(Slot::Password, &r.site, &r.account)?.is_some() {
         return Err(format!("{} is already in the vault", r.name()));
     }
-    from_login_keychain(keep, &r)?.ok_or_else(|| format!("the login keychain lists no web login for {} on {}", r.account, r.site))?;
+    from_login_keychain(keep, &r, listed)?.ok_or_else(|| format!("the login keychain lists no web login for {} on {}", r.account, r.site))?;
     list().into_iter().find(|l| l.site == r.site && l.account == r.account).ok_or_else(|| "the login didn't stay in the vault".into())
 }
 
@@ -1439,6 +1465,25 @@ mod tests {
         let refused = secret_for(&keep, &keys, &Ref::parse("vault:keychain-site.example:denied").unwrap()).unwrap_err();
         assert!(refused.contains("said no"), "{refused}");
         assert!(!list().iter().any(|l| l.account == "denied"));
+    }
+
+    /// A login the vault lists but lost the password of (an older build kept it in the system's keystore) gets it back
+    /// from the login keychain on its next use, under the same login: no second login, and the next use is the vault's.
+    #[test]
+    fn a_login_that_lost_its_password_gets_it_back_from_the_login_keychain() {
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        let lost = Login { site: "lost-pw.example".into(), account: "me".into(), kind: "stored".into(), counter: 0, created: 0, code: false, derivation: DERIVATION };
+        let mut all = list();
+        all.push(lost);
+        store::write_json(&path(), &unbrowse_files::VAULT, &all).unwrap();
+        let r = Ref::parse("vault:lost-pw.example:me").unwrap();
+        assert!(secret_for(&keep, &keys, &r).unwrap_err().contains("import the login again"), "nothing in the keychain: still lost");
+        crate::keychain_logins::keep_in_test(&[("lost-pw.example", "me", Some("found-again"))]);
+        assert_eq!(secret_for(&keep, &keys, &r).unwrap().as_str(), "found-again");
+        assert_eq!(list().iter().filter(|l| l.site == "lost-pw.example").count(), 1, "the same login, not a second");
+        crate::keychain_logins::keep_in_test(&[]);
+        assert_eq!(secret_for(&keep, &keys, &r).unwrap().as_str(), "found-again", "the next use is the vault's");
     }
 
     /// Two accounts on one site are two logins: one found out says nothing of the other, and rotating one moves it past
