@@ -705,6 +705,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // of the call that read it too.
     let mut secrets = filled.secrets.clone();
     secrets.extend(crate::browse::secrets_of(&unbrowse_learn::identity::site_of(&route.site)));
+    // Nor a session the site's jar filled in at call time, which a site may say back (a debug block, a "signed in
+    // as" line): the agent reads the jar entry's name in its place. A value too short to be a session is left alone.
+    secrets.extend(jar_secrets(&route.graph));
     let scrub = Scrub(&secrets);
     let mut truncated = None;
     let mut shown = None;
@@ -1372,7 +1375,22 @@ pub fn failure_variant(e: &unbrowse_learn::ReplayError, steps: usize) -> String 
 /// out of an answer would change what it says.
 const JAR_SECRET_LEN: usize = 12;
 
-/// The values the jar of `graph`'s site holds that a call may send as a seout = unbrowse_learn::trace::Written::of(secret).replace_all(&out, name);
+/// The values the jar of `graph`'s site holds that a call may send as a session, each with the name the reply shows
+/// in its place (`jar:<name>`).
+fn jar_secrets(graph: &unbrowse_learn::Graph) -> Vec<(String, String)> {
+    let Some(host) = unbrowse_learn::client::jar_name(graph) else { return Vec::new() };
+    let jar: HashMap<String, String> = store::read_json(&store::jar_path(&host), &unbrowse_files::JAR);
+    jar.into_iter().filter(|(_, v)| v.chars().count() >= JAR_SECRET_LEN).map(|(name, v)| (v, format!("jar:{name}"))).collect()
+}
+
+struct Scrub<'a>(&'a [(String, String)]);
+
+impl Scrub<'_> {
+    fn text(&self, s: &str) -> String {
+        let mut out = s.to_string();
+        for (secret, name) in self.0 {
+            // Every form the one reader knows (`trace::Written`), each wherever it stands.
+            out = unbrowse_learn::trace::Written::of(secret).replace_all(&out, name);
         }
         out
     }
