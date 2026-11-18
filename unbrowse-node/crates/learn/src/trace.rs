@@ -722,17 +722,32 @@ pub fn carries_text(text: &str, value: &str) -> bool {
 /// Whether `text` holds `value` whole, read the same way as [`carries_text`]: not as part of a longer word or number
 /// (`1234` isn't said back by `12345`), so a short value doesn't turn up in a big answer by chance.
 pub fn carries_whole(text: &str, value: &str) -> bool {
-    let value = value.to_lowercase();
-    if value.trim().is_empty() {
-        return false;
+    Readings::of(text).carries_whole(value)
+}
+
+/// A text's layers ([`readings`]), read once to be searched many times: a learn asks whether one page's text holds
+/// each of hundreds of words, and reading a megabyte's layers afresh for every word took minutes.
+pub struct Readings(Vec<String>);
+
+impl Readings {
+    pub fn of(text: &str) -> Self {
+        Readings(readings(text))
     }
-    readings(text).iter().any(|r| {
-        r.match_indices(value.as_str()).any(|(at, _)| {
-            let before = r[..at].chars().next_back();
-            let after = r[at + value.len()..].chars().next();
-            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+
+    /// [`carries_whole`] of the text these are the readings of.
+    pub fn carries_whole(&self, value: &str) -> bool {
+        let value = value.to_lowercase();
+        if value.trim().is_empty() {
+            return false;
+        }
+        self.0.iter().any(|r| {
+            r.match_indices(value.as_str()).any(|(at, _)| {
+                let before = r[..at].chars().next_back();
+                let after = r[at + value.len()..].chars().next();
+                !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+            })
         })
-    })
+    }
 }
 
 /// One layer of the ways a value may be written as text (each with whether it sits inside longer text by nature): as
