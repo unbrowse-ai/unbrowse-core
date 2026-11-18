@@ -142,6 +142,21 @@ pub async fn handle(
                 None => Err(format!("No response body found for requestId {}", request_id)),
             }
         }
+        "getRequestPostData" => {
+            let request_id = params
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .ok_or("Network.getRequestPostData requires requestId")?;
+            let sent = |page: &obscura_browser::Page| page.get_request_post_data(request_id);
+            let body = match ctx.get_session_page(session_id) {
+                Some(page) => sent(page),
+                None => ctx.pages.iter().find_map(sent),
+            };
+            match body {
+                Some(body) => Ok(json!({ "postData": String::from_utf8_lossy(&body), "base64Encoded": false })),
+                None => Err(format!("No post data found for requestId {}", request_id)),
+            }
+        }
         _ => Err(format!("Unknown Network method: {}", method)),
     }
 }

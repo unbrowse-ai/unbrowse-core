@@ -933,7 +933,7 @@ pub fn emit_navigation_events(
         if !net_event.intercepted {
         ctx.pending_events.push(CdpEvent {
             method: "Network.requestWillBeSent".into(),
-            params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": {"url": net_event.url, "method": net_event.method, "headers": net_event.headers}, "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
+            params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": cdp_request(net_event), "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
             session_id: es.clone(),
         });
         }
@@ -1018,7 +1018,7 @@ pub fn emit_navigation_events(
         if Some(i) != nav_idx && !net_event.intercepted {
             ctx.pending_events.push(CdpEvent {
                 method: "Network.requestWillBeSent".into(),
-                params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": {"url": net_event.url, "method": net_event.method, "headers": net_event.headers}, "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
+                params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": cdp_request(net_event), "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
                 session_id: es.clone(),
             });
         }
@@ -1208,11 +1208,7 @@ pub(crate) fn emit_runtime_network_events(
                     "requestId": request_id,
                     "loaderId": loader_id,
                     "documentURL": page_url,
-                    "request": {
-                        "url": network_event.url,
-                        "method": network_event.method,
-                        "headers": network_event.headers,
-                    },
+                    "request": cdp_request(&network_event),
                     "timestamp": network_event.timestamp,
                     "wallTime": network_event.timestamp,
                     "initiator": {"type": "script"},
@@ -1283,6 +1279,19 @@ pub(crate) fn emit_navigation_failure(
             "errorText": error_text, "canceled": error_text == "net::ERR_ABORTED"}),
     });
     fan_out_network_events(ctx, page_id, session_id, start);
+}
+
+/// A request as CDP's `Network.Request` carries it: with the body it was sent with, as text (`postData`) and as
+/// bytes (`postDataEntries`), the way Chrome reports one.
+fn cdp_request(event: &obscura_browser::NetworkEvent) -> serde_json::Value {
+    let mut request = json!({"url": event.url, "method": event.method, "headers": event.headers});
+    if let Some(body) = event.post_data.as_deref().filter(|b| !b.is_empty()) {
+        use base64::Engine as _;
+        request["hasPostData"] = json!(true);
+        request["postData"] = json!(String::from_utf8_lossy(body));
+        request["postDataEntries"] = json!([{"bytes": base64::engine::general_purpose::STANDARD.encode(body)}]);
+    }
+    request
 }
 
 pub(crate) fn emit_aborted_navigation(
@@ -2105,7 +2114,7 @@ mod tests {
         }
         let events = [("document-internal", "Document", "https://example.test/", 200),
             ("script-1", "Script", "https://example.test/app.js", 404)]
-            .into_iter().map(|(id, kind, url, status)| obscura_browser::NetworkEvent {
+            .into_iter().map(|(id, kind, url, status)| obscura_browser::NetworkEvent { post_data: None,
                 request_id: if kind == "Document" { format!("{page}.1") } else { id.into() },
                 intercepted: false, url: url.into(), method: "GET".into(),
                 resource_type: kind.into(), status, headers: Default::default(),
@@ -2517,7 +2526,7 @@ mod tests {
             .insert(session_id.clone().unwrap(), page_id.clone());
         ctx.current_loader_ids
             .insert(page_id.clone(), "loader-current".into());
-        let event = obscura_browser::NetworkEvent {
+        let event = obscura_browser::NetworkEvent { post_data: None,
             request_id: "fetch-7".into(),
             intercepted: false,
             url: "https://example.test/data.json".into(),
@@ -2581,7 +2590,7 @@ mod tests {
             ["Network.responseReceived", "Network.loadingFinished"]);
         assert!(network.iter().all(|e| e.params["requestId"] == "fetch-7"));
 
-        let failed = obscura_browser::NetworkEvent {
+        let failed = obscura_browser::NetworkEvent { post_data: None,
             intercepted: false, status: 0, error_text: Some("net::ERR_ABORTED".into()), ..event
         };
         ctx.pending_events.clear();
@@ -2614,7 +2623,7 @@ mod tests {
         ]
         .into_iter()
         .enumerate()
-        .map(|(index, (url, kind))| obscura_browser::NetworkEvent {
+        .map(|(index, (url, kind))| obscura_browser::NetworkEvent { post_data: None,
             request_id: format!("finished-{index}"),
             intercepted: false,
             url: url.into(),
@@ -2673,7 +2682,7 @@ mod tests {
         let session_id = Some(format!("{page_id}-session"));
         ctx.sessions.insert(session_id.clone().unwrap(), page_id.clone());
         let url = "https://example.test/";
-        let document = obscura_browser::NetworkEvent {
+        let document = obscura_browser::NetworkEvent { post_data: None,
             request_id: format!("{page_id}.1"), intercepted: true,
             url: url.into(), method: "GET".into(), resource_type: "Document".into(),
             status: 200, headers: Default::default(),
@@ -2681,7 +2690,7 @@ mod tests {
                 ("content-type".into(), "text/html".into()),
             ])), body_size: 0, timestamp: 42.0, error_text: None,
         };
-        let frame = obscura_browser::NetworkEvent {
+        let frame = obscura_browser::NetworkEvent { post_data: None,
             request_id: "fetch-1".into(),
             response_headers: std::sync::Arc::new(std::collections::HashMap::from([
                 ("content-type".into(), "image/png".into()),
@@ -2706,7 +2715,7 @@ mod tests {
             .insert(session_id.clone().unwrap(), page_id.clone());
         ctx.fetch_intercept.enabled = true;
         let page_url = "https://example.test/";
-        let event = obscura_browser::NetworkEvent {
+        let event = obscura_browser::NetworkEvent { post_data: None,
             request_id: format!("{page_id}.1"),
             intercepted: false,
             url: page_url.into(),
