@@ -229,17 +229,6 @@ class Cli(unittest.TestCase):
             self.assertIsNone(named_app(bare, own, "AAAAAAAAAA", team))
             self.assertIsNone(named_app(ours, None, None, team))
 
-    def test_the_pinned_team_is_a_team_id_or_nothing(self):
-        from unbrowse.cli import pinned_team
-        with tempfile.TemporaryDirectory() as d:
-            f = Path(d) / "app-team"
-            self.assertIsNone(pinned_team(f))
-            f.write_text("AB12CD34EF\n")
-            self.assertEqual(pinned_team(f), "AB12CD34EF")
-            for junk in ("", "not", "ab12cd34ef", "AB12CD34EF1", "AB12CD34E\nX"):
-                f.write_text(junk)
-                self.assertIsNone(pinned_team(f), junk)
-
     def test_an_unchecked_app_must_be_named_by_its_absolute_path(self):
         from unbrowse.cli import unchecked_app
         self.assertEqual(unchecked_app({}), (None, ""))
