@@ -5962,6 +5962,149 @@ async fn e2e_fill_and_type_reach_a_model_bound_to_typing_events() {
     assert_success(&resp);
 }
 
+/// B05: `fill` reaches a React-controlled input and a Vue `v-model` input, whose frameworks take only what typing's
+/// events say, and a fill that leaves the field empty is not a success. The page reimplements, in a few lines each,
+/// what the two frameworks do to an input (no network in tests, so no copy of either is fetched): React's value
+/// tracker drops an `input` event when the field's value is what React last wrote through the instance's own setter,
+/// and writes its state back into the field after each change; Vue's `v-model` reads the field on `input` and writes
+/// the model back. A digits-only field clears what is not a digit, so a fill of letters leaves it empty.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_fill_reaches_react_and_vue_inputs_and_an_empty_field_is_no_success() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await;
+    assert_success(&resp);
+
+    let html = r#"
+        <html>
+        <body>
+            <input id="react"><div id="react-state"></div>
+            <input id="vue"><div id="vue-model"></div>
+            <input id="digits"><div id="digits-model"></div>
+            <script>
+                const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+                // React: a tracker on the node itself, updated by every write through the instance's setter.
+                const react = document.getElementById('react');
+                let tracked = '', state = '';
+                Object.defineProperty(react, 'value', {
+                    configurable: true,
+                    get() { return proto.get.call(this); },
+                    set(v) { tracked = String(v); proto.set.call(this, v); },
+                });
+                react.addEventListener('input', () => {
+                    const now = proto.get.call(react);
+                    if (now === tracked) return;
+                    tracked = now;
+                    state = now;
+                    document.getElementById('react-state').textContent = state;
+                    react.value = state;
+                });
+                // Vue's v-model: the model from `input` (not mid-composition), written back when it changes.
+                const vue = document.getElementById('vue');
+                let composing = false, model = '';
+                vue.addEventListener('compositionstart', () => composing = true);
+                vue.addEventListener('compositionend', () => { composing = false; vue.dispatchEvent(new Event('input')); });
+                vue.addEventListener('input', () => {
+                    if (composing) return;
+                    model = vue.value;
+                    document.getElementById('vue-model').textContent = model;
+                    if (vue.value !== model) vue.value = model;
+                });
+                // A field that takes digits only.
+                const digits = document.getElementById('digits');
+                digits.addEventListener('input', () => {
+                    digits.value = digits.value.replace(/[^0-9]/g, '');
+                    document.getElementById('digits-model').textContent = digits.value;
+                });
+            </script>
+        </body>
+        </html>
+    "#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(&json!({ "id": "2", "action": "navigate", "url": url }), &mut state).await;
+    assert_success(&resp);
+
+    let resp = execute_command(&json!({ "id": "3", "action": "fill", "selector": "#react", "value": "Ada Lovelace" }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(text_of(&mut state, "#react-state").await, "Ada Lovelace", "React's state took the fill");
+
+    let resp = execute_command(&json!({ "id": "4", "action": "fill", "selector": "#vue", "value": "ada@example.com" }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(text_of(&mut state, "#vue-model").await, "ada@example.com", "Vue's model took the fill");
+
+    let resp = execute_command(&json!({ "id": "5", "action": "fill", "selector": "#digits", "value": "42" }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(text_of(&mut state, "#digits-model").await, "42");
+
+    let resp = execute_command(&json!({ "id": "6", "action": "fill", "selector": "#digits", "value": "forty-two" }), &mut state).await;
+    assert_eq!(resp["success"], false, "a fill that left the field empty is not a success: {resp}");
+    let error = resp["error"].as_str().unwrap_or_default();
+    assert!(error.contains("empty"), "the error says the field is empty: {error}");
+
+    // An empty fill is what was asked: it clears the field, and succeeds.
+    let resp = execute_command(&json!({ "id": "7", "action": "fill", "selector": "#vue", "value": "" }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(text_of(&mut state, "#vue-model").await, "");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// B06: a click is not refused as covered when what is drawn over the target is its own label (`for=`, or a label
+/// wrapping it) or a part of the target itself (an icon in a button). A label of another control over it still is a
+/// cover, and the refusal names it.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_label_or_a_part_of_the_control_over_it_is_not_a_cover() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await;
+    assert_success(&resp);
+
+    let html = r#"
+        <html>
+        <body>
+            <div style="position:relative;width:40px;height:24px">
+                <input id="terms" type="checkbox" style="position:absolute;inset:0;opacity:0;margin:0"
+                    onchange="document.getElementById('result').textContent='terms:'+this.checked">
+                <label for="terms" style="position:absolute;inset:0;z-index:1"><span class="box" style="display:block;width:40px;height:24px"></span></label>
+            </div>
+            <label class="switch" style="position:relative;display:block;width:40px;height:24px;margin-top:16px">
+                <input id="wifi" type="checkbox" style="position:absolute;inset:0;opacity:0;margin:0"
+                    onchange="document.getElementById('result').textContent='wifi:'+this.checked">
+                <span class="slider" style="position:absolute;inset:0;z-index:1"></span>
+            </label>
+            <button id="star" style="position:relative;width:80px;height:30px;margin-top:16px"
+                onclick="document.getElementById('result').textContent='starred'"><span style="position:absolute;inset:0">&#9733;</span></button>
+            <div style="position:relative;width:40px;height:24px;margin-top:16px">
+                <input id="mine" type="checkbox" style="position:absolute;inset:0;margin:0"
+                    onchange="document.getElementById('result').textContent='mine:'+this.checked">
+                <label id="theirs" for="other" style="position:absolute;inset:0;z-index:1"></label>
+                <input id="other" type="checkbox" style="position:absolute;left:60px;top:0;margin:0">
+            </div>
+            <div id="result">idle</div>
+        </body>
+        </html>
+    "#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(&json!({ "id": "2", "action": "navigate", "url": url }), &mut state).await;
+    assert_success(&resp);
+
+    for (id, selector, said) in [("3", "#terms", "terms:true"), ("4", "#wifi", "wifi:true"), ("5", "#star", "starred")] {
+        let resp = execute_command(&json!({ "id": id, "action": "click", "selector": selector }), &mut state).await;
+        assert_success(&resp);
+        assert_eq!(text_of(&mut state, "#result").await, said, "{selector} was clicked");
+    }
+
+    let resp = execute_command(&json!({ "id": "6", "action": "click", "selector": "#mine" }), &mut state).await;
+    assert_eq!(resp["success"], false, "another control's label over it is a cover: {resp}");
+    let error = resp["error"].as_str().unwrap_or_default();
+    assert!(error.contains("covered by <label#theirs>"), "unexpected covered-click error: {error}");
+    assert_eq!(text_of(&mut state, "#result").await, "starred", "nothing was clicked");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 // ---------------------------------------------------------------------------
 // Profile cookie persistence across restarts
 // ---------------------------------------------------------------------------
