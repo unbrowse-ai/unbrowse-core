@@ -35,6 +35,7 @@ mod listing;
 mod link;
 mod money;
 mod network;
+mod owner_authn;
 mod owner_dialog;
 mod tty;
 mod owner_nodes;

@@ -994,14 +994,52 @@ const brief=pk=>{const s=pk.authenticatorSelection||{};return{rp:pk.rpId||(pk.rp
 attachment:s.authenticatorAttachment,residentKey:s.residentKey||s.requireResidentKey,attestation:pk.attestation,hints:pk.hints,
 algs:(pk.pubKeyCredParams||[]).map(p=>p.alg),allow:(pk.allowCredentials||[]).length,exclude:(pk.excludeCredentials||[]).length,
 extensions:Object.keys(pk.extensions||{})}};
-const g=c.get.bind(c),m=c.create.bind(c);
+const g=c.get.bind(c),m=c.create.bind(c),owner=OWNER===1,top=window===window.top,origin=location.origin;
+OWNER_JS
 c.get=function(o){const pk=o&&o.publicKey;if(pk&&o.mediation!=='conditional'&&!(window.__unbrowseHeld>0)){
+if(owner)return ask('get',pk,o.signal);
 say(Object.assign({op:'get',answer:'refused at once: the node holds no passkey here'},brief(pk)));
 return Promise.reject(new DOMException('The operation either timed out or was not allowed.','NotAllowedError'))}
 const p=g(o);if(pk)p.then(()=>say(Object.assign({op:'get',answer:'ok'},brief(pk))),e=>say(Object.assign({op:'get',answer:e.name+': '+e.message},brief(pk))));return p};
-c.create=function(o){const pk=o&&o.publicKey;const p=m(o);
+c.create=function(o){const pk=o&&o.publicKey;if(pk&&owner&&o.mediation!=='conditional')return ask('create',pk,o.signal);const p=m(o);
 if(pk)p.then(r=>say(Object.assign({op:'create',answer:'ok'},brief(pk))),e=>say(Object.assign({op:'create',answer:e.name+': '+e.message},brief(pk))));return p};
 Object.defineProperty(c,'__unbrowse',{value:true})}catch(e){}})()"#;
+
+/// The part of the page guard that hands a passkey request to the owner's own authenticator (`owner_authn`): the
+/// request goes to the node as WebAuthn JSON, the page draws the node's prompt (the phone's QR, a line of status) over
+/// itself in a closed shadow root, as a browser draws its own, and the request's promise ends with the credential or
+/// the refusal the node sends back through `__unbrowseOwner`. Cancel on the prompt, or the request's own signal,
+/// ends it as a person's cancel would.
+const OWNER_JS: &str = r#"const pend=new Map();let box=null,boxFor=null;
+const u=b=>{const a=b instanceof ArrayBuffer?new Uint8Array(b):new Uint8Array(b.buffer,b.byteOffset,b.byteLength);let s='';for(let i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')};
+const ub=s=>{s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';const r=atob(s),a=new Uint8Array(r.length);for(let i=0;i<r.length;i++)a[i]=r.charCodeAt(i);return a.buffer};
+const enc=pk=>{const o={};for(const k in pk)o[k]=pk[k];o.challenge=u(pk.challenge);if(pk.user)o.user=Object.assign({},pk.user,{id:u(pk.user.id)});
+for(const k of['allowCredentials','excludeCredentials'])if(pk[k])o[k]=pk[k].map(d=>Object.assign({},d,{id:u(d.id)}));delete o.extensions;return o};
+const def=(o,p)=>{for(const k in p)Object.defineProperty(o,k,{value:p[k],enumerable:true});return o};
+const cred=(op,j)=>{const r=j.response;let resp;
+if(op==='get')resp=def(Object.create(AuthenticatorAssertionResponse.prototype),{clientDataJSON:ub(r.clientDataJSON),authenticatorData:ub(r.authenticatorData),signature:ub(r.signature),userHandle:r.userHandle?ub(r.userHandle):null});
+else{const ad=r.authenticatorData?ub(r.authenticatorData):null,pub=r.publicKey?ub(r.publicKey):null;resp=def(Object.create(AuthenticatorAttestationResponse.prototype),{clientDataJSON:ub(r.clientDataJSON),attestationObject:ub(r.attestationObject),
+getTransports:()=>(r.transports||[]).slice(),getAuthenticatorData:()=>ad,getPublicKey:()=>pub,getPublicKeyAlgorithm:()=>r.publicKeyAlgorithm})}
+return def(Object.create(PublicKeyCredential.prototype),{id:j.id,rawId:ub(j.rawId),type:'public-key',response:resp,authenticatorAttachment:j.authenticatorAttachment||'cross-platform',getClientExtensionResults:()=>({}),toJSON:()=>j})};
+const hide=()=>{if(box)box.remove();box=null;boxFor=null};
+const show=(id,m)=>{if(!box||boxFor!==id){hide();box=document.createElement('div');boxFor=id;box.setAttribute('style','position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center');
+const sh=box.attachShadow({mode:'closed'});sh.innerHTML='<div role="dialog" aria-label="Use your passkey" style="background:#fff;color:#111;font:15px system-ui,sans-serif;border-radius:12px;padding:20px 24px;max-width:340px;text-align:center;box-shadow:0 8px 40px rgba(0,0,0,.3)"><h2 style="font-size:17px;margin:0 0 8px">Use your passkey for '+location.hostname+'</h2><p class="s" style="margin:0 0 12px">Scan with your phone, or touch your security key</p><div class="q"></div><p class="u" style="font:10px monospace;word-break:break-all;color:#666;margin:8px 0"></p><button type="button" style="font:inherit;padding:6px 16px">Cancel</button></div>';
+box.__s=sh;sh.querySelector('button').onclick=()=>cancel(id);(document.body||document.documentElement).appendChild(box)}
+const sh=box.__s;if(m.qr){sh.querySelector('.q').innerHTML=m.svg||'';sh.querySelector('.u').textContent=m.qr}if(m.status)sh.querySelector('.s').textContent=m.status};
+const cancel=id=>{const p=pend.get(id);if(!p)return;pend.delete(id);if(boxFor===id)hide();say({op:'owner-cancel',id});p.rej(new DOMException('The operation either timed out or was not allowed.','NotAllowedError'))};
+Object.defineProperty(window,'__unbrowseOwner',{value:(id,m)=>{const p=pend.get(id);if(!p)return;if(m.qr||m.status){show(id,m);return}
+pend.delete(id);if(boxFor===id)hide();if(m.credential){try{p.res(cred(p.op,m.credential))}catch(e){p.rej(e)}}else p.rej(new DOMException(m.error||'The operation either timed out or was not allowed.',m.name||'NotAllowedError'))}});
+const ask=(op,pk,sig)=>new Promise((res,rej)=>{if(sig&&sig.aborted)return rej(sig.reason||new DOMException('aborted','AbortError'));
+const id=Math.random().toString(36).slice(2)+Date.now().toString(36);pend.set(id,{res,rej,op});
+if(sig)sig.addEventListener('abort',()=>{if(!pend.delete(id))return;if(boxFor===id)hide();say({op:'owner-cancel',id});rej(sig.reason||new DOMException('aborted','AbortError'))});
+let body;try{body=enc(pk)}catch(e){pend.delete(id);return rej(new DOMException('The request could not be read.','NotSupportedError'))}
+show(id,{status:'Waiting for your phone or security key'});say(Object.assign({op:'owner',kind:op,id,origin,top,publicKey:body},brief(pk)))});"#;
+
+/// The guard for a page: `held` passkeys on its authenticator, and with `owner` a request it can't answer goes to the
+/// owner's own authenticator instead of being refused.
+fn guard_source(held: usize, owner: bool) -> String {
+    PAGE_GUARD.replace("OWNER_JS", if owner { OWNER_JS } else { "" }).replace("HELD", &held.to_string()).replace("OWNER===1", if owner { "true" } else { "false" })
+}
 
 struct Watcher<'a> {
     cdp: CdpClient,
@@ -1022,6 +1060,10 @@ struct Watcher<'a> {
     unkept: HashMap<String, (How, Secret)>,
     /// Kept passkeys are being held off the page: a script may have run on the site (`no_script_left_behind`).
     held_off: bool,
+    /// What the owner's own authenticator says back to a page, while a request it forwarded waits (`owner_authn`).
+    to_page: tokio::sync::mpsc::UnboundedSender<(String, String, crate::owner_authn::ToPage)>,
+    /// Each request waiting on the owner's authenticator, by the page's id for it: what ends its wait.
+    waiting: HashMap<String, Arc<AtomicBool>>,
 }
 
 const EVENTS: &[&str] =
@@ -1036,7 +1078,22 @@ async fn run(g: &Guard, browser: &Browser, ws: Option<String>, sealer: &Sealer, 
     let cdp = CdpClient::connect(&ws).await.map_err(|e| format!("couldn't reach the browser's DevTools: {e}"))?;
     let mut events = cdp.subscribe_methods(EVENTS);
     cdp.send_command("Target.setDiscoverTargets", Some(json!({ "discover": true })), None).await?;
-    let mut w = Watcher { cdp, guard: g, browser, sealer, dir, pages: HashMap::new(), known: HashMap::new(), heard: HashMap::new(), refused: HashSet::new(), unkept: HashMap::new(), held_off: false };
+    let (to_page, mut owner_says) = tokio::sync::mpsc::unbounded_channel();
+    let mut w = Watcher {
+        cdp,
+        guard: g,
+        browser,
+        sealer,
+        dir,
+        pages: HashMap::new(),
+        known: HashMap::new(),
+        heard: HashMap::new(),
+        refused: HashSet::new(),
+        unkept: HashMap::new(),
+        held_off: false,
+        to_page,
+        waiting: HashMap::new(),
+    };
     w.reconcile().await?;
     g.up.store(true, Ordering::SeqCst);
     let _ = ready.send(Ok(()));
@@ -1051,13 +1108,14 @@ async fn run(g: &Guard, browser: &Browser, ws: Option<String>, sealer: &Sealer, 
                     // authenticator off and take the credential with it.
                     "WebAuthn.credentialAdded" => w.added(&e.params["credential"]),
                     "Target.targetCreated" | "Target.targetInfoChanged" => w.consider(&e.params["targetInfo"]).await,
-                    "Runtime.bindingCalled" if e.params["name"] == BINDING => w.reported(e.params["payload"].as_str().unwrap_or_default()),
+                    "Runtime.bindingCalled" if e.params["name"] == BINDING => w.reported(e.params["payload"].as_str().unwrap_or_default(), e.session_id.as_deref()).await,
                     _ => {}
                 }
                 if e.method.starts_with("WebAuthn.") && w.reconcile().await.is_err() {
                     break;
                 }
             }
+            Some((session, id, say)) = owner_says.recv() => w.tell_owner_answer(&session, &id, say).await,
             _ = tick.tick() => {
                 if w.reconcile().await.is_err() {
                     break;
@@ -1122,7 +1180,7 @@ impl Watcher<'_> {
         if page.held == Some(held) {
             return;
         }
-        let source = PAGE_GUARD.replace("HELD", &held.to_string());
+        let source = guard_source(held, self.owner());
         if let Some(old) = page.script.take() {
             let _ = self.cdp.send_command("Page.removeScriptToEvaluateOnNewDocument", Some(json!({ "identifier": old })), Some(&page.session)).await;
         }
@@ -1147,20 +1205,104 @@ impl Watcher<'_> {
         for page in self.pages.values() {
             let _ = self.cdp.send_command("Runtime.addBinding", Some(json!({ "name": BINDING })), Some(&page.session)).await;
             if let Some(held) = page.held {
-                let source = PAGE_GUARD.replace("HELD", &held.to_string());
+                let source = guard_source(held, self.owner());
                 let _ = self.cdp.send_command("Runtime.evaluate", Some(json!({ "expression": source })), Some(&page.session)).await;
             }
         }
     }
 
+    /// Whether this guard's pages hand a request they can't answer to the owner's own authenticator: a guard with no
+    /// authenticator of its own (the vault holds no passkey for the site), on a node that can reach one.
+    fn owner(&self) -> bool {
+        self.guard.bare && crate::owner_authn::available()
+    }
+
     /// A passkey request a page reported: its shape and how it ended, for the owner to read when a site refuses one.
-    fn reported(&self, payload: &str) {
+    /// A request the page hands to the owner's own authenticator (`owner`), or its cancel, is taken here.
+    async fn reported(&mut self, payload: &str, session: Option<&str>) {
         let v: Value = serde_json::from_str(payload).unwrap_or_default();
+        match (v["op"].as_str(), session) {
+            (Some("owner"), Some(session)) => return self.ask_owner(session, &v).await,
+            (Some("owner-cancel"), _) => {
+                if let Some(c) = v["id"].as_str().and_then(|id| self.waiting.remove(id)) {
+                    c.store(true, Ordering::SeqCst);
+                }
+                return;
+            }
+            _ => {}
+        }
         let (op, answer) = (v["op"].as_str().unwrap_or("?"), v["answer"].as_str().unwrap_or("?"));
         eprintln!("passkeys: {}: {op} -> {answer} {payload}", self.site());
         if op == "create" || answer != "ok" {
             note(self.dir, "Node", self.site(), &format!("Passkey {op} request: {answer}"), Some(payload.chars().take(600).collect()));
         }
+    }
+
+    /// Hands a page's passkey request to the owner's own authenticator: checked against the page's address as the
+    /// browser reports it, refused where an agent's script ran on the site, and answered on a thread of its own, its
+    /// progress and its end sent back to the page.
+    async fn ask_owner(&mut self, session: &str, v: &Value) {
+        use crate::owner_authn::{Ask, Refusal, ToPage, Ui};
+        let Some(id) = v["id"].as_str().map(String::from) else { return };
+        let refuse = |r: Refusal| ToPage::Refused(r);
+        let target = self.pages.iter().find(|(_, p)| p.session == session).map(|(t, _)| t.clone());
+        let url = match &target {
+            Some(t) => self.cdp.send_command("Target.getTargetInfo", Some(json!({ "targetId": t })), None).await.ok().and_then(|i| i["targetInfo"]["url"].as_str().map(String::from)),
+            None => None,
+        };
+        let ask = if !self.owner() {
+            Err(Refusal { name: "NotAllowedError", message: "the node can't reach the owner's authenticator here".into() })
+        } else if matches!(self.browser, Browser::Node) && crate::browse::script_may_have_run_on_any(|s| fits(s, self.site())) {
+            Err(Refusal {
+                name: "NotAllowedError",
+                message: "an agent's script ran in a tab of this site, so the owner's passkey isn't asked for until those tabs are closed".into(),
+            })
+        } else {
+            match url {
+                Some(url) => Ask::from_page(&url, v),
+                None => Err(Refusal { name: "NotAllowedError", message: "the node lost track of the page that asked".into() }),
+            }
+        };
+        let ask = match ask {
+            Ok(a) => a,
+            Err(r) => {
+                note(self.dir, "Node", self.site(), &format!("Refused a page's request for your own passkey: {}", r.message), None);
+                return self.tell_owner_answer(session, &id, refuse(r)).await;
+            }
+        };
+        let what = match ask.kind {
+            crate::owner_authn::Kind::Get => "sign in",
+            crate::owner_authn::Kind::Create => "make a passkey",
+        };
+        note(self.dir, "Node", &ask.site(), &format!("A page asked to {what} with your own passkey (your phone or security key)"), Some(ask.origin.to_string()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.waiting.insert(id.clone(), cancel.clone());
+        let (tx, page, rid) = (self.to_page.clone(), session.to_string(), id.clone());
+        let ui = Ui::new(move |say| {
+            let _ = tx.send((page.clone(), rid.clone(), say));
+        });
+        let dir = self.dir.to_path_buf();
+        crate::owner_authn::run(ask, ui, cancel, move |ask, result| {
+            let (what, why) = match result {
+                Ok(_) => (format!("Used your own passkey to {what}"), None),
+                Err(r) => (format!("Your own passkey wasn't used to {what}"), Some(r.message.clone())),
+            };
+            note(&dir, "Node", &ask.site(), &what, why);
+        });
+    }
+
+    /// Sends what the owner's authenticator said to the page that asked.
+    async fn tell_owner_answer(&mut self, session: &str, id: &str, say: crate::owner_authn::ToPage) {
+        use crate::owner_authn::ToPage;
+        if matches!(say, ToPage::Done(_) | ToPage::Refused(_)) {
+            self.waiting.remove(id);
+        }
+        let expression = format!(
+            "window.__unbrowseOwner&&window.__unbrowseOwner({},{})",
+            serde_json::to_string(id).unwrap_or_default(),
+            say.to_json()
+        );
+        let _ = self.cdp.send_command("Runtime.evaluate", Some(json!({ "expression": expression })), Some(session)).await;
     }
 
     /// Turns on a page's virtual authenticator over `session`, and says its id. Chrome turns a page's authenticators
@@ -2038,6 +2180,58 @@ const signin = (n = 5) => tries(n, async (signal) => {
         assert!(!LOSE_NEXT_GUARD.load(std::sync::atomic::Ordering::SeqCst) && !LOSE_NEXT_BINDING.load(std::sync::atomic::Ordering::SeqCst), "the first sends were lost");
         assert!(guarded, "the node puts the guard and its way of reporting back");
         rt.block_on(cdp.close());
+        drop(chrome);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A site asks for a passkey the vault doesn't hold, on a node that can reach the owner's own authenticator (a
+    /// software key stands in for their security key here): the page's own request goes to it instead of being
+    /// refused, the page shows the prompt, and the site gets credentials it checks as it would any browser's. The
+    /// site registers a passkey on the owner's key, then signs in with it, checking the signature against the key it
+    /// registered; both are lines in the activity log.
+    #[test]
+    fn a_page_asks_the_owners_own_authenticator_for_a_passkey_the_vault_does_not_hold() {
+        let (dir, keys) = (temp("e2e-owner"), root());
+        let page = format!("http://localhost:{}/", serve_demo());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let chrome = Chrome::launch("e2e-owner");
+        // Set while this test holds the one Chrome turn: no other passkey test sees the software key.
+        *crate::owner_authn::TEST_DEVICE.lock().unwrap() = Some(Arc::new(crate::owner_authn::tests::SoftKey::new()));
+        let browser = Browser::At(chrome.ws.clone());
+        let bare = watch_as("localhost", &browser, None, sealer(&keys).unwrap(), dir.clone(), true).unwrap();
+        // The software key makes non-discoverable passkeys only, so the sign-in names the one it made.
+        let register = "(async () => { for (let i = 0; i < 150 && !navigator.credentials.__unbrowse; i++) await new Promise(r => setTimeout(r, 100)); \
+            const cred = await navigator.credentials.create({ publicKey: { challenge: crypto.getRandomValues(new Uint8Array(32)), rp: { id: 'localhost', name: 'Demo' }, \
+              user: { id: new TextEncoder().encode('user-1'), name: 'me@demo.example', displayName: 'Me' }, pubKeyCredParams: [{ type: 'public-key', alg: -7 }], \
+              authenticatorSelection: { residentKey: 'discouraged', userVerification: 'preferred' } } }); \
+            if (!(cred instanceof PublicKeyCredential) || cred.response.getPublicKeyAlgorithm() !== -7) throw new Error('not a credential the page can read'); \
+            await fetch('/register', { method: 'POST', body: JSON.stringify({ id: cred.id, key: b64(cred.response.getPublicKey()) }) }); return cred.id; })()";
+        let made = run_on_page(&rt, &chrome.ws, &page, register);
+        let signin = |id: &str| {
+            format!(
+                "(async () => {{ for (let i = 0; i < 150 && !navigator.credentials.__unbrowse; i++) await new Promise(r => setTimeout(r, 100)); \
+                 const id = {id:?}; const challenge = crypto.getRandomValues(new Uint8Array(32)); \
+                 const a = await navigator.credentials.get({{ publicKey: {{ challenge, rpId: 'localhost', allowCredentials: [{{ type: 'public-key', id: unb64(id.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((id.length + 3) % 4)) }}] }} }}); \
+                 const {{ key }} = await (await fetch('/key?id=' + a.id)).json(); \
+                 const pub = await crypto.subtle.importKey('spki', unb64(key), {{ name: 'ECDSA', namedCurve: 'P-256' }}, false, ['verify']); \
+                 const authData = new Uint8Array(a.response.authenticatorData); \
+                 const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', a.response.clientDataJSON)); \
+                 const signed = new Uint8Array(authData.length + hash.length); signed.set(authData); signed.set(hash, authData.length); \
+                 const verified = await crypto.subtle.verify({{ name: 'ECDSA', hash: 'SHA-256' }}, pub, raw(new Uint8Array(a.response.signature)), signed); \
+                 const client = JSON.parse(new TextDecoder().decode(a.response.clientDataJSON)); \
+                 return JSON.stringify({{ id: a.id, ok: verified && a instanceof PublicKeyCredential && client.type === 'webauthn.get' && client.challenge === b64url(challenge) && client.origin === location.origin }}); }})()"
+            )
+        };
+        let signed = made.as_ref().ok().map(|id| run_on_page(&rt, &chrome.ws, &page, &signin(id)));
+        *crate::owner_authn::TEST_DEVICE.lock().unwrap() = None;
+        let made = made.expect("the site registers a passkey on the owner's own key");
+        let answer: Value = serde_json::from_str(&signed.unwrap().expect("the site signs in with it")).unwrap();
+        assert_eq!(answer["ok"], json!(true), "the site checked the signature, the challenge and the client data: {answer}");
+        assert_eq!(answer["id"], json!(made), "with the passkey it registered");
+        assert!(list_in(&dir).is_empty(), "the vault keeps nothing: the passkey is on the owner's own key");
+        let log = std::fs::read_to_string(dir.join("activity.jsonl")).unwrap_or_default();
+        assert!(log.contains("Used your own passkey to make a passkey") && log.contains("Used your own passkey to sign in"), "{log}");
+        bare.alive.store(false, Ordering::SeqCst);
         drop(chrome);
         let _ = std::fs::remove_dir_all(&dir);
     }
