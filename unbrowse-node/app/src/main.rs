@@ -5,6 +5,7 @@ mod agent_user;
 mod api;
 mod apischema;
 mod signed_client;
+mod solver;
 mod applinks;
 mod arc;
 mod autobounty;
