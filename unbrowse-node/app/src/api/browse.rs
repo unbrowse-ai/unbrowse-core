@@ -251,7 +251,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // A page opened onto the site's sign-in: the owner's own browser on this machine may be signed in to the site.
         // Its session is taken in and the page opened once more, so the owner isn't asked for what it already holds.
         let (mut done, mut mark) = (done, mark);
-        if let (true, crate::browse::Came::Walled { at } | crate::browse::Came::SignIn { at }) = (leaves && !card_held, &came) {
+        if let (true, Some(at)) = (leaves && !card_held, signed_out_at(&came, args.get(1).map(String::as_str)).map(String::from)) {
             match crate::import::when_signed_out(&on) {
                 Some(Ok(kept)) => {
                     eprintln!("   [browse] {on} sent the page to {at}; took in the owner's browser session ({} cookies) and opened it again", kept.cookies);
@@ -431,6 +431,20 @@ pub(super) struct Landed {
     pub(super) said: String,
     pub(super) outcome: crate::outcome::Said,
     pub(super) needs_owner: bool,
+}
+
+/// Where a page opened onto the site's sign-in, when it did: a page the site sent it to naming it to come back to, or
+/// another page that asks for a password, and also a check for a person the site sent it to that way (a sign-in form
+/// with a captcha on it). Signed in, the owner's own session gets past both, so the check is no reason to stop first.
+fn signed_out_at<'a>(came: &'a crate::browse::Came, asked: Option<&str>) -> Option<&'a str> {
+    match came {
+        crate::browse::Came::Walled { at } | crate::browse::Came::SignIn { at } => Some(at),
+        crate::browse::Came::Check { at } => {
+            let (asked, landed) = (url::Url::parse(asked?).ok()?, url::Url::parse(at).ok()?);
+            unbrowse_learn::answer::detour(&asked, &landed).then_some(at.as_str())
+        }
+        _ => None,
+    }
 }
 
 /// What the reply says when a step came to something other than done (`browse::came_to_page`): a page that isn't there
@@ -779,6 +793,22 @@ pub(super) async fn do_challenge(
 #[cfg(test)]
 mod observe_tests {
     use super::*;
+
+    /// A sign-in the site sent the page to takes in the owner's browser session, a captcha on its form or not; a check
+    /// the page asked for itself, naming nothing to come back to, is a check and nothing else.
+    #[test]
+    fn a_sign_in_with_a_check_on_it_is_still_a_sign_in() {
+        use crate::browse::Came;
+        let asked = Some("https://www.loom.example/looms/videos");
+        let walled = Came::Walled { at: "https://www.loom.example/login?next=%2Flooms%2Fvideos".into() };
+        assert_eq!(signed_out_at(&walled, asked), Some("https://www.loom.example/login?next=%2Flooms%2Fvideos"));
+        let checked = Came::Check { at: "https://www.loom.example/login?redirect_after=%2Flooms%2Fvideos".into() };
+        assert_eq!(signed_out_at(&checked, asked), Some("https://www.loom.example/login?redirect_after=%2Flooms%2Fvideos"), "a sign-in carrying a captcha");
+        let own = Came::Check { at: "https://www.loom.example/looms/videos".into() };
+        assert_eq!(signed_out_at(&own, asked), None, "the page's own check names nothing to come back to");
+        assert_eq!(signed_out_at(&checked, None), None, "no page asked, nothing to come back to");
+        assert_eq!(signed_out_at(&Came::Done, asked), None);
+    }
 
     /// A snapshot line is an action: its ref, role, name, state and what it takes. A line with no ref is text.
     #[test]
