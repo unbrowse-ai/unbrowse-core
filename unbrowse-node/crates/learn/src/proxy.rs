@@ -1160,4 +1160,114 @@ mod tests {
         }
         crate::egress::allow_private(false);
     }
+
+    /// An echo on an address of its own: whatever four bytes it is sent, it answers `pong`.
+    fn pong_site() -> std::net::SocketAddr {
+        let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = echo.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in echo.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut b = [0u8; 4];
+                if s.read_exact(&mut b).is_ok() {
+                    let _ = s.write_all(b"pong");
+                }
+            }
+        });
+        at
+    }
+
+    /// Opens a SOCKS5 CONNECT with the address bytes the caller gives (`kind` 1, 3 or 4), reads the 10-byte answer, and
+    /// then says `ping` and returns what comes back: `None` where the proxy refused.
+    fn ask_and_ping(proxy: u16, kind: u8, address: &[u8], port: u16) -> Option<Vec<u8>> {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(&[5, 1, 0]).unwrap();
+        let mut two = [0u8; 2];
+        s.read_exact(&mut two).unwrap();
+        let mut req = vec![5u8, 1, 0, kind];
+        req.extend_from_slice(address);
+        req.extend_from_slice(&port.to_be_bytes());
+        s.write_all(&req).unwrap();
+        let mut answer = [0u8; 10];
+        s.read_exact(&mut answer).ok()?;
+        if answer[1] != 0 { return None; }
+        s.write_all(b"ping").unwrap();
+        let mut back = Vec::new();
+        let _ = s.take(4).read_to_end(&mut back);
+        Some(back)
+    }
+
+    /// A tunnel carries bytes both ways, for a call and for a browser: what the client sends reaches the site and what
+    /// the site answers comes back, plainly addressed and through a pinned site's upstream.
+    #[test]
+    fn a_tunnel_carries_bytes_both_ways() {
+        let _setting = setting();
+        let at = pong_site();
+        let proxy = start(Carries::Calls, None).expect("the proxy starts");
+        assert_eq!(ask_and_ping(proxy, 1, &[127, 0, 0, 1], at.port()).as_deref(), Some(&b"pong"[..]), "a call's tunnel");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let upstream = fake_upstream(seen.clone());
+        pin_all(std::collections::BTreeMap::from([("127.0.0.1".to_string(), format!("socks5://127.0.0.1:{upstream}"))]));
+        let through = ask_and_ping(proxy, 1, &[127, 0, 0, 1], at.port());
+        pin_all(Default::default());
+        assert_eq!(through.as_deref(), Some(&b"pong"[..]), "a pinned site's tunnel");
+        assert!(!seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty(), "it went through the upstream");
+    }
+
+    /// A pinned site whose upstream doesn't carry it is refused, and the client is told so: nothing leaves by the
+    /// address the owner didn't pin, and the client doesn't wait.
+    #[test]
+    fn a_pinned_site_whose_upstream_is_down_is_refused() {
+        let _setting = setting();
+        let at = pong_site();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        pin_all(std::collections::BTreeMap::from([("127.0.0.1".to_string(), format!("socks5://127.0.0.1:{closed}"))]));
+        let proxy = start(Carries::Calls, None).expect("the proxy starts");
+        let carried = connect_through(proxy, "127.0.0.1", at.port());
+        pin_all(Default::default());
+        assert!(!carried, "the upstream didn't carry it, so nothing was");
+    }
+
+    /// A client that offers no way of greeting this proxy accepts (only a login) is told no method fits, and is not
+    /// carried anywhere.
+    #[test]
+    fn a_client_that_offers_only_a_login_is_told_no_method_fits() {
+        let proxy = start(Carries::Calls, None).expect("the proxy starts");
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(&[5, 1, 2]).unwrap();
+        let mut two = [0u8; 2];
+        s.read_exact(&mut two).unwrap();
+        assert_eq!(two, [5, 0xFF]);
+    }
+
+    /// A browser that asks for an address in its IPv6 form is read whole: the proxy names the address as the sixteen
+    /// bytes it was given, and carries the connection to the target that name stands for.
+    #[test]
+    fn an_address_asked_for_in_its_ipv6_form_is_read_whole() {
+        let at = pong_site();
+        let host = "2001:db8::7";
+        TARGETS.lock().unwrap().push((host.to_string(), at));
+        let proxy = start(Carries::Browser, None).expect("the proxy starts");
+        let address = "2001:db8::7".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let back = ask_and_ping(proxy, 4, &address, 443);
+        TARGETS.lock().unwrap().retain(|(h, _)| h != host);
+        assert_eq!(back.as_deref(), Some(&b"pong"[..]));
+    }
+
+    /// A write the site doesn't take ends the copy with that error, rather than going on reading what the page sends.
+    #[test]
+    fn a_copy_ends_when_the_site_takes_no_more() {
+        use tokio::io::AsyncWriteExt;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (mut page, mut page_end) = tokio::io::duplex(1024);
+            let (mut site_end, site) = tokio::io::duplex(1024);
+            drop(site);
+            page.write_all(b"data").await.unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(5), forward(&mut page_end, &mut site_end, None, "gone.invalid", 0)).await.expect("the copy ended, not waited on the page");
+            assert!(ended.is_err(), "{ended:?}");
+        });
+    }
 }
