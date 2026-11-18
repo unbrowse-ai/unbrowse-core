@@ -350,25 +350,38 @@ fn nodes_spread_their_burn_batches_over_the_first_half_of_an_epoch() {
 
 #[test]
 fn a_node_runs_on_its_devnet_unless_told_otherwise() {
-    assert!(matches!(choose(None, "devnet", None), Ok(Mode::Devnet)));
-    assert!(matches!(choose(None, "", None), Ok(Mode::Devnet)), "an empty setting is the default");
+    assert!(matches!(choose(None, "devnet", None, |_| None), Ok(Mode::Devnet)));
+    assert!(matches!(choose(None, "", None, |_| None), Ok(Mode::Devnet)), "an empty setting is the default");
     assert_eq!(store::Settings::default().chain, DEVNET);
 }
 
 #[test]
 fn the_setting_names_a_live_network_and_the_environment_overrides_it() {
-    let Ok(Mode::Live(l)) = choose(None, "arc-testnet", None) else { panic!("the setting names arc-testnet") };
+    let Ok(Mode::Live(l)) = choose(None, "arc-testnet", None, |_| None) else { panic!("the setting names arc-testnet") };
     assert_eq!((l.net.chain_id, l.rpc.as_str()), (arc::ARC_TESTNET.chain_id, "https://rpc.testnet.arc.io/"), "its RPC from the table");
-    assert!(matches!(choose(Some("devnet"), "arc-testnet", None), Ok(Mode::Devnet)), "UNBROWSE_CHAIN over the setting");
-    let Ok(Mode::Live(l)) = choose(Some("arc-mainnet"), "devnet", None) else { panic!("UNBROWSE_CHAIN names arc-mainnet") };
+    assert!(matches!(choose(Some("devnet"), "arc-testnet", None, |_| None), Ok(Mode::Devnet)), "UNBROWSE_CHAIN over the setting");
+    let Ok(Mode::Live(l)) = choose(Some("arc-mainnet"), "devnet", None, |_| None) else { panic!("UNBROWSE_CHAIN names arc-mainnet") };
     assert_eq!(l.net.chain_id, arc::ARC_MAINNET.chain_id);
-    assert!(matches!(choose(Some(" "), "devnet", None), Ok(Mode::Devnet)), "an empty variable chooses nothing");
-    let Ok(Mode::Live(l)) = choose(None, "arc-testnet", Some("http://127.0.0.1:9999")) else { panic!("arc-testnet") };
+    assert!(matches!(choose(Some(" "), "devnet", None, |_| None), Ok(Mode::Devnet)), "an empty variable chooses nothing");
+    let Ok(Mode::Live(l)) = choose(None, "arc-testnet", Some("http://127.0.0.1:9999"), |_| None) else { panic!("arc-testnet") };
     assert_eq!(l.rpc.as_str(), "http://127.0.0.1:9999/", "UNBROWSE_RPC moves the RPC");
-    assert!(matches!(choose(None, "devnet", Some("http://127.0.0.1:9999")), Ok(Mode::Devnet)), "and only a live network's");
-    let e = choose(Some("another-chain"), "devnet", None).unwrap_err();
+    assert!(matches!(choose(None, "devnet", Some("http://127.0.0.1:9999"), |_| None), Ok(Mode::Devnet)), "and only a live network's");
+    let e = choose(Some("another-chain"), "devnet", None, |_| None).unwrap_err();
     assert!(e.contains("devnet, arc-mainnet, arc-testnet"), "{e}");
-    assert!(choose(None, "arc-testnet", Some("not a url")).is_err());
+    assert!(choose(None, "arc-testnet", Some("not a url"), |_| None).is_err());
+}
+
+/// A node holding a pass for Unbrowse's gateway reads its network there; an RPC named by hand wins over it, and the
+/// network's table RPC is the rest's.
+#[test]
+fn a_node_with_a_gateway_pass_reads_through_the_gateway_unless_an_rpc_is_named() {
+    let gateway = |net: &str| (net == "arc-testnet").then(|| "https://rpc.unbrowse.ai/arc-testnet/0xabc.1.0xdef".to_string());
+    let Ok(Mode::Live(l)) = choose(None, "arc-testnet", None, gateway) else { panic!("arc-testnet") };
+    assert_eq!(l.rpc.as_str(), "https://rpc.unbrowse.ai/arc-testnet/0xabc.1.0xdef", "the gateway with the node's pass");
+    let Ok(Mode::Live(l)) = choose(None, "arc-testnet", Some("http://127.0.0.1:9999"), gateway) else { panic!("arc-testnet") };
+    assert_eq!(l.rpc.as_str(), "http://127.0.0.1:9999/", "UNBROWSE_RPC over the gateway");
+    let Ok(Mode::Live(l)) = choose(None, "arc-mainnet", None, gateway) else { panic!("arc-mainnet") };
+    assert_eq!(l.rpc.as_str(), "https://rpc.mainnet.arc.io/", "no pass for this network: its table RPC");
 }
 
 #[test]
