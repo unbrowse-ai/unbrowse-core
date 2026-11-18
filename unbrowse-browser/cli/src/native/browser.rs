@@ -4257,6 +4257,8 @@ mod tests {
     #[tokio::test]
     async fn a_shared_browser_stays_until_the_last_daemon_leaves() {
         use std::os::unix::fs::PermissionsExt;
+        // It points the runtime browser elsewhere for the whole process: no other test may launch it meanwhile.
+        let _runtime_browser = crate::test_utils::RUNTIME_BROWSER.lock().await;
         let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_RUNTIME_DIR"]);
         let runtime = tempfile::tempdir().unwrap();
         guard.set("AGENT_BROWSER_RUNTIME_DIR", runtime.path().to_str().unwrap());
