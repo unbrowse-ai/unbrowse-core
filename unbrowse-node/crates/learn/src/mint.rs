@@ -2625,7 +2625,7 @@ mod tests {
     fn the_stop_flag_an_ask_works_under_is_the_one_it_was_given() {
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         assert!(stop_flag().is_none());
-        let seen = stops_with(flag.clone(), || stop_flag());
+        let seen = stops_with(flag.clone(), stop_flag);
         assert!(seen.is_some_and(|f| std::sync::Arc::ptr_eq(&f, &flag)));
         assert!(stop_flag().is_none(), "the ask's flag is gone with its work");
     }
