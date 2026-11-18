@@ -33,6 +33,10 @@ pub const FORMAT: &str = "unbrowse.recipe/1";
 /// byte, so its identifier doesn't change.
 pub const FORMAT_2: &str = "unbrowse.recipe/2";
 
+/// A body that also names how a value is computed on the caller's node from the call itself (a signature's recipe) or
+/// read fresh from its clock. A route with neither compiles to version 1 or 2 as before, byte for byte.
+pub const FORMAT_3: &str = "unbrowse.recipe/3";
+
 /// The prefix of a content identifier, naming its hash.
 pub const HASH_PREFIX: &str = "sha256:";
 
@@ -146,6 +150,12 @@ pub enum Source {
     Session { name: String },
     /// Made by the page's code, so the step runs in the caller's browser.
     Browser,
+    /// Computed on the caller's node from the request as it stands and the caller's own session: a hash over named
+    /// parts of the call, joined (version 3). No code: the parts, the join and the hash.
+    Recipe { recipe: unbrowse_learn::signing::Recipe },
+    /// A new reading of the caller's clock on every call, written where the walk's was: `template` is the walked value
+    /// with its reading as `{id}` (version 3).
+    Fresh { template: String, clock: unbrowse_learn::fresh::Clock },
 }
 
 /// Why a route can't be shared as it is.
@@ -431,6 +441,8 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     };
     let mut optional: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut steps = Vec::with_capacity(route.graph.steps.len());
+    // A route that sends a file of this machine's: its clock readings name the upload, and it stays here.
+    let uploads = route.graph.steps.iter().any(|s| matches!(s.body, Some(Body::Upload { .. })) || s.fields.iter().any(|f| matches!(f.class, Class::File { .. })));
     for (n, step) in route.graph.steps.iter().enumerate() {
         let mut fields = Vec::with_capacity(step.fields.len());
         // The step as the body says it: a value that becomes the caller's moves out of the address and the body too,
@@ -439,6 +451,14 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
         let mut body = step.body.clone();
         for f in &step.fields {
             let at = format!("step {} {}", n + 1, f.loc);
+            // Where the call says it comes from, when that is the route's own page: the caller's transport says so itself
+            // for every call a page's script makes (`replay::script_shape`), so the body leaves it out. Any other page
+            // stays, and a body that names one is refused (`says_where_it_comes_from`).
+            if let (Loc::Header(h), Class::Constant { value, .. } | Class::Unconfirmed { value }) = (&f.loc, &f.class) {
+                if says_where_it_comes_from(h) && the_routes_own_page(value, &route.root) {
+                    continue;
+                }
+            }
             let from = match &f.class {
                 // An optional input's default is the page's own value, held to what a constant is held to.
                 Class::Input { name, secret: false, default, optional: true } => {
@@ -474,13 +494,27 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
                 // node that receives it runs the step in its browser as it would for any computed value.
                 Class::Script { .. } => Source::Browser,
                 // A recipe is the page's computation written down (a hash over the call and the session), not this
-                // node's capture: a shared route carries it as the browser's until the shared format names it.
-                Class::Recipe { .. } => Source::Browser,
+                // node's capture: the caller's node computes it from its own request and session (version 3). A part
+                // the page's code holds as a fixed text is held to what any fixed value is held to.
+                Class::Recipe { recipe } => {
+                    for part in &recipe.parts {
+                        if let unbrowse_learn::signing::Part::Constant { value } = part {
+                            unsourced(&at, &f.loc, value, detect)?;
+                        }
+                    }
+                    Source::Recipe { recipe: recipe.clone() }
+                }
                 // A generated producer is this node's own artifact too: shared, it is the page's to make again.
                 Class::Generated { .. } => Source::Browser,
                 // An upload reads a file on this machine and makes a new id for every call: the owner's alone,
                 // so the route stays on this node (`run::call_with` refuses one this node didn't learn).
-                Class::File { .. } | Class::Fresh { .. } => return Err(refuse(format!("{at} belongs to an upload from this machine: a route that uploads isn't shared"))),
+                Class::File { .. } => return Err(refuse(format!("{at} belongs to an upload from this machine: a route that uploads isn't shared"))),
+                Class::Fresh { .. } if uploads => return Err(refuse(format!("{at} belongs to an upload from this machine: a route that uploads isn't shared"))),
+                // A reading of the clock the page took for the call: the caller's node takes its own (version 3).
+                Class::Fresh { value, id, clock } => match value.find(id.as_str()).filter(|_| !id.is_empty()) {
+                    Some(at_id) => Source::Fresh { template: format!("{}{{id}}{}", &value[..at_id], &value[at_id + id.len()..]), clock: *clock },
+                    None => return Err(refuse(format!("{at} is a clock reading that isn't in its own value"))),
+                },
                 Class::Constant { value, origin } => match &f.loc {
                     // A cookie is the session's whatever its value: the caller's own jar sends its own.
                     Loc::Cookie(name) => {
@@ -572,8 +606,9 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     let extended = route.paging.is_some() || !optional.is_empty();
     // The target's address as its step says it: an account id taken out of it is out of the endpoint too.
     let endpoint = steps.last().map_or_else(|| target.url.clone(), |s: &RecipeStep| s.url.clone());
+    let computed = steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.from, Source::Recipe { .. } | Source::Fresh { .. }));
     let recipe = Recipe {
-        format: if extended { FORMAT_2 } else { FORMAT }.into(),
+        format: if computed { FORMAT_3 } else if extended { FORMAT_2 } else { FORMAT }.into(),
         paging: route.paging.clone(),
         site: route.site.clone(),
         method: target.method.clone(),
@@ -663,8 +698,12 @@ fn without_shapes(r: &Recipe) -> Value {
 /// runs: it is a recipe of this format; no cookie travels with a value; no credential field holds a value the site
 /// doesn't serve publicly; no header holds a token with no public source; and no string in it names a vault login.
 pub fn check(r: &Recipe) -> Result<(), String> {
-    if r.format != FORMAT && r.format != FORMAT_2 {
+    if r.format != FORMAT && r.format != FORMAT_2 && r.format != FORMAT_3 {
         return Err(format!("not a recipe this client reads ({})", r.format));
+    }
+    // A computed value is named only by the version that names it: an older reader would take the step for the page's.
+    if r.format != FORMAT_3 && r.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.from, Source::Recipe { .. } | Source::Fresh { .. })) {
+        return Err(refuse(format!("it computes a value its format ({}) doesn't name", r.format)));
     }
     for p in &r.params {
         if p.secret && (p.optional || p.default.is_some() || !p.options.is_empty()) {
@@ -677,6 +716,20 @@ pub fn check(r: &Recipe) -> Result<(), String> {
     for (n, s) in r.steps.iter().enumerate() {
         for f in &s.fields {
             let at = format!("step {} {}", n + 1, f.loc);
+            if let Source::Recipe { recipe } = &f.from {
+                for part in &recipe.parts {
+                    if let unbrowse_learn::signing::Part::Constant { value } = part {
+                        unsourced(&at, &f.loc, value, false)?;
+                    }
+                }
+            }
+            // A clock reading's template holds the reading's place and nothing that reads as a token around it.
+            if let Source::Fresh { template, .. } = &f.from {
+                if template.matches("{id}").count() != 1 {
+                    return Err(refuse(format!("{at} is a clock reading with no single place for it")));
+                }
+                unsourced(&at, &f.loc, &template.replace("{id}", ""), false)?;
+            }
             if let Source::Constant { value, seen_in } = &f.from {
                 if matches!(f.loc, Loc::Cookie(_)) {
                     return Err(refuse(format!("{at} is a cookie with a value")));
@@ -841,6 +894,14 @@ fn words_shown_plainly(r: &Recipe) -> Result<(), String> {
 /// The fields that say where a request comes from: `Origin` (RFC 6454 §7) and `Referer` (RFC 9110 §10.1.3). The
 /// transport says them, from the route's own start page (`replay::script_shape`), and a walk never records them as a
 /// route's fields: a body that fills one itself chooses which page the owner's request claims to come from.
+/// Whether `value`, sent as where a call comes from, is the route's own page as a script's call says it: the page's
+/// origin, alone or with `/`.
+fn the_routes_own_page(value: &str, root: &str) -> bool {
+    let Ok(root) = url::Url::parse(root) else { return false };
+    let origin = root.origin().ascii_serialization();
+    value == origin || value == format!("{origin}/")
+}
+
 fn says_where_it_comes_from(h: &str) -> bool {
     h.eq_ignore_ascii_case("origin") || h.eq_ignore_ascii_case("referer")
 }
@@ -869,7 +930,7 @@ fn check_foreign_with(r: &Recipe, detect: bool) -> Result<(), String> {
             match (&f.loc, &f.from) {
                 (Loc::Header(h), _) if connection_field(h) => return Err(refuse(format!("{at} sets a connection or cookie header itself"))),
                 (Loc::Header(h), _) if says_where_it_comes_from(h) => return Err(refuse(format!("{at} says itself which page the request comes from"))),
-                (Loc::Cookie(_), Source::Constant { .. } | Source::Param { .. } | Source::Response { .. }) => return Err(refuse(format!("{at} is a cookie the body fills itself"))),
+                (Loc::Cookie(_), Source::Constant { .. } | Source::Param { .. } | Source::Response { .. } | Source::Recipe { .. } | Source::Fresh { .. }) => return Err(refuse(format!("{at} is a cookie the body fills itself"))),
                 // A credential taken from an earlier step's answer is the site's only when nothing the body chose went
                 // into that step: an endpoint that echoes what it is sent would otherwise hand back the body's own token.
                 (loc, Source::Response { origin }) if credential_field(loc) => {
@@ -1048,6 +1109,12 @@ fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result
                         Source::Response { origin } => Class::Derived { origin: origin.clone() },
                         Source::Session { name } => Class::Minted { name: name.clone() },
                         Source::Browser => Class::Computed,
+                        Source::Recipe { recipe } => Class::Recipe { recipe: recipe.clone() },
+                        // A reading of this node's clock in the walk's place: every call replaces it with a new one.
+                        Source::Fresh { template, clock } => {
+                            let id = unbrowse_learn::fresh::make(*clock, 0);
+                            Class::Fresh { value: template.replace("{id}", &id), id, clock: *clock }
+                        }
                     },
                 })
                 .collect(),
@@ -1744,6 +1811,54 @@ mod tests {
         assert_eq!((param("choice").default, param("sort").default.as_deref()), (None, Some("price")));
         assert!(!serde_json::to_string(&recipe).unwrap().contains("a1b2c"));
         assert!(compile(&route(true)).is_err_and(|why| why.contains("owner's session gave")));
+    }
+
+    /// A signature the walk proved and a clock reading the page took travel as what they are (version 3): the recipe
+    /// (its parts, join and hash, no code) and the reading's place, so the caller's node computes both for its own call
+    /// instead of opening a browser. Where the call says it comes from is left to the caller's transport when it is the
+    /// route's own page, and refused when it is any other. A body of an older version that names either is refused.
+    #[test]
+    fn a_signature_and_a_clock_reading_travel_as_what_they_are() {
+        use unbrowse_learn::signing::{Algo, Part, Recipe as Signing};
+        let signing = Signing { algo: Algo::Md5, separator: "&".into(), parts: vec![Part::CookiePiece { name: "_tk".into(), separator: "_".into(), index: 0 }, Part::Query { key: "t".into() }, Part::Query { key: "q".into() }] };
+        let route = |says_from: &str| {
+            let mut r = route_of(serde_json::json!([step("https://shop.example/h5/find/1.0/?t={t}&sign={sign}&q={q}", serde_json::json!([
+                { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "red shoes" },
+                { "loc": { "in": "header", "key": "referer" }, "class": "constant", "value": "https://shop.example/", "origin": null },
+                { "loc": { "in": "header", "key": "origin" }, "class": "constant", "value": says_from, "origin": null },
+                { "loc": { "in": "cookie", "key": "_tk" }, "class": "minted", "name": "_tk" },
+            ]))]));
+            let fields = &mut r.graph.steps[0].fields;
+            fields.push(Field { loc: Loc::Query("t".into()), class: Class::Fresh { value: "1794402610160".into(), id: "1794402610160".into(), clock: unbrowse_learn::fresh::Clock::Millis } });
+            fields.push(Field { loc: Loc::Query("sign".into()), class: Class::Recipe { recipe: signing.clone() } });
+            r
+        };
+        assert!(of_route(&route("https://elsewhere.example")).is_err_and(|why| why.contains("which page the request comes from")), "another page");
+        let recipe = of_route(&route("https://shop.example")).expect("shared");
+        assert_eq!(recipe.format, FORMAT_3);
+        let from = |key: &str| recipe.steps[0].fields.iter().find(|f| matches!(&f.loc, Loc::Query(k) | Loc::Header(k) if k == key)).map(|f| f.from.clone());
+        assert_eq!(from("sign"), Some(Source::Recipe { recipe: signing.clone() }));
+        assert_eq!(from("t"), Some(Source::Fresh { template: "{id}".into(), clock: unbrowse_learn::fresh::Clock::Millis }));
+        assert_eq!((from("referer"), from("origin")), (None, None), "the route's own page goes as the transport says it");
+        assert!(!text(&recipe).contains("1794402610160"), "no reading of the contributor's clock");
+        let bytes = canonical(&recipe);
+        let listing = crate::listing::SignedListing {
+            route_id: "r1".into(),
+            site: "shop.example".into(),
+            content_id: content_id(&bytes),
+            agent_id: "7".into(),
+            version: 1,
+            supersedes: None,
+            terms: crate::listing::Terms { description: "Find".into(), response: recipe.response.clone(), price: crate::listing::Price::default() },
+            sig: String::new(),
+        };
+        let back = into_route(recheck(&bytes, &listing.content_id, Egress::Own).unwrap(), &listing).unwrap();
+        let class = |key: &str| back.graph.steps[0].fields.iter().find(|f| f.loc == Loc::Query(key.into())).map(|f| f.class.clone());
+        assert_eq!(class("sign"), Some(Class::Recipe { recipe: signing }));
+        assert!(matches!(class("t"), Some(Class::Fresh { value, id, .. }) if value == id && id.len() == 13), "a reading of this node's clock in its place");
+        let mut older = recipe.clone();
+        older.format = FORMAT_2.into();
+        assert!(check(&older).is_err_and(|why| why.contains("doesn't name")), "an older version names no computed value");
     }
 
     /// A route that reads on keeps doing so on another node: the next page, the filter left unset, and the value the
