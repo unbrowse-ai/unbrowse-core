@@ -1243,9 +1243,9 @@ fn handle_http_json_blocking(
 
     let body = match endpoint {
         "version" => serde_json::to_string_pretty(&json!({
-            "Browser": "Chrome/145.0.0.0",
+            "Browser": version_browser(),
             "Protocol-Version": "1.3",
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+            "User-Agent": version_user_agent(),
             "V8-Version": "14.5.0.0",
             "WebKit-Version": "537.36",
             "webSocketDebuggerUrl": format!("ws://{}/devtools/browser", authority),
@@ -4887,4 +4887,23 @@ mod tests {
             "RAF-driven paint must capture the updated visible state"
         );
     }
+}
+
+/// Unbrowse: `/json/version` names the browser the pages present. Clients (the Unbrowse node among them) align their
+/// own plain-HTTP User-Agent with it, so it must agree with what navigator and the wire say.
+#[cfg(feature = "stealth")]
+fn version_browser() -> String {
+    format!("Chrome/{}", obscura_net::STEALTH_CHROME_FULL_VERSION)
+}
+#[cfg(feature = "stealth")]
+fn version_user_agent() -> &'static str {
+    obscura_net::STEALTH_USER_AGENT
+}
+#[cfg(not(feature = "stealth"))]
+fn version_browser() -> String {
+    "Chrome/145.0.0.0".to_string()
+}
+#[cfg(not(feature = "stealth"))]
+fn version_user_agent() -> &'static str {
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
 }

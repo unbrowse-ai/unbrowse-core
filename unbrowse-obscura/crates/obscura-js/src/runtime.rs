@@ -1662,6 +1662,19 @@ impl ObscuraJsRuntime {
         );
     }
 
+    /// Unbrowse: the high-entropy client hints a real Chrome on this host reports: its CPU architecture ("arm" /
+    /// "x86") and its full version ("158.0.8127.36").
+    pub fn set_ua_details(&mut self, architecture: &str, full_version: &str) {
+        let _ = self.execute_runtime_script(
+            "<set-ua-details>",
+            format!(
+                "globalThis.__obscura_ua_arch={};globalThis.__obscura_ua_full_version={};",
+                js_string_literal(architecture),
+                js_string_literal(full_version),
+            ),
+        );
+    }
+
     pub fn set_stealth(&mut self, enabled: bool) {
         let _ = self.execute_runtime_script(
             "<set-stealth>",

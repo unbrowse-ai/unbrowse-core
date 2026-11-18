@@ -397,6 +397,16 @@ fn operator_network_error(error: impl std::fmt::Display) -> String {
     }
 }
 
+/// Unbrowse: the host's IANA timezone name (e.g. "Asia/Singapore"), read without launching anything. macOS and
+/// Linux expose it as the tail of the `/etc/localtime` symlink under a `zoneinfo/` directory.
+fn host_timezone() -> Option<String> {
+    let target = std::fs::read_link("/etc/localtime").ok()?;
+    let s = target.to_string_lossy();
+    let idx = s.rfind("zoneinfo/")? + "zoneinfo/".len();
+    let zone = s[idx..].trim_matches('/').to_string();
+    (!zone.is_empty()).then_some(zone)
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn run_cli() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -417,8 +427,11 @@ async fn run_cli() -> anyhow::Result<()> {
             std::env::set_var("TZ", tz);
         }
     } else if std::env::var_os("TZ").is_none() {
+        // Unbrowse: follow the host's own timezone, so the page's locale matches the machine (and, with a proxy,
+        // set OBSCURA_TIMEZONE to the exit region). Falls back to UTC only when the host zone can't be read.
+        let host_zone = host_timezone().unwrap_or_else(|| "UTC".to_string());
         unsafe {
-            std::env::set_var("TZ", "Europe/Berlin");
+            std::env::set_var("TZ", host_zone);
         }
     }
 

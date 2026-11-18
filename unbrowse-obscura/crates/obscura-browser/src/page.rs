@@ -1958,8 +1958,9 @@ impl Page {
             rt.set_platform(
                 obscura_net::STEALTH_NAVIGATOR_PLATFORM,
                 obscura_net::STEALTH_UA_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM_VERSION,
+                obscura_net::stealth_ua_platform_version(),
             );
+            rt.set_ua_details(obscura_net::stealth_ua_architecture(), obscura_net::STEALTH_CHROME_FULL_VERSION);
         } else {
             if let Ok(ua) = self.http_client.user_agent.try_read() {
                 rt.set_user_agent(&ua);

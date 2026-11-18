@@ -57,20 +57,88 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
     }
 }
 
-#[cfg(feature = "stealth")]
+// Unbrowse: the stealth identity is current Chrome (158) on the machine the engine runs on, not a Windows
+// Chrome 145 from a Mac: the wreq emulation (Profile::Chrome158, the host's Platform) sends this UA and
+// sec-ch-ua-platform on the wire, and navigator reports the same, so the TLS/HTTP layer, the JS layer and the
+// host agree. The OS version is the host's own, read once.
+#[cfg(all(feature = "stealth", target_os = "macos"))]
 pub const STEALTH_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+#[cfg(all(feature = "stealth", target_os = "macos"))]
+pub const STEALTH_NAVIGATOR_PLATFORM: &str = "MacIntel";
+#[cfg(all(feature = "stealth", target_os = "macos"))]
+pub const STEALTH_UA_PLATFORM: &str = "macOS";
+#[cfg(all(feature = "stealth", target_os = "macos"))]
+const STEALTH_WREQ_PLATFORM: wreq_util::Platform = wreq_util::Platform::MacOS;
 
-// The wreq emulation (Profile::Chrome145, Platform::Windows) sends this exact
-// UA and sec-ch-ua-platform "Windows" on the wire. navigator has to report the
-// same identity, otherwise the TLS/HTTP layer and the JS layer disagree and a
-// site cross-checks the mismatch as a bot signal.
-#[cfg(feature = "stealth")]
+#[cfg(all(feature = "stealth", target_os = "windows"))]
+pub const STEALTH_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+#[cfg(all(feature = "stealth", target_os = "windows"))]
 pub const STEALTH_NAVIGATOR_PLATFORM: &str = "Win32";
-#[cfg(feature = "stealth")]
+#[cfg(all(feature = "stealth", target_os = "windows"))]
 pub const STEALTH_UA_PLATFORM: &str = "Windows";
+#[cfg(all(feature = "stealth", target_os = "windows"))]
+const STEALTH_WREQ_PLATFORM: wreq_util::Platform = wreq_util::Platform::Windows;
+
+#[cfg(all(feature = "stealth", not(any(target_os = "macos", target_os = "windows"))))]
+pub const STEALTH_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+#[cfg(all(feature = "stealth", not(any(target_os = "macos", target_os = "windows"))))]
+pub const STEALTH_NAVIGATOR_PLATFORM: &str = "Linux x86_64";
+#[cfg(all(feature = "stealth", not(any(target_os = "macos", target_os = "windows"))))]
+pub const STEALTH_UA_PLATFORM: &str = "Linux";
+#[cfg(all(feature = "stealth", not(any(target_os = "macos", target_os = "windows"))))]
+const STEALTH_WREQ_PLATFORM: wreq_util::Platform = wreq_util::Platform::Linux;
+
+/// Unbrowse: the order Chrome 158 sends a page load's headers in (read from its HTTP/2 HEADERS frame, 18 Nov 2026).
+/// Header order is part of the HTTP fingerprint; a known name missing from a request is skipped.
 #[cfg(feature = "stealth")]
-pub const STEALTH_UA_PLATFORM_VERSION: &str = "15.0.0";
+fn chrome_navigation_header_order() -> wreq::header::OrigHeaderMap {
+    let mut order = wreq::header::OrigHeaderMap::new();
+    for name in [
+        "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "upgrade-insecure-requests", "user-agent", "accept",
+        "sec-fetch-site", "sec-fetch-mode", "sec-fetch-user", "sec-fetch-dest", "referer", "accept-encoding",
+        "accept-language", "cookie", "priority",
+    ] {
+        order.insert(name);
+    }
+    order
+}
+
+/// The full Chrome version the stealth identity reports (high-entropy `fullVersionList`, `uaFullVersion`,
+/// CDP `/json/version`): Chrome stable on 18 Nov 2026.
+#[cfg(feature = "stealth")]
+pub const STEALTH_CHROME_FULL_VERSION: &str = "158.0.8127.36";
+
+/// The CPU architecture Chrome reports in `architecture`: "arm" on Apple Silicon and other ARM hosts, "x86" otherwise.
+#[cfg(feature = "stealth")]
+pub fn stealth_ua_architecture() -> &'static str {
+    if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { "arm" } else { "x86" }
+}
+
+/// The host OS version, as Chrome reports it in `platformVersion` (macOS: `kern.osproductversion`, e.g. "26.3.1").
+#[cfg(feature = "stealth")]
+pub fn stealth_ua_platform_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "kern.osproductversion"]).output() {
+                let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !v.is_empty() {
+                    return v;
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return "15.0.0".to_string();
+        }
+        #[allow(unreachable_code)]
+        String::new()
+    })
+}
 
 #[cfg(feature = "stealth")]
 fn tracker_blocking_enabled(value: Option<&str>) -> bool {
@@ -216,8 +284,8 @@ impl StealthHttpClient {
         allow_private_network: bool,
     ) -> Self {
         let emulation_opts = wreq_util::Emulation::builder()
-            .profile(wreq_util::Profile::Chrome145)
-            .platform(wreq_util::Platform::Windows)
+            .profile(wreq_util::Profile::Chrome158)
+            .platform(STEALTH_WREQ_PLATFORM)
             .build();
 
         let mut builder = wreq::Client::builder()
@@ -295,7 +363,7 @@ impl StealthHttpClient {
     }
 
     /// Overrides the emulation's User-Agent for every request (`--user-agent`).
-    /// `None` keeps the Chrome145/Windows emulation UA untouched.
+    /// `None` keeps the Chrome158 host-platform emulation UA untouched.
     pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
         self.user_agent = user_agent;
         self
@@ -395,7 +463,8 @@ impl StealthHttpClient {
             if request.mode == RequestMode::Navigate {
                 req = req
                     .header("upgrade-insecure-requests", "1")
-                    .header("sec-fetch-user", "?1");
+                    .header("sec-fetch-user", "?1")
+                    .orig_headers(chrome_navigation_header_order());
             }
             let referer = request_referrer(referrer.as_ref(), &current_url);
             if let Some(referer) = &referer {
