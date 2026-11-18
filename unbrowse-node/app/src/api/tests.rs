@@ -2551,6 +2551,22 @@ fn an_agent_shown_no_login_is_told_how_to_make_one() {
     }
 }
 
+/// A web login the owner saved in the login keychain is listed for an agent to fill, by name and never its password,
+/// until the vault holds it: then it is the vault's, listed once.
+#[test]
+fn a_login_keychain_login_is_listed_until_the_vault_keeps_it() {
+    let home = store::scratch_home("keychain-listed");
+    store::use_home(&home);
+    crate::keychain_logins::keep_in_test(&[("github.com", "me", Some("not-shown")), ("listed-twice.example", "me", Some("x"))]);
+    store::write_json(&home.join("vault.json"), &unbrowse_files::VAULT, &json!([{ "site": "listed-twice.example", "account": "me", "kind": "stored", "created": 0 }])).unwrap();
+    let view = logins_view();
+    assert!(!view.to_string().contains("not-shown"), "{view}");
+    assert_eq!(view["logins"], json!([{ "ref": "vault:listed-twice.example:me", "site": "listed-twice.example" }, { "ref": "vault:github.com:me", "site": "github.com", "from": "login keychain" }]));
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_logins").unwrap();
+    crate::apischema::check(&(p.returns)(), &view, &crate::apischema::types()).unwrap();
+    crate::keychain_logins::keep_in_test(&[]);
+}
+
 /// An agent is told before it asks whether the owner can be asked at all, and that a check asking for a person is one
 /// to try itself first: the browse tool says both, and whoami's answer carries the first.
 #[test]

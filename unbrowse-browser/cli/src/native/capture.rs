@@ -449,9 +449,27 @@ pub fn socket_line(method: &str, params: &Value) -> Option<Value> {
     }
 }
 
+/// A download the page started, as a capture line: the file's address and the name the browser will save it under.
+/// The browser never finishes loading a download as an answer, so no exchange is written for one; this line is what
+/// says a step downloaded a file.
+pub fn download_line(params: &Value) -> Option<Value> {
+    let url = params.get("url").and_then(Value::as_str)?;
+    let name = params.get("suggestedFilename").and_then(Value::as_str).unwrap_or_default();
+    Some(json!({ "type": "download", "t": now_secs(), "url": url, "name": name }))
+}
+
 #[cfg(test)]
 mod unread_tests {
     use super::*;
+
+    /// A download's event is written with its address and the name it is saved under; an event naming no address
+    /// writes nothing.
+    #[test]
+    fn a_download_the_page_started_is_a_capture_line() {
+        let line = download_line(&json!({ "frameId": "F", "guid": "g", "url": "https://files.example/q3", "suggestedFilename": "q3.pdf" })).unwrap();
+        assert_eq!((line["type"].as_str(), line["url"].as_str(), line["name"].as_str()), (Some("download"), Some("https://files.example/q3"), Some("q3.pdf")));
+        assert!(download_line(&json!({ "guid": "g" })).is_none());
+    }
 
     /// A password is a credential on whichever command brings it, and HTTP Basic's is carried in the form its header sends.
     #[test]
