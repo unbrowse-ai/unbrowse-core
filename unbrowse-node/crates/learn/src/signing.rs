@@ -637,13 +637,29 @@ fn searched(method: &str, address: &str, key: &str, trace: &Trace, history: &[(T
     };
     let calls: Vec<&Exchange> = std::iter::once(trace).chain(history.iter().map(|(t, _)| t)).flat_map(|t| t.exchanges.iter()).filter(|e| e.method == method).collect();
     let alike = |e: &Exchange| e.url.path() == path || sibling(e);
-    let seen: Vec<Seen> = calls.iter().filter(|e| alike(e)).filter_map(|e| sighting_of(e)).collect();
+    let mut seen: Vec<Seen> = calls.iter().filter(|e| alike(e)).filter_map(|e| sighting_of(e)).collect();
     fn as_sightings<'a>(seen: &[&'a Seen]) -> Vec<Sighting<'a>> {
         seen.iter().map(|(value, request, body, cookies)| Sighting { value, request, body: body.as_deref(), cookies }).collect()
     }
     let distinct: std::collections::BTreeSet<&str> = seen.iter().map(|(v, ..)| v.as_str()).collect();
     if distinct.len() >= 2 {
-        return fit_by_search(&as_sightings(&seen.iter().collect::<Vec<_>>()), key);
+        if let Some(recipe) = fit_by_search(&as_sightings(&seen.iter().collect::<Vec<_>>()), key) {
+            return Some(recipe);
+        }
+        // A gateway's first calls go out before the session holds its token, signed over whatever the page's code had
+        // in its place: they say nothing of a recipe over the token. The calls made once the session held every cookie
+        // the fullest of them carries are sightings again; one alone is tried beside its kin, below.
+        let names = |s: &Seen| s.3.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| k.clone()).collect::<std::collections::BTreeSet<String>>();
+        let fullest = seen.iter().map(names).max_by_key(|n| n.len()).unwrap_or_default();
+        let lacking = |s: &Seen| !fullest.is_subset(&names(s));
+        if !seen.iter().any(lacking) {
+            return None;
+        }
+        seen.retain(|s| !lacking(s));
+        let distinct: std::collections::BTreeSet<&str> = seen.iter().map(|(v, ..)| v.as_str()).collect();
+        if distinct.len() >= 2 {
+            return fit_by_search(&as_sightings(&seen.iter().collect::<Vec<_>>()), key);
+        }
     }
     // The call alone, or always with the same value: its kin elsewhere on the site may be sightings of the same signer.
     // A gateway's operations differ in a name or two of their address, or sit on another of the site's hosts; what
@@ -660,6 +676,7 @@ fn searched(method: &str, address: &str, key: &str, trace: &Trace, history: &[(T
         .filter(|(_, s)| s.0 != value && shape(&s.0) == shape(value))
         .collect();
     kin.sort_by_key(|k| std::cmp::Reverse(k.0));
+
     let rebuilds = |recipe: &Recipe, s: &Seen| match compute_with(recipe, &s.1, s.2.as_deref(), &s.3, 0, |_| String::new()) {
         Some(made) => made == s.0,
         None => true,
@@ -1165,6 +1182,45 @@ mod tests {
     /// whose addresses carry the same names, each seen once, are sightings of one producer, and the recipe is fitted
     /// over them and holds for every one. A sibling that signs another way refutes it, and calls of another shape are
     /// no sightings at all.
+    /// A gateway's first calls go out before the session holds its token, signed over whatever the page's code had in
+    /// its place (here the word a script writes for a value it lacks); the calls after carry the token. The first say
+    /// nothing of the recipe: it is fitted from the calls that carry the token, the same operation's or, where that is
+    /// seen once, its sibling operations'. Calls that all lack the token still give nothing.
+    #[test]
+    fn a_call_made_before_its_token_says_nothing_of_the_recipe() {
+        let token = "5f3a9c21e4d7b8a6";
+        let made = |tk: &str, t: &str, data: &str| Algo::Md5.hash(&format!("{tk}&{t}&24677475&{data}"));
+        let call = |op: &str, t: &str, data: &str, tk: Option<&str>| Exchange {
+            method: "GET".into(),
+            url: url::Url::parse_with_params(
+                &format!("https://api.shop.example/h5/{op}/1.0/"),
+                &[("jsv", "2.7.5"), ("appKey", "24677475"), ("t", t), ("sign", &made(tk.unwrap_or("undefined"), t, data)), ("api", op), ("data", data)],
+            )
+            .unwrap(),
+            request_headers: vec![("cookie".into(), match tk {
+                Some(tk) => format!("_tk={tk}_1794402700000; _tk_enc=0123456789abcdef; lang=en-SG-long"),
+                None => "lang=en-SG-long".into(),
+            })],
+            status: 200,
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            ..script("")
+        };
+        let piece = vec![Part::CookiePiece { name: "_tk".into(), separator: "_".into(), index: 0 }, Part::Query { key: "t".into() }, Part::Query { key: "appKey".into() }, Part::Query { key: "data".into() }];
+        let before = call("shop.recommend", "1794402610160", r#"{"page":1}"#, None);
+        // The same operation again, with the token.
+        let trace = Trace { exchanges: vec![before.clone(), call("shop.recommend", "1794402629232", r#"{"page":1}"#, Some(token)), call("shop.recommend", "1794402631000", r#"{"page":2}"#, Some(token))], inputs: vec![] };
+        let address = trace.exchanges[1].url.to_string();
+        assert_eq!(searched("GET", &address, "sign", &trace, &[]).map(|r| r.parts), Some(piece.clone()), "from the calls that carry the token");
+        // Seen once with the token: its sibling operations, called with it, are the other sightings.
+        let trace = Trace { exchanges: vec![before.clone(), call("shop.recommend", "1794402629232", r#"{"page":1}"#, Some(token)), call("im.token", "1794402640000", r#"{"x":2}"#, Some(token))], inputs: vec![] };
+        let address = trace.exchanges[1].url.to_string();
+        assert_eq!(searched("GET", &address, "sign", &trace, &[]).map(|r| r.parts), Some(piece), "beside a sibling that carries it");
+        // Every call without the token: nothing to fit a recipe over the token from.
+        let none = Trace { exchanges: vec![before, call("shop.recommend", "1794402629232", r#"{"page":1}"#, None)], inputs: vec![] };
+        assert!(searched("GET", &none.exchanges[1].url.to_string(), "sign", &none, &[]).is_none());
+    }
+
     #[test]
     fn a_gateways_operations_are_sightings_of_one_signer() {
         let token = "5f3a9c21e4d7b8a6";
