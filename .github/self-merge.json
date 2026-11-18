@@ -8,6 +8,7 @@
     "unbrowse-node/app/src/vault.rs",
     "unbrowse-node/crates/core/src/vault.rs",
     "unbrowse-node/app/src/keychain_logins.rs",
+    "unbrowse-node/app/src/macos_keychain.rs",
     "unbrowse-node/app/src/passkey.rs",
     "unbrowse-node/app/src/payhold.rs",
     "unbrowse-node/crates/detector/src/card.rs",
@@ -15,5 +16,7 @@
     "docs/COVERAGE-EXCLUSIONS.md",
     "docs/REQUIREMENTS.md"
   ],
-  "required_sections": ["Scorecard"]
+  "required_sections": [
+    "Scorecard"
+  ]
 }
