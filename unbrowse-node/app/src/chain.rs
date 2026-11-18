@@ -698,6 +698,34 @@ pub fn not_deployed(network: &str) -> String {
     )
 }
 
+/// Back onto Unbrowse's gateway at `url`, for a node that fell to the public RPC because the gateway refused it or
+/// didn't answer: the live network to read from now on when the gateway answers there as that network (its owner
+/// signed in since), `None` when the node is on the gateway already or the gateway still doesn't take it.
+async fn retaken(l: &Live, url: &str) -> Option<Live> {
+    if crate::gateway::is_gateway(l.rpc.as_str()) {
+        return None;
+    }
+    let back = Live { net: l.net, rpc: url.parse().ok()? };
+    check_rpc(&back).await.ok().map(|()| back)
+}
+
+/// `retaken` for the live network: true when the node reads through the gateway again from now on.
+pub async fn retake(url: &str) -> bool {
+    let Some(l) = live() else { return false };
+    match retaken(&l, url).await {
+        Some(back) => {
+            set_live(Some(back));
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whether the live network is read through Unbrowse's gateway.
+pub fn on_gateway() -> bool {
+    live().is_some_and(|l| crate::gateway::is_gateway(l.rpc.as_str()))
+}
+
 /// Points the live network's reads at `url` from now on (the gateway's, with a renewed pass): every provider made after
 /// this reads there.
 pub fn use_rpc(url: &str) {

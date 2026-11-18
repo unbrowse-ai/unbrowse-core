@@ -64,9 +64,25 @@ pub fn url_for(network: &str) -> Option<String> {
     if REFUSED.reading().is_some() {
         return None;
     }
+    url_held(network)
+}
+
+/// The gateway's address for `network` with the pass the node holds, refused or not: what the node asks again when it
+/// is off the gateway (`RETAKE`).
+pub fn url_held(network: &str) -> Option<String> {
     let base = base()?;
     let held = PASS.reading().clone()?;
     (held.0 == network).then(|| format!("{base}/{network}/{}", held.1))
+}
+
+/// How often a node off the gateway (refused, or the gateway didn't answer) asks it again. An owner who signs in while
+/// the node runs, on this machine or another, has it reading through the gateway within this, with no restart: until
+/// 2026-11-18 a refusal held until the node restarted, so a node linked after it started was never gassed.
+pub const RETAKE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Forgets the gateway's refusal: it took the node since.
+pub fn unrefuse() {
+    *REFUSED.writing() = None;
 }
 
 /// Whether `url` is the gateway's (any pass, any network).
