@@ -1751,6 +1751,49 @@ pub(crate) mod tests {
         assert_eq!(sent_query(&site.sent[0], "q").as_deref(), Some("red%2Blamp"));
     }
 
+    /// A secret the walk saw (a token, a session cookie) is kept in the site's jar, not in the body: at call time it is
+    /// filled back in from the jar where the walk had it (a header, a cookie, a query), and the answer handed back to
+    /// the caller carries no copy of it.
+    #[test]
+    fn a_secret_the_jar_holds_is_filled_in_where_the_walk_had_it_and_not_handed_back() {
+        let items = serde_json::json!({ "items": [{ "name": "lamp" }] });
+        let holes = vec![
+            a_hole(Place::Query("q".into()), written_twice()),
+            a_hole(Place::Header("authorization".into()), Expr::Cookie { name: "authorization".into(), here: false }),
+            a_hole(Place::Cookie("sid".into()), Expr::Cookie { name: "sid".into(), here: false }),
+            a_hole(Place::Query("tk".into()), Expr::Cookie { name: "tk".into(), here: false }),
+        ];
+        let body = body_of(vec![script_step("x0", "/api/search", holes, &items)]);
+        let mut site = Kept { replies: HashMap::from([("/api/search".to_string(), items.to_string())]), jar: true, ..Kept::default() };
+        let run = crate::replay::replay_body(&body, &asked("lamp"), &mut site).unwrap_or_else(|e| panic!("{e}"));
+        let sent = &site.sent[0];
+        assert!(sent.contains(r#""authorization", "held-authorization""#), "a header read from the jar: {sent}");
+        assert!(sent.contains("sid=held-sid"), "a cookie read from the jar: {sent}");
+        assert_eq!(sent_query(sent, "tk").as_deref(), Some("held-tk"), "a query read from the jar: {sent}");
+        let answer = run.target.response_body.clone().unwrap_or_default();
+        assert!(!answer.contains("held-"), "the answer carries no secret: {answer}");
+        assert!(!format!("{:?}", run.target.response_headers).contains("held-"));
+    }
+
+    /// With nothing in the jar, a place the jar fills is left out of the request: no placeholder and no earlier value
+    /// goes in its place.
+    #[test]
+    fn a_secret_the_jar_does_not_hold_is_left_out_not_made_up() {
+        let items = serde_json::json!({ "items": [] });
+        let holes = vec![
+            a_hole(Place::Query("q".into()), written_twice()),
+            a_hole(Place::Header("authorization".into()), Expr::Cookie { name: "authorization".into(), here: false }),
+            a_hole(Place::Cookie("sid".into()), Expr::Cookie { name: "sid".into(), here: false }),
+            a_hole(Place::Query("tk".into()), Expr::Cookie { name: "tk".into(), here: false }),
+        ];
+        let body = body_of(vec![script_step("x0", "/api/search", holes, &items)]);
+        let mut site = Kept { replies: HashMap::from([("/api/search".to_string(), items.to_string())]), jar: false, ..Kept::default() };
+        crate::replay::replay_body(&body, &asked("lamp"), &mut site).unwrap_or_else(|e| panic!("{e}"));
+        let sent = &site.sent[0];
+        assert!(!sent.contains("held-") && !sent.contains("authorization") && !sent.contains("sid") && !sent.contains("tk="), "{sent}");
+        assert_eq!(sent_query(sent, "q").as_deref(), Some("lamp"), "what the caller asked is still sent");
+    }
+
     /// A word the page writes one way and then another (a plus for each space, then the whole percent-encoded, as a
     /// search box hands its word to an address that encodes it again) is sent written so. No graph says such a
     /// value, and the body runs all the same.
@@ -2179,6 +2222,29 @@ pub(crate) mod tests {
         let mut elsewhere = step("x2", vec![]);
         elsewhere.script = Some(route::Caller { origin: Some("https://other.example".into()) });
         assert_eq!(why(body(vec![step("x1", vec![]), elsewhere])).why, "a graph's scripts' calls go out from one page, and this body's from more");
+    }
+
+    /// A slot a graph names twice takes the first default it is given as its example, and a secret slot's example is
+    /// never kept: the value a secret had is the caller's vault's and is in no body.
+    #[test]
+    fn a_slots_example_is_the_first_default_and_a_secrets_is_none() {
+        let input = |key: &str, name: &str, secret: bool, default: Option<&str>| Field { loc: Loc::Query(key.into()), class: Class::Input { name: name.into(), secret, default: default.map(String::from), optional: false } };
+        let graph = graph_with(
+            vec![input("a", "q", false, None), input("b", "q", false, Some("lamp")), input("c", "q", false, Some("desk")), input("k", "key", false, Some("k-123")), input("k2", "key", true, None)],
+            vec![],
+        );
+        let body = from_graph(&graph, "shop.example");
+        let slot = |name: &str| body.slots.iter().find(|s| s.name == name).cloned().unwrap();
+        assert_eq!(slot("q").example.as_deref(), Some("lamp"), "the first default found");
+        assert!(slot("key").secret && slot("key").example.is_none(), "a slot any place holds secret keeps no example");
+    }
+
+    /// A body whose answer the site's own code unpacks is refused: a graph has no decoder for an answer.
+    #[test]
+    fn a_body_whose_answer_the_sites_code_unpacks_is_refused() {
+        let mut decoded = body_of(vec![script_step("x0", "/api/search", vec![], &serde_json::json!({ "items": [] }))]);
+        decoded.answer.decode = Some(route::Decode { source: "function decode(b) { return b; }".into(), evidence: None });
+        assert_eq!(to_graph(&decoded).err().map(|e| e.why), Some("the site's own code unpacks the reply, and a graph has no decoder for an answer"));
     }
 
     /// A graph of two script steps of shop.example (a token, then a search), the search with these fields and

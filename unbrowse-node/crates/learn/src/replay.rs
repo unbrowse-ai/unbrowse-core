@@ -2597,8 +2597,29 @@ mod reseed_tests {
     }
 }
 
+/// Fake wires for tests: a type that answers a request one way, plain or redirected alike, and may stand in for a
+/// runner's session, is a [`Fetch`] by this one impl, so no test restates the two fetches.
+#[cfg(test)]
+pub(crate) mod fake_wire {
+    use super::*;
+
+    pub trait Answer {
+        fn answer(&mut self, req: &Request) -> Result<Exchange, ReplayError>;
+        fn session_values(&mut self, _exchange: usize) -> Option<Vec<(String, String)>> { None }
+        fn minted(&self, _name: &str) -> Option<String> { None }
+    }
+
+    impl<T: Answer> Fetch for T {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> { self.answer(req) }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> { self.answer(req) }
+        fn session_values(&mut self, exchange: usize) -> Option<Vec<(String, String)>> { Answer::session_values(self, exchange) }
+        fn minted(&self, name: &str) -> Option<String> { Answer::minted(self, name) }
+    }
+}
+
 #[cfg(test)]
 mod rekey_tests {
+    use super::fake_wire::Answer;
     use super::*;
 
     /// A value read from an entry keyed by what the caller sent follows what the caller sends now: the item's page
@@ -2918,6 +2939,190 @@ mod rekey_tests {
         let e = ReplayError::Failed { step: 1, url: "https://shop.example/x".into(), status: 404, body: "<!doctype html><html><head><title>Gone</title><script>var a=1</script></head><body><h1>Nothing here</h1></body></html>".into() };
         let said = e.to_string();
         assert!(said.contains("Gone") && said.contains("Nothing here") && !said.contains('<'), "{said}");
+    }
+
+    /// A site that has moved on since the route was learned (a refusal of the session, a door, a source or shape that
+    /// is not where it was, a session value gone) is stale, and a reseed may mend it; a call that was wrong, or a
+    /// failure that is the site's own, is not.
+    #[test]
+    fn an_answer_that_says_the_session_moved_is_stale_and_one_that_says_otherwise_is_not() {
+        use super::*;
+        let failed = |status: u16| ReplayError::Failed { step: 1, url: "https://shop.example/x".into(), status, body: String::new() };
+        let missing = || ReplayError::SourceMissing { step: 1, url: "https://shop.example/x".into(), loc: Loc::Url };
+        let shape = || ReplayError::ShapeMismatch { expected: serde_json::json!({}), got: serde_json::json!([]) };
+        for stale in [failed(401), failed(403), missing(), shape(), ReplayError::MissingMinted("sid".into())] {
+            assert!(stale.is_stale(), "{stale}");
+        }
+        for fine in [failed(404), failed(500), ReplayError::MissingInput("q".into()), ReplayError::Transport("EOF".into()), ReplayError::Refused("rule".into())] {
+            assert!(!fine.is_stale(), "{fine}");
+        }
+    }
+
+    /// A runner that implements only the two fetches keeps no session and no storage: it holds no cookie, no stored
+    /// value, no session-only step and no page of its own, a reseed is nothing to do, and no step is the browser's.
+    #[test]
+    fn a_runner_that_keeps_no_session_holds_nothing() {
+        use super::*;
+        struct Bare;
+        impl Fetch for Bare {
+            fn fetch(&mut self, _: &Request) -> Result<Exchange, ReplayError> { Err(ReplayError::Transport("never".into())) }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> { self.fetch(req) }
+        }
+        let mut bare = Bare;
+        let root = Request { method: "GET".into(), url: "https://shop.example/".parse().unwrap(), exchange: 0, headers: vec![], body: None };
+        assert_eq!(bare.minted("sid"), None);
+        assert_eq!(bare.minted_cookie("sid", Some("shop.example")), None);
+        assert_eq!(bare.stored(unbrowse_route::expr::Area::Local, "seed"), None);
+        assert_eq!(bare.session_values(0), None);
+        assert!(bare.reseed(&root).is_ok(), "a reseed with no session to mint is nothing to do");
+        assert!(!bare.browser_made(0));
+        assert!(bare.allows(&root).is_ok());
+        assert_eq!(bare.file_root(), crate::files::root());
+        assert!(matches!(bare.fetch_unredirected(&root), Err(ReplayError::Transport(_))), "its plain fetch is its only fetch");
+    }
+
+    /// What a route reads from the page it carries: a text marker is read off the carried markup, a live value (a
+    /// header, a parsed script) needs the page fetched, and a route that reads nothing from it, or carries none, says so.
+    #[test]
+    fn a_route_says_whether_it_reads_the_page_it_carries_as_text_live_or_not_at_all() {
+        use super::*;
+        let reading = |at: serde_json::Value, page: bool| -> Graph {
+            let mut graph = serde_json::json!({
+                "provisional": false,
+                "steps": [
+                    { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/", "reads_page": true, "needs_browser": false, "fields": [] },
+                    { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "needs_browser": false,
+                      "fields": [{ "loc": { "in": "header", "key": "x-build" }, "class": "derived", "origin": { "exchange": 0, "url": "https://shop.example/", "at": at } }] }
+                ]
+            });
+            if page {
+                graph["page_html"] = serde_json::json!("<html>shop</html>");
+            }
+            serde_json::from_value(graph).unwrap()
+        };
+        let text = serde_json::json!({ "from": "text", "before": "content=\"", "after": "\"", "nth": 0 });
+        let header = serde_json::json!({ "from": "header", "name": "x-build" });
+        assert_eq!(page_reads(&reading(text.clone(), true)), "text");
+        assert_eq!(page_reads(&reading(header, true)), "live");
+        assert_eq!(page_reads(&reading(text, false)), "none", "no carried page, nothing to read");
+        let mut unread = reading(serde_json::json!({ "from": "header", "name": "x" }), true);
+        unread.steps[1].fields.clear();
+        assert_eq!(page_reads(&unread), "none", "a page nothing reads");
+    }
+
+    /// A step answered from the runner's store (a challenge's clearance cookie) never touches the network: its
+    /// headers stand as its answer, and a later step reads a value off them.
+    #[test]
+    fn a_step_the_store_answers_is_never_sent_and_its_headers_feed_the_next() {
+        use super::*;
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                { "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/challenge", "needs_browser": false, "fields": [] },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "header", "key": "x-clear" }, "class": "derived", "origin": { "exchange": 0, "url": "https://shop.example/challenge", "at": { "from": "header", "name": "x-clearance" } } }] }
+            ]
+        }))
+        .unwrap();
+        struct Store { sent: Vec<Request> }
+        impl Answer for Store {
+            fn answer(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.sent.push(req.clone());
+                Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: vec![], response_body: Some(r#"{"items":[]}"#.into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+            }
+            fn session_values(&mut self, exchange: usize) -> Option<Vec<(String, String)>> {
+                (exchange == 0).then(|| vec![("x-clearance".to_string(), "clear-9".to_string())])
+            }
+        }
+        let mut store = Store { sent: vec![] };
+        let run = replay(&graph, &HashMap::new(), &mut store).unwrap();
+        assert_eq!(store.sent.len(), 1, "only the target goes out");
+        assert_eq!(store.sent[0].url.path(), "/api/items");
+        assert!(store.sent[0].headers.iter().any(|(k, v)| k == "x-clear" && v == "clear-9"), "{:?}", store.sent[0].headers);
+        assert_eq!(run.steps.len(), 2, "the store's step is counted as answered");
+        assert_eq!(run.rungs[0], Rung::Walk);
+    }
+
+    /// A call the page made that the site now refuses, and that nothing after it reads, is the page's own: the route
+    /// goes on without it. The target's own refusal is the call's failure.
+    #[test]
+    fn a_refused_step_nothing_reads_is_skipped_and_the_targets_refusal_fails_the_call() {
+        use super::*;
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/ping", "needs_browser": false, "fields": [] },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "needs_browser": false, "fields": [] }
+            ]
+        }))
+        .unwrap();
+        struct Refuses { target: u16 }
+        impl Answer for Refuses {
+            fn answer(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let status = if req.url.path() == "/api/ping" { 404 } else { self.target };
+                Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status, response_headers: vec![], response_body: Some(r#"{"items":[]}"#.into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+            }
+        }
+        let run = replay(&graph, &HashMap::new(), &mut Refuses { target: 200 }).expect("the ping is the page's own");
+        assert_eq!(run.steps.len(), 1, "the refused step is not counted");
+        assert_eq!(run.steps[0].0, "https://shop.example/api/items");
+        let refused = replay(&graph, &HashMap::new(), &mut Refuses { target: 500 });
+        assert!(matches!(&refused, Err(ReplayError::Failed { step: 2, status: 500, .. })), "{refused:?}");
+    }
+
+    /// A caller's word that rides inside a longer text of a JSON body is written into that text, where no type says how.
+    #[test]
+    fn a_callers_word_is_written_into_the_json_leaf_it_rode_in() {
+        use super::*;
+        use crate::graph::{Body, Held, Step, Written};
+        let step = Step {
+            page_signed: false,
+            page_producers: Vec::new(),
+            exchange: 0, method: "POST".into(), status: 200, url: "https://shop.example/api".into(), fields: Vec::new(),
+            body: Some(Body::Json { template: serde_json::json!({"q": "red lamp, cheap", "n": 3}), types: Default::default() }),
+            response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false,
+            held: vec![Held { loc: Loc::Json("/q".into()), input: "q".into(), sits: "red lamp".into(), written: Written::Plain, inside: None }],
+            reads_page: false,
+        };
+        let given = [(Loc::Json("/q".into()), "blue desk, cheap".to_string())];
+        assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), r#"{"q":"blue desk, cheap","n":3}"#);
+    }
+
+    /// A one-time bootstrap is held for later only when the jar already holds what later steps read from it: a header's
+    /// token the jar keeps, and not one a later step reads into a query.
+    #[test]
+    fn a_bootstrap_is_held_for_later_only_when_the_jar_holds_what_later_steps_read_from_it() {
+        use super::*;
+        let graph = |key: serde_json::Value| -> Graph {
+            serde_json::from_value(serde_json::json!({
+                "provisional": false,
+                "page": "https://shop.example/search",
+                "steps": [
+                    { "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/bootstrap", "needs_browser": true,
+                      "page_signed": true,
+                      "page_producers": [{ "loc": { "in": "header", "key": "x-sig" }, "producer": { "script": "https://shop.example/app.js", "at": 1 } }],
+                      "fields": [] },
+                    { "exchange": 1, "method": "POST", "status": 200, "url": "https://shop.example/api/target", "needs_browser": false,
+                      "fields": [{ "loc": key, "class": "derived", "origin": { "exchange": 0, "url": "https://shop.example/bootstrap", "at": { "from": "json", "pointer": "/tok" } } }] }
+                ]
+            }))
+            .unwrap()
+        };
+        struct Jar { held: bool }
+        impl Answer for Jar {
+            fn answer(&mut self, _: &Request) -> Result<Exchange, ReplayError> { Err(ReplayError::Transport("never".into())) }
+            fn minted(&self, name: &str) -> Option<String> {
+                (self.held && name == "x-tok").then(|| "jar-tok".into())
+            }
+        }
+        let held = |key: serde_json::Value, held: bool| {
+            let graph = graph(key);
+            held_for_later(&graph, &graph.steps[0], &mut Jar { held })
+        };
+        let header = || serde_json::json!({ "in": "header", "key": "x-tok" });
+        assert!(held(header(), true), "the jar holds the token the later step reads");
+        assert!(!held(header(), false), "the jar lacks it");
+        assert!(!held(serde_json::json!({ "in": "query", "key": "x-tok" }), true), "a query is not the jar's");
     }
 }
 
