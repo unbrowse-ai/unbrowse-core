@@ -476,7 +476,7 @@ Arc's gas. Nobody is sent USDC to spend.
     *witnessed* reading is one it answered alike at the same head; it has nothing to do with domains, which are proven
     by DNSSEC alone. With one named, the chain ID, every finalized head the node takes, every proven
     block's hash, and the balances and allowances its writes are judged by are read there too, and any disagreement
-    stops every write until the node restarts. A write is signed only once the node has followed the chain to its
+    stops every write until the node restarts; an RPC that only doesn't answer (a refusal, a rate limit, a block it hasn't yet) contradicts nothing, so the chain is just not followed that pass and the node reads again (`anchor::Broken`). A write is signed only once the node has followed the chain to its
     finalized head on that very call with the second RPC standing behind it: a second RPC behind, or not answering,
     and every write waits, and the owner is told (`rpc::followed_now`). The second stands behind a head only as its
     own: its finalized head must be within `anchor::HEAD_SKEW` (64) blocks of the first's, and hold the first's block
