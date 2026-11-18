@@ -7757,6 +7757,7 @@ dependencies = [
  "psl",
  "reqwest 0.12.28",
  "rustls",
+ "security-framework 3.7.0",
  "semver 1.0.28",
  "serde",
  "serde_json",
