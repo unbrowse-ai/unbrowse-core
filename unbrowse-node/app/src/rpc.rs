@@ -336,7 +336,8 @@ pub async fn receipt_of<P: Provider>(p: &P, tx: alloy::primitives::B256, wait: D
 /// Proves the final `receipt` of the node's `tx` against its block and settles the day's gas count by what the proof
 /// says it cost; a receipt that can't be proven leaves the write's most counted. A proof the RPC's answers contradict
 /// (a receipt that isn't the block's, a block the second RPC hashes otherwise) stops every write (`halt`), and is an
-/// error: what the receipt says can't be acted on.
+/// error: what the receipt says can't be acted on. A proof the RPC didn't answer (a refusal, a rate limit) is an error
+/// too, and stops nothing: the write is read again.
 pub async fn settle_proven<P: Provider>(p: &P, spend: Spend, tx: alloy::primitives::B256, receipt: &TransactionReceipt, signed: Option<(u128, u128)>) -> Result<Option<crate::proof::Proven>, String> {
     let at = receipt.block_number.ok_or("the receipt names no block")?;
     match crate::proof::prove_on(p, tx, at, signed).await {
@@ -354,10 +355,9 @@ pub async fn settle_proven<P: Provider>(p: &P, spend: Spend, tx: alloy::primitiv
             crate::store::tell_once(&crate::chain::dir().join("unprovable"), &format!("The node can't prove its writes' receipts on this chain ({why}): it counts each write's gas at its most, and lets a kept write go only on the slower rules"));
             Ok(None)
         }
-        Err(e) => {
-            halt(&e);
-            Err(e)
-        }
+        // A proof that couldn't be read (the RPC refused, rate-limited or timed out) proves nothing either way: the
+        // write stays unsettled and is read again. What contradicts has stopped writes where it was found.
+        Err(e) => Err(e),
     }
 }
 

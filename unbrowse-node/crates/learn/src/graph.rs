@@ -1145,6 +1145,7 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
     // them as missing would call each a thing the page computes.
     let b_slots: Option<Vec<Slot>> = b.and_then(|b| j.map(|j| slots(&b.exchanges[j])));
     let all = slots(&a.exchanges[i]);
+    let browsers = crate::slots::BrowsersOwn::of(a);
     let mut fields: Vec<Field> = all
         .iter()
         .enumerate()
@@ -1208,7 +1209,7 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
                 // what a site asked for with `Accept-CH`), its fetch metadata, its priority and accepted languages.
                 // Kept constant so a replay presents what the site was shown; the transport's UA and the jar's cookie
                 // stay theirs.
-                (Loc::Header(name), _) if crate::slots::is_carried_browser_header(&name.to_ascii_lowercase()) => {
+                (Loc::Header(name), _) if browsers.carried(name, &slot.value) => {
                     Class::Constant { value: slot.value.clone(), origin: None }
                 }
                 _ => class,
@@ -1249,7 +1250,7 @@ pub fn key_of(loc: &Loc) -> Option<String> {
 /// snapshot numbered the control by, `@e129`, or the control's kind, `input`), when it is the key the call sends the
 /// value under (`amount`, `fromAccountId`). A caller passes inputs by these names, and a ref is renumbered by every
 /// snapshot.
-fn input_name(said: &str, loc: &Loc) -> String {
+pub(crate) fn input_name(said: &str, loc: &Loc) -> String {
     match key_of(loc).filter(|k| !k.trim().is_empty() && names_no_field(said)) {
         Some(k) => k,
         None => said.to_string(),
@@ -1451,6 +1452,7 @@ pub fn unsourced(a: &Trace, i: usize, host: Option<&str>) -> Vec<Loc> {
 /// waited on it timed out.
 pub fn unsourced_among(a: &Trace, i: usize, host: Option<&str>, of: impl Fn(&Loc) -> bool) -> Vec<Loc> {
     let all = slots(&a.exchanges[i]);
+    let browsers = crate::slots::BrowsersOwn::of(a);
     all.iter()
         .filter(|s| of(&s.loc))
         .filter(|s| !matches!(s.loc, Loc::Cookie(_)))
@@ -1459,7 +1461,7 @@ pub fn unsourced_among(a: &Trace, i: usize, host: Option<&str>, of: impl Fn(&Loc
         .filter(|s| !matches!(&s.loc, Loc::Header(h) if {
             let h = h.to_ascii_lowercase();
             // The request line itself (`:path`, `:authority`) is the call's own address, not a value it carries.
-            h.starts_with(':') || crate::slots::is_browser_header(&h) || crate::slots::is_carried_browser_header(&h)
+            h.starts_with(':') || browsers.wrote(&h, &s.value)
         }))
         .filter(|s| !a.inputs.iter().any(|inp| inp.value == s.value && !by_key_only(inp)))
         // The jar and the page's storage are sources too: a value one of them holds is the session's, not one the
@@ -1549,7 +1551,7 @@ fn held_across(trace: &Trace, name: &str, value: &str) -> bool {
 /// trace), or the session's own anti-forgery header; that no answer handed the page during this visit; and that the
 /// walk sent once or kept across its requests. A header the browser writes by itself is the browser's.
 pub(crate) fn a_session_header(trace: &Trace, i: usize, name: &str, value: &str, host: Option<&str>) -> bool {
-    if crate::slots::is_browser_header(name) {
+    if crate::slots::BrowsersOwn::of(trace).wrote(name, value) {
         return false;
     }
     match classify_single(trace, i, value, host) {
@@ -1828,9 +1830,13 @@ fn align_with(a: &Trace, b: &Trace, asked: &[String], now: Option<&str>, answere
         // something an earlier answer handed over. One with no such source is the address itself, and two addresses
         // are two calls (`/resource/Search/get/` beside `/resource/Topic/get/`). Asked of the one pair chosen: where
         // a value came from is read from every answer before it.
+        // A value of several words may be written into a path with a mark in place of each space (`desk-lamp`,
+        // `desk_lamp`): the piece is the value all the same.
+        let spaced = |text: &str| text.replace(['-', '_'], " ");
         let is = |piece: &str, value: &str| {
             let plain = percent_encoding::percent_decode_str(piece).decode_utf8_lossy().replace('+', " ");
-            value.chars().count() >= 2 && (plain.eq_ignore_ascii_case(value) || plain.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(value))
+            let trimmed = plain.trim_matches(|c: char| !c.is_alphanumeric());
+            value.chars().count() >= 2 && (plain.eq_ignore_ascii_case(value) || trimmed.eq_ignore_ascii_case(value) || (value.contains(' ') && spaced(trimmed).eq_ignore_ascii_case(value)))
         };
         let a_value = |x: &str, y: &str| {
             let moved = a.inputs.iter().map(|inp| &inp.value).chain(asked).any(|v| is(x, v)) && now.is_none_or(|w| is(y, w));

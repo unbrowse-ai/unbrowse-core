@@ -3274,7 +3274,7 @@ async fn a_bounty_allowed_before_its_coin_waits_for_a_hand_confirm_on_a_local_ch
 #[test]
 fn a_deposit_answers_only_for_the_lines_of_its_own_payer() {
     let _home = store::scratch_home("per-payer");
-    let own = crate::agents::Agent { index: 1, name: "own".into(), address: String::new(), cap_usdc: 100.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, auto: false, cap_set: false, payers: vec![] };
+    let own = crate::agents::Agent { index: 1, name: "own".into(), address: String::new(), cap_usdc: 100.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, auto: false, cap_set: false, payers: vec![], gateway: None };
     let wallet = crate::agents::Agent { index: 2, name: "wallet's".into(), payers: vec![(0, Some(format!("{:#x}", Address::repeat_byte(0xaa))))], ..own.clone() };
     store::write_json(&store::home().join("agents.json"), &unbrowse_files::AGENTS, &vec![own, wallet]).unwrap();
     add_receipt(1, 10, "route-a", 8.0, true, 0.0, 100.0, 10.0).unwrap();

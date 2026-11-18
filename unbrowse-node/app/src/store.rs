@@ -17,10 +17,33 @@ use crate::sync::Locked;
 /// `~/.unbrowse`, or `UNBROWSE_HOME` when set (tests use a scratch folder so they never touch the owner's data).
 pub fn home() -> PathBuf {
     #[cfg(test)]
+    {
+        engine_reads_the_test_home();
+        test_home()
+    }
+    #[cfg(not(test))]
+    unbrowse_files::private::home()
+}
+
+/// A test's home: its thread's scratch home, else `UNBROWSE_HOME` when a test set it, else a folder of this test
+/// process's own. Never the owner's `~/.unbrowse`: a thread the engine starts for a test's walk has no scratch home of
+/// its own, and before this it opened its browser in the owner's profile for the site (a matrix run left one there).
+#[cfg(test)]
+fn test_home() -> PathBuf {
     if let Some(h) = TEST_HOME.with(|h| h.borrow().clone()) {
         return h;
     }
-    unbrowse_files::private::home()
+    if let Some(h) = std::env::var_os("UNBROWSE_HOME") {
+        return PathBuf::from(h);
+    }
+    std::env::temp_dir().join(format!("unbrowse-test-unhomed-{}", std::process::id()))
+}
+
+/// Has every crate's home ([`unbrowse_files::private::home`]: the engine's profiles, the learner's browser program)
+/// read this test thread's, as [`home`] does.
+#[cfg(test)]
+fn engine_reads_the_test_home() {
+    unbrowse_files::private::read_home_with(test_home);
 }
 
 #[cfg(test)]
@@ -128,6 +151,7 @@ pub fn with_a_body_saying(mut route: Route, text: &str) -> Route {
 /// Makes `dir` this test thread's home (a thread a test starts takes the test's home this way).
 #[cfg(test)]
 pub fn use_home(dir: &Path) {
+    engine_reads_the_test_home();
     TEST_HOME.with(|h| *h.borrow_mut() = Some(dir.to_path_buf()));
 }
 
@@ -490,6 +514,11 @@ pub struct Heard {
     /// back (`learn::trial`): the route is known to answer a second value, not only the walked one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said_back: Option<String>,
+    /// Where the answer holds its records, as a confirming browse saw them for a value the route was not learned on
+    /// (`confirm::records_place`): the keys by name down to the list, `[]` for a list on the way. A later answer
+    /// without that place holds no records for its value, whatever else it says (`confirm::lacks_its_records`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub records_at: Option<String>,
 }
 
 impl Heard {
@@ -1806,6 +1835,43 @@ pub fn walked_hosts() -> Vec<String> {
     dir.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|h| h.contains('.')).collect()
 }
 
+/// The lock a node holds on its home for as long as it runs, from before it reads its key (`node.lock`). A second node
+/// started on the same home (the window starting one while the first is still coming up, waiting on the owner at the
+/// keystore's dialog) finds it held and stops at once: it would ask the owner the same questions again and fight the
+/// first for the port and the browsers. The file names the holder's pid, for what the second one says.
+pub struct NodeHeld(#[allow(dead_code)] fs::File);
+
+/// Whether this process takes the node's lock on its home: `Ok(None)` when a node holds it, with that node's pid when it
+/// named one. `wait` is how long to wait for it, for a node an update or a restart starts while the one it replaces is
+/// still stopping.
+pub fn hold_node(wait: std::time::Duration) -> Result<Result<NodeHeld, Option<u32>>, String> {
+    hold_node_in(&home(), wait)
+}
+
+fn hold_node_in(dir: &Path, wait: std::time::Duration) -> Result<Result<NodeHeld, Option<u32>>, String> {
+    use std::io::{Read, Seek, Write};
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut f = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("node.lock")).map_err(|e| e.to_string())?;
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match f.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Err(fs::TryLockError::WouldBlock) => {
+                let mut said = String::new();
+                let _ = f.read_to_string(&mut said);
+                return Ok(Err(said.trim().parse().ok()));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.to_string()),
+        }
+    }
+    let _ = f.set_len(0);
+    let _ = f.rewind();
+    let _ = write!(f, "{}", std::process::id());
+    let _ = f.flush();
+    Ok(Ok(NodeHeld(f)))
+}
+
 /// Held while a file more than one process writes is read and written back: the window's node and a command in a shell
 /// each keep the whole file, so without it the later write takes back what the earlier one added. As `agents::Held`.
 /// It is taken on a file of its own beside `path`, since writing `path` replaces it.
@@ -2424,6 +2490,7 @@ mod route_record_tests {
     /// `UNBROWSE_ROUTES=<a node's routes folder> cargo test -p unbrowse-node-app --bin unbrowse-node the_routes_a_node_holds -- --nocapture`.
     #[test]
     fn the_routes_a_node_holds_read_and_write_back_as_they_were() {
+        let _offline = unbrowse_learn::http::offline();
         let Some(dir) = std::env::var_os("UNBROWSE_ROUTES") else { return };
         let mut files: Vec<PathBuf> = fs::read_dir(&dir).expect("the routes folder").filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
         files.sort();
@@ -2644,5 +2711,55 @@ mod file_input_tests {
         let saved = |name: &str| serde_json::to_value(route.inputs.iter().find(|i| i.name == name).unwrap()).unwrap();
         assert_eq!(saved("file")["file"], true);
         assert!(saved("title").get("file").is_none(), "a text input is saved as before");
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+
+    /// A test's walks open their browser, profile and browser program in the test's home, never the owner's: the
+    /// engine and the learner read the home from `unbrowse_files::private::home`, and a matrix run once opened a
+    /// browser in the owner's profile for its site from a thread that had no scratch home.
+    #[test]
+    fn a_test_never_opens_the_owners_home() {
+        let owners = unbrowse_files::private::user_home().join(".unbrowse");
+        let home = scratch_home("owners-home");
+        assert_eq!(unbrowse_files::private::home(), home, "the engine reads the test's home");
+        assert_eq!(unbrowse_learn::site::Site::new().profile_root, home.join("profiles"), "a walk's profile is in the test's home");
+        let elsewhere = std::thread::spawn(|| (unbrowse_files::private::home(), unbrowse_learn::site::Site::new().profile_root)).join().unwrap();
+        assert!(!elsewhere.0.starts_with(&owners) && !elsewhere.1.starts_with(&owners), "a thread with no scratch home still never opens the owner's: {elsewhere:?}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// A browse session's tab closes when idle, and the browser program's daemon closes no sooner: a tab the node still
+    /// counts as open is never pulled from under it.
+    #[test]
+    fn the_program_closes_an_idle_browser_no_sooner_than_its_tabs() {
+        assert!(unbrowse_learn::mint::PROGRAM_IDLE >= crate::browse::TAB_IDLE);
+    }
+}
+
+#[cfg(test)]
+mod node_lock_tests {
+    use super::hold_node_in;
+    use std::time::Duration;
+
+    /// A second node on a home finds the first's lock and stops, told its pid; once the first lets go, the next one
+    /// takes it. Before this the window started a node every ten seconds while the first waited on the owner at the
+    /// keystore's dialog, and each one asked the owner again.
+    #[test]
+    fn a_second_node_on_a_home_finds_the_first_and_stops() {
+        let home = std::env::temp_dir().join(format!("unbrowse-node-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let first = hold_node_in(&home, Duration::ZERO).unwrap().expect("the first node takes the lock");
+        let second = hold_node_in(&home, Duration::ZERO).unwrap();
+        assert_eq!(second.err(), Some(Some(std::process::id())), "the second is told who holds it");
+        let waited = std::time::Instant::now();
+        assert!(hold_node_in(&home, Duration::from_millis(500)).unwrap().is_err(), "a wait that runs out still finds it held");
+        assert!(waited.elapsed() >= Duration::from_millis(400), "and it did wait");
+        drop(first);
+        assert!(hold_node_in(&home, Duration::ZERO).unwrap().is_ok(), "the first gone, the next one takes it");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

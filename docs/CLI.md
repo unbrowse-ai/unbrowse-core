@@ -45,6 +45,66 @@ Exit codes: 0 done, 1 failed (the reason on stderr), 2 a usage error (the usage 
 doesn't know is not a usage error: `main()` falls through to starting the node, so a typo, or `agent` without `new`,
 starts a node rather than printing usage. Within a command, a subcommand it doesn't know prints the usage line.
 
+### What the node asks of a site, and the switches that bring the old asks back
+
+Since 15 November the node asks a site nothing nobody asked for: browsing is the only fallback. Since 16 November a
+route learned from one sighting answers its first new value by its own call, the agent's own ask: its answer, read
+whole, is served when it stands by the readers a confirming browse holds it to (it lists something, it is not the
+first sighting's answer again, it says the value back by its records, or for a value that names a thing its record
+is not the first one's: `learn::confirm::by_its_call`), and that call is the route's second sighting. Only an answer
+in doubt is served by the browser, a walk of the agent's own page with the route called once beside it and compared
+(`learn/confirm.rs`); a route that is its own page's data (a JSON or a feed address) is never walked for it: its doubt
+is said and the page learned again by a plain request. The learner writes routes by
+example from those walks (`UNBROWSE_LEARN_BY_EXAMPLE`) and a call runs the body it was learned as
+(`UNBROWSE_FILL_BODY`). The A/B behind this is in REBUILD §12. The old behaviour is kept for one release, behind one
+scheme (`app/src/learn/own_asks.rs`):
+
+| Family (log name) | What it asks | Default | Back on |
+|---|---|---|---|
+| `second-look` | a second walk of a just-learned page behind the reply | held | `UNBROWSE_OWN_ASKS=second-look` |
+| `nonsense` | a made-up value sent to see whether a call hears its caller | held | `…=nonsense` |
+| `shrink` | leave-one-out asks for the least of a chain the site still answers | held | `…=shrink` |
+| `try` | the page's controls tried in a browser behind a route | held | `…=try` |
+| `paging` | a next page asked to learn how a route reads on | held | `…=paging` |
+| `recheck` | the route asked its own value again at call time | held | `…=recheck` |
+| `heal` | a failed call's own refetch, sign-in or re-walk | held | `…=heal` |
+| `again` | an empty read sent again at once | held | `…=again` |
+| `page-values` | the page's other values sent to a route learned without a browser | held | `…=page-values` |
+| `rewalk` | the page walked once more when the agent's walk ended before the page asked for anything | **runs** | — |
+| `setups` | the owner's own choice on a site (a store, a region, a sign-in) made again where the site asks it again | **runs** | — |
+
+`rewalk` and `setups` run because they serve the agent's own request: a walk that ended before the page asked for
+its data has not answered the agent yet, and a choice the owner made is the owner's answer to the site's question, not
+a probe. The rule is "nothing nobody asked for", not "never twice". When they run, the node's log says
+`   [own-ask] for the agent's request: <family> at <function>`, so the x-ray and the harness do not count them as the
+node's own; a held ask says `   [own-ask] held: <family> at <function>`.
+
+- `UNBROWSE_OWN_ASKS=<family>,<family>` asks those families again; `all` asks every one.
+- `UNBROWSE_NO_<FAMILY>=0` asks one family again; `=1` holds it whatever else is set (the A/B's names, kept).
+- `UNBROWSE_CONFIRM_BY_USE=0` serves a route of one sighting by its call, with no confirming browse.
+- `UNBROWSE_CONFIRM_BY_BROWSE=1` is the first new value as it was from 15 November: the browser serves it, the route
+  called beside it, before the route's own call is served for it (kept for one release).
+- `UNBROWSE_ARM_A=1` is the old node whole: every family asked, no confirming browse. The scratch node's `ARM_A=1`
+  and `ARM_B=1`, and the matrix's `MATRIX_ARM=a|b`, run the two arms of the A/B.
+- `UNBROWSE_LEARN_BY_EXAMPLE=0` learns by the classifier alone; `UNBROWSE_FILL_BODY=0` builds a call's request the
+  old way.
+
+### The runtime a page's code runs in: one the sandbox's probe confines
+
+A route at rung 2 (a function cut from the site's script, a decoder of its answer, a stored value a program reads),
+and a digest at rung 1 made over a constant of the page's script, run the page's code in the node's sandbox. The
+sandbox runs that code only in a runtime its probe shows confined (`sandbox::confined`; `SIGNING_PROGRAM` names one,
+else `node` on the path): the probe tries reading, writing, starting a process, a worker and connecting, for real,
+under all the layers together and under each alone (the runtime's permission model, and the operating system's
+sandbox: `sandbox-exec` on macOS, landlock with a seccomp filter on Linux), and every layer must deny by itself. A
+platform with no operating-system layer (Windows) runs no page code. No Node version is checked: measured on this
+Mac on 17 November, Node 22.23.3 and Node 26.13.1 are both confined (every layer held; under Node 22's permission
+model alone the network and Unix sockets were allowed, which the node does not rely on that layer for: the
+operating system's layer denies them). Where no runtime is confined, no page's code is run at all: the learn says why
+(`sandbox::Unheld`: no runtime; a runtime that lacks what its own layer needs, by the capability missing; or the layer
+that did not hold, as the probe said it), such a route's call falls to the browser or fails, and no answer is made up.
+The bank's `scratch-node.sh` still refuses a Node below 25 on its own check.
+
 ---
 
 ## 2. `unbrowse-node` commands
@@ -287,7 +347,7 @@ password is the window's alone.
 | `unbrowse app` | Opens the window, which starts the node when none is running |
 | `unbrowse start` | `unbrowse-node`: runs the node without the window. It serves agents at once and stays off the peer network, saying so, until `unbrowse terms accept` |
 | `unbrowse agent`, `chain`, `bounty`, `coin`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `sign-in`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
-| `unbrowse skill [dir]` | Puts the agent skill in `dir` (default `~/.claude/skills/unbrowse`). A global npm install does it by itself when Claude Code is there |
+| `unbrowse skill [dir]` | Puts the agent skill in `dir` (default `~/.claude/skills/unbrowse`). A global npm install does it by itself when Claude Code is there. What was there, unless it is a copy we wrote, unchanged, is moved aside to `unbrowse-kept/<name>.before-unbrowse-<time>` beside the skills folder, never deleted ([the skill](reference/the-skill.md)) |
 | `unbrowse where` | Where the programs are (`UNBROWSE_BIN`, the app, the platform package, or `PATH`) |
 | `unbrowse <anything else>` | `unb <the same>` (§4) |
 
@@ -441,6 +501,9 @@ dialog, or on a node with no screen waits on the owner passphrase (`confirm`).
 | `vault_rotate` | `{site, account}` | A new derived password |
 | `vault_code` | `{site, account, key}` | A one-time code key |
 | `vault_import` | `{csv}` | An export's text |
+| `vault_cards` | | Payment cards: `label`, `last4`, `created`, `code` (kept with its security code); never a number |
+| `vault_card_add` | `{label, number, expiry, name, cvv?}` | Keeps a card (expiry MM/YY); `cvv` is kept only while `keep_card_codes` is on. Answers the card as `vault_cards` lists it |
+| `vault_card_remove` | `{card}` | Deletes a card and its limits, on the owner's yes |
 | `passkeys` | | Whether passkeys are on, the never list, and the passkeys |
 | `passkey_never` | `{site, never?}` | Never, or allowed again |
 | `passkey_remove` | `{id}` | Deletes one |

@@ -73,7 +73,7 @@ static TABS: Mutex<Vec<Held>> = Mutex::new(Vec::new());
 
 /// How long a session's tab may sit unused before the node closes it: a client that went away without closing its
 /// tab (an MCP session, an SDK client) leaves no page open for good.
-const TAB_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+pub(crate) const TAB_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// The most sessions' tabs one site's browser holds. A new session past it takes the place of the one that has gone
 /// longest without acting.
@@ -404,8 +404,9 @@ pub fn know_vault(site: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<(), 
     let unread = |e: String| format!("the vault's passwords for {site} can't be read ({e}), so the node can't hide them in what it shows of the site: it shows nothing of it until they can be");
     let keep = crate::vault_keep(Ok(keys)).map_err(unread)?;
     for r in logins {
-        let password = crate::vault::secret_for(&keep, keys, &r).map_err(unread)?;
-        know(site, &password, &r.name());
+        if let Some(password) = crate::vault::held_secret(&keep, keys, &r).map_err(unread)? {
+            know(site, &password, &r.name());
+        }
     }
     Ok(())
 }
@@ -422,7 +423,7 @@ pub(crate) fn know(site: &str, secret: &str, name: &str) {
 
 /// `text` from `site`'s browser, with every password the node filled there from the vault, and every one the vault
 /// holds for the site, said as its login's name, whether the page says it as itself or as an address carries it.
-fn unsaid(site: &str, text: String) -> String {
+pub(crate) fn unsaid(site: &str, text: String) -> String {
     let said = |t: String, password: &str, name: &str| unbrowse_learn::trace::Written::of(password).replace_all(&t, name);
     let text = FILLED.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name, _)| said(t, password, name));
     KNOWN.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name)| said(t, password, name))
@@ -579,6 +580,8 @@ fn scripts_closed_with(site: &str, tab: Option<&str>, unnamed: impl FnOnce() -> 
         None => {
             s.retain(|(a, _)| a != site);
             drop(s);
+            // A sign-up the site never accepted while its browser was open made no account: nothing is kept.
+            SIGN_UPS.locked().retain(|u| u.site != site);
             PLACES.locked().retain(|p| p.site != site);
             UNHEARD.locked().retain(|p| p.site != site);
             let gone = door_name(site);
@@ -602,7 +605,7 @@ fn scripts_closed_with(site: &str, tab: Option<&str>, unnamed: impl FnOnce() -> 
 /// Refuses a vault secret in a tab an agent's script ran in since it opened.
 fn no_secret_after_a_script(site: &str, tab: &str) -> Result<(), String> {
     if script_may_have_run(site, Scope::Tab(tab)) {
-        return Err("an agent script ran in this tab since it opened, and what it left on the page could read what the node types: the node fills no secret here. Close this tab (close), open the page again, and fill before running any script".into());
+        return Err("an agent script ran in this tab since it opened, and what it left on the page could read what the node types: the node fills no secret here. Close this tab (close), open the page again, and fill before running any script: click, type, press and unbrowse_challenge's steps for a human check run no code of yours, so they keep the tab fillable".into());
     }
     Ok(())
 }
@@ -628,9 +631,112 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
     let now = address_without_the_turn(site, tab);
     let holds = holds_at(site, document.as_deref(), &now);
     if holds {
-        return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script, takes no picture and reads no field's value, attribute or markup here while it may still hold it: a script could read it, and a picture or a raw read shows it. Read the page's text or a snapshot, submit the form, or open another page first".into());
+        return Err(held_from_scripts());
     }
     Ok(())
+}
+
+/// What an agent hears when a page holding a secret refuses its script, its picture or a raw read of its fields.
+pub(crate) const HELD_FROM_SCRIPTS: &str = "this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script, takes no picture and reads no field's value, attribute or markup here while it may still hold it: a script could read it, and a picture or a raw read shows it. Read the page's text or a snapshot, or submit the form. ";
+
+/// What releases a hold, said wherever one refuses: true to [`holds_at`] and [`scripts_closed`]. A hold is kept by the
+/// site and the page's address, not by the tab: a reload, a new tab or another session at the same address holds
+/// still (going back in history may give the fields what was typed back), and only the site's whole browser closing
+/// ends it. Another address is another page.
+pub(crate) const HOLD_RELEASES: &str = "The hold is kept for this address while the site's browser is open, whatever tab or session opens it, reloaded or not: scripts and pictures work on another address of the site (submitting the form usually lands on one). To use this address again, close the site's browser (close, from the only session with a tab on the site) and open the page again.";
+
+/// [`HELD_FROM_SCRIPTS`] with what releases it.
+pub(crate) fn held_from_scripts() -> String {
+    format!("{HELD_FROM_SCRIPTS}{HOLD_RELEASES}")
+}
+
+// The two safeguards around a secret, and what neither is about.
+//
+// 1. **No listener before a secret** ([`no_secret_after_a_script`]): no vault secret is typed into a tab an agent's
+//    own script ran in since it opened, since what the script left behind hears what the node types.
+// 2. **No reader after a secret** ([`no_script_near_a_login`], [`picture_hides_secrets`]): on a page that may hold a
+//    secret, no agent script runs (it could read the field and send it anywhere), and no picture is handed out that
+//    could show it.
+//
+// Neither is about the node's own fixed reads and the agent's hands: a click, a drag, a key, typed text the agent
+// gave, and the node's own read of the page run no code of the agent's, so they leave a tab fillable and may touch a
+// held page. That is the order a sign-up with a human check takes, either way round: the check met with
+// `unbrowse_challenge` (its steps are hands and its reads the node's) before the fill keeps the tab fillable; a page
+// that may hold a secret is pictured by no one (`page_policy` refuses a `screenshot` there, judged without asking the
+// page), and a picture the check tool takes is read once more at its moment ([`may_picture`]).
+
+/// What the node reads of a page to say whether a picture of it could show a secret: the page's text, the value of
+/// every field that paints its value (any but a hidden one, or a password box still masked), in the page and every
+/// frame it can enter; and whether a frame it can't enter could be the site's own (a secret goes only into a field of
+/// the login's own site, so another site's frame, such as a check's widget, holds none). `{site}` is the site's name.
+const SHOWN_JS: &str = r#"JSON.stringify((()=>{const site={site};const texts=[];let unread=false;const walk=(d)=>{if(!d)return;texts.push((d.body&&d.body.innerText)||'');for(const e of d.querySelectorAll('input,textarea')){const t=String(e.type||'').toLowerCase();if(t==='hidden')continue;if(t==='password'){const st=getComputedStyle(e);const sec=st.webkitTextSecurity||st.getPropertyValue('-webkit-text-security');if(sec&&sec!=='none')continue;}texts.push(String(e.value||''));}for(const f of d.querySelectorAll('iframe,frame')){let c=null;try{c=f.contentDocument}catch(_){}if(c){walk(c);continue;}let h='';try{h=new URL(f.src||'',d.baseURI).hostname}catch(_){}if(!h||h===site||h.endsWith('.'+site))unread=true;}};walk(document);return {texts:texts,unread:unread};})())"#;
+
+/// [`SHOWN_JS`] for `site`.
+pub(crate) fn shown_js(site: &str) -> String {
+    SHOWN_JS.replace("{site}", &serde_json::to_string(site).unwrap_or_else(|_| "\"\"".into()))
+}
+
+/// What the node's own read found a page paints: its texts and field values, and whether a frame of the site's own
+/// could not be read.
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct Shown {
+    #[serde(default)]
+    pub texts: Vec<String>,
+    #[serde(default)]
+    pub unread: bool,
+}
+
+impl Shown {
+    /// The read's answer, as a script's value: the JSON object itself, or a string holding it. `None` for anything else.
+    pub(crate) fn of(said: &str) -> Option<Shown> {
+        let v: serde_json::Value = serde_json::from_str(said.trim()).ok()?;
+        let v = match v {
+            serde_json::Value::String(inner) => serde_json::from_str(&inner).ok()?,
+            v => v,
+        };
+        v.is_object().then(|| serde_json::from_value(v).ok()).flatten()
+    }
+}
+
+/// Whether a picture of a page holding `site`'s secrets would show none of them, from what the node's own read found
+/// it paints (`shown`). Fails closed: a browser in doubt, a hold the node no longer knows the secret of, a read that
+/// failed, or a frame of the site's own it could not read, and the picture waits. Otherwise it waits only when a
+/// secret held or known on the site is painted, as itself or in any way a page says a value back (`trace::Written`).
+/// What a page paints outside its text and fields (a canvas, a pseudo-element's content) is the site's own page
+/// showing it, which no agent's code wrote: no agent script runs on a held page.
+pub(crate) fn picture_hides_secrets(site: &str, shown: Option<Shown>) -> bool {
+    if in_doubt(site) || UNHEARD.locked().iter().any(|p| p.site == site) {
+        return false;
+    }
+    let mut secrets: Vec<(String, String)> = FILLED.locked().iter().filter(|(s, ..)| s == site).map(|(_, secret, name, _)| (secret.clone(), name.clone())).collect();
+    secrets.extend(KNOWN.locked().iter().filter(|(s, ..)| s == site).map(|(_, secret, name)| (secret.clone(), name.clone())));
+    if PLACES.locked().iter().filter(|p| p.site == site).any(|p| !secrets.iter().any(|(_, name)| *name == p.name)) {
+        return false;
+    }
+    let Some(shown) = shown.filter(|s| !s.unread) else {
+        return false;
+    };
+    // Every form a page may say the secret in (`trace::Written`), found anywhere in what is painted, inside a longer
+    // word too: a picture shows a secret wherever it stands.
+    !secrets.iter().any(|(secret, _)| {
+        let written = unbrowse_learn::trace::Written::of(secret);
+        shown.texts.iter().any(|t| written.carries(t) || written.forms().iter().any(|(form, _)| t.contains(form.as_str())))
+    })
+}
+
+/// Refuses a picture of `tab` on `site` while the page may hold a secret a picture could show ([`picture_hides_secrets`],
+/// over `shown`, the node's own read of what the page paints). For a caller that pictures the page itself, as the
+/// check tool does: a picture is a picture whoever takes it.
+pub(crate) fn may_picture(site: &str, tab: &str, shown: impl FnOnce() -> Option<Shown>) -> Result<(), String> {
+    if !FILLED.locked().iter().any(|(s, ..)| s == site) && !PLACES.locked().iter().any(|p| p.site == site) && !in_doubt(site) {
+        return Ok(());
+    }
+    // Asked of the browser without waiting for the site's turn: the check tool pictures the page inside its own turn.
+    let now = address_without_the_turn(site, tab);
+    if !holds_at(site, document_without_the_turn(site, tab).as_deref(), &now) || picture_hides_secrets(site, shown()) {
+        return Ok(());
+    }
+    Err(format!("this page holds a secret the node filled from the vault or the owner typed by hand, and the node can't say the secret is painted nowhere on it (a field showing it as text, the page saying it, a frame of the site's it can't read), so it takes no picture of it: a picture shows what is painted. Mask the field again (the page's own show/hide), or meet the check before the fill next time. {HOLD_RELEASES}"))
 }
 
 /// Whether a command's answer says what is on the page: its fields, its markup, its text, or the address a form sent by
@@ -655,7 +761,7 @@ fn no_read_where_nothing_hides(site: &str, tab: &str, args: &[String]) -> Result
     let places: Vec<Place> = UNHEARD.locked().iter().filter(|p| p.site == site).cloned().collect();
     let known = KNOWN.locked();
     if unhidden_at(in_doubt(site), &places, &|name| known.iter().any(|(s, _, n)| s == site && n == name), document_without_the_turn(site, tab).as_deref(), &now) {
-        return Err("this page held a secret when the node restarted, and the node no longer has what it would hide from you, so it says nothing of this page: anything it read back could be that secret. Close it (close) and open the page again, or open another page".into());
+        return Err(format!("this page held a secret when the node restarted, and the node no longer has what it would hide from you, so it says nothing of this page: anything it read back could be that secret. {HOLD_RELEASES}"));
     }
     Ok(())
 }
@@ -1257,6 +1363,23 @@ fn flag_refused(verb: &str, flag: &str, flags: &[&str]) -> String {
     format!("{flag} isn't for agents here: the node picks the browser, its profile and its session (the owner picks the browser program with UNBROWSE_BROWSER); {takes}")
 }
 
+/// A command sent as one item with its words run together (`"open https://…"`, as the tool's text writes it): the node
+/// takes each word as its own item. What to send instead, when the first word is a command it takes; nothing for a
+/// command already in words.
+pub fn words_run_together(args: &[String]) -> Option<String> {
+    let [one, rest @ ..] = args else { return None };
+    let (verb, tail) = one.trim().split_once(char::is_whitespace)?;
+    if !COMMANDS.contains(&verb) {
+        return None;
+    }
+    let words: Vec<String> = std::iter::once(verb).chain(tail.split_whitespace()).map(|w| w.to_string()).chain(rest.iter().cloned()).collect();
+    Some(format!(
+        "each word of a command is its own item of do: send {} instead of [{}]",
+        serde_json::to_string(&words).unwrap_or_default(),
+        serde_json::to_string(one).unwrap_or_default()
+    ))
+}
+
 /// Checks the command is one an agent may give, and says which site it acts on: the opened page's, else the one
 /// named, else the last one `session` browsed.
 fn site_for(args: &[String], site: Option<&str>, session: &str) -> Result<(String, Option<url::Url>), String> {
@@ -1549,7 +1672,7 @@ fn frame_site(r: &crate::vault::Ref) -> String {
 pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
     let settings = store::load_settings();
     if settings.paused {
-        return Err("the node is paused by its owner".into());
+        return Err(crate::outcome::PAUSED.into());
     }
     let r = vault_fill(args).ok_or("fill <target> vault:<site>:<account>")?;
     let (site, _) = site_for(args, site, session)?;
@@ -1605,7 +1728,12 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
         note: sent.as_ref().err().map(|e| e.chars().take(200).collect()),
     });
     sent?;
-    crate::vault::keep_new(&keep, &r, who)?;
+    // A login the node makes is kept once the site accepts the sign-up, never once its password is typed: a sign-up
+    // stopped at a check, or refused, leaves no login with no account behind it (`sign_ups_accepted`). Until then the
+    // same reference derives the same password, so a second box or a retry fills the same one.
+    if r.new && !crate::vault::list().iter().any(|l| l.site == r.site && l.account == r.account) {
+        wait_for_sign_up(&site, &tab, &r, &password, who, log_mark(&site));
+    }
     browsed(session, &site);
     in_front(&site, session);
     // What a request carries of this typing is the login's name, as the walk record writes it.
@@ -1616,6 +1744,100 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
         typed.drain(..n - TYPED_KEPT);
     }
     Ok(format!("Filled {target} with {}", r.name()))
+}
+
+/// A login a `vault:new:` fill made, waiting for the site's word: the reference, its password (in memory only, to tell
+/// the request that sent it), who filled it, the tab, where the site's browsing log stood at the fill, and whether a
+/// request that carried it was answered as accepted.
+struct SignUp {
+    site: String,
+    tab: String,
+    r: crate::vault::Ref,
+    secret: String,
+    who: String,
+    mark: u64,
+    answered: bool,
+}
+
+static SIGN_UPS: Mutex<Vec<SignUp>> = Mutex::new(Vec::new());
+
+/// Notes a `vault:new:` fill on `site`'s `tab`, to keep its login once the site accepts the sign-up.
+fn wait_for_sign_up(site: &str, tab: &str, r: &crate::vault::Ref, secret: &str, who: &str, mark: u64) {
+    let mut ups = SIGN_UPS.locked();
+    if let Some(up) = ups.iter_mut().find(|u| u.site == site && u.r == *r) {
+        up.tab = tab.to_string();
+        return;
+    }
+    ups.push(SignUp { site: site.into(), tab: tab.into(), r: r.clone(), secret: secret.into(), who: who.into(), mark, answered: false });
+}
+
+/// What the site's answer to a sign-up said, read from the browsing log's lines: `Some(true)` when the last answer to
+/// the sign-up was a success (below 400), `Some(false)` when it was a refusal, `None` when there is none yet. The
+/// sign-up is each request that carried the new password (as itself, or as its login's name, as the walk record writes
+/// it), and any later one of the same method to the same address: a door that held the sign-up sends it again once
+/// it lets the browser through, and the log need not hold that request's body. A door's own page (`page::a_door`) is
+/// no answer either way: the site has not said yet.
+fn sign_up_answer(lines: &str, carried: &[String]) -> Option<bool> {
+    let mut sent: Vec<(String, String)> = Vec::new();
+    let mut answer = None;
+    for (_, v) in exchange_lines(lines) {
+        let request = v.pointer("/entry/request").map(|r| r.to_string()).unwrap_or_default();
+        let method = v.pointer("/entry/request/method").and_then(|m| m.as_str()).unwrap_or_default().to_string();
+        let url = v.pointer("/entry/request/url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
+        let carries = carried.iter().any(|c| unbrowse_learn::trace::carries_text(&request, c));
+        if carries && !sent.contains(&(method.clone(), url.clone())) {
+            sent.push((method.clone(), url.clone()));
+        }
+        if !(carries || (method != "GET" && sent.contains(&(method, url.clone())))) {
+            continue;
+        }
+        let status = v.pointer("/entry/response/status").and_then(|s| s.as_u64()).unwrap_or(0) as u16;
+        let body = v.pointer("/entry/response/content/text").and_then(|t| t.as_str()).unwrap_or_default();
+        let door = url::Url::parse(&url).is_ok_and(|at| unbrowse_learn::page::a_door(status, body, &at));
+        if !door && status != 0 {
+            answer = Some((200..400).contains(&status));
+        }
+    }
+    answer
+}
+
+/// Keeps every login a `vault:new:` fill made on `site` that the site has accepted: a request that carried its
+/// password was answered with success, and the page now asks for no password (`asks_a_password`, the node's count of
+/// password boxes in the tab; a form put back with its errors asks again). Both, never one: a page that answered 200
+/// with the form again made no account. Returns the logins kept, by name.
+pub fn sign_ups_accepted(site: &str, asks_a_password: impl Fn(&str) -> Option<bool>, keep_it: impl Fn(&crate::vault::Ref, &str) -> Result<(), String>) -> Vec<String> {
+    let waiting: Vec<(usize, String, u64, Vec<String>)> =
+        SIGN_UPS.locked().iter().enumerate().filter(|(_, u)| u.site == site).map(|(i, u)| (i, u.tab.clone(), u.mark, vec![u.secret.clone(), u.r.name()])).collect();
+    let mut kept = Vec::new();
+    for (i, tab, mark, carried) in waiting.into_iter().rev() {
+        let answer = sign_up_answer(&lines_since(site, mark), &carried);
+        let answered = {
+            let mut ups = SIGN_UPS.locked();
+            let Some(up) = ups.get_mut(i) else { continue };
+            if let Some(a) = answer {
+                up.answered = a;
+            }
+            up.answered
+        };
+        if answered && asks_a_password(&tab) == Some(false) {
+            let up = SIGN_UPS.locked().remove(i);
+            if keep_it(&up.r, &up.who).is_ok() {
+                kept.push(up.r.name());
+            }
+        }
+    }
+    kept
+}
+
+/// Whether `tab` on `site` shows a password box, by the node's own count: `None` when the browser can't say.
+pub fn asks_a_password(site: &str, tab: &str) -> Option<bool> {
+    let out = run(site, Some(tab), &["get", "count", "input[type=password]"]).ok().filter(|o| o.status.success())?;
+    String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok().map(|n| n > 0)
+}
+
+/// The sign-ups waiting on `site`, by login name: what a reply says is not kept yet.
+pub fn sign_ups_waiting(site: &str) -> Vec<String> {
+    SIGN_UPS.locked().iter().filter(|u| u.site == site).map(|u| u.r.name()).collect()
 }
 
 /// The browser's answer to a fill whose field it was asked to check: Ok only when it says it checked it. A browser
@@ -1705,7 +1927,7 @@ pub(crate) fn page_policy(site: &str, session: &str, args: &[String]) -> Result<
     }
     let settings = store::load_settings();
     if settings.paused {
-        return Err("the node is paused by its owner".into());
+        return Err(crate::outcome::PAUSED.into());
     }
     excluded(&settings, site)?;
     // A card in a page of the site, or one the owner is deciding on: the payment is theirs, and only what is proven
@@ -2025,7 +2247,7 @@ pub fn hand_over_note(site: &str, session: &str) -> Option<String> {
 pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
     let settings = store::load_settings();
     if settings.paused {
-        return Err("the node is paused by its owner".into());
+        return Err(crate::outcome::PAUSED.into());
     }
     let r = card_fill(args).ok_or("fill <target> vault:card:<label>:<field>")?;
     let (site, _) = site_for(args, site, session)?;
@@ -2345,6 +2567,7 @@ fn cli(site: &str, tab: Option<&str>) -> Result<Command, String> {
     unbrowse_learn::mint::on_its_own(&mut cmd, &store::home())?;
     cmd.env("UNBROWSE_CAPTURE_DIR", &dir).env("AGENT_BROWSER_SOCKET_DIR", &sockets).env("AGENT_BROWSER_EXECUTABLE_PATH", chromium);
     in_tab(&mut cmd, tab);
+    unbrowse_learn::mint::noted_program_session(&cmd.get_program().to_string_lossy(), &session_of(site), Some(&sockets));
     cmd.args(["--session", &session_of(site)]).args(launch(&sockets, &store::profiles_dir(), site)?);
     Ok(cmd)
 }
@@ -2366,8 +2589,19 @@ const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(te
 /// its holder afterwards.
 const LONG_TURN: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// How long the first command of a site's browser waits for a walk already working in the site's profile to end.
-const PROFILE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long the first command of a site's browser, or a walk, waits for another walk working in the site's profile
+/// to end before its ask is answered still working (`asks::Ask::hurry`): inside the caller's wait (`asks::DEFAULT_WAIT`)
+/// with room for the reply. The wait goes on behind the reply, never into a profile a browser still holds, until the
+/// profile is given back or the ask's stop flag is set (its work's wall, `asks::WALL`, or the agent giving up).
+pub const LIVE_PROFILE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const PROFILE_WAIT: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(300) } else { LIVE_PROFILE_WAIT };
+
+/// How long a wait for a profile that no ask holds (a walk of the node's own) waits before it goes ahead without it,
+/// as every wait did before an ask could be answered while it waited.
+const UNASKED_PROFILE_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 120 });
+
+/// How often a wait for a profile looks whether its ask has given up.
+const STOP_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// One lock per name: a site's browser (`site:<site>`), a profile (`profile:<path>`).
 fn gate(name: &str) -> std::sync::Arc<Mutex<()>> {
@@ -2500,8 +2734,10 @@ static PROFILES: Mutex<Vec<(PathBuf, String, std::time::Instant)>> = Mutex::new(
 static PROFILE_FREED: std::sync::Condvar = std::sync::Condvar::new();
 
 /// Holds the profile at `profile` for `what` (said as a person reads it) while a browser launched in it works: a walk
-/// (`learn::walk_as`), or a site's browser while it starts. Another that wants the profile waits for it (up to
-/// `PROFILE_WAIT`) instead of failing on the profile's lock, and goes ahead after that, as it would have.
+/// (`learn::walk_as`), or a site's browser while it starts. Another that wants the profile waits for it instead of
+/// failing on the profile's lock. One working for an ask has its ask answered still working once it has waited
+/// `PROFILE_WAIT`, and waits on until the profile is given back or its ask's stop flag is set: it never goes ahead into
+/// a profile a browser still holds. One working for no ask goes ahead after `UNASKED_PROFILE_WAIT`, as it did.
 pub fn hold_profile(profile: &Path, what: &str) -> ProfileHeld {
     // What holds a profile is said in the log and to whoever waits: never an address's query or fragment.
     let what = &unbrowse_learn::identity::said_addresses(what);
@@ -2510,16 +2746,33 @@ pub fn hold_profile(profile: &Path, what: &str) -> ProfileHeld {
     // A wait is said once, with who is waited for: a walk that sits behind another for two minutes otherwise reads as a
     // slow site, and nothing in the log says the browser was never asked.
     let mut said = false;
+    let mut hurried = false;
+    let ask = unbrowse_learn::mint::stop_flag().and_then(|s| crate::api::asks::by_stop(&s));
     while let Some((_, holder, held_since)) = held.iter().find(|p| p.0 == profile) {
         if !said {
             eprintln!("   [profile] {what} waits for {holder} ({} s so far) to give the profile back", held_since.elapsed().as_secs());
             said = true;
         }
-        let Some(left) = PROFILE_WAIT.checked_sub(since.elapsed()) else {
-            eprintln!("   [profile] {what} waited {} s and goes ahead without it: {holder} still holds the profile", since.elapsed().as_secs());
+        // An ask that has given up waits no more: its walk will stop at once, and the profile is not its to take.
+        if unbrowse_learn::mint::asked_to_stop() {
+            eprintln!("   [profile] {what} stops waiting after {} s: its ask gave up", since.elapsed().as_secs());
             return ProfileHeld(None);
-        };
-        held = PROFILE_FREED.wait_timeout(held, left).unwrap_or_else(|p| p.into_inner()).0;
+        }
+        match &ask {
+            // Its caller hears it is still working, and the wait goes on behind the reply.
+            Some(ask) if !hurried && since.elapsed() >= PROFILE_WAIT => {
+                eprintln!("   [profile] {what} has waited {} s for {holder}: its ask is answered still working, and it waits on", since.elapsed().as_secs());
+                ask.set_phase("waiting for the site's profile, which another walk holds");
+                ask.hurry("ask.profile");
+                hurried = true;
+            }
+            None if since.elapsed() >= UNASKED_PROFILE_WAIT => {
+                eprintln!("   [profile] {what} waited {} s and goes ahead without it: {holder} still holds the profile", since.elapsed().as_secs());
+                return ProfileHeld(None);
+            }
+            _ => {}
+        }
+        held = PROFILE_FREED.wait_timeout(held, STOP_LOOK).unwrap_or_else(|p| p.into_inner()).0;
     }
     if said {
         eprintln!("   [profile] {what} has the profile after {} s", since.elapsed().as_secs());
@@ -2528,8 +2781,19 @@ pub fn hold_profile(profile: &Path, what: &str) -> ProfileHeld {
     ProfileHeld(Some(profile.to_path_buf()))
 }
 
+/// Holds the profile at `profile` for `what` as [`hold_profile`] does, only when nothing holds it now: one that is held
+/// is in use, and the caller leaves it, never waits for it (`prune`).
+pub fn try_hold_profile(profile: &Path, what: &str) -> Option<ProfileHeld> {
+    let mut held = PROFILES.locked();
+    if held.iter().any(|p| p.0 == profile) {
+        return None;
+    }
+    held.push((profile.to_path_buf(), what.to_string(), std::time::Instant::now()));
+    Some(ProfileHeld(Some(profile.to_path_buf())))
+}
+
 /// What holds the profile at `profile` and for how long, when something does.
-fn profile_holder(profile: &Path) -> Option<String> {
+pub(crate) fn profile_holder(profile: &Path) -> Option<String> {
     PROFILES.locked().iter().find(|p| p.0 == profile).map(|(_, what, since)| format!("{what} ({} s so far)", since.elapsed().as_secs()))
 }
 
@@ -2558,7 +2822,7 @@ pub fn browser_in(host: &str, profile: &Path) -> Option<String> {
 
 /// The DevTools address the browser running in `profile` wrote there (`DevToolsActivePort`: its port, then its
 /// path), when a browser answers at it as that one.
-fn listening_in(profile: &Path) -> Option<String> {
+pub(crate) fn listening_in(profile: &Path) -> Option<String> {
     use std::io::{Read, Write};
     let written = std::fs::read_to_string(profile.join("DevToolsActivePort")).ok()?;
     let mut lines = written.lines();
@@ -2788,6 +3052,17 @@ pub enum Came {
     /// The site sent the page elsewhere instead of the one asked for, naming it to come back to (`answer::detour`):
     /// a sign-in, a wall.
     Walled { at: String },
+    /// The page landed on isn't there: its document answered an error (`status` 400 and up), or none came at all
+    /// (`status` 0: the browser's own page for a site it couldn't reach).
+    Gone { status: u16 },
+    /// The page landed on asks for a person: a door that only waits on its own code, or a check's widget
+    /// (`page::a_door`, `challenge::asks_a_person`).
+    Check { at: String },
+    /// The page landed on is another than the one asked for, and asks for a password (`answer::sent_to_sign_in`).
+    SignIn { at: String },
+    /// The page asked for, carrying a check for a person among its own content (`challenge::a_page_with_a_check`):
+    /// done, and said to carry it.
+    CarriesCheck { at: String },
 }
 
 /// What a step of `verb` came to: `asked` is the page it opened (for open, goto and navigate), `before` and `after`
@@ -2807,6 +3082,227 @@ pub fn came_to(verb: &str, asked: Option<&str>, before: Option<&Look>, after: Op
         Some(b) if matches!(verb, "click" | "dblclick") && b == after => Came::Unchanged,
         _ => Came::Done,
     }
+}
+
+/// What a step came to, reading the main document it landed on (`landed`, from the step's own lines of the browsing
+/// log) before the addresses: a document that answered an error or never came is gone; one that asks for a person is
+/// a check; one on another page than asked, asking for a password, a sign-in. With no document read, the addresses
+/// say it (`came_to`).
+pub fn came_to_page(verb: &str, asked: Option<&str>, before: Option<&Look>, after: Option<&Look>, landed: Option<&unbrowse_learn::trace::Exchange>) -> Came {
+    let Some(doc) = landed else { return came_to(verb, asked, before, after) };
+    let body = doc.response_body.as_deref().unwrap_or_default();
+    if doc.status == 0 {
+        return Came::Gone { status: 0 };
+    }
+    // An error the site answered with a status no door uses while it decides (`trace::REFUSED`) is the site's own
+    // answer, whatever the page carries beside it: another site's frame on an error page is not a check's widget.
+    if doc.status >= 400 && !unbrowse_learn::trace::REFUSED.contains(&doc.status) {
+        return Came::Gone { status: doc.status };
+    }
+    if unbrowse_learn::page::a_door(doc.status, body, &doc.url) || unbrowse_learn::challenge::asks_a_person(body, &doc.url) {
+        // The page itself, with a check among its own content (a form with a person check before its submit):
+        // the page asked for, said as carrying a check.
+        if unbrowse_learn::challenge::a_page_with_a_check(body, &doc.url) && doc.status < 400 {
+            return match came_to(verb, asked, before, after) {
+                Came::Done => Came::CarriesCheck { at: doc.url.to_string() },
+                other => other,
+            };
+        }
+        return Came::Check { at: doc.url.to_string() };
+    }
+    if doc.status >= 400 {
+        return Came::Gone { status: doc.status };
+    }
+    match came_to(verb, asked, before, after) {
+        Came::Done => {
+            let wanted = asked.map(String::from).or_else(|| before.map(|b| b.url.clone())).and_then(|w| url::Url::parse(&w).ok());
+            match wanted {
+                Some(wanted) if unbrowse_learn::answer::sent_to_sign_in(&wanted, doc) => Came::SignIn { at: doc.url.to_string() },
+                _ => Came::Done,
+            }
+        }
+        other => other,
+    }
+}
+
+/// The browsing log's lines of one kind: exchanges, each with its top-level resource type.
+fn exchange_lines(lines: &str) -> impl Iterator<Item = (String, serde_json::Value)> + '_ {
+    lines.lines().filter(|l| l.contains("\"exchange\"")).filter_map(|l| {
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        (v["type"] == "exchange").then(|| (v["resourceType"].as_str().or(v["entry"]["_resourceType"].as_str()).unwrap_or_default().to_string(), v))
+    })
+}
+
+/// The main document at `at` among a step's lines of the browsing log, the last one if it was loaded more than once:
+/// the page the step landed on, with its status and body. A frame's document at another address is not it.
+pub fn landed_in(lines: &str, at: &str) -> Option<unbrowse_learn::trace::Exchange> {
+    let bare = |u: &str| url::Url::parse(u).ok().map(|mut u| {
+        u.set_fragment(None);
+        u
+    });
+    let at = bare(at)?;
+    exchange_lines(lines)
+        .filter(|(kind, v)| kind == "Document" && v["entry"]["request"]["url"].as_str().and_then(bare).as_ref() == Some(&at))
+        .last()
+        .and_then(|(_, v)| unbrowse_learn::session::Session::from_log(&v.to_string()).ok()?.trace.exchanges.pop())
+        .filter(|e| e.resource_type.is_none() || e.is_main_document())
+}
+
+/// Whether a step's lines of the browsing log hold a request sent from a script (a fetch or an XHR): for an eval, a
+/// request the agent's own script may have sent.
+pub fn sent_a_request(lines: &str) -> bool {
+    exchange_lines(lines).any(|(kind, _)| matches!(kind.as_str(), "Fetch" | "XHR"))
+}
+
+/// Whether a step's lines hold a request sent from a script in `tab`: the site's tabs share one browsing log, and the
+/// browser program names on each line the tab whose page sent it. A line naming no tab is a frame's or a worker's, not
+/// the tab's script; lines from a program that names none at all are read as before (`sent_a_request`).
+pub fn sent_a_request_in(lines: &str, tab: &str) -> bool {
+    match exchange_lines(lines).any(|(_, v)| v.get("tab").is_some()) {
+        true => exchange_lines(lines).any(|(kind, v)| matches!(kind.as_str(), "Fetch" | "XHR") && v["tab"] == tab),
+        false => sent_a_request(lines),
+    }
+}
+
+/// The longest an eval's reply looks for a request its script sent: the browser program writes a finished request
+/// once it has settled (`SETTLE`, 750 ms: Chrome may report the headers it sent after the answer) and on its next tick
+/// (100 ms), so a fetch the script already had its answer to is not in the log when the eval returns.
+pub const SCRIPT_SENT_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Whether `found` holds, looked at again every 50 ms (`pause`) until it does or `most` has been paused in all.
+pub fn holds_within(found: impl Fn() -> bool, most: std::time::Duration, mut pause: impl FnMut(std::time::Duration)) -> bool {
+    let step = std::time::Duration::from_millis(50);
+    let mut paused = std::time::Duration::ZERO;
+    loop {
+        if found() {
+            return true;
+        }
+        if paused + step > most {
+            return false;
+        }
+        pause(step);
+        paused += step;
+    }
+}
+
+/// Whether a script run in `tab` on `site` since `mark` sent a request (a fetch or an XHR), looked for as long as the
+/// browser program takes to write one (`SCRIPT_SENT_WAIT`), and no longer once one is there. Another tab's requests,
+/// and a frame's, are not this script's (`sent_a_request_in`).
+pub fn script_sent(site: &str, tab: &str, mark: u64) -> bool {
+    holds_within(|| sent_a_request_in(&lines_since(site, mark), tab), SCRIPT_SENT_WAIT, std::thread::sleep)
+}
+
+/// Where `site`'s browsing log ends now: a step's own lines are the ones after it.
+pub fn log_mark(site: &str) -> u64 {
+    std::fs::metadata(capture_dir().join(format!("{}.jsonl", session_of(site)))).map(|m| m.len()).unwrap_or(0)
+}
+
+/// The whole lines `site`'s browsing log gained since `mark`.
+pub fn lines_since(site: &str, mark: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut bytes = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(capture_dir().join(format!("{}.jsonl", session_of(site)))) {
+        if f.seek(SeekFrom::Start(mark)).is_ok() {
+            let _ = f.read_to_end(&mut bytes);
+        }
+    }
+    let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |end| end + 1);
+    String::from_utf8_lossy(&bytes[..whole]).into_owned()
+}
+
+/// The longest a step that navigated waits for its landed document's line, past the moment its command returned: the
+/// program returns once the page has loaded, so the line is there already or being written. It is looked for again
+/// only while the browsing log is still being written (`LOOK_EVERY`), and never past this.
+pub const LANDED_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How often a step that navigated looks again for its landed document, and how lately the log must have been written
+/// to count as still being written.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// What `read` finds, looked for again (every `LOOK_EVERY`, at most `LANDED_WAIT` in all) only while `writing` says the
+/// log is still being written: a log that is complete when the command returns is read once, and nothing waits. The
+/// answer, and how many times it paused.
+pub fn read_while_written<T>(read: impl Fn() -> Option<T>, mut writing: impl FnMut() -> bool, mut pause: impl FnMut(std::time::Duration)) -> (Option<T>, u32) {
+    let mut looks = 0u32;
+    loop {
+        if let Some(found) = read() {
+            return (Some(found), looks);
+        }
+        if LOOK_EVERY * (looks + 1) > LANDED_WAIT || !writing() {
+            return (None, looks);
+        }
+        pause(LOOK_EVERY);
+        looks += 1;
+    }
+}
+
+/// Whether `site`'s browsing log was written within the last two looks: the browser is still writing what it finished.
+fn log_being_written(site: &str) -> bool {
+    std::fs::metadata(capture_dir().join(format!("{}.jsonl", session_of(site))))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|ago| ago < LOOK_EVERY * 2)
+}
+
+/// What `read` finds in the lines `site`'s browsing log gained since `mark`, for a step that navigated: read when its
+/// command returns, and again only while the log is still being written, for at most `LANDED_WAIT`.
+pub fn landed_read<T>(site: &str, mark: u64, read: impl Fn(&str) -> Option<T>) -> Option<T> {
+    read_while_written(|| read(&lines_since(site, mark)), || log_being_written(site), std::thread::sleep).0
+}
+
+/// The longest an open waits on a page that only waits on its own code (`page::a_door`, and no check for a person on
+/// it): such a page runs its script and moves on by itself, most within a second or two, to the page the site answers.
+/// An open that replied on it would call the door the page, or a check that never asked anyone anything.
+pub const DOOR_PASSES_WITHIN: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// The longest an open looks for its landed document when its lines hold none yet: the program may return before the
+/// browser has written the document it loaded.
+pub const LANDED_FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often an open looks again at where it landed, while it waits (`landed_settled`).
+const SETTLE_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether a landed document is a page that only waits on its own code: a door (`page::a_door`) with no check for a
+/// person on it, and an answer that came (a document that got no status is a page that never loaded, not a door).
+pub fn waits_on_its_own_code(doc: &unbrowse_learn::trace::Exchange) -> bool {
+    let body = doc.response_body.as_deref().unwrap_or_default();
+    doc.status != 0 && unbrowse_learn::page::a_door(doc.status, body, &doc.url) && !unbrowse_learn::challenge::shows_a_widget(body, &doc.url)
+}
+
+/// Where a step that navigated landed, read (`read`: what the tab shows, and the document it landed on) until it is a
+/// page: looked at again every `SETTLE_LOOK` while no document is in the step's lines (at most `LANDED_FIRST_WAIT`), and
+/// while the document is a page that only waits on its own code (at most `DOOR_PASSES_WITHIN`). What it read last, and
+/// how many times it paused. The pauses are the caller's (`pause`), so a test counts them.
+pub fn landed_settled<T>(mut read: impl FnMut() -> (T, Option<unbrowse_learn::trace::Exchange>), mut pause: impl FnMut(std::time::Duration)) -> (T, Option<unbrowse_learn::trace::Exchange>, u32) {
+    let mut looks = 0u32;
+    loop {
+        let (tab, doc) = read();
+        let waited = SETTLE_LOOK * looks;
+        let again = match &doc {
+            None => waited < LANDED_FIRST_WAIT,
+            Some(d) => waits_on_its_own_code(d) && waited < DOOR_PASSES_WITHIN,
+        };
+        if !again {
+            return (tab, doc, looks);
+        }
+        pause(SETTLE_LOOK);
+        looks += 1;
+    }
+}
+
+/// What a step says of the page it landed on, as the browser program says it (a tick, the page's title, its address),
+/// read from the landed document: for a step whose program returned on another document (a door it waited past).
+pub fn landed_said(doc: &unbrowse_learn::trace::Exchange) -> String {
+    let page = unbrowse_learn::page::read(doc.response_body.as_deref().unwrap_or_default(), &doc.url);
+    format!("✓ {}\n  {}", page["title"].as_str().unwrap_or_default().trim(), doc.url)
+}
+
+/// Whether a navigation's error says the browser never got the page from the site: Chrome's own network error for
+/// it (`net::ERR_…`: no address, refused, reset, no proxy tunnel, a certificate it won't trust). One the browser
+/// aborted itself, for a newer navigation, is not one: the page went on elsewhere.
+pub fn never_reached(error: &str) -> bool {
+    error.contains("net::ERR_") && !error.contains("net::ERR_ABORTED")
 }
 
 /// The site `session` browsed last, if any.
@@ -3360,6 +3856,28 @@ mod tests {
         second.join().unwrap();
         let other = super::hold_profile(&profile.join("other"), "a walk");
         assert!(other.0.is_some(), "another profile is never held up");
+    }
+
+    /// An ask waiting for a profile that gives up stops waiting at once, rather than at the end of `PROFILE_WAIT`
+    /// behind a walk nobody waits for; an ask that hasn't given up still waits.
+    #[test]
+    fn a_wait_for_a_profile_ends_when_its_ask_gives_up() {
+        let profile = std::env::temp_dir().join(format!("unbrowse-profile-giveup-{}", std::process::id()));
+        let first = super::hold_profile(&profile, "a walk nobody waits for");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p2, s2) = (profile.clone(), stop.clone());
+        let second = std::thread::spawn(move || {
+            let held = unbrowse_learn::mint::stops_with(s2, || super::hold_profile(&p2, "a retry"));
+            tx.send(held.0.is_some()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(400)).is_err(), "the retry waits while its ask stands");
+        let gave_up = std::time::Instant::now();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)), Ok(false), "it stops waiting, and takes nothing");
+        assert!(gave_up.elapsed() <= super::STOP_LOOK * 3, "within a look or two of its ask giving up: {:?}", gave_up.elapsed());
+        second.join().unwrap();
+        drop(first);
     }
 
     /// A browser already running in a profile is found by the address it wrote there, and only when the browser
@@ -4402,5 +4920,150 @@ mod tests {
         assert_eq!(frame_site(&p), "https://example.org:2083");
         let g = crate::vault::Ref::parse("vault:github.com:me").unwrap();
         assert_eq!(frame_site(&g), "github.com");
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    fn shown(texts: &[&str]) -> Option<Shown> {
+        Some(Shown { texts: texts.iter().map(|t| t.to_string()).collect(), unread: false })
+    }
+
+    /// The run that exposed it: a sign-up with a password box and a human check had no order of steps. After the fill
+    /// no picture was taken, so the check could not be seen; after a script no fill went in. The order kept here: the
+    /// agent's hands and the node's own reads touch a held page, the agent's code never does, and a picture of a held
+    /// page waits whenever the secret could be painted on it.
+    #[test]
+    fn a_held_page_is_pictured_only_while_its_secret_is_painted_nowhere() {
+        let site = "order.example";
+        hold_secret(site, "Order-Pass-83", "vault:new:order.example:me", "document:O1", "https://order.example/signup");
+        // The password box paints dots: the read never sees a masked box's value, so the page's text and the other
+        // fields say nothing of it, and the check above it can be pictured.
+        assert!(picture_hides_secrets(site, shown(&["Create your account\nI am human", "me@mail.example", ""])));
+        // The page's own "show password" made the box a text field: its value is painted, so no picture.
+        assert!(!picture_hides_secrets(site, shown(&["Create your account", "Order-Pass-83"])));
+        // Said back in any way a page says a value: the picture waits.
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "Order-Pass-83");
+        assert!(!picture_hides_secrets(site, shown(&[&format!("token {b64}")])));
+        assert!(!picture_hides_secrets(site, shown(&["pw=Order%2DPass%2D83"])));
+        // A read that failed, or a frame of the site's own the read could not enter, can't say: the picture waits.
+        assert!(!picture_hides_secrets(site, None));
+        assert!(!picture_hides_secrets(site, Some(Shown { texts: vec![], unread: true })));
+        // A script stays refused on the held page whatever it paints: no browser here, so the page can't be named and
+        // holds (fail closed), and an eval is code, never a picture.
+        assert_eq!(no_script_near_a_login(site, "t-o1", &[ "eval".into(), "1".into() ]), Err(held_from_scripts()));
+    }
+
+    /// A hold whose secret the node no longer knows (the last run's, `UNHEARD`), or a browser in doubt, can't be
+    /// checked against what the page paints: no picture.
+    #[test]
+    fn a_hold_the_node_cannot_read_takes_no_picture() {
+        let site = "unread-hold.example";
+        UNHEARD.locked().push(Place { site: site.into(), name: "vault:unread-hold.example:me".into(), page: "document:U1".into(), at: "https://unread-hold.example/in".into() });
+        assert!(!picture_hides_secrets(site, shown(&["nothing of it"])));
+        UNHEARD.locked().retain(|p| p.site != site);
+        // A place held by a name the node keeps no secret for is one it can't check either.
+        keep_place(site, "vault:unread-hold.example:gone", "document:U2", "https://unread-hold.example/in");
+        assert!(!picture_hides_secrets(site, shown(&["nothing of it"])));
+    }
+
+    /// The check met before the fill: the node's own read and the agent's hands mark no tab, so the tab the check was
+    /// passed in still takes the fill. An agent's script marks it, and the fill is refused, as before.
+    #[test]
+    fn a_check_met_with_hands_before_the_fill_leaves_the_tab_fillable() {
+        let site = "check-first.example";
+        for hands in [&["click", "@e3"][..], &["press", "Enter"], &["type", "@e2", "me@mail.example"], &["screenshot"]] {
+            assert!(!runs_script(&args(hands)), "{hands:?} runs no code of the agent's");
+        }
+        assert!(no_secret_after_a_script(site, "t-c1").is_ok(), "a tab only hands touched takes the fill");
+        mark_scripted(site, "t-c2");
+        assert!(no_secret_after_a_script(site, "t-c2").is_err(), "a tab an agent's script ran in takes none");
+        scripts_closed_with(site, Some("t-c2"), || Some(0));
+    }
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The read's answer comes as a script's value: the object, or a string holding it.
+    #[test]
+    fn what_a_page_paints_is_read_from_either_form_of_the_answer() {
+        let obj = r#"{"texts":["a","b"],"unread":true}"#;
+        let s = Shown::of(obj).unwrap();
+        assert_eq!((s.texts.len(), s.unread), (2, true));
+        let quoted = serde_json::to_string(obj).unwrap();
+        assert_eq!(Shown::of(&quoted).unwrap().texts, vec!["a", "b"]);
+        assert!(Shown::of("undefined").is_none() && Shown::of("42").is_none());
+        assert!(shown_js("a\"b.example").contains(r#"const site="a\"b.example";"#), "the site goes in as a string, quoted");
+    }
+
+    /// The run that exposed it: the refusal said "submit the form or open another page first", and the agent reloaded,
+    /// opened a new tab and a new session at the same address, each refused. What the refusal says releases the hold
+    /// is what does: another address is free at once, the same address (another document, reloaded) holds, and the
+    /// site's browser closing ends it.
+    #[test]
+    fn a_hold_says_what_releases_it_and_that_is_what_does() {
+        let site = "release.example";
+        hold_secret(site, "Release-Pass-62", "vault:release.example:me", "document:R1", "https://release.example/signup");
+        keep_place(site, "vault:release.example:me", "document:R1", "https://release.example/signup");
+        assert!(holds_at(site, Some("document:R2"), "https://release.example/signup"), "reloaded, or opened in a new tab: held");
+        assert!(!holds_at(site, Some("document:R3"), "https://release.example/welcome"), "another address: free");
+        let said = held_from_scripts();
+        assert!(said.contains("another address") && said.contains("close the site's browser"), "{said}");
+        assert!(!said.contains("open another page first"), "{said}");
+        scripts_closed_with(site, None, || Some(0));
+        assert!(!holds_at(site, Some("document:R4"), "https://release.example/signup"), "the site's browser closed: free");
+    }
+
+    /// The run that exposed it: vault:new: kept the login the moment the password was typed, the sign-up stopped at a
+    /// check, and unbrowse_logins listed a login with no account behind it. A made login is kept once the site accepts
+    /// the sign-up: a request that carried the password answered with success, and the page asking for no password.
+    #[test]
+    fn a_made_login_is_kept_once_the_site_accepts_the_sign_up() {
+        let site = "signup-accept.example";
+        let r = crate::vault::Ref::parse("vault:new:signup-accept.example:me").unwrap();
+        let log = capture_dir().join(format!("{}.jsonl", session_of(site)));
+        std::fs::create_dir_all(capture_dir()).unwrap();
+        std::fs::write(&log, "").unwrap();
+        let line = |status: u64, body: &str| format!("{}\n", serde_json::json!({ "type": "exchange", "resourceType": "Document", "entry": { "request": { "url": "https://signup-accept.example/account/register", "method": "POST", "postData": { "text": body } }, "response": { "status": status } } }));
+        wait_for_sign_up(site, "t-s1", &r, "Made-Pass-4417", "agent", log_mark(site));
+        let kept = std::cell::RefCell::new(Vec::new());
+        let keep = |r: &crate::vault::Ref, who: &str| {
+            kept.borrow_mut().push((r.name(), who.to_string()));
+            Ok(())
+        };
+        // Typed, nothing sent yet: nothing kept, and the reply says it waits.
+        assert!(sign_ups_accepted(site, |_| Some(true), keep).is_empty());
+        assert_eq!(sign_ups_waiting(site), vec!["vault:signup-accept.example:me".to_string()]);
+        // Sent, and the site put the form back (the check failed): 200 with a password box again is no account.
+        std::fs::OpenOptions::new().append(true).open(&log).and_then(|mut f| std::io::Write::write_all(&mut f, line(200, "user=me&password=vault:signup-accept.example:me&h-captcha-response=").as_bytes())).unwrap();
+        assert!(sign_ups_accepted(site, |_| Some(true), keep).is_empty(), "the form again: not accepted");
+        // Refused outright: not kept, however the page looks after.
+        std::fs::OpenOptions::new().append(true).open(&log).and_then(|mut f| std::io::Write::write_all(&mut f, line(400, "user=me&password=vault:signup-accept.example:me").as_bytes())).unwrap();
+        assert!(sign_ups_accepted(site, |_| Some(false), keep).is_empty(), "refused: not kept");
+        // Accepted: answered with success, and the page asks for no password. Kept once, by who filled it.
+        std::fs::OpenOptions::new().append(true).open(&log).and_then(|mut f| std::io::Write::write_all(&mut f, line(303, "user=me&password=vault:signup-accept.example:me&h-captcha-response=tok").as_bytes())).unwrap();
+        assert_eq!(sign_ups_accepted(site, |_| Some(true), keep), Vec::<String>::new(), "the page still asks: wait");
+        assert_eq!(sign_ups_accepted(site, |_| None, keep), Vec::<String>::new(), "the browser can't say: wait");
+        assert_eq!(sign_ups_accepted(site, |_| Some(false), keep), vec!["vault:signup-accept.example:me".to_string()]);
+        assert_eq!(*kept.borrow(), vec![("vault:signup-accept.example:me".to_string(), "agent".to_string())]);
+        assert!(sign_ups_waiting(site).is_empty() && sign_ups_accepted(site, |_| Some(false), keep).is_empty(), "kept once");
+        // The run that exposed it: the site answered the sign-up with a door that only runs its own code, then the
+        // door sent the same request again (its body not in the log) and the site answered it 303. The door's page is
+        // no answer; the request sent again to the same address is the sign-up's answer.
+        let door = |body: &str| format!("{}\n", serde_json::json!({ "type": "exchange", "resourceType": "Document", "entry": { "request": { "url": "https://signup-accept.example/account/register", "method": "POST", "postData": { "text": body } }, "response": { "status": 200, "content": { "mimeType": "text/html", "text": "<html><head><title>One moment</title></head><body><noscript>Please enable JavaScript to proceed.</noscript><script>document.body.appendChild(document.createElement('script')).src='/_x/script.js'</script></body></html>" } } } }));
+        let again = |status: u64| format!("{}\n", serde_json::json!({ "type": "exchange", "resourceType": "Document", "entry": { "request": { "url": "https://signup-accept.example/account/register", "method": "POST" }, "response": { "status": status } } }));
+        let held = "user=other&password=vault:signup-accept.example:other";
+        assert_eq!(sign_up_answer(&door(held), &["vault:signup-accept.example:other".into()]), None, "a door's page says nothing yet");
+        assert_eq!(sign_up_answer(&(door(held) + &again(303)), &["vault:signup-accept.example:other".into()]), Some(true), "sent again past the door: accepted");
+        assert_eq!(sign_up_answer(&(door(held) + &again(400)), &["vault:signup-accept.example:other".into()]), Some(false));
+        assert_eq!(sign_up_answer(&again(303), &["vault:signup-accept.example:other".into()]), None, "a request that never carried it is not its answer");
+        // A sign-up never accepted before the site's browser closed made no account: nothing is kept after.
+        wait_for_sign_up(site, "t-s2", &crate::vault::Ref::parse("vault:new:signup-accept.example:other").unwrap(), "Other-Pass-9921", "agent", log_mark(site));
+        scripts_closed_with(site, None, || Some(0));
+        assert!(sign_ups_waiting(site).is_empty());
+        let _ = std::fs::remove_file(&log);
     }
 }

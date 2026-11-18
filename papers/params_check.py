@@ -33,6 +33,11 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 PARAMS = HERE / "params.toml"
 MAP = HERE / "params-map.json"
+# Folders unbrowse-core holds and the public unbrowse-ai/unbrowse does not (the contracts' sources). In a checkout
+# without one, its sites are reported as PRIVATE and checked in unbrowse-core's own CI instead.
+_EXCLUDE = ROOT / ".github" / "public-tree-exclude"
+PRIVATE = [l.strip() for l in (_EXCLUDE.read_text(encoding="utf-8").splitlines() if _EXCLUDE.is_file() else [])
+           if l.strip() and not l.startswith("#")]
 
 # Solidity units a literal may carry, as multipliers.
 UNITS = {
@@ -99,6 +104,11 @@ def read(file: str) -> str | None:
         p = ROOT / file
         _files[file] = p.read_text(encoding="utf-8") if p.is_file() else None
     return _files[file]
+
+
+def private_absent(file: str) -> bool:
+    """A site in a folder the public tree leaves out (`.github/public-tree-exclude`), checked out without it."""
+    return any(file.startswith(d) and not (ROOT / d).is_dir() for d in PRIVATE)
 
 
 def read_site(site: dict) -> tuple[Decimal | None, str, str | None]:
@@ -196,6 +206,9 @@ def main(argv: list[str]) -> int:
         ok_all = bool(sites)
         for s in sites:
             loc = where(s)
+            if private_absent(s["file"]):
+                rows.append((key, "-", "-", "PRIVATE", loc))
+                continue
             try:
                 expected_base = params_number(entry["v"], s.get("nth"))
             except (ValueError, InvalidOperation) as err:
@@ -224,6 +237,8 @@ def main(argv: list[str]) -> int:
     for e in retired:
         for s in e.get("sites", []):
             loc = where(s)
+            if private_absent(s["file"]):
+                continue
             code, raw, err = read_site(s)
             if err:
                 rows.append((e["key"], f"retired (was {e.get('was')})", raw, "RETIRED_SITE_GONE?", f"{loc} ({err})"))
@@ -237,6 +252,8 @@ def main(argv: list[str]) -> int:
         v = params.get(e["key"], {}).get("v", "?")
         for s in e.get("sites", []):
             loc = where(s)
+            if private_absent(s["file"]):
+                continue
             code, raw, err = read_site(s)
             rows.append((e["key"], short(f"{v} (redefined)"), raw, "STALE_IN_CODE" if not err else "STALE_SITE_GONE?", loc))
             if err:
@@ -249,6 +266,8 @@ def main(argv: list[str]) -> int:
         v = params.get(k, {}).get("v", "?")
         for s in sites:
             loc = where(s)
+            if private_absent(s["file"]):
+                continue
             code, raw, err = read_site(s)
             rows.append((k, short(f"{v} ({params.get(k, {}).get('status', '?')})"), raw,
                          "OPEN_IN_CODE" if not err else "OPEN_IN_CODE?", loc if not err else f"{loc} ({err})"))

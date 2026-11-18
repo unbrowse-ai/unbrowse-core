@@ -6,6 +6,7 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const App = @import("app.zig").App;
 const shell = @import("shell.zig");
+const look = @import("look.zig");
 
 test {
     _ = @import("types.zig");
@@ -1096,6 +1097,47 @@ fn manyRoutes(gpa: std.mem.Allocator, n: usize) ![]u8 {
 
 const search_hint = "Search by what a route does, its site, path or inputs";
 
+test "a list pages at its own size: a page past the end becomes the last, and none is none" {
+    var page: usize = 0;
+    try std.testing.expectEqual(@as(usize, 3), look.pagesBy(11, 5));
+    try std.testing.expectEqual(@as(usize, 0), look.pagesBy(0, 5));
+    try std.testing.expectEqual(look.Rows{ .from = 0, .to = 5 }, look.pageRowsBy(&page, 11, 5));
+    page = 2;
+    try std.testing.expectEqual(look.Rows{ .from = 10, .to = 11 }, look.pageRowsBy(&page, 11, 5));
+    page = 9;
+    try std.testing.expectEqual(look.Rows{ .from = 50, .to = 55 }, look.pageRowsBy(&page, 55, 50));
+    try std.testing.expectEqual(@as(usize, 1), page);
+    page = 4;
+    try std.testing.expectEqual(look.Rows{ .from = 0, .to = 0 }, look.pageRowsBy(&page, 0, 8));
+    try std.testing.expectEqual(look.pageRows(&page, 30), look.pageRowsBy(&page, 30, look.per_page));
+}
+
+test "Needs a look shows five failed routes to a page, its asks above them" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const many = try manyRoutes(std.testing.allocator, 12);
+    defer std.testing.allocator.free(many);
+    const failed = try std.mem.replaceOwned(u8, std.testing.allocator, many, "\"last_error\":null", "\"last_error\":\"the site answered 500\"");
+    defer std.testing.allocator.free(failed);
+    a.store.put(.routes, failed);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 2600 });
+    defer t.deinit();
+    a.go(.node);
+    t.settle(1);
+    try std.testing.expect(t.hasText("route 00 failed its last call") and t.hasText("route 04 failed its last call"));
+    try std.testing.expect(!t.hasText("route 05 failed its last call"));
+    try std.testing.expect(t.hasText("Showing 1\u{2013}5 of 12"));
+    try t.clickText("3");
+    t.settle(1);
+    try std.testing.expect(!t.hasText("route 00 failed its last call"));
+    try std.testing.expect(t.hasText("route 10 failed its last call") and t.hasText("route 11 failed its last call"));
+    try std.testing.expect(t.hasText("Showing 11\u{2013}12 of 12"));
+}
+
 test "My routes shows 25 to a page, and the pager moves through the rest" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
@@ -1311,35 +1353,153 @@ test "a link shows what it names in its lister's words, and offers nothing but C
     a.close();
 }
 
-test "card limits show what went out, and a new limit goes to the node to confirm" {
+const code_hint = "Kept beside the card, so agents can pay where a checkout asks for it.";
+const cards_two = "[{\"label\":\"visa\",\"last4\":\"4242\",\"created\":1,\"code\":false},{\"label\":\"work-amex\",\"last4\":\"0005\",\"created\":2,\"code\":true}]";
+
+test "the vault lists its cards, each with its ending, its code and its own limits, set from its row" {
     var t: ui.Tester = undefined;
-    const a = try liveApp(1280, 1500, &t);
+    const a = try liveApp(1400, 1600, &t);
     defer freeApp(a);
     defer t.deinit();
+    a.store.put(.vault_list, "[]");
+    a.store.put(.sessions, "[]");
     a.go(.vault);
     t.settle(1);
-    try std.testing.expect(t.hasText("Add card limit"));
-    try std.testing.expect(t.containsText("Every card payment asks you first"));
+    try std.testing.expect(t.hasText("Add card"));
+    try std.testing.expect(!t.containsText("Add card limit"));
+    try std.testing.expect(t.containsText("No cards yet."));
+    a.store.put(.vault_cards, cards_two);
     a.store.put(.card_limits, "[{\"card\":\"visa\",\"site\":\"shop.example\",\"per_payment\":20,\"per_day\":50,\"day\":1,\"spent\":12.5}]");
     t.settle(1);
-    try std.testing.expect(t.hasText("shop.example"));
-    try std.testing.expect(t.hasText("12.5"));
-    try std.testing.expect(!t.hasText("No limits. Every card payment asks you first. Add a limit and only what costs more than it asks."));
-
+    try std.testing.expect(t.hasText("visa") and t.hasText("work-amex"));
+    try std.testing.expect(t.hasText("\u{2022}\u{2022}\u{2022}\u{2022} 4242") and t.hasText("\u{2022}\u{2022}\u{2022}\u{2022} 0005"));
+    try std.testing.expect(t.hasText("Kept") and t.hasText("Not kept"));
+    // A card's limits sit in its own row; a card with none says every payment asks.
+    try std.testing.expect(t.hasText("shop.example: 20 a payment, 50 a day, 12.5 today"));
+    try std.testing.expect(t.hasText("None: every payment asks you"));
+    snap(&t, "test-vault-cards");
+    try t.clickText("Remove limit");
+    try std.testing.expectEqualStrings("card_limit {\"card\":\"visa\",\"site\":\"shop.example\",\"per_payment\":0,\"per_day\":0}", a.store.lastLog());
+    a.store.running_n = 0;
+    // Set limit on the second card: the dialog is for that card, and the limit goes to the node to confirm.
     a.open(.card_limit);
+    a.target.set("work-amex");
     t.settle(1);
+    try std.testing.expect(t.hasText("Set a limit for work-amex"));
     try std.testing.expect(t.containsText("can't see what a checkout really charges"));
-    a.fields[0].set("visa");
-    a.fields[1].set("other.example");
-    a.fields[2].set("10");
-    a.fields[3].set("30");
+    a.fields[0].set("other.example");
+    a.fields[1].set("10");
+    a.fields[2].set("30");
     t.settle(1);
-    try t.clickText("Add limit");
+    try t.clickText("Save limit");
     t.settle(1);
-    const line = a.store.lastLog();
-    try std.testing.expect(std.mem.indexOf(u8, line, "card_limit") != null);
-    try std.testing.expect(std.mem.indexOf(u8, line, "other.example") != null);
+    try std.testing.expectEqualStrings("card_limit {\"card\":\"work-amex\",\"site\":\"other.example\",\"per_payment\":10,\"per_day\":30}", a.store.lastLog());
     a.close();
+}
+
+test "a card's Set limit opens the limit for that card" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1400, 1600, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    a.store.put(.vault_list, "[]");
+    a.store.put(.sessions, "[]");
+    a.store.put(.vault_cards, cards_two);
+    a.go(.vault);
+    t.settle(1);
+    try t.clickText("Set limit");
+    t.settle(1);
+    try std.testing.expect(a.dialog == .card_limit);
+    try std.testing.expectEqualStrings("visa", a.target.get());
+    try std.testing.expect(t.hasText("Set a limit for visa"));
+}
+
+test "Add card sends the card to the node once and wipes its fields; the security code is asked only while the vault keeps codes" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1400, 1600, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    a.store.put(.vault_list, "[]");
+    a.store.put(.sessions, "[]");
+    a.go(.vault);
+    t.settle(1);
+    try t.clickText("Add card");
+    t.settle(1);
+    try std.testing.expect(a.dialog == .add_card);
+    try std.testing.expect(!t.containsText(code_hint));
+    try std.testing.expect(t.containsText("The vault keeps no security code"));
+    inline for (.{ .{ "4242 4242 4242 4242", "4242 4242 4242 4242" }, .{ "MM/YY", "01/30" }, .{ "Ada Lovelace", "Ada Lovelace" }, .{ "visa", "visa" } }) |typed| {
+        try t.clickText(typed[0]); // the field's placeholder
+        t.typeText(typed[1]);
+    }
+    t.settle(1);
+    try t.clickText("Save card");
+    try std.testing.expectEqualStrings("vault_card_add {\"label\":\"visa\",\"number\":\"4242 4242 4242 4242\",\"expiry\":\"01/30\",\"name\":\"Ada Lovelace\",\"cvv\":null}", a.store.lastLog());
+    // Pressed again while it is on its way: nothing more is sent.
+    const sent = a.store.log.items.len;
+    try t.clickText("Save card");
+    try std.testing.expectEqual(sent, a.store.log.items.len);
+    a.done(.{ .tag = .close, .label = "addcard", .ok = true, .text = "{\"label\":\"visa\",\"last4\":\"4242\",\"created\":1,\"code\":false}", .arena = arena.allocator() });
+    a.store.running_n = 0;
+    t.settle(1);
+    try std.testing.expect(!a.dialog_open);
+    for (a.fields) |f| try std.testing.expect(f.len == 0 and std.mem.allEqual(u8, f.buf[0..32], 0));
+
+    // Kept codes on: the dialog asks for the code, masked, and sends it.
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"keep_card_codes\":true}");
+    a.open(.add_card);
+    t.settle(1);
+    try std.testing.expect(t.containsText(code_hint));
+    a.fields[0].set("mc");
+    a.fields[1].set("5555555555554444");
+    a.fields[2].set("02/31");
+    a.fields[3].set("Ada Lovelace");
+    try t.clickText("123");
+    t.typeText("987");
+    t.settle(1);
+    try std.testing.expect(!t.containsText("987"));
+    try t.clickText("Save card");
+    try std.testing.expectEqualStrings("vault_card_add {\"label\":\"mc\",\"number\":\"5555555555554444\",\"expiry\":\"02/31\",\"name\":\"Ada Lovelace\",\"cvv\":\"987\"}", a.store.lastLog());
+    a.store.running_n = 0;
+
+    // Shut by Escape or a click outside, not Cancel: the fields are wiped all the same.
+    a.open(.add_card);
+    a.fields[1].set("4242424242424242");
+    t.settle(1);
+    a.dialog_open = false;
+    t.settle(1);
+    try std.testing.expect(a.fields[1].len == 0 and std.mem.allEqual(u8, a.fields[1].buf[0..16], 0));
+    // Cancel wipes them too.
+    a.open(.add_card);
+    a.fields[1].set("4242424242424242");
+    t.settle(1);
+    try t.clickText("Cancel");
+    try std.testing.expect(a.fields[1].len == 0 and std.mem.allEqual(u8, a.fields[1].buf[0..16], 0));
+}
+
+test "Remove on a card asks first, then sends only its label" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1400, 1600, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    a.store.put(.vault_list, "[]");
+    a.store.put(.sessions, "[]");
+    a.store.put(.vault_cards, cards_two);
+    a.go(.vault);
+    t.settle(1);
+    try t.clickText("Remove");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Remove the card visa, ending 4242?"));
+    try std.testing.expectEqualStrings("", a.store.lastLog());
+    try t.clickText("Keep it");
+    t.settle(1);
+    try std.testing.expectEqualStrings("", a.store.lastLog());
+    try t.clickText("Remove");
+    t.settle(1);
+    try t.clickText("Remove card");
+    try std.testing.expectEqualStrings("vault_card_remove {\"card\":\"visa\"}", a.store.lastLog());
 }
 
 test "a payment ask shows the card and the site it goes to, and Approve answers it" {
@@ -1410,6 +1570,8 @@ test "a node with no linked wallet says it is on the network with its own, and o
     t.settle(1);
     try std.testing.expect(t.hasText("This node's wallet"));
     try std.testing.expect(t.hasText("None, and none is needed: your node uses its own wallet"));
+    // Before linking, it says plainly that a linked wallet signs every listing, and nothing is shared until it does.
+    try std.testing.expect(t.containsText("every listing waits until your wallet signs it"));
     try t.clickText("Link a wallet");
     try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
     // Waiting on the browser, with why the last one failed: the owner can start again.
@@ -1629,6 +1791,28 @@ test "before the account's permission runs out, Money's Advanced asks to renew i
     a.store.put(.owner_nodes, "{\"wallet\":\"0xfeed\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":null}");
     t.settle(1);
     try std.testing.expect(!t.containsText("runs out on"));
+}
+
+test "Money shows the listings waiting for the owner's wallet, in plain words, and signs them only in the browser" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
+    defer t.deinit();
+    a.go(.wallet);
+    a.store.put(.listings_to_sign, "[]");
+    t.settle(1);
+    try std.testing.expect(!t.containsText("for your wallet to sign"));
+    a.store.put(.listings_to_sign, "[{\"id\":\"0x01\",\"route_id\":\"r1\",\"site\":\"shop.example\",\"description\":\"Search items\",\"version\":1,\"price_usdc\":0.01,\"wallet\":\"0xfeed\",\"what\":\"Share your route on shop.example, \\\"Search items\\\", under your wallet's identity.\",\"typed_data\":{}}]");
+    t.settle(1);
+    try std.testing.expect(t.containsText("A listing for your wallet to sign"));
+    try std.testing.expect(t.containsText("Share your route on shop.example"));
+    try std.testing.expect(t.containsText("no agent key can"));
+    try t.clickText("Sign in my browser");
+    try std.testing.expectEqualStrings("listings_sign {}", a.store.lastLog());
 }
 
 /// The node's own answers, when UNB_CANNED_DIR names a folder of them (`<resource>.json`), in place of the canned ones.
@@ -1945,4 +2129,304 @@ test "the sign-in screens in every state, at the window's size (snapped with UNB
     try signInShotAt("settings-link-waiting", false, W, H, S.settingsWaiting, "Linked wallet");
     try signInShotAt("settings-link-failed", false, W, H, S.settingsFailed, "Linked wallet");
     try signInShotAt("settings-linked", false, W, H, S.settingsLinked, "Linked wallet");
+}
+
+/// `n` logins as the node lists them: "site-00.example" on, the even ones for "ann", the odd ones for "bob".
+fn manyLogins(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, '[');
+    for (0..n) |i| {
+        if (i > 0) try out.append(gpa, ',');
+        try out.print(gpa, "{{\"site\":\"site-{d:0>2}.example\",\"account\":\"{s}\",\"kind\":\"derived\",\"counter\":0,\"created\":1,\"code\":false}}", .{ i, if (i % 2 == 0) "ann" else "bob" });
+    }
+    try out.append(gpa, ']');
+    return out.toOwnedSlice(gpa);
+}
+
+/// `n` live sessions as the node lists them: "host-00.example" on.
+fn manySessions(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, '[');
+    for (0..n) |i| {
+        if (i > 0) try out.append(gpa, ',');
+        try out.print(gpa, "{{\"host\":\"host-{d:0>2}.example\",\"cookies\":3,\"updated\":1}}", .{i});
+    }
+    try out.append(gpa, ']');
+    return out.toOwnedSlice(gpa);
+}
+
+const logins_hint = "Search logins by site or account";
+
+test "the vault shows 25 logins to a page, and the pager moves through the rest" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const thirty = try manyLogins(std.testing.allocator, 30);
+    defer std.testing.allocator.free(thirty);
+    a.store.put(.vault_list, thirty);
+    a.store.put(.sessions, "[]");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 3200 });
+    defer t.deinit();
+    a.go(.vault);
+    t.settle(1);
+    try std.testing.expect(t.hasText("site-00.example") and t.hasText("site-24.example"));
+    try std.testing.expect(!t.hasText("site-25.example"));
+    try std.testing.expect(t.hasText("Showing 1\u{2013}25 of 30"));
+    snap(&t, "test-vault-page-1");
+    try t.clickText("2");
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 1), a.logins_page);
+    try std.testing.expect(!t.hasText("site-00.example"));
+    try std.testing.expect(t.hasText("site-25.example") and t.hasText("site-29.example"));
+    try std.testing.expect(t.hasText("Showing 26\u{2013}30 of 30"));
+    // Logins removed from under the second page: the last page there is shows, and one page needs no pager.
+    const ten = try manyLogins(std.testing.allocator, 10);
+    defer std.testing.allocator.free(ten);
+    a.store.put(.vault_list, ten);
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 0), a.logins_page);
+    try std.testing.expect(t.hasText("site-09.example"));
+    try std.testing.expect(!t.containsText("Showing"));
+}
+
+test "a search of the vault's logins finds a site or an account, starts again on the first page, and says when nothing matches" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const thirty = try manyLogins(std.testing.allocator, 30);
+    defer std.testing.allocator.free(thirty);
+    a.store.put(.vault_list, thirty);
+    a.store.put(.sessions, "[]");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 3200 });
+    defer t.deinit();
+    a.go(.vault);
+    t.settle(1);
+    try t.clickText("2");
+    t.settle(1);
+    try t.clickText(logins_hint);
+    t.typeText("BOB");
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 0), a.logins_page);
+    try std.testing.expect(t.hasText("site-01.example") and t.hasText("site-29.example"));
+    try std.testing.expect(!t.hasText("site-00.example"));
+    try std.testing.expect(t.hasText("15 of 30"));
+    try std.testing.expect(!t.containsText("Showing"));
+    t.typeText(" site-13");
+    t.settle(1);
+    try std.testing.expect(t.hasText("site-13.example") and !t.hasText("site-01.example"));
+    try std.testing.expect(t.hasText("1 of 30"));
+    try t.clickText("Clear");
+    t.settle(1);
+    try std.testing.expect(t.hasText("site-00.example") and t.hasText("Showing 1\u{2013}25 of 30"));
+    try t.clickText(logins_hint);
+    t.typeText("nobody");
+    t.settle(1);
+    try std.testing.expect(t.hasText("No login matches \u{201C}nobody\u{201D}."));
+    try std.testing.expect(t.hasText("0 of 30"));
+}
+
+test "the vault's live sessions show 25 to a page" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.vault_list, "[]");
+    const thirty = try manySessions(std.testing.allocator, 30);
+    defer std.testing.allocator.free(thirty);
+    a.store.put(.sessions, thirty);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 3200 });
+    defer t.deinit();
+    a.go(.vault);
+    t.settle(1);
+    try std.testing.expect(t.hasText("host-00.example") and t.hasText("host-24.example"));
+    try std.testing.expect(!t.hasText("host-25.example"));
+    try std.testing.expect(t.hasText("Showing 1\u{2013}25 of 30"));
+    try t.clickText("2");
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 1), a.sessions_page);
+    try std.testing.expect(t.hasText("host-25.example") and !t.hasText("host-00.example"));
+}
+
+/// The window's narrowest: main.zig's min_width.
+const narrowest: f32 = 860;
+
+/// Every screen's wide tables with rows in them: contributors and the network's routes on the Leaderboard, logins,
+/// cards with their limits and sessions in the Vault, and each route's sharing on My routes.
+fn loadTables(a: *App) void {
+    load(a);
+    a.store.put(.board, "[{\"contributor\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"entries\":3,\"lines\":1200,\"earned\":12.5,\"sites\":2}," ++
+        "{\"contributor\":\"0x1111111111111111111111111111111111111111\",\"entries\":1,\"lines\":40,\"earned\":0.4,\"sites\":1}]");
+    a.store.put(.entries, "[{\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"default\":\"e1\",\"entries\":[" ++
+        "{\"id\":\"0xe1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1\",\"contributor\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"fee\":0.002,\"yours\":true,\"default\":true,\"unverified\":false,\"counted_uses\":42,\"pass_rate\":0.97}," ++
+        "{\"id\":\"0xe2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2\",\"contributor\":\"0x1111111111111111111111111111111111111111\",\"fee\":0.001,\"unverified\":true,\"unavailable\":true,\"counted_uses\":3,\"pass_rate\":0.5}]}]");
+    a.store.put(.vault_list, "[{\"site\":\"github.com\",\"account\":\"ada.lovelace@example.com\",\"kind\":\"stored\",\"counter\":0,\"created\":1,\"code\":true}," ++
+        "{\"site\":\"shop.example\",\"account\":\"me\",\"kind\":\"derived\",\"counter\":2,\"created\":1}]");
+    a.store.put(.vault_cards, cards_two);
+    a.store.put(.card_limits, "[{\"card\":\"visa\",\"site\":\"shop.example\",\"per_payment\":20,\"per_day\":50,\"day\":1,\"spent\":12.5}]");
+    a.store.put(.sessions, "[{\"host\":\"github.com\",\"cookies\":12,\"updated\":1}]");
+    a.store.put(.share_status, "{\"mode\":\"used\",\"per_day\":5,\"listed_today\":1,\"blocked\":null,\"routes\":[" ++
+        "{\"id\":\"r1\",\"why\":\"listed\"},{\"id\":\"r2\",\"why\":\"below_threshold\",\"days\":1,\"runs\":1,\"days_needed\":3,\"runs_needed\":5}]}");
+}
+
+/// The furthest right anything in the last frame reaches, and what it is when it is text.
+fn reach(t: *ui.Tester) struct { x: f32, what: []const u8 } {
+    var worst: f32 = 0;
+    var what: []const u8 = "";
+    for (t.ctx.nodes.items) |n| if (n.rect.x + n.rect.w > worst) {
+        worst = n.rect.x + n.rect.w;
+        what = switch (n.content) {
+            .text => |tx| tx.str,
+            else => "",
+        };
+    };
+    return .{ .x = worst, .what = what };
+}
+
+/// Nothing in the last frame reaches past the window's right edge, and each of `shown` is on screen whole.
+fn fits(t: *ui.Tester, w: f32, name: []const u8, shown: []const []const u8) !void {
+    const r = reach(t);
+    if (r.x > w + 0.5) std.debug.print("{s} at {d}: reaches {d} (\"{s}\")\n", .{ name, w, r.x, r.what });
+    try std.testing.expect(r.x <= w + 0.5);
+    for (shown) |s| {
+        const at = t.findText(s) orelse {
+            std.debug.print("{s} at {d}: \"{s}\" isn't drawn\n", .{ name, w, s });
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expect(at.w > 0 and at.x >= 0 and at.x + at.w <= w + 0.5);
+    }
+}
+
+test "My routes fits the window at every width, the route's name always readable" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    loadTables(a);
+    for ([_]f32{ narrowest, 1000, 1180, 1700 }) |w| {
+        var t: ui.Tester = undefined;
+        try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = w, .height = 1400 });
+        defer t.deinit();
+        a.go(.routes);
+        t.settle(2);
+        // The route's own name keeps its room: never squeezed to a sliver beside the other columns.
+        try std.testing.expect(t.findText("search Rust crates").?.w > 100);
+        try fits(&t, w, "My routes", &.{ "search Rust crates", "Calls", "State", "Try it", "Delete", "Shared", "Not yet" });
+        // The last call and the sharing are still said at every width, under the calls and the state when narrow.
+        try std.testing.expect(t.containsText("ms,") or t.hasText("Last call"));
+        try std.testing.expect(t.containsText("1 day, 1 run so far"));
+        var buf: [64]u8 = undefined;
+        snap(&t, std.fmt.bufPrint(&buf, "routes-{d}", .{@as(u32, @intFromFloat(w))}) catch unreachable);
+    }
+}
+
+/// The widths a screen is checked at: the narrowest, either side of where a table changes its columns, and wide.
+const widths = [_]f32{ narrowest, 1000, 1180, 1280, 1700 };
+
+test "the Leaderboard fits the window at every width: narrow, rank, contributor, paid fetches and earned; each entry under its route" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    loadTables(a);
+    for (widths) |w| {
+        var t: ui.Tester = undefined;
+        try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = w, .height = 1400 });
+        defer t.deinit();
+        a.go(.board);
+        t.settle(2);
+        try fits(&t, w, "Leaderboard", &.{ "Rank", "Contributor", "Paid fetches", "Earned", "$12.500", "search Rust crates", "Counted uses", "Fee", "Default", "Unavailable" });
+        if (w == narrowest) {
+            // Entries listed and sites drop out; the pass rate is still said, under the counted uses.
+            try std.testing.expect(!t.hasText("Entries listed") and !t.hasText("Pass rate"));
+            try std.testing.expect(t.hasText("97% passed"));
+            snap(&t, "board-narrow");
+        }
+        if (w == 1700) try std.testing.expect(t.hasText("Entries listed") and t.hasText("Sites") and t.hasText("Pass rate") and t.hasText("97%"));
+    }
+}
+
+test "the Vault fits the window at every width: each login, card and session with its buttons on screen" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    loadTables(a);
+    for (widths) |w| {
+        var t: ui.Tester = undefined;
+        try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = w, .height = 1800 });
+        defer t.deinit();
+        a.go(.vault);
+        t.settle(2);
+        try fits(&t, w, "Vault", &.{
+            "github.com",                   "ada.lovelace@example.com",              "Stored in Keychain",     "Derived, version 3", "Two-step code: kept",
+            "Hidden",                       "Show",                                  "Replace code key",       "Rotate",             "Remove",
+            "visa",                         "\u{2022}\u{2022}\u{2022}\u{2022} 4242", "Kept",                   "Not kept",           "Set limit",
+            "None: every payment asks you", "Remove limit",                          "Sign out of github.com",
+        });
+        try std.testing.expect(t.containsText("20 a payment, 50 a day, 12.5 today"));
+        if (w == narrowest) {
+            // A login in one column, a card with its ending and code in one column.
+            try std.testing.expect(t.hasText("Login") and !t.hasText("Account") and !t.hasText("Ending"));
+            snap(&t, "vault-narrow");
+        }
+        if (w == 1700) try std.testing.expect(t.hasText("Account") and t.hasText("Kind") and t.hasText("Ending") and t.hasText("Security code"));
+    }
+}
+
+test "Settings fits the window at every width: narrow, each section's words above its controls" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    loadTables(a);
+    for (widths) |w| {
+        var t: ui.Tester = undefined;
+        try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = w, .height = 4000 });
+        defer t.deinit();
+        a.go(.settings);
+        t.settle(2);
+        try fits(&t, w, "Settings", &.{ "Agents and the network", "Paused", "Share routes I learn", "Delist every route", "Exclude" });
+        // Narrow, a section's title is above its controls; wide, beside them.
+        const title = t.findText("Agents and the network").?;
+        const control = t.findText("Paused").?;
+        if (w == narrowest) {
+            try std.testing.expect(control.y > title.y + title.h);
+            snap(&t, "settings-narrow");
+        }
+        if (w == 1700) try std.testing.expect(control.x > title.x + title.w);
+    }
+}
+
+test "no screen reaches past the narrowest window" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    loadTables(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = narrowest, .height = 900 });
+    defer t.deinit();
+    var over: usize = 0;
+    for (std.enums.values(@import("app.zig").Screen)) |s| {
+        a.go(s);
+        t.settle(2);
+        const r = reach(&t);
+        if (r.x > narrowest + 0.5) {
+            std.debug.print("{s} reaches {d} (\"{s}\")\n", .{ @tagName(s), r.x, r.what });
+            over += 1;
+        }
+        var buf: [64]u8 = undefined;
+        snap(&t, std.fmt.bufPrint(&buf, "narrow-{s}", .{@tagName(s)}) catch unreachable);
+    }
+    try std.testing.expectEqual(@as(usize, 0), over);
 }

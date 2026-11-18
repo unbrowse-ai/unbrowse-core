@@ -278,6 +278,9 @@ pays anyone (no faucet, no sponsor, spec §76) and that it takes no route on unb
   `.github/qa/tool_choice.py` runs tasks in fresh Claude Code sessions with `WebFetch` and `WebSearch` on hand, and reads
   from each session's record which web tool it reached for first. Run it by hand with
   `python3 .github/qa/tool_choice.py --mcp-config <file> --out <folder>`.
+- One change by hand: [`skills/verify-unbrowse`](../skills/verify-unbrowse/SKILL.md) builds this checkout, starts a
+  scratch node with `scripts/unbrowse-verify`, checks it with `doctor`, asks it a goal and keeps the evidence; its
+  feature map lists what to drive for each surface.
 - Lundy's bank, nightly: `bank.yml` runs `test-banks/popular-sites/regression.json` through `run_bank.py` on a scratch node
   (`scratch-node.sh`) and holds each site to the checks it passed (`run_bank.py compare`), then Claude works through
   `.github/qa/writes.md`. It never gates a pull request: live sites change on their own, and no pull

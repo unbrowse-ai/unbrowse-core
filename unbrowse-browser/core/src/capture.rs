@@ -437,7 +437,7 @@ fn scrub(v: &mut Value, secrets: &[(String, String)]) {
                 let short = secret.chars().count() < MIN_SECRET;
                 for (form, named) in forms(secret, name) {
                     if !form.is_empty() && s.contains(&form) {
-                        *s = if short { replace_standalone(s, &form, &named) } else { s.replace(&form, &named) };
+                        *s = replace_outside_names(s, &form, &named, short);
                     }
                 }
                 if is_card_shaped(secret) && holds_digits_of(s, secret) {
@@ -457,9 +457,24 @@ fn scrub(v: &mut Value, secrets: &[(String, String)]) {
     }
 }
 
-/// `text` with each `from` that stands on its own (no letter or digit just before or after it) said as `to`: a short
-/// secret such as a card's code, kept out of the log without renaming the same digits inside a longer number.
-fn replace_standalone(text: &str, from: &str, to: &str) -> String {
+/// Where a name the log already holds begins: a vault reference (`vault:<site>:<account>`), as written and as a form
+/// body writes it. Its account is part of the name, not a value typed into the page.
+const NAME_STARTS: [&str; 3] = ["vault:", "vault%3A", "vault%3a"];
+
+/// Whether the byte at `at` of `text` sits inside a name the log holds (`NAME_STARTS`): one begins before it, with
+/// nothing between that a request puts between two values.
+fn inside_a_name(text: &str, at: usize) -> bool {
+    let before = &text[..at];
+    let token = before.rfind(|c: char| !(c.is_alphanumeric() || "._:%@+-~".contains(c))).map_or(before, |i| &before[i + 1..]);
+    NAME_STARTS.iter().any(|n| token.starts_with(n))
+}
+
+/// `text` with each `from` said as `to`, but never inside a name the log already holds: a value named after a vault
+/// fill (a login's account, typed into its own field) leaves the vault reference that names the password as it is,
+/// or the reference no longer says whose login it is. With `standalone` (a short secret such as a card's code), only
+/// where `from` stands on its own: no letter or digit just before or after it, so the same digits inside a longer
+/// number stay.
+fn replace_outside_names(text: &str, from: &str, to: &str, standalone: bool) -> String {
     let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
@@ -467,7 +482,8 @@ fn replace_standalone(text: &str, from: &str, to: &str) -> String {
         let start = at + i;
         let end = start + from.len();
         out.push_str(&text[at..start]);
-        if word(text[..start].chars().next_back()) || word(text[end..].chars().next()) {
+        let alone = !(word(text[..start].chars().next_back()) || word(text[end..].chars().next()));
+        if inside_a_name(text, start) || (standalone && !alone) {
             out.push_str(from);
         } else {
             out.push_str(to);
@@ -783,6 +799,25 @@ mod tests {
     fn log() -> (CaptureLog, PathBuf) {
         let dir = std::env::temp_dir().join(format!("capture-secrets-{}-{}", std::process::id(), now_secs()));
         (CaptureLog::open_in(&dir, "s").unwrap(), dir.join("s.jsonl"))
+    }
+
+    /// The run that exposed it: after a sign-up's password was filled as `vault:shop.example:new-user`, the learner
+    /// named the account typed into the username field as a secret, and every line then said the password as
+    /// `vault:shop.example:secret:4`: the reference no longer named its login, and the node never kept it. A value
+    /// named later is replaced everywhere but inside a vault reference, as written and form-encoded.
+    #[test]
+    fn naming_a_value_never_rewrites_a_vault_reference() {
+        let (mut log, path) = log();
+        log.keep_secret("pw-123456", Some("vault:shop.example:new-user"));
+        log.write(serde_json::json!({ "type": "action", "action": "fill", "value": "vault:shop.example:new-user" }));
+        let forgot = log.forget("new-user");
+        log.write(serde_json::json!({ "type": "exchange", "entry": { "request": { "postData": { "text": "username=new-user&new_password=pw-123456&confirm=vault%3Ashop.example%3Anew-user" } } } }));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&format!("username={forgot}")), "{text}");
+        assert!(text.contains("new_password=vault:shop.example:new-user"), "{text}");
+        assert!(text.contains("confirm=vault%3Ashop.example%3Anew-user"), "{text}");
+        assert!(text.contains("\"value\":\"vault:shop.example:new-user\""), "{text}");
+        assert!(!text.contains("pw-123456"), "{text}");
     }
 
     /// The file holds the name wherever the password went: in the action, in a
