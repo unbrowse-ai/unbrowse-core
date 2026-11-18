@@ -45,6 +45,7 @@ mod primitives;
 mod prune;
 mod rank;
 mod recipe;
+mod remote;
 mod report;
 mod reserve;
 mod routelink;
@@ -1833,7 +1834,8 @@ enum Handout {
 /// user's to read already: nothing is asked then, as for every command that uses it (`shell_owner_yes`).
 fn hand_out_token(keys: &dyn unbrowse_core::KeyStore, key_in_file: bool, index: Option<u32>) -> Result<String, Handout> {
     let now = store::now();
-    let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now).collect();
+    // A remote key is handed out by `remote`, never here: it opens the node only through its gateway.
+    let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now && a.gateway.is_none()).collect();
     let Some(agent) = (match index {
         Some(i) => live.iter().find(|a| a.index == i),
         None => live.iter().find(|a| a.auto).or_else(|| live.first()),
@@ -3949,8 +3951,8 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 27] = [
-    "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "coin", "max-fetch", "chain", "bounty",
+const NODE_COMMAND_WORDS: [&str; 28] = [
+    "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty",
     "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
@@ -4021,6 +4023,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("network") {
         std::process::exit(network_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("remote") {
+        std::process::exit(remote::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("coin") {
         std::process::exit(coin_cli(&args[2..]));
@@ -4262,6 +4267,9 @@ fn main() {
             start_chain(&n).await;
             let peers = n.clone();
             tokio::spawn(sync::keep_running("peers", move || join_peers(peers.clone(), port)));
+            // This node's own remote MCP address, while the owner has it on (`unbrowse-node remote on`).
+            let remote = n.clone();
+            tokio::spawn(sync::keep_running("remote", move || remote::keep_attached(remote.clone())));
             let watched = n.clone();
             tokio::spawn(sync::keep_running("what the node took", move || {
                 let n = watched.clone();

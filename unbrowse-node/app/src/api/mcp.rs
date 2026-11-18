@@ -97,7 +97,8 @@ fn progress_stream(node: Arc<Node>, headers: HeaderMap, msg: Value, token: Value
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let key = ask_key(&headers, &id);
     let (tx, rx) = tokio::sync::mpsc::channel::<Event>(8);
-    let call = tokio::spawn(async move { mcp_answer(node, &headers, msg).await.1 .0 });
+    // The answer is worked out on a task of its own, which keeps how the message arrived (`remote::arrived_via`).
+    let call = tokio::spawn(crate::remote::keep_arrival(async move { mcp_answer(node, &headers, msg).await.1 .0 }));
     let aborts = call.abort_handle();
     let teller = tokio::spawn(async move {
         let mut call = call;
