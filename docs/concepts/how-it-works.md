@@ -40,7 +40,9 @@ removes the class instead of patching each case ([AGENTS.md](../../AGENTS.md)).
 
 - **`unbrowse do "<goal>" --url <page>`**: say what you want and a page that does it. The node calls a route it holds
   that does it, or one another node listed for the site, or walks the page once, keeps the call that answers your
-  goal, and calls that. You get JSON back. This is the common path.
+  goal, and calls that. You get JSON back. This is the common path. A route another node listed costs its fee once, in
+  USDC; in the design that passed fetch also buys the route's coin for you and stakes it
+  ([Payments and UNB](payments-and-unb.md#route-coins)). Running a route is free.
 - **`unbrowse browse <command…>`**: when a task needs clicks and typing (a form, a sign-in), drive the node's browser
   directly. It learns from every step, so what needed a browser today is a route tomorrow.
 
@@ -57,6 +59,7 @@ relearning is the network's own redundancy (spec R7.17).
 
 **Built.**
 
+- **Route coins are built.** The contracts are in [`unbrowse-settlement/src/coins/`](../../unbrowse-settlement/src/coins/README.md) (the coin, its curve, staking, the fetch path and bounties), Settlement pays the 65 / 30 / 5 split and calls them on every claimed line, and the node trades, stakes, claims and ranks through them (`unbrowse-node/app/src/chain/coins.rs`, `rank/coin.rs`). The earlier economy (entry bond, route pool, fraud court, HTTP domain witnesses) is removed. Nothing is deployed yet: Arc mainnet has no deployment, and the earlier Arc testnet contracts are no longer supported.
 - The five steps: `mint()` and `walk_har()` in `unbrowse-browser/core/src/session.rs`, then `build()`
   (`graph.rs`) and `RouteClient` (`client.rs`) in `unbrowse-node/crates/learn`, driven by
   `unbrowse-node/app/src/learn.rs`.
@@ -65,11 +68,8 @@ relearning is the network's own redundancy (spec R7.17).
 - Replaying with the node's jar and walking the page again when the site has drifted: `app/src/run.rs` (`call`).
 - Driving the node's browser by hand, with capture on, so the flow becomes a route: `app/src/browse.rs`, which runs the
   engine's own command-line tool, one browser session per site.
-- The order `do` tries things in: the node's own routes, then other contributors' listings for the page's site, then
-  the walk (`app/src/api/goal.rs` `network_goal`, R3.1). The agent API is on `127.0.0.1:7788`
-  ([CLI.md §5](../CLI.md#5-the-agent-api-and-mcp-tools)).
 
-**Differs from the papers.**
+**Differs from the design.**
 
 - The spec has a value only page code computes stored as a sandboxed derivation of the site's script, recomputed at call
   time (R2.9). The code marks such a value `browser` and makes it in the caller's browser at call time

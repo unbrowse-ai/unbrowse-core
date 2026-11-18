@@ -118,9 +118,9 @@ Engines allowed: Chrome (default) and Lightpanda, which always launches with tel
 
 ## Runtime dir and reattach
 
-A launch without `--profile` uses a fixed runtime dir, `~/.agent-browser/chrome-runtime-{headless,headed}`, not a random temp dir. If a daemon dies without cleaning up, the Chrome it launched keeps its pages, cookies and capture, and the next daemon reattaches through the `DevToolsActivePort` file there instead of starting over on a blank page.
+A launch without `--profile` uses a fixed runtime dir, `~/.agent-browser/chrome-runtime-{headless,headed}`, not a random temp dir. Another daemon finds the browser a live one launched through the `DevToolsActivePort` file there (owner-only: it carries the debugger's secret).
 
-- The runtime Chrome outlives any one daemon. `agent-browser close --all` shuts it down.
+- The browser's debugger is on a pipe only its launcher holds, served to other clients only at a secret address (FORK.md), so the runtime Chrome lives as long as the daemon that launched it. That daemon, leaving while another daemon uses the browser, stays to serve it and closes it once the last of them has gone; a crashed launcher takes it with it. `agent-browser close --all` shuts it down.
 - Launch flags apply when the runtime Chrome first starts; a later daemon inherits them.
 - Profile launches (`--profile`) copy the profile to a temp dir, as upstream does.
 

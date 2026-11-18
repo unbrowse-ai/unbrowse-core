@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import urllib.parse
@@ -10,21 +11,11 @@ from typing import Any, Callable, Dict, Iterator, Optional, Tuple, Union
 
 from . import _generated as wire
 from ._generated import OwnerCommands
+from ._signed import event_mac
 from .client import DEFAULT_NODE, _send, error_for
 
 # A call the owner runs may heal by walking the site again: it can take minutes.
 DEFAULT_TIMEOUT = float(wire.CALL_WAIT_SECS)
-
-# ``bounty.minimum``: a bounty stake is a whole number of this many UNB (spec §80, ``Bounties.UNIT``).
-BOUNTY_UNIT = wire.BOUNTY_UNIT
-
-
-def check_bounty_amount(amount: float) -> None:
-    """Raise ``BadRequestError`` unless ``amount`` is a whole, positive number of ``BOUNTY_UNIT`` UNB (1,000, 2,000, …):
-    the stake the bounties take. ``bounty_post`` checks it before anything is sent."""
-    ok = isinstance(amount, (int, float)) and not isinstance(amount, bool) and amount == amount and amount not in (float("inf"), float("-inf"))
-    if not ok or amount <= 0 or float(amount) != int(amount) or int(amount) % BOUNTY_UNIT != 0:
-        raise error_for(f"a bounty stake is a whole number of 1,000 UNB (1,000, 2,000, 3,000, …); {amount} isn't one", 0, "bad_request")
 
 
 class UnbrowseOwner(OwnerCommands):
@@ -85,24 +76,6 @@ class UnbrowseOwner(OwnerCommands):
         settings["max_fetch_usdc"] = usdc
         return self.save_settings(settings)  # type: ignore[arg-type]
 
-    def set_auto_stake(self, unb: Optional[float]) -> wire.Settings:
-        """Earn from routes I use (spec §74, §76.1 item 3): ``unb`` is the budget, the most UNB of the bond the node stakes
-        on the routes its agents pay for, or pick to verify; 0 turns it off. It starts at 0 and has no default: on with no
-        budget is refused, naming the budget, because the node never picks one. The stake is backing: a fraud proof on an
-        entry the agents checked through can take it and mark the wallet (``backing()`` lists what it backs, and says so)."""
-        self.earn_from_use(unb != 0, None if unb == 0 else unb)
-        return self.settings()
-
-    def bounty_post(self, intent: str, amount: float) -> wire.BountyDone:
-        """Stake ``amount`` UNB from the wallet on ``intent``, a route that doesn't exist yet ("index facebook"): a whole
-        number of 1,000 UNB, no fee, no deadline. Only you release it, by a named call: ``bounty_verify(id, report)``
-        makes your next passed paid call to that report's route name the stake and the report, and the stake is released
-        when that call is claimed (spec §84); a declined report never releases. Answer each report within 30 epochs (a
-        named call, or ``bounty_decline``, which declines the report named, or every live report in one batch), or anyone
-        may burn it. An amount that isn't whole thousands is refused here, before anything reaches the node."""
-        check_bounty_amount(amount)
-        return super().bounty_post(intent, amount)
-
     def frame(self, walk: str = "") -> bytes:
         """The latest picture of a walk as JPEG bytes; the newest walk's when ``walk`` is left out."""
         res = _send(self.base_url, self._token, "GET", f"/owner/frame?walk={urllib.parse.quote(walk, safe='')}", None, self.timeout, raw=True)
@@ -117,21 +90,31 @@ class UnbrowseOwner(OwnerCommands):
         has a fresh token, so that takes a client that reads its token (``token=owner_token``): with one held as text
         the call raises ``AuthenticationError``. Close the generator to hang up."""
         # No timeout: the line stays open for as long as the node sends.
-        res = _send(self.base_url, self._token, "GET", "/owner/events", None, None, raw=True)
+        token = self._token
+        res = _send(self.base_url, token, "GET", "/owner/events", None, None, raw=True)
+        # A stream answering a signed request has each event's id say its place and carry the node's signature over it:
+        # an event out of place or not the node's ends the stream, with ``UnbrowseError``.
+        nonce = getattr(res, "unbrowse_nonce", "")
+        seq = 0
         with res:
             yield "open", None
-            name, data = "message", []
+            name, data, ident = "message", [], ""
             for raw in res:
                 line = raw.decode("utf-8", "replace").rstrip("\r\n")
                 if not line:
                     if data:
                         text = "\n".join(data)
+                        if nonce and token:
+                            place, _, sig = ident.partition(".")
+                            if place != str(seq) or not hmac.compare_digest(event_mac(token, nonce, seq, name, text), sig.strip().lower()):
+                                raise error_for(f"an event on the node's stream isn't the node's, or is out of place (expected event {seq}): the stream was dropped", 0, "unreachable")
+                            seq += 1
                         try:
                             payload: Any = json.loads(text)
                         except ValueError:
                             payload = text
                         yield name, payload
-                    name, data = "message", []
+                    name, data, ident = "message", [], ""
                     continue
                 if line.startswith(":"):
                     continue
@@ -141,3 +124,5 @@ class UnbrowseOwner(OwnerCommands):
                     name = value
                 elif field == "data":
                     data.append(value)
+                elif field == "id":
+                    ident = value

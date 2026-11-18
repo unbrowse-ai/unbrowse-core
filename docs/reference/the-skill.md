@@ -14,9 +14,17 @@ file itself is the source.
 | An agent plugin ([integrations/](../../integrations/README.md)) | Claude Code's plugin links `skills/unbrowse`; Codex's, OpenClaw's and Hermes's carry copies, written by `python3 integrations/sync-skills.py` (CI fails on a stale copy) |
 
 ```sh
-unbrowse skill          # into ~/.claude/skills/unbrowse, replacing what was there
+unbrowse skill          # into ~/.claude/skills/unbrowse
 unbrowse skill <dir>    # anywhere an agent reads skills
 ```
+
+What is already there is replaced only when it is a copy we wrote, unchanged: one an install of this package wrote
+(it leaves `.unbrowse-installed.json` beside the skill), or an older Unbrowse's (12.x and the hosted service's
+`unbrowse.ai/skill/SKILL.md`), known by the SHA-256 of each published file (`unbrowse-sdk/typescript/src/old-skills.ts`).
+Anything else, such as a copy the owner edited, their own skill of that name or a link to their own copy, is moved
+aside to `unbrowse-kept/<name>.before-unbrowse-<time>` beside the skills folder (`~/.claude/unbrowse-kept/` for
+`~/.claude/skills/unbrowse`) and kept as it was; nothing is deleted. It is kept outside the skills folder because the
+agent would load a copy left in it as a second skill. The install and `unbrowse skill` follow the same rule.
 
 The release copies `skills/unbrowse` into both packages (`.github/scripts/pack-sdks.sh`). The repository holds a
 second skill, [`skills/unbrowse-map`](../../skills/unbrowse-map/SKILL.md), for learning a site's route by browsing it
@@ -29,6 +37,9 @@ and replaying it without a browser; no package carries it, so copy it by hand ([
   what the node did.
 - **Drive the browser only when the page needs hands.** `unbrowse_browse`, never another browser: the node learns from
   every step.
+- **Meet a check with your own eyes before the owner.** `unbrowse_challenge` shows the page as a picture (`image`)
+  with `asks`; `click`, `drag`, `type`, `press` or `wait`, and read `asks` after each step. Ask the owner only for what
+  a picture cannot settle (a password, a one-time code).
 - **Use the route once learned.** When a reply names a route, call it with new inputs and stop driving that flow.
 - **Sign in by reference.** Fill a password field with `vault:<site>:<account>`, a code with
   `vault:code:<site>:<account>`, a card field with `vault:card:<label>:<field>`; the node types the value and the

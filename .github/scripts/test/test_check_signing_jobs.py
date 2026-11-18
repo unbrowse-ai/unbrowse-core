@@ -50,6 +50,39 @@ class SigningJobs(unittest.TestCase):
         self.assertIn("all.yml hands a job every secret", found)
         self.assertIn("called.yml hands a job every secret", found)
 
+    def test_a_key_in_another_case_or_a_mac_signing_secret_is_held_to_the_same_rules(self):
+        # GitHub reads secret names case-insensitively, and the Developer ID certificate signs what Macs run.
+        folder = pathlib.Path(tempfile.mkdtemp(prefix="signing-jobs-"))
+        shutil.copy(WORKFLOWS / "release.yml", folder / "release.yml")
+        cases = {
+            "lower.yml": "on: push\njobs:\n  leak:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ${{ secrets.unbrowse_release_key }}\n",
+            "mixed.yml": "on: push\njobs:\n  leak:\n    runs-on: ubuntu-24.04\n    environment: release\n    steps:\n      - run: npm ci\n        env:\n          K: ${{ secrets.Unbrowse_Targets_Key }}\n",
+            "mac.yml": "on: push\njobs:\n  leak:\n    runs-on: macos-15\n    steps:\n      - run: echo ${{ secrets.macos_certificate }}\n",
+        }
+        for name, text in cases.items():
+            (folder / name).write_text(text)
+        # The Mac secrets back in the job that compiles, as before the build and the signing were split.
+        release = (folder / "release.yml").read_text()
+        built = release.replace(
+            "      - name: Build the browser\n",
+            "      - name: Build the browser\n        env:\n          P12: ${{ secrets.MACOS_CERTIFICATE }}\n",
+            1,
+        )
+        # A secret under a new name in a release job, read outside the release environment.
+        renamed = built.replace("    environment: release\n    steps:\n", "    steps:\n", 1).replace(
+            "secrets.APPLE_APP_PASSWORD", "secrets.notary_login", 1
+        )
+        self.assertNotEqual(renamed, release)
+        (folder / "release.yml").write_text(renamed)
+        found = "\n".join(check_signing_jobs.problems(folder))
+        self.assertIn("lower.yml: job leak names a signing key", found)
+        self.assertIn("mixed.yml: job leak installs something beside a signing key", found)
+        self.assertIn("mac.yml: job leak names a signing key", found)
+        self.assertIn("mac.yml: job leak reads a signing key outside the release environment", found)
+        self.assertIn("release.yml: job programs builds beside a signing key: cargo build", found)
+        self.assertIn("release.yml: job programs reads a signing key outside the release environment", found)
+        self.assertIn("release.yml: job mac-sign reads a signing key outside the release environment", found)
+
 
 if __name__ == "__main__":
     unittest.main()

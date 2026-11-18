@@ -66,8 +66,11 @@ fn handed_path() -> std::path::PathBuf {
 /// One writer at a time for the tower's store.
 static HELD: Mutex<()> = Mutex::new(());
 
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    HELD.locked()
+/// The store's lock, this process's and every process's on the chain's folder, held together for one change.
+fn lock() -> Result<(std::sync::MutexGuard<'static, ()>, store::FileHeld), String> {
+    let one = HELD.locked();
+    let file = store::hold_money_file(&held_path(), store::MONEY_LOCK_WAIT)?;
+    Ok((one, file))
 }
 
 /// The lines this node holds for other nodes' payers.
@@ -78,10 +81,11 @@ pub fn held() -> Result<Vec<PaidLine>, String> {
 /// Keeps checked lines of one stream, in epoch `now`. A line already held is replaced by the same line under a newer
 /// voucher (a larger total), which a claim can always use; lines whose window has closed are let go. New lines past
 /// the store's bounds refuse the whole hand-over, and nothing is written.
-fn keep(lines: Vec<PaidLine>, now: u64) -> Result<(), String> {
-    let _one = lock();
+fn keep(lines: Vec<PaidLine>, seen: Option<u64>) -> Result<(), String> {
+    let _one = lock()?;
     let mut all = held()?;
-    all.retain(|o| chain::claimable(o.epoch, now));
+    // Lines go by a witnessed epoch (`seen`) only, never the one RPC's (R7 sweep): the store's bounds hold it meanwhile.
+    all.retain(|o| !crate::network::past_by_witness(o.epoch, seen));
     let mut fresh: Vec<PaidLine> = Vec::new();
     for l in lines {
         match all.iter_mut().find(|o| chain::owed_key(o) == chain::owed_key(&l)) {
@@ -103,7 +107,7 @@ fn keep(lines: Vec<PaidLine>, now: u64) -> Result<(), String> {
 
 /// Lets go of lines claimed or that can't be any more, leaving every other line, kept since or not.
 fn forget(gone: &[(alloy::primitives::Address, alloy::primitives::Address, u64, U256)]) -> Result<(), String> {
-    let _one = lock();
+    let _one = lock()?;
     let mut all = held()?;
     all.retain(|o| !gone.contains(&chain::owed_key(o)));
     store::write_json(&held_path(), &unbrowse_files::WATCHING, &all)
@@ -115,7 +119,8 @@ pub async fn hold(chain: &chain::Chain, lines: Vec<PaidLine>) -> Result<(), Stri
         return Err(format!("a hand-over is at most {PART} lines"));
     }
     chain::check_stream(chain, &lines).await?;
-    keep(lines, chain::current_epoch(chain).await?)
+    chain::witness_epoch(chain).await?;
+    keep(lines, chain::seen_epoch())
 }
 
 /// The node's side of `/unbrowse/tower/1`: what a peer hands it is one stream's lines, as JSON.
@@ -147,6 +152,59 @@ fn mine(lines: Vec<PaidLine>, is_mine: impl Fn(alloy::primitives::FixedBytes<32>
     lines.into_iter().partition(|p| is_mine(p.line().entryId))
 }
 
+/// The most of its own gas a tower spends in one epoch claiming any one payer's lines by itself, in USDC (the chain's
+/// gas). A tower is paid nothing for a claim, so a payer and a contributor who share an interest can't make it spend
+/// more than this on them an epoch, however many small lines they hand it; the owner's daily gas budget bounds them all.
+pub const TOWER_GAS_PER_PAYER_USDC: f64 = 0.05;
+
+/// Gas the tower has spent of its own claiming each payer's lines in `epoch`, in whole USDC: kept on disk
+/// (`<chain>/tower-gas.json`), so a restart in the epoch starts from what was spent, not from nothing.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct TowerGas {
+    pub epoch: u64,
+    pub spent: Vec<(alloy::primitives::Address, f64)>,
+}
+
+fn tower_gas_path() -> std::path::PathBuf {
+    chain::dir().join("tower-gas.json")
+}
+
+/// Takes the whole of what is left of `payer`'s allowance for epoch `now` before a claim for it is sent, under the
+/// file's lock across processes: what is left, in whole USDC (none when it is spent). The claim's writes are held to
+/// it by their signed most (`rpc::within_budget`), and `settle_tower` then counts what they took; a node that stops
+/// between the two finds the whole allowance spent, never a fresh one.
+fn reserve_tower(now: u64, payer: alloy::primitives::Address) -> Result<f64, String> {
+    let _file = store::hold_money_file(&tower_gas_path(), store::MONEY_LOCK_WAIT)?;
+    let mut book: TowerGas = store::read_json_strict(&tower_gas_path(), &unbrowse_files::TOWER_GAS)?;
+    if book.epoch != now {
+        book = TowerGas { epoch: now, spent: Vec::new() };
+    }
+    let spent = book.spent.iter().find(|(p, _)| *p == payer).map(|(_, c)| *c).unwrap_or(0.0);
+    let left = (TOWER_GAS_PER_PAYER_USDC - spent).max(0.0);
+    match book.spent.iter_mut().find(|(p, _)| *p == payer) {
+        Some((_, c)) => *c = TOWER_GAS_PER_PAYER_USDC,
+        None => book.spent.push((payer, TOWER_GAS_PER_PAYER_USDC)),
+    }
+    store::write_json(&tower_gas_path(), &unbrowse_files::TOWER_GAS, &book)?;
+    Ok(left)
+}
+
+/// Counts what a claim for `payer` took (`used`, in whole USDC, its writes' signed most) of the `left` it reserved, and
+/// gives the rest back.
+fn settle_tower(now: u64, payer: alloy::primitives::Address, left: f64, used: f64) -> Result<(), String> {
+    let _file = store::hold_money_file(&tower_gas_path(), store::MONEY_LOCK_WAIT)?;
+    let mut book: TowerGas = store::read_json_strict(&tower_gas_path(), &unbrowse_files::TOWER_GAS)?;
+    if book.epoch != now {
+        return Ok(());
+    }
+    if let Some((_, c)) = book.spent.iter_mut().find(|(p, _)| *p == payer) {
+        *c = (*c - (left - used).max(0.0)).max(0.0);
+    }
+    store::write_json(&tower_gas_path(), &unbrowse_files::TOWER_GAS, &book)
+}
+
+
+
 /// Whether claiming `lines` costs no more in gas, at `price` wei a unit, than they pay out: by the claim gas model,
 /// one call per `CLAIM_BATCH` lines. A tower pays for a claim that isn't its own, so it never pays more than it saves.
 fn worth(lines: &[PaidLine], price: u128, usdc: impl Fn(U256) -> f64) -> bool {
@@ -158,12 +216,14 @@ fn worth(lines: &[PaidLine], price: u128, usdc: impl Fn(U256) -> f64) -> bool {
     cost <= lines.iter().map(|o| usdc(o.amount)).sum::<f64>()
 }
 
-/// `lines` split at epoch `now` into those whose window is open and the keys of those it closed on: no claim pays one of
-/// the second, so it is let go, and never counted as paying for a claim's gas. A line of an epoch the chain hasn't
-/// reached is another deployment's (`chain::claimable`), and goes with them.
-fn by_window(lines: Vec<PaidLine>, now: u64) -> (Vec<PaidLine>, Vec<(alloy::primitives::Address, alloy::primitives::Address, u64, U256)>) {
-    let (open, closed): (Vec<_>, Vec<_>) = lines.into_iter().partition(|o| chain::claimable(o.epoch, now));
-    (open, closed.iter().map(chain::owed_key).collect())
+/// `lines` split into those whose window is open at `now` (the one RPC's epoch: a claim is only tried there) and the
+/// keys of those a witnessed epoch (`seen`, `chain::seen_epoch`) puts past their window: no claim pays one of the
+/// second, so it is let go, and never counted as paying for a claim's gas. A line only the one RPC says is past its
+/// window is neither tried nor let go (R7 sweep): it stays in the tower's bounded store until a witness reads it.
+fn by_window(lines: Vec<PaidLine>, now: u64, seen: Option<u64>) -> (Vec<PaidLine>, Vec<(alloy::primitives::Address, alloy::primitives::Address, u64, U256)>) {
+    let closed: Vec<_> = lines.iter().filter(|o| crate::network::past_by_witness(o.epoch, seen)).map(chain::owed_key).collect();
+    let open = lines.into_iter().filter(|o| chain::claimable(o.epoch, now) && !crate::network::past_by_witness(o.epoch, seen)).collect();
+    (open, closed)
 }
 
 /// Whether someone has claimed line `o` already, which pays this tower nothing to do again.
@@ -183,7 +243,9 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
     }
     let d = node.chain.deployed()?;
     let (at, length) = (chain::chain_block(&node.chain).await?, d.blocks_per_epoch());
-    let (open, closed) = by_window(all, chain::current_epoch(&node.chain).await?);
+    chain::witness_epoch(&node.chain).await?;
+    let seen = chain::seen_epoch();
+    let (open, closed) = by_window(all, chain::current_epoch(&node.chain).await?, seen);
     if !closed.is_empty() {
         forget(&closed)?;
     }
@@ -194,18 +256,62 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
     if let chain::ClaimWhen::Worth(_) = when {
         // With none left to pay, the pass below sends nothing and lets the claimed lines go.
         let mut unclaimed = Vec::new();
+        let mut claimed = Vec::new();
+        // One head for the pass's witnessed readings (`rpc::Head`).
+        let p = ProviderBuilder::new().connect_http(chain::url());
+        let mut head = crate::rpc::Head::follow(&p).await?;
         for o in &due {
-            if !spent(&d, o).await? {
+            head.renew(&p).await?;
+            if spent(&d, o).await? {
+                // Let go only once more than the one RPC's word reads it spent (R5-CHAIN-1); until then it is kept, not
+                // sent, and read again on the next pass.
+                if chain::spent_at(&head, &p, d.settlement, chain::spent_key(&o.voucher(), chain::line_leaf(&o.line()))).await? == Some(true) {
+                    claimed.push(chain::owed_key(o));
+                }
+            } else {
                 unclaimed.push(o.clone());
             }
+        }
+        // A line someone claimed pays nobody to do again: it is let go here, with no gas.
+        if !claimed.is_empty() {
+            forget(&claimed)?;
         }
         let price = crate::chain::gas_price(&ProviderBuilder::new().connect_http(chain::url())).await?;
         if !unclaimed.is_empty() && !worth(&unclaimed, price, |x| d.usdc_f(x)) {
             return Ok(None);
         }
+        // What it claims by itself for any one payer is held to its gas allowance for that payer this epoch, by the
+        // signed most of every write the claim makes (`rpc::within_budget`): cold storage, a first listing shown and a
+        // batch split into single lines all count as they are signed, not as a model guessed them.
+        let now = chain::current_epoch(&node.chain).await?;
+        let mut payers: Vec<alloy::primitives::Address> = unclaimed.iter().map(|o| o.payer).collect();
+        payers.sort();
+        payers.dedup();
+        let mut last = None;
+        for payer in payers {
+            let left = reserve_tower(now, payer)?;
+            if left <= 0.0 {
+                continue;
+            }
+            let theirs: Vec<PaidLine> = unclaimed.iter().filter(|o| o.payer == payer).cloned().collect();
+            let (paid, used) = crate::rpc::within_budget(chain::gas_units(left), chain::claim_for_others(&node.chain, node.key()?, theirs)).await;
+            settle_tower(now, payer, left, chain::gas_f(used))?;
+            if let Ok(tx) = finish(&d, paid?) {
+                last = tx.or(last);
+            }
+        }
+        return Ok(last);
     }
     let paid = chain::claim_for_others(&node.chain, node.key()?, due).await?;
-    forget(&paid.gone.iter().copied().chain(paid.claimed.iter().map(chain::owed_key)).collect::<Vec<_>>())?;
+    finish(&d, paid)
+}
+
+/// Lets go of what a tower's claim settled, and logs it: its transaction, if it sent one.
+fn finish(d: &chain::Deployment, paid: chain::Paid) -> Result<Option<String>, String> {
+    // What a claim's receipt alone says it paid is kept until more than that one RPC reads it spent (`Paid::settled`). A
+    // line only the one RPC says is past its window goes, as every line past it does from a tower's bounded store: the
+    // lines are another node's, and their payer's node still holds them.
+    forget(&paid.gone.iter().chain(&paid.settled).copied().chain(paid.set_aside.iter().map(chain::owed_key)).collect::<Vec<_>>())?;
     if let (None, Some(e)) = (&paid.tx, paid.failed) {
         return Err(e);
     }
@@ -320,9 +426,17 @@ mod tests {
     /// A line whose window closed pays nothing, so it is let go and never counted towards a claim's worth.
     #[test]
     fn a_line_past_its_window_is_let_go_and_counts_for_nothing() {
-        let (open, closed) = by_window(vec![line(1, 5, 0, 10), line(1, 6, 0, 10), line(1, 7, 0, 10)], 7);
+        let lines = || vec![line(1, 5, 0, 10), line(1, 6, 0, 10), line(1, 7, 0, 10)];
+        let (open, closed) = by_window(lines(), 7, Some(7));
         assert_eq!(open.iter().map(|o| o.epoch).collect::<Vec<_>>(), [6, 7], "the last epoch's and this one's");
         assert_eq!(closed.iter().map(|k| k.2).collect::<Vec<_>>(), [5]);
+        // Only the one RPC says epoch 7, or says the chain is far ahead: nothing is let go, and only what it calls open
+        // is tried.
+        let (open, closed) = by_window(lines(), 7, None);
+        assert_eq!(open.iter().map(|o| o.epoch).collect::<Vec<_>>(), [6, 7]);
+        assert!(closed.is_empty(), "no line let go on the one RPC's word");
+        let (open, closed) = by_window(lines(), 1_000_000, Some(6));
+        assert!(open.is_empty() && closed.is_empty(), "a far-future epoch from the one RPC drops nothing a witness keeps open");
     }
 
     /// One tower taking a stream doesn't settle it: the other, away this pass, is asked again on the next.
@@ -383,18 +497,21 @@ mod tests {
     fn a_towers_store_is_bounded_and_keeps_the_newest_voucher() {
         let _home = store::scratch_home("watchtower-store");
         let now = 100;
-        keep(vec![line(1, now, 0, 5), line(1, now, 1, 5)], now).unwrap();
-        keep(vec![line(1, now, 0, 9)], now).unwrap();
-        keep(vec![line(1, now, 1, 2)], now).unwrap();
+        keep(vec![line(1, now, 0, 5), line(1, now, 1, 5)], Some(now)).unwrap();
+        keep(vec![line(1, now, 0, 9)], Some(now)).unwrap();
+        keep(vec![line(1, now, 1, 2)], Some(now)).unwrap();
         let all = held().unwrap();
         assert_eq!(all.iter().map(|o| o.cumulative.to::<u64>()).collect::<Vec<_>>(), [9, 5], "newest voucher kept, an older one ignored");
 
         let many: Vec<_> = (2..MAX_LINES_PER_PAYER as u64 + 1).map(|i| line(1, now, i, 5)).collect();
-        assert!(keep(many, now).unwrap_err().contains("as many lines as it keeps"), "one payer can't fill the store");
+        assert!(keep(many, Some(now)).unwrap_err().contains("as many lines as it keeps"), "one payer can't fill the store");
         assert_eq!(held().unwrap().len(), 2, "a refused hand-over writes nothing");
-        keep(vec![line(2, now, 0, 5)], now).unwrap();
-        // Lines whose window has closed are let go as the store changes.
-        keep(vec![line(3, now + 2, 0, 5)], now + 2).unwrap();
+        keep(vec![line(2, now, 0, 5)], Some(now)).unwrap();
+        // An epoch only the one RPC says (no witness) lets nothing go.
+        keep(vec![line(4, now, 0, 5)], None).unwrap();
+        assert_eq!(held().unwrap().len(), 4, "nothing let go on the one RPC's word");
+        // Lines whose window a witnessed epoch closed are let go as the store changes.
+        keep(vec![line(3, now + 2, 0, 5)], Some(now + 2)).unwrap();
         assert_eq!(held().unwrap().iter().map(|o| o.payer).collect::<Vec<_>>(), [Address::repeat_byte(3)]);
     }
 
@@ -403,9 +520,12 @@ mod tests {
     fn a_tower_never_pays_more_gas_than_the_lines_pay_out() {
         let lines = vec![line(1, 1, 0, 5)];
         let usdc = |x: U256| x.to::<u64>() as f64 * 0.01;
-        // One line paying 0.01 USDC: about 234,000 gas fits at 40 gwei (0.009) and not at 80 (0.019).
-        assert!(worth(&lines, 40_000_000_000, usdc));
-        assert!(!worth(&lines, 80_000_000_000, usdc));
+        // One line paying 0.01 USDC: a claim of it takes `CLAIM_GAS.of(1, 1)` by the model, which fits at a price a
+        // tenth under the one where its gas is the 0.01 and not at a price a tenth over.
+        let gas = chain::CLAIM_GAS.of(1, 1) as f64;
+        let even = 0.01e18 / gas;
+        assert!(worth(&lines, (even * 0.9) as u128, usdc));
+        assert!(!worth(&lines, (even * 1.1) as u128, usdc));
     }
 
     // ---- on a local chain ----
@@ -541,7 +661,8 @@ mod tests {
             }
             panic!("b never met c");
         });
-        let vesting = |p: &Peer| p.on(|n| async move { chain::wallet(&n.chain, n.keys.as_ref()).await.unwrap().vesting });
+        // What a is owed: its entry has no coin, so each line's route share is owed to it as its contributor.
+        let to_claim = |p: &Peer| p.on(|n| async move { chain::wallet(&n.chain, n.keys.as_ref()).await.unwrap().to_claim });
         // b's deposit in Settlement, in USDC units, read through c: b may have gone by then.
         let deposit = || {
             c.on(move |n| async move {
@@ -550,7 +671,7 @@ mod tests {
                 (chain::LeanSettlement::new(d.settlement, &p).account(b_addr).call().await.unwrap().balance, d)
             })
         };
-        let a_before = vesting(&a);
+        let a_before = to_claim(&a);
 
         // Three uses, handed over as they are written; b claims them itself.
         let write = |n: usize| {
@@ -590,9 +711,9 @@ mod tests {
         });
         assert!(reverted.is_err(), "the contract refuses it: the proof doesn't take the changed line to the signed root");
         b.leave();
-        let ((b_deposit, d), a_mid) = (deposit(), vesting(&a));
-        // a lists, so half of each claim of its is withheld and staked on the route (R6.9): 0.075 of each 0.15 vests.
-        assert!((a_mid - a_before - 3.0 * 0.075).abs() < 1e-9, "b's own claim paid a for three: {a_before} then {a_mid}");
+        let ((b_deposit, d), a_mid) = (deposit(), to_claim(&a));
+        // 65% of each 0.25 is the route's, owed to a as the contributor of an entry with no coin (`coin.split`).
+        assert!((a_mid - a_before - 3.0 * 0.1625).abs() < 1e-9, "b's own claim paid a for three: {a_before} then {a_mid}");
 
         // The payer's turn and the server's pass: the tower waits.
         let length = chain::DEVNET_EPOCH_BLOCKS;
@@ -608,10 +729,9 @@ mod tests {
         assert!(c.watching().is_empty(), "the claimed lines and the spent ones are let go");
         assert!(c.on(|n| async move { claim_watched(&n, ClaimWhen::Now).await.unwrap() }).is_none(), "nothing is claimed twice");
 
-        // a's two shares of the two lines: vesting, less any part withheld into its bond, which has a higher target
-        // two epochs on.
-        let a_after = vesting(&a);
-        assert!(a_after > a_mid && a_after - a_mid <= 2.0 * 0.075 + 1e-9, "a is paid for the two lines the tower claimed: {a_mid} then {a_after}");
+        // a's route shares of the two lines.
+        let a_after = to_claim(&a);
+        assert!((a_after - a_mid - 2.0 * 0.1625).abs() < 1e-9, "a is paid for the two lines the tower claimed: {a_mid} then {a_after}");
         let claimed = c.on(move |n| async move {
             let d = n.chain.deployed().unwrap();
             let p = ProviderBuilder::new().connect_http(chain::url());
@@ -625,4 +745,21 @@ mod tests {
         drop(a);
         let _ = std::fs::remove_dir_all(&scratch);
     }
+
+    /// What a tower spent of its own gas on a payer this epoch is kept on disk, and taken whole before a claim goes, so
+    /// a node that restarts in the epoch, even between a claim and its count, starts from it: a payer whose allowance
+    /// is spent stays spent until the epoch is over.
+    #[test]
+    fn watchtower_payer_epoch_budget_survives_restart() {
+        let _home = store::scratch_home("tower-gas");
+        let payer = alloy::primitives::Address::repeat_byte(1);
+        let left = reserve_tower(7, payer).unwrap();
+        assert_eq!(left, TOWER_GAS_PER_PAYER_USDC, "the whole allowance, before the claim");
+        // A restart between the claim and its count: nothing in memory, only the file, which holds it all as taken.
+        assert_eq!(reserve_tower(7, payer).unwrap(), 0.0, "spent until the epoch is over");
+        settle_tower(7, payer, left, 0.03).unwrap();
+        assert!((reserve_tower(7, payer).unwrap() - 0.02).abs() < 1e-12, "once counted, what the claim's writes didn't take is back");
+        assert_eq!(reserve_tower(8, payer).unwrap(), TOWER_GAS_PER_PAYER_USDC, "a new epoch, a new allowance");
+    }
+
 }

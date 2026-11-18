@@ -36,7 +36,7 @@ if [ ! -f "$UNBROWSE_HOME/root.key" ]; then
   "map_while_browsing": true, "hold_routes": false, "signed_in_calls": true, "paused": false, "api_port": 7788,
   "storage_gb": 1.0, "excluded": [], "share_routes": "$share", "share_notice_seen": true, "share_previewed": true, "private_network": true,
   "peer_network": true, "light": false, "auto_update": false, "passkeys": false,
-  "passkeys_never": [], "chain": "arc-testnet", "max_fetch_usdc": 0.5
+  "passkeys_never": [], "chain": "arc-testnet", "max_fetch_usdc": 0.5, "accept_bearer": true
 }
 EOF
   # The node holds off the network until its terms are acknowledged; a node with no window does it from a shell.
