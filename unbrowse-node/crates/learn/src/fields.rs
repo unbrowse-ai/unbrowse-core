@@ -66,8 +66,57 @@ const NAMES: [&str; 9] = ["name", "title", "symbol", "ticker", "slug", "label", 
 /// Every field of `answer`, by path, in the order the answer gives them.
 pub fn paths(answer: &Value) -> Vec<Field> {
     let mut out: Vec<Field> = Vec::new();
-    walk(answer, "", 0, 0, &mut out, MOST_PATHS);
+    let mut read = Read::default();
+    read.measure(answer, 0);
+    walk(answer, "", 0, 0, &mut out, MOST_PATHS, &read);
     out
+}
+
+/// What one pass over an answer learns of each of its objects and lists, read back by `walk`: how many fields each needs
+/// and whether an object is records keyed by value (`keyed_records`), each found once, not again at every level above
+/// it. Keyed by the value's place in memory: the answer is not changed while it is read.
+#[derive(Default)]
+struct Read {
+    needs: std::collections::HashMap<usize, usize>,
+    keyed: std::collections::HashMap<usize, bool>,
+}
+
+impl Read {
+    fn at(v: &Value) -> usize {
+        v as *const Value as usize
+    }
+
+    /// How many fields reading `v` would give, as `walk` reads it, up to [`MOST_PATHS`]: a list's records are alike,
+    /// so a list needs what its biggest record needs. Noted for `v` and every object and list inside it.
+    fn measure(&mut self, v: &Value, depth: usize) -> usize {
+        if depth > 12 {
+            return 1;
+        }
+        let n = match v {
+            Value::Object(map) if map.is_empty() => 1,
+            Value::Object(map) => {
+                let keyed = keyed_records(map);
+                self.keyed.insert(Self::at(v), keyed);
+                if keyed {
+                    map.values().take(RECORDS_READ).map(|r| self.measure(r, depth + 1)).max().unwrap_or(1)
+                } else {
+                    map.values().fold(0usize, |n, x| (n + self.measure(x, depth + 1)).min(MOST_PATHS))
+                }
+            }
+            Value::Array(items) if items.iter().any(|i| i.is_object() || i.is_array()) => items.iter().take(RECORDS_READ).map(|i| self.measure(i, depth + 1)).max().unwrap_or(1),
+            _ => return 1,
+        };
+        self.needs.insert(Self::at(v), n);
+        n
+    }
+
+    fn need(&self, v: &Value) -> usize {
+        self.needs.get(&Self::at(v)).copied().unwrap_or(1)
+    }
+
+    fn keyed(&self, v: &Value) -> bool {
+        self.keyed.get(&Self::at(v)).copied().unwrap_or(false)
+    }
 }
 
 fn join(prefix: &str, key: &str) -> String {
@@ -152,7 +201,7 @@ fn held_paths(record: &Map<String, Value>) -> std::collections::BTreeSet<String>
 /// (`shares`), so a page's big settings early in its state can't use up the read before its results are reached (a
 /// shop's ad and filter tables took all 5000 fields, and its listings were never read). A list's records each take all
 /// of what is left: they are alike, and after the first add little.
-fn walk(v: &Value, prefix: &str, depth: usize, held: usize, out: &mut Vec<Field>, limit: usize) {
+fn walk(v: &Value, prefix: &str, depth: usize, held: usize, out: &mut Vec<Field>, limit: usize, read: &Read) {
     if out.len() >= limit {
         return;
     }
@@ -161,20 +210,20 @@ fn walk(v: &Value, prefix: &str, depth: usize, held: usize, out: &mut Vec<Field>
         return;
     }
     match v {
-        Value::Object(map) if keyed_records(map) => {
+        Value::Object(map) if read.keyed(v) => {
             let each = format!("{prefix}{{}}");
             for r in map.values().take(RECORDS_READ) {
-                walk(r, &each, depth + 1, map.len(), out, limit);
+                walk(r, &each, depth + 1, map.len(), out, limit, read);
             }
         }
         Value::Object(map) if map.is_empty() => note(out, prefix, v, held),
         Value::Object(map) => {
-            let parts = shares(&map.values().map(|x| needs(x, depth + 1)).collect::<Vec<_>>(), limit.saturating_sub(out.len()));
+            let parts = shares(&map.values().map(|x| read.need(x)).collect::<Vec<_>>(), limit.saturating_sub(out.len()));
             // What a part was given and didn't use goes on to the parts after it.
             let mut carried = 0;
             for ((k, x), part) in map.iter().zip(parts) {
                 let start = out.len();
-                walk(x, &join(prefix, &field_key(k)), depth + 1, held, out, (start + part + carried).min(limit));
+                walk(x, &join(prefix, &field_key(k)), depth + 1, held, out, (start + part + carried).min(limit), read);
                 carried = (part + carried).saturating_sub(out.len() - start);
             }
         }
@@ -183,25 +232,10 @@ fn walk(v: &Value, prefix: &str, depth: usize, held: usize, out: &mut Vec<Field>
             // What the list holds of records: a `null` beside one object is still one record.
             let records = items.iter().filter(|i| i.is_object() || i.is_array()).count();
             for i in items.iter().take(RECORDS_READ) {
-                walk(i, &each, depth + 1, records, out, limit);
+                walk(i, &each, depth + 1, records, out, limit, read);
             }
         }
         _ => note(out, prefix, v, held),
-    }
-}
-
-/// How many fields reading `v` would give, as `walk` reads it, up to [`MOST_PATHS`]: a list's records are alike, so a
-/// list needs what its biggest record needs.
-fn needs(v: &Value, depth: usize) -> usize {
-    if depth > 12 {
-        return 1;
-    }
-    match v {
-        Value::Object(map) if keyed_records(map) => map.values().take(RECORDS_READ).map(|r| needs(r, depth + 1)).max().unwrap_or(1),
-        Value::Object(map) if map.is_empty() => 1,
-        Value::Object(map) => map.values().fold(0usize, |n, x| (n + needs(x, depth + 1)).min(MOST_PATHS)),
-        Value::Array(items) if items.iter().any(|i| i.is_object() || i.is_array()) => items.iter().take(RECORDS_READ).map(|i| needs(i, depth + 1)).max().unwrap_or(1),
-        _ => 1,
     }
 }
 
