@@ -902,13 +902,8 @@ class ListingsSign(TypedDict):
     asked: int
 
 
-class _LoginRequired(TypedDict):
-    ref: str
-    site: str
-
-
-class Login(_LoginRequired, total=False):
-    code: str
+_LoginRequired = TypedDict('_LoginRequired', {'ref': 'str', 'site': 'str'})
+Login = TypedDict('Login', {'code': 'str', 'from': 'str'}, total=False)  # and _LoginRequired's
 
 
 class LoginsResult(TypedDict):

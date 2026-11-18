@@ -458,7 +458,7 @@ export type ListingToSign = {
   typed_data: Record<string, unknown>;
 };
 export type ListingsSign = { url: string | null; opened: boolean; asked: number };
-export type Login = { ref: string; site: string; code?: string };
+export type Login = { ref: string; site: string; code?: string; from?: string };
 export type Money = {
   balance: string;
   available_to_spend: string;
