@@ -363,3 +363,59 @@ mod into_only_tests {
         assert_eq!(format!("{:?}", lines.trace.inputs), format!("{:?}", whole.trace.inputs));
     }
 }
+
+#[cfg(test)]
+mod segment_tests {
+    use super::Session;
+    use serde_json::json;
+
+    fn exchange(t: f64, kind: &str, url: &str) -> String {
+        json!({"type": "exchange", "t": t, "resourceType": kind, "entry": {
+            "request": {"method": "GET", "url": url, "headers": []},
+            "response": {"status": 200, "headers": [], "content": {"mimeType": "application/json", "text": "{}"}}}})
+        .to_string()
+    }
+
+    /// Each request belongs to the last action before it, and the calls an action set off are its fetches and XHRs
+    /// alone: the page's own load before any action belongs to none, and an image is no call.
+    #[test]
+    fn the_calls_an_action_set_off_are_its_own_fetches_after_it() {
+        let lines = [
+            exchange(0.5, "Document", "https://shop.example/"),
+            json!({"type": "action", "t": 1.0, "action": "click", "selector": "#add"}).to_string(),
+            exchange(1.5, "XHR", "https://shop.example/api/cart"),
+            exchange(1.6, "Image", "https://shop.example/pixel.gif"),
+            json!({"type": "action", "t": 3.0, "action": "click", "selector": "#checkout"}).to_string(),
+            exchange(3.5, "Fetch", "https://shop.example/api/order"),
+        ];
+        let s = Session::from_lines(lines.iter()).unwrap();
+        let path = |i: usize| s.trace.exchanges[i].url.path().to_string();
+        let segments = s.segments();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].exchanges.iter().map(|&i| path(i)).collect::<Vec<_>>(), ["/api/cart", "/pixel.gif"]);
+        assert_eq!(segments[1].exchanges.iter().map(|&i| path(i)).collect::<Vec<_>>(), ["/api/order"]);
+        assert_eq!(s.candidates().into_iter().map(path).collect::<Vec<_>>(), ["/api/cart", "/api/order"], "the page and the image are no calls");
+        assert_eq!(s.triggered_by("click", "#checkout").into_iter().map(path).collect::<Vec<_>>(), ["/api/order"]);
+        assert_eq!(s.triggered_by("click", "#add").into_iter().map(path).collect::<Vec<_>>(), ["/api/cart"]);
+        assert!(s.triggered_by("fill", "#checkout").is_empty(), "another kind of step on the same element set off nothing");
+    }
+
+    /// A step's value is read as the page took it: a list chosen (a multi-select) as its items joined, nothing as no
+    /// value, a number as written. A sign probe is kept only when it names the header, its value and the input.
+    #[test]
+    fn a_steps_value_and_a_sign_probe_read_as_the_page_gave_them() {
+        let lines = [
+            json!({"type": "action", "t": 1.0, "action": "select", "selector": "#sizes", "value": ["S", "M"]}).to_string(),
+            json!({"type": "action", "t": 2.0, "action": "click", "selector": "#go", "value": null}).to_string(),
+            json!({"type": "action", "t": 3.0, "action": "fill", "selector": "#qty", "value": 3}).to_string(),
+            json!({"type": "sign_probe", "probes": [["x-sig", "abc123", "https://shop.example/api", "q", "pre"], ["x-sig", "", "https://shop.example/api", "q"]]}).to_string(),
+            json!({"type": "script", "scriptId": "1"}).to_string(),
+            String::new(),
+        ];
+        let s = Session::from_lines(lines.iter()).unwrap();
+        let values: Vec<Option<&str>> = s.actions.iter().map(|a| a.value.as_deref()).collect();
+        assert_eq!(values, [Some("S,M"), None, Some("3")]);
+        assert_eq!(s.probes.len(), 1, "a probe with no value is no probe");
+        assert_eq!((s.probes[0].header.as_str(), s.probes[0].value.as_str(), s.probes[0].input.as_str(), s.probes[0].pre.as_str()), ("x-sig", "abc123", "q", "pre"));
+    }
+}

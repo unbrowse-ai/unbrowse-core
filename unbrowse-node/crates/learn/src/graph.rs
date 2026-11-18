@@ -2391,6 +2391,42 @@ mod tests {
         assert_eq!(order[0], "/api/config", "a read that hands out a cookie keeps its place");
     }
 
+    /// A sign-up and a token renewal make the session as a sign-in does, read from what each did: the sign-up sent the
+    /// password the owner typed, and set no cookie; the renewal handed back the bearer token the route's call signs
+    /// with. Each runs before the calls that stand on it, and the call it signs names it as the token's source: the
+    /// edge a route keeps to the call that makes its session.
+    #[test]
+    fn a_sign_up_and_a_token_renewal_make_the_session_the_route_stands_on() {
+        let (a, b) = ("tok_a8f3c91d7e42", "tok_b5d2e70a1c33");
+        let json = [("content-type", "application/json")];
+        let config = walked("GET", "https://shop.example/api/config", &[], None, &format!(r#"{{"a":"{a}"}}"#));
+        let mut sign_up = walked("POST", "https://shop.example/api/accounts", &json, None, &format!(r#"{{"b":"{b}"}}"#));
+        sign_up.request_body = Some(r#"{"email":"ann@mail.example","password":"hunter2x-Q7"}"#.into());
+        let items = walked("GET", "https://shop.example/api/items", &[("x-a", a), ("x-b", b)], None, r#"{"items":[1]}"#);
+        let walk = Trace { exchanges: vec![config.clone(), sign_up, items], inputs: vec![crate::trace::Input::secret("password", "hunter2x-Q7")] };
+        let g = build(&[walk], |e| e.url.path() == "/api/items").unwrap();
+        let paths: Vec<&str> = g.steps.iter().map(|s| s.url.split("example").nth(1).unwrap_or_default()).collect();
+        assert_eq!(paths.first(), Some(&"/api/accounts"), "the sign-up goes first: {paths:?}");
+        let sign_up = &g.steps[0];
+        assert!(!sign_up.sets_cookie, "it set no cookie: the secret it sent is what made the session");
+        assert!(sign_up.fields.iter().any(|f| matches!(&f.class, Class::Input { secret: true, .. })), "the password stays the vault's to fill");
+
+        let token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI0MiIsImV4cCI6MTc5NDM5ODQwMH0.c2lnbmVkLWJ5LXRoZS1zaXRl";
+        let renew = walked("POST", "https://shop.example/oauth/token", &json, None, &format!(r#"{{"access_token":"{token}","expires_in":3600}}"#));
+        let bearer = format!("Bearer {token}");
+        let items = walked("GET", "https://shop.example/api/items", &[("x-a", a), ("authorization", bearer.as_str())], None, r#"{"items":[1]}"#);
+        let walk = Trace { exchanges: vec![config, renew, items], inputs: Vec::new() };
+        let g = build(&[walk], |e| e.url.path() == "/api/items").unwrap();
+        let paths: Vec<&str> = g.steps.iter().map(|s| s.url.split("example").nth(1).unwrap_or_default()).collect();
+        assert_eq!(paths.first(), Some(&"/oauth/token"), "the renewal goes first: {paths:?}");
+        let target = g.steps.last().unwrap();
+        let auth = target.fields.iter().find(|f| matches!(&f.loc, Loc::Header(h) if h.eq_ignore_ascii_case("authorization"))).expect("the call's token is a field");
+        match &auth.class {
+            Class::Derived { origin } => assert_eq!(origin.exchange, g.steps[0].exchange, "the token comes from the renewal"),
+            other => panic!("the token is taken from the renewal's answer, not {other:?}"),
+        }
+    }
+
 
     fn page_and_api(pxhd: &str) -> Trace {
         let page = Exchange {
