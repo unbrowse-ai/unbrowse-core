@@ -1233,10 +1233,14 @@ impl<'a> Lab<'a> {
                 // One sighting, and nothing it shows makes the value: sent as walked, and open, since one walk cannot
                 // tell the site's own text from the session's or a value made anew for each call. A header the
                 // session keeps, as the classifier reads one from one walk, is the jar's.
-                // A piece of the path is the address's own: the call is known by it.
-                match self.a_session_header(&seen, &slot.loc, values[0]) {
+                // A piece of the path is the address's own: the call is known by it. So is the request's content type,
+                // as the classifier reads it: it says how the body is written, not a value the page makes (left open,
+                // every page whose scripts name the header, a jQuery or a fetch wrapper, read as making it, and the
+                // route went to the browser). A multipart boundary is made anew for each call, and stays open.
+                let content_type = matches!(&slot.loc, Loc::Header(h) if h.eq_ignore_ascii_case("content-type")) && !values[0].to_ascii_lowercase().contains("boundary=");
+                match self.a_session_header(&seen, &slot.loc, values[0]).filter(|_| !content_type) {
                     Some(name) => out.push(hole(Kind::Session, vec![way(Expr::Cookie { name, here: false })], None)),
-                    None if matches!(slot.loc, Loc::Path(_)) => out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], None)),
+                    None if matches!(slot.loc, Loc::Path(_)) || content_type => out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], None)),
                     None => out.push(hole(Kind::Open, vec![way(Expr::text(values[0]))], None)),
                 }
             } else if let Some(expr) = kept(self.digest(&seen, &slot.loc, &values).into_iter().collect()) {
