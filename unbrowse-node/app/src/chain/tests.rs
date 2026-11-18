@@ -3804,3 +3804,61 @@ async fn an_oversized_log_answer_is_never_read() {
     let (url, _) = scripted_rpc(vec![many]).await;
     assert!(gas::window_logs(&url, &filter, 0, 15).await.unwrap_err().starts_with(gas::LOGS_OVER_CAP));
 }
+
+/// A JSON-RPC endpoint on this machine that answers `eth_chainId` as `chain_id`, for as long as the test runs.
+async fn rpc_answering(chain_id: u64) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut conn, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let mut asked = Vec::new();
+                let mut buf = [0u8; 4096];
+                // The headers, then as much body as they say.
+                loop {
+                    let Ok(n) = conn.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    asked.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&asked);
+                    let Some(end) = text.find("\r\n\r\n") else { continue };
+                    let length = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                    if asked.len() >= end + 4 + length {
+                        let body: serde_json::Value = serde_json::from_slice(&asked[end + 4..end + 4 + length]).unwrap_or_default();
+                        let reply = serde_json::json!({ "jsonrpc": "2.0", "id": body["id"], "result": format!("{chain_id:#x}") }).to_string();
+                        let _ = conn.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).as_bytes()).await;
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    url
+}
+
+/// Unbrowse's gateway that doesn't answer (down, or its name doesn't resolve) is no reason for the chain not to start:
+/// the node goes on with the network's public RPC, and isn't marked refused, so a renewed pass can take the gateway
+/// again (UNB-222). A gateway that answers is used; an RPC that isn't the gateway and doesn't answer is the error it was.
+#[tokio::test]
+async fn a_gateway_that_doesnt_answer_leaves_the_node_on_the_public_rpc() {
+    let public = rpc_answering(arc::ARC_TESTNET.chain_id).await;
+    let net: &'static arc::Network = Box::leak(Box::new(arc::Network { rpc: Box::leak(public.clone().into_boxed_str()), ..arc::ARC_TESTNET }));
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let gateway: reqwest_url::Url = format!("http://127.0.0.1:{dead}/arc-testnet/0xabc.1.0xdef").parse().unwrap();
+
+    let l = check_or_public_from(Live { net, rpc: gateway.clone() }, true).await.expect("the public RPC answers");
+    assert_eq!(l.rpc.as_str(), public, "on the public RPC");
+    assert_eq!(live().map(|l| l.rpc.to_string()), Some(public.clone()), "and every provider reads it");
+    assert!(crate::gateway::refused().is_none(), "a gateway that is down hasn't refused the node");
+
+    let answering: reqwest_url::Url = format!("{}arc-testnet/0xabc.1.0xdef", rpc_answering(arc::ARC_TESTNET.chain_id).await).parse().unwrap();
+    let l = check_or_public_from(Live { net, rpc: answering.clone() }, true).await.expect("the gateway answers");
+    assert_eq!(l.rpc, answering, "a gateway that answers is used");
+
+    let e = check_or_public_from(Live { net, rpc: gateway }, false).await.unwrap_err();
+    assert!(e.contains("doesn't answer"), "an RPC named by hand that is down stays the error: {e}");
+    forget_live();
+}
