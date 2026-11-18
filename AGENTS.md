@@ -322,6 +322,30 @@ each task's own check. It runs before a promotion and on a PR's scorecard. It ke
 
 CONTRIBUTING.md ("Branches and releases") says how each branch releases.
 
+## Self-merging PRs
+
+Lewis, 18 November 2026: port poteto's workflow (pstack's Autopilot-full) so agents merge their own PRs, with the rules
+held by `/contract`, not by prose. The gate is `~/.claude/skills/self-merge` (`pr-gate`); this repo's additions to its
+policy are in `.github/self-merge.json`.
+
+- **Running `gh pr merge` is closed to agents on Lewis's machine** by standing `/contract` tool-guards; the merge API
+  is closed too. `pr-gate merge` is the only way in. Lewis can still merge by hand in his own terminal.
+- **A PR merges itself only when all six cells hold at its head:** in scope (open, ready, into `staging` or a
+  `release/*` with a `fix:` title, not labelled `no-self-merge`); merge-ready (no conflicts, no open review threads,
+  no review still requested); CI green on the head; a PASS from a fresh agent that did not write it and ran the change,
+  for this exact patch (`git patch-id`); the body's Verification and Scorecard sections; and no gate loosened without
+  Lewis's countersign.
+- **What needs Lewis's countersign:** workflows and anything under `.github/`, AGENTS.md and CLAUDE.md, lint and
+  coverage configs, settlement, chain and contract code, the vault, logins, passkeys, cards and payment holds,
+  `.deploy/`, the requirements ledger and the coverage exclusions, and any added line that switches a check off
+  (`#[ignore`, `.skip(`, `continue-on-error: true`, `#[allow(`, …). He countersigns in his own terminal:
+  `CONTRACT_HUMAN=1 pr-gate countersign --pr N`.
+- **The author runs:** `gh pr create` (ready, never draft), then `pr-gate contract` (records the author and declares
+  the PR's funnel), `pr-gate verify` (a fresh verifier runs the change, base against head, and posts its verdict), then
+  `contract iterate` on each cell and `contract _mark <funnel> satisfied` once all hold, then `pr-gate merge`.
+- **A PR that asks for a person's decision waits for it.** Requesting steefpls' review (see below) holds the PR at
+  merge-ready until he answers.
+
 ## Review: when to ping steefpls
 
 steefpls, 29 October 2026: "If its been reviewed and doesnt need my decision, merge. If its product direction, ping
