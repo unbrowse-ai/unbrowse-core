@@ -8,12 +8,11 @@ The fork stays a thin patch so upstream updates rebase cleanly. Upstream code is
 
 | Feature | Why | Checked in |
 | --- | --- | --- |
-| Obscura engine | Disguises itself as Chrome on Windows and fakes its fingerprint; doesn't report request headers or bodies | `native/browser.rs` launch |
 | Remote browser providers (Browserbase, Browserless, Browser Use, Kernel, AgentCore, plugin providers) | The user's sessions and traffic would leave their machine. Their code is removed (`native/providers.rs`, provider sessions, direct-page CDP connections; upstream `dac13bb` has it). A launch naming one, on the command or in `AGENT_BROWSER_PROVIDER`, is refused before it changes the session | `native/actions.rs` `handle_launch`, `auto_launch` |
 | `launch.mutate` plugins | How stealth and captcha plugins attach | `plugins.rs` |
 | `human` input mode | Moves the pointer along eased curves to look like a person | `native/actions.rs` `execute_command` |
 
-Engines allowed: Chrome (default) and Lightpanda. Lightpanda always launches with `LIGHTPANDA_DISABLE_TELEMETRY=true` (`core/src/cdp/lightpanda.rs`).
+Engines: Chrome (default), Lightpanda and Obscura (`--engine obscura`). Lightpanda always launches with `LIGHTPANDA_DISABLE_TELEMETRY=true` (`core/src/cdp/lightpanda.rs`).
 
 Why: browsing stays on the user's machine (Node app PRD FR-4), and the
 fork ships only Chrome's own settings, never third-party stealth engines.
@@ -322,13 +321,8 @@ Consequences worth knowing:
 
 ## Upstream tests that fail by design
 
-These 16 tests exercise refused features. Each fails because the policy refuses the feature first.
+These 8 tests exercise refused features. Each fails because the policy refuses the feature first.
 
-- `native::browser::tests::test_obscura_rejects_unsupported_options_before_spawn`
-- `native::e2e_tests::e2e_obscura_auto_launch_can_open_page`
-- `native::e2e_tests::test_obscura_e2e_unlaunchable_binary_does_not_attach_to_inherited_cdp`
-- `native::e2e_tests::test_obscura_launch_uses_request_proxy_bypass`
-- `tests/obscura_cli.rs`: all four `obscura_existing_daemon_*` tests
 - `native::providers::tests::test_connect_provider_unknown`
 - `native::providers::tests::test_connect_provider_with_supplied_registry_does_not_fallback_to_env_plugins`
 - `native::providers::tests::test_plugin_provider_falsey_headed_env_is_false`

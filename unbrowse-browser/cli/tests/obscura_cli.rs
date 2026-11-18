@@ -90,7 +90,6 @@ fn assert_bypass_rejected(output: &Output) {
 }
 
 #[test]
-#[ignore = "the Unbrowse build refuses the Obscura engine; unbrowse_policy tests the refusal"]
 fn obscura_existing_daemon_rejects_cli_proxy_bypass() {
     let session = Session::new();
     let pid = session.prime(None);
@@ -104,7 +103,6 @@ fn obscura_existing_daemon_rejects_cli_proxy_bypass() {
 }
 
 #[test]
-#[ignore = "the Unbrowse build refuses the Obscura engine; unbrowse_policy tests the refusal"]
 fn obscura_existing_daemon_rejects_no_proxy() {
     let session = Session::new();
     let pid = session.prime(None);
@@ -118,7 +116,6 @@ fn obscura_existing_daemon_rejects_no_proxy() {
 }
 
 #[test]
-#[ignore = "the Unbrowse build refuses the Obscura engine; unbrowse_policy tests the refusal"]
 fn obscura_existing_daemon_rejects_config_proxy_bypass() {
     let session = Session::new();
     let pid = session.prime(None);
@@ -133,7 +130,6 @@ fn obscura_existing_daemon_rejects_config_proxy_bypass() {
 }
 
 #[test]
-#[ignore = "the Unbrowse build refuses the Obscura engine; unbrowse_policy tests the refusal"]
 fn obscura_existing_daemon_does_not_reuse_stale_proxy_bypass() {
     let session = Session::new();
     let pid = session.prime(Some("localhost"));

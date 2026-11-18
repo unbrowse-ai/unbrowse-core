@@ -544,7 +544,6 @@ impl BrowserManager {
 
     pub async fn launch(options: LaunchOptions, engine: Option<&str>) -> Result<Self, String> {
         let engine = engine.unwrap_or("chrome");
-        crate::unbrowse_policy::check_engine(engine)?;
 
         match engine {
             "chrome" => {
@@ -2772,7 +2771,6 @@ mod tests {
     use tokio::time::sleep;
 
     #[tokio::test]
-    #[ignore = "the Unbrowse build refuses the Obscura engine; unbrowse_policy tests the refusal"]
     async fn test_obscura_rejects_unsupported_options_before_spawn() {
         assert!(validate_obscura_options(&LaunchOptions::default()).is_ok());
         let cases = [
