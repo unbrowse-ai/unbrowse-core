@@ -124,7 +124,12 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
     if !node.unlocked() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, node.locked_because()));
     }
-    agents::by_token(node.keys.as_ref(), token).ok_or((StatusCode::UNAUTHORIZED, STALE_KEY.into()))
+    // A message that came over the node's attachment to a gateway opens it only with a key made for that gateway
+    // (`gateway.remote-key`); one at the node's own door, only with any other key.
+    match crate::remote::arrived_via() {
+        Some(gateway) => agents::by_gateway_token(node.keys.as_ref(), token, &gateway).ok_or((StatusCode::UNAUTHORIZED, crate::remote::NOT_THIS_GATEWAY.into())),
+        None => agents::by_token(node.keys.as_ref(), token).ok_or((StatusCode::UNAUTHORIZED, STALE_KEY.into())),
+    }
 }
 
 /// What an agent whose key no longer opens the node hears: a key is made from the owner's root key, so one made before
@@ -943,6 +948,12 @@ fn logins_view() -> Value {
 /// (`health.rs`). It names no secret, so it needs no token.
 async fn health(State(node): State<Arc<Node>>) -> Json<crate::health::Health> {
     Json(crate::health::of(&node))
+}
+
+/// The node's MCP handler, for a message that came through a gateway (`remote.rs`): the same handler as at `/mcp`,
+/// behind no door of its own, since the message was checked against a remote key before it got here.
+pub(crate) async fn mcp_for_remote(node: Arc<Node>, headers: HeaderMap, msg: Value) -> axum::response::Response {
+    mcp::mcp(State(node), headers, Json(msg)).await
 }
 
 pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), String> {
