@@ -200,6 +200,13 @@ jobs:
       - name: Test the engine
         working-directory: unbrowse-browser/core
         run: cargo test --locked
+      # The engine's walks in a real browser (the runner's Chrome): what a walk records (each call's stack, every
+      # script with its hash, wasm as bytes, storage at settle and at the end), that it hears every frame and worker,
+      # how it refuses, hands off and hides the launch mode. `#[ignore]`d because they need a browser; they need only
+      # that, so they run here, one at a time. A walk that can't start its browser fails (UNB-208).
+      - name: Test the engine's walks in a real browser
+        working-directory: unbrowse-browser/core
+        run: cargo test --locked -- --ignored --test-threads=1 --skip windows_process
       # Four tests time a fake browser or daemon against tight deadlines, two of them through a process-wide socket
       # directory, which a full parallel run can trip: they run one at a time after the rest.
       - name: Test the CLI
