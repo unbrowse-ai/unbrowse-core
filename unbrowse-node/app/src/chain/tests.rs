@@ -3807,12 +3807,19 @@ async fn an_oversized_log_answer_is_never_read() {
 
 /// A JSON-RPC endpoint on this machine that answers `eth_chainId` as `chain_id`, for as long as the test runs.
 async fn rpc_answering(chain_id: u64) -> String {
+    rpc_saying(move |id| serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": format!("{chain_id:#x}") })).await
+}
+
+/// A JSON-RPC endpoint on this machine that answers every call with what `reply` makes of its id.
+async fn rpc_saying(reply: impl Fn(serde_json::Value) -> serde_json::Value + Send + Sync + 'static) -> String {
+    let reply = std::sync::Arc::new(reply);
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     tokio::spawn(async move {
         loop {
             let Ok((mut conn, _)) = listener.accept().await else { return };
+            let reply = reply.clone();
             tokio::spawn(async move {
                 let mut asked = Vec::new();
                 let mut buf = [0u8; 4096];
@@ -3828,7 +3835,7 @@ async fn rpc_answering(chain_id: u64) -> String {
                     let length = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
                     if asked.len() >= end + 4 + length {
                         let body: serde_json::Value = serde_json::from_slice(&asked[end + 4..end + 4 + length]).unwrap_or_default();
-                        let reply = serde_json::json!({ "jsonrpc": "2.0", "id": body["id"], "result": format!("{chain_id:#x}") }).to_string();
+                        let reply = reply(body["id"].clone()).to_string();
                         let _ = conn.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).as_bytes()).await;
                         return;
                     }
@@ -3858,7 +3865,28 @@ async fn a_gateway_that_doesnt_answer_leaves_the_node_on_the_public_rpc() {
     let l = check_or_public_from(Live { net, rpc: answering.clone() }, true).await.expect("the gateway answers");
     assert_eq!(l.rpc, answering, "a gateway that answers is used");
 
-    let e = check_or_public_from(Live { net, rpc: gateway }, false).await.unwrap_err();
+    let e = check_or_public_from(Live { net, rpc: gateway.clone() }, false).await.unwrap_err();
     assert!(e.contains("doesn't answer"), "an RPC named by hand that is down stays the error: {e}");
+
+    // Both down: the error names both, and the node still isn't refused, so the next try asks the gateway again.
+    let nowhere: &'static arc::Network = Box::leak(Box::new(arc::Network { rpc: Box::leak(gateway.origin().ascii_serialization().into_boxed_str()), ..arc::ARC_TESTNET }));
+    let e = check_or_public_from(Live { net: nowhere, rpc: gateway.clone() }, true).await.unwrap_err();
+    assert!(e.contains("; and the public RPC: "), "{e}");
+    assert!(crate::gateway::refused().is_none());
+
+    // A gateway that refuses the node (not a member) is left for good, as before; when the public RPC is down too, its
+    // error is the one said.
+    let refusing: reqwest_url::Url = format!(
+        "{}arc-testnet/0xabc.1.0xdef",
+        rpc_saying(|id| serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32001, "message": "this node isn't a member" } })).await
+    )
+    .parse()
+    .unwrap();
+    let l = check_or_public_from(Live { net, rpc: refusing.clone() }, true).await.expect("the public RPC answers");
+    assert_eq!(l.rpc.as_str(), public);
+    assert!(crate::gateway::refused().is_some_and(|why| why.contains("isn't a member")), "refused for good");
+    let e = check_or_public_from(Live { net: nowhere, rpc: refusing }, true).await.unwrap_err();
+    assert!(!e.contains("; and the public RPC: "), "the public RPC's own error: {e}");
+    crate::gateway::forget_refusal();
     forget_live();
 }
