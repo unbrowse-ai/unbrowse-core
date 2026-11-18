@@ -1858,6 +1858,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// B10 (UNB-208): every command of the browser program names this process as the one its daemon works for, so the
+    /// daemon and its browser go when the node does, however the node ended, and a value this process was started
+    /// with names no other.
+    #[test]
+    fn a_browser_the_program_holds_goes_with_the_node() {
+        let home = std::env::temp_dir().join(format!("unbrowse-owner-{}", std::process::id()));
+        let mut cmd = Command::new("true");
+        cmd.env("AGENT_BROWSER_OWNER_PID", "1");
+        on_its_own(&mut cmd, &home).unwrap();
+        let owner = cmd.get_envs().find(|(k, _)| *k == "AGENT_BROWSER_OWNER_PID").and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned());
+        assert_eq!(owner, Some(std::process::id().to_string()), "the program is told whom its daemon works for");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// The browser program starts a daemon that outlives the command and can hold what the command writes to (on
     /// Windows, by inheriting it: issue #545). The command ends when the program does, with what it said, never when
     /// the process it left behind lets go. `Command::output`, which the node used, waited for that process instead.

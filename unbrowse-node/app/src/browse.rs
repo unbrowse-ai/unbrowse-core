@@ -4676,18 +4676,39 @@ mod tests {
         assert_eq!(FILLED.locked().iter().filter(|(s, ..)| s == "h.example").count(), 2, "nothing typed, nothing kept");
     }
 
-    /// While the owner holds a site's page, or an agent's ask waits on them, agents' commands on that site wait.
+    /// B04 (Lewis, 18 Nov 2026: yes): while the owner holds a site's page, or an agent's ask waits on them, an agent
+    /// still reads the page (its address, its title, its text, a snapshot, a picture), and reading leaves the ask
+    /// waiting. What would change the page, run a script in it or read a field's value waits for the owner.
     #[test]
-    fn an_agent_waits_while_the_owner_has_the_page() {
-        let held = tokio::runtime::Runtime::new().unwrap();
-        let waiting = held.spawn(crate::hands::ask("busy.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
+    fn an_agent_reads_but_does_not_act_while_the_owner_has_the_page() {
+        let reads: &[&[&str]] = &[&["get", "url"], &["get", "title"], &["get", "text", "h1"], &["snapshot", "-i"], &["screenshot"], &["is", "visible", "@e1"]];
+        let steps: &[&[&str]] = &[&["click", "@e1"], &["fill", "@e2", "hello"], &["press", "Enter"], &["goto", "https://busy.example/next"], &["eval", "1"], &["get", "value", "@e2"], &["find", "role", "button", "click"]];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let waiting = rt.spawn(crate::hands::ask("busy.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
         while !crate::hands::asks().iter().any(|a| a.site == "busy.example") {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let refused = act(&args(&["snapshot", "-i"]), Some("busy.example"), "agent", "1:").unwrap_err();
-        assert!(refused.contains("waiting on the owner"), "{refused}");
+        for read in reads {
+            assert_eq!(page_policy("busy.example", "1:", &args(read)), Ok(None), "{read:?} reads on while an ask waits");
+        }
+        for step in steps {
+            let refused = page_policy("busy.example", "1:", &args(step)).unwrap_err();
+            assert!(refused.contains("waiting on the owner"), "{step:?}: {refused}");
+        }
+        assert!(crate::hands::asks().iter().any(|a| a.site == "busy.example"), "a read leaves the ask waiting");
         crate::hands::answer("busy.example", crate::hands::Answer::Done);
-        assert_eq!(held.block_on(waiting).unwrap(), crate::hands::Answer::Done);
+        assert_eq!(rt.block_on(waiting).unwrap(), crate::hands::Answer::Done);
+
+        // The owner took the page by hand in the node's window: the same.
+        crate::hands::hold_for_test("held.example", true);
+        for read in reads {
+            assert_eq!(page_policy("held.example", "1:", &args(read)), Ok(None), "{read:?} reads on while the owner holds the page");
+        }
+        for step in steps {
+            let refused = page_policy("held.example", "1:", &args(step)).unwrap_err();
+            assert!(refused.contains("the owner has held.example's page"), "{step:?}: {refused}");
+        }
+        crate::hands::hold_for_test("held.example", false);
     }
 
     /// An ask left on a site whose browser has gone doesn't lock the site: opening its page again ends the ask.

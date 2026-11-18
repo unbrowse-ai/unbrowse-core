@@ -364,6 +364,16 @@ pub fn held(site: &str) -> bool {
     HELD.locked().iter().any(|(s, _)| s == site)
 }
 
+/// The owner takes `site`'s page (`on`) or gives it back, for a test elsewhere in the node: no window, no flow.
+#[cfg(test)]
+pub(crate) fn hold_for_test(site: &str, on: bool) {
+    let mut held = HELD.locked();
+    held.retain(|(s, _)| s != site);
+    if on {
+        held.push((site.to_string(), Instant::now()));
+    }
+}
+
 // ---- where a click lands, what a key is ----
 
 /// A point on the picture, as fractions of its width and height from its top left, as a point on the page in CSS
@@ -1321,6 +1331,23 @@ mod tests {
         let _ = waiting.await;
         assert!(!asks().iter().any(|a| a.site == "left-behind.example"));
         assert!(busy("left-behind.example").is_none());
+    }
+
+    /// B07: an agent can cancel its ask_owner while its request is still open (MCP `notifications/cancelled` sets the
+    /// call's stop flag): the wait ends at once with no answer, and the page is the agents' again. Before, the flag was
+    /// never read, and the site stayed held until the owner answered or the ask's time ran out.
+    #[tokio::test]
+    async fn an_ask_its_agent_cancels_ends_and_frees_the_page() {
+        let call = crate::api::asks::Ask::begin("unbrowse_browse");
+        let stop = call.stop.clone();
+        let waiting = tokio::spawn(crate::api::asks::within(call, ask_alone("cancelled.example", None, "sign in", "agent", Duration::from_secs(30), |_| {})));
+        while !asks().iter().any(|a| a.site == "cancelled.example") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ended = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        assert_eq!(ended.ok().map(Result::unwrap), Some(Some(Answer::NoAnswer)), "the ask still waited 5 s after its agent cancelled it");
+        assert!(busy("cancelled.example").is_none(), "the page is the agents' again");
     }
 
     /// A payment ask carries what the owner approves (the card, the site, and for a route what it does and sends),
