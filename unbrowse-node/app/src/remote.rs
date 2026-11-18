@@ -334,6 +334,13 @@ async fn attach_once(node: Arc<Node>, r: &Remote) -> Result<(), String> {
                         let task = tokio::spawn(answer(node.clone(), arrival.clone(), r.public, id.clone(), v, tx.clone()));
                         answering.0.insert(id, task.abort_handle());
                     }
+                    // An app signing in to this node by OAuth: the owner says yes in the node's own dialog, and the yes
+                    // is a remote key for this gateway, made for that app (`gateway.remote-key`).
+                    "authorize" if !r.public => {
+                        let client = v.get("client").and_then(Value::as_str).unwrap_or("An MCP client").chars().take(80).collect::<String>();
+                        let from = v.get("redirect_host").and_then(Value::as_str).unwrap_or("").chars().take(120).collect::<String>();
+                        tokio::spawn(sign_in(node.clone(), host.clone(), id.clone(), client, from, tx.clone()));
+                    }
                     // The caller hung up: the call it made stops, as one whose agent hung up at the node's door does.
                     "cancel" => if let Some(t) = answering.0.remove(&id) { t.abort() },
                     "ping" => send(&tx, json!({ "t": "pong" })).await?,
@@ -441,6 +448,49 @@ async fn answer(node: Arc<Node>, host: String, public: bool, id: String, req: Va
         let _ = send(json!({ "t": "data", "id": id, "chunk": String::from_utf8_lossy(&held).into_owned() })).await;
     }
     let _ = send(json!({ "t": "end", "id": id })).await;
+}
+
+/// Sign-in asks the node has had lately, and whether one is open: anyone who knows a node's address can start a
+/// sign-in, so the owner is asked about one at a time, and at most `SIGN_INS_PER_WINDOW` in `SIGN_IN_WINDOW`.
+static SIGN_INS: std::sync::Mutex<(bool, Vec<std::time::Instant>)> = std::sync::Mutex::new((false, Vec::new()));
+const SIGN_INS_PER_WINDOW: usize = 5;
+const SIGN_IN_WINDOW: Duration = Duration::from_secs(600);
+
+/// Whether a sign-in may ask the owner now; when it may, it is counted and holds the one open place.
+fn sign_in_may_ask() -> Result<(), String> {
+    let mut s = SIGN_INS.lock().unwrap_or_else(|p| p.into_inner());
+    s.1.retain(|t| t.elapsed() < SIGN_IN_WINDOW);
+    if s.0 {
+        return Err("the owner is being asked about another sign-in: try again in a minute".into());
+    }
+    if s.1.len() >= SIGN_INS_PER_WINDOW {
+        return Err("too many sign-ins asked of this node lately: try again in a few minutes".into());
+    }
+    s.0 = true;
+    s.1.push(std::time::Instant::now());
+    Ok(())
+}
+
+/// An OAuth sign-in the gateway handed over: the owner is asked in the node's own dialog, which nothing over the
+/// network answers; on a yes the node makes a remote key for this gateway, named for the app, and hands it back.
+async fn sign_in(node: Arc<Node>, host: String, id: String, client: String, from: String, tx: tokio::sync::mpsc::Sender<Message>) {
+    let answer = match sign_in_may_ask() {
+        Err(why) => json!({ "t": "denied", "id": id, "why": why }),
+        Ok(()) => {
+            let client = crate::owner_dialog::plain(&client);
+            let from = crate::owner_dialog::plain(&from);
+            let question = format!(
+                "An app, \"{client}\", is signing in to use this Unbrowse node from anywhere, through {host}: browser and logins included, spending up to {KEY_CAP_USDC} USDC a day, for {KEY_DAYS} days. It returns to {from}. Allow it only if you are connecting that app just now."
+            );
+            let asked = crate::owner_dialog::ask(Some(node.keys.as_ref()), question).await;
+            SIGN_INS.lock().unwrap_or_else(|p| p.into_inner()).0 = false;
+            match asked.and_then(|()| new_key(node.keys.as_ref(), &format!("Signed in: {client}"))) {
+                Ok(made) => json!({ "t": "authorized", "id": id, "token": made["token"] }),
+                Err(why) => json!({ "t": "denied", "id": id, "why": why }),
+            }
+        }
+    };
+    let _ = tx.send(Message::Text(answer.to_string())).await;
 }
 
 /// The token of this public peer's own key for `arrival` (`public@<host>`), made when it was turned on.
@@ -631,6 +681,11 @@ fn public_cli(gateway: &str) -> i32 {
                 return 1;
             }
         };
+        // A home the node has never run in has no root key yet: make it as the node does at its first start.
+        if let Err(e) = unbrowse_core::load_or_create(keys.as_ref()) {
+            eprintln!("couldn't make the node's root key: {e}");
+            return 1;
+        }
         // The key stays inside the node: no token is handed out, so nothing is asked.
         if let Err(e) = agents::create_for_gateway(keys.as_ref(), "Public callers", PUBLIC_SPEND_PER_DAY_USDC, 3650, &arrival) {
             eprintln!("couldn't make the public key: {e}");
@@ -662,6 +717,10 @@ fn make_key(r: &Remote, name: &str) -> i32 {
     let question = format!(
         "Make a remote key, \"{name}\", that lets an agent use this node from anywhere through {host}, browser and logins included, spending up to {KEY_CAP_USDC} USDC a day, for {KEY_DAYS} days? Allow it only if you are setting that agent up just now."
     );
+    if let Err(e) = unbrowse_core::load_or_create(keys.as_ref()) {
+        eprintln!("couldn't make the node's root key: {e}");
+        return 1;
+    }
     if let Err(e) = crate::shell_owner_yes(keys.as_ref(), crate::root_in_file(), &question) {
         eprintln!("{e}");
         return 1;
@@ -756,6 +815,56 @@ mod tests {
         }));
         assert_eq!(inside.as_deref(), Some("unbrowse.ai"));
         assert_eq!(spawned.as_deref(), Some("unbrowse.ai"), "a task spawned to answer the message keeps how it arrived");
+    }
+
+    /// An OAuth sign-in: the owner is asked in the node's own dialog; a yes is a remote key for the gateway, named for
+    /// the app, that opens the node through it; a no is a denial with no key; and past a few asks in a while the node
+    /// refuses without asking, since anyone who knows its address can start one.
+    #[test]
+    fn a_sign_in_asks_the_owner_and_a_yes_is_a_key_for_the_gateway() {
+        let _home = store::scratch_home("remote-sign-in");
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: crate::chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: crate::api::Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        turn_on("https://unbrowse.ai").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let run = |yes: bool, n: &str| {
+            crate::owner_dialog::answer_in_test(Some(yes));
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            rt.block_on(sign_in(node.clone(), "unbrowse.ai".into(), n.into(), "Claude".into(), "claude.ai".into(), tx));
+            match rt.block_on(rx.recv()) {
+                Some(Message::Text(t)) => serde_json::from_str::<Value>(&t).unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let yes = run(true, "a");
+        assert_eq!((yes["t"].as_str(), yes["id"].as_str()), (Some("authorized"), Some("a")), "{yes}");
+        let token = yes["token"].as_str().unwrap();
+        let made = agents::by_gateway_token(node.keys.as_ref(), token, "unbrowse.ai").expect("a key for the gateway");
+        assert_eq!(made.name, "Signed in: Claude");
+        assert!(agents::by_token(node.keys.as_ref(), token).is_none(), "never a key for the door");
+        let asked = crate::owner_dialog::asked_in_test();
+        assert!(asked.last().is_some_and(|q| q.contains("\"Claude\"") && q.contains("claude.ai")), "{asked:?}");
+        let no = run(false, "b");
+        assert_eq!(no["t"], "denied", "{no}");
+        assert_eq!(no.get("token"), None);
+        for n in 0..3 {
+            run(false, &format!("c{n}"));
+        }
+        let before = crate::owner_dialog::asked_in_test().len();
+        let spam = run(true, "d");
+        assert_eq!(spam["t"], "denied", "past five asks in ten minutes: {spam}");
+        assert_eq!(crate::owner_dialog::asked_in_test().len(), before, "and the owner isn't asked");
     }
 
     /// A public peer: it attaches as `public` with a signature over that role, answers a caller who brought no key
