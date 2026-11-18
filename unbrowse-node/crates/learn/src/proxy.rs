@@ -314,8 +314,10 @@ async fn serve_to(mut client: TcpStream, carries: Carries, label: Option<std::sy
 
 /// Carries a browser's connection to `host` until it ends, or until the checkout hold changes so that it is refused
 /// (`hold::changed`): then it is closed, both ways. What the page sends goes through [`forward`], whose every write is
-/// held to the hold's generation; what the site answers is copied as it comes. A keep-alive connection opened before a
-/// hold began carries nothing past it, not even a chunk read just as the hold was made durable.
+/// held to the hold's generation; what the site answers is copied as it comes, and when the site ends its side the
+/// browser hears that end, as `copy_bidirectional` passes it on (an answer that ends by closing is otherwise waited on
+/// for ever). A keep-alive connection opened before a hold began carries nothing past it, not even a chunk read just as
+/// the hold was made durable.
 async fn carry_while_allowed<A, B>(client: A, target: B, label: Option<std::sync::Arc<str>>, host: String, mut changes: tokio::sync::watch::Receiver<u64>, seen: u64)
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -324,7 +326,11 @@ where
     let (mut client_rd, mut client_wr) = tokio::io::split(client);
     let (mut target_rd, mut target_wr) = tokio::io::split(target);
     let up = forward(&mut client_rd, &mut target_wr, label.as_deref(), &host, seen);
-    let down = tokio::io::copy(&mut target_rd, &mut client_wr);
+    let down = async {
+        let copied = tokio::io::copy(&mut target_rd, &mut client_wr).await;
+        let _ = client_wr.shutdown().await;
+        copied
+    };
     tokio::pin!(up);
     tokio::pin!(down);
     let (mut up_done, mut down_done) = (false, false);
