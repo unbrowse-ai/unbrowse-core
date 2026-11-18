@@ -1457,13 +1457,15 @@ pub(crate) mod tests {
             }
         }
         // A part the request does not carry makes no value, for the recipe and for the expression alike; but a cookie
-        // the session doesn't hold yet is signed over as nothing, alike too (a gateway hands its token over to that).
+        // the session doesn't hold yet is signed over as nothing when a call is made, by replay's first call
+        // (`compute_before_token`) and the expression alike: a gateway hands its token over to that call.
         let recipe = Recipe { algo: Algo::Md5, separator: ";".into(), parts: vec![Part::Path, Part::Header { name: "x-absent".into() }] };
         assert_eq!(compute_with(&recipe, &request, None, &cookies, 0, |n| "4".repeat(n)), None);
         assert!(recipe_expr(&recipe).eval(&mut route::expr::Cx { world: &mut Still, host: None, sent: Some(&built) }).is_err());
         for absent in [Part::Cookie { name: "absent".into() }, Part::CookiePiece { name: "absent".into(), separator: "_".into(), index: 0 }] {
             let recipe = Recipe { algo: Algo::Md5, separator: ";".into(), parts: vec![Part::Path, absent] };
-            let theirs = compute_with(&recipe, &request, None, &cookies, 0, |n| "4".repeat(n));
+            assert_eq!(compute_with(&recipe, &request, None, &cookies, 0, |n| "4".repeat(n)), None, "learning makes no value from a gap");
+            let theirs = crate::signing::compute_before_token(&recipe, &request, None, &cookies, 0, |n| "4".repeat(n));
             assert!(theirs.is_some(), "signed over nothing in its place");
             let ours = recipe_expr(&recipe).eval(&mut route::expr::Cx { world: &mut Still, host: None, sent: Some(&built) });
             assert_eq!(ours.ok(), theirs.map(route::Outcome::Is));

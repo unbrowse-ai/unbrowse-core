@@ -654,7 +654,7 @@ fn by_fields<F: Fetch>(
             let cookies = sent_cookies(&req);
             // A cookie the session doesn't hold yet is signed over as nothing, as the page's own code does before it
             // has one: a gateway that issues its own token answers that with the token (`resigned`).
-            let made = crate::signing::compute_with(recipe, &req, text.as_deref(), &cookies, reading.now, &mut chance);
+            let made = crate::signing::compute_before_token(recipe, &req, text.as_deref(), &cookies, reading.now, &mut chance);
             rung = rung.max(Rung::Expression);
             match (&f.loc, made) {
                 (Loc::Header(name), Some(value)) => {
