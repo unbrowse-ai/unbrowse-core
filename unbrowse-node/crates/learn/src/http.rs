@@ -1441,4 +1441,160 @@ mod tests {
         }
         assert!(next_hop(Foreign, "shop.example.com", &r, 302, "https://login.example.org/next").is_ok());
     }
+
+    /// A local site that answers every request with what `answer` makes of its number (from 0) and the request as the
+    /// client sent it, closing after each. Returns its address and the count of requests it has been asked.
+    fn site_that_answers(answer: impl Fn(usize, &str) -> String + Send + 'static) -> (std::net::SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = site.local_addr().unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = asked.clone();
+        std::thread::spawn(move || {
+            for s in site.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let said = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let number = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s.write_all(answer(number, &said).as_bytes());
+            }
+        });
+        (at, asked)
+    }
+
+    /// Over the wire: a site that redirects to itself forever, one of them setting a fresh cookie on every hop so the
+    /// cookie handling can't be what ends it, is followed for the hops a call is allowed and no more: the fetch ends
+    /// as a transport failure that says so, the site was asked once for the first request and once for each hop
+    /// (`MAX_REDIRECTS` + 1), and the call returns rather than hanging.
+    #[test]
+    fn a_site_that_redirects_to_itself_forever_is_followed_only_so_far() {
+        let ends = |at: std::net::SocketAddr| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let before = sent_here();
+                let mut chrome = ChromeFetch::new().unwrap();
+                let got = Fetch::fetch(&mut chrome, &req("GET", &format!("http://{at}/loop"), None));
+                let _ = tx.send((got, sent_here() - before));
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the fetch returned: the hops are bounded")
+        };
+        let hops = crate::egress::MAX_REDIRECTS + 1;
+        let (plain, plain_asked) = site_that_answers(|_, _| "HTTP/1.1 302 Found\r\nlocation: /loop\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string());
+        let (cookies, cookies_asked) = site_that_answers(|n, _| format!("HTTP/1.1 302 Found\r\nlocation: /loop\r\nset-cookie: hop{n}=1; Path=/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"));
+        for (at, asked) in [(plain, plain_asked), (cookies, cookies_asked)] {
+            let (got, sent) = ends(at);
+            assert!(matches!(&got, Err(ReplayError::Transport(why)) if why.contains("too many redirects")), "{got:?}");
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), hops, "the site was asked once per hop and no more");
+            assert_eq!(sent, hops as u64, "and the node counts what it sent the same");
+        }
+    }
+
+    /// A check that asks where a page lands gets the redirect itself, not the page after it: one request, the answer
+    /// is the 302 with its location.
+    #[test]
+    fn a_check_for_where_a_page_lands_is_answered_by_the_redirect_itself() {
+        let (at, asked) = site_that_answers(|_, _| "HTTP/1.1 302 Found\r\nlocation: /elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string());
+        let mut chrome = ChromeFetch::new().unwrap();
+        let ex = chrome.fetch_unredirected(&req("GET", &format!("http://{at}/start"), None)).unwrap();
+        assert_eq!(ex.status, 302);
+        assert!(ex.response_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "/elsewhere"), "{:?}", ex.response_headers);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "the redirect was not followed");
+    }
+
+    /// The browserless transport mints no cookie of its own, and says before anything is sent whether its rule lets a
+    /// request go: this machine's own address is the owner's to ask for, never someone else's route's.
+    #[test]
+    fn the_browserless_transport_mints_nothing_and_asks_its_rule_first() {
+        let own = ChromeFetch::new().unwrap();
+        assert_eq!(own.minted("sid"), None);
+        let local = req("GET", "http://127.0.0.1:9/x", None);
+        assert!(own.allows(&local).is_ok());
+        let foreign = ChromeFetch::held_to(Foreign).unwrap();
+        assert!(matches!(foreign.allows(&local), Err(ReplayError::Refused(_))));
+    }
+
+    /// Every method a route can carry goes out as itself: the site is asked with the verb the call named, including
+    /// one the transport has no name for, and a verb that can't be one is refused before anything is sent.
+    #[test]
+    fn a_calls_method_goes_out_as_itself() {
+        let (at, asked) = site_that_answers(|_, said| {
+            let verb = said.split(' ').next().unwrap_or_default();
+            format!("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{verb}", verb.len())
+        });
+        let mut chrome = ChromeFetch::new().unwrap();
+        for verb in ["PUT", "DELETE", "PATCH", "OPTIONS", "PROPFIND"] {
+            let ex = Fetch::fetch(&mut chrome, &req(verb, &format!("http://{at}/x"), None)).unwrap();
+            assert_eq!(ex.response_body.as_deref(), Some(verb), "the site saw the verb the call named");
+        }
+        let before = asked.load(std::sync::atomic::Ordering::SeqCst);
+        let got = Fetch::fetch(&mut chrome, &req("NOT A VERB", &format!("http://{at}/x"), None));
+        assert!(matches!(got, Err(ReplayError::BadUrl(_))), "{got:?}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), before, "nothing was sent");
+    }
+
+    /// A read of kept walks or routes (`offline`) asks no site: the request is refused with the reason before a
+    /// connection is opened, and the site hears nothing.
+    #[test]
+    fn an_offline_read_asks_no_site() {
+        let (at, asked) = site_that_answers(|_, _| "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string());
+        let mut chrome = ChromeFetch::new().unwrap();
+        let held = offline();
+        let before = sent_here();
+        let got = Fetch::fetch(&mut chrome, &req("GET", &format!("http://{at}/x"), None));
+        assert!(matches!(&got, Err(ReplayError::Refused(why)) if why == OFFLINE_WHY), "{got:?}");
+        assert_eq!(sent_here(), before, "nothing was handed to the wire");
+        drop(held);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "the site was never asked");
+    }
+
+    /// An event stream's answer is what it has said so far, over the wire: the events up to `[DONE]` come back, and
+    /// what the site goes on to send after it does not.
+    #[test]
+    fn an_event_stream_over_the_wire_answers_with_the_events_before_done() {
+        use std::io::{Read, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = site.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = site.accept() {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {\"a\":1}\n\ndata: [DONE]\n\n");
+                let _ = s.flush();
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let _ = s.write_all(b"data: after\n\n");
+            }
+        });
+        let mut chrome = ChromeFetch::new().unwrap();
+        let ex = Fetch::fetch(&mut chrome, &req("GET", &format!("http://{at}/events"), None)).unwrap();
+        assert_eq!(ex.response_body.as_deref(), Some("data: {\"a\":1}\n\ndata: [DONE]\n\n"));
+    }
+
+    /// A binary answer of a codec the engine reads comes back as the JSON it holds, as a walk records it.
+    #[test]
+    fn a_msgpack_answer_comes_back_as_the_json_it_holds() {
+        use std::io::{Read, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = site.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = site.accept() {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/msgpack\r\ncontent-length: 5\r\nconnection: close\r\n\r\n\x81\xa2ok\xc3");
+            }
+        });
+        let mut chrome = ChromeFetch::new().unwrap();
+        let ex = Fetch::fetch(&mut chrome, &req("GET", &format!("http://{at}/m"), None)).unwrap();
+        assert_eq!(ex.response_body.as_deref(), Some(r#"{"ok":true}"#));
+    }
+
+    /// The count of what this process has sent only grows with each answered request, and the clock a sent line is
+    /// stamped with is the real one.
+    #[test]
+    fn the_process_counts_what_it_sent_and_stamps_it_with_the_clock() {
+        let (at, _) = site_that_answers(|_, _| "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string());
+        let before = sent_so_far();
+        let mut chrome = ChromeFetch::new().unwrap();
+        Fetch::fetch(&mut chrome, &req("GET", &format!("http://{at}/x"), None)).unwrap();
+        assert!(sent_so_far() > before, "an answered request was counted");
+        assert!(now_ms() > 1_700_000_000_000, "milliseconds since the epoch");
+    }
 }
