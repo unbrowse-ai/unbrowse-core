@@ -143,6 +143,13 @@ class SchemasTest(unittest.TestCase):
 
 
 class CollectShotsTest(unittest.TestCase):
+    def test_it_runs_isolated_as_the_report_job_runs_it(self):
+        import subprocess
+
+        script = Path(__file__).resolve().parent / "collect_shots.py"
+        done = subprocess.run([sys.executable, "-I", str(script), "--help"], cwd=tempfile.mkdtemp(), capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_every_check_gets_a_picture_and_says_from_where(self):
         import collect_shots
 
