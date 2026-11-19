@@ -586,11 +586,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         let client = client.with_session_store(store::jars_dir()).with_shared_mint(store::load_settings().shared_mint);
         // A node with no Chromium calls the route as it is and answers what the site said: there is nothing to heal
         // it with, and the engine left to pick one would find a browser the owner kept the node off.
-        crate::browsers::apply();
-        let client = match (crate::browsers::current(), crate::browse::step_program()) {
-            (Some(_), Some(program)) => client.with_browser(&program),
-            (Some(_), None) => client.with_browser("in-process"),
-            _ => client,
+        let client = match the_calls_browser() {
+            Some(program) => client.with_browser(&program),
+            None => client,
         };
         let mut client = client.with_cdp(crate::browse::cdp_of(&root_host)).with_root(&route.root, &target.0, &target.1);
         if let Some(sink) = frames {
@@ -842,7 +840,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     });
     // The site drifted: the route is learned again from its plan, for this call's values, as a new route, and the
     // call is answered by it. The old route is never edited; the new one took its place (`learn::learned_again`).
-    if let Some(why) = drifted.filter(|_| !ok) {
+    // A call that may open no browser (`browser: never`) learns nothing again: the walk is the browser's.
+    if let Some(why) = drifted.filter(|_| !ok && !browser_shut()) {
         match crate::learn::learned_again(&route, &values, who, node.as_deref()) {
             Ok(again) => {
                 eprintln!("   [call] {}: the site drifted, so the route was learned again from its plan, as {}", route.id, again.id);
@@ -1151,6 +1150,41 @@ pub(crate) fn calls_the_body() -> bool {
         return on;
     }
     crate::learn::learns_by_example()
+}
+
+thread_local! {
+    /// Set while this thread's calls run for an ask that said `browser: never` ([`with_the_browser_shut`]).
+    static BROWSER_SHUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, with this thread's calls opening no browser when `shut`: what a call for an ask that said `browser: never`
+/// runs under. Nothing the call does then opens one: not to sign a step its page's code signs, not to heal, not to
+/// learn a drifted route again. What the browser would have done is left undone, and the call answers as the site did.
+pub fn with_the_browser_shut<T>(shut: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BROWSER_SHUT.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(BROWSER_SHUT.with(|s| s.replace(shut)));
+    f()
+}
+
+fn browser_shut() -> bool {
+    BROWSER_SHUT.with(|s| s.get())
+}
+
+/// The browser a route's call may open, as the program it runs: none on a node with no Chromium (the route is called as
+/// it is and answers what the site said: there is nothing to heal it with, and the engine left to pick one would find
+/// a browser the owner kept the node off), and none for a call that may open none ([`with_the_browser_shut`]).
+fn the_calls_browser() -> Option<String> {
+    crate::browsers::apply();
+    if browser_shut() {
+        return None;
+    }
+    crate::browsers::current()?;
+    Some(crate::browse::step_program().unwrap_or_else(|| "in-process".to_string()))
 }
 
 #[cfg(test)]
@@ -1806,6 +1840,17 @@ pub(crate) fn test_site(pages: Vec<(&'static str, u16, &'static str, String)>) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_call_for_an_ask_that_said_browser_never_opens_no_browser() {
+        crate::browsers::for_this_test(Some("/bin/true".to_string()));
+        assert!(super::the_calls_browser().is_some(), "with a browser here, a call may open it");
+        assert_eq!(super::with_the_browser_shut(true, super::the_calls_browser), None, "never: not to sign, heal or learn again");
+        assert!(super::the_calls_browser().is_some(), "only the calls made for that ask");
+        let (inner, outer_after) = super::with_the_browser_shut(true, || (super::with_the_browser_shut(false, super::browser_shut), super::browser_shut()));
+        assert_eq!((inner, outer_after, super::browser_shut()), (false, true, false), "each scope restores what was");
+        crate::browsers::for_this_test(None);
+    }
+
     /// A target that answered an error status with a page says what the page says (its title and text), never its
     /// markup: a search that found nothing is told apart from a broken call by reading it.
     #[test]
