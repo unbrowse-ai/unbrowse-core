@@ -200,6 +200,13 @@ jobs:
       - name: Test the engine
         working-directory: unbrowse-browser/core
         run: cargo test --locked
+      # The engine's walks in a real browser (the runner's Chrome): what a walk records (each call's stack, every
+      # script with its hash, wasm as bytes, storage at settle and at the end), that it hears every frame and worker,
+      # how it refuses, hands off and hides the launch mode. `#[ignore]`d because they need a browser; they need only
+      # that, so they run here, one at a time. A walk that can't start its browser fails (UNB-208).
+      - name: Test the engine's walks in a real browser
+        working-directory: unbrowse-browser/core
+        run: cargo test --locked -- --ignored --test-threads=1 --skip windows_process
       # Four tests time a fake browser or daemon against tight deadlines, two of them through a process-wide socket
       # directory, which a full parallel run can trip: they run one at a time after the rest.
       - name: Test the CLI
@@ -218,26 +225,18 @@ jobs:
           test_failed_lightpanda_initialization_disconnects_before_retry
           cross_origin_command_post_is_rejected_without_relaying_to_daemon
           same_origin_command_post_relays_without_wildcard_cors
-      # What an agent's script and an agent's commands can reach in a signed-in page, against a real browser: the
-      # session read as a stand-in, no markup or code sink into the page's own world, the activation guard under a
-      # poisoned page and a race, access keys. These are `#[ignore]`d with the rest of the e2e set, which needs things
-      # a runner doesn't have; they need only Chrome. A refactor once dropped one of these refusals and nothing that ran
-      # here noticed (the `srcdoc` property), so they run here by name. The larger stack is the e2e harness's need.
-      - name: Test what an agent can reach in a signed-in page, in a real browser
+      # Every `#[ignore]`d CLI test, against a real browser (the runner's Chrome), one at a time (UNB-208 step 10). They
+      # are `#[ignore]`d because they need a browser. Among them: what an agent's script and commands can reach in a
+      # signed-in page (a refactor once dropped one of those refusals and nothing that ran noticed: the `srcdoc`
+      # property), how a fill reaches React's and Vue's models and an emptied field is no success, and when a cover is
+      # no cover. Until 18 Nov only 13 ran by name and two went stale unseen. tests/ignored-not-run.txt names the ones a
+      # runner can't run and why (off in the Unbrowse build, no ffmpeg, or failing for a reason a later step owns). The
+      # larger stack is the e2e harness's need.
+      - name: Test the CLI in a real browser
         working-directory: unbrowse-browser/cli
         env:
           RUST_MIN_STACK: "16777216"
-        run: >-
-          cargo test --locked -- --ignored --test-threads=1
-          e2e_a_callers_script_reads_the_session_as_a_stand_in
-          e2e_an_access_key_reaches_no_script_address_in_any_frame
-          e2e_the_race_between_the_guard_and_the_click
-          e2e_what_the_agents_world_reaches_beyond_its_setters
-          e2e_no_markup_or_code_sink_reaches_the_pages_world
-          e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_world
-          e2e_every_member_named_html_is_refused_to_an_agents_script
-          e2e_hostile_page_capture_listener_and_builtin_poisoning
-          e2e_same_origin_reflection_runs_site_code_and_records_cookie
+        run: cargo test --locked -- --ignored --test-threads=1 $(sed -n 's/^\([a-z][a-z0-9_]*\)$/--skip \1/p' tests/ignored-not-run.txt)
 
   node:
     permissions:
@@ -285,6 +284,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The owner's live view of a page, in a real browser (UNB-208 W03): it follows the page to another site.
+      - name: Test the live view, in a real browser
+        run: cargo test --locked -p unbrowse-node-app --bin unbrowse-node -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site
       # Agents as an OS user of their own, for real: the user is made, reads none of the owner's secrets, runs a
       # program with its own token, and is removed (scripts/agent-user-e2e.sh).
       - name: Agents' OS user, end to end

@@ -81,6 +81,10 @@ pub fn chosen() -> Option<String> {
 /// never launches the browser of the machine it happens to run on, whatever path it takes there (a call's heal, a
 /// walled step, a sign-in, the agent's hands).
 pub fn current() -> Option<String> {
+    // A public peer never opens a browser: one would walk a page with whatever its profile holds.
+    if crate::remote::public_home() {
+        return None;
+    }
     #[cfg(test)]
     {
         NAMED.with(|named| named.borrow().clone())

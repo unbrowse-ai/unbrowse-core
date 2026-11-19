@@ -282,6 +282,9 @@ what broke staging that day.
 - **The merge scorecard.** No PR to staging merges if any of these is worse than staging: line coverage; the task
   gate; node memory on a fixed learn; first-learn time. Paste the scorecard in the PR: each number on staging and on
   the branch, with the commit and the date. A number that was not measured is written UNMEASURED and counts as worse.
+  Line coverage is checked for you: `Coverage, ratchet` (coverage.yml, `promotion_gate.py ratchet`) refuses a PR when
+  a gated part falls 0.05 points or more below the lowest of staging's last five runs, when the lines it adds or
+  changes in a gated part are under 98% covered, or when a part was not measured. It names the part, files and lines.
 - **A deconflicted merge re-runs the whole scorecard.** Lewis, 17 November 2026, named deconflicted merges as what
   broke staging. After any conflict resolution (a merge or rebase that needed hands), run every item of the scorecard
   again on the result before merging. The scorecard from before the conflict is void.
@@ -318,6 +321,36 @@ each task's own check. It runs before a promotion and on a PR's scorecard. It ke
 - Only a release/* branch may be PR'd into main. Do not open PRs into main unless explicitly asked to ship a release.
 
 CONTRIBUTING.md ("Branches and releases") says how each branch releases.
+
+## Self-merging PRs
+
+Lewis, 18 November 2026: port poteto's workflow (pstack's Autopilot-full) so agents merge their own PRs, with the rules
+held by `/contract`, not by prose. The gate is `~/.claude/skills/self-merge` (`pr-gate`, on PATH); setting it up on a
+repo is the `autopilot` skill. This repo's additions to the gate's policy are in `.github/self-merge.json`. It was
+proven first on `lekt9/hoysan-ops` (#22, #23, #24 merged through it).
+
+- **Agents never run a merge, approve a PR, or edit branch rules here.** Standing `/contract` guards in every
+  checkout's `.claude/contracts.jsonl` (worktrees inherit their main checkout's) refuse `gh pr merge`, the merge API,
+  `gh pr review --approve` and writes to branch protection or rulesets. `pr-gate merge` is the only way in. Lewis
+  can still merge by hand in his own terminal.
+- **A PR merges itself only when all eight cells hold at its head:** in scope (open, ready, into `staging` or a
+  `release/*` with a `fix:` title, not labelled `no-self-merge`); merge-ready (no conflicts, no unresolved review
+  threads, no review still requested); fresh (nothing landed on `staging` since it branched touches its files or which
+  checks run); CI green on the head; a PASS from a fresh agent that did not write it and ran the change, for this
+  exact patch (`git patch-id`; a swarm of three for new behaviour over 300 lines of code); the body's Verification
+  and Scorecard sections; no gate loosened without Lewis's countersign; and no new code comments where the policy
+  bans them.
+- **What needs Lewis's countersign:** workflows and anything under `.github/`, AGENTS.md and CLAUDE.md, lint and
+  coverage configs, settlement, chain and contract code, the vault, the root key's keystore, logins, the macOS
+  keychain, passkeys, cards and payment holds, `.deploy/`, the requirements ledger and the coverage exclusions, and any
+  added line that switches a check off (`#[ignore`, `.skip(`, `continue-on-error: true`, `#[allow(`, …). He runs the
+  countersign in his own shell (`!` prefix in Claude Code); an agent never does.
+- **The author runs:** `gh pr create` (ready, never draft), then `pr-gate contract`. The supervisor
+  (`pr-gate tick`, under `/loop 1h`) verifies it with a fresh agent, reruns a red check once, reports what waits on
+  Lewis, and names READY PRs; the agent judges each cell (`~/.claude/skills/contract/scripts/contract iterate`,
+  then `… _mark`) and runs `pr-gate merge`.
+- **A PR that asks for a person's decision waits for it.** Requesting steefpls' review (see below) holds the PR at
+  merge-ready until he answers.
 
 ## Review: when to ping steefpls
 

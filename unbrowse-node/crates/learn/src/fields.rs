@@ -811,6 +811,8 @@ pub fn frame_without_records(answer: &Value, fields: &[String]) -> bool {
     fn there(v: &Value, path: &[Step]) -> bool {
         match path.split_first() {
             None => true,
+            // A field named with its arguments left out (`search()`) is every key of that name, as `Tree::keep` reads it.
+            Some((Step::Key(k), rest)) if k.ends_with("()") => v.as_object().is_some_and(|m| m.iter().any(|(held, x)| field_key(held) == *k && there(x, rest))),
             Some((Step::Key(k), rest)) => v.get(k).is_some_and(|x| there(x, rest)),
             Some((Step::Each, rest)) => match v {
                 Value::Array(items) => items.is_empty() || items.iter().any(|x| there(x, rest)),
@@ -1256,6 +1258,18 @@ mod tests {
         let d = defaults(&all, "search homes", &["lisbon".into()]);
         assert!(d.iter().any(|p| p == "results.searchResults[].title"), "{d:?}");
         assert!(!d.iter().any(|p| p.contains("searchInput")), "{d:?}");
+    }
+
+    /// A list under a field keyed by what it was asked with (`searchEvents({"keyword":"x"})`, written `searchEvents()`)
+    /// is there in the next answer, whose key holds that answer's own arguments: the answer is no frame without records.
+    #[test]
+    fn a_list_under_a_field_keyed_by_its_arguments_is_there_in_the_next_answer() {
+        let answer = |word: &str, events: serde_json::Value| serde_json::json!({ "queries": { (format!("searchEvents({{\"keyword\":\"{word}\"}})")): { "data": { "events": events } } } });
+        let fields: Vec<String> = paths(&answer("first", serde_json::json!([{ "title": "a" }, { "title": "b" }]))).into_iter().map(|f| f.path).collect();
+        assert!(fields.iter().any(|f| f == "queries.searchEvents().data.events[].title"), "{fields:?}");
+        assert!(!frame_without_records(&answer("next", serde_json::json!([{ "title": "c" }])), &fields), "another word's answer holds its list");
+        assert!(!frame_without_records(&answer("none", serde_json::json!([])), &fields), "an empty list is there");
+        assert!(frame_without_records(&serde_json::json!({ "queries": { "searchEvents({\"keyword\":\"x\"})": { "status": "pending" } } }), &fields), "no list at all");
     }
 
     /// A field keyed by what it was asked with is one field: its path leaves the arguments out, and the same path

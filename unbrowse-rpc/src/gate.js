@@ -120,3 +120,17 @@ export async function privyUser(token, jwks, appId, nowS) {
   if (typeof claims.sub !== "string" || !claims.sub) return { why: "the token names no user" };
   return { user: claims.sub };
 }
+
+
+/** How long a Worker keeps a node's membership before asking the member list again: a member for minutes, since members
+ *  rarely leave; a refusal for seconds, so a node whose owner signs in a moment after it was refused is served at once.
+ *  Until 2026-11-18 a refusal was kept as long as a membership (5 minutes), and a node linked right after it started
+ *  stayed refused. */
+export const MEMBER_TTL_MS = 5 * 60 * 1000;
+export const NOT_MEMBER_TTL_MS = 10 * 1000;
+
+/** The cached answer for a node still good at `now`, or undefined when the member list must be asked. */
+export function cachedMember(hit, now) {
+  if (!hit) return undefined;
+  return now - hit.at < (hit.yes ? MEMBER_TTL_MS : NOT_MEMBER_TTL_MS) ? hit.yes : undefined;
+}

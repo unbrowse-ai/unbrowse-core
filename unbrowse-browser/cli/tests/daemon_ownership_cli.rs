@@ -195,3 +195,98 @@ fn a_close_with_nothing_to_close_starts_no_daemon() {
     assert!(String::from_utf8_lossy(&done.stdout).contains("\"closed\":true"), "{}", String::from_utf8_lossy(&done.stdout));
     assert!(!file(&tmp, "log").exists(), "a daemon was started to be closed");
 }
+
+/// Whether `pid` is a process still running: gone, or dead and not yet reaped (a zombie: a container's first process
+/// may never reap what it inherits), is not running.
+#[cfg(target_os = "linux")]
+fn running(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| !rest.starts_with('Z')))
+        .unwrap_or(false)
+}
+
+/// The running processes whose command line names `dir`: the browsers a daemon launched with its profile under it.
+#[cfg(target_os = "linux")]
+fn browsers_under(dir: &Path) -> Vec<u32> {
+    let dir = dir.to_string_lossy().to_string();
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .map(|c| String::from_utf8_lossy(&c).contains(&dir) && String::from_utf8_lossy(&c).contains("--user-data-dir"))
+                .unwrap_or(false)
+        })
+        .filter(|pid| running(*pid))
+        .collect()
+}
+
+/// B10 (UNB-208): a program that starts sessions for itself names itself (`AGENT_BROWSER_OWNER_PID`, as the unbrowse
+/// node does), and a daemon it started goes when that program does, however it ended: a node killed outright left
+/// its daemons running for their idle time, 30 minutes, each with a browser.
+#[test]
+fn a_daemon_goes_when_the_program_it_works_for_does() {
+    let tmp = TempDir::new().unwrap();
+    let mut owner = unrelated_process();
+    let mut cmd = Command::new(BIN);
+    isolated(&mut cmd, &tmp);
+    let mut daemon = Daemon(
+        cmd.env("AGENT_BROWSER_DAEMON", "1")
+            .env("AGENT_BROWSER_SESSION", SESSION)
+            .env("AGENT_BROWSER_OWNER_PID", owner.0.id().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the daemon's socket", || listening(&file(&tmp, "sock")));
+    thread::sleep(Duration::from_millis(1500));
+    assert!(!exited(&mut daemon), "the daemon went while the program it works for still runs");
+
+    let _ = owner.0.kill();
+    let _ = owner.0.wait();
+    wait_for("the daemon to go with the program it works for", || exited(&mut daemon));
+}
+
+/// Whatever a test found, the daemon and browsers it started under `.0` are stopped when it ends.
+#[cfg(target_os = "linux")]
+struct LeavesNothing(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for LeavesNothing {
+    fn drop(&mut self) {
+        let daemon = std::fs::read_to_string(self.0.join(format!("{SESSION}.pid"))).unwrap_or_default();
+        let left: Vec<String> = browsers_under(&self.0).iter().map(u32::to_string).chain(daemon.trim().parse::<u32>().ok().filter(|p| running(*p)).map(|p| p.to_string())).collect();
+        if !left.is_empty() {
+            let _ = Command::new("kill").arg("-9").args(&left).status();
+        }
+    }
+}
+
+/// B10 (UNB-208), with a browser: the daemon a node's command started, and the Chrome under it, are gone once the node
+/// is, and nothing of either is left running.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_browser_of_a_daemon_goes_with_the_program_it_works_for() {
+    let tmp = TempDir::new().unwrap();
+    let _leaves = LeavesNothing(tmp.path().to_path_buf());
+    let mut owner = unrelated_process();
+    let mut cli = Command::new(BIN);
+    isolated(&mut cli, &tmp);
+    let done = cli
+        .args(["--session", SESSION, "open", "data:text/html,<p>owned</p>"])
+        .env("AGENT_BROWSER_OWNER_PID", owner.0.id().to_string())
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "the browser didn't open: {}", String::from_utf8_lossy(&done.stderr));
+    let daemon: u32 = std::fs::read_to_string(file(&tmp, "pid")).unwrap().trim().parse().unwrap();
+    assert!(running(daemon));
+    assert!(!browsers_under(tmp.path()).is_empty(), "no browser under the daemon's home: the test sees nothing");
+
+    let _ = owner.0.kill();
+    let _ = owner.0.wait();
+    wait_for("the daemon to go with the program it works for", || !running(daemon));
+    wait_for("its browser to go too", || browsers_under(tmp.path()).is_empty());
+}

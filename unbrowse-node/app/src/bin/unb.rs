@@ -46,8 +46,10 @@
 //!                                           the same, to a node on another machine over the peer network, with no
 //!                                           gateway between (graph `gateway.direct`): each message goes over
 //!                                           `/unbrowse/mcp/1`, signed with the agent's token for that node alone. The
-//!                                           node's addresses: `unbrowse-node network addrs` on its machine, or
-//!                                           UNBROWSE_NODE_ADDRS
+//!                                           token is a key made for the peer network (`unbrowse-node remote peer key`
+//!                                           on the node's machine), in UNBROWSE_AGENT_TOKEN: no other key opens a node
+//!                                           over the peer network. The node's addresses: `unbrowse-node network addrs`
+//!                                           on its machine, or UNBROWSE_NODE_ADDRS
 //!
 //! Every request is signed with the agent's token (`unbrowse_core::signed`): the token never goes over the wire, and an
 //! answer is used only when the node signed it.
@@ -246,6 +248,11 @@ fn mcp_peer(peer: unbrowse_net::PeerId, addrs: Vec<unbrowse_net::Multiaddr>, tok
 
 /// One MCP message to the node over the peer network: its signed answer, the agent told why when there is none, or
 /// nothing for a notification.
+/// What the relay asks the node for: one JSON answer a message, which the node signs whole and the relay checks. A
+/// progress token never turns it into an event stream, which this relay doesn't read (UNB-221). The peer relay names
+/// no accept, which the node answers in JSON too.
+const RELAY_ACCEPT: (&str, &str) = ("accept", "application/json");
+
 async fn mcp_peer_one(
     client: &unbrowse_net::McpClient,
     peer: unbrowse_net::PeerId,
@@ -347,7 +354,8 @@ fn mcp_one(http: &reqwest::blocking::Client, base: &str, token: &str, message: &
     }
     let body = serde_json::to_vec(message).ok()?;
     let held = session.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let extra: Vec<(&str, &str)> = held.as_deref().map(|s| vec![("mcp-session-id", s)]).unwrap_or_default();
+    let mut extra = vec![RELAY_ACCEPT];
+    extra.extend(held.as_deref().map(|s| ("mcp-session-id", s)));
     let answer = match signed_client::send(reqwest::Method::POST, &format!("{base}/mcp"), token, Some(&body), &extra, Some(WAIT)) {
         Ok(a) => a,
         Err(signed_client::Failed::Send(e)) => return refuse(unanswered(&e, base, WAIT)),
@@ -1153,6 +1161,66 @@ mod tests {
     fn unb_waits_as_long_as_the_node_says_a_call_may_take() {
         let manifest: Value = serde_json::from_str(include_str!("../../../agent-api.json")).unwrap();
         assert_eq!(Some(WAIT.as_secs()), manifest["local"]["call_wait_secs"].as_u64());
+    }
+
+    /// A tool call that carries a progress token (every one Claude Code makes) gets its answer through `unb mcp`: the
+    /// relay asks for JSON, so a node that streams to clients reading streams answers it with one signed body (UNB-221).
+    /// The fake node here streams to any request that doesn't ask for JSON alone, as the node did for `*/*`.
+    #[test]
+    fn a_call_with_a_progress_token_gets_its_answer_through_the_relay() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use unbrowse_core::signed;
+        let token = "unb_000000000000000000000000000000000000000000000000";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let node = std::thread::spawn(move || {
+            let mut accepts = Vec::new();
+            for _ in 0..2 {
+                let (conn, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(conn.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let target = line.split(' ').nth(1).unwrap().to_string();
+                let (mut headers, mut length) = (std::collections::HashMap::new(), 0usize);
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    let Some((k, v)) = h.trim_end().split_once(':') else { break };
+                    let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    if k == "content-length" {
+                        length = v.parse().unwrap();
+                    }
+                    headers.insert(k, v);
+                }
+                let mut body = vec![0u8; length];
+                r.read_exact(&mut body).unwrap();
+                let (kind, reply, mac) = if target.starts_with("/v1/node/proof") {
+                    let q = url::Url::parse(&format!("http://x{target}")).unwrap();
+                    let challenge = hex::decode(q.query_pairs().find(|(k, _)| k == "challenge").unwrap().1.as_ref()).unwrap();
+                    ("application/json", json!({ "agents": [hex::encode(unbrowse_core::node_proof(token, port, &challenge))] }).to_string(), None)
+                } else {
+                    let accept = headers.get("accept").cloned().unwrap_or_default();
+                    accepts.push(accept.clone());
+                    let asked: Value = serde_json::from_slice(&body).unwrap();
+                    let answer = json!({ "jsonrpc": "2.0", "id": asked["id"], "result": { "content": [{ "type": "text", "text": "done" }] } }).to_string();
+                    let nonce = headers.get(signed::NONCE).unwrap();
+                    // JSON to a client asking for JSON alone, else a stream, as the node did for `*/*` before UNB-221.
+                    let json = accept == "application/json";
+                    let (kind, reply) = if json { ("application/json", answer.clone()) } else { ("text/event-stream", format!("data: {answer}\n\n")) };
+                    let hash = if json { signed::body_hash(answer.as_bytes()) } else { signed::STREAM.to_string() };
+                    (kind, reply, Some(hex::encode(signed::reply_mac(token, 200, &hash, nonce))))
+                };
+                let mac = mac.map(|m| format!("{}: {m}\r\n", signed::REPLY)).unwrap_or_default();
+                let mut conn = conn;
+                write!(conn, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\n{mac}content-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+            accepts
+        });
+        let call = json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "unbrowse_whoami", "arguments": {}, "_meta": { "progressToken": 4 } } });
+        let said = mcp_one(&client(WAIT), &base, token, &call, &std::sync::Mutex::new(None)).unwrap();
+        assert_eq!(said["result"]["content"][0]["text"], "done", "{said}");
+        assert_eq!(node.join().unwrap(), vec!["application/json".to_string()]);
     }
 
     #[test]

@@ -7,6 +7,9 @@
                           [--baseline test-banks/gate/promoted.json] [--rereads test-banks/gate/rereads.json]
                           [--slice test-banks/gate/slice.json] [--coverage-only | --tasks-only] [--md verdict.md]
   promotion_gate.py record --bank-results results.jsonl --bank bank.json --build vX.Y.Z --out promoted.json
+  promotion_gate.py ratchet --head summary.json [--base staging-summary.json ...] --diff pr.diff
+                            [--lcov PART=lcov.info ...] [--istanbul PART=coverage.json ...] [--coveragepy PART=coverage.json ...]
+                            [--exclusions docs/COVERAGE-EXCLUSIONS.md] [--root .] [--md ratchet.md]
 
 `coverage` turns the coverage tools' reports into one summary: line coverage per part, the files behind it, and the
 lines left out by the approved rows of docs/COVERAGE-EXCLUSIONS.md (nothing else is left out).
@@ -24,6 +27,17 @@ A task the site blocked (set_aside) is counted apart and is never a pass. With -
 read, against the slice's reference verdicts when promoted.json has none for them, and there is no floor: that is the
 check a pull request gets.
 
+`ratchet` is the check every pull request to staging gets, and it blocks the merge (Lewis, 18 Nov 2026: a hard block,
+not a report). It refuses:
+  - a gated part whose line coverage falls below staging's by RATCHET_TOLERANCE points or more, naming the files that
+    have more lines unrun than on staging;
+  - a gated part where the lines the pull request adds or changes are under 98% covered, naming each file and line;
+  - a gated part not measured on the pull request, or on none of the staging runs given: UNMEASURED is a finding,
+    never a pass; and a pull request whose diff did not reach the check.
+--base is staging's summaries, nearest first (coverage-base.sh fetches them); each part is compared with the lowest of
+the first RATCHET_BASES that measured it, so a staging run that lost a job, or whose browser run had a Chrome the pull
+request's did not, is not held against it. Staging is read with the pull request's exclusions, so a newly approved row is not a fall.
+
 `record` writes the promoted.json a promotion leaves behind: every task's verdict and the pass count, which is the
 next promotion's floor.
 
@@ -31,6 +45,7 @@ Standard library only: the release workflow runs this beside its signing keys, w
 """
 import argparse
 import fnmatch
+from fractions import Fraction
 import gzip
 import hashlib
 import json
@@ -40,6 +55,13 @@ import sys
 import time
 
 THRESHOLD = 98.0
+# A fall smaller than this many percentage points is not refused. Measured on 9 consecutive staging runs (18 Nov 2026),
+# in files no commit touched, timing-dependent tests moved the node by up to 14 lines (once 127) and browser core by 4:
+# 0.05 points is about 60 lines of the node and 5 of browser core, and under one line of either SDK, which never moved.
+RATCHET_TOLERANCE = Fraction(5, 100)
+# Each part is compared with the lowest of staging's last RATCHET_BASES runs that measured it, not only the newest:
+# Chrome starts in about half of CI's browser runs, so the browser CLI reads 67.92% or 62.15% on the same code.
+RATCHET_BASES = 5
 # Part name -> its directory. The gated ones are the goal's: the Rust workspaces and both SDKs. The rest are measured
 # and reported apart (the contracts, the Zig window), never gating.
 PARTS = {
@@ -143,27 +165,54 @@ def _pct(covered, total):
     return round(100.0 * covered / total, 2) if total else 0.0
 
 
+def _in_part(rel, part):
+    if rel is None or not rel.startswith(PARTS[part]) or DROPPED.search(rel[len(PARTS[part]):]):
+        return False
+    if part == "settlement" and not rel.startswith(SETTLEMENT_SOURCES):
+        return False  # forge reports its tests and scripts too; the contracts are src/
+    if part == "rust:unbrowse-node" and rel.startswith(PARTS["zig:window"]):
+        return False
+    return True
+
+
+def _excluded_by(rel, exclusions):
+    return next((g for g, _, _ in exclusions if fnmatch.fnmatch(rel, g)), None)
+
+
+def _part_of(rel):
+    return max((p for p, d in PARTS.items() if rel.startswith(d)), key=lambda p: len(PARTS[p]), default=None)
+
+
 def summarise(inputs, root, exclusions, commit=""):
-    files, excluded = {}, {}
+    files = {}
     for kind, part, path in inputs:
         for name, total, covered in _read(kind, path):
             rel = _relative(name, root, part)
-            if rel is None or not rel.startswith(PARTS[part]) or DROPPED.search(rel[len(PARTS[part]):]):
-                continue
-            if part == "settlement" and not rel.startswith(SETTLEMENT_SOURCES):
-                continue  # forge reports its tests and scripts too; the contracts are src/
-            if part == "rust:unbrowse-node" and rel.startswith(PARTS["zig:window"]):
-                continue
-            glob = next((g for g, _, _ in exclusions if fnmatch.fnmatch(rel, g)), None)
-            if glob:
-                excluded.setdefault(glob, [0, 0])
-                excluded[glob][0] += total
-                excluded[glob][1] += total - covered
-                continue
-            files[rel] = [total, covered]
+            if _in_part(rel, part):
+                files[rel] = [total, covered]
+    summary = {"commit": commit, "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+               "threshold": THRESHOLD, "excluded": [], "files": files}
+    return resummarise(summary, exclusions)
+
+
+def resummarise(summary, exclusions):
+    """The summary's per-part numbers rebuilt from its files, leaving out what an approved exclusion matches. The
+    ratchet reads staging's summaries this way, with the pull request's exclusions, so both sides count alike."""
+    files = {}
+    excluded = {e["glob"]: [e["lines"], e["uncovered"]] for e in summary.get("excluded", [])}
+    for rel, (total, covered) in summary.get("files", {}).items():
+        glob = _excluded_by(rel, exclusions)
+        if glob:
+            excluded.setdefault(glob, [0, 0])
+            excluded[glob][0] += total
+            excluded[glob][1] += total - covered
+            continue
+        files[rel] = [total, covered]
     parts = {}
     for rel, (total, covered) in sorted(files.items()):
-        part = max((p for p, d in PARTS.items() if rel.startswith(d)), key=lambda p: len(PARTS[p]))
+        part = _part_of(rel)
+        if part is None:
+            continue
         entry = parts.setdefault(part, {"covered": 0, "total": 0, "gated": part in GATED_PARTS})
         entry["covered"] += covered
         entry["total"] += total
@@ -177,18 +226,16 @@ def summarise(inputs, root, exclusions, commit=""):
         for s in entry.get("sub", {}).values():
             s["pct"] = _pct(s["covered"], s["total"])
     rust = [parts[p] for p in parts if p.startswith("rust:")]
-    summary = {
-        "commit": commit,
-        "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "threshold": THRESHOLD,
+    out = dict(summary)
+    out.update({
         "parts": parts,
         "rust_all": {"covered": sum(p["covered"] for p in rust), "total": sum(p["total"] for p in rust)},
         "excluded": [{"glob": g, "lines": t, "uncovered": u} for g, (t, u) in sorted(excluded.items())],
         "unmeasured": sorted(p for p in PARTS if p not in parts),
         "files": files,
-    }
-    summary["rust_all"]["pct"] = _pct(summary["rust_all"]["covered"], summary["rust_all"]["total"])
-    return summary
+    })
+    out["rust_all"]["pct"] = _pct(out["rust_all"]["covered"], out["rust_all"]["total"])
+    return out
 
 
 def coverage_markdown(summary):
@@ -209,6 +256,178 @@ def coverage_markdown(summary):
         rows.append("Left out by docs/COVERAGE-EXCLUSIONS.md: " + "; ".join(
             f"`{e['glob']}` ({e['lines']} lines)" for e in summary["excluded"]))
     return "\n".join(rows)
+
+
+# ------------------------------------------------------------------------------------------------------ the ratchet
+
+
+def parse_diff(text):
+    """{path: lines} a pull request adds or changes: the new side's lines of `git diff --unified=0`. A deleted file
+    has none."""
+    changed, path, prev = {}, None, ""
+    for line in text.splitlines():
+        if line.startswith("+++ ") and prev.startswith("--- "):
+            target = line[4:].strip().strip('"')
+            path = target[2:] if target.startswith("b/") else None
+        elif line.startswith("@@ ") and path:
+            m = re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", line)
+            if m:
+                start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+                if count:
+                    changed.setdefault(path, set()).update(range(start, start + count))
+        prev = line
+    return changed
+
+
+def _read_lines(kind, path):
+    """Yield (file, {line: ran}) from one report that has lines (llvm-cov's summary export has none: use its lcov)."""
+    with (gzip.open(path, "rt") if path.endswith(".gz") else open(path)) as f:
+        if kind == "lcov":
+            name, hits = None, {}
+            for line in f:
+                line = line.strip()
+                if line.startswith("SF:"):
+                    name, hits = line[3:], {}
+                elif line.startswith("DA:") and name:
+                    n, count = line[3:].split(",")[:2]
+                    hits[int(n)] = hits.get(int(n), False) or int(count) > 0
+                elif line == "end_of_record" and name:
+                    yield name, hits
+                    name = None
+            return
+        data = json.load(f)
+    if kind == "istanbul":
+        for name, entry in data.items():
+            if name == "total" or "statementMap" not in entry:
+                continue
+            hits = {}
+            for sid, loc in entry["statementMap"].items():
+                n = loc["start"]["line"]
+                hits[n] = hits.get(n, False) or entry["s"][sid] > 0
+            yield name, hits
+    elif kind == "coveragepy":
+        for name, entry in data["files"].items():
+            hits = {n: False for n in entry.get("missing_lines", [])}
+            hits.update({n: True for n in entry.get("executed_lines", [])})
+            yield name, hits
+    else:
+        raise ValueError(f"a {kind} report has no lines for the ratchet; give the part's lcov report")
+
+
+def diff_coverage(changed, inputs, root, exclusions):
+    """{part: {covered, total, files: {file: {covered, total, missed}}}} over the lines a pull request adds or changes
+    that the coverage tools can count (a comment or a blank line is not one). Excluded files are left out."""
+    hits = {}
+    for kind, part, path in inputs:
+        for name, lines in _read_lines(kind, path):
+            rel = _relative(name, root, part)
+            if not _in_part(rel, part) or rel not in changed or _excluded_by(rel, exclusions):
+                continue
+            mine = hits.setdefault(rel, {})
+            for n, ran in lines.items():
+                mine[n] = mine.get(n, False) or ran
+    out = {}
+    for rel, lines in sorted(hits.items()):
+        new = sorted(n for n in changed[rel] if n in lines)
+        if not new:
+            continue
+        missed = [n for n in new if not lines[n]]
+        entry = out.setdefault(_part_of(rel), {"covered": 0, "total": 0, "files": {}})
+        entry["files"][rel] = {"covered": len(new) - len(missed), "total": len(new), "missed": missed}
+        entry["covered"] += len(new) - len(missed)
+        entry["total"] += len(new)
+    return out
+
+
+def _ranges(numbers):
+    out, start = [], None
+    for i, n in enumerate(numbers):
+        if start is None:
+            start = n
+        if i + 1 == len(numbers) or numbers[i + 1] != n + 1:
+            out.append(str(start) if start == n else f"{start}-{n}")
+            start = None
+    return ",".join(out)
+
+
+def _fell(base, head):
+    return (Fraction(base["covered"], base["total"]) - Fraction(head["covered"], head["total"])) * 100 \
+        >= RATCHET_TOLERANCE
+
+
+def _more_unrun(base_summary, head_summary, part, limit=10):
+    grew = []
+    for rel, (total, covered) in head_summary["files"].items():
+        if _part_of(rel) != part:
+            continue
+        before = base_summary["files"].get(rel)
+        more = (total - covered) - ((before[0] - before[1]) if before else 0)
+        if more > 0:
+            grew.append((-more, rel))
+    if not grew:
+        return "no file has more lines unrun than on staging: covered lines were removed"
+    grew.sort()
+    shown = ", ".join(f"{rel} (+{-more} unrun)" for more, rel in grew[:limit])
+    return shown + (f" and {len(grew) - limit} more" if len(grew) > limit else "")
+
+
+def touched_parts(changed, exclusions):
+    """The gated parts whose counted files a diff touches."""
+    out = set()
+    for rel in changed:
+        part = _part_of(rel)
+        if part in GATED_PARTS and _in_part(rel, part) and not _excluded_by(rel, exclusions):
+            out.add(part)
+    return out
+
+
+def ratchet(head, bases, new_lines, exclusions, unmeasured_new=()):
+    """(problems, lines): head is the pull request's summary (None when none reached the check), bases staging's,
+    nearest first; new_lines diff_coverage's answer, or None when no diff reached the check; unmeasured_new the parts
+    the diff touches that no line report reached."""
+    head = resummarise(head, exclusions) if head else None
+    bases = [resummarise(b, exclusions) for b in bases]
+    problems = []
+    lines = [f"coverage ratchet: pull request {(head or {}).get('commit', '')[:8] or 'UNMEASURED'} against the lowest "
+             f"of staging's last {RATCHET_BASES} measured runs; a part may not fall {float(RATCHET_TOLERANCE):.2f} points "
+             f"or more, and its new lines are {THRESHOLD:.0f}% covered"]
+    for name in GATED_PARTS:
+        h = head["parts"].get(name) if head else None
+        h = h if h and h["total"] else None
+        measured = [b for b in bases if b["parts"].get(name, {}).get("total")][:RATCHET_BASES]
+        base_summary = min(measured, key=lambda b: Fraction(b["parts"][name]["covered"], b["parts"][name]["total"]),
+                           default=None)
+        b = base_summary["parts"][name] if base_summary else None
+        n = (new_lines or {}).get(name)
+        row = f"  {name:20} " + (f"{h['pct']:6.2f}% {h['covered']}/{h['total']}" if h else "UNMEASURED")
+        row += "  staging " + (f"{b['pct']:6.2f}% ({base_summary.get('commit', '')[:8]})" if b else "UNMEASURED")
+        row += "  new lines " + (f"{_pct(n['covered'], n['total']):.2f}% {n['covered']}/{n['total']}" if n else
+                                 ("UNMEASURED" if new_lines is None or name in unmeasured_new else "none"))
+        lines.append(row)
+        if not h:
+            problems.append(f"coverage ratchet: {name} UNMEASURED on this pull request (its coverage job failed, was "
+                            f"skipped or wrote no report): a part not measured is a finding, never a pass")
+        elif not b:
+            problems.append(f"coverage ratchet: {name} UNMEASURED on staging (none of the {len(bases)} staging "
+                            f"summaries read measured it), so a fall cannot be ruled out")
+        elif _fell(b, h):
+            problems.append(f"coverage ratchet: {name} fell from {b['pct']:.2f}% ({b['covered']}/{b['total']}, staging "
+                            f"{base_summary.get('commit', '')[:8]}) to {h['pct']:.2f}% ({h['covered']}/{h['total']}); "
+                            f"{_more_unrun(base_summary, head, name)}")
+        if name in unmeasured_new:
+            problems.append(f"coverage ratchet: {name} lines this pull request adds or changes are UNMEASURED (no "
+                            f"line report of that part reached the check)")
+        elif n and n["total"] and not _meets(n):
+            short = sorted(((-len(f["missed"]), rel, f) for rel, f in n["files"].items() if f["missed"]))
+            files = "; ".join(f"{rel} lines {_ranges(f['missed'])}" for _, rel, f in short[:10])
+            more = f"; and {len(short) - 10} more files" if len(short) > 10 else ""
+            problems.append(f"coverage ratchet: {name} lines this pull request adds or changes are "
+                            f"{_pct(n['covered'], n['total']):.2f}% covered ({n['covered']}/{n['total']}), under "
+                            f"{THRESHOLD:.0f}%; not run: {files}{more}")
+    if new_lines is None:
+        problems.append("coverage ratchet: the lines this pull request adds or changes are UNMEASURED (no diff reached "
+                        "the check)")
+    return problems, lines
 
 
 # ------------------------------------------------------------------------------------------------------ the gate
@@ -358,10 +577,10 @@ def cmd_check(a):
     return 1 if problems else 0
 
 
-def cmd_coverage(a):
+def _inputs(a, kinds):
     inputs = []
-    for kind in ("llvm", "istanbul", "coveragepy", "lcov"):
-        for spec in getattr(a, kind) or []:
+    for kind in kinds:
+        for spec in getattr(a, kind, None) or []:
             part, _, path = spec.partition("=")
             if part not in PARTS:
                 raise SystemExit(f"unknown part {part}; parts: {', '.join(PARTS)}")
@@ -369,6 +588,32 @@ def cmd_coverage(a):
                 inputs.append((kind, part, path))
             else:
                 print(f"no report at {path}: {part} UNMEASURED", file=sys.stderr)
+    return inputs
+
+
+def cmd_ratchet(a):
+    head = _load_json(a.head)
+    bases = [s for s in (_load_json(p) for p in a.base or []) if s]
+    exclusions = load_exclusions(open(a.exclusions).read()) if a.exclusions else []
+    new_lines, unmeasured_new = None, []
+    if a.diff and os.path.exists(a.diff):
+        with open(a.diff) as f:
+            changed = parse_diff(f.read())
+        inputs = _inputs(a, ("lcov", "istanbul", "coveragepy"))
+        new_lines = diff_coverage(changed, inputs, a.root, exclusions)
+        unmeasured_new = sorted(touched_parts(changed, exclusions) - {part for _, part, _ in inputs})
+    problems, lines = ratchet(head, bases, new_lines, exclusions, unmeasured_new)
+    verdict = f"RATCHET_REFUSED: {len(problems)} rule(s) unmet" if problems else "RATCHET_OK"
+    out = lines + [f"REFUSE {p}" for p in problems] + [verdict]
+    print("\n".join(out))
+    if a.md:
+        with open(a.md, "w") as f:
+            f.write("```\n" + "\n".join(out) + "\n```\n")
+    return 1 if problems else 0
+
+
+def cmd_coverage(a):
+    inputs = _inputs(a, ("llvm", "istanbul", "coveragepy", "lcov"))
     exclusions = load_exclusions(open(a.exclusions).read()) if a.exclusions else []
     summary = summarise(inputs, a.root, exclusions, commit=a.commit or "")
     with open(a.out, "w") as f:
@@ -420,8 +665,17 @@ def main(argv=None):
     r.add_argument("--bank-results", required=True)
     r.add_argument("--build", required=True)
     r.add_argument("--out", required=True)
+    t = sub.add_parser("ratchet")
+    t.add_argument("--root", default=".")
+    t.add_argument("--head", required=True)
+    t.add_argument("--base", action="append", metavar="SUMMARY")
+    t.add_argument("--diff")
+    for kind in ("lcov", "istanbul", "coveragepy"):
+        t.add_argument(f"--{kind}", action="append", metavar="PART=PATH")
+    t.add_argument("--exclusions")
+    t.add_argument("--md")
     a = ap.parse_args(argv)
-    return {"coverage": cmd_coverage, "check": cmd_check, "record": cmd_record}[a.cmd](a)
+    return {"coverage": cmd_coverage, "check": cmd_check, "record": cmd_record, "ratchet": cmd_ratchet}[a.cmd](a)
 
 
 if __name__ == "__main__":

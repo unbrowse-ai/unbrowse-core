@@ -907,6 +907,100 @@ mod tests {
         release(&["long-poll.invalid"]);
     }
 
+    /// A SOCKS5 upstream that asks for a user and password, takes `user:pass` only, and answers each connect in turn
+    /// with the status and address form in `replies`. It keeps the methods offered and each address asked.
+    fn fake_upstream_with_login(user: &'static str, pass: &'static str, replies: Vec<(u8, u8)>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep = seen.clone();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let mut head = [0u8; 2];
+            s.read_exact(&mut head).unwrap();
+            let mut methods = vec![0u8; head[1] as usize];
+            s.read_exact(&mut methods).unwrap();
+            keep.lock().unwrap().push(format!("methods {methods:?}"));
+            s.write_all(&[5, 2]).unwrap();
+            let mut n = [0u8; 2];
+            s.read_exact(&mut n).unwrap();
+            let mut u = vec![0u8; n[1] as usize];
+            s.read_exact(&mut u).unwrap();
+            let mut pl = [0u8; 1];
+            s.read_exact(&mut pl).unwrap();
+            let mut pw = vec![0u8; pl[0] as usize];
+            s.read_exact(&mut pw).unwrap();
+            if u != user.as_bytes() || pw != pass.as_bytes() {
+                let _ = s.write_all(&[1, 1]);
+                return;
+            }
+            s.write_all(&[1, 0]).unwrap();
+            for (status, form) in replies {
+                let mut req = [0u8; 4];
+                if s.read_exact(&mut req).is_err() {
+                    return;
+                }
+                let asked = if req[3] == 4 {
+                    let mut a = [0u8; 16];
+                    s.read_exact(&mut a).unwrap();
+                    std::net::IpAddr::from(a).to_string()
+                } else {
+                    let mut a = [0u8; 4];
+                    s.read_exact(&mut a).unwrap();
+                    std::net::IpAddr::from(a).to_string()
+                };
+                let mut p = [0u8; 2];
+                s.read_exact(&mut p).unwrap();
+                keep.lock().unwrap().push(format!("{asked} {}", u16::from_be_bytes(p)));
+                let mut reply = vec![5u8, status, 0, form];
+                match form {
+                    1 => reply.extend_from_slice(&[10, 0, 0, 1]),
+                    4 => reply.extend_from_slice(&[0u8; 16]),
+                    3 => {
+                        reply.push(12);
+                        reply.extend_from_slice(b"exit.example");
+                    }
+                    _ => {}
+                }
+                reply.extend_from_slice(&[0, 80]);
+                s.write_all(&reply).unwrap();
+            }
+            let mut rest = [0u8; 1];
+            let _ = s.read(&mut rest);
+        });
+        (port, seen)
+    }
+
+    fn chained(upstream: &str, addrs: &[SocketAddr]) -> bool {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(chain(upstream, addrs)).is_some()
+    }
+
+    /// A pinned site's upstream that asks for a login gets the user and password its URL names. Each address this
+    /// proxy checked is asked in turn, IPv6 in its own form, until the upstream opens one, whatever address form its
+    /// answer is written in.
+    #[test]
+    fn an_upstream_that_asks_for_a_login_gets_the_urls_and_each_checked_address_in_turn() {
+        let v6: SocketAddr = "[2001:db8::7]:443".parse().unwrap();
+        let v4: SocketAddr = "192.0.2.10:443".parse().unwrap();
+        let (port, seen) = fake_upstream_with_login("exit-user", "s3cret", vec![(5, 4), (0, 3)]);
+        assert!(chained(&format!("socks5://exit-user:s3cret@127.0.0.1:{port}"), &[v6, v4]), "the second address is open");
+        assert_eq!(*seen.lock().unwrap(), ["methods [0, 2]", "2001:db8::7 443", "192.0.2.10 443"]);
+    }
+
+    /// A login the upstream refuses, an answer in no address form, or an upstream that speaks no SOCKS5 opens nothing.
+    #[test]
+    fn a_refused_login_an_unreadable_answer_or_another_scheme_opens_nothing() {
+        let v4: SocketAddr = "192.0.2.10:443".parse().unwrap();
+        let (port, _) = fake_upstream_with_login("exit-user", "s3cret", vec![(0, 1)]);
+        assert!(!chained(&format!("socks5://exit-user:wrong@127.0.0.1:{port}"), &[v4]));
+        let (port, seen) = fake_upstream_with_login("exit-user", "s3cret", vec![(0, 9)]);
+        assert!(!chained(&format!("socks5h://exit-user:s3cret@127.0.0.1:{port}"), &[v4]), "an answer in no address form");
+        assert_eq!(seen.lock().unwrap().len(), 2, "the address was asked");
+        let (port, seen) = fake_upstream_with_login("exit-user", "s3cret", vec![]);
+        assert!(!chained(&format!("http://exit-user:s3cret@127.0.0.1:{port}"), &[v4]), "only socks5 carries a pinned site");
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent to it");
+    }
+
     #[test]
     fn a_pinned_site_leaves_through_its_upstream() {
         let _setting = setting();
@@ -1065,5 +1159,115 @@ mod tests {
             }
         }
         crate::egress::allow_private(false);
+    }
+
+    /// An echo on an address of its own: whatever four bytes it is sent, it answers `pong`.
+    fn pong_site() -> std::net::SocketAddr {
+        let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = echo.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in echo.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut b = [0u8; 4];
+                if s.read_exact(&mut b).is_ok() {
+                    let _ = s.write_all(b"pong");
+                }
+            }
+        });
+        at
+    }
+
+    /// Opens a SOCKS5 CONNECT with the address bytes the caller gives (`kind` 1, 3 or 4), reads the 10-byte answer, and
+    /// then says `ping` and returns what comes back: `None` where the proxy refused.
+    fn ask_and_ping(proxy: u16, kind: u8, address: &[u8], port: u16) -> Option<Vec<u8>> {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(&[5, 1, 0]).unwrap();
+        let mut two = [0u8; 2];
+        s.read_exact(&mut two).unwrap();
+        let mut req = vec![5u8, 1, 0, kind];
+        req.extend_from_slice(address);
+        req.extend_from_slice(&port.to_be_bytes());
+        s.write_all(&req).unwrap();
+        let mut answer = [0u8; 10];
+        s.read_exact(&mut answer).ok()?;
+        if answer[1] != 0 { return None; }
+        s.write_all(b"ping").unwrap();
+        let mut back = Vec::new();
+        let _ = s.take(4).read_to_end(&mut back);
+        Some(back)
+    }
+
+    /// A tunnel carries bytes both ways, for a call and for a browser: what the client sends reaches the site and what
+    /// the site answers comes back, plainly addressed and through a pinned site's upstream.
+    #[test]
+    fn a_tunnel_carries_bytes_both_ways() {
+        let _setting = setting();
+        let at = pong_site();
+        let proxy = start(Carries::Calls, None).expect("the proxy starts");
+        assert_eq!(ask_and_ping(proxy, 1, &[127, 0, 0, 1], at.port()).as_deref(), Some(&b"pong"[..]), "a call's tunnel");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let upstream = fake_upstream(seen.clone());
+        pin_all(std::collections::BTreeMap::from([("127.0.0.1".to_string(), format!("socks5://127.0.0.1:{upstream}"))]));
+        let through = ask_and_ping(proxy, 1, &[127, 0, 0, 1], at.port());
+        pin_all(Default::default());
+        assert_eq!(through.as_deref(), Some(&b"pong"[..]), "a pinned site's tunnel");
+        assert!(!seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty(), "it went through the upstream");
+    }
+
+    /// A pinned site whose upstream doesn't carry it is refused, and the client is told so: nothing leaves by the
+    /// address the owner didn't pin, and the client doesn't wait.
+    #[test]
+    fn a_pinned_site_whose_upstream_is_down_is_refused() {
+        let _setting = setting();
+        let at = pong_site();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        pin_all(std::collections::BTreeMap::from([("127.0.0.1".to_string(), format!("socks5://127.0.0.1:{closed}"))]));
+        let proxy = start(Carries::Calls, None).expect("the proxy starts");
+        let carried = connect_through(proxy, "127.0.0.1", at.port());
+        pin_all(Default::default());
+        assert!(!carried, "the upstream didn't carry it, so nothing was");
+    }
+
+    /// A client that offers no way of greeting this proxy accepts (only a login) is told no method fits, and is not
+    /// carried anywhere.
+    #[test]
+    fn a_client_that_offers_only_a_login_is_told_no_method_fits() {
+        let proxy = start(Carries::Calls, None).expect("the proxy starts");
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(&[5, 1, 2]).unwrap();
+        let mut two = [0u8; 2];
+        s.read_exact(&mut two).unwrap();
+        assert_eq!(two, [5, 0xFF]);
+    }
+
+    /// A browser that asks for an address in its IPv6 form is read whole: the proxy names the address as the sixteen
+    /// bytes it was given, and carries the connection to the target that name stands for.
+    #[test]
+    fn an_address_asked_for_in_its_ipv6_form_is_read_whole() {
+        let at = pong_site();
+        let host = "2001:db8::7";
+        TARGETS.lock().unwrap().push((host.to_string(), at));
+        let proxy = start(Carries::Browser, None).expect("the proxy starts");
+        let address = "2001:db8::7".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let back = ask_and_ping(proxy, 4, &address, 443);
+        TARGETS.lock().unwrap().retain(|(h, _)| h != host);
+        assert_eq!(back.as_deref(), Some(&b"pong"[..]));
+    }
+
+    /// A write the site doesn't take ends the copy with that error, rather than going on reading what the page sends.
+    #[test]
+    fn a_copy_ends_when_the_site_takes_no_more() {
+        use tokio::io::AsyncWriteExt;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (mut page, mut page_end) = tokio::io::duplex(1024);
+            let (mut site_end, site) = tokio::io::duplex(1024);
+            drop(site);
+            page.write_all(b"data").await.unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(5), forward(&mut page_end, &mut site_end, None, "gone.invalid", 0)).await.expect("the copy ended, not waited on the page");
+            assert!(ended.is_err(), "{ended:?}");
+        });
     }
 }
