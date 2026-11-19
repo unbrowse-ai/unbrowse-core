@@ -75,6 +75,7 @@ pub fn flush(state: &mut DaemonState, all: bool) {
             unread.iter().for_each(|id| log.queue(id));
         }
     }
+    let pages = state.browser.as_ref().map(|b| b.pages_list()).unwrap_or_default();
     let Some(log) = state.capture.as_mut() else { return };
     let due = if all { log.drain_pending() } else { log.settled() };
     for request_id in due {
@@ -90,10 +91,23 @@ pub fn flush(state: &mut DaemonState, all: bool) {
         };
         let t = entry.seen_at;
         let resource_type = entry.resource_type.clone();
+        let tab = tab_of_session(&pages, entry.hop.session());
         if let Some(log) = state.capture.as_mut() {
-            log.write(json!({ "type": "exchange", "t": t, "resourceType": resource_type, "entry": har_entry_to_json(entry) }));
+            let mut line = json!({ "type": "exchange", "t": t, "resourceType": resource_type, "entry": har_entry_to_json(entry) });
+            if let Some(tab) = tab {
+                line["tab"] = json!(tab);
+            }
+            log.write(line);
         }
     }
+}
+
+/// The label of the tab whose page a request was seen on (its DevTools session is the page's own), so a reader can
+/// tell one tab's requests from another's in a log the site's tabs share. None for a frame's or a worker's session, a
+/// tab with no label, or a session not known.
+pub(crate) fn tab_of_session(pages: &[super::browser::PageInfo], session: Option<&str>) -> Option<String> {
+    let session = session?;
+    pages.iter().find(|p| p.session_id == session).and_then(|p| p.label.clone())
 }
 
 /// Logs a page-driving action, stamped with the moment before it runs. For typed text, also
@@ -148,6 +162,17 @@ pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) -> O
     let field = match (action, selector) {
         ("fill" | "type" | "select", Some(sel)) => field_name(state, sel).await,
         _ => None,
+    };
+    // A choice made by a click is the caller's value as much as text they typed: a radio or a box that a form sends
+    // by its name and its value (`size=medium`). The step is logged with both, as a fill is, so a route learned from
+    // it takes the choice as an input and does not send the first choice ever after.
+    let chosen = match (action, selector) {
+        ("click" | "check", Some(sel)) => chosen_control(state, sel).await,
+        _ => None,
+    };
+    let (field, value) = match chosen {
+        Some((name, sent)) => (Some(name), Some(Value::String(sent))),
+        None => (field, value),
     };
     // What finds the element again on a later visit: a snapshot's ref names it for that snapshot alone.
     let locator = match selector {
@@ -269,6 +294,25 @@ pub(super) async fn element_locator(state: &DaemonState, selector: &str) -> Opti
         .await
         .ok()
         .and_then(|r| r.get("result")?.get("value")?.as_str().map(String::from))
+}
+
+/// The name and the value a form sends for the control at `selector`, when a click on it is a choice: a radio or a
+/// checkbox with a name, or the label that stands for one. None for anything else a click lands on.
+async fn chosen_control(state: &DaemonState, selector: &str) -> Option<(String, String)> {
+    let mgr = state.browser.as_ref()?;
+    let session_id = mgr.active_session_id().ok()?;
+    let (object_id, sid) = super::element::resolve_element_object_id(&mgr.client, session_id, &state.ref_map, selector, &state.iframe_sessions).await.ok()?;
+    let read = "function() { \
+        const of = (e) => e && e.tagName === 'INPUT' && (e.type === 'radio' || e.type === 'checkbox') && e.name ? e : null; \
+        const e = of(this) || of(this.control) || (this.querySelector ? of(this.querySelector('input[type=radio], input[type=checkbox]')) : null); \
+        return e ? [String(e.name).slice(0, 80), String(e.value).slice(0, 200)] : null; }";
+    let said = mgr
+        .client
+        .send_command("Runtime.callFunctionOn", Some(json!({ "objectId": object_id, "functionDeclaration": read, "returnByValue": true })), Some(&sid))
+        .await
+        .ok()?;
+    let pair = said.get("result")?.get("value")?.as_array()?;
+    Some((pair.first()?.as_str()?.to_string(), pair.get(1)?.as_str()?.to_string())).filter(|(name, _)| !name.is_empty())
 }
 
 async fn field_name(state: &DaemonState, selector: &str) -> Option<String> {
@@ -405,9 +449,27 @@ pub fn socket_line(method: &str, params: &Value) -> Option<Value> {
     }
 }
 
+/// A download the page started, as a capture line: the file's address and the name the browser will save it under.
+/// The browser never finishes loading a download as an answer, so no exchange is written for one; this line is what
+/// says a step downloaded a file.
+pub fn download_line(params: &Value) -> Option<Value> {
+    let url = params.get("url").and_then(Value::as_str)?;
+    let name = params.get("suggestedFilename").and_then(Value::as_str).unwrap_or_default();
+    Some(json!({ "type": "download", "t": now_secs(), "url": url, "name": name }))
+}
+
 #[cfg(test)]
 mod unread_tests {
     use super::*;
+
+    /// A download's event is written with its address and the name it is saved under; an event naming no address
+    /// writes nothing.
+    #[test]
+    fn a_download_the_page_started_is_a_capture_line() {
+        let line = download_line(&json!({ "frameId": "F", "guid": "g", "url": "https://files.example/q3", "suggestedFilename": "q3.pdf" })).unwrap();
+        assert_eq!((line["type"].as_str(), line["url"].as_str(), line["name"].as_str()), (Some("download"), Some("https://files.example/q3"), Some("q3.pdf")));
+        assert!(download_line(&json!({ "guid": "g" })).is_none());
+    }
 
     /// A password is a credential on whichever command brings it, and HTTP Basic's is carried in the form its header sends.
     #[test]
@@ -445,6 +507,27 @@ mod unread_tests {
         let log = std::fs::read_to_string(dir.path().join("walk.jsonl")).unwrap();
         assert_eq!(log.lines().count(), 1, "{log}");
         assert!(log.contains("answered"), "{log}");
+    }
+
+    /// A request is written with the label of the tab whose page sent it: two tabs on one site share a log, and a
+    /// reader of one tab's step reads that tab's requests only. A frame's session, or a tab with no label, names none.
+    #[test]
+    fn a_request_names_the_tab_that_sent_it() {
+        let page = |label: Option<&str>, session: &str| super::super::browser::PageInfo {
+            tab_id: 1,
+            label: label.map(String::from),
+            target_id: format!("target-{session}"),
+            session_id: session.to_string(),
+            url: "https://shop.example/".into(),
+            title: String::new(),
+            target_type: "page".into(),
+        };
+        let pages = [page(Some("ua"), "s-a"), page(Some("ub"), "s-b"), page(None, "s-c")];
+        assert_eq!(tab_of_session(&pages, Some("s-a")).as_deref(), Some("ua"));
+        assert_eq!(tab_of_session(&pages, Some("s-b")).as_deref(), Some("ub"));
+        assert_eq!(tab_of_session(&pages, Some("s-c")), None, "no label");
+        assert_eq!(tab_of_session(&pages, Some("frame-session")), None, "a frame's own session");
+        assert_eq!(tab_of_session(&pages, None), None);
     }
 
     /// A call whose answer nobody read is written once it has waited, or as the session closes; one with no answer yet,

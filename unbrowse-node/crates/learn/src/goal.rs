@@ -79,9 +79,18 @@ pub fn fields(goal: &str) -> Vec<Field> {
 
 /// The shape a field's word names. The word, not a site: what a price, a link or a date looks like is the same
 /// everywhere.
+/// The words that say a number is what a thing costs, in a goal's own words and in a key's: one list for both, so
+/// a goal that asks for fares is answered by a call that names them prices.
+pub const COSTS: [&str; 5] = ["price", "fare", "cost", "amount", "fee"];
+
+/// Whether a key's word names a cost: the word itself, or its plural.
+pub fn names_a_cost(word: &str) -> bool {
+    COSTS.iter().any(|c| word == *c || word.strip_suffix('s') == Some(c))
+}
+
 fn shape_of(word: &str) -> Shape {
     let stem = stem(word);
-    if ["price", "cost", "fare", "fee", "amount"].contains(&stem) {
+    if COSTS.contains(&stem) {
         Shape::Money
     } else if ["link", "url", "href"].contains(&stem) {
         Shape::Link
@@ -348,6 +357,9 @@ impl Read {
             (f.shape != Shape::Money || *amount)
                 && ((k.iter().any(|w| w.starts_with(stem)) && !(f.now && over_a_span(k))) || (f.now && k.iter().any(|w| TRADED.contains(&w.as_str()))))
         })
+            // What a thing costs is asked for in one word and handed over under another: a goal's `fares` is an
+            // answer's `price`, an amount under a key that names any cost.
+            || (f.shape == Shape::Money && !f.now && self.keys.iter().any(|(k, amount)| *amount && k.iter().any(|w| names_a_cost(w))))
             || match f.shape {
                 Shape::Money => self.money,
                 Shape::Link => self.link,
@@ -528,6 +540,21 @@ pub fn opens_with_a_read(goal: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// The owner's window says what an answer holds in words: how many records, which of the goal's fields, and
+    /// whether each says back the ask; one record is "1 record".
+    #[test]
+    fn what_an_answer_holds_is_said_in_words() {
+        let none = super::Holding { covered: vec![], shaped: 0, shaped_asked: 1, echoes: false, records: 4 };
+        assert_eq!(none.said(), "its answer holds none of the goal's fields (4 records)");
+        assert!(!none.has_shapes());
+        let one = super::Holding { covered: vec!["price".into(), "name".into()], shaped: 1, shaped_asked: 1, echoes: true, records: 1 };
+        assert_eq!(one.said(), "its answer holds 1 record with price, name, each saying back what was asked");
+        assert!(one.has_shapes());
+        let many = super::Holding { records: 12, echoes: false, ..one };
+        assert_eq!(many.said(), "its answer holds 12 records with price, name");
+    }
+
     use super::*;
 
     #[test]
@@ -603,6 +630,19 @@ mod tests {
         for no in ["12 items", "Mark 2", "mayonnaise 12"] {
             assert!(!date(no), "{no}");
         }
+    }
+
+    /// A goal that asks for fares is answered by a list that names them prices: what a thing costs is asked for
+    /// in one word and handed over under another, as a plain number with no currency sign. A list with no amount
+    /// under any cost's name holds none, and a key that only spells like one (`feet`) names no cost.
+    #[test]
+    fn fares_asked_for_are_held_by_an_answer_that_calls_them_prices() {
+        let goal = fields("find flights and fares");
+        let flights = serde_json::json!({"itineraryList": (0..6).map(|n| serde_json::json!({"flightNo": format!("CA9{n}"), "policies": [{"price": {"totalPrice": 1449 + n, "adultPrice": 1300 + n}}]})).collect::<Vec<_>>()});
+        assert!(holding(&flights, &goal, &[]).has_shapes(), "prices are the fares");
+        let no_cost = serde_json::json!({"itineraryList": (0..6).map(|n| serde_json::json!({"flightNo": format!("CA9{n}"), "seats": 9 - n, "feet": 38000})).collect::<Vec<_>>()});
+        assert!(!holding(&no_cost, &goal, &[]).has_shapes(), "a count and a height are no fare");
+        assert!(names_a_cost("prices") && names_a_cost("fare") && !names_a_cost("feet") && !names_a_cost("priceless"));
     }
 
     /// A page's text that writes its prices with a currency code (`SGD 331`) holds prices: the code is read in the

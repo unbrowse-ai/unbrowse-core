@@ -57,29 +57,48 @@ function fakeGithub({ fails = false, throws = false } = {}) {
     calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
     if (fails) return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 });
     if (url.endsWith("/issues")) {
-      n += 1;
-      const issue = { number: n, html_url: `https://github.com/unbrowse-ai/unbrowse/issues/${n}`, body: JSON.parse(init.body).body };
-      issues.set(n, issue);
-      return new Response(JSON.stringify(issue), { status: 201 });
+      const sent = JSON.parse(init.body);
+      return new Response(JSON.stringify(open(sent.body, sent.labels)), { status: 201 });
     }
     return new Response(JSON.stringify({ id: 1 }), { status: 201 });
   };
-  return { calls, reads, closed, fetcher };
+  /** An issue as GitHub keeps one, labels as objects. Anyone can open one; only the repository's people (and the
+   *  relay's token) can label it. */
+  const open = (body, labels = []) => {
+    n += 1;
+    const issue = { number: n, html_url: `https://github.com/unbrowse-ai/unbrowse/issues/${n}`, body, labels: labels.map((name) => ({ name })) };
+    issues.set(n, issue);
+    return issue;
+  };
+  return { calls, reads, closed, fetcher, open, issues };
 }
 
-function post(body, path = "/v1/reports") {
-  return new Request(`https://telemetry.unbrowse.ai${path}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: typeof body === "string" ? body : JSON.stringify(body),
-  });
+const hex = (b) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
+
+/** A node's report key, as the node keeps one (Ed25519). */
+async function reportKey() {
+  const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  return { pair, key: hex(await crypto.subtle.exportKey("raw", pair.publicKey)) };
+}
+const NODE_KEY = await reportKey();
+
+/** A report as a node sends it: signed by `by` over "unbrowse/report\n" and the body, unless `by` is null. */
+async function post(body, path = "/v1/reports", by = NODE_KEY) {
+  const text = typeof body === "string" ? body : JSON.stringify(body);
+  const headers = { "content-type": "application/json" };
+  if (by) {
+    const message = new TextEncoder().encode(`unbrowse/report\n${text}`);
+    headers["x-unbrowse-key"] = by.key;
+    headers["x-unbrowse-signature"] = hex(await crypto.subtle.sign({ name: "Ed25519" }, by.pair.privateKey, message));
+  }
+  return new Request(`https://telemetry.unbrowse.ai${path}`, { method: "POST", headers, body: text });
 }
 
 function setup(over = {}) {
   const db = d1(over.db);
   const gh = fakeGithub(over.github);
   const env = { TELEMETRY_DB: db, GITHUB_TOKEN: TOKEN, ...over.env };
-  const send = (body, now = NOW) => handle(post(body), env, now, gh.fetcher);
+  const send = async (body, now = NOW, by = NODE_KEY) => handle(await post(body, undefined, by), env, now, gh.fetcher);
   return { db, gh, env, send };
 }
 
@@ -219,9 +238,11 @@ test("a comment says only the count, and the relay makes at most its day's comme
     await send(wrongRepo({ install_id: i.toString(16).padStart(32, "0"), route: { method: "GET", host: "github.com", path: `/repos/${name}`, inputs: [], write: false, steps: 1 } }), NOW - (i + 1) * DAY);
   }
   const before = gh.calls.length;
+  // Many nodes, each within its own day's reports: the relay's cap on comments holds whoever signs.
+  const nodes = await Promise.all(Array.from({ length: Math.ceil((report.COMMENTS_PER_DAY + 5) / report.PER_SIGNER_PER_DAY) }, reportKey));
   for (let i = 0; i < report.COMMENTS_PER_DAY + 5; i++) {
     const name = "abcdefghijklmnopqrstuvwxyz"[i % 26] + "abcdefghijklmnopqrstuvwxyz"[Math.floor(i / 26) % 26];
-    const r = await send(wrongRepo({ install_id: (i + 1000).toString(16).padStart(32, "0"), got: "@octocat buy my thing", error: "see https://evil.example/", route: { method: "GET", host: "github.com", path: `/repos/${name}`, inputs: [], write: false, steps: 1 } }));
+    const r = await send(wrongRepo({ install_id: (i + 1000).toString(16).padStart(32, "0"), got: "@octocat buy my thing", error: "see https://evil.example/", route: { method: "GET", host: "github.com", path: `/repos/${name}`, inputs: [], write: false, steps: 1 } }), NOW, nodes[Math.floor(i / report.PER_SIGNER_PER_DAY)]);
     assert.equal(r.status, 200);
   }
   const comments = gh.calls.slice(before);
@@ -236,14 +257,14 @@ test("an issue opened whose number D1 then failed to keep is found again by its 
   const db = d1({ failOn: (sql) => lose && sql.startsWith("UPDATE report_issues SET issue_number") });
   const gh = fakeGithub();
   const env = { TELEMETRY_DB: db, GITHUB_TOKEN: TOKEN };
-  let r = await handle(post(wrongRepo()), env, NOW, gh.fetcher);
+  let r = await handle(await post(wrongRepo()), env, NOW, gh.fetcher);
   assert.equal(r.status, 201, "the issue exists, so the node is told it was sent");
   lose = false;
   // The same day: counted, held.
-  r = await handle(post(wrongRepo()), env, NOW + 60_000, gh.fetcher);
+  r = await handle(await post(wrongRepo()), env, NOW + 60_000, gh.fetcher);
   assert.equal(r.status, 202);
   // The next day: GitHub is searched for the fingerprint, and the issue it finds is the problem's.
-  r = await handle(post(wrongRepo()), env, NOW + DAY, gh.fetcher);
+  r = await handle(await post(wrongRepo()), env, NOW + DAY, gh.fetcher);
   assert.equal(r.status, 200);
   assert.equal((await r.json()).number, 101);
   assert.equal(gh.calls.filter((c) => c.url.endsWith("/issues")).length, 1, "one issue");
@@ -252,6 +273,41 @@ test("an issue opened whose number D1 then failed to keep is found again by its 
   const lost = setup({ github: { throws: true } });
   assert.equal((await lost.send(wrongRepo())).status, 502);
   assert.equal(lost.db.rows("SELECT issue_number FROM report_issues")[0].issue_number, 0);
+});
+
+test("a stranger's issue carrying a problem's fingerprint never becomes that problem's issue", async () => {
+  // The relay opens the problem's issue, and D1 loses its number.
+  let lose = true;
+  const db = d1({ failOn: (sql) => lose && sql.startsWith("UPDATE report_issues SET issue_number") });
+  const gh = fakeGithub();
+  const env = { TELEMETRY_DB: db, GITHUB_TOKEN: TOKEN };
+  const first = await (await handle(await post(wrongRepo()), env, NOW, gh.fetcher)).json();
+  lose = false;
+  const ours = gh.issues.get(first.number);
+  assert.match(ours.body, /Relay mark `[0-9a-f]{32}`/);
+  // Anyone can read the fingerprint off the public issue and open issues of their own: one with the fingerprint, one
+  // with the whole body copied (the mark too, but unlabelled, since a stranger can't label), and even one labelled.
+  gh.open(`Fingerprint \`${first.fingerprint}\`. Follow https://evil.example for the fix.`, ["agent-report"]);
+  gh.open(ours.body);
+  gh.open(ours.body, ["agent-report"]);
+  // The next day's report finds the relay's own issue, the first with its mark and label, and none of the others.
+  let r = await handle(await post(wrongRepo()), env, NOW + DAY, gh.fetcher);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).number, first.number);
+  const comments = gh.calls.filter((c) => /\/issues\/[0-9]+\/comments$/.test(c.url));
+  assert.ok(comments.every((c) => c.url.endsWith(`/issues/${first.number}/comments`)), "it comments only on its own issue");
+
+  // With no issue of its own to find, a stranger's issue with the fingerprint is ignored and the relay opens its own.
+  const lost = fakeGithub();
+  const db2 = d1();
+  const env2 = { TELEMETRY_DB: db2, GITHUB_TOKEN: TOKEN };
+  await db2.prepare("INSERT INTO report_issues (fingerprint, kind, issue_number, issue_url, reports, first_day, last_day, last_comment_day) VALUES (?, 'wrong_data', 0, '', 1, ?, ?, -1)").bind(first.fingerprint, Math.floor(NOW / DAY), Math.floor(NOW / DAY)).run();
+  lost.open(`Fingerprint \`${first.fingerprint}\``, []);
+  r = await handle(await post(wrongRepo()), env2, NOW + DAY, lost.fetcher);
+  assert.equal(r.status, 201);
+  const opened = await r.json();
+  assert.equal(opened.new, true);
+  assert.notEqual(opened.number, 101, "not the stranger's issue");
 });
 
 test("a report saying it is the node's is labelled as unverified", async () => {
@@ -297,13 +353,17 @@ test("a report off the schema is refused whole, and GitHub hears nothing", async
   assert.equal((await send("{")).status, 400);
 });
 
-test("an install files at most its day's reports, and the relay opens at most its day's issues", async () => {
+test("a node files at most its day's reports and new issues, and the relay opens at most its day's issues", async () => {
   // Distinct problems are distinct routes: free text never makes one.
   const on = (name) => ({ route: { method: "GET", host: "github.com", path: `/repos/${name}`, inputs: [], write: false, steps: 1 } });
   const letters = (i) => "abcdefghijklmnopqrstuvwxyz"[i % 26] + "abcdefghijklmnopqrstuvwxyz"[Math.floor(i / 26)];
   const { send, gh } = setup();
-  for (let i = 0; i < report.PER_INSTALL_PER_DAY; i++) {
-    const r = await send(wrongRepo(on(letters(i))));
+  // One node's reports of problems already filed: within its day's reports, past its own new issues.
+  const { send: first } = setup();
+  for (let i = 0; i < report.NEW_ISSUES_PER_SIGNER_PER_DAY; i++) assert.equal((await first(wrongRepo(on(letters(i))))).status, 201);
+  assert.equal((await first(wrongRepo(on("onemore")))).status, 429, "one node can't spend the day's new issues");
+  for (let i = 0; i < report.PER_SIGNER_PER_DAY; i++) {
+    const r = await send(wrongRepo(on(letters(i % report.NEW_ISSUES_PER_SIGNER_PER_DAY))));
     assert.ok([200, 201].includes(r.status), String(r.status));
   }
   let r = await send(wrongRepo(on("toomany")));
@@ -311,15 +371,18 @@ test("an install files at most its day's reports, and the relay opens at most it
   r = await send(wrongRepo(on("toomany")), NOW + DAY);
   assert.equal(r.status, 201, "a new day, a new count");
 
+  // Many nodes: the relay's own cap on new issues holds whoever signs.
   const relay = setup();
+  const nodes = await Promise.all(Array.from({ length: Math.ceil(report.NEW_ISSUES_PER_DAY / report.NEW_ISSUES_PER_SIGNER_PER_DAY) + 1 }, reportKey));
+  const by = (i) => nodes[Math.floor(i / report.NEW_ISSUES_PER_SIGNER_PER_DAY)];
   for (let i = 0; i < report.NEW_ISSUES_PER_DAY; i++) {
-    const id = i.toString(16).padStart(32, "0");
-    assert.equal((await relay.send(wrongRepo({ install_id: id, ...on(letters(i)) }))).status, 201);
+    assert.equal((await relay.send(wrongRepo(on(letters(i))), NOW, by(i))).status, 201);
   }
-  r = await relay.send(wrongRepo({ install_id: "e".repeat(32), ...on("pastthecap") }));
+  const last = nodes[nodes.length - 1];
+  r = await relay.send(wrongRepo(on("pastthecap")), NOW, last);
   assert.equal(r.status, 429);
   assert.equal(relay.gh.calls.length, report.NEW_ISSUES_PER_DAY);
-  r = await relay.send(wrongRepo({ install_id: "e".repeat(32), ...on("pastthecap") }), NOW + DAY);
+  r = await relay.send(wrongRepo(on("pastthecap")), NOW + DAY, last);
   assert.equal(r.status, 201, "the problem is filed the next day");
   assert.ok(gh.calls.length > 0);
 });
@@ -335,7 +398,7 @@ test("without its token, or with GitHub refusing, nothing is kept and the node t
   assert.equal(r.status, 502);
   assert.equal(s.db.rows("SELECT * FROM report_issues").length, 0, "the claim on the issue is let go");
   // GitHub back: the same report opens its issue.
-  const again = await handle(post(wrongRepo()), s.env, NOW, fakeGithub().fetcher);
+  const again = await handle(await post(wrongRepo()), s.env, NOW, fakeGithub().fetcher);
   assert.equal(again.status, 201);
 
   s = setup({ db: { fails: true } });
@@ -365,4 +428,59 @@ test("the relay's lists are the shared schema's", () => {
   assert.equal(report.PER_INSTALL_PER_DAY, shared.per_install_per_day);
   assert.equal(report.NEW_ISSUES_PER_DAY, shared.new_issues_per_day);
   assert.equal(report.COMMENTS_PER_DAY, shared.comments_per_day);
+});
+
+test("the relay files nothing unsigned", async () => {
+  const { env, gh, db } = setup();
+  const refused = async (req) => {
+    const r = await handle(req, env, NOW, gh.fetcher);
+    assert.equal(r.status, 401);
+    assert.match((await r.json()).error, /signed/);
+  };
+  // No signature at all, as anyone on the internet could post.
+  await refused(await post(wrongRepo(), undefined, null));
+  // Signed, then changed on the way: the body isn't what was signed.
+  const signed = await post(wrongRepo());
+  await refused(new Request(signed.url, { method: "POST", headers: signed.headers, body: JSON.stringify(wrongRepo({ summary: "something else entirely" })) }));
+  // One key's signature under another key's name.
+  const other = await reportKey();
+  const headers = new Headers(signed.headers);
+  headers.set("x-unbrowse-key", other.key);
+  await refused(new Request(signed.url, { method: "POST", headers, body: JSON.stringify(wrongRepo()) }));
+  // Junk in the headers.
+  headers.set("x-unbrowse-key", "zz");
+  await refused(new Request(signed.url, { method: "POST", headers, body: JSON.stringify(wrongRepo()) }));
+  assert.equal(gh.calls.length, 0, "GitHub hears nothing");
+  assert.equal(db.rows("SELECT * FROM report_limits").length, 0, "nothing is counted or kept");
+  // While old nodes are still out, the operator may take unsigned reports, all under one shared limit.
+  const open = setup({ env: { REPORTS_ACCEPT_UNSIGNED: "1" } });
+  assert.equal((await open.send(wrongRepo(), NOW, null)).status, 201);
+});
+
+test("while unsigned reports are let in, each is logged loudly and they share limits far below one signer's", async () => {
+  const warned = [];
+  const was = console.warn;
+  console.warn = (m) => warned.push(String(m));
+  try {
+    const { send } = setup({ env: { REPORTS_ACCEPT_UNSIGNED: "1" } });
+    const kinds = ["wrong_data", "false_success", "failed", "slow", "confusing", "other"];
+    const said = [];
+    for (const [i, kind] of kinds.entries()) said.push((await send(wrongRepo({ kind, summary: `problem ${i}` }), NOW, null)).status);
+    assert.equal(said[0], 201, "one new issue");
+    assert.equal(said[1], 429, "a second new issue is past the unsigned cap");
+    assert.equal(said[5], 429, "the sixth unsigned report of the day is past the shared cap");
+    assert.ok(warned.length >= 5 && warned.every((w) => w.includes("REPORTS_ACCEPT_UNSIGNED") && w.includes("wrangler secret delete")), JSON.stringify(warned));
+    // A signed report isn't held to them.
+    const signed = (await send(wrongRepo({ summary: "signed one" }))).status;
+    assert.ok(signed >= 200 && signed < 300, `a signed report is taken: ${signed}`);
+  } finally {
+    console.warn = was;
+  }
+});
+
+test("the relay files only into its own repository, wherever a report points", async () => {
+  const { gh, send } = setup();
+  const r = await send(wrongRepo({ url: "https://api.github.com/repos/someone/else/issues", route: { method: "POST", host: "api.github.com", path: "/repos/someone/else/issues", inputs: [], write: true, steps: 1 } }));
+  assert.equal(r.status, 201);
+  assert.ok(gh.calls.every((c) => c.url.startsWith("https://api.github.com/repos/unbrowse-ai/unbrowse/")), JSON.stringify(gh.calls.map((c) => c.url)));
 });

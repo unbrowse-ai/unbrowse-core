@@ -475,9 +475,6 @@ pub struct BrowserManager {
     /// Origins visited during this session, used by save_state to collect cross-origin localStorage.
     visited_origins: HashSet<String>,
     next_tab_id: u32,
-    /// True when the CDP WebSocket is already scoped to a page target and
-    /// browser-level Target.* commands are not available.
-    direct_page: bool,
     /// Strict session-to-tab binding (`--pin-tab`). When enabled, the session
     /// never silently adopts another tab: if the bound tab goes away, page
     /// commands fail with a `tab_gone` error until the agent re-binds via
@@ -653,8 +650,7 @@ impl BrowserManager {
                 ignore_https_errors,
                 visited_origins: HashSet::new(),
                 next_tab_id: 1,
-                direct_page: false,
-                pin_tab: false,
+                    pin_tab: false,
                 bound_target_id: None,
                 bound_target_gone: None,
                 session_user_agent: None,
@@ -727,13 +723,7 @@ impl BrowserManager {
     }
 
     pub async fn connect_cdp(url: &str) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, None).await
-    }
-
-    /// Connect to a provider CDP proxy where the WebSocket IS the page session.
-    /// Skips browser-level Target.* commands that most proxies don't support.
-    pub async fn connect_cdp_direct(url: &str) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, true, None).await
+        Self::connect_cdp_inner(url).await
     }
 
 
@@ -760,7 +750,6 @@ impl BrowserManager {
             ignore_https_errors,
             visited_origins: HashSet::new(),
             next_tab_id: 1,
-            direct_page: false,
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
@@ -777,20 +766,9 @@ impl BrowserManager {
         Ok(manager)
     }
 
-    pub async fn connect_cdp_with_headers(
-        url: &str,
-        headers: Option<Vec<(String, String)>>,
-    ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, headers).await
-    }
-
-    async fn connect_cdp_inner(
-        url: &str,
-        direct_page: bool,
-        headers: Option<Vec<(String, String)>>,
-    ) -> Result<Self, String> {
+    async fn connect_cdp_inner(url: &str) -> Result<Self, String> {
         let ws_url = resolve_cdp_url(url).await?;
-        let client = Arc::new(CdpClient::connect_with_headers(&ws_url, headers).await?);
+        let client = Arc::new(CdpClient::connect_with_headers(&ws_url, None).await?);
         let mut manager = Self {
             client,
             browser_process: None,
@@ -802,7 +780,6 @@ impl BrowserManager {
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
             next_tab_id: 1,
-            direct_page,
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
@@ -810,22 +787,7 @@ impl BrowserManager {
             headless: true,
         };
 
-        let initialization = if direct_page {
-            let tab_id = manager.assign_tab_id();
-            manager.pages.push(PageInfo {
-                tab_id,
-                label: None,
-                target_id: "provider-page".to_string(),
-                session_id: String::new(),
-                url: String::new(),
-                title: String::new(),
-                target_type: "page".to_string(),
-            });
-            manager.active_page_index = 0;
-            manager.enable_domains_direct().await
-        } else {
-            manager.discover_and_attach_targets().await
-        };
+        let initialization = manager.discover_and_attach_targets().await;
         if let Err(error) = initialization {
             let _ = manager
                 .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
@@ -1188,30 +1150,6 @@ impl BrowserManager {
         Ok(())
     }
 
-    /// Enable domains on a direct page connection (no session_id needed).
-    async fn enable_domains_direct(&self) -> Result<(), String> {
-        self.client
-            .send_command_no_params("Page.enable", None)
-            .await?;
-        if crate::flags::console_capture_enabled() {
-            self.client
-                .send_command_no_params("Runtime.enable", None)
-                .await?;
-        }
-        let _ = self
-            .client
-            .send_command_no_params("Runtime.runIfWaitingForDebugger", None)
-            .await;
-        self.client
-            .send_command_no_params("Network.enable", None)
-            .await?;
-        let _ = self
-            .client
-            .send_command_no_params("WebMCP.enable", None)
-            .await;
-        Ok(())
-    }
-
     pub fn active_session_id(&self) -> Result<&str, String> {
         self.check_bound()?;
         self.pages
@@ -1545,7 +1483,9 @@ impl BrowserManager {
 
         match self.browser_process.take() {
             None => {}
-            Some(BrowserProcess::Chrome(process)) if others_remain => process.preserve_until_closed(),
+            // The launcher holds the browser's debugger pipe: it stays to serve the others, and closes the browser when
+            // the last has gone (the daemon waits for that before it exits).
+            Some(BrowserProcess::Chrome(process)) if others_remain => process.serve_while_others_remain(),
             Some(BrowserProcess::Reattached(_)) if others_remain || !answered => {}
             Some(mut process) => {
                 let timeout = std::time::Duration::from_secs(5);
@@ -1557,10 +1497,6 @@ impl BrowserManager {
         }
 
         Ok(())
-    }
-
-    pub fn has_pages(&self) -> bool {
-        !self.pages.is_empty()
     }
 
     pub fn default_timeout_ms(&self) -> u64 {
@@ -1599,6 +1535,12 @@ impl BrowserManager {
         &self.ws_url
     }
 
+    /// Whether the browser's debugger is an HTTP server (one this daemon attached to). A browser it launched keeps its
+    /// debugger on a pipe, served only over a WebSocket at a secret path.
+    pub fn debugger_serves_http(&self) -> bool {
+        self.browser_process.is_none()
+    }
+
     /// Returns the Chrome debug server address as "host:port".
     pub fn chrome_host_port(&self) -> &str {
         let stripped = self
@@ -1628,13 +1570,32 @@ impl BrowserManager {
             .map(|page| page.session_id.as_str())
     }
 
+    /// A manager over an already connected client, for tests that serve CDP from a mock socket. It counts as attached
+    /// (`is_cdp_connection`), since no process of its own was launched.
+    #[cfg(test)]
+    pub(crate) fn for_test(client: CdpClient, ws_url: String) -> Self {
+        Self {
+            client: Arc::new(client),
+            browser_process: None,
+            ws_url,
+            pages: Vec::new(),
+            active_page_index: 0,
+            default_timeout_ms: 25_000,
+            download_path: None,
+            ignore_https_errors: false,
+            visited_origins: HashSet::new(),
+            next_tab_id: 1,
+            pin_tab: false,
+            bound_target_id: None,
+            bound_target_gone: None,
+            session_user_agent: None,
+            headless: true,
+        }
+    }
+
     /// Returns true if this manager was connected via CDP (as opposed to local launch).
     pub fn is_cdp_connection(&self) -> bool {
         self.browser_process.is_none()
-    }
-
-    pub fn is_direct_page_connection(&self) -> bool {
-        self.direct_page
     }
 
     /// Ensures the browser has at least one page. If `pages` is empty, creates a new
@@ -1694,18 +1655,6 @@ impl BrowserManager {
     // -----------------------------------------------------------------------
     // Tab management
     // -----------------------------------------------------------------------
-
-    /// Checks if `active_page_index` is still valid and adjusts it if not
-    /// (e.g., after a tab was closed).
-    pub fn update_active_page_if_needed(&mut self) {
-        if self.pages.is_empty() {
-            self.active_page_index = 0;
-            return;
-        }
-        if self.active_page_index >= self.pages.len() {
-            self.active_page_index = self.pages.len() - 1;
-        }
-    }
 
     fn update_active_page_after_removal(&mut self, removed_index: usize) {
         self.active_page_index = active_page_index_after_removal(
@@ -1789,11 +1738,6 @@ impl BrowserManager {
     /// Returns true iff a tab already carries the given label.
     pub fn has_label(&self, label: &str) -> bool {
         self.pages.iter().any(|p| p.label.as_deref() == Some(label))
-    }
-
-    /// Unbrowse fork: the active tab's label, if it has one.
-    pub fn active_label(&self) -> Option<&str> {
-        self.pages.get(self.active_page_index).and_then(|p| p.label.as_deref())
     }
 
     /// Unbrowse fork: names the active tab `label` when nobody has it yet: an unlabelled tab showing
@@ -2292,18 +2236,6 @@ impl BrowserManager {
             .to_string())
     }
 
-    pub async fn remove_script_to_evaluate(&self, identifier: &str) -> Result<(), String> {
-        let session_id = self.active_session_id()?;
-        self.client
-            .send_command(
-                "Page.removeScriptToEvaluateOnNewDocument",
-                Some(json!({ "identifier": identifier })),
-                Some(session_id),
-            )
-            .await?;
-        Ok(())
-    }
-
     pub async fn tab_switch_by_id(
         &mut self,
         tab_id: u32,
@@ -2627,7 +2559,6 @@ async fn initialize_lightpanda_manager(
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
             next_tab_id: 1,
-            direct_page: false,
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
@@ -2737,7 +2668,6 @@ async fn initialize_obscura_manager(
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
             next_tab_id: 1,
-            direct_page: false,
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
@@ -3546,7 +3476,6 @@ mod tests {
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
             next_tab_id: 100,
-            direct_page: false,
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
@@ -3607,7 +3536,6 @@ mod tests {
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
             next_tab_id: 1,
-            direct_page: false,
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
@@ -3701,20 +3629,16 @@ mod tests {
         (url, server)
     }
 
-    async fn assert_failed_external_initialization(
-        fail_method: &'static str,
-        direct: bool,
-        existing: bool,
-    ) {
+    async fn assert_failed_external_initialization(fail_method: &'static str, existing: bool) {
         let (url, server) = initialization_server(fail_method, existing, 2, false).await;
-        let error = BrowserManager::connect_cdp_inner(&url, direct, None)
+        let error = BrowserManager::connect_cdp_inner(&url)
             .await
             .err()
             .expect("initialization should fail");
         assert!(error.contains("injected initialization failure"), "{error}");
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
-            BrowserManager::connect_cdp_inner(&url, direct, None),
+            BrowserManager::connect_cdp_inner(&url),
         )
         .await
         .expect("retry should succeed after cleanup")
@@ -3726,10 +3650,10 @@ mod tests {
     }
 
     macro_rules! failed_initialization_test {
-        ($name:ident, $method:literal, $direct:literal, $existing:literal) => {
+        ($name:ident, $method:literal, $existing:literal) => {
             #[tokio::test]
             async fn $name() {
-                assert_failed_external_initialization($method, $direct, $existing).await;
+                assert_failed_external_initialization($method, $existing).await;
             }
         };
     }
@@ -3737,79 +3661,51 @@ mod tests {
     failed_initialization_test!(
         test_failed_discover_disconnects,
         "Target.setDiscoverTargets",
-        false,
         false
     );
     failed_initialization_test!(
         test_failed_get_targets_disconnects,
         "Target.getTargets",
-        false,
         false
     );
     failed_initialization_test!(
         test_failed_create_target_disconnects,
         "Target.createTarget",
-        false,
         false
     );
     failed_initialization_test!(
         test_failed_attach_disconnects,
         "Target.attachToTarget",
-        false,
-        false
-    );
-    failed_initialization_test!(
-        test_failed_direct_page_disconnects,
-        "Page.enable",
-        true,
         false
     );
     failed_initialization_test!(
         test_failed_new_page_page_disconnects,
         "Page.enable",
-        false,
         false
     );
     failed_initialization_test!(
         test_failed_existing_page_page_disconnects,
         "Page.enable",
-        false,
         true
-    );
-    failed_initialization_test!(
-        test_failed_direct_runtime_disconnects,
-        "Runtime.enable",
-        true,
-        false
     );
     failed_initialization_test!(
         test_failed_new_page_runtime_disconnects,
         "Runtime.enable",
-        false,
         false
     );
     failed_initialization_test!(
         test_failed_existing_page_runtime_disconnects,
         "Runtime.enable",
-        false,
         true
-    );
-    failed_initialization_test!(
-        test_failed_direct_network_disconnects,
-        "Network.enable",
-        true,
-        false
     );
     failed_initialization_test!(
         test_failed_new_page_network_disconnects,
         "Network.enable",
-        false,
         false
     );
     failed_initialization_test!(
         test_failed_existing_page_network_disconnects,
         "Network.enable",
-        false,
         true
     );
 
@@ -3824,12 +3720,12 @@ mod tests {
         }
         let (url, server) = initialization_server("Network.enable", false, 2, false).await;
         assert!(
-            BrowserManager::connect_cdp_inner(&url, false, None).await.is_err(),
+            BrowserManager::connect_cdp_inner(&url).await.is_err(),
             "the first connection fails at Network.enable"
         );
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
-            BrowserManager::connect_cdp_inner(&url, false, None),
+            BrowserManager::connect_cdp_inner(&url),
         )
         .await
         .expect("the retry connects in time")
@@ -3858,6 +3754,152 @@ mod tests {
                 "--no-console must keep the domain dark: {methods:?}"
             );
         }
+    }
+
+    /// A fake Chrome as a launch sees it: it writes its pid to `pid_file` and answers its debugger's pipe (fd 3 in, fd 4
+    /// out) by running [`fake_chrome_pipe_helper`], which gives each browser session on the pipe a connection of its own
+    /// to the fake server at `port`, as each client had one when Chrome listened on a port.
+    #[cfg(unix)]
+    fn fake_chrome_on_a_pipe(pid_file: &std::path::Path, port: u16) -> String {
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nFAKE_CHROME_WS='ws://127.0.0.1:{port}/devtools/browser/test' exec '{}' --exact native::browser::tests::fake_chrome_pipe_helper --ignored --test-threads=1 -q\n",
+            pid_file.display(),
+            std::env::current_exe().unwrap().display()
+        )
+    }
+
+    /// Not a test: the body of [`fake_chrome_on_a_pipe`], run by this binary in the fake's process. It does nothing
+    /// unless that process runs it.
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn fake_chrome_pipe_helper() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::io::{Read, Write};
+        use std::os::fd::FromRawFd;
+        use tokio_tungstenite::tungstenite::Message;
+        let Ok(url) = std::env::var("FAKE_CHROME_WS") else { return };
+        // SAFETY: the launch put the debugger's pipe at fds 3 and 4 of this process.
+        let (mut from_launcher, to_launcher) =
+            unsafe { (std::fs::File::from_raw_fd(3), std::fs::File::from_raw_fd(4)) };
+        let to_launcher = Arc::new(std::sync::Mutex::new(to_launcher));
+        let say = move |message: Value| {
+            let mut bytes = message.to_string().into_bytes();
+            bytes.push(0);
+            let mut out = to_launcher.lock().unwrap();
+            if out.write_all(&bytes).is_err() {
+                std::process::exit(0);
+            }
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let (commands_tx, mut commands_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        std::thread::spawn(move || {
+            let (mut buffer, mut chunk) = (Vec::new(), [0u8; 65536]);
+            while let Ok(n) = from_launcher.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..n]);
+                while let Some(end) = buffer.iter().position(|b| *b == 0) {
+                    if let Ok(message) = serde_json::from_slice(&buffer[..end]) {
+                        let _ = commands_tx.send(message);
+                    }
+                    buffer.drain(..=end);
+                }
+            }
+            // The launcher has gone: so does the browser.
+            std::process::exit(0);
+        });
+        runtime.block_on(async move {
+            // Each browser session: the sender of its connection, and the tasks that hold its two halves.
+            #[allow(clippy::type_complexity)]
+            let mut sessions: HashMap<
+                String,
+                (tokio::sync::mpsc::UnboundedSender<String>, [tokio::task::JoinHandle<()>; 2]),
+            > = HashMap::new();
+            // Page sessions, by the browser session they were opened in.
+            let pages: Arc<std::sync::Mutex<HashMap<String, String>>> = Arc::default();
+            // The session each command came in, by its id (the relay's ids are unique on the pipe).
+            let asked_in: Arc<std::sync::Mutex<HashMap<u64, String>>> = Arc::default();
+            let mut opened = 0;
+            while let Some(mut command) = commands_rx.recv().await {
+                let id = command["id"].clone();
+                let session = command.get("sessionId").and_then(Value::as_str).map(str::to_string);
+                let method = command["method"].as_str().unwrap_or("").to_string();
+                let Some(session) = session else {
+                    match method.as_str() {
+                        "Target.attachToBrowserTarget" => {
+                            opened += 1;
+                            let browser = format!("browser-{opened}");
+                            let Ok((ws, _)) = tokio_tungstenite::connect_async(url.as_str()).await else {
+                                say(json!({"id": id, "error": {"code": -32000, "message": "no browser"}}));
+                                continue;
+                            };
+                            let (mut sink, mut source) = ws.split();
+                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                            let writing = tokio::spawn(async move {
+                                while let Some(text) = rx.recv().await {
+                                    if sink.send(Message::Text(text)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = sink.close().await;
+                            });
+                            let (say_back, pages, asked_in, browser_session) =
+                                (say.clone(), pages.clone(), asked_in.clone(), browser.clone());
+                            let reading = tokio::spawn(async move {
+                                while let Some(Ok(Message::Text(text))) = source.next().await {
+                                    let Ok(mut answer) = serde_json::from_str::<Value>(&text) else { continue };
+                                    if let Some(page) = answer.pointer("/result/sessionId").and_then(Value::as_str) {
+                                        pages.lock().unwrap().insert(page.to_string(), browser_session.clone());
+                                    }
+                                    if answer.get("sessionId").is_none() {
+                                        let asked = answer["id"].as_u64().and_then(|id| asked_in.lock().unwrap().remove(&id));
+                                        answer["sessionId"] = json!(asked.unwrap_or_else(|| browser_session.clone()));
+                                    }
+                                    say_back(answer);
+                                }
+                            });
+                            sessions.insert(browser.clone(), (tx, [writing, reading]));
+                            say(json!({"id": id, "result": {"sessionId": browser}}));
+                        }
+                        "Target.detachFromTarget" => {
+                            // As Chrome drops a client's connection: the writer, its sender gone, closes it and ends,
+                            // the reader is stopped, and with both halves gone the socket closes.
+                            if let Some((sender, [_, reading])) = command
+                                .pointer("/params/sessionId")
+                                .and_then(Value::as_str)
+                                .and_then(|gone| sessions.remove(gone))
+                            {
+                                drop(sender);
+                                reading.abort();
+                            }
+                            say(json!({"id": id, "result": {}}));
+                        }
+                        "Browser.close" => std::process::exit(0),
+                        _ => say(json!({"id": id, "result": {}})),
+                    }
+                    continue;
+                };
+                // A browser session's own command goes to its connection without the session; a page session's goes
+                // to the connection that opened it, as it is.
+                if let Some(n) = id.as_u64() {
+                    asked_in.lock().unwrap().insert(n, session.clone());
+                }
+                let browser = if sessions.contains_key(&session) {
+                    command.as_object_mut().unwrap().remove("sessionId");
+                    session.clone()
+                } else {
+                    pages.lock().unwrap().get(&session).cloned().unwrap_or_default()
+                };
+                match sessions.get(&browser) {
+                    Some((connection, _)) => {
+                        let _ = connection.send(command.to_string());
+                    }
+                    None => say(json!({"id": id, "sessionId": session, "error": {"code": -32001, "message": "Session with given id not found."}})),
+                }
+            }
+        });
     }
 
     /// A browser any number of daemons can be connected to at once. It says it is the process named in `pid_file`,
@@ -4052,10 +4094,7 @@ mod tests {
         let pid_file = fixture.path().join("pid");
         let (port, _) = shared_browser(pid_file.clone(), false).await;
         let executable = fixture.path().join("chrome");
-        std::fs::write(&executable, format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nprintf 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/test\\n' >&2\nexec sleep 60\n",
-            pid_file.display()
-        )).unwrap();
+        std::fs::write(&executable, fake_chrome_on_a_pipe(&pid_file, port)).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let options = LaunchOptions {
             headless: false,
@@ -4082,6 +4121,8 @@ mod tests {
     #[tokio::test]
     async fn a_shared_browser_stays_until_the_last_daemon_leaves() {
         use std::os::unix::fs::PermissionsExt;
+        // It points the runtime browser elsewhere for the whole process: no other test may launch it meanwhile.
+        let _runtime_browser = crate::test_utils::RUNTIME_BROWSER.lock().await;
         let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_RUNTIME_DIR"]);
         let runtime = tempfile::tempdir().unwrap();
         guard.set("AGENT_BROWSER_RUNTIME_DIR", runtime.path().to_str().unwrap());
@@ -4089,10 +4130,7 @@ mod tests {
         let (port, commands) = shared_browser(pid_file.clone(), false).await;
         let fixture = tempfile::tempdir().unwrap();
         let executable = fixture.path().join("chrome");
-        std::fs::write(&executable, format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nprintf 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/test\\n' >&2\nexec sleep 60\n",
-            pid_file.display()
-        )).unwrap();
+        std::fs::write(&executable, fake_chrome_on_a_pipe(&pid_file, port)).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let options = LaunchOptions {
             headless: true,
@@ -4135,11 +4173,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("chrome");
         let port = url::Url::parse(url).unwrap().port().unwrap();
-        // Says where it listens the way Chrome does: this fake's server has a port of its own, not the one it was given.
-        std::fs::write(&executable, format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}/pid'\nprintf 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/test\\n' >&2\nexec sleep 60\n",
-            dir.path().display()
-        )).unwrap();
+        // Speaks on its pipe as Chrome does, each browser session a connection to this fake's server.
+        std::fs::write(&executable, fake_chrome_on_a_pipe(&dir.path().join("pid"), port)).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let options = LaunchOptions {
             executable_path: Some(executable.to_string_lossy().into_owned()),

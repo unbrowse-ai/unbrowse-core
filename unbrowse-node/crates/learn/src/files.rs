@@ -46,7 +46,18 @@ fn normalize(path: &Path) -> PathBuf {
 /// A file the caller named, as its real path inside `root`: it exists, is a regular file, and its real path, after
 /// every symlink, is inside the root's real path.
 pub fn input_path_in(raw: &str, root: &Path) -> Result<PathBuf, String> {
-    let outside = || format!("{raw} is outside the file root {}; put the file there, or set {FILE_ROOT_ENV}", root.display());
+    // UNB-148: the refusal ends with the copy that works; an agent can't set the root, the owner does.
+    let outside = || {
+        let name = Path::new(raw).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| n != "..").unwrap_or_else(|| "file".into());
+        let inside = root.join(&name);
+        format!(
+            "{raw} is outside the file root {} (the owner chooses the root with {FILE_ROOT_ENV}); copy the file in and give that path: cp '{}' '{}', then use '{}'",
+            root.display(),
+            raw.replace('\'', r"'\''"),
+            inside.display().to_string().replace('\'', r"'\''"),
+            inside.display()
+        )
+    };
     if raw.trim().is_empty() {
         return Err("no file path given".into());
     }
@@ -134,6 +145,22 @@ mod tests {
         let opened = open_in("clip.mp4", &root).unwrap();
         assert_eq!((opened.size, opened.name.as_str()), (5, "clip.mp4"));
         assert!(open_in(&root.join("clip.mp4").to_string_lossy(), &root).is_ok());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    // UNB-148: the refusal ends with the copy and the path that work, and that path is taken.
+    #[test]
+    fn a_refused_file_names_the_copy_that_works() {
+        let base = scratch("door");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let cv = base.join("cv.pdf");
+        std::fs::write(&cv, "x").unwrap();
+        let err = input_path_in(&cv.to_string_lossy(), &root).unwrap_err();
+        let inside = root.join("cv.pdf");
+        assert!(err.ends_with(&format!("cp '{}' '{}', then use '{}'", cv.display(), inside.display(), inside.display())), "{err}");
+        std::fs::copy(&cv, &inside).unwrap();
+        assert!(input_path_in(&inside.to_string_lossy(), &root).is_ok(), "the named door opens");
         let _ = std::fs::remove_dir_all(base);
     }
 }

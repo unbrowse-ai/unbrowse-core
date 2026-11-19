@@ -3,8 +3,10 @@
 name: CI
 
 on:
+  # The three long-lived branches (CONTRIBUTING.md, "Branches and releases"): a push to staging or a release branch that
+  # passes here is what release.yml releases.
   push:
-    branches: [main]
+    branches: [main, staging, "release/**"]
   pull_request:
   workflow_dispatch:
 
@@ -12,18 +14,33 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   papers:
+    permissions:
+      contents: read
     # papers/ is a byte copy of unbrowse-papers' built files; this fails on a hand edit or a file it doesn't map.
     name: Papers are copies
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: trusted-main
+          persist-credentials: false
+          sparse-checkout: .github/scripts/updates.mjs
+          sparse-checkout-cone-mode: false
+      - run: python3 -I .github/scripts/check-pinned-actions.py --verify-upstream
+      - name: Check update root transition metadata
+        run: node .github/scripts/updates.mjs root-check --main-updates "$GITHUB_WORKSPACE/trusted-main/.github/scripts/updates.mjs"
+      - run: python3 -I .github/scripts/test/test_pinned_actions.py
+      - run: python3 -I .github/scripts/test/test_artifact_hashes.py
+      - run: python3 -I .github/scripts/test/test_workflow_security.py
+      - run: node --test .github/scripts/test/updates.test.mjs
       - run: python3 -I papers/sync.py check
       # Every number core hard-codes equals papers/params.toml (papers/params-map.json says where each one lives).
       # Report-only until the contracts follow spec §84 and §85: it fails today on the retired priced bond, the domain
@@ -32,70 +49,106 @@ jobs:
         continue-on-error: true
 
   sdk-typescript:
+    permissions:
+      contents: read
     name: SDK (TypeScript)
     runs-on: blacksmith-2vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: unbrowse-sdk/typescript
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 22.23.4
           cache: npm
           cache-dependency-path: unbrowse-sdk/typescript/package-lock.json
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm test
       # The OpenClaw and ElizaOS plugins build their tools from this SDK's unbrowse/tools, against the dist just built.
       - name: OpenClaw plugin
         working-directory: integrations/openclaw
-        run: npm ci && npm test
+        run: npm ci --ignore-scripts && npm test
       - name: ElizaOS plugin
         working-directory: integrations/elizaos
-        run: npm ci && npm test
+        run: npm ci --ignore-scripts && npm test
 
   integrations:
+    permissions:
+      contents: read
     # The agent plugins (integrations/) and the marketplaces at the root: every manifest parses, the paths and links
     # they name resolve, each declares the tools agent-api.json lists, and the skill's copies match skills/unbrowse.
     # Then the Hermes plugin's tests, against the Python SDK in this checkout. Python's standard library only.
     name: Agent plugins
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: python3 -I integrations/check.py
-      # The Codex installer, run against a scratch home: it keeps a skill folder that was there and takes only a
-      # plain node address.
+      # The Codex installer, run against a scratch home: it keeps a skill folder that was there, takes only a plain
+      # node address, and replaces an older Unbrowse's server table keeping every other setting. Once with each awk
+      # an owner may have: mawk (Ubuntu's), the one true awk (macOS's) and busybox's.
       - name: Codex installer
-        run: python3 -I -m unittest discover -s integrations/codex -p 'test_*.py' -v
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq mawk original-awk busybox > /dev/null
+          UNBROWSE_TEST_AWKS="mawk:original-awk:busybox awk" python3 -I -m unittest discover -s integrations/codex -p 'test_*.py' -v
       - name: Hermes plugin
         working-directory: integrations/hermes
         run: python3 -m unittest discover -s tests -v
 
+  xray:
+    permissions:
+      contents: read
+    # The route x-ray (scripts/xray): it reads a route by shape and writes no value, keeps its pages out of a
+    # repository, and every function of the engine it names is still in the source. Standard library only; no site
+    # is asked.
+    name: Route x-ray
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I -m unittest discover -s scripts/xray -p 'test_*.py' -v
+
+  verify-skill:
+    permissions:
+      contents: read
+    # The verification skill's CLI (skills/verify-unbrowse): it refuses the owner's port, never kills a process it
+    # didn't start, and keeps the evidence through cleanup. Standard library only; no node is built or started.
+    name: Verify skill CLI
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I -m unittest discover -s skills/verify-unbrowse/scripts -p 'test_*.py' -v
+
   sdk-python:
+    permissions:
+      contents: read
     name: SDK (Python ${{ matrix.python }})
     runs-on: blacksmith-2vcpu-ubuntu-2404
     strategy:
       matrix:
-        python: ["3.9", "3.13"]
+        python: ["3.9.25", "3.13.18"]
     defaults:
       run:
         working-directory: unbrowse-sdk/python
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests -v
       # The framework adapters' own tests, with the frameworks they wrap (optional extras, Python 3.10+): the run above
       # skips them.
       - name: Framework adapters (LangChain, OpenAI Agents)
-        if: matrix.python != '3.9'
+        if: "!startsWith(matrix.python, '3.9')"
         run: |
           python -m pip install ".[langchain,openai-agents]" "langchain-core==1.6.12" "openai-agents==0.24.0"
           python -m unittest discover -s tests -p test_adapters.py -v
@@ -106,22 +159,26 @@ jobs:
         run: python unbrowse-sdk/codegen/generate.py --check
 
   dashboard:
+    permissions:
+      contents: read
     name: Browser dashboard
     runs-on: blacksmith-2vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: unbrowse-browser/packages/dashboard
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.2
         with:
           bun-version: 1.4.3
       # The dashboard's rules are plain modules, so their tests need no install.
       - run: bun test src
 
   engine:
+    permissions:
+      contents: read
     name: Browser engine
     runs-on: blacksmith-4vcpu-ubuntu-2404
     # The runner's AppArmor holds user namespaces back, so Chrome runs without its sandbox here, said outright: the
@@ -129,11 +186,13 @@ jobs:
     env:
       AGENT_BROWSER_NO_SANDBOX: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             unbrowse-browser/core -> target
@@ -141,6 +200,13 @@ jobs:
       - name: Test the engine
         working-directory: unbrowse-browser/core
         run: cargo test --locked
+      # The engine's walks in a real browser (the runner's Chrome): what a walk records (each call's stack, every
+      # script with its hash, wasm as bytes, storage at settle and at the end), that it hears every frame and worker,
+      # how it refuses, hands off and hides the launch mode. `#[ignore]`d because they need a browser; they need only
+      # that, so they run here, one at a time. A walk that can't start its browser fails (UNB-208).
+      - name: Test the engine's walks in a real browser
+        working-directory: unbrowse-browser/core
+        run: cargo test --locked -- --ignored --test-threads=1 --skip windows_process
       # Four tests time a fake browser or daemon against tight deadlines, two of them through a process-wide socket
       # directory, which a full parallel run can trip: they run one at a time after the rest.
       - name: Test the CLI
@@ -159,29 +225,52 @@ jobs:
           test_failed_lightpanda_initialization_disconnects_before_retry
           cross_origin_command_post_is_rejected_without_relaying_to_daemon
           same_origin_command_post_relays_without_wildcard_cors
+      # Every `#[ignore]`d CLI test, against a real browser (the runner's Chrome), one at a time (UNB-208 step 10). They
+      # are `#[ignore]`d because they need a browser. Among them: what an agent's script and commands can reach in a
+      # signed-in page (a refactor once dropped one of those refusals and nothing that ran noticed: the `srcdoc`
+      # property), how a fill reaches React's and Vue's models and an emptied field is no success, and when a cover is
+      # no cover. Until 18 Nov only 13 ran by name and two went stale unseen. tests/ignored-not-run.txt names the ones a
+      # runner can't run and why (off in the Unbrowse build, no ffmpeg, or failing for a reason a later step owns). The
+      # larger stack is the e2e harness's need.
+      - name: Test the CLI in a real browser
+        working-directory: unbrowse-browser/cli
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: cargo test --locked -- --ignored --test-threads=1 $(sed -n 's/^\([a-z][a-z0-9_]*\)$/--skip \1/p' tests/ignored-not-run.txt)
 
   node:
+    permissions:
+      contents: read
     name: Node
     runs-on: blacksmith-6vcpu-macos-latest
     defaults:
       run:
         working-directory: unbrowse-node
+    env:
+      # The tests of what holds a page's script fail here, rather than skip, if the runner's Node can't be held.
+      UNBROWSE_REQUIRE_PERMISSION_TESTS: 1
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      # The page sandbox and scratch-node.sh need Node 25 or later (26 is the LTS): older Nodes let a page's scripts reach the network
+      # under --permission.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
+          node-version: 26
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
           components: clippy
       # BoringSSL with Chrome's extensions, vendored by the script (vendor/ isn't committed): made once per patch.
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: vendor
         with:
           path: unbrowse-node/vendor
           key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
       - if: steps.vendor.outputs.cache-hit != 'true'
         run: sh scripts/apply-tls-patch.sh
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             unbrowse-node -> target
@@ -195,14 +284,29 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The owner's live view of a page, in a real browser (UNB-208 W03): it follows the page to another site.
+      - name: Test the live view, in a real browser
+        run: cargo test --locked -p unbrowse-node-app --bin unbrowse-node -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site
       # Agents as an OS user of their own, for real: the user is made, reads none of the owner's secrets, runs a
       # program with its own token, and is removed (scripts/agent-user-e2e.sh).
       - name: Agents' OS user, end to end
         run: cargo build --locked -p unbrowse-node-app --bin unbrowse-node && sh scripts/agent-user-e2e.sh target/debug/unbrowse-node
+      # `unb connect` on a machine the hosted Unbrowse set up, for real: a fresh node leaves the v1 key's
+      # ~/.unbrowse/config.json byte-identical, and connect shows, checks against the node, replaces and undoes, with no
+      # token on a command line (scripts/connect-e2e.sh).
+      - name: Connect, end to end
+        run: cargo build --locked -p unbrowse-node-app --bins && sh scripts/connect-e2e.sh target/debug/unbrowse-node target/debug/unb
+      # The MCP entries an older Unbrowse wrote (`npx -y unbrowse mcp`, `… dist/cli.js mcp --account x`), run against
+      # this build through the npm command: they list the node's tools at its default address, and the old hosted
+      # sign-in is left byte-identical (scripts/legacy-mcp-e2e.sh).
+      - name: Old MCP entries, end to end
+        run: (cd ../unbrowse-sdk/typescript && npm ci --ignore-scripts && npm run build) && sh scripts/legacy-mcp-e2e.sh target/debug/unbrowse-node target/debug/unb ../unbrowse-sdk/typescript/dist/cli.js
 
   # The node, the browser and the window build on Linux and Windows as they are released there, and the node finds
   # the machine's browsers the way that system keeps them.
   elsewhere:
+    permissions:
+      contents: read
     name: Builds on ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -217,11 +321,13 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: vendor
         with:
           path: unbrowse-node/vendor
@@ -229,12 +335,12 @@ jobs:
       - if: steps.vendor.outputs.cache-hit != 'true'
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             unbrowse-node -> target
             unbrowse-browser/cli -> target
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.0
       - name: Build the node
@@ -262,47 +368,87 @@ jobs:
         run: zig build
 
   window:
+    permissions:
+      contents: read
     name: Window (nanoui)
     runs-on: blacksmith-6vcpu-macos-latest
     defaults:
       run:
         working-directory: unbrowse-node/window
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.0
       - run: zig build test
       - run: zig build
 
   telemetry:
+    permissions:
+      contents: read
     name: Telemetry worker
     runs-on: blacksmith-2vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: unbrowse-telemetry
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 22
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.4
       - run: node --test test/*.test.mjs
 
+  rpc:
+    permissions:
+      contents: read
+    name: RPC gateway
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    defaults:
+      run:
+        working-directory: unbrowse-rpc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.4
+      - run: npm ci
+      - run: npm test
+
   settlement:
+    # The contracts' sources are private (`.github/public-tree-exclude`): the public unbrowse-ai/unbrowse carries none.
+    if: github.repository == 'unbrowse-ai/unbrowse-core'
+    permissions:
+      contents: read
     name: Settlement contracts
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    env:
+      FOUNDRY_VERSION: v1.8.5
     defaults:
       run:
         working-directory: unbrowse-settlement
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
         with:
-          version: v1.8.5
+          version: ${{ env.FOUNDRY_VERSION }}
+      # Compiling the contracts (via-IR, one solc process) is half this job: about 10 of its 21 minutes on staging
+      # 40c12c79. The build is kept for exactly the files forge reads and this forge, so a run whose contracts, tests,
+      # scripts and libraries are unchanged compiles nothing ("No files changed, compilation skipped") and runs every
+      # test on the same bytes a fresh build makes. No partial match is restored: any change builds from nothing.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            unbrowse-settlement/out
+            unbrowse-settlement/cache
+          key: forge-${{ runner.os }}-${{ env.FOUNDRY_VERSION }}-${{ hashFiles('unbrowse-settlement/foundry.toml', 'unbrowse-settlement/src/**', 'unbrowse-settlement/test/**', 'unbrowse-settlement/script/**', 'unbrowse-settlement/lib/**') }}
       - run: forge test
       # What the node holds a live network to (`chain/conform.rs`) is what these sources compile to.
       - run: forge build && python3 script/runtime-manifest.py --check
@@ -313,3 +459,51 @@ jobs:
       - name: Antithesis harness reads match the embedded ABIs
         working-directory: .
         run: python3 -I antithesis/test/check_contract_reads.py
+
+  coins-spec:
+    # The Quint spec of the route-coin contracts (unbrowse-settlement/spec/coins): the invariants every switch holds
+    # hold, each finding is still found, every reachability witness is reached, and the trace fixtures are the ones the
+    # spec makes now. check.sh's five sections are independent and ran one after another for about 51 minutes
+    # (8, 17, 12, 2 and 12 on staging 40c12c79), so each runs in a job of its own; together they make the same quint
+    # runs, and "Route-coin spec" below passes only when every part did.
+    # The contracts' sources are private (`.github/public-tree-exclude`): the public unbrowse-ai/unbrowse carries none.
+    if: github.repository == 'unbrowse-ai/unbrowse-core'
+    name: Route-coin spec, part ${{ matrix.part }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The fixtures ride with the short section 4.
+        part: [1, 2, 3, 4, 5]
+    defaults:
+      run:
+        working-directory: unbrowse-settlement
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npm i -g @informalsystems/quint@0.33.1
+      - run: SECTIONS=${{ matrix.part }} SAMPLES=2000 STEPS=20 spec/coins/check.sh
+      - if: matrix.part == 4
+        run: spec/coins/traces.sh && git diff --exit-code -- test/coins/fixtures/quint
+
+  coins-spec-all:
+    # The one check that says the whole spec passed, under the name it always had. Skipped means no part was asked to
+    # run (a pull request the contracts' files don't reach, once ci.yml chooses jobs by changed files); a part that
+    # failed or was cancelled fails it.
+    name: Route-coin spec
+    needs: coins-spec
+    if: ${{ !cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions: {}
+    steps:
+      - env:
+          RESULT: ${{ needs.coins-spec.result }}
+        run: |
+          echo "the parts: $RESULT"
+          case $RESULT in success | skipped) ;; *) exit 1 ;; esac

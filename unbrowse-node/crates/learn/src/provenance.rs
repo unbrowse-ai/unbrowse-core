@@ -64,6 +64,302 @@ pub struct Origin {
     pub wrap: Option<(String, String)>,
 }
 
+/// How much of one answer's body [`session_values`] reads for a value a later request sent back: the first 4 MiB. A
+/// token an answer delivers further in than that (inside a larger script or page) is not found there, and is not in
+/// what the node holds as the session unless a cookie, a credential field or a smaller answer carries it too
+/// (SECURITY.md, "What isn't defended").
+pub const ANSWER_SCAN_MOST: usize = 4 << 20;
+
+/// What a walk held as its session, read by the learner's own rules: each cookie its browser sent or was set, and
+/// each value a request of the walk sent, in any position (an address, a header, a cookie, a body), that an earlier
+/// answer of the walk delivered, any answer, a script or a stylesheet as much as an API's: something the site gave the
+/// session to hold and hand back, a login answer's token sent on as a bearer or in a body, a personalised script's
+/// token sent on by the page. Found two ways: the reading that makes a field `Derived` ([`find_origin_on`]), and one
+/// pass over every answer's headers and the first [`ANSWER_SCAN_MOST`] bytes of its body for every value a request sent
+/// (whole, as a word), so an answer the learner's own reading passes over is read too. A value found inside a longer one
+/// (`Bearer <token>`) gives the token as well. What the walk typed is the caller's, never the site's; a value shorter
+/// than [`MIN_TRACEABLE`] or a plain word is too common to trace.
+///
+/// Computed once per trace: every caller after the first (the walk's note, a trial, a site graph, a link reading) is
+/// answered from the same reading ([`session_reading_key`]), and within one reading each answer's values are read once
+/// (a [`Memo`] held for it), not once for every value a request sent.
+pub fn session_values(trace: &Trace) -> Vec<String> {
+    static READ: std::sync::Mutex<Vec<([u8; 32], Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+    let key = session_reading_key(trace);
+    if let Some((_, held)) = READ.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+        return held.clone();
+    }
+    let out = {
+        let _memo = Memo::unless_held();
+        session_values_read(trace)
+    };
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    if !read.iter().any(|(k, _)| *k == key) {
+        if read.len() >= SESSION_READINGS_KEPT {
+            read.remove(0);
+        }
+        read.push((key, out.clone()));
+    }
+    out
+}
+
+/// Whether `v` is only a site's address: a host name (`www.shop.example`) or an origin (`https://www.shop.example`, a
+/// port or a closing `/` allowed), nothing after it. A value that carries more (a path, a query, a token) is not.
+fn an_address(v: &str) -> bool {
+    let host = v.strip_prefix("https://").or_else(|| v.strip_prefix("http://")).unwrap_or(v).trim_end_matches('/');
+    let host = host.rsplit_once(':').filter(|(_, port)| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|l| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !l.starts_with('-'))
+        && labels.last().is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// A text as read, not as escaped: a page's address the way a beacon sends it back, read back to plain text.
+fn percent_decode(s: &str) -> String {
+    percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()
+}
+
+/// How many traces' session readings are kept: a learn reads a few walks.
+const SESSION_READINGS_KEPT: usize = 16;
+
+/// What a session reading of `trace` is a function of, as a SHA-256: every field of every exchange and every input of
+/// the trace, and the decoders in force (`trace::decoders_in_force`), through which a reply no standard reader reads
+/// is read. Two traces with the same key are read the same.
+fn session_reading_key(trace: &Trace) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    let mut put = |bytes: &[u8]| {
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    put(&(trace.exchanges.len() as u64).to_le_bytes());
+    for e in &trace.exchanges {
+        put(e.method.as_bytes());
+        put(e.url.as_str().as_bytes());
+        put(&(e.request_headers.len() as u64).to_le_bytes());
+        for (k, v) in &e.request_headers {
+            put(k.as_bytes());
+            put(v.as_bytes());
+        }
+        put(&[e.request_body.is_some() as u8]);
+        put(e.request_body.as_deref().unwrap_or_default().as_bytes());
+        put(&e.status.to_le_bytes());
+        put(&(e.response_headers.len() as u64).to_le_bytes());
+        for (k, v) in &e.response_headers {
+            put(k.as_bytes());
+            put(v.as_bytes());
+        }
+        put(&[e.response_body.is_some() as u8]);
+        put(e.response_body.as_deref().unwrap_or_default().as_bytes());
+        put(e.response_mime.as_bytes());
+        put(&[e.resource_type.is_some() as u8]);
+        put(e.resource_type.as_deref().unwrap_or_default().as_bytes());
+        put(&[e.main_frame.map_or(2, u8::from)]);
+    }
+    put(&(trace.inputs.len() as u64).to_le_bytes());
+    for i in &trace.inputs {
+        put(i.name.as_bytes());
+        put(i.value.as_bytes());
+        put(&[i.secret as u8]);
+    }
+    let decoders = crate::trace::decoders_in_force();
+    put(&(decoders.len() as u64).to_le_bytes());
+    for d in decoders.iter() {
+        put(d.as_bytes());
+    }
+    h.finalize().into()
+}
+
+/// [`session_values`], read afresh.
+fn session_values_read(trace: &Trace) -> Vec<String> {
+    // Every sent value is searched for in every answer before it: the bodies are read once for all of them.
+    let searched: Vec<String> = trace
+        .exchanges
+        .iter()
+        .filter(|ex| !ex.is_asset())
+        .flat_map(crate::slots::slots)
+        .filter(|slot| !matches!(slot.loc, crate::slots::Loc::Cookie(_)))
+        .map(|slot| slot.value)
+        .collect();
+    index_text(trace, &searched.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut out: Vec<String> = Vec::new();
+    // A site's address (an origin, a bare host name) names a place and signs no one in, wherever a request sends it.
+    let mut put = |v: &str| {
+        let v = v.trim();
+        if !v.is_empty() && !an_address(v) && !out.iter().any(|o| o == v) {
+            out.push(v.to_string());
+        }
+    };
+    // Every value a request sent (and each word of it), with the requests that sent it.
+    let traceable = |v: &str| v.len() >= MIN_TRACEABLE && !a_plain_word(v);
+    let mut sent: Vec<(usize, String, String)> = Vec::new();
+    // A request that sends the walked page's own address is reporting the page (an analytics hit, a tag saying where it
+    // fired), not using what the site handed this visitor: what it sends back is what the page says to anyone (its
+    // address, its title, the search it shows), and none of it is the session. Read as the session, those values were
+    // masked out of every answer an agent got, links and titles and the search word with them. Its cookies still are.
+    let page = trace.exchanges.iter().find(|e| e.is_main_document()).and_then(|e| Some(format!("{}{}", e.url.host_str()?, percent_decode(e.url.path())).to_lowercase()));
+    let reports_the_page = |ex: &crate::trace::Exchange| {
+        page.as_deref().is_some_and(|p| !ex.is_main_document() && (crate::trace::carries_text(ex.url.query().unwrap_or_default(), p) || ex.request_body.as_deref().is_some_and(|b| crate::trace::carries_text(b, p))))
+    };
+    for (i, ex) in trace.exchanges.iter().enumerate() {
+        for (_, v) in ex.cookies() {
+            put(&v);
+        }
+        for (k, v) in &ex.response_headers {
+            if k.eq_ignore_ascii_case("set-cookie") {
+                for line in v.lines() {
+                    if let Some((_, v)) = line.split(';').next().and_then(|p| p.split_once('=')) {
+                        put(v);
+                    }
+                }
+            }
+        }
+        if reports_the_page(ex) {
+            continue;
+        }
+        for slot in crate::slots::slots(ex) {
+            // A header the page's code can't set (`referer`, `origin`, a `sec-` header) is the browser's own word, saying
+            // where the request came from: the page's address, which the site shows anyone, never what it handed over.
+            let the_browsers = matches!(&slot.loc, crate::slots::Loc::Header(h) if crate::sandbox::forbidden_header(h));
+            if matches!(slot.loc, crate::slots::Loc::Cookie(_)) || the_browsers || trace.inputs.iter().any(|t| t.value == slot.value) {
+                continue;
+            }
+            if !ex.is_asset() {
+                if let Some(origin) = find_origin_on(trace, i, &slot.value, None) {
+                    put(&slot.value);
+                    if let Some((head, tail)) = &origin.wrap {
+                        if let Some(inner) = slot.value.strip_prefix(head.as_str()).and_then(|v| v.strip_suffix(tail.as_str())) {
+                            put(inner);
+                        }
+                    }
+                }
+            }
+            if traceable(&slot.value) {
+                sent.push((i, slot.value.clone(), slot.value.clone()));
+            }
+            for word in slot.value.split_whitespace().filter(|w| *w != slot.value && traceable(w)) {
+                sent.push((i, word.to_string(), slot.value.clone()));
+            }
+        }
+    }
+    if sent.is_empty() {
+        return out;
+    }
+    let mut patterns: Vec<&str> = sent.iter().map(|(_, p, _)| p.as_str()).collect();
+    patterns.sort_unstable();
+    patterns.dedup();
+    let first = sightings(trace, &patterns, aho_corasick::AhoCorasick::new(&patterns).ok());
+    for (i, word, value) in &sent {
+        let Ok(n) = patterns.binary_search(&word.as_str()) else { continue };
+        if first[n].is_some_and(|j| j < *i) {
+            put(word);
+            put(value);
+        }
+    }
+    out
+}
+
+/// The reading [`session_values`] made before it was computed once (1b13e3b1, verbatim but for its name and the check
+/// that no memo is held): the reference its tests hold the fast reading to, value for value and in order.
+#[cfg(test)]
+pub(crate) fn session_values_before(trace: &Trace) -> Vec<String> {
+    assert!(MEMO.with(|m| m.borrow().is_none()), "the reference reads with no memo held, as it always did");
+    let mut out: Vec<String> = Vec::new();
+    let mut put = |v: &str| {
+        let v = v.trim();
+        if !v.is_empty() && !out.iter().any(|o| o == v) {
+            out.push(v.to_string());
+        }
+    };
+    // Every value a request sent (and each word of it), with the requests that sent it.
+    let traceable = |v: &str| v.len() >= MIN_TRACEABLE && !a_plain_word(v);
+    let mut sent: Vec<(usize, String, String)> = Vec::new();
+    for (i, ex) in trace.exchanges.iter().enumerate() {
+        for (_, v) in ex.cookies() {
+            put(&v);
+        }
+        for (k, v) in &ex.response_headers {
+            if k.eq_ignore_ascii_case("set-cookie") {
+                for line in v.lines() {
+                    if let Some((_, v)) = line.split(';').next().and_then(|p| p.split_once('=')) {
+                        put(v);
+                    }
+                }
+            }
+        }
+        for slot in crate::slots::slots(ex) {
+            if matches!(slot.loc, crate::slots::Loc::Cookie(_)) || trace.inputs.iter().any(|t| t.value == slot.value) {
+                continue;
+            }
+            if !ex.is_asset() {
+                if let Some(origin) = find_origin_on(trace, i, &slot.value, None) {
+                    put(&slot.value);
+                    if let Some((head, tail)) = &origin.wrap {
+                        if let Some(inner) = slot.value.strip_prefix(head.as_str()).and_then(|v| v.strip_suffix(tail.as_str())) {
+                            put(inner);
+                        }
+                    }
+                }
+            }
+            if traceable(&slot.value) {
+                sent.push((i, slot.value.clone(), slot.value.clone()));
+            }
+            for word in slot.value.split_whitespace().filter(|w| *w != slot.value && traceable(w)) {
+                sent.push((i, word.to_string(), slot.value.clone()));
+            }
+        }
+    }
+    if sent.is_empty() {
+        return out;
+    }
+    let mut patterns: Vec<&str> = sent.iter().map(|(_, p, _)| p.as_str()).collect();
+    patterns.sort_unstable();
+    patterns.dedup();
+    let first = sightings(trace, &patterns, aho_corasick::AhoCorasick::new(&patterns).ok());
+    for (i, word, value) in &sent {
+        let Ok(n) = patterns.binary_search(&word.as_str()) else { continue };
+        if first[n].is_some_and(|j| j < *i) {
+            put(word);
+            put(value);
+        }
+    }
+    out
+}
+
+/// The first answer of `trace` each of `patterns` stood in, whole: headers (but `Set-Cookie`, read as cookies) and the
+/// first [`ANSWER_SCAN_MOST`] bytes of each body, in one pass with `finder`. Should the finder for them not have built
+/// (it can refuse a set past its own limits), each pattern is looked for on its own instead: slower, never a scan that
+/// found nothing because it didn't run.
+fn sightings(trace: &Trace, patterns: &[&str], finder: Option<aho_corasick::AhoCorasick>) -> Vec<Option<usize>> {
+    let found = |text: &str| -> Vec<(usize, usize, usize)> {
+        match &finder {
+            Some(f) => f.find_overlapping_iter(text).map(|m| (m.pattern().as_usize(), m.start(), m.end())).collect(),
+            None => patterns.iter().enumerate().flat_map(|(n, p)| text.match_indices(p).map(move |(at, _)| (n, at, at + p.len()))).collect(),
+        }
+    };
+    let mut first: Vec<Option<usize>> = vec![None; patterns.len()];
+    let whole = |text: &str, s: usize, e: usize| {
+        !text[..s].chars().next_back().is_some_and(char::is_alphanumeric) && !text[e..].chars().next().is_some_and(char::is_alphanumeric)
+    };
+    for (j, ex) in trace.exchanges.iter().enumerate() {
+        let body = ex.response_body.as_deref().unwrap_or_default();
+        let mut end = body.len().min(ANSWER_SCAN_MOST);
+        while !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        let texts = ex.response_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("set-cookie")).map(|(_, v)| v.as_str()).chain([&body[..end]]);
+        for text in texts {
+            for (n, s, e) in found(text) {
+                let at = &mut first[n];
+                if at.is_none() && whole(text, s, e) {
+                    *at = Some(j);
+                }
+            }
+        }
+    }
+    first
+}
+
 /// Finds the response before exchange `before` that holds `value`, either exactly or
 /// wrapped in surrounding text (`Bearer g_123` from a response holding `g_123`).
 ///
@@ -82,6 +378,35 @@ pub fn find_origin_on(trace: &Trace, before: usize, value: &str, host: Option<&s
     if value.len() < MIN_TRACEABLE || a_plain_word(value) {
         return None;
     }
+    // While a memo lives, where the value sits in the walk is read once, whatever request asks ([`Hits`]), and each
+    // search below picks from that what reading the answers one by one would have found first.
+    let Some(hits) = hits(trace, value) else { return find_origin_reading_every_answer(trace, before, value, host) };
+    let n = before.min(trace.exchanges.len());
+    let preferred = |i: usize| host.is_none_or(|h| trace.exchanges[i].url.host_str() == Some(h));
+    let reads = |i: usize| trace.exchanges.get(i).is_some_and(|e| matches!(e.method.as_str(), "GET" | "HEAD"));
+    let found = |(i, at): &(usize, At)| Some(origin(trace, *i, at.clone(), None));
+    if reads(before) {
+        if let Some(hit) = hits.structured.iter().rev().find(|(i, _)| *i < n && preferred(*i) && reads(*i)) {
+            return found(hit);
+        }
+        if let Some(hit) = hits.text.iter().find(|(i, _)| *i < n && preferred(*i) && reads(*i)) {
+            return found(hit);
+        }
+    }
+    if let Some(hit) = hits.structured.iter().rev().find(|(i, _)| *i < n && preferred(*i)) {
+        return found(hit);
+    }
+    if let Some(hit) = hits.text.iter().find(|(i, _)| *i < n && preferred(*i)) {
+        return found(hit);
+    }
+    if host.is_some() {
+        return find_origin_on(trace, before, value, None);
+    }
+    hits.contained.iter().find(|(i, _, _)| *i < n).map(|(i, at, wrap)| origin(trace, *i, at.clone(), Some(wrap.clone())))
+}
+
+/// [`find_origin_on`] with no memo: each answer before `before` is read in turn until one holds the value.
+fn find_origin_reading_every_answer(trace: &Trace, before: usize, value: &str, host: Option<&str>) -> Option<Origin> {
     let n = before.min(trace.exchanges.len());
     let preferred = |i: usize| host.is_none_or(|h| trace.exchanges[i].url.host_str() == Some(h));
     // A read takes a value from a read wherever one holds it: a POST that says it back would ride along on every call,
@@ -112,7 +437,7 @@ pub fn find_origin_on(trace: &Trace, before: usize, value: &str, host: Option<&s
         }
     }
     if host.is_some() {
-        return find_origin_on(trace, before, value, None);
+        return find_origin_reading_every_answer(trace, before, value, None);
     }
     // Not found whole: look for an earlier response value inside it, as most of it (`Bearer <token>`). A word a long
     // text happens to hold (`Video` inside a GraphQL query) is no part of where the text comes from: rebuilt around
@@ -149,11 +474,39 @@ fn origin(trace: &Trace, i: usize, at: At, wrap: Option<(String, String)>) -> Or
 }
 
 fn find_structured(trace: &Trace, i: usize, value: &str) -> Option<At> {
+    // Under a memo, each answer's values are indexed once by value, the first place each stands kept: the same answer
+    // as the scan below, found without reading every value of the answer for every value looked for.
+    if let Some(index) = response_index(trace, i) {
+        return index.get(value).cloned();
+    }
     response_values(trace, i).iter().find(|(v, _)| v == value).map(|(_, at)| at.clone())
 }
 
+/// Each answer's values by value, the first place each stands in [`response_values`]' order: built once per answer
+/// while a [`Memo`] lives. None with no memo held.
+fn response_index(trace: &Trace, i: usize) -> Option<Rc<HashMap<String, At>>> {
+    let key = (trace as *const Trace as usize, i);
+    if !MEMO.with(|m| m.borrow().is_some()) {
+        return None;
+    }
+    if let Some(found) = INDEX.with(|x| x.borrow().as_ref().and_then(|c| c.get(&key).cloned())) {
+        return Some(found);
+    }
+    let mut index: HashMap<String, At> = HashMap::new();
+    for (v, at) in response_values(trace, i).iter() {
+        index.entry(v.clone()).or_insert_with(|| at.clone());
+    }
+    let index = Rc::new(index);
+    INDEX.with(|x| {
+        if let Some(c) = x.borrow_mut().as_mut() {
+            c.insert(key, index.clone());
+        }
+    });
+    Some(index)
+}
+
 fn find_in_text(trace: &Trace, i: usize, value: &str) -> Option<At> {
-    if trace.exchanges[i].echoes_its_request() {
+    if echoes(trace, i) {
         return None;
     }
     let body = trace.exchanges[i].response_body.as_deref()?;
@@ -174,45 +527,294 @@ fn find_in_text(trace: &Trace, i: usize, value: &str) -> Option<At> {
     Some(At::Text { before, after, nth })
 }
 
-thread_local! {
-    /// Each response's structured values, read once while a graph is built rather than once per value searched: a
-    /// long walk holds thousands of responses, and a big request body has hundreds of values to trace.
-    static MEMO: RefCell<Option<HashMap<(usize, usize), Rc<Vec<(String, At)>>>>> = const { RefCell::new(None) };
+/// What a search reads of one response, once while a memo lives: its structured values, and whether it says its own
+/// request back ([`crate::trace::Exchange::echoes_its_request`], which reads two bodies as JSON).
+#[derive(Default)]
+struct Read {
+    values: HashMap<(usize, usize), Rc<Vec<(String, At)>>>,
+    echoes: HashMap<(usize, usize), bool>,
+    /// For each trace whose bodies were indexed ([`index_text`]): every indexed value, with the answers (by index,
+    /// ascending) whose body holds it anywhere. A value indexed and held by no body has an empty list.
+    holders: HashMap<usize, HashMap<String, Rc<Vec<usize>>>>,
+    /// For each trace: every structured value of its answers, with each answer holding it and where (first place).
+    structured: HashMap<usize, Rc<HashMap<String, Vec<(usize, At)>>>>,
+    /// For each trace: the finder for values held inside a longer one ([`Inside`]).
+    inside: HashMap<usize, Rc<Inside>>,
+    /// Where each value searched for sits in its trace ([`Hits`]).
+    hits: HashMap<(usize, String), Rc<Hits>>,
 }
 
-/// Remembers responses' values for as long as it lives. The traces searched must not change meanwhile: a graph
-/// build holds one for its own fixed traces.
-pub struct Memo(());
+thread_local! {
+    /// Each response's values by value, beside `MEMO` and for as long as it lives ([`response_index`]).
+    static INDEX: RefCell<Option<HashMap<(usize, usize), Rc<HashMap<String, At>>>>> = const { RefCell::new(None) };
+    /// How many times this thread read a response's values ([`answer_reads`]).
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has read a response's values (its headers, cookies and JSON, the body parsed): once per
+/// response while a [`Memo`] lives, once per look without one.
+pub fn answer_reads() -> usize {
+    READS.with(|n| n.get())
+}
+
+/// Where a value sits in a walk's answers, whichever request asks: what [`find_origin_on`] reads, once per value.
+struct Hits {
+    /// Every answer holding it as a structured value, and its first place there, by answer, ascending.
+    structured: Vec<(usize, At)>,
+    /// Every non-asset answer holding it whole in its text, and where, by answer, ascending.
+    text: Vec<(usize, At)>,
+    /// Every non-asset answer holding a shorter value inside it, as most of it: the first such of its values, its
+    /// place and what the value wraps it in, by answer, descending.
+    contained: Vec<(usize, At, (String, String))>,
+}
+
+/// The longest structured value looked for inside a sent one by the finder; a sent value over this is read against
+/// every answer's values one by one, so a longer one is never missed.
+const INSIDE_MOST: usize = 4096;
+
+/// Every structured value of a walk's non-asset answers from [`MIN_TRACEABLE`] to [`INSIDE_MOST`] long, and a finder
+/// that reads a sent value once for all of them: which of them it holds, and in which answers they sit.
+struct Inside {
+    finder: Option<aho_corasick::AhoCorasick>,
+    patterns: Vec<String>,
+    /// For each pattern: each answer holding it, its first position among that answer's values, and its place.
+    places: Vec<Vec<(usize, usize, At)>>,
+}
+
+thread_local! {
+    /// Each response's reading, made once while a graph is built or a walk's session values are read rather than once
+    /// per value searched: a long walk holds thousands of responses, and every value a request sent is searched for in
+    /// each response before it.
+    static MEMO: RefCell<Option<Read>> = const { RefCell::new(None) };
+}
+
+/// Remembers responses' readings for as long as it lives. The traces searched must not change meanwhile: a graph
+/// build holds one for its own fixed traces. Memos nest: one started while another lives shares it, and only the
+/// outermost one forgets what was read, so a search inside a graph build inside a learn keeps the learn's readings.
+pub struct Memo {
+    owns: bool,
+}
 
 impl Memo {
     pub fn start() -> Self {
-        MEMO.with(|m| *m.borrow_mut() = Some(HashMap::new()));
-        Memo(())
+        let owns = MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            let fresh = m.is_none();
+            if fresh {
+                *m = Some(Read::default());
+            }
+            fresh
+        });
+        if owns {
+            INDEX.with(|x| *x.borrow_mut() = Some(HashMap::new()));
+        }
+        Memo { owns }
+    }
+
+    /// A memo for a reading that may run inside another's: started where none is held, else None and the one held
+    /// serves (its traces are as fixed as this reading's).
+    fn unless_held() -> Option<Self> {
+        MEMO.with(|m| m.borrow().is_none()).then(Memo::start)
     }
 }
 
 impl Drop for Memo {
     fn drop(&mut self) {
-        MEMO.with(|m| *m.borrow_mut() = None);
+        if self.owns {
+            MEMO.with(|m| *m.borrow_mut() = None);
+            INDEX.with(|x| *x.borrow_mut() = None);
+        }
     }
+}
+
+/// Whether response `i` says its own request back, read once per memo.
+fn echoes(trace: &Trace, i: usize) -> bool {
+    let key = (trace as *const Trace as usize, i);
+    if let Some(e) = MEMO.with(|m| m.borrow().as_ref().and_then(|r| r.echoes.get(&key).copied())) {
+        return e;
+    }
+    let e = trace.exchanges[i].echoes_its_request();
+    MEMO.with(|m| {
+        if let Some(r) = m.borrow_mut().as_mut() {
+            r.echoes.insert(key, e);
+        }
+    });
+    e
+}
+
+/// Reads every non-asset answer's body of `trace` once for all of `values`, so that while the memo lives a search for
+/// one of them in the page's text ([`find_origin_on`]) reads only the bodies that hold it somewhere. Searching each
+/// value through every body on its own costs the values times the bytes: a walk of thousands of answers and tens of
+/// megabytes, with thousands of values sent, took minutes. A body that doesn't hold a value at all can't hold it as a
+/// whole word either, so the answers searched are fewer and the answer found is the same. Nothing is indexed without a
+/// memo, or when the finder for these values can't be built: the search then reads every body, as before.
+pub fn index_text(trace: &Trace, values: &[&str]) {
+    if MEMO.with(|m| m.borrow().is_none()) {
+        return;
+    }
+    let mut patterns: Vec<&str> = values.iter().copied().filter(|v| v.len() >= MIN_TRACEABLE && !a_plain_word(v)).collect();
+    patterns.sort_unstable();
+    patterns.dedup();
+    if patterns.is_empty() {
+        return;
+    }
+    let Ok(finder) = aho_corasick::AhoCorasick::new(&patterns) else { return };
+    let mut held: Vec<Vec<usize>> = vec![Vec::new(); patterns.len()];
+    for (i, ex) in trace.exchanges.iter().enumerate().filter(|(_, e)| !e.is_asset()) {
+        let Some(body) = ex.response_body.as_deref() else { continue };
+        for m in finder.find_overlapping_iter(body) {
+            let list = &mut held[m.pattern().as_usize()];
+            if list.last() != Some(&i) {
+                list.push(i);
+            }
+        }
+    }
+    let index: HashMap<String, Rc<Vec<usize>>> = patterns.iter().zip(held).map(|(p, h)| (p.to_string(), Rc::new(h))).collect();
+    let key = trace as *const Trace as usize;
+    MEMO.with(|m| {
+        if let Some(r) = m.borrow_mut().as_mut() {
+            r.holders.entry(key).or_default().extend(index);
+        }
+    });
+}
+
+/// Where `value` sits in `trace`'s answers, read once while a memo lives; None with no memo.
+fn hits(trace: &Trace, value: &str) -> Option<Rc<Hits>> {
+    let key = (trace as *const Trace as usize, value.to_string());
+    let known = MEMO.with(|m| m.borrow().as_ref().map(|r| r.hits.get(&key).cloned()))?;
+    if let Some(h) = known {
+        return Some(h);
+    }
+    let structured = structured_index(trace).get(value).cloned().unwrap_or_default();
+    let held = holders(trace, value);
+    let text = (0..trace.exchanges.len())
+        .filter(|&i| !trace.exchanges[i].is_asset() && held.as_ref().is_none_or(|h| h.binary_search(&i).is_ok()))
+        .filter_map(|i| find_in_text(trace, i, value).map(|at| (i, at)))
+        .collect();
+    let h = Rc::new(Hits { structured, text, contained: contained(trace, value) });
+    MEMO.with(|m| {
+        if let Some(r) = m.borrow_mut().as_mut() {
+            r.hits.insert(key, h.clone());
+        }
+    });
+    Some(h)
+}
+
+/// Every structured value of `trace`'s answers, with the answers holding it and its first place in each.
+fn structured_index(trace: &Trace) -> Rc<HashMap<String, Vec<(usize, At)>>> {
+    let key = trace as *const Trace as usize;
+    if let Some(ix) = MEMO.with(|m| m.borrow().as_ref().and_then(|r| r.structured.get(&key).cloned())) {
+        return ix;
+    }
+    let mut ix: HashMap<String, Vec<(usize, At)>> = HashMap::new();
+    for i in 0..trace.exchanges.len() {
+        for (v, at) in response_values(trace, i).iter() {
+            let list = ix.entry(v.clone()).or_default();
+            if list.last().is_none_or(|(j, _)| *j != i) {
+                list.push((i, at.clone()));
+            }
+        }
+    }
+    let ix = Rc::new(ix);
+    MEMO.with(|m| {
+        if let Some(r) = m.borrow_mut().as_mut() {
+            r.structured.insert(key, ix.clone());
+        }
+    });
+    ix
+}
+
+/// The answers holding one of their values inside `value`, as most of it, latest first: for each, the first such value
+/// it holds, its place, and the text around it in `value`.
+fn contained(trace: &Trace, value: &str) -> Vec<(usize, At, (String, String))> {
+    let fits = |candidate: &str| candidate.len() >= MIN_TRACEABLE && candidate != value && candidate.len() * 2 >= value.len();
+    let wrap = |candidate: &str| value.find(candidate).map(|pos| (value[..pos].to_string(), value[pos + candidate.len()..].to_string()));
+    let inside = inside(trace);
+    let Some(finder) = inside.finder.as_ref().filter(|_| value.len() <= INSIDE_MOST) else {
+        let mut out = Vec::new();
+        for i in (0..trace.exchanges.len()).rev().filter(|&i| !trace.exchanges[i].is_asset()) {
+            let first = response_values(trace, i).iter().find_map(|(c, at)| if fits(c) { wrap(c).map(|w| (at.clone(), w)) } else { None });
+            if let Some((at, w)) = first {
+                out.push((i, at, w));
+            }
+        }
+        return out;
+    };
+    // For each answer, the earliest of its values the finder saw inside `value`.
+    let mut first: std::collections::BTreeMap<usize, (usize, usize, &At)> = std::collections::BTreeMap::new();
+    for m in finder.find_overlapping_iter(value) {
+        let p = m.pattern().as_usize();
+        if !fits(&inside.patterns[p]) {
+            continue;
+        }
+        for (i, n, at) in &inside.places[p] {
+            let slot = first.entry(*i).or_insert((*n, p, at));
+            if *n < slot.0 {
+                *slot = (*n, p, at);
+            }
+        }
+    }
+    first.into_iter().rev().filter_map(|(i, (_, p, at))| wrap(&inside.patterns[p]).map(|w| (i, at.clone(), w))).collect()
+}
+
+/// The finder for values held inside a longer one, built once per trace while a memo lives.
+fn inside(trace: &Trace) -> Rc<Inside> {
+    let key = trace as *const Trace as usize;
+    if let Some(i) = MEMO.with(|m| m.borrow().as_ref().and_then(|r| r.inside.get(&key).cloned())) {
+        return i;
+    }
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    let mut patterns: Vec<String> = Vec::new();
+    let mut places: Vec<Vec<(usize, usize, At)>> = Vec::new();
+    for i in (0..trace.exchanges.len()).filter(|&i| !trace.exchanges[i].is_asset()) {
+        for (n, (v, at)) in response_values(trace, i).iter().enumerate() {
+            if v.len() < MIN_TRACEABLE || v.len() > INSIDE_MOST {
+                continue;
+            }
+            let p = *ids.entry(v.clone()).or_insert_with(|| {
+                patterns.push(v.clone());
+                places.push(Vec::new());
+                patterns.len() - 1
+            });
+            if places[p].last().is_none_or(|(j, _, _)| *j != i) {
+                places[p].push((i, n, at.clone()));
+            }
+        }
+    }
+    let finder = aho_corasick::AhoCorasick::new(&patterns).ok();
+    let inside = Rc::new(Inside { finder, patterns, places });
+    MEMO.with(|m| {
+        if let Some(r) = m.borrow_mut().as_mut() {
+            r.inside.insert(key, inside.clone());
+        }
+    });
+    inside
+}
+
+/// The answers whose body holds `value` somewhere, when `value` was indexed for `trace` ([`index_text`]); None when it
+/// wasn't, and every body is to be read.
+fn holders(trace: &Trace, value: &str) -> Option<Rc<Vec<usize>>> {
+    let key = trace as *const Trace as usize;
+    MEMO.with(|m| m.borrow().as_ref().and_then(|r| r.holders.get(&key)).and_then(|h| h.get(value).cloned()))
 }
 
 /// Structured values in a response: `Set-Cookie` values, other headers, and JSON leaves.
 fn response_values(trace: &Trace, i: usize) -> Rc<Vec<(String, At)>> {
     let key = (trace as *const Trace as usize, i);
-    if let Some(v) = MEMO.with(|m| m.borrow().as_ref().and_then(|c| c.get(&key).cloned())) {
+    if let Some(v) = MEMO.with(|m| m.borrow().as_ref().and_then(|r| r.values.get(&key).cloned())) {
         return v;
     }
     let v = Rc::new(read_values(trace, i));
     MEMO.with(|m| {
-        if let Some(c) = m.borrow_mut().as_mut() {
-            c.insert(key, v.clone());
+        if let Some(r) = m.borrow_mut().as_mut() {
+            r.values.insert(key, v.clone());
         }
     });
     v
 }
 
 fn read_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
+    READS.with(|n| n.set(n.get() + 1));
     let ex = &trace.exchanges[i];
     let mut out: Vec<(String, At)> = ex
         .set_cookies()
@@ -225,7 +827,7 @@ fn read_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
             out.push((v.clone(), At::Header { name: name.to_ascii_lowercase() }));
         }
     }
-    if let Some(json) = ex.json_body().filter(|_| !ex.echoes_its_request()) {
+    if let Some(json) = ex.json_body().filter(|_| !echoes(trace, i)) {
         for (pointer, v) in json_leaves(&json) {
             out.push((v, At::Json { pointer }));
         }
@@ -356,7 +958,233 @@ fn floor_char_boundary(s: &str, mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, answer: &str) -> crate::trace::Exchange {
+        crate::trace::Exchange {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            request_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            request_body: body.map(String::from),
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(answer.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        }
+    }
+
+    /// A value an answer of the walk delivered that a later request sent back, in any position, is the session's: a
+    /// login answer's access token sent on as a bearer, its refresh token sent in a body, a cursor-like handle sent in
+    /// an address. A value nobody sent back is only what the page said, and what the walk typed is the caller's.
+    #[test]
+    fn a_value_the_site_handed_over_and_the_walk_sent_back_is_the_sessions() {
+        let (access, refresh, handle) = ("acc3ssTokenQ7w9e2r4t6y8", "r3freshTokenZ1x3c5v7b9", "h4ndle9921kq");
+        let trace = Trace {
+            exchanges: vec![
+                exchange("POST", "https://shop.example/login", &[], Some(r#"{"user":"me@example.com"}"#), &format!(r#"{{"access_token":"{access}","refresh_token":"{refresh}","handle":"{handle}","shown":"onlyShownNeverSent42"}}"#)),
+                exchange("GET", &format!("https://shop.example/api/me?h={handle}"), &[("Authorization", &format!("Bearer {access}"))], None, "{}"),
+                exchange("POST", "https://shop.example/api/renew", &[("Content-Type", "application/json")], Some(&format!(r#"{{"refresh":"{refresh}"}}"#)), "{}"),
+            ],
+            inputs: vec![crate::trace::Input { name: "user".into(), value: "me@example.com".into(), secret: false }],
+        };
+        let held = session_values(&trace);
+        for v in [access, refresh, handle] {
+            assert!(held.iter().any(|h| h == v), "{v}: {held:?}");
+        }
+        assert!(!held.iter().any(|h| h.contains("onlyShownNeverSent42")), "an answer's value nothing sent back: {held:?}");
+        assert!(!held.iter().any(|h| h.contains("me@example.com")), "what the walk typed: {held:?}");
+    }
+    /// Reading only the answers whose body holds a value somewhere finds the same origin as reading every body: a
+    /// value held only inside a longer word, held twice, held by a page and by a later call, or held nowhere.
+    #[test]
+    fn a_search_that_reads_only_the_bodies_holding_a_value_finds_what_reading_every_body_finds() {
+        let page = |url: &str, body: &str| {
+            let mut e = exchange("GET", url, &[], None, body);
+            e.response_mime = "text/html".into();
+            e.resource_type = Some("Document".into());
+            e
+        };
+        let trace = Trace {
+            exchanges: vec![
+                page("https://shop.example/", r#"<script>window.k="pageKey7731xq"; var lot="xxpageKey7731xqyy";</script>"#),
+                page("https://shop.example/other", "nothing of note here at all"),
+                exchange("GET", "https://shop.example/api/a?k=pageKey7731xq", &[], None, r#"{"next":"curs0rAb12cd","note":"inside curs0rAb12cdZ"}"#),
+                page("https://shop.example/later", r#"<a data-c="curs0rAb12cd">again pageKey7731xq</a>"#),
+                exchange("GET", "https://shop.example/api/b?c=curs0rAb12cd&z=nowhere99zz1", &[], None, "{}"),
+            ],
+            inputs: vec![],
+        };
+        let values = ["pageKey7731xq", "curs0rAb12cd", "nowhere99zz1", "xxpageKey7731xqyy", "Bearer curs0rAb12cd", "pre curs0rAb12cd post"];
+        let all = |trace: &Trace| -> Vec<Option<Origin>> {
+            let mut out = Vec::new();
+            for v in values {
+                for host in [None, Some("shop.example"), Some("elsewhere.example")] {
+                    out.extend((0..=trace.exchanges.len()).map(|b| find_origin_on(trace, b, v, host)));
+                }
+            }
+            out
+        };
+        let every_body = all(&trace);
+        let _memo = Memo::start();
+        index_text(&trace, &values);
+        assert!(holders(&trace, "nowhere99zz1").is_some_and(|h| h.is_empty()), "an indexed value no body holds");
+        assert_eq!(all(&trace), every_body);
+        let n = trace.exchanges.len() + 1;
+        assert!(every_body[2].is_some() && every_body[2 * 3 * n + 5].is_none(), "the cases are real: one found, one not: {every_body:?}");
+        assert!(every_body[4 * 3 * n + 5].as_ref().is_some_and(|o| o.wrap.is_some()), "a value held inside a longer one: {every_body:?}");
+    }
+
+    /// A memo started while another lives shares it, and its end leaves the outer one's readings: a graph build inside
+    /// a learn doesn't make the rest of the learn read every answer again.
+    #[test]
+    fn a_memo_inside_a_memo_leaves_the_outer_ones_readings() {
+        let trace = Trace { exchanges: vec![exchange("GET", "https://shop.example/api", &[], None, r#"{"id":"idValue12345"}"#)], inputs: vec![] };
+        let outer = Memo::start();
+        index_text(&trace, &["idValue12345"]);
+        {
+            let _inner = Memo::start();
+            assert!(holders(&trace, "idValue12345").is_some());
+        }
+        assert!(holders(&trace, "idValue12345").is_some(), "the inner memo's end kept the outer's");
+        drop(outer);
+        assert!(holders(&trace, "idValue12345").is_none(), "the outer memo's end forgets");
+    }
+
+    /// A request that sends the walked page's own address reports the page: what it sends back (the page's address, its
+    /// title, the search it shows) is what the page says to anyone, never the session, while a token an answer handed
+    /// over and an API call sent back still is.
+    #[test]
+    fn what_a_request_reporting_the_page_sends_back_is_not_the_session() {
+        let title = "Find tickets for lamps at Shop.example";
+        let mut page = exchange("GET", "https://www.shop.example/search?q=lamps", &[], None, &format!(r#"<html><head><title>{title}</title><link rel="canonical" href="https://www.shop.example/search?q=lamps"><meta property="og:site" content="https://www.shop.example"><meta name="host" content="www.shop.example"></head><body data-token="hnd0ver77Kq2">x</body></html>"#));
+        page.response_mime = "text/html".into();
+        page.resource_type = Some("Document".into());
+        let beacon = exchange("GET", &format!("https://metrics.example/hit?dl={}&dt={}", "https%3A%2F%2Fwww.shop.example%2Fsearch%3Fq%3Dlamps", title.replace(' ', "%20")), &[], None, "{}");
+        let api = exchange("GET", "https://www.shop.example/api/cart", &[("x-token", "hnd0ver77Kq2"), ("Referer", "https://www.shop.example/search?q=lamps"), ("Origin", "https://www.shop.example")], None, "{}");
+        let consent = exchange("POST", "https://consent.example/check", &[], Some(r#"{"site":"https://www.shop.example","host":"www.shop.example"}"#), "{}");
+        let trace = Trace { exchanges: vec![page, beacon, api, consent], inputs: vec![crate::trace::Input::new("q", "lamps")] };
+        assert!(trace.exchanges[0].is_main_document(), "the walked page");
+        let held = session_values(&trace);
+        assert!(held.iter().any(|h| h == "hnd0ver77Kq2"), "a handed-over token an API call sent back: {held:?}");
+        for said in ["https://www.shop.example/search?q=lamps", "https://www.shop.example", "www.shop.example", title] {
+            assert!(!held.iter().any(|h| h == said), "{said} is the page's, not the session's: {held:?}");
+        }
+    }
+
     use crate::trace::Exchange;
+
+    /// The pass over every answer gives the same sightings with its finder or without one: a finder that couldn't be
+    /// built is a slower scan, never one that found nothing.
+    #[test]
+    fn a_scan_whose_finder_did_not_build_still_reads_every_answer() {
+        let token = "scr1ptTokenK8m2n4p6q8";
+        let trace = Trace {
+            exchanges: vec![
+                exchange("GET", "https://shop.example/static/user.js", &[], None, &format!("window.__u = {{ t: \"{token}\" }};")),
+                exchange("POST", "https://shop.example/api/cart", &[], Some(&format!(r#"{{"t":"{token}"}}"#)), "{}"),
+            ],
+            inputs: Vec::new(),
+        };
+        let patterns = [token, "nowhereAtAll123"];
+        let with = sightings(&trace, &patterns, aho_corasick::AhoCorasick::new(patterns).ok());
+        assert_eq!(with, vec![Some(0), None]);
+        assert_eq!(sightings(&trace, &patterns, None), with);
+    }
+
+    /// An asset is an answer: a token a personalised script delivered that the page later sent back, in a body, is the
+    /// session's, as one an API delivered is. A script read past [`ANSWER_SCAN_MOST`] isn't read for one.
+    #[test]
+    fn a_token_a_script_delivered_and_the_page_sent_back_is_the_sessions() {
+        let token = "scr1ptTokenK8m2n4p6q8";
+        let mut script = exchange("GET", "https://shop.example/static/user.js", &[], None, &format!("window.__u = {{ t: \"{token}\" }};"));
+        script.response_mime = "application/javascript".into();
+        script.resource_type = Some("Script".into());
+        assert!(script.is_asset(), "the fixture is an asset");
+        let far = "farTokenBeyondTheBound99";
+        let mut big = exchange("GET", "https://shop.example/static/big.js", &[], None, &format!("{}{far}", " ".repeat(ANSWER_SCAN_MOST)));
+        big.response_mime = "application/javascript".into();
+        big.resource_type = Some("Script".into());
+        let trace = Trace {
+            exchanges: vec![
+                script,
+                big,
+                exchange("POST", "https://shop.example/api/cart", &[("Content-Type", "application/json")], Some(&format!(r#"{{"t":"{token}","f":"{far}"}}"#)), "{}"),
+            ],
+            inputs: Vec::new(),
+        };
+        let held = session_values(&trace);
+        assert!(held.iter().any(|h| h == token), "{held:?}");
+        assert!(!held.iter().any(|h| h == far), "past the bound: {held:?}");
+    }
+
+    /// The fast reading is the old one, value for value and in order, on walks that find a value each way: the reading
+    /// that makes a field `Derived` (a JSON answer's token sent on as a header, a header's value, a cookie set and sent),
+    /// the whole-word scan of answers' headers and the first `ANSWER_SCAN_MOST` bytes of their bodies (a script's
+    /// token, and one past the bound that stays out), a value inside a longer one (`Bearer <token>` gives both), and
+    /// values too short or a plain word, which stay out. Asked twice, and once inside another memo, it reads the same.
+    #[test]
+    fn the_session_read_once_is_the_session_read_as_before() {
+        let (access, refresh, tok, word) = ("acc3ssTokenQ7w9e2r4t6y8", "r3freshTokenZ1x3c5v7b9", "scr1ptTokenK8m2n4p6q8", "Flight");
+        let mut login = exchange("POST", "https://shop.example/api/login", &[], Some(r#"{"user":"ada"}"#), &format!(r#"{{"access":"{access}","refresh":"{refresh}","mode":"{word}","n":"abc"}}"#));
+        login.response_headers.push(("x-session-handle".into(), "hdrHandle5521zz".into()));
+        login.response_headers.push(("set-cookie".into(), "sid=c00kieVal88; Path=/".into()));
+        let mut script = exchange("GET", "https://shop.example/static/user.js", &[], None, &format!("window.__u = {{ t: \"{tok}\" }};"));
+        script.response_mime = "application/javascript".into();
+        script.resource_type = Some("Script".into());
+        let far = "farTokenBeyondTheBound99";
+        let mut big = exchange("GET", "https://shop.example/static/big.js", &[], None, &format!("{}{far}", " ".repeat(ANSWER_SCAN_MOST)));
+        big.response_mime = "application/javascript".into();
+        big.resource_type = Some("Script".into());
+        let bearer = format!("Bearer {access}");
+        let walks = [
+            Trace {
+                exchanges: vec![
+                    login,
+                    script,
+                    big,
+                    exchange("GET", "https://shop.example/api/me?h=hdrHandle5521zz&m=Flight&n=abc", &[("Authorization", &bearer), ("Cookie", "sid=c00kieVal88")], None, "{}"),
+                    exchange("POST", "https://shop.example/api/refresh", &[("Content-Type", "application/json")], Some(&format!(r#"{{"r":"{refresh}","t":"{tok}","f":"{far}","q":"typed words here"}}"#)), "{}"),
+                ],
+                inputs: vec![crate::trace::Input::new("q", "typed words here")],
+            },
+            // Nothing found: a walk whose requests send only what no answer gave.
+            Trace { exchanges: vec![exchange("GET", "https://shop.example/api/a?x=nowhereAtAll123", &[], None, "{}")], inputs: Vec::new() },
+        ];
+        for walk in &walks {
+            let before = session_values_before(walk);
+            assert_eq!(session_values(walk), before);
+            assert_eq!(session_values(walk), before, "asked again: the same reading");
+            let _outer = Memo::start();
+            assert_eq!(session_values(walk), before, "inside a memo held by another reading");
+        }
+        let held = session_values(&walks[0]);
+        for v in [access, refresh, tok, "hdrHandle5521zz", "c00kieVal88", bearer.as_str()] {
+            assert!(held.iter().any(|h| h == v), "{v} held: {held:?}");
+        }
+        for v in [far, word, "abc", "typed words here"] {
+            assert!(!held.iter().any(|h| h == v), "{v} stays out: {held:?}");
+        }
+    }
+
+    /// A walk of 300 answers whose requests send 300 values no answer gave (the case that costs most: each is looked for
+    /// in every earlier answer, and found in none) reads each answer's values once, not once per value: the old reading
+    /// parses tens of thousands of bodies where this one parses at most one per answer.
+    #[test]
+    fn the_session_of_a_long_walk_parses_each_answer_once() {
+        let exchanges: Vec<Exchange> = (0..300)
+            .map(|i| exchange("GET", &format!("https://shop.example/api/item?v=sent{i:04}Value"), &[], None, &format!(r#"{{"id":"answer{i:04}Value","list":[1,2,3]}}"#)))
+            .collect();
+        let walk = Trace { exchanges, inputs: Vec::new() };
+        let at = answer_reads();
+        let before = session_values_before(&walk);
+        let old = answer_reads() - at;
+        let at = answer_reads();
+        assert_eq!(session_values(&walk), before);
+        let new = answer_reads() - at;
+        assert!(new <= walk.exchanges.len(), "{new} reads for {} answers", walk.exchanges.len());
+        assert!(old >= 40 * new.max(1), "the old reading parsed {old} bodies, this one {new}");
+    }
 
     /// A page's GraphQL cache keys each query by the arguments it was asked with, an id made for the ask among them: the
     /// page asked again holds the same field under a new key, and the value is read from there. Two asks of one field

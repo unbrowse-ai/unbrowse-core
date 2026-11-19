@@ -123,7 +123,14 @@ const INTERACTIVE_ROLES: &[&str] = &[
     "tab",
     "treeitem",
     "Iframe",
+    "IframePresentational",
 ];
+
+/// The roles Chrome gives an element that holds a frame of its own: `Iframe`, and `IframePresentational` for one it
+/// reads as presentational. Chrome gives the second to a frame marked `role="presentation"` (hosted payment fields
+/// mark theirs so) and to a frame from another site, so a snapshot that only goes into `Iframe` never shows the
+/// fields of a frame another site serves.
+pub(super) const FRAME_ROLES: &[&str] = &["Iframe", "IframePresentational"];
 
 const CONTENT_ROLES: &[&str] = &[
     "heading",
@@ -647,7 +654,7 @@ pub async fn take_snapshot(
     if frame_id.is_none() {
         let mut iframe_snapshots: Vec<(String, String)> = Vec::new(); // (ref_id, child_snapshot)
         for node in tree_nodes.iter() {
-            if node.role != "Iframe" || !node.has_ref {
+            if !FRAME_ROLES.contains(&node.role.as_str()) || !node.has_ref {
                 continue;
             }
             let Some(bid) = node.backend_node_id else {

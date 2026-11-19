@@ -3,12 +3,12 @@ import { TOOLS, runTool, type ToolName, type ToolSpec } from "unbrowse/tools";
 
 /**
  * What `plugins.entries.unbrowse.config` holds (its schema is openclaw.plugin.json's `configSchema`, read before this
- * code loads). Both fall back to the environment, as the client does.
+ * code loads). The agent token must be present in this plugin's config; it never falls back to a process-wide key.
  */
 export type UnbrowseConfig = {
   /** The node's address. Defaults to `UNBROWSE_NODE`, then http://127.0.0.1:7788. */
   node?: string;
-  /** The agent key's token (`unbrowse agent token` prints it). Defaults to `UNBROWSE_AGENT_TOKEN`. */
+  /** This agent's key token (`unbrowse agent token` prints it). Required; no process-wide fallback. */
   agentToken?: string;
 };
 
@@ -38,7 +38,7 @@ function reply(details: unknown): ToolResult {
   return { content: [{ type: "text", text: JSON.stringify(details, null, 2) }], details };
 }
 
-/** "unbrowse_verify_candidates" → "Unbrowse verify candidates". */
+/** "whoami" → "Unbrowse whoami"; an underscore becomes a space. */
 const label = (short: string) => `Unbrowse ${short.replace(/_/g, " ")}`;
 
 /**
@@ -46,15 +46,15 @@ const label = (short: string) => `Unbrowse ${short.replace(/_/g, " ")}`;
  * schemas (`unbrowse/tools`, written from unbrowse-node/agent-api.json). Each answers what the MCP server would: the
  * node's JSON, or `{ error, code }` when a call fails, so the model reads what went wrong.
  *
- * The client is made for each call from the config as it is then, so a token the gateway puts in the environment for a
- * run (`skills.entries.unbrowse.apiKey`) is the one sent. Every call shares one browsing session, so the page an
+ * The client is made for each call from this agent's plugin config as it is then. A missing token fails closed instead
+ * of borrowing another agent's process environment. Every call shares one browsing session, so the page an
  * `unbrowse_browse` step opens is the one the next step acts on.
  */
 export function tools(config: () => UnbrowseConfig): Tool[] {
   const session = globalThis.crypto.randomUUID();
   const connect = () => {
     const c = config();
-    return new UnbrowseNode({ baseUrl: text(c.node), token: text(c.agentToken), session });
+    return new UnbrowseNode({ baseUrl: text(c.node), token: text(c.agentToken) ?? "", session });
   };
   return (Object.entries(TOOLS) as [ToolName, ToolSpec][]).map(([short, spec]) => ({
     name: spec.name,
