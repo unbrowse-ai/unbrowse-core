@@ -256,12 +256,18 @@ pub trait Fetch {
     }
 
     /// The headers the page's own code adds to `req`: a runner that can run a recorded producer (a script sandbox, a
-    /// page kept warm, `crate::signing`) answers with them, and one that can't answers None — the step then goes to
-    /// the browser as a step with a computed value always has. `inputs` are the caller's values, which the page is
-    /// booted with so its own code asks for what this call asks.
+    /// page kept warm, `crate::signing`) answers with them, and one that can't answers None. None on a plain read (a
+    /// `GET` or a `HEAD`) sends the step as the route builds it, and the site's answer says whether it needed the
+    /// page's values; None on anything else is a step with a computed value, and it goes to the browser as one always
+    /// has. `inputs` are the caller's values, which the page is booted with so its own code asks for what this call asks.
     fn sign_request(&mut self, _req: &Request, _inputs: &std::collections::HashMap<String, String>) -> Option<crate::sandbox::Signed> {
         None
     }
+
+    /// What this runner did that the route does not say, in the call's own words: a step sent as the route builds it
+    /// because the page's code made nothing for it. The reply carries it in `notes`, so a call that answered cheaper
+    /// than the route says is never silent about it.
+    fn fell_back(&mut self, _why: String) {}
 
     /// The node's browser-minted session value for a cookie, if this runner holds one.
     /// A browser runner answers from its live cookie jar; plain HTTP holds none.
@@ -411,6 +417,30 @@ impl Fetch for HttpFetch {
             main_frame: None,
         })
     }
+}
+
+/// What a request says, for a question about the values in it: its address and its body, percent-decoded and
+/// lowercased. One reader for the question "does this request carry this value?", whether it is the request the route
+/// built, a step sent as the route builds it, or the call the page's own code made.
+pub fn what_it_says(url: &str, body: Option<&[u8]>) -> String {
+    let mut all = percent_encoding::percent_decode_str(&url.replace('+', " ")).decode_utf8_lossy().to_lowercase();
+    if let Some(b) = body {
+        let b = String::from_utf8_lossy(b);
+        all.push('\n');
+        all.push_str(&percent_encoding::percent_decode_str(&b.replace('+', " ")).decode_utf8_lossy().to_lowercase());
+        all.push('\n');
+        all.push_str(&b.to_lowercase());
+    }
+    all
+}
+
+/// The caller's values (`inputs`, two characters or more) that `said`, what a request says ([`what_it_says`]), does
+/// not carry, sorted: a request that asks another value is another value's answer, whenever it runs.
+pub fn values_it_lacks(said: &str, inputs: &HashMap<String, String>) -> Vec<String> {
+    let mut values: Vec<String> = inputs.values().map(|v| v.trim().to_lowercase()).filter(|v| v.chars().count() >= 2).collect();
+    values.sort();
+    values.retain(|v| !said.contains(v.as_str()));
+    values
 }
 
 /// What a successful HTTP replay did.
@@ -911,7 +941,26 @@ fn run(
                         continue;
                     }
                     let loc = step.page_producers.first().map(|p| p.loc.clone()).unwrap_or(Loc::Url);
-                    return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
+                    // The page's own code made nothing for this step, and nothing else makes its values: a plain read
+                    // goes as the route builds it, and the site's answer says whether it needed them (`api::goal`'s
+                    // own reader holds it, and a call that fails is the browser's as any failed call is). Never a
+                    // step that can change the site — not a write, and not the POSTs a site uses only to ask: what the
+                    // page's code signs may be what lets that request through at all.
+                    let a_plain_read = matches!(step.method.to_ascii_uppercase().as_str(), "GET" | "HEAD") && !crate::ledger::writes(step);
+                    if !a_plain_read {
+                        return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
+                    }
+                    // A request that lost a value of the caller's on the way — the page computes it, so its place went
+                    // unsent — asks the site another value, and its answer is that value's: nothing is sent.
+                    if let Some(value) = values_it_lacks(&what_it_says(req.url.as_str(), req.body.as_deref()), inputs).first() {
+                        eprintln!("   [replay] step {} {} does not carry {value:?}: the page's code makes it, so nothing is sent", n, req.url.path());
+                        return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
+                    }
+                    eprintln!("   [replay] step {} {} is sent as the route builds it: the page's code made nothing for it", n, req.url.path());
+                    fetch.fell_back(format!(
+                        "the page's own code made no call for step {n} ({}), so it was sent as the route builds it: the site's answer says whether it needed the page's values",
+                        req.url.path()
+                    ));
                 }
             }
         }
@@ -1708,6 +1757,81 @@ mod tests {
     use super::*;
     use crate::graph::build;
     use std::cell::RefCell;
+
+    /// A step the page's own code makes, when that code makes nothing for it this run: a read goes as the route builds
+    /// it, and the site's answer says whether it needed the page's values; a write still goes to the browser. The call
+    /// says which it did (`Fetch::fell_back`), so a cheaper answer is never silent.
+    #[test]
+    fn a_page_signed_step_the_page_made_nothing_for_goes_as_the_route_builds_it_unless_it_writes() {
+        struct Nothing { seen: RefCell<Vec<String>>, told: RefCell<Vec<String>> }
+        impl Fetch for Nothing {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.seen.borrow_mut().push(req.url.path().to_string());
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(r#"{"items":[{"title":"lamp"}]}"#.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+
+            fn sign_request(&mut self, _req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                None
+            }
+
+            fn fell_back(&mut self, why: String) {
+                self.told.borrow_mut().push(why);
+            }
+        }
+        let signed = |method: &str| -> Graph {
+            serde_json::from_value(serde_json::json!({
+                "provisional": false,
+                "steps": [{
+                    "exchange": 0, "method": method, "status": 200, "url": "https://shop.example/api/items?q={q}",
+                    "needs_browser": true, "page_signed": true,
+                    "page_producers": [{ "loc": { "in": "header", "key": "sentry-trace" }, "producer": { "script": "https://shop.example/app.js", "at": 7 } }],
+                    "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamp" }]
+                }]
+            }))
+            .unwrap()
+        };
+        let inputs = HashMap::from([("q".to_string(), "jug".to_string())]);
+        let mut read = Nothing { seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        let ran = replay(&signed("GET"), &inputs, &mut read).expect("a read goes as the route builds it");
+        assert_eq!(ran.target.status, 200);
+        assert_eq!(&*read.seen.borrow(), &["/api/items"], "the read was sent");
+        let told = read.told.borrow().clone();
+        assert_eq!(told.len(), 1, "the call says what it did: {told:?}");
+        assert!(told[0].contains("sent as the route builds it"), "{told:?}");
+        let mut write = Nothing { seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        assert!(
+            matches!(replay(&signed("POST"), &inputs, &mut write), Err(ReplayError::NeedsBrowser { step: 1, .. })),
+            "a write is never sent without the values the page's code makes"
+        );
+        assert!(write.seen.borrow().is_empty(), "nothing was sent: {:?}", write.seen.borrow());
+        // A read whose own value the page computes is one the route builds without it: sending that asks the site
+        // another value, so nothing is sent and the browser serves it, as before.
+        let without_the_value: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items?q={q}",
+                "needs_browser": true, "page_signed": true,
+                "page_producers": [{ "loc": { "in": "header", "key": "sentry-trace" }, "producer": { "script": "https://shop.example/app.js", "at": 7 } }],
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "computed" }]
+            }]
+        }))
+        .unwrap();
+        let mut lost = Nothing { seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        assert!(
+            matches!(replay(&without_the_value, &inputs, &mut lost), Err(ReplayError::NeedsBrowser { step: 1, .. })),
+            "a request that lost the caller's value is never sent"
+        );
+        assert!(lost.seen.borrow().is_empty(), "nothing was sent: {:?}", lost.seen.borrow());
+    }
 
     /// A refusal from a wall the route knows is said as a door, with the class and what earns a credential: not the
     /// site drifting, and not a value the page never had.

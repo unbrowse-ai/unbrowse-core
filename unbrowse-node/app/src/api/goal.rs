@@ -175,6 +175,11 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                             let mut out = json!({ "how": "called", "route": route_json(&standing), "result": own_records(reply, &subject, &body.fields) });
                             out["result"]["answered_by"] = json!("the route's call");
                             out["route"]["verdict"] = json!("agreed");
+                            // What the call fell back on reaching this answer says is beside it, as a call's own reply
+                            // says it: a step sent as the route builds it answered cheaper than the route says.
+                            if let Some(notes) = r.get("notes") {
+                                out["notes"] = notes.clone();
+                            }
                             return Ok(out);
                         }
                         Err(why) => why,
