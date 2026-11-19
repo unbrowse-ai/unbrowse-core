@@ -1117,7 +1117,8 @@ mod tests {
 
     /// A Flatpak browser is a wrapper named by its app id in an `exports/bin` folder; only a Chromium-family app is a
     /// browser to read a session from, and its profile sits in its own sandbox folder under `~/.var/app`, not in
-    /// `~/.config`.
+    /// `~/.config`. Flatpak is Linux's alone, and the vendor's folder name is Linux's.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_flatpak_chromium_is_found_and_its_profile_is_in_its_sandbox() {
         let dir = std::env::temp_dir().join(format!("unbrowse-flatpak-{}", std::process::id()));
