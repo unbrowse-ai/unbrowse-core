@@ -61,12 +61,33 @@ pub fn hold(keys: &(dyn unbrowse_core::KeyStore + Sync), network: &str) -> Resul
 /// The gateway's address for `network` with the pass the node holds, unless the gateway is off, the node holds no pass
 /// for that network, or the gateway has refused it.
 pub fn url_for(network: &str) -> Option<String> {
-    if REFUSED.reading().is_some() {
+    if refused().is_some() {
         return None;
     }
+    url_held(network)
+}
+
+/// The gateway's address for `network` with the pass the node holds, refused or not: what the node asks again when it
+/// is off the gateway (`RETAKE`).
+pub fn url_held(network: &str) -> Option<String> {
     let base = base()?;
     let held = PASS.reading().clone()?;
     (held.0 == network).then(|| format!("{base}/{network}/{}", held.1))
+}
+
+/// How often a node off the gateway (refused, or the gateway didn't answer) asks it again. An owner who signs in while
+/// the node runs, on this machine or another, has it reading through the gateway within this, with no restart: until
+/// 2026-11-18 a refusal held until the node restarted, so a node linked after it started was never gassed.
+pub const RETAKE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Why the gateway refused this node, if it has.
+pub fn refused() -> Option<String> {
+    REFUSED.reading().clone()
+}
+
+/// Forgets the gateway's refusal: it took the node since.
+pub fn unrefuse() {
+    *REFUSED.writing() = None;
 }
 
 /// Whether `url` is the gateway's (any pass, any network).
@@ -87,6 +108,45 @@ pub fn shown(url: &str) -> String {
     }
 }
 
+/// `text` as it may be shown or logged: the pass the node holds, and the pass segment of any gateway address in it,
+/// replaced by `<pass>`. An HTTP client's error repeats the whole URL it asked, so an error from the gateway carries
+/// the pass unless it goes through here (UNB-223).
+pub fn scrub(text: &str) -> String {
+    let held = PASS.reading().as_ref().map(|(_, pass)| pass.clone()).filter(|p| !p.is_empty());
+    scrub_with(text, base().as_deref(), held.as_deref())
+}
+
+fn scrub_with(text: &str, base: Option<&str>, held: Option<&str>) -> String {
+    let mut out = match held {
+        Some(pass) => text.replace(pass, "<pass>"),
+        None => text.to_string(),
+    };
+    if let Some(base) = base {
+        let prefix = format!("{base}/");
+        let mut scrubbed = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(at) = rest.find(&prefix) {
+            let (before, after) = rest.split_at(at + prefix.len());
+            scrubbed.push_str(before);
+            // `<network>/<pass>`: the network stays, the segment after it goes, up to whatever ends a URL in prose.
+            let Some(slash) = after.find('/').filter(|&i| i > 0 && after[..i].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) else {
+                rest = after;
+                continue;
+            };
+            scrubbed.push_str(&after[..=slash]);
+            let tail = &after[slash + 1..];
+            let end = tail.find(|c: char| c.is_whitespace() || matches!(c, ')' | '(' | '"' | '\'' | '<' | '>' | ',' | ';' | '/' | '?' | '#')).unwrap_or(tail.len());
+            if end > 0 {
+                scrubbed.push_str("<pass>");
+            }
+            rest = &tail[end..];
+        }
+        scrubbed.push_str(rest);
+        out = scrubbed;
+    }
+    out
+}
+
 /// Whether an RPC error is the gateway saying this node isn't one it serves: not a member, or a pass it won't take.
 pub fn refusal(error: &str) -> bool {
     error.contains("-32001") || error.contains("isn't a member") || error.contains("not a member's pass")
@@ -97,9 +157,10 @@ pub fn refuse(why: &str) {
     *REFUSED.writing() = Some(why.to_string());
 }
 
-/// Why the gateway refused this node, if it has.
-pub fn refused() -> Option<String> {
-    REFUSED.reading().clone()
+/// Back to a gateway that hasn't refused this node, for a test that had it refuse.
+#[cfg(test)]
+pub fn forget_refusal() {
+    *REFUSED.writing() = None;
 }
 
 /// What the owner is told once when the gateway refuses the node.
@@ -113,6 +174,24 @@ pub fn refused_note(why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The address the node reads through names the network and carries the pass held for it, and there is none for a
+    /// network the node holds no pass for. (A test elsewhere has the gateway refuse the node for a moment, and a refused
+    /// node has no address: either answer holds then.)
+    #[test]
+    fn the_gateway_address_carries_the_pass_held_for_its_network() {
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        hold(&keys, "pass-test-net").unwrap();
+        let held = url_held("pass-test-net");
+        let prefix = base().map(|b| format!("{b}/pass-test-net/0x"));
+        assert_eq!(held.is_some(), prefix.is_some(), "an address exactly when the gateway is on: {held:?}");
+        assert!(held.iter().zip(prefix.iter()).all(|(u, p)| u.starts_with(p.as_str())), "{held:?}");
+        let used = url_for("pass-test-net");
+        assert!(used == held || refused().is_some(), "{used:?}");
+        assert_eq!(url_held("another-net"), None);
+        assert_eq!(url_for("another-net"), None);
+    }
 
     /// A pass the node signs is the one the gateway reads: the same message, and a signature that recovers to the
     /// node's address (the gateway's own test reads a pass `cast wallet sign` made the same way).
@@ -137,6 +216,28 @@ mod tests {
         assert_eq!(base_from(Some("https://unbrowse-rpc-staging.example.dev/")).as_deref(), Some("https://unbrowse-rpc-staging.example.dev"));
         assert_eq!(base_from(Some("off")), None);
         assert_eq!(base_from(Some(" ")), None);
+    }
+
+    /// An HTTP client's error names the URL it asked in full; what is logged or kept as the chain's status names the
+    /// gateway and the network, never the pass (UNB-223). Text with no gateway address in it is left as it was.
+    #[test]
+    fn an_error_from_the_gateway_never_carries_its_pass() {
+        let base = "https://rpc.unbrowse.ai";
+        let pass = "0x2a5784cb375def9a20c63fa54d7b6deceba7a0c6.1795091264.0x7ca5e0412cb5d156840c159be4b3776eacec2736c0115adde5cf5062882f9b8b";
+        let said = format!("arc-testnet doesn't answer at {base}/arc-testnet/<pass>: error sending request for url ({base}/arc-testnet/{pass})");
+        let shown = scrub_with(&said, Some(base), None);
+        assert_eq!(shown, format!("arc-testnet doesn't answer at {base}/arc-testnet/<pass>: error sending request for url ({base}/arc-testnet/<pass>)"));
+        for part in pass.split('.') {
+            assert!(!shown.contains(part), "{shown}");
+        }
+        // The pass the node holds goes wherever it appears, in a URL or not.
+        assert_eq!(scrub_with(&format!("rejected {pass}"), Some(base), Some(pass)), "rejected <pass>");
+        assert_eq!(scrub_with(&format!("rejected {pass}"), None, Some(pass)), "rejected <pass>", "with the gateway turned off too");
+        // Another RPC's error, a gateway address with no pass, and plain text stay as they were.
+        let other = "arc-testnet doesn't answer at https://rpc.testnet.arc.io/: error sending request for url (https://rpc.testnet.arc.io/)";
+        assert_eq!(scrub_with(other, Some(base), None), other);
+        assert_eq!(scrub_with(&format!("{base}/ is down"), Some(base), None), format!("{base}/ is down"));
+        assert_eq!(scrub_with("nothing to hide", Some(base), Some(pass)), "nothing to hide");
     }
 
     #[test]

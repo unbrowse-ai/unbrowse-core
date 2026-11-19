@@ -73,6 +73,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
           cargo llvm-cov --workspace --locked --no-fail-fast --no-report > "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::some node tests failed under coverage: see the log artifact"
+          cargo llvm-cov --locked -p unbrowse-node-app --bin unbrowse-node --no-fail-fast --no-report -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::the live view test failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-node.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-node.lcov"
           grep -E '^test result:' "$RUNNER_TEMP/cov/rust-node.log" | awk '{p+=$4; f+=$6; i+=$8} END {print "node tests under coverage: " p " passed, " f " failed, " i " ignored"}' | tee "$RUNNER_TEMP/cov/rust-node.tests"
@@ -110,9 +111,12 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
           cargo llvm-cov --locked --no-fail-fast --no-report > "$RUNNER_TEMP/cov/rust-browser-core.log" 2>&1 || echo "::warning::some engine tests failed under coverage"
+          # ci.yml's second engine run: the walks in a real browser, one at a time.
+          cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 --skip windows_process >> "$RUNNER_TEMP/cov/rust-browser-core.log" 2>&1 || echo "::warning::an engine walk failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-core.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-core.lcov"
-      # ci.yml's three CLI runs: the rest, the timed tests one at a time, and the signed-in-page tests in a real browser.
+      # ci.yml's three CLI runs: the rest, the timed tests one at a time, and every #[ignore]d test in a real browser
+      # less tests/ignored-not-run.txt.
       - name: CLI tests, measured
         working-directory: unbrowse-browser/cli
         env:
@@ -129,15 +133,7 @@ jobs:
             test_failed_lightpanda_initialization_disconnects_before_retry \
             cross_origin_command_post_is_rejected_without_relaying_to_daemon \
             same_origin_command_post_relays_without_wildcard_cors >> "$log" 2>&1 || echo "::warning::a timed CLI test failed under coverage"
-          cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 \
-            e2e_a_callers_script_reads_the_session_as_a_stand_in \
-            e2e_an_access_key_reaches_no_script_address_in_any_frame \
-            e2e_the_race_between_the_guard_and_the_click \
-            e2e_what_the_agents_world_reaches_beyond_its_setters \
-            e2e_no_markup_or_code_sink_reaches_the_pages_world \
-            e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_world \
-            e2e_hostile_page_capture_listener_and_builtin_poisoning \
-            e2e_same_origin_reflection_runs_site_code_and_records_cookie >> "$log" 2>&1 || echo "::warning::a signed-in-page CLI test failed under coverage"
+          cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 $(sed -n 's/^\([a-z][a-z0-9_]*\)$/--skip \1/p' tests/ignored-not-run.txt) >> "$log" 2>&1 || echo "::warning::a CLI test in a real browser failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-cli.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-cli.lcov"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

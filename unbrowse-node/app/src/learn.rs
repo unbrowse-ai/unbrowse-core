@@ -5092,6 +5092,13 @@ pub(crate) fn stood_in_the_way(trace: &Trace, url: &str, why: Unlearned) -> Unle
     if last.is_some_and(|e| unbrowse_learn::challenge::asks_a_person(e.response_body.as_deref().unwrap_or_default(), &e.url)) {
         return Unlearned::Check(words(&why), "challenge.asks_a_person");
     }
+    // The page's own ask was answered with a failure code and the address of the site's check page
+    // (`answer::check_url`): the site turned the ask away to a check, so this is a check to pass, not a page that
+    // needs clicks — even when no check document loaded in the walk (the check lives at the named address).
+    let on_site = |e: &Exchange| e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, &site));
+    if trace.exchanges.iter().any(|e| on_site(e) && e.own_json().as_ref().and_then(unbrowse_learn::answer::check_url).is_some()) {
+        return Unlearned::Check(words(&why), "answer.check_url");
+    }
     if matches!(why, Unlearned::Door(..)) {
         return why;
     }
@@ -5108,6 +5115,17 @@ pub(crate) fn stood_in_the_way(trace: &Trace, url: &str, why: Unlearned) -> Unle
         return Unlearned::Door(words(&why), "trace.door");
     }
     why
+}
+
+/// Whether the walk met a clearable check: an on-site call the site answered with a failure code that names its check
+/// page (`answer::check_url`). Like a sign-in, the owner's own browser may hold a live session for the site — its
+/// clearance cookie included — so this is treated the same: the session is taken in and the page walked again, no
+/// person asked. General: read from the answer's shape, no site name in the engine.
+pub(crate) fn walk_met_a_clearable_check(trace: &Trace, site: &str) -> bool {
+    trace.exchanges.iter().any(|e| {
+        e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site))
+            && e.own_json().as_ref().and_then(unbrowse_learn::answer::check_url).is_some()
+    })
 }
 
 /// A walk whose browser gave up, said as what stood in its way: the engine's own word that the site kept challenging
@@ -5829,7 +5847,10 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // Still sent to a sign-in: the owner's own browser on this machine may be signed in to the site. Its session is
     // taken in and the page walked again, so the owner isn't asked for what their browser already holds.
     if !experiment && node.is_some() {
-        let sent = walks.0.locked().get(&view.walk).and_then(|w| page_detoured(&w.trace, url));
+        let sent = walks.0.locked().get(&view.walk).and_then(|w| {
+            page_detoured(&w.trace, url)
+                .or_else(|| walk_met_a_clearable_check(&w.trace, &site).then(|| "the site's check turned the page's own ask away".to_string()))
+        });
         if let Some(why) = sent {
             match crate::import::when_signed_out(&host) {
                 Some(Ok(kept)) => {
@@ -7980,6 +8001,39 @@ mod tests {
         // Asked again and answered with results, the page was answered.
         let answered = ask(r#"{"items":[{"name":"Lamp","price":"12.00"}]}"#);
         assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![sent, check, answered], inputs: vec![] }, page, "shop.example"), None);
+    }
+
+    /// A page's own ask answered with a failure code and the address of the site's check page is a check to pass
+    /// (`Outcome::Challenge`), not a page that "needs clicks or typing" — even when no check document loaded in the
+    /// walk, the check lives at the named address. General: read from `answer::check_url`; the site is a fixture.
+    #[test]
+    fn a_call_answered_with_a_failure_code_naming_its_check_page_is_a_check() {
+        let url = "https://www.shop.example/find/lamps/?q=lamps";
+        let walled = walked(
+            "GET",
+            "https://www.shop.example/find/lamps/?data=true&q=lamps",
+            r#"{"ret":["FAIL_SYS_USER_VALIDATE","GATE7_ERROR::SM::busy"],"data":{"url":"https://www.shop.example/find/lamps/hold/on?t=abc"}}"#,
+            false,
+        );
+        let refused = Unlearned::Hands("the site refused the page's own call for \"lamps\": FAIL_SYS_USER_VALIDATE".to_string());
+        let got = stood_in_the_way(&Trace { exchanges: vec![walled], inputs: vec![] }, url, refused);
+        assert!(matches!(got, Unlearned::Check(_, "answer.check_url")), "{got}");
+        // A healthy answer with records is no check: it stays what it was.
+        let ok = walked("GET", "https://www.shop.example/find/lamps/?data=true&q=lamps", r#"{"items":[{"name":"Lamp","price":"12.00"}]}"#, false);
+        assert!(matches!(stood_in_the_way(&Trace { exchanges: vec![ok], inputs: vec![] }, url, Unlearned::Hands("x".into())), Unlearned::Hands(_)));
+    }
+
+    /// A walk whose own ask a check walled (an on-site call answered with a failure code naming its check page) takes
+    /// in the owner's browser session — the same primitive a sign-in uses, since the owner's live session may carry
+    /// the site's clearance cookie. A healthy answer, or an off-site check, triggers no import.
+    #[test]
+    fn a_walk_walled_by_a_check_takes_the_owners_session() {
+        let walled = walked("GET", "https://www.shop.example/find/lamps/?data=true&q=lamps", r#"{"ret":["FAIL_SYS_USER_VALIDATE"],"data":{"url":"https://www.shop.example/find/lamps/hold/on?t=abc"}}"#, false);
+        assert!(walk_met_a_clearable_check(&Trace { exchanges: vec![walled], inputs: vec![] }, "shop.example"));
+        let ok = walked("GET", "https://www.shop.example/find/lamps/?data=true&q=lamps", r#"{"items":[{"name":"Lamp","price":"12.00"}]}"#, false);
+        assert!(!walk_met_a_clearable_check(&Trace { exchanges: vec![ok], inputs: vec![] }, "shop.example"));
+        let offsite = walked("GET", "https://cdn.other.example/v?q=lamps", r#"{"ret":["FAIL_SYS_USER_VALIDATE"],"data":{"url":"https://cdn.other.example/punish"}}"#, false);
+        assert!(!walk_met_a_clearable_check(&Trace { exchanges: vec![offsite], inputs: vec![] }, "shop.example"));
     }
 
     /// The walk that exposed it: a server search whose call carried an installation id from an earlier call's answer.

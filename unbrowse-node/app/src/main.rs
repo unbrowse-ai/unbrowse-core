@@ -5,6 +5,7 @@ mod agent_user;
 mod api;
 mod apischema;
 mod signed_client;
+mod solver;
 mod applinks;
 mod arc;
 mod autobounty;
@@ -2743,6 +2744,7 @@ fn network_cli(args: &[String]) -> i32 {
                 println!("{a}");
             }
             println!("From another machine: unb mcp --peer {peer}{}", addrs.iter().map(|a| format!(" --addr {a}")).collect::<String>());
+            println!("with a key made for the peer network (`unbrowse-node remote peer key`): until there is one, the node takes no MCP over it");
             return 0;
         }
         Some("full") => {
@@ -3738,16 +3740,32 @@ async fn hold_gateway_pass(n: &Arc<Node>) {
     let node = n.clone();
     let network = l.net.name;
     tokio::spawn(async move {
+        // Every RETAKE: a node off the gateway (refused before its owner signed in, or the gateway didn't answer) asks
+        // it again and moves back when it answers; every RENEW the pass is renewed, and a node on the gateway reads
+        // with the new one.
+        let mut renewed_at = std::time::Instant::now();
         loop {
-            tokio::time::sleep(crate::gateway::RENEW).await;
-            if crate::gateway::refused().is_some() {
-                return;
+            tokio::time::sleep(crate::gateway::RETAKE).await;
+            if renewed_at.elapsed() >= crate::gateway::RENEW {
+                renewed_at = std::time::Instant::now();
+                match node.key().and_then(|k| crate::gateway::hold(k, network)) {
+                    Ok(()) if chain::on_gateway() => {
+                        if let Some(url) = crate::gateway::url_for(network) {
+                            chain::use_rpc(&url);
+                        }
+                    }
+                    Ok(()) => {}
+                    Err(e) => eprintln!("rpc: couldn't renew the pass for Unbrowse's RPC: {e}"),
+                }
             }
-            let renewed = node.key().and_then(|k| crate::gateway::hold(k, network));
-            match (renewed, crate::gateway::url_for(network)) {
-                (Ok(()), Some(url)) => chain::use_rpc(&url),
-                (Err(e), _) => eprintln!("rpc: couldn't renew the pass for Unbrowse's RPC: {e}"),
-                _ => {}
+            if chain::on_gateway() {
+                continue;
+            }
+            if let Some(url) = crate::gateway::url_held(network) {
+                if chain::retake(&url).await {
+                    crate::gateway::unrefuse();
+                    eprintln!("chain: {network} is read through Unbrowse's RPC again: it takes this node now");
+                }
             }
         }
     });
@@ -3770,6 +3788,8 @@ async fn start_chain(n: &Arc<Node>) {
                 return;
             }
             Err(e) => {
+                // The chain's status is read by anyone on this machine (`health`), and the log is kept: no pass in either.
+                let e = crate::gateway::scrub(&e);
                 eprintln!("chain: {e}; trying again in {}s", wait.as_secs());
                 *n.chain_error.locked() = Some(e);
                 n.events.emit("chain", ());

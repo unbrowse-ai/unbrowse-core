@@ -5013,6 +5013,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_human_click_preserves_session_mode() {
+        let _runtime_browser = crate::test_utils::RUNTIME_BROWSER.lock().await;
         let mut state = crate::native::actions::DaemonState::new();
         for human in [true, false] {
             let args = click_command_args(&json!({"selector": "#target", "human": human})).unwrap();

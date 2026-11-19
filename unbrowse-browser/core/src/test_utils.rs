@@ -4,6 +4,13 @@ use std::sync::{Mutex, MutexGuard};
 /// interfering with each other when mutating environment variables.
 pub static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
+/// The runtime browser: every launch made without a profile goes to one browser per mode on the machine
+/// (`cdp::chrome::runtime_dir_for_mode`). A test that launches it, or points it somewhere else, holds this to its end,
+/// so two tests of one parallel run never ask for it at once. The second would be refused ("already open in a running
+/// browser"): in CI one test's browser held it and 130-odd launches of the others were refused, and the tests passed
+/// regardless (UNB-208). An async lock, held across the test's awaits.
+pub static RUNTIME_BROWSER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// RAII guard that locks [`ENV_MUTEX`] and restores environment variables on drop.
 pub struct EnvGuard<'a> {
     _lock: MutexGuard<'a, ()>,

@@ -192,7 +192,8 @@ pub fn downloaded_chromium() -> Option<std::path::PathBuf> {
 /// started with (its `AGENT_BROWSER_*` variables, a config file in the user's home or the folder it runs in) choose
 /// which browser a session attaches to, what it goes through or what it loads. The CLI reads a config file the node
 /// writes, holding nothing, runs in the node's own folder, and keeps any browser started without a profile in a
-/// folder of the node's. Its daemon, and the browser under it, close after [`PROGRAM_IDLE`] without a command.
+/// folder of the node's. Its daemon, and the browser under it, close after [`PROGRAM_IDLE`] without a command, or once
+/// this process has gone.
 pub fn on_its_own(cmd: &mut Command, home: &std::path::Path) -> Result<(), String> {
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
@@ -200,6 +201,9 @@ pub fn on_its_own(cmd: &mut Command, home: &std::path::Path) -> Result<(), Strin
         }
     }
     cmd.env("AGENT_BROWSER_IDLE_TIMEOUT_MS", PROGRAM_IDLE.as_millis().to_string());
+    // Its daemon works for this process, and goes when it does, however it ends (B10): a node killed outright left its
+    // daemons, each with a browser, until they had been idle for PROGRAM_IDLE.
+    cmd.env("AGENT_BROWSER_OWNER_PID", std::process::id().to_string());
     let _ = std::fs::create_dir_all(home);
     let config = home.join("browser-config.json");
     if std::fs::read_to_string(&config).ok().as_deref() != Some("{}") {
@@ -1855,6 +1859,20 @@ mod tests {
         let idle = cmd.get_envs().find(|(k, _)| *k == "AGENT_BROWSER_IDLE_TIMEOUT_MS").and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned());
         assert_eq!(idle.as_deref(), Some(PROGRAM_IDLE.as_millis().to_string().as_str()), "the program is told when to close an idle browser");
         assert!(PROGRAM_IDLE > std::time::Duration::ZERO, "0 would mean never");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// B10 (UNB-208): every command of the browser program names this process as the one its daemon works for, so the
+    /// daemon and its browser go when the node does, however the node ended, and a value this process was started
+    /// with names no other.
+    #[test]
+    fn a_browser_the_program_holds_goes_with_the_node() {
+        let home = std::env::temp_dir().join(format!("unbrowse-owner-{}", std::process::id()));
+        let mut cmd = Command::new("true");
+        cmd.env("AGENT_BROWSER_OWNER_PID", "1");
+        on_its_own(&mut cmd, &home).unwrap();
+        let owner = cmd.get_envs().find(|(k, _)| *k == "AGENT_BROWSER_OWNER_PID").and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned());
+        assert_eq!(owner, Some(std::process::id().to_string()), "the program is told whom its daemon works for");
         let _ = std::fs::remove_dir_all(&home);
     }
 
