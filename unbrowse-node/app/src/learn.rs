@@ -260,6 +260,10 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
 
 /// The same, a walk that failed said as what stood in its way (`walk_failed`).
 fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result<WalkView, Unlearned> {
+    // A public peer never walks a page: a walk launches a browser, whatever `browsers::current` says (UNB-234).
+    if crate::remote::public_home() {
+        return Err(crate::remote::NEEDS_OWN_NODE.into());
+    }
     if let Some(why) = unwalkable(url, &store::load_settings().excluded) {
         return Err(why.into());
     }
@@ -6344,6 +6348,10 @@ pub(crate) fn try_the_page_again(route: &Route) {
 /// page can change what an account holds, so this runs in a new, empty profile, thrown away after: nothing in it is signed
 /// in, whatever the page does. A site that won't answer an empty profile simply shows nothing here.
 fn try_the_page(id: &str) {
+    // Trying a page launches a browser, which a public peer never does (UNB-234).
+    if crate::remote::public_home() {
+        return;
+    }
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let Ok(_one) = ONE_AT_A_TIME.try_lock() else {
         // Another route's try has the one place: this one's comes up again on a call that passes.
