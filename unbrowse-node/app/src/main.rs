@@ -687,7 +687,10 @@ async fn vault_import(node: St<'_>, text: String) -> Result<vault::Imported, Str
 }
 
 fn vault_add(node: St, site: String, account: String, kind: String, password: Option<String>) -> Result<vault::Login, String> {
-    vault::add(&node_vault(node)?, &site, &account, &kind, password.as_deref(), "You")
+    let login = vault::add(&node_vault(node)?, &site, &account, &kind, password.as_deref(), "You")?;
+    // An agent waiting on the owner for this login (`vault:ask:`) goes on now: the vault holds it.
+    hands::login_added(&login.site, &login.account);
+    Ok(login)
 }
 
 /// The window's card, read as `vault card add` reads one: its security code is kept only while the vault keeps them

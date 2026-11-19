@@ -396,6 +396,10 @@ pub const HandsAsk = struct {
         amount: f64 = 0,
         over: []const u8 = "",
     };
+    pub const HandsAskLogin = struct {
+        site: []const u8 = "",
+        account: []const u8 = "",
+    };
     id: []const u8 = "",
     site: []const u8 = "",
     why: []const u8 = "",
@@ -403,6 +407,7 @@ pub const HandsAsk = struct {
     asked_at: f64 = 0,
     expires_at: f64 = 0,
     pay: ?Pay = null,
+    login: ?HandsAskLogin = null,
 };
 
 pub const HandsBrowser = struct {

@@ -252,6 +252,8 @@ pub const HandsBrowser = wire.HandsBrowser;
 /// to, and for a route call, which has no page, what the route does and the values it sends.
 /// A payment an agent asks the owner to approve (the node's `HandsAsk.pay`).
 pub const HandsPay = wire.HandsAsk.Pay;
+/// A login an agent asks the owner to add to the vault (`vault:ask:`): its site and account, never a password.
+pub const HandsLogin = wire.HandsAsk.HandsAskLogin;
 /// An agent asking for the owner on a site's page (`ask_owner`): what it needs, and until when it waits. `pay` when
 /// it asks them to approve a payment.
 pub const HandsAsk = wire.HandsAsk;
