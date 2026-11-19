@@ -562,7 +562,7 @@ mod frame_tests {
             "<html><body><img src=/m.png><p>We need to check if you are a robot.</p><iframe src=\"https://widget.example/api2/anchor?k=1\"></iframe></body></html>",
             "We need to check if you are a robot.",
         );
-        assert!(page_asks(&top, &[frame.clone()]), "the shown frame of the site holds the check");
+        assert!(page_asks(&top, std::slice::from_ref(&frame)), "the shown frame of the site holds the check");
         // Answered in the frame, it asks no more.
         assert!(!page_asks(&top, &[Read { answered: true, ..frame.clone() }]));
         // The same frame with no room on screen asks nobody.
