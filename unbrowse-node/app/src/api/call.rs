@@ -82,6 +82,21 @@ pub(super) fn waits_for_the_browser(route: &store::Route) -> bool {
     route.browser_assisted || route.graph.steps.iter().any(|s| s.is_page_signed() || s.needs_browser)
 }
 
+tokio::task_local! {
+    /// Whether the ask this task answers said `browser: never` ([`with_the_browser_shut`]).
+    static BROWSER_SHUT: bool;
+}
+
+/// `work`, every route call it makes holding to `shut`: an ask that said `browser: never` opens no browser for any
+/// call it makes (`run::with_the_browser_shut`), whichever path reaches the call.
+pub(crate) async fn with_the_browser_shut<F: std::future::Future>(shut: bool, work: F) -> F::Output {
+    BROWSER_SHUT.scope(shut, work).await
+}
+
+fn browser_shut() -> bool {
+    BROWSER_SHUT.try_with(|s| *s).unwrap_or(false)
+}
+
 /// A route called by an agent straight after it was learned: the node is still holding that route to a second walk,
 /// in the site's one browser. The call waits for the verdict, as a goal for the page does, so it runs the route
 /// that stood, and a repair it may need finds the browser free and not a page half loaded under another walk.
@@ -608,7 +623,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     let opener = node.clone();
     // A call that heals by walking its page again ends that walk on its ask's stop flag.
     let stop = super::mcp::ask_stop();
-    let r = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener))))
+    // An ask that said `browser: never` holds every call it makes to that, on the thread the call runs on.
+    let shut = browser_shut();
+    let r = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || run::with_the_browser_shut(shut, || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener)))))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)));
