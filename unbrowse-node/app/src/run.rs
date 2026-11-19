@@ -1542,15 +1542,8 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
     serde_json::json!({ "ok": true, "data": v, "error": null, "truncated": truncated, "fields": shown, "answered_by": "the browser's walk for this value" })
 }
 
-/// `answer` as a reply of `route` shows it: its `defaults` and the fields the caller asked for (`fields::shown_for`).
-/// Fields an agent said are the answer come back as it said them, a copy of another field among them or not: they are
-/// shown as asked for. Else a default that says another field of its record again with markup added is left out and
-/// that field comes back in its place, whoever chose the defaults: the route's stored fields are not chosen again.
-fn shown_of(route: &store::Route, answer: &serde_json::Value, defaults: &[String], asked_for: &[String]) -> (serde_json::Value, unbrowse_learn::fields::Shown) {
-    shown_of_read(route, answer, unbrowse_learn::fields::paths(answer), defaults, asked_for)
-}
-
-/// [`shown_of`], with the answer's fields already read.
+/// `answer` as a reply of `route` shows it, its fields already read: its `defaults` and the fields the caller asked
+/// for (`fields::shown_for_read`). Fields an agent said are the answer come back as it said them.
 fn shown_of_read(route: &store::Route, answer: &serde_json::Value, all: Vec<unbrowse_learn::fields::Field>, defaults: &[String], asked_for: &[String]) -> (serde_json::Value, unbrowse_learn::fields::Shown) {
     let shown_as: Vec<String> = match route.judged.fields {
         true => defaults.iter().chain(asked_for).cloned().collect(),
