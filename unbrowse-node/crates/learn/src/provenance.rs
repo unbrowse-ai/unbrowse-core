@@ -119,6 +119,30 @@ fn percent_decode(s: &str) -> String {
     percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 
+/// Whether `v` reads as text, not as a token: every run of letters a plain word ([`a_plain_word`]) and every number at
+/// most six digits (`iphone 13`, `taxation_customs`, `price_end=400&sort_by=3`). A token mixes letters and digits in
+/// one run, runs its case at random, or is a long number (an id, a time), and doesn't.
+fn plain_text(v: &str) -> bool {
+    let mut runs = v.split(|c: char| !c.is_alphanumeric()).filter(|r| !r.is_empty()).peekable();
+    runs.peek().is_some() && runs.all(|r| a_plain_word(r) || (r.len() <= 6 && r.chars().all(|c| c.is_ascii_digit())))
+}
+
+/// What `url`, the walked page's own address, says in plain text ([`plain_text`]), read as text: its path, each part
+/// of it, each value of its query, and its path with its query. The caller wrote it, or the site shows it to anyone at
+/// that address; either way it is not a session. A token in the address (a redirect's `?sid=...`) doesn't read as text
+/// and is left to be read as before.
+fn said_by_the_address(url: &url::Url) -> Vec<String> {
+    let path = percent_decode(url.path());
+    let mut said: Vec<String> = url.path_segments().into_iter().flatten().map(percent_decode).collect();
+    said.extend(url.query_pairs().map(|(_, v)| v.into_owned()));
+    if let Some(query) = url.query() {
+        said.push(format!("{path}?{}", percent_decode(query)));
+    }
+    said.push(path);
+    said.retain(|v| !v.trim().is_empty() && v != "/" && plain_text(v));
+    said
+}
+
 /// How many traces' session readings are kept: a learn reads a few walks.
 const SESSION_READINGS_KEPT: usize = 16;
 
@@ -201,6 +225,10 @@ fn session_values_read(trace: &Trace) -> Vec<String> {
     let reports_the_page = |ex: &crate::trace::Exchange| {
         page.as_deref().is_some_and(|p| !ex.is_main_document() && (crate::trace::carries_text(ex.url.query().unwrap_or_default(), p) || ex.request_body.as_deref().is_some_and(|b| crate::trace::carries_text(b, p))))
     };
+    // What the walked page's own address says in plain text is the caller's and the page's, never the session's, whichever
+    // request sends it back: the site's own search call sends the search typed into the address, an event its path.
+    let addressed = trace.exchanges.iter().find(|e| e.is_main_document()).map(|e| said_by_the_address(&e.url)).unwrap_or_default();
+    let by_the_address = |v: &str| addressed.iter().any(|a| a == v.trim() || *a == percent_decode(v.trim()));
     for (i, ex) in trace.exchanges.iter().enumerate() {
         for (_, v) in ex.cookies() {
             put(&v);
@@ -221,7 +249,7 @@ fn session_values_read(trace: &Trace) -> Vec<String> {
             // A header the page's code can't set (`referer`, `origin`, a `sec-` header) is the browser's own word, saying
             // where the request came from: the page's address, which the site shows anyone, never what it handed over.
             let the_browsers = matches!(&slot.loc, crate::slots::Loc::Header(h) if crate::sandbox::forbidden_header(h));
-            if matches!(slot.loc, crate::slots::Loc::Cookie(_)) || the_browsers || trace.inputs.iter().any(|t| t.value == slot.value) {
+            if matches!(slot.loc, crate::slots::Loc::Cookie(_)) || the_browsers || trace.inputs.iter().any(|t| t.value == slot.value) || by_the_address(&slot.value) {
                 continue;
             }
             if !ex.is_asset() {
@@ -252,8 +280,12 @@ fn session_values_read(trace: &Trace) -> Vec<String> {
     for (i, word, value) in &sent {
         let Ok(n) = patterns.binary_search(&word.as_str()) else { continue };
         if first[n].is_some_and(|j| j < *i) {
-            put(word);
-            put(value);
+            if !by_the_address(word) {
+                put(word);
+            }
+            if !by_the_address(value) {
+                put(value);
+            }
         }
     }
     out
@@ -1069,6 +1101,28 @@ mod tests {
         assert!(held.iter().any(|h| h == "hnd0ver77Kq2"), "a handed-over token an API call sent back: {held:?}");
         for said in ["https://www.shop.example/search?q=lamps", "https://www.shop.example", "www.shop.example", title] {
             assert!(!held.iter().any(|h| h == said), "{said} is the page's, not the session's: {held:?}");
+        }
+    }
+
+    /// What the walked page's own address says in plain text (the search typed into it, a word of its path, its
+    /// filters) is what the caller asked for and what the page shows anyone, never the session, whichever request sends
+    /// it back: the site's own search call, an event's body. Read as the session, it was masked out of every answer:
+    /// "Search results for {session}" on Carousell, a WordPress.com search's words, a TARIC path (UNB-208 step 8). A
+    /// token the address carries (as after a redirect to `?sid=...`) is still the session's.
+    #[test]
+    fn what_the_pages_own_address_says_in_plain_text_is_not_the_session() {
+        let address = "https://www.shop.example/search/desk%20lamp?price_end=400&sort_by=3&sid=Zq9xK2mT7pLw";
+        let mut page = exchange("GET", address, &[], None, r#"<html><head><title>desk lamp - View all desk lamp ads</title></head><body data-sid="Zq9xK2mT7pLw">Search results for "desk lamp"</body></html>"#);
+        page.response_mime = "text/html".into();
+        page.resource_type = Some("Document".into());
+        let search = exchange("GET", "https://www.shop.example/ds/query-expansion?country_id=1880251&keyword=desk%20lamp", &[], None, "{}");
+        let event = exchange("POST", "https://events.shop.example/event", &[], Some(r#"{"screen":"/search/desk lamp","query":"desk lamp"}"#), "{}");
+        let api = exchange("GET", "https://www.shop.example/api/cart?sid=Zq9xK2mT7pLw", &[], None, "{}");
+        let trace = Trace { exchanges: vec![page, search, event, api], inputs: vec![] };
+        let held = session_values(&trace);
+        assert!(held.iter().any(|h| h == "Zq9xK2mT7pLw"), "a token in the address, sent back, is the session's: {held:?}");
+        for said in ["desk lamp", "/search/desk lamp"] {
+            assert!(!held.iter().any(|h| h == said), "{said:?} is what the page's address says, not the session: {held:?}");
         }
     }
 
