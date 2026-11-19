@@ -302,7 +302,7 @@ pub fn against_its_tests(body: &route::Route, sighting: usize, walk: &crate::lab
         }
     }
     let mut built: Vec<(String, route::Built)> = Vec::new();
-    let verdict = verify(body, &walked, None, jar, now, &mut Keeping { site: crate::lab::site::Recorded { walk }, built: &mut built });
+    let verdict = verify(body, &walked, None, jar, now, &mut Keeping { site: crate::lab::site::Recorded::of(walk), built: &mut built });
     let (mut differ, mut held) = (Vec::new(), 0usize);
     for test in &body.tests {
         let Some(seen) = test.sightings.get(sighting) else { continue };

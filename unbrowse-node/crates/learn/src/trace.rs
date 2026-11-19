@@ -1154,6 +1154,34 @@ impl Trace {
         }
     }
 
+    /// `exchanges` as a HAR that [`Trace::from_har`] reads back as they are: what a learn keeps of the asks it made of
+    /// the site itself, beside its walks (`lab::site::Taped`). A request body of bytes that are no text is written
+    /// in base64, as the walk's capture writes one.
+    pub fn to_har(exchanges: &[Exchange]) -> String {
+        use base64::Engine;
+        let headers = |hs: &[(String, String)]| hs.iter().map(|(name, value)| serde_json::json!({ "name": name, "value": value })).collect::<Vec<_>>();
+        let entries: Vec<serde_json::Value> = exchanges
+            .iter()
+            .map(|e| {
+                let post = e.request_body.as_ref().map(|body| match unbrowse_route::wire::bytes_of(body) {
+                    bytes if bytes.as_slice() != body.as_bytes() => serde_json::json!({ "text": base64::engine::general_purpose::STANDARD.encode(bytes), "_encoding": "base64" }),
+                    _ => serde_json::json!({ "text": body }),
+                });
+                let mut request = serde_json::json!({ "method": e.method, "url": e.url.as_str(), "headers": headers(&e.request_headers) });
+                if let Some(post) = post {
+                    request["postData"] = post;
+                }
+                serde_json::json!({
+                    "request": request,
+                    "response": { "status": e.status, "headers": headers(&e.response_headers), "content": { "mimeType": e.response_mime, "text": e.response_body } },
+                    "_resourceType": e.resource_type,
+                    "_mainFrame": e.main_frame,
+                })
+            })
+            .collect();
+        serde_json::json!({ "log": { "entries": entries } }).to_string()
+    }
+
     pub fn from_har(har: &str, inputs: Vec<Input>) -> Result<Self, TraceError> {
         let har: Har = serde_json::from_str(har)?;
         let exchanges = har.log.entries.into_iter().filter_map(HarEntry::into_exchange).collect();

@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use unbrowse_learn::lab::site::{Live, Said, Site};
+use unbrowse_learn::lab::site::{Live, Said, Site, Taped};
 use unbrowse_learn::lab::{shrink, verify};
 
 use super::{spares, words_asked};
@@ -58,8 +58,27 @@ pub(super) fn checked_by_the_site(route: &Route, agent: Option<&str>, offered: &
         Err(e) => return Checking { route: route.clone(), said: format!("[verify] by example: not checked, the route's transport would not build ({e})") },
     };
     let now = store::now() * 1000;
-    let mut site = Live { fetch: &mut transport, left: CHECK_ASKS };
-    checked_with(route, offered, &jar, now, &mut site)
+    let mut live = Live { fetch: &mut transport, left: CHECK_ASKS };
+    // Every ask the check makes is kept as the site answered it, beside the walks (`asks_kept`), so the learn can be
+    // read back with no site asked (`lab::site::Recorded`).
+    let mut site = Taped::new(&mut live);
+    let checking = checked_with(route, offered, &jar, now, &mut site);
+    keep_asks(&route.id, &site.asks);
+    checking
+}
+
+/// Where the asks a check of route `id` made of the site are kept: beside the walks, in the node's own scratch folder.
+pub(crate) fn asks_kept(id: &str) -> Option<std::path::PathBuf> {
+    let plain = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    plain.then(|| unbrowse_files::private::scratch().ok()).flatten().map(|d| d.join("walks").join(format!("{id}.asks.har")))
+}
+
+/// Keeps `asks` (a check's own, as the site answered them) as a HAR at [`asks_kept`]. Nothing is written for none.
+fn keep_asks(id: &str, asks: &[unbrowse_learn::trace::Exchange]) {
+    let Some(path) = asks_kept(id).filter(|_| !asks.is_empty()) else { return };
+    if let Err(e) = unbrowse_files::private::write(&path, unbrowse_learn::trace::Trace::to_har(asks).as_bytes()) {
+        eprintln!("   [verify] {id}: the check's asks were not kept: {e}");
+    }
 }
 
 /// [`checked_by_the_site`], over any `site`: what a test hands the learn, so no test asks a site.
@@ -374,6 +393,42 @@ mod tests {
         assert!(checked.kept.iter().any(|p| p.contains("x-app")), "{checked:?}");
         assert!(checked.left_out.is_empty(), "{checked:?}");
         assert_eq!(serde_json::to_string(&checking.route.graph).unwrap(), serde_json::to_string(&route.graph).unwrap(), "the route stands as it was");
+    }
+
+    /// `REBUILD.md` "Next" item 7: the asks a check makes of the site are kept beside the walks, as the site answered
+    /// them, and a check read back from them comes to the same verdict with nothing more asked.
+    #[test]
+    fn a_checks_own_asks_are_kept_and_the_check_reads_back_the_same_with_no_site_asked() {
+        let _old = crate::learn::own_asks::as_the_old_node();
+        store::scratch_home("checked-taped");
+        let route = learned("taped.shop.example", &|word| vec![walked("GET", &format!("https://taped.shop.example/api/search?q={word}"), &[("x-app", "web")], &records(word), false)]);
+        let mut shop = Shop { needs: |built: &unbrowse_learn::route::Built| header(built, "x-app").as_deref() == Some("web"), asked: Vec::new() };
+        let mut taped = Taped::new(&mut shop);
+        let live = checked_with(&route, &[], &HashMap::new(), 1, &mut taped);
+        keep_asks(&route.id, &taped.asks);
+        let asked = shop.asked.len();
+        assert!(asked > 0, "the check asked the site");
+        let path = asks_kept(&route.id).expect("a place for them");
+        let kept = Trace::from_har(&std::fs::read_to_string(&path).expect("kept beside the walks"), vec![]).expect("they read back").exchanges;
+        assert_eq!(kept.len(), asked, "every ask kept");
+        /// The kept asks answering as the site did; an ask they do not hold is named as unheard.
+        struct Tape(Vec<Exchange>, usize);
+        impl Site for Tape {
+            fn ask(&mut self, _: &unbrowse_learn::route::Step, built: &unbrowse_learn::route::Built) -> Said {
+                match self.0.iter().find(|e| e.method == built.method && e.url == built.url && e.request_headers == built.headers && e.request_body == built.body) {
+                    Some(e) => Said::Reply { at: None, reply: e.clone() },
+                    None => {
+                        self.1 += 1;
+                        Said::Unheard { nearest: None, differs: vec![built.url.to_string()] }
+                    }
+                }
+            }
+        }
+        let mut tape = Tape(kept, 0);
+        let again = checked_with(&route, &[], &HashMap::new(), 1, &mut tape);
+        assert_eq!(tape.1, 0, "every ask the check made is held");
+        assert_eq!((again.route.checked, again.said), (live.route.checked, live.said), "the same verdict, read back");
+        assert_eq!(shop.asked.len(), asked, "nothing more reached the site");
     }
 
     /// A site that says it has few asks left is asked nothing: the check is not made.

@@ -35,9 +35,45 @@ pub trait Site {
     fn ask(&mut self, step: &route::Step, built: &route::Built) -> Said;
 }
 
-/// A walk, answering as the site answered it.
+/// A walk, answering as the site answered it, and the learner's own asks of the site kept beside it ([`Taped`]):
+/// a learn read back answers each ask its walks or its own asks hold, and names any other as unheard.
 pub struct Recorded<'a> {
     pub walk: &'a Walk<'a>,
+    /// The asks the learner made of the site itself (the four tests, shrinking, a second value), as the site answered
+    /// them: placed after the walk's calls, so an ask's place in the recording counts on from the walk's.
+    pub asks: &'a [Exchange],
+}
+
+impl<'a> Recorded<'a> {
+    /// A walk alone, with no asks of the learner's own beside it.
+    pub fn of(walk: &'a Walk<'a>) -> Self {
+        Self { walk, asks: &[] }
+    }
+}
+
+/// A site whose every ask it answered is kept, as it was sent and as the site answered it: the learner's own asks, to
+/// keep beside its walks (`Trace::to_har`), so the learn can be read back with no site asked ([`Recorded`]).
+pub struct Taped<'s> {
+    pub site: &'s mut dyn Site,
+    pub asks: Vec<Exchange>,
+}
+
+impl<'s> Taped<'s> {
+    pub fn new(site: &'s mut dyn Site) -> Self {
+        Self { site, asks: Vec::new() }
+    }
+}
+
+impl Site for Taped<'_> {
+    fn ask(&mut self, step: &route::Step, built: &route::Built) -> Said {
+        let said = self.site.ask(step, built);
+        // Only what the site itself answered is kept: a recording's own answer is already kept where it came from.
+        if let Said::Reply { at: None, reply } = &said {
+            // The request as it was built and sent; a transport's reply may not say it all back.
+            self.asks.push(Exchange { method: built.method.clone(), url: built.url.clone(), request_headers: built.headers.clone(), request_body: built.body.clone(), ..reply.clone() });
+        }
+        said
+    }
 }
 
 /// The places of a step whose value is not the site's to match against a recording: a cookie (the session moves
@@ -110,7 +146,7 @@ impl Site for Recorded<'_> {
         };
         let sent = slots(&ask);
         let mut nearest: Option<(usize, Vec<String>)> = None;
-        for (i, e) in self.walk.trace.exchanges.iter().enumerate() {
+        for (i, e) in self.walk.trace.exchanges.iter().chain(self.asks).enumerate() {
             // A walked call at the step's address holds this ask when every value it sent is the ask's: no rule of
             // which operation a call is comes first, since the values say it.
             if !at_the_address(step, e) {
@@ -285,7 +321,7 @@ mod tests {
         let trace = walked_search("https://shop.example/api/x?q=lamp");
         let walked = walk(&trace, &[("q", "lamp")]);
         let (step, _) = step("GET", false);
-        let mut site = Recorded { walk: &walked };
+        let mut site = Recorded::of(&walked);
         let ask = |site: &mut Recorded, url: &str| { let (s, b) = the_ask(url, &step); site.ask(&s, &b) };
         assert!(matches!(ask(&mut site, "https://shop.example/api/x?q=lamp"), Said::Reply { at: Some(0), .. }));
         match ask(&mut site, "https://shop.example/api/x?q=lamp&extra=1") {
@@ -331,8 +367,100 @@ mod tests {
             step.holes.append(&mut others);
             step.holes.push(hole(Place::Query("sig".into()), Expr::Sent { part }));
             let (s, b) = the_ask("https://shop.example/api/x?sig=bbb", &step);
-            let said = Recorded { walk: &walked }.ask(&s, &b);
+            let said = Recorded::of(&walked).ask(&s, &b);
             assert_eq!(matches!(said, Said::Reply { .. }), hears, "a value made over {name}: {said:?}");
+        }
+    }
+
+    /// A search walked twice at `path`, for lamp and for sofa: what it finds is named for the word.
+    fn searched_at(path: &str) -> (crate::trace::Trace, crate::trace::Trace) {
+        use crate::lab::sighting::tests::{call, trace};
+        let walked = |word: &str, found: &str| {
+            let items = (0..6).map(|n| format!(r#"{{"name":"{found} number {n}"}}"#)).collect::<Vec<_>>().join(",");
+            trace(vec![call("GET", &format!("https://shop.example{path}?q={word}&size=20"), &[], None, &format!(r#"{{"items":[{items}]}}"#))])
+        };
+        (walked("lamp", "Desk lamp"), walked("sofa", "Red sofa"))
+    }
+
+    fn asked(word: &str) -> std::collections::HashMap<String, String> {
+        std::collections::HashMap::from([("q".to_string(), word.to_string())])
+    }
+
+    /// `R2.11`: a learn is deterministic. A recording compiled twice gives the same bytes, and one written out and read
+    /// back (`Trace::to_har`, `Trace::from_har`) compiles to the same bytes as the walks it was written from.
+    #[test]
+    fn a_recording_compiled_twice_gives_the_same_bytes() {
+        use crate::lab::sighting::tests::walk;
+        use crate::trace::Trace;
+        let (first, second) = searched_at("/api/search");
+        let compiled = |a: &Trace, b: &Trace| serde_json::to_vec(&crate::lab::compile::learn(&[walk(a, &[("q", "lamp")]), walk(b, &[("q", "sofa")])], "shop.example").expect("learned")).unwrap();
+        let once = compiled(&first, &second);
+        assert_eq!(once, compiled(&first, &second), "compiled twice");
+        let back = |t: &Trace| Trace::from_har(&Trace::to_har(&t.exchanges), vec![]).expect("its recording reads");
+        assert_eq!(once, compiled(&back(&first), &back(&second)), "read back from its recording");
+    }
+
+    /// A learn's own asks of the site are kept beside its walks ([`Taped`]), and a learn read back hears each as the site
+    /// answered it, with no site asked. An ask it never made is named as unheard, never guessed at.
+    #[test]
+    fn a_learns_own_asks_are_kept_and_read_back_as_the_site_answered_them() {
+        use crate::lab::call::{call, Stopped};
+        use crate::lab::sighting::tests::walk;
+        use crate::trace::Trace;
+        /// The site itself, in this process: a search finds things named for the word it is asked.
+        struct Shop {
+            asked: usize,
+        }
+        impl Site for Shop {
+            fn ask(&mut self, _step: &route::Step, built: &route::Built) -> Said {
+                self.asked += 1;
+                let word = built.url.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()).unwrap_or_default();
+                let items = (0..6).map(|n| format!(r#"{{"name":"Green {word} number {n}"}}"#)).collect::<Vec<_>>().join(",");
+                Said::Reply { at: None, reply: crate::lab::sighting::tests::call("GET", built.url.as_str(), &[], None, &format!(r#"{{"items":[{items}]}}"#)) }
+            }
+        }
+        let (first, second) = searched_at("/api/search");
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let body = crate::lab::compile::learn(&walks, "shop.example").expect("learned");
+        let mut shop = Shop { asked: 0 };
+        let (live, kept) = {
+            let mut taped = Taped::new(&mut shop);
+            let live = call(&body, &asked("chair"), &std::collections::HashMap::new(), 0, &mut taped).expect("the site answers chair");
+            (live, Trace::from_har(&Trace::to_har(&taped.asks), vec![]).expect("the asks read back"))
+        };
+        assert_eq!((shop.asked, kept.exchanges.len()), (1, 1), "one ask, kept");
+        let mut read_back = Recorded { walk: &walks[0], asks: &kept.exchanges };
+        let heard = call(&body, &asked("chair"), &std::collections::HashMap::new(), 0, &mut read_back).expect("read back with no site asked");
+        assert_eq!(heard.answer.response_body, live.answer.response_body, "as the site answered it");
+        assert_eq!(shop.asked, 1, "nothing more reached the site");
+        match call(&body, &asked("table"), &std::collections::HashMap::new(), 0, &mut read_back) {
+            Err(Stopped::Unheard { differs, .. }) => assert!(differs.iter().any(|d| d.contains('q')), "{differs:?}"),
+            other => panic!("an ask the learn never made is a miss: {other:?}"),
+        }
+    }
+
+    /// A route learned again behind the answer, offline (`docs/REBUILD.md` phase 8): a route learned where the site's
+    /// search was is unheard once the search moved, the recording naming the miss; learned again from the walks that
+    /// found it moved, the new body is heard for both words, with no site asked, and the old body is as it was.
+    #[test]
+    fn a_route_the_site_drifted_from_is_learned_again_from_the_recorded_walk_with_no_site_asked() {
+        use crate::lab::call::{call, Stopped};
+        use crate::lab::sighting::tests::walk;
+        let (old_first, old_second) = searched_at("/api/search");
+        let old = crate::lab::compile::learn(&[walk(&old_first, &[("q", "lamp")]), walk(&old_second, &[("q", "sofa")])], "shop.example").expect("learned");
+        let was = serde_json::to_vec(&old).unwrap();
+        let (first, second) = searched_at("/api/v2/search");
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        match call(&old, &asked("lamp"), &std::collections::HashMap::new(), 0, &mut Recorded::of(&walks[0])) {
+            Err(Stopped::Unheard { nearest: None, .. }) => {}
+            other => panic!("the old address is a miss the recording names: {other:?}"),
+        }
+        let again = crate::lab::compile::learn(&walks, "shop.example").expect("learned again from the recorded walks");
+        assert_ne!(serde_json::to_vec(&again).unwrap(), was, "a new route");
+        assert_eq!(serde_json::to_vec(&old).unwrap(), was, "the old one as it was");
+        for (w, word, found) in [(&walks[0], "lamp", "Desk lamp"), (&walks[1], "sofa", "Red sofa")] {
+            let called = call(&again, &asked(word), &std::collections::HashMap::new(), 0, &mut Recorded::of(w)).unwrap_or_else(|s| panic!("{word}: {s:?}"));
+            assert!(called.answer.response_body.as_deref().is_some_and(|b| b.contains(found)), "{word}");
         }
     }
 }
