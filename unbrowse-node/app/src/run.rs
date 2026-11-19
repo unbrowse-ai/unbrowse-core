@@ -715,7 +715,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // Nor a session the site's jar filled in at call time, which a site may say back (a debug block, a "signed in
     // as" line): the agent reads the jar entry's name in its place. A value too short to be a session is left alone.
     secrets.extend(jar_secrets(&route.graph));
-    let scrub = Scrub(&secrets);
+    let scrub = Scrub::of(&secrets);
     let mut truncated = None;
     let mut shown = None;
     // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
@@ -750,6 +750,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             let v = scrub.json(v);
             records = records_where_seen(&route, &v);
             whole_answer = Some(v.clone());
+            keep_whole_here(&route.id, &filled.values, &v);
             more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
             // Results a call hands back drawn already, markup in a field, are read as a page is before the fields a
             // reply shows are chosen: what it lists is in that markup. A caller who names fields gets them as sent.
@@ -804,11 +805,23 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         (unbrowse_learn::health::Said::Answered, false) => unbrowse_learn::health::Said::Refused(route.graph.steps.len(), unbrowse_learn::health::Refused::NotAnAnswer, None),
         (said, _) => said,
     };
-    record(&route, socket_before, ok, ms, whole.clone(), learned_fields, healed, said);
+    // The call's line in the route (its stats, the fields learned, a heal's chain, its health) is written beside the
+    // reply: the route's file is megabytes for a busy page, and every route update reads and writes it under the
+    // routes' lock, so a later update still starts from this one.
+    {
+        let (route, error) = (route.clone(), whole.clone());
+        beside(move || record(&route, socket_before, ok, ms, error, learned_fields, healed, said));
+    }
     log_made(&CallMade::of(&route, ok, ms, &made, unbrowse_learn::judge::requests_made() - model_before));
     // The sighting reads the answer whole, as the site sent it, as a later call for another value is read
     // (`learn::confirm::by_its_call`), never the reply's view of it.
-    crate::learn::sighted::called(&route, &values, whole_answer.as_ref().or(data.as_ref()), ok, ms, made.reached as u8);
+    // The sighting reads the whole answer (its values, lines and records), bookkeeping for a later call's confirm: it
+    // is kept beside the reply, not before it, so a page's state of megabytes doesn't hold the caller up.
+    {
+        let (route, values, answer) = (route.clone(), values.clone(), whole_answer.clone().or_else(|| data.clone()));
+        let rung = made.reached as u8;
+        beside(move || crate::learn::sighted::called(&route, &values, answer.as_ref(), ok, ms, rung));
+    }
     if let Some(v) = variant.as_deref().filter(|_| !ok) {
         crate::report::note_failure(&route.id, v);
         if rewalked {
@@ -1293,7 +1306,9 @@ fn writes(route: &store::Route) -> bool {
 /// stays as it was set.
 fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>, said: unbrowse_learn::health::Said) {
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
-    let graph_before = serde_json::to_value(&route.graph).ok();
+    // The graph is read as text only where a heal brought a new one: a route's graph carries its page and scripts
+    // (megabytes), and reading it twice on every call was a sixth of the call's own time.
+    let graph_before = chain.as_ref().and_then(|_| serde_json::to_value(&route.graph).ok());
     let kept = store::update_route(&route.id, |now| {
         if let Some(g) = chain.filter(|_| serde_json::to_value(&now.graph).ok() == graph_before) {
             now.graph = g;
@@ -1322,6 +1337,24 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
     });
     if let (true, Ok(Some(r))) = (ok, &kept) {
         crate::learn::try_the_page_again(r);
+    }
+}
+
+/// Runs a call's bookkeeping (its line in the route, its sighting) off the caller's path, one at a time and in order,
+/// so they are kept as the calls were made. A test keeps them at once, as it reads them back straight after.
+fn beside(keep: impl FnOnce() + Send + 'static) {
+    if cfg!(test) {
+        return keep();
+    }
+    static QUEUE: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new().name("sightings".into()).spawn(move || rx.into_iter().for_each(|keep| keep())).expect("the sightings thread");
+        std::sync::Mutex::new(tx)
+    });
+    let sent = queue.lock().unwrap_or_else(|e| e.into_inner()).send(Box::new(keep));
+    if let Err(std::sync::mpsc::SendError(keep)) = sent {
+        keep();
     }
 }
 
@@ -1401,21 +1434,50 @@ fn jar_secrets(graph: &unbrowse_learn::Graph) -> Vec<(String, String)> {
     jar.into_iter().filter(|(_, v)| v.chars().count() >= JAR_SECRET_LEN).map(|(name, v)| (v, format!("jar:{name}"))).collect()
 }
 
-struct Scrub<'a>(&'a [(String, String)]);
+/// The jar's session values a call's answer is cleared of, each in every form the one reader knows (`trace::Written`),
+/// found in one pass of one finder built for all of them: an answer of a page's state is tens of thousands of strings,
+/// and asking each of them every value's reader in turn was half of a call's own time.
+struct Scrub {
+    finder: Option<aho_corasick::AhoCorasick>,
+    /// The name each of the finder's forms is said as.
+    names: Vec<String>,
+    /// Each value's own reader, where the finder couldn't be built (it can refuse a set past its limits).
+    each: Vec<(String, String)>,
+}
 
-impl Scrub<'_> {
-    fn text(&self, s: &str) -> String {
-        let mut out = s.to_string();
-        for (secret, name) in self.0 {
-            // Every form the one reader knows (`trace::Written`), each wherever it stands.
-            out = unbrowse_learn::trace::Written::of(secret).replace_all(&out, name);
+impl Scrub {
+    fn of(secrets: &[(String, String)]) -> Scrub {
+        let mut forms: Vec<String> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for (secret, name) in secrets {
+            for (form, _) in unbrowse_learn::trace::Written::of(secret).forms() {
+                if !form.is_empty() && !forms.contains(form) {
+                    forms.push(form.clone());
+                    names.push(name.clone());
+                }
+            }
         }
-        out
+        let finder = (!forms.is_empty()).then(|| aho_corasick::AhoCorasick::builder().match_kind(aho_corasick::MatchKind::LeftmostLongest).build(&forms).ok()).flatten();
+        let each = if finder.is_none() { secrets.to_vec() } else { Vec::new() };
+        Scrub { finder, names, each }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.finder.is_none() && self.each.is_empty()
+    }
+
+    /// `s` with every form of every value, wherever it stands, said as that value's name.
+    fn text(&self, s: &str) -> String {
+        match &self.finder {
+            Some(f) if f.is_match(s) => f.replace_all(s, &self.names),
+            Some(_) => s.to_string(),
+            None => self.each.iter().fold(s.to_string(), |out, (secret, name)| unbrowse_learn::trace::Written::of(secret).replace_all(&out, name)),
+        }
     }
 
     fn json(&self, v: serde_json::Value) -> serde_json::Value {
         use serde_json::Value;
-        if self.0.is_empty() {
+        if self.is_empty() {
             return v;
         }
         match v {
@@ -1473,22 +1535,15 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
         let d = unbrowse_learn::fields::defaults_on(&all, &route.what, &asked, &route.root);
         unbrowse_learn::fields::page_defaults(&v, d, &asked)
     };
-    let (v, shown) = shown_of(route, &v, &defaults, asked_for);
+    let (v, shown) = shown_of_read(route, &v, all, &defaults, asked_for);
     let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
     let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
     let truncated = cut.map(|cut| Truncated::of(&route.id, cut, None));
     serde_json::json!({ "ok": true, "data": v, "error": null, "truncated": truncated, "fields": shown, "answered_by": "the browser's walk for this value" })
 }
 
-/// `answer` as a reply of `route` shows it: its `defaults` and the fields the caller asked for (`fields::shown_for`).
-/// Fields an agent said are the answer come back as it said them, a copy of another field among them or not: they are
-/// shown as asked for. Else a default that says another field of its record again with markup added is left out and
-/// that field comes back in its place, whoever chose the defaults: the route's stored fields are not chosen again.
-fn shown_of(route: &store::Route, answer: &serde_json::Value, defaults: &[String], asked_for: &[String]) -> (serde_json::Value, unbrowse_learn::fields::Shown) {
-    shown_of_read(route, answer, unbrowse_learn::fields::paths(answer), defaults, asked_for)
-}
-
-/// [`shown_of`], with the answer's fields already read.
+/// `answer` as a reply of `route` shows it, its fields already read: its `defaults` and the fields the caller asked
+/// for (`fields::shown_for_read`). Fields an agent said are the answer come back as it said them.
 fn shown_of_read(route: &store::Route, answer: &serde_json::Value, all: Vec<unbrowse_learn::fields::Field>, defaults: &[String], asked_for: &[String]) -> (serde_json::Value, unbrowse_learn::fields::Shown) {
     let shown_as: Vec<String> = match route.judged.fields {
         true => defaults.iter().chain(asked_for).cloned().collect(),
@@ -1531,8 +1586,22 @@ pub(crate) fn fit_reply(v: serde_json::Value, budget: usize, named: &[String]) -
     (kept.clone(), Some((size(&kept), total, cuts, v)))
 }
 
+/// How many bytes `v` takes written as JSON, the bytes `serde_json` writes, counted as they are written and never
+/// kept: a reply is cut by asking each of its parts its size, and writing each part out to measure it copied a page's
+/// state again at every level.
 fn size(v: &serde_json::Value) -> usize {
-    serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0)
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, v).map(|_| count.0).unwrap_or(0)
 }
 
 /// How many bytes `c` takes in a JSON text, as `serde_json` writes it.
@@ -1555,8 +1624,14 @@ const SHORT_TEXT: usize = 1000;
 /// Each list or text cut is noted in `cuts` at its JSON pointer. A member at or above a field the caller `named`
 /// (`path`, as fields name it) is given what it needs before the rest share what is left.
 fn fit(v: serde_json::Value, budget: usize, at: &str, path: &str, named: &[&str], cuts: &mut Vec<Cut>) -> serde_json::Value {
-    use serde_json::Value;
     let whole = size(&v);
+    fit_sized(v, whole, budget, at, path, named, cuts)
+}
+
+/// [`fit`], with `v`'s size already measured (`whole`): a part's size is measured by its parent to share out the room,
+/// and measuring it again on the way in walked every part of a big answer twice at every level.
+fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: &str, named: &[&str], cuts: &mut Vec<Cut>) -> serde_json::Value {
+    use serde_json::Value;
     if whole <= budget {
         return v;
     }
@@ -1577,7 +1652,7 @@ fn fit(v: serde_json::Value, budget: usize, at: &str, path: &str, named: &[&str]
                 // bulk (a key, then the data filed under it), and ending the list there would hand back the key and
                 // none of the answer. A list of like records has spent its share by the time one does not fit.
                 if out.is_empty() || budget.saturating_sub(used) * 2 >= budget {
-                    out.push(fit(item, budget.saturating_sub(used), &format!("{at}/{i}"), &format!("{path}[]"), named, cuts));
+                    out.push(fit_sized(item, s - 1, budget.saturating_sub(used), &format!("{at}/{i}"), &format!("{path}[]"), named, cuts));
                 }
                 break;
             }
@@ -1630,9 +1705,9 @@ fn fit(v: serde_json::Value, budget: usize, at: &str, path: &str, named: &[&str]
                 }
             }
             let mut out = serde_json::Map::new();
-            for (i, (k, v, _)) in members.into_iter().enumerate() {
+            for (i, (k, v, sized)) in members.into_iter().enumerate() {
                 let pointer = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
-                out.insert(k, fit(v, share[i], &pointer, &paths[i], named, cuts));
+                out.insert(k, fit_sized(v, sized, share[i], &pointer, &paths[i], named, cuts));
             }
             Value::Object(out)
         }
@@ -1651,6 +1726,40 @@ fn fit(v: serde_json::Value, budget: usize, at: &str, path: &str, named: &[&str]
         }
         other => other,
     }
+}
+
+/// The whole answers of this node's latest calls, cleared of the session as a reply is, for a caller in the node
+/// itself that reads the whole of what it asked (a route confirmed by its own call): asked for every field instead,
+/// the answer was cut to a reply's size, written to a file and read back, a quarter of that call's time. Keyed by
+/// the route and a hash of the values it was called with; the newest few, for a minute.
+static WHOLE_HERE: std::sync::Mutex<Vec<(u64, std::time::Instant, std::sync::Arc<serde_json::Value>)>> = std::sync::Mutex::new(Vec::new());
+
+fn whole_key(route: &str, values: &HashMap<String, String>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut pairs: Vec<(&String, &String)> = values.iter().collect();
+    pairs.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (route, pairs).hash(&mut h);
+    h.finish()
+}
+
+fn keep_whole_here(route: &str, values: &HashMap<String, String>, v: &serde_json::Value) {
+    let mut kept = WHOLE_HERE.lock().unwrap_or_else(|e| e.into_inner());
+    let key = whole_key(route, values);
+    kept.retain(|(k, at, _)| *k != key && at.elapsed() < std::time::Duration::from_secs(60));
+    kept.push((key, std::time::Instant::now(), std::sync::Arc::new(v.clone())));
+    let over = kept.len().saturating_sub(4);
+    kept.drain(..over);
+}
+
+/// The whole answer of this node's latest call of `route` with `values`, made within the last minute: taken, so it is
+/// read once. None where there is none: the caller asks for the whole answer instead.
+pub(crate) fn take_whole_here(route: &str, values: &HashMap<String, String>) -> Option<serde_json::Value> {
+    let mut kept = WHOLE_HERE.lock().unwrap_or_else(|e| e.into_inner());
+    let key = whole_key(route, values);
+    let at = kept.iter().position(|(k, at, _)| *k == key && at.elapsed() < std::time::Duration::from_secs(60))?;
+    let (_, _, v) = kept.remove(at);
+    Some(std::sync::Arc::try_unwrap(v).unwrap_or_else(|v| (*v).clone()))
 }
 
 /// Keeps a whole answer a reply was cut from, for its caller to read on the node's machine: the newest few only.
@@ -2030,7 +2139,7 @@ mod tests {
     #[test]
     fn a_vault_secret_is_never_returned_in_a_call_reply() {
         let secrets = [("dummy pw&123".to_string(), "vault:example.com:me".to_string()), ("482913".to_string(), "vault:code:example.com:me".to_string())];
-        let scrub = Scrub(&secrets);
+        let scrub = Scrub::of(&secrets);
         let data = serde_json::json!({ "echo": "you sent dummy pw&123", "code": 482913, "list": [{ "dummy pw&123": "k" }] });
         let out = scrub.json(data).to_string();
         assert!(!out.contains("dummy pw&123") && !out.contains("482913"), "{out}");
@@ -2039,6 +2148,40 @@ mod tests {
         let error = "step 2 (https://example.com/login?pw=dummy%20pw%26123) answered 400: {\"pw\":\"dummy+pw%26123\"}";
         let told = scrub.text(error);
         assert!(!told.contains("dummy") && told.matches("vault:example.com:me").count() == 2, "{told}");
+    }
+
+    /// A call's answer is cleared of the jar's session values by one finder for all of them: a big answer holding none
+    /// of them comes back as it was, and one holding them, in any form, says each value's name in its place.
+    #[test]
+    fn an_answer_is_cleared_of_the_jars_values_in_one_pass() {
+        let secrets: Vec<(String, String)> = (0..40).map(|i| (format!("cookieValue{i:03}XyZ987"), format!("jar:c{i}"))).collect();
+        let scrub = Scrub::of(&secrets);
+        let page = serde_json::json!({ "rows": (0..2000).map(|i| serde_json::json!({ "title": format!("Item {i}"), "url": format!("https://shop.example/p/{i}") })).collect::<Vec<_>>() });
+        assert_eq!(scrub.json(page.clone()), page, "nothing of the jar's: the same answer");
+        let held = serde_json::json!({ "a": "sent cookieValue007XyZ987 back", "b": "x=cookieValue039XyZ987&y=1", "cookieValue001XyZ987": 1 });
+        let out = scrub.json(held).to_string();
+        assert!(!out.contains("cookieValue"), "{out}");
+        assert!(out.contains("jar:c7") && out.contains("jar:c39") && out.contains("jar:c1"), "{out}");
+        assert!(Scrub::of(&[]).is_empty());
+    }
+
+    /// A call's whole answer is kept for a reader in the node for the values it was called with, and read once.
+    #[test]
+    fn a_calls_whole_answer_is_kept_for_its_values_and_read_once() {
+        let id = format!("whole-{}", std::process::id());
+        let asked = HashMap::from([("q".to_string(), "lamps".to_string())]);
+        keep_whole_here(&id, &asked, &serde_json::json!({ "items": [1, 2, 3] }));
+        assert_eq!(take_whole_here(&id, &HashMap::from([("q".to_string(), "chairs".to_string())])), None, "another value's");
+        assert_eq!(take_whole_here(&id, &asked), Some(serde_json::json!({ "items": [1, 2, 3] })));
+        assert_eq!(take_whole_here(&id, &asked), None, "read once");
+    }
+
+    /// A value's size is the bytes `serde_json` writes for it, counted without writing them anywhere.
+    #[test]
+    fn a_values_size_is_the_bytes_its_json_takes() {
+        for v in [serde_json::json!(null), serde_json::json!({ "a": [1, 2.5, "x\"y\n"], "é": { "b": true } }), serde_json::json!("ünïcode \u{1}")] {
+            assert_eq!(size(&v), serde_json::to_vec(&v).unwrap().len(), "{v}");
+        }
     }
 
     /// The caller is told which step failed and how; never the request as it was sent, nor an earlier step's answer.
