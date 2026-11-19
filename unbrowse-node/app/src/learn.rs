@@ -10946,6 +10946,35 @@ mod tests {
         assert!(rows[0].evidence.contains("no browser"), "{rows:?}");
     }
 
+    /// The node as it runs by default holds its own mends (`own_asks::Ask::Heal`), and a drift is still found: where the
+    /// ask walks its page next, the repair begins behind the answer; where none follows, nothing learns the route again
+    /// inside the call (a walk nobody asked for), and it is marked drifted. Either way the site is asked the call alone.
+    #[test]
+    fn a_drift_is_found_while_the_heal_is_held_and_learned_again_only_from_the_asks_own_walk() {
+        store::scratch_home("drifted-held");
+        let (base, asked) = a_site_on_this_machine(a_shop_whose_search_moved);
+        let old = learned_by_example_on(&base, "/api/search");
+        let chair = HashMap::from([("q".to_string(), "green chair".to_string())]);
+        let held = || crate::learn::own_asks::held(crate::learn::own_asks::Ask::Heal);
+        assert!(held(), "the node holds its own mends by default");
+        let (handed, learner) = a_learner(&base, "/api/v2/search");
+        let before = asked.locked().len();
+        let called = learning_again_by(learner, || crate::run::call(&old.id, &chair, "You")).unwrap();
+        assert!(!called.ok && called.learned_again.is_none() && handed.borrow().is_empty(), "{:?}", called.error);
+        assert_eq!(asked.locked()[before..], ["/api/search?q=green+chair".to_string()], "the call's own ask alone");
+        assert!(matches!(store::life_of(&old.id), Some(store::Life::Drifted { .. })), "{:?}", store::life_of(&old.id));
+        let rows = repair::logged();
+        assert_eq!(rows.iter().map(|r| (r.action.as_str(), r.result.as_str())).collect::<Vec<_>>(), [("mark_drifted", "drifted")], "{rows:?}");
+        assert!(rows[0].evidence.contains("mends are held"), "{rows:?}");
+        // The next ask walks its page after the call: the repair begins, for that walk to end.
+        let (handed, learner) = a_learner(&base, "/api/v2/search");
+        let begun = repair::Begun::default();
+        let called = learning_again_by(learner, || repair::with_the_walk_behind(Some(begun.clone()), || crate::run::call(&old.id, &chair, "You"))).unwrap();
+        assert!(!called.ok && handed.borrow().is_empty(), "{:?}", called.error);
+        assert_eq!(*begun.locked(), vec![old.id.clone()]);
+        assert!(matches!(store::life_of(&old.id), Some(store::Life::Relearning { .. })), "{:?}", store::life_of(&old.id));
+    }
+
     /// A wall, a door's refusal or a site out of asks is no drift: the call fails and says what the site said, and
     /// nothing is learned again. The route stands as it was.
     #[test]
