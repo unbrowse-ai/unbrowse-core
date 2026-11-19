@@ -156,6 +156,22 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             number("amount"),
             said("to")
         )),
+        // A coin bought, sold or launched spends or parts with the wallet's own value, as a send does (audit 1118 M11).
+        "coin_buy" => Some(format!(
+            "Something on this computer is asking Unbrowse to buy the route coin of entry {} with {} UNB from this node's wallet. A buy can't be undone. {only}",
+            said("entry"),
+            number("unb")
+        )),
+        "coin_sell" => Some(format!(
+            "Something on this computer is asking Unbrowse to sell {} of this node's coins of entry {} for UNB, at the price the coin's curve gives now. {only}",
+            number("coins"),
+            said("entry")
+        )),
+        "coin_launch" => Some(format!(
+            "Something on this computer is asking Unbrowse to launch the route coin of entry {} with a first buy of {} UNB from this node's wallet. It can't be undone. {only}",
+            said("entry"),
+            number("unb")
+        )),
         // Confirming spends the bounty's UNB on a coin, half of it staked for the entry's contributor: the owner's word.
         "bounty_confirm" => Some(format!(
             "Something on this computer is asking Unbrowse to confirm your bounty {} for entry {}: it buys that entry's coin with the bounty's UNB now, half staked for its contributor and half for you, and can't be undone. {only}",
@@ -1663,6 +1679,19 @@ mod tests {
         assert_eq!(crate::vault::limit_site("checkout.pay.shop.co.uk").unwrap(), "shop.co.uk");
     }
 
+    /// Audit 1118 M11: a coin bought, sold or launched spends or parts with the wallet's own value, as `wallet_send`
+    /// does, so it goes only on the owner's yes, and the question says what and how much.
+    #[test]
+    fn a_coin_buy_sell_or_launch_goes_only_on_the_owners_yes() {
+        let entry = format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(7));
+        let buy = asks_the_owner("coin_buy", &json!({ "entry": entry, "unb": 12.5 })).expect("a buy is asked");
+        assert!(buy.contains(&entry) && buy.contains("12.5"), "{buy}");
+        let launch = asks_the_owner("coin_launch", &json!({ "entry": entry, "unb": 4 })).expect("a launch is asked");
+        assert!(launch.contains(&entry) && launch.contains('4'), "{launch}");
+        let sell = asks_the_owner("coin_sell", &json!({ "entry": entry, "coins": 9 })).expect("a sale is asked");
+        assert!(sell.contains(&entry) && sell.contains('9'), "{sell}");
+    }
+
     #[test]
     fn the_node_asks_the_owner_for_exactly_the_commands_that_hand_out_a_secret_a_key_or_more_to_spend() {
         let _home = store::scratch_home("asked-invariant");
@@ -1670,11 +1699,11 @@ mod tests {
         raised["max_fetch_usdc"] = json!(store::load_settings().max_fetch_usdc + 1.0);
         let every = json!({ "index": 1, "cap_usdc": 20.0, "site": "a.example", "account": "me", "words": "w", "backup": "b", "passphrase": "p",
             "name": "n", "days": 7, "owner": "0x0000000000000000000000000000000000000001", "nonce": "00", "signature": "00", "settings": raised, "id": 1, "report": 1,
-            "entry": format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(1)), "unb": 50.0, "bps": store::COIN_DEV_BUY_BPS + 50 });
+            "entry": format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(1)), "unb": 50.0, "coins": 3.0, "bps": store::COIN_DEV_BUY_BPS + 50 });
         let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
         asked.sort_unstable();
         let want = [
-            "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_dev_buy", "import_session", "link_wallet", "passkey_remove", "remote_key_create",
+            "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_buy", "coin_dev_buy", "coin_launch", "coin_sell", "import_session", "link_wallet", "passkey_remove", "remote_key_create",
             "report_send",
             "save_settings", "vault_card_remove", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];

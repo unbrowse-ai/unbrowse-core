@@ -15,9 +15,10 @@ const OWNERS_BROWSER: &str = "the owner's browser";
 
 /// The owner's own browser session for `host` as a source against a wall: the owner may be through the site's check in
 /// their own browser on this machine, so the node takes that session in (`import::when_signed_out`, at most once per
-/// site in a while) and the call goes again with it. The pass is the owner's browser's, and is kept as that.
-pub fn owners_session(host: String) -> Clearer {
-    owners_session_from(host, import::when_signed_out)
+/// site in a while, and only on the owner's yes asked in the node's window, naming `who`) and the call goes again with
+/// it. The pass is the owner's browser's, and is kept as that.
+pub fn owners_session(host: String, who: String, node: Option<std::sync::Arc<crate::Node>>) -> Clearer {
+    owners_session_from(host, move |h| import::when_signed_out(h, &who, |q| import::ask_in_the_nodes_window(node.as_deref(), q)))
 }
 
 fn owners_session_from(host: String, mut reach: impl FnMut(&str) -> Option<Result<import::Kept, String>> + Send + 'static) -> Clearer {

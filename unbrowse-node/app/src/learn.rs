@@ -5986,7 +5986,9 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             page_detoured(&w.trace, url)
                 .or_else(|| walk_met_a_clearable_check(&w.trace, &site).then(|| "the site's check turned the page's own ask away".to_string()))
         });
-        if let Some(again) = crate::import::again_signed_in("learn", sent.as_deref(), &host, crate::import::when_signed_out, || walk_as(walks, url, id, who, eye)) {
+        // Only on the owner's yes, asked in the node's window and naming who the walk is for (`import::owner_lets`).
+        let take_in = |h: &str| crate::import::when_signed_out(h, who, |q| crate::import::ask_in_the_nodes_window(node, q));
+        if let Some(again) = crate::import::again_signed_in("learn", sent.as_deref(), &host, take_in, || walk_as(walks, url, id, who, eye)) {
             view = again?;
         }
     }

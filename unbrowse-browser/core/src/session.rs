@@ -485,10 +485,27 @@ mod tests {
         assert_eq!(
             seed_params(&[host, site], "https://bank.site.example/overview.htm"),
             serde_json::json!({ "cookies": [
-                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/overview.htm", "path": "/", "httpOnly": true },
-                { "name": "pref", "value": "b2", "domain": ".site.example", "path": "/app", "httpOnly": false },
+                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/overview.htm", "path": "/", "httpOnly": true, "secure": true },
+                { "name": "pref", "value": "b2", "domain": ".site.example", "path": "/app", "httpOnly": false, "secure": true },
             ] })
         );
+    }
+
+    /// Audit 1118 M9 (16 Nov H10): a cookie seeded for a walk of a secure page is set Secure, in the domain form as in
+    /// the host form, so it never goes over plain http and never stands in for a Secure cookie of the same name without
+    /// it. A walk of a plain http page seeds none Secure: the browser would refuse the cookie.
+    #[test]
+    fn a_seeded_cookie_is_secure_on_a_secure_page() {
+        let host = SeedCookie { name: "sid".into(), value: "a1".into(), domain: None, ..Default::default() };
+        let site = SeedCookie { name: "sid".into(), value: "a1".into(), domain: Some(".site.example".into()), ..Default::default() };
+        let seeded = seed_params(&[host.clone(), site.clone()], "https://www.site.example/");
+        for c in seeded["cookies"].as_array().unwrap() {
+            assert_eq!(c["secure"], true, "seeded without Secure for an https walk: {c}");
+        }
+        let plain = seed_params(&[host, site], "http://www.site.example/");
+        for c in plain["cookies"].as_array().unwrap() {
+            assert_ne!(c["secure"], true, "{c}");
+        }
     }
 
     /// Every refusal loses one thing it could be about: first the memory, then
@@ -1106,14 +1123,21 @@ impl SeedCookie {
 
 /// The cookies as `Network.setCookies` takes them, for a walk of `url`.
 pub fn seed_params(cookies: &[SeedCookie], url: &str) -> serde_json::Value {
+    let secure = url::Url::parse(url).is_ok_and(|u| u.scheme() == "https");
     let list: Vec<serde_json::Value> = cookies
         .iter()
         .map(|c| {
             let http_only = !c.shown_to_script();
-            match &c.domain {
+            let mut seeded = match &c.domain {
                 Some(domain) => serde_json::json!({ "name": c.name, "value": c.value, "domain": domain, "path": c.path(), "httpOnly": http_only }),
                 None => serde_json::json!({ "name": c.name, "value": c.value, "url": url, "path": c.path(), "httpOnly": http_only }),
+            };
+            // A walk of a secure page sends its cookies only over https, and never sets one without Secure in place of
+            // a Secure one of the same name (audit 1118 M9).
+            if secure {
+                seeded["secure"] = serde_json::json!(true);
             }
+            seeded
         })
         .collect();
     serde_json::json!({ "cookies": list })

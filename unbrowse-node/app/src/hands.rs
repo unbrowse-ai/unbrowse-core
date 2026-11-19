@@ -5,7 +5,8 @@
 //! owner gives the page back; the owner can also take a page over whenever they like.
 //!
 //! Only the owner's window drives it: these are `/owner/*` commands, behind the owner's token. Nothing the owner types
-//! is told to an agent or kept as typed. What they type into a password or one-time-code field leaves the walk record
+//! is told to an agent or kept as typed. What they type into a secret field (a password, a one-time code, a card's
+//! number, expiry or code: `is_secret_field`), and a card number they type anywhere, leaves the walk record
 //! (the browser names it, as it names a vault login) and is said as `[typed by the owner]` in anything the browser
 //! returns to an agent, and the page runs no agent script while it may still hold it. The learner's flow ends where
 //! the owner took the page and again where they gave it back, so a sign-in done by hand never becomes a route. The
@@ -502,7 +503,8 @@ static RUN: Mutex<Run> = Mutex::new(Run { site: String::new(), page: String::new
 /// The field the page's focus is in, as the owner's own line to it reads it.
 #[derive(Debug, PartialEq)]
 pub enum Field {
-    /// A password or one-time-code field, with what it holds.
+    /// A secret field ([`is_secret_field`]: a password, a one-time code, a card's number, expiry or security code),
+    /// with what it holds.
     Secret(String),
     /// A field that holds no secret: a search box, an email address.
     Plain,
@@ -512,7 +514,9 @@ pub enum Field {
     Unknown,
 }
 
-/// Reads where the focus is: through open shadow roots and same-site frames to the field itself.
+/// Reads where the focus is: through open shadow roots and same-site frames to the field itself, and what the field
+/// says of itself (its type, its autocomplete, its name, id, label and placeholder) with its value. It decides
+/// nothing: [`is_secret_field`] does, in the node, where a test reads it. A plain field's value is dropped there.
 const FOCUS_JS: &str = r#"(() => {
   const deep = (d) => { let e = d.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return e; };
   let e = deep(document);
@@ -520,26 +524,121 @@ const FOCUS_JS: &str = r#"(() => {
     while (e && /^(IFRAME|FRAME)$/.test(e.tagName)) { const d = e.contentDocument; if (!d) return { kind: "unknown" }; e = deep(d); }
   } catch (_) { return { kind: "unknown" }; }
   if (!e || !("value" in e)) return { kind: "none" };
-  const type = String(e.type || "").toLowerCase();
-  const ac = String((e.getAttribute && e.getAttribute("autocomplete")) || "").toLowerCase();
-  const secret = type === "password" || /(current|new)-password|one-time-code/.test(ac);
-  return secret ? { kind: "secret", value: String(e.value) } : { kind: "plain" };
+  const attr = (n) => String((e.getAttribute && e.getAttribute(n)) || "");
+  let labels = "";
+  try { labels = Array.from(e.labels || []).map((l) => l.textContent || "").join(" "); } catch (_) {}
+  let named = "";
+  try { named = attr("aria-labelledby").split(/\s+/).map((id) => { const l = id && document.getElementById(id); return (l && l.textContent) || ""; }).join(" "); } catch (_) {}
+  return {
+    kind: "field",
+    type: String(e.type || ""),
+    autocomplete: attr("autocomplete"),
+    words: [attr("name"), String(e.id || ""), attr("aria-label"), attr("placeholder"), attr("title"), attr("data-elements-stable-field-name"), labels, named].join(" "),
+    value: String(e.value),
+  };
 })()"#;
+
+/// The autocomplete tokens of a secret field (WHATWG autofill): a password, a one-time code, and a card's number,
+/// expiry (whole or in parts) and security code. A card's holder name and type are not secret.
+const SECRET_AUTOCOMPLETE: &[&str] = &["current-password", "new-password", "one-time-code", "cc-number", "cc-exp", "cc-exp-month", "cc-exp-year", "cc-csc"];
+
+/// What a card's number, expiry or security code field, or a password or PIN shown as text, calls itself in its name,
+/// id, label, title or placeholder, letters and digits only, run together: what a checkout that sets no autocomplete,
+/// or a sign-in whose "show password" made the field text, still says of the field.
+const CARD_WORDS: &[&str] = &[
+    "cardnumber", "cardnum", "cardno", "ccnumber", "ccnum", "numberoncard", "pan",
+    "cvc", "cvv", "cvn", "csc", "securitycode", "cardcode", "cardverification", "verificationcode",
+    "expiry", "expiration", "expdate", "expmonth", "expyear", "ccexp", "cardexp", "mmyy", "mmyyyy", "validthru", "validuntil",
+    "cvv2", "cvc2", "ccv", "cardcvv", "cardcvc", "securitynumber", "cardidentification", "cid",
+    "password", "passwd", "pwd", "passcode", "pin",
+];
+
+/// Word starts that say a card's expiry or code however the rest of the word runs (`Expires`, `cvvCode`, `cvcNumber`):
+/// a field's name or label word that begins with one ([`is_secret_field`]).
+const CARD_STEMS: &[&str] = &["expir", "cvv", "cvc", "csc", "ccv"];
+
+/// Whether a field is secret from what it says of itself: a password field, a field whose autocomplete names a
+/// secret ([`SECRET_AUTOCOMPLETE`]), or one whose name, id, label or placeholder says a card's number, expiry or code
+/// ([`CARD_WORDS`], read as whole words or run together). What the owner types into one leaves the walk record and is
+/// held and masked as a vault fill is (audit 1118 H6: only password and one-time-code fields were, so a card typed by
+/// hand came back as typed, and its page let scripts in).
+pub fn is_secret_field(kind: &str, autocomplete: &str, words: &str) -> bool {
+    if kind.eq_ignore_ascii_case("password") {
+        return true;
+    }
+    let ac = autocomplete.to_ascii_lowercase();
+    if ac.split_ascii_whitespace().any(|t| SECRET_AUTOCOMPLETE.contains(&t)) {
+        return true;
+    }
+    let lower = words.to_lowercase();
+    let tokens: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let joined: String = tokens.concat();
+    // A short word ("pan", "cvc", "csc") only as a word of its own; a longer one anywhere, run together or not.
+    CARD_WORDS.iter().any(|w| tokens.contains(w) || (w.len() > 3 && joined.contains(w)))
+        || tokens.contains(&"exp")
+        || tokens.iter().any(|t| CARD_STEMS.iter().any(|s| t.starts_with(s)))
+}
 
 fn field_of(v: &Value) -> Field {
     let r = v.pointer("/result/value").unwrap_or(&Value::Null);
+    let text = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or_default();
     match r.get("kind").and_then(|k| k.as_str()) {
-        Some("secret") => Field::Secret(r.get("value").and_then(|v| v.as_str()).unwrap_or_default().to_string()),
-        Some("plain") => Field::Plain,
+        Some("field") if is_secret_field(text("type"), text("autocomplete"), text("words")) => Field::Secret(text("value").to_string()),
+        Some("field") => Field::Plain,
         Some("none") => Field::None,
         _ => Field::Unknown,
     }
 }
 
+/// The card numbers in what the owner typed, as typed: each run of digits with at most one separator (a space, a
+/// dash, a dot or a slash) between two: the whole run when it is 12 to 19 digits that pass the Luhn check, and each
+/// of the first 13 to 19 digits of a longer run that pass it. Typing runs on until a click, Tab or Enter, so a page
+/// that moves the focus itself from the number to the expiry, the code and on to a name field leaves one run whose
+/// digits start with the number and go on with the rest.
+fn card_numbers_in(typed: &str) -> Vec<String> {
+    let b = typed.as_bytes();
+    let separator = |c: u8| matches!(c, b' ' | b'-' | b'.' | b'/');
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        // Each digit of the run, with the byte just past it.
+        let (mut digits, mut ends) = (Vec::new(), Vec::new());
+        while i < b.len() {
+            if b[i].is_ascii_digit() {
+                digits.push(b[i]);
+                i += 1;
+                ends.push(i);
+            } else if separator(b[i]) && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let n = digits.len();
+        // A run that is a number's length is one whole or not at all; a longer one (17 digits or more: a number and
+        // what followed it) holds one in any of its first 13 to 19 digits, each kept, since which is the number
+        // can't be told.
+        let lengths: Vec<usize> = if n >= 17 { (13..=19.min(n)).collect() } else if n >= 12 { vec![n] } else { vec![] };
+        for k in lengths {
+            if unbrowse_detector::card::luhn(&digits[..k]) {
+                out.push(typed[start..ends[k - 1]].to_string());
+            }
+        }
+    }
+    out
+}
+
 /// What leaves the walk record when typing into `field` ends: a secret field's whole value (what the owner typed,
-/// pasted or picked from autofill), or what was typed into a field nobody can read.
+/// pasted or picked from autofill), what was typed into a field nobody can read, and a card number typed anywhere,
+/// whatever the field the focus ended in says of itself (a page that moves the focus from the card's fields to a
+/// plain one, or a card field named in words no list holds, would let the number through as plain text).
 pub fn secrets_of(field: &Field, typed: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let cards = card_numbers_in(typed);
     match field {
         Field::Secret(v) => {
             out.push(v.clone());
@@ -548,10 +647,14 @@ pub fn secrets_of(field: &Field, typed: &str) -> Vec<String> {
             }
         }
         Field::Unknown => out.push(typed.to_string()),
+        Field::Plain | Field::None if !cards.is_empty() => out.push(typed.to_string()),
         Field::Plain | Field::None => {}
     }
+    // The number on its own too: the record keeps it as its own field's value, apart from what came after it.
+    out.extend(cards);
     out.retain(|s| !s.trim().is_empty());
-    out.dedup();
+    let mut seen = Vec::new();
+    out.retain(|s| if seen.contains(s) { false } else { seen.push(s.clone()); true });
     out
 }
 
@@ -897,16 +1000,27 @@ async fn read_what_was_typed(w: &Watch) {
         return;
     }
     let page = w.url.locked().clone();
-    put_away(&w.site, secrets_of(&field, &typed), &page).await;
+    let secrets = secrets_of(&field, &typed);
+    // The document is held with its address: a page can change its address without loading another (`pushState`).
+    let document = if secrets.is_empty() { None } else { document_of(w).await };
+    put_away(&w.site, secrets, &page, document.as_deref()).await;
+}
+
+/// The document the watched page shows, as the browse side names it (`document:<loader id>`, the main frame's loader
+/// id, which only a new load changes). `None` when the page doesn't say within 2 s.
+async fn document_of(w: &Watch) -> Option<String> {
+    let asked = w.client.send_command("Page.getFrameTree", None, Some(&w.session));
+    let tree = tokio::time::timeout(Duration::from_secs(2), asked).await.ok()?.ok()?;
+    tree.pointer("/frameTree/frame/loaderId").and_then(|d| d.as_str()).filter(|d| !d.is_empty()).map(|d| format!("document:{d}"))
 }
 
 /// `secrets` leave the walk record of `site`, and every reply says them as the owner's.
-async fn put_away(site: &str, secrets: Vec<String>, page: &str) {
+async fn put_away(site: &str, secrets: Vec<String>, page: &str, document: Option<&str>) {
     for secret in secrets {
-        let (s, page) = (site.to_string(), page.to_string());
+        let (s, page, document) = (site.to_string(), page.to_string(), document.map(str::to_string));
         let forgot = tokio::task::spawn_blocking(move || {
             // Said as the owner's in every reply whether or not the record could be rewritten.
-            crate::browse::owner_typed(&s, &secret, &page);
+            crate::browse::owner_typed_in(&s, &secret, &page, document.as_deref());
             crate::browse::forget(&s, &secret)
         })
         .await
@@ -927,7 +1041,7 @@ async fn put_away_unread(site: &str) {
         }
         std::mem::take(&mut *run)
     };
-    put_away(site, secrets_of(&Field::Unknown, &run.text), &run.page).await;
+    put_away(site, secrets_of(&Field::Unknown, &run.text), &run.page, None).await;
     crate::browse::owner_done_typing(site);
 }
 
@@ -1115,7 +1229,8 @@ pub async fn answer_code(site: &str, id: &str, code: &str, submit: bool, via: &s
     // A code field the page doesn't mark as one (no one-time-code) reads as plain to the window's own check: the code
     // leaves the walk record here, before Enter can send it.
     let page = w.url.locked().clone();
-    put_away(site, vec![code.to_string()], &page).await;
+    let document = document_of(&w).await;
+    put_away(site, vec![code.to_string()], &page, document.as_deref()).await;
     if submit {
         input(site, &json!({ "kind": "key", "key": "Enter" }), events).await?;
     }
@@ -1169,6 +1284,69 @@ pub async fn list() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit 1118 H6 (16 Nov H12). A card's number, expiry and security code fields are secret fields, as a password is:
+    /// what the owner types there is held and masked. Runs the shipped `FOCUS_JS` in node against a stub focus, then
+    /// reads the answer as the hands do. Ported in spirit from c7b1a22b.
+    #[test]
+    fn a_card_field_the_owner_types_into_is_secret_whatever_the_page_calls_it() {
+        let focus = |kind: &str, ac: &str, name: &str, value: &str| -> Field {
+            let stub = format!(
+                "const el = {{ value: {value:?}, type: {kind:?}, name: {name:?}, id: {name:?}, placeholder: '', tagName: 'INPUT', \
+                 getAttribute: (a) => ({{ autocomplete: {ac:?}, name: {name:?}, id: {name:?} }})[a] || null }}; \
+                 const document = {{ activeElement: el }}; \
+                 console.log(JSON.stringify({{ result: {{ value: {FOCUS_JS} }} }}));"
+            );
+            let out = std::process::Command::new("node").arg("-e").arg(&stub).output().expect("this test runs FOCUS_JS in node");
+            assert!(out.status.success(), "node: {}", String::from_utf8_lossy(&out.stderr));
+            field_of(&serde_json::from_slice(&out.stdout).expect("FOCUS_JS answers JSON"))
+        };
+        assert_eq!(focus("password", "", "pw", "hunter2"), Field::Secret("hunter2".into()), "the control: a password is secret");
+        for (kind, ac, name, value) in [
+            ("text", "cc-number", "", "4111 1111 1111 1111"),
+            ("tel", "cc-number", "cardnumber", "4111111111111111"),
+            ("text", "cc-exp", "", "12 / 29"),
+            ("text", "cc-exp-month", "", "12"),
+            ("text", "cc-exp-year", "", "2029"),
+            ("text", "cc-csc", "", "123"),
+            ("text", "", "cvc", "123"),
+        ] {
+            assert_eq!(focus(kind, ac, name, value), Field::Secret(value.into()), "a {ac} {name} field the owner types is a secret");
+        }
+        assert_eq!(focus("text", "cc-name", "", "A Person"), Field::Plain, "a card's holder name stays plain");
+        assert_eq!(focus("email", "email", "email", "me@example.com"), Field::Plain);
+    }
+
+    /// Audit 1118 H6. What a card field calls itself when it sets no autocomplete is read too, and a card's holder
+    /// name, an email or a search box stays plain.
+    #[test]
+    fn a_card_field_named_only_in_words_is_a_secret_field() {
+        for words in ["cardnumber", "card-number Card number", "ccnum", "cvc", "CVV", "Security code", "exp-date", "Expiration date", "MM / YY", "exp", "cvv2", "cc_cvv2", "CVC2", "ccv", "card-cvv"] {
+            assert!(is_secret_field("text", "", words), "{words}");
+        }
+        for (kind, ac, words) in [("email", "email", "Email"), ("text", "cc-name", "Name on card"), ("search", "", "q Search"), ("text", "", "experience"), ("text", "organization", "company")] {
+            assert!(!is_secret_field(kind, ac, words), "{kind} {ac} {words}");
+        }
+    }
+
+    /// Audit 1118 H6. A card number the owner types leaves the walk record whatever the field the focus ended in: a
+    /// checkout that moves the focus itself from the number to the expiry, the code and a name field ends the typing
+    /// on a plain field. A number that fails the Luhn check, an email or a phone number typed into a plain field
+    /// stays plain.
+    #[test]
+    fn a_card_number_typed_before_a_plain_field_is_still_the_owners_secret() {
+        let run = "4242 4242 4242 42421226123Ada Lovelace";
+        let out = secrets_of(&Field::Plain, run);
+        assert!(out.contains(&run.to_string()), "{out:?}");
+        assert!(out.contains(&"4242 4242 4242 4242".to_string()), "the number on its own: {out:?}");
+        assert_eq!(secrets_of(&Field::None, "4111-1111-1111-1111"), vec!["4111-1111-1111-1111".to_string()]);
+        assert_eq!(secrets_of(&Field::Plain, "378282246310005"), vec!["378282246310005".to_string()], "a 15-digit Amex");
+        let typed = secrets_of(&Field::Secret("123".into()), "42424242424242421226123");
+        assert!(typed.contains(&"4242424242424242".to_string()), "{typed:?}");
+        for plain in ["me@example.com", "4242 4242 4242 4241", "+65 6123 4567", "order 12345678"] {
+            assert!(secrets_of(&Field::Plain, plain).is_empty(), "{plain}");
+        }
+    }
 
     /// UNB-147: a device away from the machine counts as there for 30 s after it last said so, and a code it sends is
     /// one printable line of up to 64 characters.
@@ -1483,8 +1661,8 @@ mod tests {
     #[test]
     fn the_focus_is_read_as_the_field_it_is() {
         let v = |r: Value| json!({ "result": { "type": "object", "value": r } });
-        assert_eq!(field_of(&v(json!({ "kind": "secret", "value": "pw" }))), Field::Secret("pw".into()));
-        assert_eq!(field_of(&v(json!({ "kind": "plain" }))), Field::Plain);
+        assert_eq!(field_of(&v(json!({ "kind": "field", "type": "password", "autocomplete": "", "words": "", "value": "pw" }))), Field::Secret("pw".into()));
+        assert_eq!(field_of(&v(json!({ "kind": "field", "type": "email", "autocomplete": "email", "words": "email", "value": "me@example.com" }))), Field::Plain);
         assert_eq!(field_of(&v(json!({ "kind": "none" }))), Field::None);
         assert_eq!(field_of(&json!({ "exceptionDetails": {} })), Field::Unknown, "a page that won't say is taken as holding a secret");
     }
@@ -1669,6 +1847,7 @@ mod tests {
                         json!({ "result": { "type": "object", "value": { "found": found, "field": "otp", "boxes": 0 } } })
                     }
                     "Runtime.evaluate" => json!({ "result": { "type": "object", "value": focus.clone() } }),
+                    "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "F1", "loaderId": "LOADER1" } } }),
                     _ => json!({}),
                 };
                 let _ = tx.send(json!({ "id": cmd["id"], "result": result }).to_string());
@@ -1704,7 +1883,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
         let site = "fakecdp.example";
         rt.block_on(async {
-            let browser = fake_browser(json!({ "kind": "secret", "value": "hunter2" })).await;
+            let browser = fake_browser(json!({ "kind": "field", "type": "password", "autocomplete": "current-password", "words": "password", "value": "hunter2" })).await;
             let events = Events::default();
             let mut heard = events.subscribe_for_test();
             let shown = watch_on(site, &browser.ws, None, &events).await.unwrap();
@@ -1813,5 +1992,17 @@ mod tests {
         });
         drop(rt);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // ---- audit 1118 review (R7): words the first list missed ----
+    /// Audit 1118 H6 (adversarial). Words a card's expiry, code or a visible password field go by that the first list missed.
+    #[test]
+    fn more_names_a_card_expiry_code_or_password_goes_by() {
+        for words in ["Expires", "Expire date", "cvvCode", "cvcCode", "cvvNumber", "securityNumber", "CID", "Card Identification Number", "password", "pwd", "PIN"] {
+            assert!(is_secret_field("text", "", words), "{words}");
+        }
+        for words in ["Email", "Search", "Company", "experience", "Phone"] {
+            assert!(!is_secret_field("text", "", words), "{words}");
+        }
     }
 }
