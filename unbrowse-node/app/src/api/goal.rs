@@ -158,7 +158,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                             .flatten()
                             .unwrap_or_else(|| route.clone());
                             eprintln!("   [confirm] {}: agreed by its own call for the value, {} ms", route.id, began.elapsed().as_millis());
-                            let reply = crate::run::as_a_reply(&standing, &inputs, &body.fields, whole);
+                            // The reply already made of the whole answer is this one: what the route is said to be
+                            // now (confirmed, its records' place) is nothing a reply is shaped by.
                             let mut out = json!({ "how": "called", "route": route_json(&standing), "result": own_records(reply, &subject, &body.fields) });
                             out["result"]["answered_by"] = json!("the route's call");
                             out["route"]["verdict"] = json!("agreed");
