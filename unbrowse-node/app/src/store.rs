@@ -981,18 +981,29 @@ fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
 
 /// The route in the file at `path`, read once for each time the file is written.
 fn read_route(path: &Path) -> Option<Route> {
+    read_route_shared(path).map(|r| (*r).clone())
+}
+
+/// Set when a route was read from its file rather than the cache: reading one whole takes its page's code into memory
+/// for a moment, and `load_routes_shared` gives that back to the system after.
+static READ_FROM_FILES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The route in the file at `path`, as kept in the cache: shared, not copied.
+fn read_route_shared(path: &Path) -> Option<std::sync::Arc<Route>> {
     rejoin_from_files();
     let (at, len) = stamp(path)?;
     if let Some(r) = READ_ROUTES.locked().as_ref().and_then(|m| m.get(path)).filter(|(t, l, _)| *t == at && *l == len).map(|(_, _, r)| r.clone()) {
-        return Some((*r).clone());
+        return Some(r);
     }
+    READ_FROM_FILES.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut route: Route = read_json_opt(path, &unbrowse_files::ROUTE)?;
     // The page's code a route carries for its signing bridge is most of its bytes, and only running the route reads
     // it: it stays in the file (`Graph::set_apart`), and the graph takes it back when it runs or is written.
     route.graph.set_apart(path);
+    let route = std::sync::Arc::new(route);
     // Kept as read only if the file wasn't written while it was being read.
     if stamp(path) == Some((at, len)) {
-        READ_ROUTES.locked().get_or_insert_with(std::collections::HashMap::new).insert(path.to_path_buf(), (at, len, std::sync::Arc::new(route.clone())));
+        READ_ROUTES.locked().get_or_insert_with(std::collections::HashMap::new).insert(path.to_path_buf(), (at, len, route.clone()));
     }
     Some(route)
 }
@@ -1007,15 +1018,34 @@ fn rejoin_from_files() {
 }
 
 pub fn load_routes() -> Vec<Route> {
+    load_routes_shared().iter().map(|r| relabeled(r)).collect()
+}
+
+/// Every route, newest first, as the cache holds them: shared, not copied, and not yet `relabeled`. For a pass that
+/// reads them all and keeps few (a search ranks every route and answers with the ones that match).
+pub fn load_routes_shared() -> Vec<std::sync::Arc<Route>> {
     let Ok(dir) = fs::read_dir(routes_dir()) else { return Vec::new() };
-    let mut out: Vec<Route> = dir
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| read_route(&e.path()))
-        .map(relabel)
-        .collect();
-    out.sort_by_key(|r: &Route| std::cmp::Reverse(r.learned_at));
+    let mut out: Vec<std::sync::Arc<Route>> = dir.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).filter_map(|e| read_route_shared(&e.path())).collect();
+    out.sort_by_key(|r| std::cmp::Reverse(r.learned_at));
+    if READ_FROM_FILES.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        give_back_memory();
+    }
     out
+}
+
+/// A route as the cache holds it, as callers are given it (`relabel`).
+pub fn relabeled(r: &Route) -> Route {
+    relabel(r.clone())
+}
+
+/// Gives the system back what the allocator holds free: reading routes whole from their files (at start, or after
+/// many were written) takes their page's code in for a moment, and the allocator otherwise keeps that peak.
+fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only returns free memory at the top of the allocator's heaps to the system.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 pub fn load_route(id: &str) -> Option<Route> {
