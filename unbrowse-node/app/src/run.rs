@@ -1595,8 +1595,14 @@ const SHORT_TEXT: usize = 1000;
 /// Each list or text cut is noted in `cuts` at its JSON pointer. A member at or above a field the caller `named`
 /// (`path`, as fields name it) is given what it needs before the rest share what is left.
 fn fit(v: serde_json::Value, budget: usize, at: &str, path: &str, named: &[&str], cuts: &mut Vec<Cut>) -> serde_json::Value {
-    use serde_json::Value;
     let whole = size(&v);
+    fit_sized(v, whole, budget, at, path, named, cuts)
+}
+
+/// [`fit`], with `v`'s size already measured (`whole`): a part's size is measured by its parent to share out the room,
+/// and measuring it again on the way in walked every part of a big answer twice at every level.
+fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: &str, named: &[&str], cuts: &mut Vec<Cut>) -> serde_json::Value {
+    use serde_json::Value;
     if whole <= budget {
         return v;
     }
@@ -1617,7 +1623,7 @@ fn fit(v: serde_json::Value, budget: usize, at: &str, path: &str, named: &[&str]
                 // bulk (a key, then the data filed under it), and ending the list there would hand back the key and
                 // none of the answer. A list of like records has spent its share by the time one does not fit.
                 if out.is_empty() || budget.saturating_sub(used) * 2 >= budget {
-                    out.push(fit(item, budget.saturating_sub(used), &format!("{at}/{i}"), &format!("{path}[]"), named, cuts));
+                    out.push(fit_sized(item, s - 1, budget.saturating_sub(used), &format!("{at}/{i}"), &format!("{path}[]"), named, cuts));
                 }
                 break;
             }
@@ -1646,9 +1652,9 @@ fn fit(v: serde_json::Value, budget: usize, at: &str, path: &str, named: &[&str]
                 }
             }
             let mut out = serde_json::Map::new();
-            for (i, (k, v, _)) in members.into_iter().enumerate() {
+            for (i, (k, v, sized)) in members.into_iter().enumerate() {
                 let pointer = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
-                out.insert(k, fit(v, share[i], &pointer, &paths[i], named, cuts));
+                out.insert(k, fit_sized(v, sized, share[i], &pointer, &paths[i], named, cuts));
             }
             Value::Object(out)
         }
