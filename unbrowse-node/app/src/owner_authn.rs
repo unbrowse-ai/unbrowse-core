@@ -104,14 +104,14 @@ pub struct Ask {
 /// (a domain no one registers, which every site under it would share).
 fn rp_fits(host: &str, rp_id: &str) -> bool {
     let (host, rp) = (host.to_ascii_lowercase(), rp_id.to_ascii_lowercase());
-    if rp.is_empty() || !(host == rp || host.ends_with(&format!(".{rp}"))) {
+    if rp.is_empty() || !unbrowse_learn::identity::at_or_under(&host, &rp) {
         return false;
     }
     if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
     let site = site_of(&host);
-    !site.is_empty() && (rp == site || rp.ends_with(&format!(".{site}")))
+    !site.is_empty() && unbrowse_learn::identity::at_or_under(&rp, &site)
 }
 
 /// Whether a page at `origin` is one a passkey may be used from: https, or http on this machine.
@@ -644,5 +644,22 @@ pub(crate) mod tests {
         let ask = Ask::from_page("https://www.npmjs.com/login", &payload("get", "https://www.npmjs.com", json!({ "challenge": "AAEC", "rpId": "npmjs.com" }))).unwrap();
         let cd: Value = serde_json::from_slice(&ask.client_data()).unwrap();
         assert_eq!(cd, json!({ "type": "webauthn.get", "challenge": "AAEC", "origin": "https://www.npmjs.com", "crossOrigin": false }));
+    }
+
+    /// A page may name as its passkey's relying party its own host or a name it sits under, by whole labels and within
+    /// its own site: a name that only ends in the host's text, another site, or a public suffix is not one.
+    #[test]
+    fn a_relying_party_is_the_pages_host_or_a_name_it_sits_under_on_its_own_site() {
+        assert!(rp_fits("www.shop.example.com", "www.shop.example.com"));
+        assert!(rp_fits("www.shop.example.com", "shop.example.com"));
+        assert!(rp_fits("www.shop.example.com", "example.com"));
+        assert!(rp_fits("WWW.Example.com", "example.COM"));
+        assert!(!rp_fits("www.example.com", "com"), "a public suffix is no site");
+        assert!(!rp_fits("a.github.io", "github.io"), "a private suffix is no site either");
+        assert!(!rp_fits("notexample.com", "example.com"), "a tail of the text is another site");
+        assert!(!rp_fits("example.com", "www.example.com"), "a name below the page is not the page's");
+        assert!(!rp_fits("www.example.com", "other.com"));
+        assert!(!rp_fits("www.example.com", ""));
+        assert!(rp_fits("app.localhost", "localhost"));
     }
 }
