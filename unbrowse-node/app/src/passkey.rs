@@ -1031,7 +1031,7 @@ OWNER_JS
 const told=(pk,p)=>{if(pk)p.then(()=>say(Object.assign({op:'get',answer:'ok'},brief(pk))),e=>say(Object.assign({op:'get',answer:e.name+': '+e.message},brief(pk))));return p};
 c.get=function(o){const pk=o&&o.publicKey,w=ways();if(pk&&o.mediation!=='conditional'){
 if(!(window.__unbrowseHeld>0)){if(w.get)return ask('get',pk,o.signal);
-say(Object.assign({op:'get',answer:'refused at once: the node holds no passkey here'},brief(pk)));
+say(Object.assign({op:'get',answer:'refused at once: the node holds no passkey here; ask_owner has the owner answer it themselves'},brief(pk)));
 return Promise.reject(new DOMException('The operation either timed out or was not allowed.','NotAllowedError'))}
 const kept=()=>{const p=told(pk,g(o));return w.get?p.catch(e=>e&&e.name==='NotAllowedError'&&!(o.signal&&o.signal.aborted)?ask('get',pk,o.signal):Promise.reject(e)):p};
 return w.approve?approval(pk,o.signal).then(kept):kept()}
@@ -2118,12 +2118,15 @@ const signin = (n = 5) => tries(n, async (signal) => {
             let turn = CHROME_TURN.locked();
             let path = agent_browser_core::cdp::chrome::find_chrome().expect("the passkey test drives Chrome: install it, or Chrome for Testing with `agent-browser install`");
             let profile = temp(name);
+            // A container without user namespaces can't run Chrome's sandbox; the launcher drops it on the same variable.
+            let no_sandbox: &[&str] = if std::env::var_os("AGENT_BROWSER_NO_SANDBOX").is_some() { &["--no-sandbox"] } else { &[] };
             let child = std::process::Command::new(path)
+                .args(no_sandbox)
                 .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-gpu"])
                 .arg(format!("--user-data-dir={}", profile.display()))
                 .arg("about:blank")
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stderr(std::fs::File::create(profile.with_extension("err")).map(std::process::Stdio::from).unwrap_or_else(|_| std::process::Stdio::null()))
                 .spawn()
                 .unwrap();
             for _ in 0..150 {
@@ -2136,7 +2139,8 @@ const signin = (n = 5) => tries(n, async (signal) => {
             let mut child = child;
             let _ = child.kill();
             let _ = child.wait();
-            panic!("Chrome didn't open its DevTools");
+            let said = std::fs::read_to_string(profile.with_extension("err")).unwrap_or_default();
+            panic!("Chrome didn't open its DevTools: {}", said.chars().take(1500).collect::<String>());
         }
     }
 
@@ -2145,6 +2149,7 @@ const signin = (n = 5) => tries(n, async (signal) => {
             let _ = self.child.kill();
             let _ = self.child.wait();
             let _ = std::fs::remove_dir_all(&self.profile);
+            let _ = std::fs::remove_file(self.profile.with_extension("err"));
         }
     }
 
@@ -2796,6 +2801,147 @@ const signin = (n = 5) => tries(n, async (signal) => {
         assert!(run_on_page(&rt, &chrome.ws, &page, "login(1)").is_err());
         assert!(list_in(&dir).is_empty());
         drop(chrome);
+    }
+
+    /// A sign-in with a kept passkey writes the browser's new signature counter back into the vault, sealed, with when
+    /// it was used; a counter that isn't higher (a replayed or stale report) leaves the saved one as it was.
+    #[test]
+    fn a_sign_in_saves_the_new_sign_count_and_never_lowers_it() {
+        let (dir, keys) = (temp("sign-count"), root());
+        let sealer = sealer(&keys).unwrap();
+        let kept = keep(&dir, &sealer, &Secret::from_cdp(&credential()).unwrap(), How::Manual).unwrap();
+        let held = || {
+            let (p, s) = secrets_for(&dir, &sealer, "example.com").remove(0);
+            (s.sign_count, p.used)
+        };
+        assert_eq!(held(), (3, None), "kept at the counter the site gave it, never used");
+        set_count(&dir, &sealer, &kept.id, 7, Some(1_700_000_000)).unwrap();
+        assert_eq!(held(), (7, Some(1_700_000_000)), "the new counter and when it was used");
+        set_count(&dir, &sealer, &kept.id, 5, Some(1_700_000_500)).unwrap();
+        assert_eq!(held(), (7, Some(1_700_000_500)), "a lower counter is not saved; the use still is");
+        set_count(&dir, &sealer, &kept.id, 9, None).unwrap();
+        assert_eq!(held(), (9, Some(1_700_000_500)), "no new time leaves the last one");
+        assert_eq!(set_count(&dir, &sealer, "000000000000", 12, None).unwrap_err(), "no such passkey");
+        let disk = std::fs::read_to_string(file(&dir)).unwrap();
+        assert!(!disk.contains("signCount") && !disk.contains("sign_count"), "the counter is sealed with the rest");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The owner's deny list (`passkey never <site>`) and the off switch are checked before any browser is touched: no
+    /// way of starting a watch, by hand or after a sign-in, gets as far as the browser, and nothing is left running.
+    #[test]
+    fn a_site_on_the_deny_list_is_refused_before_any_browser_is_reached() {
+        let (dir, keys) = (temp("deny"), root());
+        let sealer = sealer(&keys).unwrap();
+        keep(&dir, &sealer, &Secret::from_cdp(&credential()).unwrap(), How::Manual).unwrap();
+        // A browser nothing listens at: reaching it would say so, not that the owner said never.
+        let nowhere = Browser::At("ws://127.0.0.1:9/devtools/browser/none".into());
+        set_never_in(&dir, "example.com", true).unwrap();
+        for site in ["example.com", "https://login.example.com/signin"] {
+            assert!(hold(site, &nowhere, &keys, dir.clone()).unwrap_err().contains("the owner said never"), "{site}: use");
+            assert!(enrol_in(site, &nowhere, 5, &keys, dir.clone()).unwrap_err().contains("the owner said never"), "{site}: enrol");
+            assert!(after_sign_in(site, &nowhere, &keys, dir.clone()).unwrap_err().contains("the owner said never"), "{site}: after a sign-in");
+        }
+        assert!(guard_of("example.com", &nowhere.name()).is_none(), "no watch was started");
+        let off = store::Settings { passkeys: false, ..Default::default() };
+        store::write_json(&dir.join("settings.json"), &unbrowse_files::SETTINGS, &off).unwrap();
+        assert_eq!(hold("example.com", &nowhere, &keys, dir.clone()).unwrap_err(), OFF);
+        assert_eq!(enrol_in("other.example", &nowhere, 5, &keys, dir.clone()).unwrap_err(), OFF);
+        assert!(guard_of("other.example", &nowhere.name()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A browser the owner names with `--cdp` is given a passkey only when it runs on this machine: one on another
+    /// address is refused, with no watch left behind and the vault as it was.
+    #[test]
+    fn a_cdp_browser_on_another_machine_is_given_no_passkey() {
+        let (dir, keys) = (temp("far-cdp"), root());
+        let sealer = sealer(&keys).unwrap();
+        keep(&dir, &sealer, &Secret::from_cdp(&credential()).unwrap(), How::Manual).unwrap();
+        for far in ["ws://10.0.0.5:9222/devtools/browser/x", "http://browser.example:9222"] {
+            let browser = Browser::At(far.into());
+            assert!(hold("example.com", &browser, &keys, dir.clone()).unwrap_err().contains("another machine"), "{far}: use");
+            assert!(enrol_in("example.com", &browser, 5, &keys, dir.clone()).unwrap_err().contains("another machine"), "{far}: enrol");
+            assert!(guard_of("example.com", far).is_none(), "{far}: no watch left");
+        }
+        assert_eq!(list_in(&dir).len(), 1, "the vault is as it was");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A passkey sign-in on a page where the node holds no passkey is refused at once, and what is said plainly names
+    /// ask_owner, the way to have the owner sign in themselves.
+    #[test]
+    fn a_passkey_challenge_with_no_passkey_held_says_so_and_points_to_ask_owner() {
+        let (dir, keys) = (temp("no-passkey-said"), root());
+        let page = format!("http://localhost:{}/", serve_demo());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let chrome = Chrome::launch("no-passkey-said");
+        enrol_in("localhost", &Browser::At(chrome.ws.clone()), 5, &keys, dir.clone()).unwrap();
+        let probe = "(async () => { for (let i = 0; i < 150 && !navigator.credentials.__unbrowse; i++) await new Promise(r => setTimeout(r, 100)); \
+            try { await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), rpId: 'localhost', userVerification: 'required' } }); return 'answered'; } \
+            catch (e) { return e.name; } })()";
+        assert_eq!(run_on_page(&rt, &chrome.ws, &page, probe).expect("the page runs"), "NotAllowedError");
+        wait_for("the refusal said", || std::fs::read_to_string(dir.join("activity.jsonl")).unwrap_or_default().contains("Passkey get request"));
+        let log = std::fs::read_to_string(dir.join("activity.jsonl")).unwrap();
+        assert!(log.contains("the node holds no passkey here"), "{log}");
+        assert!(log.contains("ask_owner"), "it points to ask_owner: {log}");
+        drop(chrome);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Arming an enrolment says what the owner does next, for as long as the site stays armed (never past the most),
+    /// and a longer wait already armed, or one the owner asked for by hand, is not cut short or taken over by a later
+    /// sign-in's shorter automatic one.
+    #[test]
+    fn an_enrolment_armed_again_keeps_the_longer_wait_and_the_owners_own() {
+        let guard = || Guard { site: "shop.example".into(), at: "node".into(), armed: Mutex::new(None), alive: AtomicBool::new(true), up: AtomicBool::new(true), bare: false };
+        let g = guard();
+        let manual = arm(&g, "shop.example", 20, How::Manual);
+        assert!(manual.how.contains("add a passkey") && manual.site == "shop.example");
+        let soon = arm(&g, "shop.example", 10, How::Auto);
+        assert!(soon.until >= manual.until, "the shorter automatic wait leaves the longer one");
+        assert!(soon.how.contains("add a passkey"), "and the enrolment stays the owner's own: {}", soon.how);
+        assert_eq!(g.armed.locked().map(|(_, how)| how), Some(How::Manual));
+
+        let g = guard();
+        let auto = arm(&g, "shop.example", 10, How::Auto);
+        assert!(auto.how.contains("in the next 10 minutes is kept") && !auto.how.contains("waits on your yes"));
+        let phone = arm(&g, "shop.example", 99, How::Phone);
+        assert!(phone.how.contains("waits on your yes"), "{}", phone.how);
+        assert!(phone.until >= now_ms() + (MOST_ARMED_MINUTES - 1) * 60_000 && phone.until <= now_ms() + MOST_ARMED_MINUTES * 60_000, "cut to the most a site stays armed");
+        assert_eq!(enrol_wait_secs(99_999), MOST_ARMED_MINUTES * 60);
+        assert_eq!(enrol_wait_secs(90), 90);
+    }
+
+    /// Removing a passkey tells the owner the site still lists it, names it in the activity log without the credential,
+    /// and says plainly when no passkey has that id.
+    #[test]
+    fn a_removed_passkey_is_said_to_still_be_listed_on_its_site() {
+        let home = store::scratch_home("passkey-remove");
+        let keys = root();
+        let sealer = sealer(&keys).unwrap();
+        let kept = keep(&home, &sealer, &Secret::from_cdp(&credential()).unwrap(), How::Manual).unwrap();
+        assert!(remove(" 000000000000", "You").unwrap_err().contains("no such passkey"));
+        let said = remove(&format!(" {} ", kept.id), "You").unwrap();
+        assert!(said.contains("The site still lists it") && said.contains("example.com") && said.contains("me@example.com"), "{said}");
+        assert!(list_in(&home).is_empty());
+        let log = std::fs::read_to_string(home.join("activity.jsonl")).unwrap();
+        assert!(log.contains("Removed a stored passkey") && !log.contains("credential-id"), "{log}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The first start with passkeys on leaves a mark that the owner was told, and a start after that leaves it be.
+    #[test]
+    fn the_notice_that_passkeys_are_on_is_marked_once() {
+        let home = store::scratch_home("passkey-notice");
+        let mark = home.join("passkeys.notice");
+        announce();
+        let first = std::fs::read_to_string(&mark).expect("the first start marks the notice");
+        assert!(first.trim().parse::<u64>().is_ok(), "{first}");
+        std::fs::write(&mark, "told\n").unwrap();
+        announce();
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "told\n", "already told: left as it was");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// The credential crosses DevTools in the clear, so only a browser on this machine is ever given one.
