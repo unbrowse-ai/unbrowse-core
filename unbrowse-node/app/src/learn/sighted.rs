@@ -471,5 +471,48 @@ mod tests {
         assert_eq!((kept[0].at_ms, kept[KEPT - 1].at_ms), (5, KEPT as u64 + 4));
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
 
+    /// A confirming browse keeps what it saw: the browser's walk's request by its parts (never their values), whether
+    /// the route's call answered, and how each answer held its records; a call that failed is kept as failed.
+    #[test]
+    fn a_confirming_browse_is_kept_with_the_walks_request_and_the_verdict() {
+        crate::store::scratch_home("sighted-confirmed");
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/search?q={q}", "needs_browser": false,
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamp", "optional": false }] }]
+        }))
+        .unwrap();
+        let route = crate::store::Route::from_graph("sighted-confirmed-route".into(), "search".into(), "https://shop.example/".into(), graph).unwrap();
+        let walk = Trace {
+            exchanges: vec![Exchange {
+                method: "GET".into(),
+                url: url::Url::parse("https://shop.example/api/search?q=kettle").unwrap(),
+                request_headers: vec![("x-app".into(), "web".into())],
+                request_body: None,
+                status: 200,
+                response_headers: Vec::new(),
+                response_body: Some("{}".into()),
+                response_mime: "application/json".into(),
+                resource_type: Some("XHR".into()),
+                main_frame: Some(true),
+            }],
+            inputs: Vec::new(),
+        };
+        let given = HashMap::from([("q".to_string(), "kettle".to_string())]);
+        let compared = Compared { call: Some(0), calls: 1, left_out: 0, ours: 3, theirs: 3, shared: 3, verdict: "agreed".into() };
+        let answer = serde_json::json!({ "results": [{ "title": "Brass kettle one" }, { "title": "Glass kettle two" }] });
+        confirmed(&route, &given, &walk, Some(0), Some(&answer), Some(&answer), compared.clone());
+        confirmed(&route, &given, &walk, None, None, None, Compared { call: None, verdict: "failed: 403".into(), ..compared.clone() });
+        let kept = of_route_in(&folder(), &route.id);
+        assert_eq!(kept.len(), 2);
+        let (agreed, failed) = (&kept[0], &kept[1]);
+        assert_eq!(agreed.how, How::Confirm);
+        assert!(agreed.ok && agreed.answer.is_some() && agreed.walked.is_some());
+        assert_eq!(agreed.sent.iter().map(|s| s.at.as_str()).collect::<Vec<_>>(), ["query:q", "header:x-app"], "the walk's request, by its parts");
+        assert_eq!(agreed.asked.iter().map(|s| s.at.as_str()).collect::<Vec<_>>(), ["input:q"]);
+        assert_eq!(agreed.compared.as_ref().map(|c| c.verdict.as_str()), Some("agreed"));
+        assert!(!serde_json::to_string(agreed).unwrap().contains("kettle"), "no value is kept");
+        assert!(!failed.ok && failed.answer.is_none() && failed.walked.is_none() && failed.sent.is_empty());
+    }
+}
