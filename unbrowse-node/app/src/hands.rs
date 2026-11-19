@@ -1170,6 +1170,39 @@ pub async fn list() -> Value {
 mod tests {
     use super::*;
 
+    /// Audit 1118 H6 (16 Nov H12). A card's number, expiry and security code fields are secret fields, as a password is:
+    /// what the owner types there is held and masked. Runs the shipped `FOCUS_JS` in node against a stub focus, then
+    /// reads the answer as the hands do. Ported in spirit from c7b1a22b.
+    #[test]
+    #[ignore = "audit 1118 H6: red until UNB-236 fixes it"]
+    fn a_card_field_the_owner_types_into_is_secret_whatever_the_page_calls_it() {
+        let focus = |kind: &str, ac: &str, name: &str, value: &str| -> Field {
+            let stub = format!(
+                "const el = {{ value: {value:?}, type: {kind:?}, name: {name:?}, id: {name:?}, placeholder: '', tagName: 'INPUT', \
+                 getAttribute: (a) => ({{ autocomplete: {ac:?}, name: {name:?}, id: {name:?} }})[a] || null }}; \
+                 const document = {{ activeElement: el }}; \
+                 console.log(JSON.stringify({{ result: {{ value: {FOCUS_JS} }} }}));"
+            );
+            let out = std::process::Command::new("node").arg("-e").arg(&stub).output().expect("this test runs FOCUS_JS in node");
+            assert!(out.status.success(), "node: {}", String::from_utf8_lossy(&out.stderr));
+            field_of(&serde_json::from_slice(&out.stdout).expect("FOCUS_JS answers JSON"))
+        };
+        assert_eq!(focus("password", "", "pw", "hunter2"), Field::Secret("hunter2".into()), "the control: a password is secret");
+        for (kind, ac, name, value) in [
+            ("text", "cc-number", "", "4111 1111 1111 1111"),
+            ("tel", "cc-number", "cardnumber", "4111111111111111"),
+            ("text", "cc-exp", "", "12 / 29"),
+            ("text", "cc-exp-month", "", "12"),
+            ("text", "cc-exp-year", "", "2029"),
+            ("text", "cc-csc", "", "123"),
+            ("text", "", "cvc", "123"),
+        ] {
+            assert_eq!(focus(kind, ac, name, value), Field::Secret(value.into()), "a {ac} {name} field the owner types is a secret");
+        }
+        assert_eq!(focus("text", "cc-name", "", "A Person"), Field::Plain, "a card's holder name stays plain");
+        assert_eq!(focus("email", "email", "email", "me@example.com"), Field::Plain);
+    }
+
     /// UNB-147: a device away from the machine counts as there for 30 s after it last said so, and a code it sends is
     /// one printable line of up to 64 characters.
     #[test]

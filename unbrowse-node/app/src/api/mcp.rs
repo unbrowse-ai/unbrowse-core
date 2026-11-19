@@ -367,6 +367,63 @@ mod stop_tests {
         ASKS.lock().unwrap().retain(|(k, _)| k.0 != "cancel-notice-test");
     }
 
+    /// Audit 1118 N5. A `notifications/cancelled` stops a call only when it comes with the key of the agent that made it:
+    /// one with no key, a wrong key or another agent's key stops nothing, even when it names the call's id and the
+    /// client keeps no session (the key is `(session, id)` and a sessionless client's is `("", id)`, a small guess).
+    /// The control: the calling agent's own cancel still stops its call.
+    #[test]
+    #[ignore = "audit 1118 N5: red until UNB-236 fixes it"]
+    fn a_cancel_without_the_calling_agents_key_stops_nothing() {
+        let home = crate::store::scratch_home("audit-1118-n5");
+        crate::store::use_home(&home);
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let (caller, _) = crate::agents::create(&keys, "the-caller", 1.0, 30, 7788).unwrap();
+        let (other, _) = crate::agents::create(&keys, "another-agent", 1.0, 30, 7788).unwrap();
+        let root = unbrowse_core::RootKey::load(&keys).unwrap();
+        let (callers_token, others_token) = (crate::agents::token_of(&root, &caller), crate::agents::token_of(&root, &other));
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: crate::chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        // Sessionless clients, as `unb mcp` is not: no `mcp-session-id`, only the agent's key.
+        let sent_with = |bearer: Option<&str>| {
+            let mut h = HeaderMap::new();
+            if let Some(b) = bearer {
+                h.insert("authorization", format!("Bearer {b}").parse().unwrap());
+            }
+            h
+        };
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        ASKS.lock().unwrap().push((ask_key(&sent_with(Some(&callers_token)), &json!(41)), stop.clone()));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let notice = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 41 } });
+        let set = || stop.load(std::sync::atomic::Ordering::Relaxed);
+        let mut stopped_by = Vec::new();
+        for (who, bearer) in [("no key", None), ("a wrong key", Some("not-a-key")), ("another agent's key", Some(others_token.as_str()))] {
+            let (status, _) = rt.block_on(mcp_answer(node.clone(), &sent_with(bearer), notice.clone()));
+            assert_eq!(status, StatusCode::ACCEPTED, "a notification is accepted whoever sends it");
+            if set() {
+                stopped_by.push(who);
+                stop.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let (status, _) = rt.block_on(mcp_answer(node, &sent_with(Some(&callers_token)), notice));
+        let stopped_by_its_agent = set();
+        ASKS.lock().unwrap().retain(|(_, s)| !Arc::ptr_eq(s, &stop));
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(stopped_by_its_agent, "the control: the calling agent's own cancel stops its call");
+        assert!(stopped_by.is_empty(), "a call was stopped by a cancel from: {stopped_by:?}");
+    }
+
     /// A tool call whose params carry a progress token is answered as an event stream: progress events, each with the
     /// token, a growing count and what its ask is doing, before the JSON-RPC answer as the last event. Without a token
     /// the answer is plain JSON. The handler is driven in-process, its tool a learn made slow by a test (`goal::slow`).

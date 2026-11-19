@@ -2342,6 +2342,47 @@ mod tests {
         r
     }
 
+    /// Audit 1118 H4 (16 Nov H8), the call's half. The next page a call hands back in `more` is worked out from what
+    /// the caller gave, never from what the vault filled: a route that reads on by a count over a secret input the
+    /// vault filled (a card number, a code) would say the secret plus one, in clear, to the agent. It says no next page
+    /// for such an input (and a plain count still reads on).
+    #[test]
+    #[ignore = "audit 1118 H4: red until UNB-236 fixes it"]
+    fn the_next_page_never_says_a_secret_the_vault_filled() {
+        store::scratch_home("run-next-page-secret");
+        let port = test_site(vec![("/rows", 200, "application/json", serde_json::json!({ "items": [{ "id": 1 }, { "id": 2 }] }).to_string())]);
+        let route = |id: &str, secret: bool| {
+            let mut r = read_route(id, &format!("http://127.0.0.1:{port}/rows?pin=1"));
+            r.graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+                "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/rows?pin={{pin}}"), "needs_browser": false, "sets_cookie": false,
+                "fields": [{ "loc": { "in": "query", "key": "pin" }, "class": "input", "name": "pin", "secret": secret, "default": null }],
+            }] }))
+            .unwrap();
+            r.inputs = vec![store::RouteInput { name: "pin".into(), secret, default: None, file: false, optional: false, options: Vec::new() }];
+            r.paging = Some(unbrowse_learn::paging::Paging::Count { input: "pin".into(), step: 1 });
+            store::save_route(&r).unwrap();
+            store::load_route(id).unwrap()
+        };
+        let secret_value = "4821".to_string();
+        // Control: a plain page number, given by the caller, reads on to the next.
+        let plain = crate::vault::Filled::plain(HashMap::from([("pin".to_string(), "2".to_string())]));
+        let res = call_with(route("pages-plain", false), &plain, "You", None, &[], None).unwrap();
+        assert!(res.ok, "{:?}", res.error);
+        assert_eq!(res.more, Some(HashMap::from([("pin".to_string(), "3".to_string())])), "control: a plain count still reads on");
+        // The same count over a secret the vault filled: nothing of the secret comes back. The test site speaks plain
+        // http, where a held value is never sent at all (`held_input_leaves`), so the value is a vault secret on a
+        // secret input but not held: this checks what `more` says, not where the value may go.
+        let filled = crate::vault::Filled {
+            values: HashMap::from([("pin".to_string(), secret_value.clone())]),
+            secrets: vec![(secret_value.clone(), "vault:card:shop.example:me".to_string())],
+            held: Vec::new(),
+        };
+        let res = call_with(route("pages-secret", true), &filled, "You", None, &[], None).unwrap();
+        assert!(res.ok, "{:?}", res.error);
+        let said = serde_json::to_string(&res.more).unwrap();
+        assert!(!said.contains("4822") && !said.contains(&secret_value), "the next page says the secret plus one: {said}");
+    }
+
     /// While a card sits in a checkout of a site, or the owner is deciding on one, a route call to that site sends
     /// nothing: an owner-learned `POST /checkout/confirm` that would commit the order under the same session never
     /// reaches the site, whichever session calls it. Once the hold ends, the same call goes.
