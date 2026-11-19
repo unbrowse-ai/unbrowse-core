@@ -36,7 +36,15 @@ pub enum ReplayError {
     /// says which class the wall is and what earns a fresh credential, so the caller can recompute, open a browser,
     /// or hand the page to its owner — instead of treating the refusal as the site drifting.
     #[error("step {step} ({url}) met the site's door: answered {status}")]
-    Door { step: usize, url: String, status: u16, door: crate::graph::Door },
+    Door {
+        step: usize,
+        url: String,
+        status: u16,
+        door: crate::graph::Door,
+        /// What the answer itself was (`refusal::read`): a page that waits on its own code, a check for a person, a
+        /// plain refusal. It says what may clear the door (`Wall::sources`). None on an error built without the answer.
+        wall: Option<crate::refusal::Wall>,
+    },
     #[error("the target answered, but not in the recorded shape")]
     ShapeMismatch { expected: Value, got: Value },
     /// The target answered, but with no answer: a refusal, an error said in the site's words, a challenge, nothing,
@@ -644,7 +652,9 @@ fn by_fields<F: Fetch>(
         if let Class::Recipe { recipe } = &f.class {
             let text = req.body.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
             let cookies = sent_cookies(&req);
-            let made = crate::signing::compute_with(recipe, &req, text.as_deref(), &cookies, reading.now, &mut chance);
+            // A cookie the session doesn't hold yet is signed over as nothing, as the page's own code does before it
+            // has one: a gateway that issues its own token answers that with the token (`resigned`).
+            let made = crate::signing::compute_before_token(recipe, &req, text.as_deref(), &cookies, reading.now, &mut chance);
             rung = rung.max(Rung::Expression);
             match (&f.loc, made) {
                 (Loc::Header(name), Some(value)) => {
@@ -701,6 +711,7 @@ fn said_by_name(n: usize, step: &Step) {
             Class::Recipe { recipe } => format!("recipe {:?} over {} parts", recipe.algo, recipe.parts.len()),
             Class::Generated { evidence, .. } => format!("generated program ({} sightings)", evidence.sightings),
             Class::File { name, .. } => format!("file {name}"),
+            Class::CookieIn { name, .. } => format!("jar {name} inside the page's value"),
         };
         eprintln!("   [debug]   {:?}: {what}", f.loc);
     }
@@ -929,7 +940,18 @@ fn run(
                 fetch.allows(&req)?;
                 // From here the request may reach the site, whatever the transport answers or fails with.
                 ledger.sending(n);
-                fetch.fetch(&req)?
+                let ex = fetch.fetch(&req)?;
+                // A gateway that signs with a token it issues itself hands the token over on the first call that
+                // lacks it: the call is signed again with it and sent once more. A write is never sent twice.
+                match resigned(step, &req, &ex, reading.now).filter(|_| !crate::ledger::writes(step)) {
+                    Some(again) => {
+                        eprintln!("   [replay] step {} {} handed over the token its signature is over: signed again and sent once more", n, req.url.path());
+                        fetch.allows(&again)?;
+                        req = again;
+                        fetch.fetch(&req)?
+                    }
+                    None => ex,
+                }
             }
         };
         ledger.heard(n, &req.url, &ex);
@@ -956,7 +978,8 @@ fn run(
             let walled = crate::trace::REFUSED.contains(&ex.status) || crate::page::a_door(ex.status, ex.response_body.as_deref().unwrap_or_default(), &req.url);
             let met = known.or_else(|| crate::graph::Door::answered(&ex).filter(|_| walled));
             if let Some(door) = met {
-                return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door });
+                let wall = crate::refusal::read(&crate::refusal::Answer { status: ex.status, body: ex.response_body.as_deref().unwrap_or_default(), url: &ex.url, asked: Some(&req.url) });
+                return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door, wall });
             }
             return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: ex.response_body.clone().unwrap_or_default() });
         }
@@ -966,7 +989,8 @@ fn run(
         let body = ex.response_body.as_deref().unwrap_or_default();
         if n < graph.steps.len() && !from_markup && body.trim_start().starts_with('<') && crate::page::a_door(ex.status, body, &req.url) {
             if let Some(door) = graph.door.clone().or_else(|| crate::graph::Door::answered(&ex)) {
-                return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door });
+                let wall = crate::refusal::read(&crate::refusal::Answer { status: ex.status, body: ex.response_body.as_deref().unwrap_or_default(), url: &ex.url, asked: Some(&req.url) });
+                return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door, wall });
             }
             return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: body.to_string() });
         }
@@ -1295,6 +1319,8 @@ fn realize(
             Class::Generated { .. } => continue,
             Class::Unconfirmed { value } => value.clone(),
             Class::Fresh { value, id, .. } => value.replace(id.as_str(), fresh.get(id).map(String::as_str).unwrap_or(id)),
+            // The caller's own cookie where the walker's stood; nothing there when the jar holds none.
+            Class::CookieIn { template, name } => Class::cookie_in(template, fetch.minted(name).as_deref()),
             Class::File { name, of } => {
                 let raw = inputs.get(name).ok_or_else(|| ReplayError::MissingInput(name.clone()))?;
                 let opened = crate::files::open_in(raw, &fetch.file_root()).map_err(|reason| ReplayError::File { input: name.clone(), reason })?;
@@ -1370,6 +1396,76 @@ fn followed_lists_from(step: &Step, exchange: Option<usize>) -> Vec<String> {
 }
 
 /// The cookies a request carries, by name: what a recipe's parts read, exactly as the call sends them.
+/// The cookies a signature's recipe is over, by name.
+fn cookie_parts(recipe: &crate::signing::Recipe) -> Vec<String> {
+    recipe
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            crate::signing::Part::Cookie { name } | crate::signing::Part::CookiePiece { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `req` again, carrying every cookie `answer` set and signed over the ones its signatures are over and it was sent
+/// without: the request a page's code sends once its gateway hands it the token. None when the step signs over no
+/// cookie it lacked, or the answer set none of them.
+fn resigned(step: &Step, req: &Request, answer: &Exchange, now: u64) -> Option<Request> {
+    let sent = sent_cookies(req);
+    let lacked: Vec<String> = step
+        .fields
+        .iter()
+        .filter_map(|f| match &f.class {
+            Class::Recipe { recipe } => Some(cookie_parts(recipe)),
+            _ => None,
+        })
+        .flatten()
+        .filter(|name| !sent.iter().any(|(k, v)| k == name && !v.is_empty()))
+        .collect();
+    if lacked.is_empty() {
+        return None;
+    }
+    let set: Vec<(String, String)> = answer
+        .response_headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .filter_map(|(_, line)| {
+            let (name, rest) = line.split_once('=')?;
+            Some((name.trim().to_string(), rest.split(';').next().unwrap_or_default().trim().to_string()))
+        })
+        .filter(|(_, value)| !value.is_empty())
+        .collect();
+    // Only an answer that handed over what the signature is over; and then everything it set goes back with the call,
+    // as a page's next request carries it (a gateway hands its token over in a pair: the token and its check).
+    if !set.iter().any(|(name, _)| lacked.contains(name)) {
+        return None;
+    }
+    // The cookie header with what the answer handed over in place of, or beside, what was sent.
+    let mut cookies: Vec<(String, String)> = sent.into_iter().filter(|(k, _)| !set.iter().any(|(n, _)| n == k)).collect();
+    cookies.extend(set);
+    let mut again = req.clone();
+    again.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+    again.headers.push(("cookie".into(), cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")));
+    let text = again.body.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
+    for f in &step.fields {
+        let Class::Recipe { recipe } = &f.class else { continue };
+        let value = crate::signing::compute_with(recipe, &again, text.as_deref(), &cookies, now, |_| String::new())?;
+        match &f.loc {
+            Loc::Header(name) => {
+                again.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                again.headers.push((name.clone(), value));
+            }
+            Loc::Query(key) => {
+                let others: Vec<(String, String)> = again.url.query_pairs().filter(|(k, _)| k != key).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+                again.url.query_pairs_mut().clear().extend_pairs(others).append_pair(key, &value);
+            }
+            _ => return None,
+        }
+    }
+    Some(again)
+}
+
 fn sent_cookies(req: &Request) -> Vec<(String, String)> {
     req.headers
         .iter()
@@ -1636,6 +1732,7 @@ mod tests {
             credential: Some("_abck".into()),
             ttl: Some(3600),
             earn: crate::graph::Earn::BrowserOrOwner,
+            at: None,
         });
         struct Gated;
         impl Fetch for Gated {
@@ -1665,6 +1762,86 @@ mod tests {
         g.door = None;
         let r = replay(&g, &HashMap::new(), &mut Gated);
         assert!(matches!(r, Err(ReplayError::Failed { status: 403, .. })), "{:?}", r.as_ref().err());
+    }
+
+    /// A gateway that signs with a token it issues itself: a caller with no token signs over nothing, as the page's own
+    /// code does on its first call; the gateway refuses that and hands the token over in a cookie; the call is signed
+    /// again with it and sent once more, and answers. No session of anyone's, no browser. A write is never sent twice,
+    /// and a gateway that hands nothing over leaves its refusal as the answer.
+    #[test]
+    fn a_gateway_that_issues_its_own_token_is_signed_again_with_it() {
+        use md5::{Digest, Md5};
+        let md5 = |t: &str| Md5::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let (t, key, data) = ("1794402610160", "24677475", r#"{"q":"lamps"}"#);
+        let walked = |method: &str| Exchange {
+            method: method.into(),
+            url: url::Url::parse_with_params("https://api.shop.example/h5/find/1.0/", &[("appKey", key), ("t", t), ("data", data), ("sign", "0123456789abcdef0123456789abcdef")]).unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"ret":["SUCCESS"],"data":{"items":[{"title":"green lamp"}]}}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let signed = |method: &str| {
+            let mut g = build(&[crate::trace::Trace { exchanges: vec![walked(method)], inputs: vec![] }], |_| true).unwrap();
+            for f in g.steps.iter_mut().flat_map(|s| s.fields.iter_mut()).filter(|f| f.loc == Loc::Query("sign".into())) {
+                f.class = Class::Recipe {
+                    recipe: crate::signing::Recipe {
+                        algo: crate::signing::Algo::Md5,
+                        separator: "&".into(),
+                        parts: vec![
+                            crate::signing::Part::CookiePiece { name: "_tk".into(), separator: "_".into(), index: 0 },
+                            crate::signing::Part::Query { key: "t".into() },
+                            crate::signing::Part::Query { key: "appKey".into() },
+                            crate::signing::Part::Query { key: "data".into() },
+                        ],
+                    },
+                };
+            }
+            g
+        };
+        struct Gateway {
+            hands_over: bool,
+            calls: usize,
+        }
+        impl Fetch for Gateway {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                use md5::{Digest, Md5};
+                self.calls += 1;
+                let q: HashMap<String, String> = req.url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+                let token = sent_cookies(req).into_iter().find(|(k, _)| k == "_tk").map(|(_, v)| v.split('_').next().unwrap_or_default().to_string()).unwrap_or_default();
+                let want: String = Md5::digest(format!("{token}&{}&{}&{}", q["t"], q["appKey"], q["data"]).as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+                let (headers, body) = if token.is_empty() {
+                    let issued = if self.hands_over { vec![("set-cookie".to_string(), "_tk=9e107d9d372bb6826bd81d3542a419d6_1794402700000; Path=/".to_string()), ("set-cookie".to_string(), "_tk_enc=c0ffee; Path=/".to_string())] } else { vec![] };
+                    (issued, r#"{"ret":["FAIL_SYS_TOKEN_EMPTY"],"data":{}}"#)
+                } else if !sent_cookies(req).iter().any(|(k, v)| k == "_tk_enc" && v == "c0ffee") {
+                    (vec![], r#"{"ret":["FAIL_SYS_TOKEN_ILLEGAL"],"data":{}}"#)
+                } else if q["sign"] == want {
+                    (vec![], r#"{"ret":["SUCCESS"],"data":{"items":[{"title":"green lamp"}]}}"#)
+                } else {
+                    (vec![], r#"{"ret":["FAIL_SYS_ILLEGAL_ACCESS"],"data":{}}"#)
+                };
+                Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: headers, response_body: Some(body.into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+            }
+        }
+        let mut gateway = Gateway { hands_over: true, calls: 0 };
+        let r = replay(&signed("GET"), &HashMap::new(), &mut gateway).expect("signed again with the issued token, the call answers");
+        assert!(r.target.response_body.as_deref().is_some_and(|b| b.contains("SUCCESS")), "{:?}", r.target.response_body);
+        assert_eq!(gateway.calls, 2, "the tokenless call, then the one signed with the token");
+        assert_eq!(md5("9e107d9d372bb6826bd81d3542a419d6&1794402610160&24677475&{\"q\":\"lamps\"}"), r.target.url.query_pairs().find(|(k, _)| k == "sign").unwrap().1);
+        let mut write = Gateway { hands_over: true, calls: 0 };
+        let _ = replay(&signed("POST"), &HashMap::new(), &mut write);
+        assert_eq!(write.calls, 1, "a write is never sent twice");
+        let mut silent = Gateway { hands_over: false, calls: 0 };
+        let r = replay(&signed("GET"), &HashMap::new(), &mut silent);
+        assert_eq!(silent.calls, 1, "nothing handed over, nothing sent again");
+        assert!(r.as_ref().map_or(true, |r| r.target.response_body.as_deref().is_some_and(|b| b.contains("TOKEN_EMPTY"))), "{:?}", r.map(|r| r.target.response_body));
     }
 
     /// A server-rendered page as the target: its answer is the state embedded in its HTML, read the same way the

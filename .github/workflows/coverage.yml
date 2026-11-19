@@ -73,6 +73,12 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
           cargo llvm-cov --workspace --locked --no-fail-fast --no-report > "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::some node tests failed under coverage: see the log artifact"
+          # The primitive matrix's rows walk their page in the real browser built above, so plain `cargo test` skips
+          # them (`#[ignore]`). Only the person row runs here: the other rows serve their pages on 127.0.0.1, which the
+          # browser proxy refuses (learn's proxy::browser_may_reach), and the app's test build has no fixture allowance,
+          # so they fail on staging too (UNB-208; run 44301275301 named them).
+          cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-fail-fast --no-report -- --ignored --test-threads=1 \
+            primitives::tests::every_person_row_asks_the_owner_and_never_runs_headless >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::a primitive-matrix row failed under coverage: see the log artifact"
           cargo llvm-cov --locked -p unbrowse-node-app --bin unbrowse-node --no-fail-fast --no-report -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::the live view test failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-node.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-node.lcov"
@@ -240,10 +246,48 @@ jobs:
           path: ${{ runner.temp }}/cov/
           retention-days: 14
 
+  window:
+    # The Zig window, reported apart and never gating (UNB-208): its tests built by LLVM (`zig build test-bin`), run
+    # under kcov, its own sources only (tests.zig and the nanoui dependency left out). ci.yml's macOS job is what
+    # says the tests pass; a test that fails here on Linux is counted in the log and the coverage of what ran is kept.
+    permissions:
+      contents: read
+    name: Coverage, window (reported apart)
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 20
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: unbrowse-node/window
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+      - name: Tests, measured
+        run: |
+          zig build test-bin
+          mkdir -p "$RUNNER_TEMP/cov" "$RUNNER_TEMP/kcov"
+          w="$PWD"
+          docker run --rm --security-opt seccomp=unconfined -v "$w:$w" -v "$RUNNER_TEMP/kcov:/out" -w "$w" \
+            docker.io/kcov/kcov@sha256:5c61bd03d2b7f4fa74131b18e4e80356a92a7517872b5b9a505022c38cd6d123 \
+            kcov --include-path="$w/src" --exclude-pattern=tests.zig /out "$w/zig-out/bin/window-tests" \
+            > "$RUNNER_TEMP/cov/window.log" 2>&1 || echo "::warning::window tests reported failures under kcov: see the log"
+          tail -n 3 "$RUNNER_TEMP/cov/window.log"
+          sudo cp "$(ls "$RUNNER_TEMP"/kcov/window-tests.*/coverage.json | head -n 1)" "$RUNNER_TEMP/cov/window.json"
+          sudo chown "$(id -u)" "$RUNNER_TEMP/cov/window.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cov-window
+          path: ${{ runner.temp }}/cov/
+          retention-days: 14
+
   report:
     # The numbers per part, the promotion gate's verdict on them, and the summary the gate fetches. A part whose job
     # failed or was skipped is UNMEASURED, which the gate refuses.
-    needs: [rust-node, rust-browser, sdk-typescript, sdk-python, settlement]
+    needs: [rust-node, rust-browser, sdk-typescript, sdk-python, settlement, window]
     if: ${{ !cancelled() }}
     permissions:
       contents: read
@@ -289,7 +333,7 @@ jobs:
             echo
             cat "$s/gate.md"
             echo
-            echo "Exclusions: [docs/COVERAGE-EXCLUSIONS.md](../blob/${GITHUB_SHA}/docs/COVERAGE-EXCLUSIONS.md). Zig window: UNMEASURED."
+            echo "Exclusions: [docs/COVERAGE-EXCLUSIONS.md](../blob/${GITHUB_SHA}/docs/COVERAGE-EXCLUSIONS.md). $(python3 -I .github/scripts/window_coverage.py "$RUNNER_TEMP/cov/window.json")"
           } > "$s/comment.md"
           cat "$s/comment.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
