@@ -85,6 +85,9 @@ pub struct Response {
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
     pub redirected_from: Vec<Url>,
+    /// The headers the request went out with, where the client knows them (the stealth client: its profile's
+    /// defaults with the request's own on top). A CDP client reads a document's request from them; empty otherwise.
+    pub request_headers: HashMap<String, String>,
 }
 
 impl Response {
@@ -760,7 +763,7 @@ pub(crate) async fn fetch_file_url(
         headers.insert("content-type".to_string(), ct.to_string());
     }
 
-    Ok(Response {
+    Ok(Response { request_headers: Default::default(),
         url: url.clone(),
         status: 200,
         headers,
@@ -1526,7 +1529,7 @@ impl ObscuraHttpClient {
             if let Some(host) = url.host_str() {
                 if crate::blocklist::is_blocked(host) {
                     tracing::debug!("Blocked tracker: {}", url);
-                    return Ok(Response {
+                    return Ok(Response { request_headers: Default::default(),
                         status: 0,
                         url: url.clone(),
                         headers: HashMap::new(),
@@ -1787,7 +1790,7 @@ impl ObscuraHttpClient {
             .await?;
             drop(in_flight);
 
-            let response = Response {
+            let response = Response { request_headers: Default::default(),
                 url: current_url,
                 status: status.as_u16(),
                 headers: response_headers,
@@ -1891,7 +1894,7 @@ mod resource_cache_tests {
             extra_headers: Vec::new(),
             max_response_bytes: 1024,
         };
-        let response = Response {
+        let response = Response { request_headers: Default::default(),
             url,
             status: 200,
             headers: HashMap::new(),
@@ -1942,7 +1945,7 @@ mod resource_cache_tests {
 
 
     fn heuristic_test_response(status: u16, headers: &[(&str, &str)]) -> Response {
-        Response {
+        Response { request_headers: Default::default(),
             url: Url::parse("http://example.test/app.js").unwrap(),
             status,
             headers: headers

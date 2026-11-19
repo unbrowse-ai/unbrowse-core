@@ -333,6 +333,8 @@ pub struct Page {
     pub network_events: Vec<NetworkEvent>,
     response_bodies: std::collections::HashMap<String, StoredResponseBody>,
     response_body_order: std::collections::VecDeque<String>,
+    /// Bodies kept outside the bounded order: each frame's own document, and its loaderId alias.
+    kept_response_bodies: std::collections::HashSet<String>,
     /// Request bodies by request id, for `Network.getRequestPostData` after the events have gone out. Bounded like
     /// the response bodies.
     request_bodies: std::collections::HashMap<String, Arc<Vec<u8>>>,
@@ -1171,6 +1173,7 @@ impl Page {
             request_bodies: std::collections::HashMap::new(),
             request_body_order: std::collections::VecDeque::new(),
             response_body_order: std::collections::VecDeque::new(),
+            kept_response_bodies: std::collections::HashSet::new(),
             network_event_counter: 0,
             intercept_enabled: false,
             intercept_block_patterns: Vec::new(),
@@ -1858,7 +1861,7 @@ impl Page {
                 if let Some(cookies) = headers.get("set-cookie") {
                     for cookie in cookies.lines() { self.context.cookie_jar.set_cookie(cookie, url); }
                 }
-                let response = Response {url: url.clone(), status, headers, body: bytes, redirected_from: Vec::new()};
+                let response = Response { request_headers: Default::default(),url: url.clone(), status, headers, body: bytes, redirected_from: Vec::new()};
                 let request = obscura_net::RequestInfo {url: url.clone(), method: method.into(), headers: request_headers,
                     resource_type: ResourceType::Document};
                 self.callbacks.fire_request(&request).await;
@@ -2611,7 +2614,7 @@ impl Page {
                             .to_string();
                         let mut headers = std::collections::HashMap::new();
                         headers.insert("content-type".to_string(), content_type);
-                        let resp = obscura_net::Response {
+                        let resp = obscura_net::Response { request_headers: Default::default(),
                             url: parsed,
                             status: 200,
                             headers,
@@ -3685,7 +3688,7 @@ impl Page {
             let body_bytes = decode_data_uri(url_str).unwrap_or_default();
             let mut headers = std::collections::HashMap::new();
             headers.insert("content-type".to_string(), content_type);
-            Ok(obscura_net::Response {
+            Ok(obscura_net::Response { request_headers: Default::default(),
                 url: url.clone(),
                 status: 200,
                 headers,
@@ -3720,6 +3723,13 @@ impl Page {
             main_is_binary,
         );
 
+        // The document's request is reported with the headers it went out with (`Response::request_headers`), as
+        // Chrome reports a navigation's: before this it was reported with none.
+        if let Some(event) = self.network_events.last_mut() {
+            if event.headers.is_empty() {
+                event.headers = response.request_headers.clone();
+            }
+        }
         if was_intercepted {
             if let Some(event) = self.network_events.last_mut() { event.intercepted = true; }
         }
@@ -4876,7 +4886,11 @@ impl Page {
             response_headers,
             body.len(),
         );
-        self.store_response_body(request_id, body, base64_encoded);
+        // A frame's own document is what a client reads the page from: it is kept whatever its size, and never pushed
+        // out by the sub-resources that follow it (a big page, or one with hundreds of images, lost its document and
+        // a client reading it got "No response body found").
+        let document = resource_type == "Document";
+        self.store_response_body_kept(request_id, body, base64_encoded, document);
     }
 
     fn record_network_event_inner(
@@ -4911,7 +4925,13 @@ impl Page {
         request_id
     }
 
-    fn store_response_body(&mut self, request_id: String, body: &[u8], base64_encoded: bool) {
+    fn store_response_body_kept(&mut self, request_id: String, body: &[u8], base64_encoded: bool, kept: bool) {
+        if kept {
+            // Outside the bounded order, so nothing evicts it; it goes with the page (`clear_response_bodies`).
+            self.response_bodies.insert(request_id.clone(), StoredResponseBody { body: body.to_vec(), base64_encoded });
+            self.kept_response_bodies.insert(request_id);
+            return;
+        }
         let max_entries = response_body_entry_limit();
         let max_bytes = response_body_byte_limit();
         if max_entries == 0 || max_bytes == 0 || body.len() > max_bytes {
@@ -4927,7 +4947,9 @@ impl Page {
         self.response_body_order.push_back(request_id);
         while self.response_body_order.len() > max_entries {
             if let Some(oldest) = self.response_body_order.pop_front() {
-                self.response_bodies.remove(&oldest);
+                if !self.kept_response_bodies.contains(&oldest) {
+                    self.response_bodies.remove(&oldest);
+                }
             }
         }
     }
@@ -5010,13 +5032,20 @@ impl Page {
         }
         if let Some(body) = self.response_bodies.get(from_id).cloned() {
             self.response_bodies.insert(to_id.to_string(), body);
-            self.response_body_order.push_back(to_id.to_string());
+            // The alias of a kept body is kept as it is: a document read under its loaderId must not be evicted
+            // while the same bytes under the internal id are not.
+            if self.kept_response_bodies.contains(from_id) {
+                self.kept_response_bodies.insert(to_id.to_string());
+            } else {
+                self.response_body_order.push_back(to_id.to_string());
+            }
         }
     }
 
     pub fn clear_response_bodies(&mut self) {
         self.response_bodies.clear();
         self.response_body_order.clear();
+        self.kept_response_bodies.clear();
         self.request_bodies.clear();
         self.request_body_order.clear();
         if let Some(js) = &self.js {
@@ -5055,7 +5084,9 @@ impl Page {
         }
         while self.response_body_order.len() > max_entries {
             if let Some(oldest) = self.response_body_order.pop_front() {
-                self.response_bodies.remove(&oldest);
+                if !self.kept_response_bodies.contains(&oldest) {
+                    self.response_bodies.remove(&oldest);
+                }
             }
         }
         // Suspension rebuilds the renderer cache on resume (`take_dom`), so

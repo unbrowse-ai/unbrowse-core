@@ -93,6 +93,10 @@ pub struct CdpContext {
     pub runtime_enabled_sessions: HashSet<String>,
     /// Page.setLifecycleEventsEnabled subscriptions, independent of Runtime.
     pub(crate) lifecycle_enabled_sessions: HashSet<String>,
+    /// Sessions that called Network.enable. A session that never did is sent no network events, as Chrome sends
+    /// none: before this, every session on a page (the one `Target.createTarget` makes on its own included) got a
+    /// copy, and a client reading its connection saw each request twice.
+    pub(crate) network_enabled_sessions: HashSet<String>,
     /// Reached phases of the current main-frame document, retained for late
     /// subscribers even when no session was listening at completion time.
     pub(crate) lifecycle_timestamps: HashMap<String, [Option<f64>; 5]>,
@@ -204,6 +208,7 @@ impl CdpContext {
             binding_sessions: HashMap::new(),
             runtime_enabled_sessions: HashSet::new(),
             lifecycle_enabled_sessions: HashSet::new(),
+            network_enabled_sessions: HashSet::new(),
             lifecycle_timestamps: HashMap::new(),
             preload_counter: 0,
             fetch_intercept: FetchInterceptState::new(),
@@ -382,6 +387,7 @@ impl CdpContext {
         for session_id in &removed_sessions {
             self.runtime_enabled_sessions.remove(session_id);
             self.lifecycle_enabled_sessions.remove(session_id);
+            self.network_enabled_sessions.remove(session_id);
         }
         if let Some(context_ids) = self.page_contexts.remove(id) {
             for context_id in context_ids {

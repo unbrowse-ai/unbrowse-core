@@ -92,6 +92,42 @@ fn child_frame_value(page_frame_id: &str, frame: &obscura_js::frame::FrameRealm)
     )
 }
 
+/// The frame each network event belongs to. A document request other than the page's own navigation is the load of a
+/// child frame: it is reported under the child frame now at its address (each child frame claimed once, in order), as
+/// Chrome reports an iframe's document under the iframe. Everything else stays under the page's frame. Before this every
+/// document was reported under the page's frame, and a client took an iframe's document (an ad, a sensor endpoint, a
+/// refusal) for the page. Sub-resources an iframe loads are still reported under the page's frame.
+fn frames_of_events(
+    ctx: &CdpContext,
+    page_id: &str,
+    page_frame: &str,
+    network_events: &[obscura_browser::NetworkEvent],
+    nav_idx: Option<usize>,
+) -> Vec<String> {
+    let mut children: Vec<(String, String)> = ctx
+        .get_page(page_id)
+        .map(|page| {
+            child_frame_values(page)
+                .iter()
+                .filter_map(|frame| Some((frame["id"].as_str()?.to_string(), frame["url"].as_str()?.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    network_events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| {
+            if Some(index) == nav_idx || event.resource_type != "Document" {
+                return page_frame.to_string();
+            }
+            match children.iter().position(|(_, url)| url == &event.url) {
+                Some(at) => children.remove(at).0,
+                None => page_frame.to_string(),
+            }
+        })
+        .collect()
+}
+
 /// The page's child frames, flattened with each parent ahead of its children
 /// so an attach event never names a parent the client has not seen yet.
 pub fn child_frame_values(page: &obscura_browser::Page) -> Vec<Value> {
@@ -904,6 +940,7 @@ pub fn emit_navigation_events(
     let nav_request_ids: Vec<String> = network_events.iter().enumerate().map(|(index, event)| {
         if Some(index) == nav_idx { loader_id.to_string() } else { event.request_id.clone() }
     }).collect();
+    let event_frames = frames_of_events(ctx, page_id, frame_id, network_events, nav_idx);
 
     // The main resource's body is stored under its internal request id, but the
     // client sees it as `loader_id` (the requestId we report above). Alias it so
@@ -1021,7 +1058,7 @@ pub fn emit_navigation_events(
         if Some(i) != nav_idx && !net_event.intercepted {
             ctx.pending_events.push(CdpEvent {
                 method: "Network.requestWillBeSent".into(),
-                params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": cdp_request(net_event), "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
+                params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": cdp_request(net_event), "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": &event_frames[i]}),
                 session_id: es.clone(),
             });
             if let Some(params) = cdp_extra_info(rid, net_event) {
@@ -1035,7 +1072,7 @@ pub fn emit_navigation_events(
         ctx.pending_events.push(CdpEvent {
             method: "Network.responseReceived".into(),
             params: json!({"requestId": rid, "loaderId": if net_event.resource_type == "Document" && net_event.intercepted
-                && net_event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')) { rid.as_str() } else { loader_id }, "timestamp": net_event.timestamp, "type": net_event.resource_type, "response": {"url": net_event.url, "status": net_event.status, "statusText": "", "headers": &*net_event.response_headers, "mimeType": net_event.response_headers.get("content-type").cloned().unwrap_or_default()}, "frameId": frame_id}),
+                && net_event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')) { rid.as_str() } else { loader_id }, "timestamp": net_event.timestamp, "type": net_event.resource_type, "response": {"url": net_event.url, "status": net_event.status, "statusText": "", "headers": &*net_event.response_headers, "mimeType": net_event.response_headers.get("content-type").cloned().unwrap_or_default()}, "frameId": &event_frames[i]}),
             session_id: es.clone(),
         });
         ctx.pending_events.push(CdpEvent {
@@ -1134,6 +1171,7 @@ pub(crate) fn network_observer_sessions(
 ) -> Vec<String> {
     let mut observers = ctx.sessions.iter()
         .filter(|(session, page)| page.as_str() == page_id && source.as_ref() != Some(*session))
+        .filter(|(session, _)| ctx.network_enabled_sessions.contains(*session))
         .map(|(session, _)| session.clone())
         .collect::<Vec<_>>();
     observers.sort_unstable();

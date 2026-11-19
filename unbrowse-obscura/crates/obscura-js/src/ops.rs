@@ -5094,6 +5094,7 @@ fn fetch_response(
     redirected_from: Vec<url::Url>,
 ) -> Response {
     Response {
+        request_headers: Default::default(),
         url: url::Url::parse(url).unwrap_or_else(|_| url::Url::parse("http://0.0.0.0/").unwrap()),
         status,
         headers,

@@ -31,8 +31,16 @@ pub async fn handle(
     session_id: &Option<String>,
 ) -> Result<Value, String> {
     match method {
-        "enable" => Ok(json!({})),
+        "enable" => {
+            if let Some(session) = session_id {
+                ctx.network_enabled_sessions.insert(session.clone());
+            }
+            Ok(json!({}))
+        }
         "disable" => {
+            if let Some(session) = session_id {
+                ctx.network_enabled_sessions.remove(session);
+            }
             if let Some(page) = ctx.get_session_page_mut(session_id) {
                 page.clear_response_bodies();
             } else {
