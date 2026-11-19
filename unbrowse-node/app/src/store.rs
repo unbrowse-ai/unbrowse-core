@@ -981,16 +981,29 @@ fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
 
 /// The route in the file at `path`, read once for each time the file is written.
 fn read_route(path: &Path) -> Option<Route> {
+    rejoin_from_files();
     let (at, len) = stamp(path)?;
     if let Some(r) = READ_ROUTES.locked().as_ref().and_then(|m| m.get(path)).filter(|(t, l, _)| *t == at && *l == len).map(|(_, _, r)| r.clone()) {
         return Some((*r).clone());
     }
-    let route: Route = read_json_opt(path, &unbrowse_files::ROUTE)?;
+    let mut route: Route = read_json_opt(path, &unbrowse_files::ROUTE)?;
+    // The page's code a route carries for its signing bridge is most of its bytes, and only running the route reads
+    // it: it stays in the file (`Graph::set_apart`), and the graph takes it back when it runs or is written.
+    route.graph.set_apart(path);
     // Kept as read only if the file wasn't written while it was being read.
     if stamp(path) == Some((at, len)) {
         READ_ROUTES.locked().get_or_insert_with(std::collections::HashMap::new).insert(path.to_path_buf(), (at, len, std::sync::Arc::new(route.clone())));
     }
     Some(route)
+}
+
+/// Tells the learner where a graph read without its page's code takes it back from: the route file it was read from,
+/// read whole. Set once, before the first route is read.
+fn rejoin_from_files() {
+    fn whole(path: &Path) -> Option<unbrowse_learn::Graph> {
+        read_json_opt::<Route>(path, &unbrowse_files::ROUTE).map(|r| r.graph)
+    }
+    unbrowse_learn::graph::set_rejoin(whole);
 }
 
 pub fn load_routes() -> Vec<Route> {
@@ -1051,8 +1064,21 @@ fn routes_held() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn write_route(route: &Route) -> Result<(), String> {
+    rejoin_from_files();
     let path = routes_dir().join(format!("{}.json", route.id));
-    let written = write_json(&path, &unbrowse_files::ROUTE, route);
+    // A route read without its page's code is written with it: the file is the only place the code is kept.
+    let mut whole = None;
+    if route.graph.apart.is_some() {
+        let mut r = route.clone();
+        if !r.graph.rejoined() {
+            return Err(format!("route {}: its page's code could not be read back from its file, so it was not written", route.id));
+        }
+        whole = Some(r);
+    }
+    let written = write_json(&path, &unbrowse_files::ROUTE, whole.as_ref().unwrap_or(route));
+    let mut route = whole.unwrap_or_else(|| route.clone());
+    route.graph.set_apart(&path);
+    let route = &route;
     // What was written is what the file now holds: the next read takes it as it is, unless something wrote the file
     // since (its stamp then differs, and it is read again).
     let mut kept = READ_ROUTES.locked();
@@ -2753,6 +2779,41 @@ mod route_record_tests {
             w.join().unwrap();
         }
         assert!(load_route("t1").is_some());
+    }
+
+    /// A route's page code (the scripts its signing bridge boots, the answers the page read, the page itself) is most
+    /// of its bytes: a listing leaves it in the file, so asking for every route holds none of it, while the route still
+    /// runs with it and a listed route written back keeps it (UNB-139: every search held a copy of every route's code).
+    #[test]
+    fn a_listing_holds_no_page_code_and_writing_a_listed_route_keeps_it() {
+        let _home = scratch_home("apart");
+        let script = unbrowse_learn::signing::Script { url: "https://shop.example/app.js".into(), body: "x".repeat(1 << 20) };
+        let mut signed = route("signed");
+        signed.graph.scripts = vec![script.clone()];
+        signed.graph.page_html = Some("<html>kept</html>".into());
+        save_route(&signed).unwrap();
+        save_route(&route("plain")).unwrap();
+
+        let listed = load_routes();
+        let bytes: usize = listed.iter().flat_map(|r| &r.graph.scripts).map(|s| s.body.len()).sum();
+        assert_eq!(bytes, 0, "a listing carries no page code");
+        let mut light = listed.into_iter().find(|r| r.id == "signed").unwrap();
+        assert!(light.graph.apart.is_some() && light.graph.page_html.is_none());
+        assert!(load_routes().iter().find(|r| r.id == "plain").unwrap().graph.apart.is_none(), "a route with no code is whole");
+
+        // Written back from the listing (a call's stats, say): the file still holds the code.
+        light.stats.last_error = Some("once".into());
+        save_route(&light).unwrap();
+        let on_disk: Route = read_json_opt(&routes_dir().join("signed.json"), &unbrowse_files::ROUTE).unwrap();
+        assert_eq!(on_disk.graph.scripts, vec![script.clone()], "the file keeps the page's code");
+        assert_eq!(on_disk.graph.page_html.as_deref(), Some("<html>kept</html>"));
+        assert_eq!(on_disk.stats.last_error.as_deref(), Some("once"));
+
+        // And the graph takes it back to run.
+        let mut graph = load_route("signed").unwrap().graph;
+        assert!(graph.rejoined());
+        assert_eq!(graph.scripts, vec![script]);
+        assert_eq!(graph.page_html.as_deref(), Some("<html>kept</html>"));
     }
 
     #[test]
