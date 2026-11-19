@@ -187,6 +187,8 @@ fn identity_param(loc: &Loc, value: &str, url_template: &str) -> Option<String> 
         return None;
     }
     match loc {
+        // A header the browser writes by itself (`sec-fetch-user: ?1`) says how it asked, never whose account.
+        Loc::Header(k) if unbrowse_learn::slots::is_carried_browser_header(&k.to_ascii_lowercase()) => None,
         Loc::Query(k) | Loc::Form(k) | Loc::Header(k) => names_a_person(k).then(|| k.clone()),
         Loc::Json(pointer) | Loc::Part(_, pointer) => {
             let key = pointer.rsplit('/').next()?;
@@ -2020,6 +2022,10 @@ mod tests {
         assert_eq!(at(Loc::Query("q".into()), "lamp", "https://x.example/a"), None);
         assert_eq!(at(Loc::Query("customer".into()), "premium", "https://x.example/a"), None, "a plan is not an account");
         assert_eq!(at(Loc::Header("x-user-id".into()), "42", "https://x.example/a"), Some("x-user-id".into()));
+        // A header the browser writes by itself says how it asked, never whose account (a page opened by a click sends
+        // `sec-fetch-user: ?1`): it stays the route's.
+        assert_eq!(at(Loc::Header("sec-fetch-user".into()), "?1", "https://x.example/a"), None);
+        assert_eq!(at(Loc::Header("Sec-Fetch-User".into()), "?1", "https://x.example/a"), None);
     }
 
     /// A compiled route carries the value as a parameter, not as a constant: another machine passes its own, and the
