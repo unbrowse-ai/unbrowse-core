@@ -262,6 +262,9 @@ pub struct StealthHttpClient {
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     user_agent: Option<String>,
+    /// The default headers the Chrome profile puts on every request (client hints, accept, fetch metadata), read
+    /// from the same emulation the client sends with: what a request went out with is these plus its own.
+    profile_headers: HashMap<String, String>,
 }
 
 /// Scripted fetch exposes these headers before consuming the bounded body.
@@ -287,6 +290,12 @@ impl StealthHttpClient {
             .profile(wreq_util::Profile::Chrome158)
             .platform(STEALTH_WREQ_PLATFORM)
             .build();
+        let emulation_opts: wreq::Emulation = wreq::IntoEmulation::into_emulation(emulation_opts);
+        let profile_headers: HashMap<String, String> = emulation_opts
+            .headers
+            .iter()
+            .filter_map(|(name, value)| Some((name.as_str().to_string(), value.to_str().ok()?.to_string())))
+            .collect();
 
         let mut builder = wreq::Client::builder()
             .emulation(emulation_opts)
@@ -359,6 +368,7 @@ impl StealthHttpClient {
             extra_headers: RwLock::new(HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             user_agent: None,
+            profile_headers,
         }
     }
 
@@ -435,7 +445,7 @@ impl StealthHttpClient {
 
         if is_tracker_blocked(&current_url, self.block_trackers) {
             tracing::debug!("Blocked tracker: {}", current_url);
-            return Ok(Response {
+            return Ok(Response { request_headers: Default::default(),
                 status: 0,
                 url: current_url,
                 headers: HashMap::new(),
@@ -511,6 +521,24 @@ impl StealthHttpClient {
                 headers: effective_headers.clone(),
                 resource_type: request.resource_type,
             };
+            // What this request goes out with: the profile's defaults, then what was set on it here.
+            let mut sent_headers: HashMap<String, String> = self.profile_headers.clone();
+            let mut put = |name: &str, value: &str| {
+                sent_headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
+                sent_headers.insert(name.to_ascii_lowercase(), value.to_string());
+            };
+            if !cookie_header.is_empty() {
+                put("cookie", &cookie_header);
+            }
+            if let Some(ua) = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v).or(self.user_agent.as_ref()) {
+                put("user-agent", ua);
+            }
+            for (k, v) in effective_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent") && !k.eq_ignore_ascii_case("origin")) {
+                put(k, v);
+            }
+            if let Some(origin) = request_origin_header(&request, &current_url, &request_origin, matches!(method, wreq::Method::GET | wreq::Method::HEAD)) {
+                put("origin", &origin);
+            }
 
             if let Some(bytes) = &body {
                 if method == wreq::Method::POST && !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("content-type")) {
@@ -597,7 +625,7 @@ impl StealthHttpClient {
                 .await?;
             drop(in_flight);
 
-            let response = Response {
+            let response = Response { request_headers: sent_headers,
                 url: current_url,
                 status: status.as_u16(),
                 headers: response_headers,
@@ -650,7 +678,7 @@ impl StealthHttpClient {
         let response = self.send_single_headers_with_context(
             method, url, headers, body, cookie_context, store_cookies, 64 * 1024 * 1024,
         ).await?;
-        Ok(Response {
+        Ok(Response { request_headers: Default::default(),
             url: url.clone(), status: response.status, headers: response.headers,
             body: response.body.await?, redirected_from: Vec::new(),
         })
@@ -1020,6 +1048,7 @@ mod tests {
             extra_headers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             user_agent: None,
+            profile_headers: HashMap::new(),
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         let error = client
