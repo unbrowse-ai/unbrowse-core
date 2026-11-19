@@ -273,8 +273,8 @@ def one(node, log, site, out):
     held = all(answered(c, site.get('check') if i == 0 else None) and c['how'] in BY_ROUTE and c['route'] for i, c in enumerate(checks))
     evidence = ' '.join(c['evidence'] or '' for c in checks)
     if held and said.get('result') == 'kept':
-        log.row(sid, 'end', 'keep', 'repaired by the node (%s replaced %s) and the route answers the recheck' % (said.get('by'), old), evidence,
-                'kept')
+        how = 'learned the same call again' if said.get('by') == old else '%s replaced %s' % (said.get('by'), old)
+        log.row(sid, 'end', 'keep', 'repaired by the node (%s) and the route answers the recheck' % how, evidence, 'kept')
         return 'kept'
     moved, restored = node.put_back(ask_snap, os.path.join(out, 'reverted', re.sub(r'[^A-Za-z0-9_.-]', '_', sid)))
     log.row(sid, 'end', 'revert', 'the recheck: %s; routes put back as before the failed ask (moved aside %s; written back %s)' % (
