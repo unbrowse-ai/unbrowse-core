@@ -1865,6 +1865,24 @@ fn a_goal_said_with_another_value_fills_the_routes_slot() {
     assert_eq!(found("search corp.example for solar panels", page), None, "the same value is the same goal");
 }
 
+/// The ask that exposed it (Carousell, UNB-208 step 8): a route learned for a long goal, its typed word in the middle,
+/// and a second ask on the same page in fewer words than the route's goal says around that word. The ask is not the
+/// route's goal said with another value, and it is answered as any other ask: it never stops the node's work with a
+/// panic ("slice index starts at 2 but ends at 0", "attempt to subtract with overflow").
+#[test]
+fn a_goal_shorter_than_the_words_around_a_routes_value_is_no_other_value() {
+    let mut route = route("long", "shop.example", "List used iPhone 13 listings with title, price, URL, priced under S$400", &[]);
+    route.root = "https://www.shop.example/search/iphone%2013?price_end=400".into();
+    route.inputs = vec![store::RouteInput { name: "q".into(), secret: false, default: Some("iPhone 13".into()), file: false, optional: false, options: Vec::new() }];
+    let routes = vec![route];
+    let page = "https://www.shop.example/search/iphone%2013?price_end=400&sort_by=3";
+    // Eight words follow the value: an ask of eight words, and one of six.
+    for goal in ["one two three four five six seven eight", "first 5 listings: title and price"] {
+        let found = std::panic::catch_unwind(|| goal::said_with_another_value(&routes, goal, page).len());
+        assert_eq!(found.ok(), Some(0), "{goal:?}: no other value, and no panic");
+    }
+}
+
 /// The walk that exposed it: a company's search page whose address named the word under a key the page never reads.
 /// The page was kept, the site answered the same for a word nobody searches for, and the caller was told it was
 /// learned. A route deaf to a word the goal spells does not do the goal; one deaf to a page number the goal never
