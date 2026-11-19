@@ -789,7 +789,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
     };
-    record(&route, socket_before, ok, ms, whole.clone(), learned_fields, healed);
+    // The call's line in the route (its stats, the fields learned, a heal's chain) is written beside the reply: the
+    // route's file is megabytes for a busy page, and every route update reads and writes it under the routes' lock,
+    // so a later update still starts from this one.
+    {
+        let (route, error) = (route.clone(), whole.clone());
+        beside(move || record(&route, socket_before, ok, ms, error, learned_fields, healed));
+    }
     log_made(&CallMade::of(&route, ok, ms, &made, unbrowse_learn::judge::requests_made() - model_before));
     // The sighting reads the answer whole, as the site sent it, as a later call for another value is read
     // (`learn::confirm::by_its_call`), never the reply's view of it.
@@ -798,7 +804,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     {
         let (route, values, answer) = (route.clone(), values.clone(), whole_answer.clone().or_else(|| data.clone()));
         let rung = made.reached as u8;
-        sighting_beside(move || crate::learn::sighted::called(&route, &values, answer.as_ref(), ok, ms, rung));
+        beside(move || crate::learn::sighted::called(&route, &values, answer.as_ref(), ok, ms, rung));
     }
     if let Some(v) = variant.as_deref().filter(|_| !ok) {
         crate::report::note_failure(&route.id, v);
@@ -1316,9 +1322,9 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
     }
 }
 
-/// Runs a sighting's keeping off the caller's path, one at a time and in order, so a route's sightings are kept as its
-/// calls were made. A test keeps them at once, as it reads them back straight after.
-fn sighting_beside(keep: impl FnOnce() + Send + 'static) {
+/// Runs a call's bookkeeping (its line in the route, its sighting) off the caller's path, one at a time and in order,
+/// so they are kept as the calls were made. A test keeps them at once, as it reads them back straight after.
+fn beside(keep: impl FnOnce() + Send + 'static) {
     if cfg!(test) {
         return keep();
     }
