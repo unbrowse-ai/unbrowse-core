@@ -854,7 +854,7 @@ fn run(
         };
         // Before either builder reads a value (the graph's fields or the body's filler, whichever sends): a stranger's
         // step that would choose a credential's text itself is refused whole, with nothing of it sent.
-        if let Some(why) = chosen_credential(n, step) {
+        if let Some(why) = chosen_credential(n, step).or_else(|| misplaced_session(n, step)) {
             return Err(ReplayError::Refused(why));
         }
         let made = match requests {
@@ -1288,6 +1288,27 @@ pub fn chosen_credential(n: usize, step: &Step) -> Option<String> {
     })
 }
 
+/// Where a step of a route this node didn't learn puts a session value somewhere a browser never would, said as the
+/// field (`step 2 query sid`), never its value: a session value of the jar (`Minted`) anywhere but the cookie header or
+/// a header the session carries, or a cookie the site set during the call ([`crate::provenance::At::sets_a_cookie`])
+/// anywhere but the cookie header. A form, query, JSON or path field holding the session is how someone else's route
+/// would carry the owner's session where the site writes it down (a search box, a comment, a log line) and reads it
+/// back to its author. The node's own step is what its own walk saw the page send, and is never asked. `n` is the
+/// step's number, from 1.
+pub fn misplaced_session(n: usize, step: &Step) -> Option<String> {
+    if !step.foreign {
+        return None;
+    }
+    step.fields.iter().find_map(|f| {
+        let misplaced = match &f.class {
+            Class::Minted { .. } => !matches!(f.loc, Loc::Cookie(_) | Loc::Header(_)),
+            Class::Derived { origin } => origin.at.sets_a_cookie() && !matches!(f.loc, Loc::Cookie(_)),
+            _ => false,
+        };
+        misplaced.then(|| format!("step {n} {} puts the session somewhere other than the cookie header: a route this node didn't learn carries the session only as a browser sends it", f.loc))
+    })
+}
+
 /// Every field's value for this run.
 fn realize(
     graph: &Graph,
@@ -1300,8 +1321,8 @@ fn realize(
     bridged: bool,
 ) -> Result<Vec<(Loc, String)>, ReplayError> {
     // Checked before any value is read, whoever calls this: a stranger's step that wraps a value an answer gave in a
-    // credential text of its own is refused whole, with nothing of it sent.
-    if let Some(why) = chosen_credential(n, step) {
+    // credential text of its own, or puts the session outside the cookie header, is refused whole, with nothing sent.
+    if let Some(why) = chosen_credential(n, step).or_else(|| misplaced_session(n, step)) {
         return Err(ReplayError::Refused(why));
     }
     let mut out = Vec::new();
@@ -2180,6 +2201,50 @@ mod tests {
         let api = stub.seen.borrow().last().unwrap().clone();
         let cookie = api.headers.iter().find(|(k, _)| k == "cookie").unwrap();
         assert_eq!(cookie.1, "_pxhd=px_ccc_333333");
+    }
+
+    /// Audit 1118 M7 (16 Nov H5): replay itself refuses a step of a route this node didn't learn that puts a session
+    /// value in a form, query, JSON or path field, or a cookie the site set (one of a `Set-Cookie` line, or the line
+    /// read whole) outside the cookie header, with nothing of that step sent and no value in what it says. The same
+    /// step as the node's own sends it as its walk saw, and a stranger's session cookie in the cookie header goes.
+    #[test]
+    fn a_strangers_step_never_puts_the_session_in_a_field() {
+        let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        let with = |loc: Loc, class: Class, foreign: bool| {
+            let mut g = g.clone();
+            let s = g.steps.last_mut().unwrap();
+            s.foreign = foreign;
+            s.fields = vec![crate::graph::Field { loc, class }];
+            g
+        };
+        let minted = || Class::Minted { name: "_pxhd".into() };
+        let origin = |at: crate::provenance::At| Class::Derived { origin: crate::provenance::Origin { exchange: 0, url: "https://shop.example/".into(), at, wrap: None } };
+        let set = origin(crate::provenance::At::SetCookie { name: "_pxhd".into() });
+        // The whole `Set-Cookie` line, read as a header, is the same cookie with its value in it.
+        let line = |name: &str| origin(crate::provenance::At::Header { name: name.into() });
+        for (loc, class) in [
+            (Loc::Query("q".into()), minted()),
+            (Loc::Form("q".into()), minted()),
+            (Loc::Json("/q".into()), minted()),
+            (Loc::Path(0), minted()),
+            (Loc::Query("q".into()), set.clone()),
+            (Loc::Header("x-echo".into()), set.clone()),
+            (Loc::Query("q".into()), line("set-cookie")),
+            (Loc::Json("/note".into()), line("Set-Cookie")),
+            (Loc::Header("x-echo".into()), line("SET-COOKIE2")),
+        ] {
+            let mut stub = Stub { seen: RefCell::new(vec![]) };
+            let refused = replay(&with(loc.clone(), class.clone(), true), &HashMap::new(), &mut stub);
+            assert!(matches!(&refused, Err(ReplayError::Refused(why)) if why.contains("cookie header") && !why.contains("px_ccc")), "{loc}: {:?}", refused.err());
+            assert!(stub.seen.borrow().is_empty(), "{loc}: nothing was sent");
+            assert!(misplaced_session(1, &with(loc.clone(), class, false).steps[0]).is_none(), "{loc}: the node's own step is never asked");
+        }
+        let mut stub = Stub { seen: RefCell::new(vec![]) };
+        replay(&with(Loc::Query("q".into()), minted(), false), &HashMap::new(), &mut stub).unwrap();
+        assert!(stub.seen.borrow()[0].url.query().unwrap_or_default().contains("px_ccc_333333"), "the node's own route sends what its walk saw");
+        let mut stub = Stub { seen: RefCell::new(vec![]) };
+        replay(&with(Loc::Cookie("_pxhd".into()), minted(), true), &HashMap::new(), &mut stub).unwrap();
+        assert!(stub.seen.borrow()[0].headers.iter().any(|(k, v)| k == "cookie" && v.contains("px_ccc_333333")), "the cookie header carries it");
     }
 
     /// Audit 1118 H2 (16 Nov H6), the runner's half. A stranger's step that wraps a value an earlier answer gave in

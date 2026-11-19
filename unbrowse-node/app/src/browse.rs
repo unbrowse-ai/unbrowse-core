@@ -1656,12 +1656,7 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         let said = if err.is_empty() { text } else { err };
         // A ref that went stale, or an element something covers: the page's elements now come with the error, so the
         // next step is one that works, not the same click again (UNB-144).
-        let fresh = needs_fresh_refs(&said)
-            .then(|| run(&site, Some(&tab), &["snapshot", "-i"]).ok())
-            .flatten()
-            .map(Said::of)
-            .filter(|s| s.ok)
-            .map(|s| unsaid(&site, s.out).trim_end().to_string());
+        let fresh = fresh_refs(&site, session, &said, || run(&site, Some(&tab), &["snapshot", "-i"]).ok().map(Said::of));
         return Err(left_while_running(with_fresh_refs(said, fresh.as_deref())));
     }
     if let (Some("fill" | "type"), Some(value)) = (args.first().map(String::as_str), args.get(2).filter(|v| v.trim().len() >= 2)) {
@@ -1691,6 +1686,17 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
 /// moved on from, or an element another one covers.
 fn needs_fresh_refs(said: &str) -> bool {
     said.contains("Unknown ref: ") || said.contains("is covered by <")
+}
+
+/// The page's elements now (`look`, a `snapshot -i`), for an error a fresh look answers ([`needs_fresh_refs`]),
+/// scrubbed. Only a read [`page_policy`] would let by comes back: the command that failed may have been one the
+/// policy lets through where a read isn't (a click on a page holding a secret the node can no longer hide), and an
+/// error is no way round it (audit 1118 M10).
+fn fresh_refs(site: &str, session: &str, said: &str, look: impl FnOnce() -> Option<Said>) -> Option<String> {
+    if !needs_fresh_refs(said) || !matches!(page_policy(site, session, &["snapshot".to_string(), "-i".to_string()]), Ok(None)) {
+        return None;
+    }
+    look().filter(|s| s.ok).map(|s| unsaid(site, s.out).trim_end().to_string())
 }
 
 /// A stale or covered ref's error, said with the next step that works. Measured on the Deck's sessions (1 to 15 Nov):
@@ -3957,6 +3963,28 @@ mod tests {
         assert!(!said.contains("cover's control") && said.ends_with(now), "no control named, none guessed: {said}");
         assert_eq!(with_fresh_refs("✗ Element not found: #x".into(), Some(now)), "✗ Element not found: #x");
         assert!(needs_fresh_refs("✗ Unknown ref: e3") && needs_fresh_refs(plain) && !needs_fresh_refs("✗ Timeout"));
+    }
+
+    /// Audit 1118 M10: a stale ref's error brings back only a page the agent may read. Where the page policy refuses
+    /// every read (a hold whose secret the node no longer knows), the error says to take a snapshot and the page is
+    /// never looked at; elsewhere it carries the page's elements, scrubbed.
+    #[test]
+    fn a_stale_ref_brings_back_no_page_the_policy_refuses_to_read() {
+        let site = "stale-held.example";
+        let said = "✗ Unknown ref: e33";
+        let page = || Some(Said { ok: true, out: "- textbox \"Password\" [ref=e4]: hunter2-unhidden\n".into(), err: String::new() });
+        UNHEARD.locked().push(Place { site: site.into(), name: "vault:stale-held.example:me".into(), page: "document:S1".into(), at: "https://stale-held.example/in".into() });
+        assert!(page_policy(site, "1:stale", &args(&["snapshot", "-i"])).is_err(), "the fixture refuses every read");
+        let looked = std::cell::Cell::new(false);
+        let fresh = fresh_refs(site, "1:stale", said, || {
+            looked.set(true);
+            page()
+        });
+        UNHEARD.locked().retain(|p| p.site != site);
+        assert_eq!(fresh, None, "a page the policy refuses to read comes back with no error");
+        assert!(!looked.get(), "and is never looked at");
+        assert_eq!(fresh_refs(site, "1:stale", said, page).as_deref(), Some("- textbox \"Password\" [ref=e4]: hunter2-unhidden"), "a readable page still comes back");
+        assert_eq!(fresh_refs(site, "1:stale", "✗ Timeout", page), None);
     }
 
     /// A tab the node closed itself is said to its session, by the command that would otherwise have found a new, empty
