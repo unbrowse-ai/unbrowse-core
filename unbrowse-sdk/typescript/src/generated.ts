@@ -359,6 +359,7 @@ export type HandsAsk = {
     amount?: number;
     over?: string;
   };
+  login?: { site: string; account: string };
 };
 export type HandsBrowser = { site: string; url: string; held: boolean; walk: string };
 export type HandsInput =

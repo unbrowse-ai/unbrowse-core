@@ -104,6 +104,17 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     if let Some(card) = crate::browse::card_fill(&args) {
         approve_checkout(node, a, &args, &site, &session, &card).await?;
     }
+    // A login the agent asks the owner for (`vault:ask:`) is in the vault before it is filled: asked of the owner in
+    // their window when it isn't, then filled as the plain reference, so the rest of the step never sees the ask.
+    let args = match ask_fill(&args) {
+        Some((at, r)) => {
+            ask_for_login(node, a, &args, &site, &session, &r).await?;
+            let mut plain = args;
+            plain[at] = r.name();
+            plain
+        }
+        None => args,
+    };
     let who = a.name.clone();
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let verb = args.first().cloned().unwrap_or_default();
@@ -713,6 +724,88 @@ async fn ask_and_check(node: &Arc<Node>, a: &Agent, session: &str, card: &vault:
     }
     crate::browse::approve_card(&checkout.browser, &checkout.on, &card.label, session, checkout.measured);
     Ok(())
+}
+
+/// The `vault:ask:` login a command fills, if it is `fill <target> vault:ask:<site>:<account>`, and where it sits.
+fn ask_fill(args: &[String]) -> Option<(usize, vault::Ref)> {
+    (args.len() == 3 && args[0] == "fill").then(|| vault::ask_ref(&args[2]).map(|r| (2, r))).flatten()
+}
+
+/// Whether the vault can fill `r` now: it lists the login, or can read its password (`vault::secret_for`, which may
+/// look further than the list).
+fn vault_can_fill(n: &Node, r: &vault::Ref) -> bool {
+    if vault::list().iter().any(|l| l.site == r.site && l.account == r.account) {
+        return true;
+    }
+    n.key().and_then(|keys| crate::vault_keep(Ok(keys)).and_then(|keep| vault::secret_for(&keep, keys, r))).is_ok()
+}
+
+/// `fill <target> vault:ask:<site>:<account>` (`vault.ask-owner`): the login for an account that already exists, which
+/// the vault doesn't hold. The owner is asked for it in their window, which opens its Add login form with the site and
+/// account filled in; the password goes from that form into the vault and never passes through the agent, its
+/// conversation or this reply. The ask is answered once the vault holds the login (`hands::login_added`), and the fill
+/// then goes on as `vault:<site>:<account>`. Asked only on a page the login may be typed into, so the owner is never
+/// asked for a password the node then refuses to type.
+async fn ask_for_login(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str, r: &vault::Ref) -> Result<(), Fail> {
+    if store::load_settings().paused {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, crate::outcome::PAUSED.into()));
+    }
+    let (named, args2, session2, r2, n) = (site.trim().to_string(), args.to_vec(), session.to_string(), r.clone(), node.clone());
+    let asked = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        if vault_can_fill(&n, &r2) {
+            return Ok(None);
+        }
+        let on = crate::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
+        let page = crate::browse::page_url(&on, Some(&crate::browse::tab_of(&session2))).ok_or("open the login page first")?;
+        if !r2.fits_page(&page) {
+            return Err(format!("{} is a login for {}, and this page isn't one it may be typed into (its own site, over https): open the sign-in page of {} first. The owner wasn't asked.", r2.name(), r2.site, r2.site));
+        }
+        // The owner's window shows the page of the session asking, under the ask.
+        crate::browse::to_front(&on, &session2);
+        Ok(Some(on))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let Some(on) = asked else { return Ok(()) };
+    if crate::hands::asks().iter().any(|x| x.site == on) {
+        return Err((StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")));
+    }
+    let watching = node.events.clone();
+    crate::hands::reach_owner(move || watching.watchers(), crate::hands::open_window, crate::hands::WINDOW_WAIT)
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let why = format!("add the login for {} on {} to the vault", r.account, r.site);
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: a.name.clone(),
+        site: on.clone(),
+        what: format!("Asked you to {why}"),
+        kind: "vault".into(),
+        result: "waiting".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    let events = node.events.clone();
+    let tab = crate::browse::tab_of(session);
+    let login = crate::hands::Login { site: r.site.clone(), account: r.account.clone() };
+    let answer = crate::hands::ask_login(&on, Some(&tab), &why, &a.name, std::time::Duration::from_secs(crate::hands::ASK_WAIT), login, |ask| {
+        events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
+        events.emit("activity", ());
+    })
+    .await
+    .ok_or((StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")))?;
+    match answer {
+        crate::hands::Answer::Done if vault::list().iter().any(|l| l.site == r.site && l.account == r.account) => Ok(()),
+        crate::hands::Answer::Done => Err((StatusCode::CONFLICT, format!("the owner answered, but the vault still has no login for {} on {}: nothing was filled. Tell the user.", r.account, r.site))),
+        crate::hands::Answer::Declined => Err((StatusCode::FORBIDDEN, format!("the owner declined to add the login for {} on {}: don't ask again straight away, tell the user", r.account, r.site))),
+        crate::hands::Answer::NoAnswer => {
+            node.events.emit("hands", json!({ "kind": "lapsed", "site": on }));
+            Err((StatusCode::REQUEST_TIMEOUT, format!("the owner didn't add the login for {} on {} in time, so nothing was filled: tell the user, and try again when they're there", r.account, r.site)))
+        }
+    }
 }
 
 /// `["ask_owner", what the agent needs]`: the page needs the owner (a sign-in the vault has no login for, a check only a
