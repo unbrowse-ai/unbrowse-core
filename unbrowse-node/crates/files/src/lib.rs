@@ -335,6 +335,9 @@ pub const ROUTE: Format = fields("route", "routes/<id>.json");
 pub const ACTIVITY: Format = fields("activity", "activity.jsonl (each line)");
 /// One line of what each call cost (`app/src/run.rs`): the rung it reached, and whether a browser ran.
 pub const MADE: Format = fields("made", "made.jsonl (each line)");
+/// One line of the repair log (`app/src/learn/repair.rs`): a repair of a route the node decided by itself, beside
+/// `made.jsonl`.
+pub const REPAIRS: Format = fields("repairs", "repairs.jsonl (each line)");
 pub const PRICING: Format = fields("pricing", "pricing.json");
 pub const HELD: Format = items("held", "held.json");
 // Agents and the vault.
@@ -440,6 +443,7 @@ pub const ALL: &[&Format] = &[
     &ROUTE,
     &ACTIVITY,
     &MADE,
+    &REPAIRS,
     &PRICING,
     &HELD,
     &AGENTS,

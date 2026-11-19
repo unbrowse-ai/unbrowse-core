@@ -10886,7 +10886,9 @@ mod tests {
         assert!(store::load_route(&old.id).is_none(), "the old route no longer stands");
         let retired = store::load_retired(&old.id).expect("the old route is retired");
         assert_eq!((serde_json::to_value(&retired.graph).unwrap(), retired.body.clone()), (serde_json::to_value(&old.graph).unwrap(), old.body.clone()), "retired as it was learned");
-        assert_eq!(store::took_the_place_of(&old.id).map(|r| r.id), Some(new));
+        assert_eq!(store::took_the_place_of(&old.id).map(|r| r.id), Some(new.clone()));
+        let rows = repair::logged();
+        assert_eq!(rows.iter().map(|r| (r.action.as_str(), r.result.as_str(), r.by.clone())).collect::<Vec<_>>(), [("relearn_in_call", "kept", Some(new))], "{rows:?}");
     }
 
     /// `REBUILD.md` "Next" item 8: where the ask walks its page after a call that fails, the drifted route is not learned
@@ -10917,7 +10919,31 @@ mod tests {
         let retired = store::load_retired(&old.id).expect("the old route is retired");
         assert_eq!(serde_json::to_value(&retired.graph).unwrap(), serde_json::to_value(&old.graph).unwrap(), "retired as it was learned");
         assert_eq!(store::took_the_place_of(&old.id).map(|r| r.id), Some(new.id.clone()));
-        assert_eq!(store::life_of(&old.id), Some(store::Life::Retired { by: Some(new.id) }));
+        assert_eq!(store::life_of(&old.id), Some(store::Life::Retired { by: Some(new.id.clone()) }));
+        // Each decision is a row of the repair log, with what it rests on.
+        let rows = repair::logged();
+        let said: Vec<(&str, &str, &str)> = rows.iter().map(|r| (r.route.as_str(), r.action.as_str(), r.result.as_str())).collect();
+        assert_eq!(said, [(old.id.as_str(), "relearn_behind", "begun"), (old.id.as_str(), "relearn_behind", "kept")]);
+        assert!(rows.iter().all(|r| r.cause.contains("410") && r.what == "search the shop"), "{rows:?}");
+        assert_eq!((rows[1].by.clone(), rows[1].life.as_str()), (Some(new.id), "retired"));
+    }
+
+    /// A call that may open no browser (`browser: never`) finds the site drifted: nothing learns it again, the route's
+    /// life is drifted, and the repair log says why.
+    #[test]
+    fn a_drifted_call_that_may_open_no_browser_marks_the_route_drifted_and_logs_why() {
+        let _old = crate::learn::own_asks::as_the_old_node();
+        store::scratch_home("drifted-shut");
+        let (base, _) = a_site_on_this_machine(a_shop_whose_search_moved);
+        let old = learned_by_example_on(&base, "/api/search");
+        let (handed, learner) = a_learner(&base, "/api/v2/search");
+        let chair = HashMap::from([("q".to_string(), "green chair".to_string())]);
+        let called = learning_again_by(learner, || crate::run::with_the_browser_shut(true, || crate::run::call(&old.id, &chair, "You"))).unwrap();
+        assert!(!called.ok && handed.borrow().is_empty(), "{:?}", called.error);
+        assert!(matches!(store::life_of(&old.id), Some(store::Life::Drifted { .. })), "{:?}", store::life_of(&old.id));
+        let rows = repair::logged();
+        assert_eq!(rows.iter().map(|r| (r.action.as_str(), r.result.as_str(), r.life.as_str())).collect::<Vec<_>>(), [("mark_drifted", "drifted", "drifted")], "{rows:?}");
+        assert!(rows[0].evidence.contains("no browser"), "{rows:?}");
     }
 
     /// A wall, a door's refusal or a site out of asks is no drift: the call fails and says what the site said, and

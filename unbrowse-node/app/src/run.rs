@@ -855,7 +855,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     }
     // One that may open no browser learns nothing again: the route is marked drifted, as its life now stands.
     if let Some(why) = drifted.as_deref().filter(|_| !ok && browser_shut()) {
-        crate::learn::repair::drifted(&route, why);
+        crate::learn::repair::drifted(&route, why, "the call may open no browser, so nothing learns it again");
     }
     if let Some(why) = drifted.filter(|_| !ok && !browser_shut() && !crate::learn::repair::walk_behind()) {
         match crate::learn::learned_again(&route, &values, who, node.as_deref()) {
@@ -863,13 +863,14 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                 eprintln!("   [call] {}: the site drifted, so the route was learned again from its plan, as {}", route.id, again.id);
                 let mut answered = crate::learn::not_learning_again(|| call_with(again.clone(), filled, who, None, asked_for, node))?;
                 answered.fell_back.insert(0, format!("the site no longer answered the route as it was learned ({why}), so the node learned it again from the page it was learned on, as route {}", again.id));
+                crate::learn::repair::learned_inside(&route, &why, &again.id);
                 answered.learned_again = Some(again.id);
                 return Ok(answered);
             }
             Err(not) => {
                 eprintln!("   [call] {}: the site drifted, and the route was not learned again: {not}", route.id);
                 fell_back.push(format!("the site no longer answered the route as it was learned ({why}), and it was not learned again: {not}"));
-                crate::learn::repair::drifted(&route, &why);
+                crate::learn::repair::drifted(&route, &why, &format!("learning it again inside the call failed: {not}"));
             }
         }
     }
