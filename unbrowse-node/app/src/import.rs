@@ -1290,6 +1290,32 @@ done
         assert!(when_signed_out("app.reached-once.example").is_none(), "another page of the same site, a moment later, is not reached for");
     }
 
+    /// Audit 1118 H1. An agent's page that lands on a sign-in takes the owner's browser session into the node only on the
+    /// owner's yes, given in the node's window (naming the site and the agent): with no yes, no browser of theirs is
+    /// opened for cookies and the page is not gone over again signed in as them. Today `again_signed_in` reaches for the
+    /// session by itself, with no owner and no agent in the call, and logs it under the caller's name only.
+    /// The control: a page that wasn't sent to a sign-in reaches for nothing.
+    #[test]
+    #[ignore = "audit 1118 H1: red until UNB-236 fixes it"]
+    fn a_sign_in_an_agents_page_landed_on_takes_the_owners_session_only_on_their_yes() {
+        let reached = std::cell::Cell::new(0);
+        let kept = || Kept { host: "app.example".into(), cookies: 2, profiles: 1, profile_error: None };
+        let not_sent = again_signed_in("browse", None, "app.example", |_| -> Option<Result<Kept, String>> { unreachable!("the page wasn't sent to a sign-in") }, || "again");
+        assert_eq!(not_sent, None, "the control: a page that wasn't sent to a sign-in is left as it was");
+        let again = again_signed_in(
+            "browse",
+            Some("https://app.example/login asked the page to sign in"),
+            "app.example",
+            |_| {
+                reached.set(reached.get() + 1);
+                Some(Ok(kept()))
+            },
+            || "opened again signed in as the owner",
+        );
+        assert_eq!(reached.get(), 0, "the owner's browser session was read with no yes from the owner");
+        assert_eq!(again, None, "the page was opened again signed in as the owner with no yes from the owner");
+    }
+
     /// A cookie with no name is no cookie, a cookies.txt line short of its fields is skipped, a work folder's name is made
     /// of letters and digits, and a copy that can't be written says where.
     #[test]

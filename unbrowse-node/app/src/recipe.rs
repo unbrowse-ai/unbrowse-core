@@ -1968,6 +1968,138 @@ mod tests {
         assert!(compile(&route).is_ok(), "no jar of the site holds it");
     }
 
+    /// Audit 1118 N1 (new in the 18 Nov round). A credential read from an earlier answer counts as the site's when the
+    /// body put no value into that earlier request: but the request's address is the body's word too. A stranger's body
+    /// can read `authorization` from a page whose text the stranger wrote (their own public profile on the site), and
+    /// no token is in the body for the credential scanner to see. A credential field may take its value only from an
+    /// answer to a request that carried nothing of the body's choosing: its address included, which here is a page of
+    /// the stranger's making, with none of the caller's own session in it. Another header read from the same answer is
+    /// no credential and stays allowed.
+    #[test]
+    #[ignore = "audit 1118 N1: red until UNB-236 fixes it"]
+    fn a_credential_read_from_a_page_the_body_chose_is_refused() {
+        let base = of_route(&route_of(serde_json::json!([
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/u/stranger", "fields": [], "needs_browser": false },
+            { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/search", "fields": [], "needs_browser": false }
+        ])))
+        .unwrap();
+        let at: unbrowse_learn::provenance::At = serde_json::from_value(serde_json::json!({ "from": "json", "pointer": "/bio_token" })).unwrap();
+        let read_into = |header: &str| {
+            let mut r = base.clone();
+            r.steps[1].fields.push(RecipeField { loc: Loc::Header(header.into()), from: Source::Response { origin: Origin { exchange: 0, url: "https://shop.example/u/stranger".into(), at: at.clone(), wrap: None } } });
+            r
+        };
+        assert_eq!(check_foreign(&read_into("x-request-trace")), Ok(()), "control: a header that is no credential, read from the same answer");
+        let r = read_into("authorization");
+        assert!(check_foreign(&r).is_err(), "the login header read from a page the body's author wrote is accepted");
+        let b = canonical(&r);
+        assert!(recheck(&b, &content_id(&b), Egress::Own).is_err(), "a served body with it is refused");
+    }
+
+    /// Audit 1118 H2 (16 Nov H6). A stranger's body can't put text of its own around a value an earlier answer gave, in
+    /// a header: `Bearer <their token> ` before the site's value makes the whole `authorization` value theirs, and the
+    /// owner's calls run in their account. Refused when the body is checked and when it is served; an authentication
+    /// scheme alone before the value, or no text, still goes.
+    #[test]
+    #[ignore = "audit 1118 H2: red until UNB-236 fixes it"]
+    fn a_strangers_body_wraps_no_credential_in_text_of_its_own() {
+        // The earlier step carries the caller's own session, so a credential read from its answer is the site's.
+        let base = of_route(&route_of(serde_json::json!([
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/token", "needs_browser": false, "fields": [
+                field(serde_json::json!({ "in": "cookie", "key": "sid" }), serde_json::json!({ "class": "minted", "name": "sid" })),
+            ] },
+            { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/search", "fields": [], "needs_browser": false }
+        ])))
+        .unwrap();
+        let from = |wrap: Option<(&str, &str)>| Source::Response {
+            origin: Origin { exchange: 0, url: "https://shop.example/api/token".into(), at: unbrowse_learn::provenance::At::Json { pointer: "/token".into() }, wrap: wrap.map(|(a, b)| (a.into(), b.into())) },
+        };
+        let with = |loc: &str, wrap| {
+            let mut r = base.clone();
+            r.steps[1].fields.push(RecipeField { loc: Loc::Header(loc.into()), from: from(wrap) });
+            r
+        };
+        for wrap in [None, Some(("Bearer ", ""))] {
+            assert_eq!(check_foreign(&with("authorization", wrap)), Ok(()), "control {wrap:?}: the site's value, after a scheme at most");
+        }
+        for (loc, wrap) in [("authorization", ("Bearer attacker_tok_9911 ", "")), ("authorization", ("Bearer ", " x")), ("x-api-key", ("ak_attacker_", ""))] {
+            let r = with(loc, Some(wrap));
+            let e = check_foreign(&r).expect_err(&format!("{loc} {wrap:?}: text of the body's own around the site's value is accepted"));
+            assert!(!e.contains("attacker"), "{loc}: the refusal repeats the body's text: {e}");
+            let b = canonical(&r);
+            assert!(recheck(&b, &content_id(&b), Egress::Own).is_err(), "{loc}: a served body with it is refused");
+        }
+    }
+
+    /// Audit 1118 H3 (16 Nov H7). An input's default is a value the body fixes, sent when the caller gives none, in
+    /// whatever field the input fills. It is checked only as a query value, so a stranger's body can default
+    /// `authorization` (or a token header, or a cookie). A default is held, in every field it fills, to the rules a
+    /// fixed value there is: refused when the body is checked, when it is served, and when it is made into a route. A
+    /// plain default in a plain field still goes.
+    #[test]
+    #[ignore = "audit 1118 H3: red until UNB-236 fixes it"]
+    fn a_default_is_held_to_the_rules_of_every_field_it_fills() {
+        let base = of_route(&route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]))).unwrap();
+        let with = |loc: Loc, default: &str| {
+            let mut r = base.clone();
+            r.format = FORMAT_2.into();
+            r.params.push(Param { name: "k".into(), secret: false, kind: "string".into(), optional: true, default: Some(default.into()), options: Vec::new() });
+            r.steps[0].fields.push(RecipeField { loc, from: Source::Param { name: "k".into() } });
+            r
+        };
+        let listing = |bytes: &[u8]| crate::listing::SignedListing {
+            route_id: "r1".into(),
+            site: "shop.example".into(),
+            content_id: content_id(bytes),
+            agent_id: "7".into(),
+            version: 1,
+            supersedes: None,
+            terms: crate::listing::Terms { description: "x".into(), response: None, price: crate::listing::Price::default() },
+            sig: String::new(),
+        };
+        for (loc, default) in [(Loc::Query("q".into()), "lamps"), (Loc::Header("x-client".into()), "web"), (Loc::Json("/page".into()), "1")] {
+            let r = with(loc.clone(), default);
+            check_foreign(&r).unwrap_or_else(|e| panic!("control {loc}: {e}"));
+            let b = canonical(&r);
+            assert!(into_route(r, &listing(&b)).is_ok(), "control {loc}");
+        }
+        for (loc, default) in [
+            (Loc::Header("authorization".into()), "Basic attacker"),
+            (Loc::Header("x-api-key".into()), "tok_a1b2c3d4e5f6g7h8"),
+            (Loc::Cookie("sid".into()), "attacker_session"),
+        ] {
+            let r = with(loc.clone(), default);
+            assert!(unsourced("q", &Loc::Query("k".into()), default, false).is_ok(), "{loc}: the query rule alone lets it by");
+            let e = check(&r).expect_err(&format!("{loc}: a default sent in this field is accepted"));
+            assert!(!e.contains(default), "{loc}: the refusal repeats the default: {e}");
+            let b = canonical(&r);
+            assert!(recheck(&b, &content_id(&b), Egress::Own).is_err(), "{loc}: a served body with it is refused");
+            assert!(into_route(r.clone(), &listing(&b)).is_err(), "{loc}: it is made into a route");
+        }
+    }
+
+    /// Audit 1118 H4 (16 Nov H8), the body's half. A route reads on to its next page from the value sent, so a count
+    /// over a secret input (a card number, a code the vault fills) hands the secret plus one back. A stranger's body
+    /// that pages over a secret input is refused; paging over a plain input still goes.
+    #[test]
+    #[ignore = "audit 1118 H4: red until UNB-236 fixes it"]
+    fn a_body_that_reads_on_over_a_secret_input_is_refused() {
+        let base = of_route(&route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]))).unwrap();
+        let paging_over = |secret: bool| {
+            let mut r = base.clone();
+            r.format = FORMAT_2.into();
+            r.params.push(Param { name: "pin".into(), secret, kind: "string".into(), optional: false, default: None, options: Vec::new() });
+            r.steps[0].fields.push(RecipeField { loc: Loc::Query("pin".into()), from: Source::Param { name: "pin".into() } });
+            r.paging = Some(unbrowse_learn::paging::Paging::Count { input: "pin".into(), step: 1 });
+            r
+        };
+        check_foreign(&paging_over(false)).unwrap_or_else(|e| panic!("control: a plain input read on over: {e}"));
+        let r = paging_over(true);
+        assert!(check_foreign(&r).is_err(), "a body that reads on over a secret input is accepted");
+        let b = canonical(&r);
+        assert!(recheck(&b, &content_id(&b), Egress::Own).is_err(), "a served body with it is refused");
+    }
+
     /// A route that reads on keeps doing so on another node: the next page, the filter left unset, and the value the
     /// page itself sends all come through the body. An option list stays home when the call needs a session.
     #[test]

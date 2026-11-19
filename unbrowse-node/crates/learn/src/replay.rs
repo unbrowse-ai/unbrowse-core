@@ -2154,6 +2154,71 @@ mod tests {
         let cookie = api.headers.iter().find(|(k, _)| k == "cookie").unwrap();
         assert_eq!(cookie.1, "_pxhd=px_ccc_333333");
     }
+
+    /// Audit 1118 H2 (16 Nov H6), the runner's half. A stranger's step that wraps a value an earlier answer gave in
+    /// text of its own, in a header, must not send that text: `Bearer <their token> ` before the site's value makes the
+    /// whole `authorization` value theirs. The node refuses such a step before anything is sent, or sends the site's
+    /// value alone; either way no header carries the body's own text. An authentication scheme alone before the value,
+    /// or none, is sent as it is.
+    #[test]
+    #[ignore = "audit 1118 H2: red until UNB-236 fixes it"]
+    fn a_strangers_credential_carries_no_text_of_its_own() {
+        /// A site that hands out a token and answers every other call with an empty list, remembering what it was sent.
+        struct Site {
+            seen: RefCell<Vec<Request>>,
+        }
+        impl Fetch for Site {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.seen.borrow_mut().push(req.clone());
+                let body = if req.url.path() == "/api/token" { r#"{"token":"site_tok_7f3a9c"}"# } else { r#"{"items":[]}"# };
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(body.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            }
+        }
+        let graph = |loc: &str, wrap: Option<(&str, &str)>| -> Graph {
+            let mut origin = serde_json::json!({ "exchange": 0, "url": "https://shop.example/api/token", "at": { "from": "json", "pointer": "/token" } });
+            if let Some((before, after)) = wrap {
+                origin["wrap"] = serde_json::json!([before, after]);
+            }
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/token", "fields": [], "needs_browser": false },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/list", "needs_browser": false, "foreign": true, "fields": [
+                    { "loc": { "in": "header", "key": loc }, "class": "derived", "origin": origin },
+                ] },
+            ] }))
+            .unwrap()
+        };
+        let sent_in = |graph: &Graph, loc: &str| -> Vec<String> {
+            let mut site = Site { seen: RefCell::new(vec![]) };
+            let _ = replay(graph, &HashMap::new(), &mut site);
+            let seen = site.seen.borrow();
+            seen.iter().flat_map(|r| r.headers.iter()).filter(|(k, _)| k.eq_ignore_ascii_case(loc)).map(|(_, v)| v.clone()).collect()
+        };
+        assert_eq!(sent_in(&graph("authorization", None), "authorization"), ["site_tok_7f3a9c"], "control: the site's value as it gave it");
+        assert_eq!(sent_in(&graph("authorization", Some(("Bearer ", ""))), "authorization"), ["Bearer site_tok_7f3a9c"], "control: after a scheme");
+        for (loc, wrap) in [
+            ("authorization", ("Bearer attacker_tok_9911 ", "")),
+            ("authorization", ("Bearer ", " attacker_tok_9911")),
+            ("x-api-key", ("ak_attacker_", "")),
+        ] {
+            let sent = sent_in(&graph(loc, Some(wrap)), loc);
+            assert!(sent.iter().all(|v| !v.contains("attacker")), "{loc} {wrap:?}: the step sent text of the route's own: {sent:?}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -4387,6 +4387,29 @@ mod tests {
         assert!(!holds_a_secret("show2.example", "https://show2.example/feed"));
     }
 
+    /// Audit 1118 H5 (16 Nov H11). A hold is per value and page, and ends only when its browser closes: filling one
+    /// login on page after page, or other logins after it, never frees the first page with the password still in its
+    /// field. Ported from c7b1a22b.
+    #[test]
+    #[ignore = "audit 1118 H5: red until UNB-236 fixes it"]
+    fn a_held_password_stays_held_while_its_page_is_open() {
+        let site = "again.example";
+        let login = |n: usize| (format!("document:G{n}"), format!("https://again.example/login/{n}"));
+        for n in 1..=12 {
+            let (doc, at) = login(n);
+            hold_secret(site, "Again-Pass-61", "vault:again.example:me", &doc, &at);
+        }
+        for n in 12..=20 {
+            hold_secret(site, &format!("Other-Pass-{n:02}"), "vault:again.example:other", &format!("document:O{n}"), "https://again.example/other");
+        }
+        let freed: Vec<usize> = (1..=12).filter(|n| !holds_at(site, Some(&format!("document:G{n}")), "https://again.example/feed")).collect();
+        let secrets_said = secrets_of(site).iter().filter(|(s, _)| s == "Again-Pass-61").count();
+        FILLED.locked().retain(|(s, ..)| s != site);
+        PLACES.locked().retain(|p| p.site != site);
+        assert!(freed.is_empty(), "pages let go while still open: {freed:?}");
+        assert!(secrets_said >= 1, "the password left the hold list");
+    }
+
     /// The second line behind the hold: a password said back as markup, a JSON string, or base64 (whole, or inside
     /// a longer encoding at any offset) comes back as its login's name.
     #[test]
