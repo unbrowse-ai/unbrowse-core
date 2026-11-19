@@ -10,6 +10,9 @@
 //   census-explained <file>                            every call that needed a browser says what binds it
 //   graph-nodes <doc>                                  every node id the doc's table names is in the design graph
 //   doc-rows <doc> <key>...                            the doc has a table row for each key
+//   selfbuild-fixture [--no-repair]                    the self-build loop, on local pages and a stand-in node, repairs a
+//                                                      deliberately broken route, reverts a repair that does not hold,
+//                                                      counts a wall and an outage apart, and asks nothing on a rerun
 //   self-test                                          every mode passes its passing fixture and fails its failing one
 //
 // HARNESS_CARGO names the cargo command (default `cargo`): a host that cannot build the node runs it in a container.
@@ -190,6 +193,29 @@ function graphNodes([doc]) {
   return `${named.size} node id(s) found in the design graph`;
 }
 
+// The self-build loop (selfbuild.py fixture), judged by what it wrote and what the node holds, not by its own counts.
+function selfbuildFixture(args) {
+  const r = run('python3', ['-I', join(here, 'selfbuild.py'), 'fixture', ...args], here);
+  let said;
+  try { said = JSON.parse(r.out.trim().split('\n').filter(Boolean).pop()); } catch { refuse(`the loop said no JSON (exit ${r.status})\n${tail(r.out)}`); }
+  if (r.status !== 0 || !said.ok) refuse(`the loop failed: ${said.error || r.status}`);
+  const lines = readFileSync(join(said.out, 'decision.tsv'), 'utf8').trim().split('\n').slice(1).map((l) => l.split('\t'));
+  const ending = Object.fromEntries(lines.filter((c) => c[2] === 'end').map((c) => [c[1], c[6]]));
+  const want = { steady: 'passed', moved: 'kept', flaky: 'reverted', walled: 'apart:wall', gone: 'apart:gone' };
+  const wrong = Object.entries(want).filter(([site, end]) => ending[site] !== end).map(([site, end]) => `${site}: ${ending[site] || 'no ending'}, not ${end}`);
+  if (wrong.length) refuse(`decision.tsv ends otherwise:\n${wrong.join('\n')}`);
+  if (!lines.some((c) => c[1] === 'moved' && c[2] === 'why' && c[3] === 'cause drifted')) refuse('no row reads the broken route as drifted');
+  const rows = readFileSync(join(said.home, 'repairs.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const broken = said.broken.moved;
+  const kept = rows.find((x) => x.route === broken && x.action === 'relearn_behind' && x.result === 'kept');
+  if (!rows.some((x) => x.route === broken && x.result === 'begun') || !kept || !kept.by) refuse(`the node's repair log holds no begun and kept rows for ${broken}`);
+  if (!existsSync(join(said.home, 'routes', `${kept.by}.json`))) refuse(`the route that replaced ${broken} (${kept.by}) is not on the node`);
+  if (existsSync(join(said.home, 'routes', `${broken}.json`))) refuse(`the broken route ${broken} still stands`);
+  if (!existsSync(join(said.home, 'routes', `${said.broken.flaky}.json`))) refuse(`the reverted route ${said.broken.flaky} was not put back`);
+  if (!(said.first.asks > 0) || said.rerun.asks !== 0) refuse(`a rerun asked ${said.rerun.asks} time(s); it must ask none`);
+  return `broken route ${broken} drifted and was replaced by ${kept.by}; ${said.first.asks} asks, then 0 on the rerun; walls and outages apart`;
+}
+
 function selfTest() {
   const fx = join(here, 'fixtures');
   const me = fileURLToPath(import.meta.url);
@@ -217,16 +243,20 @@ function selfTest() {
     ['graph-nodes', [join(fx, 'docs', 'table.md')], true, { UNBROWSE_GRAPH: join(fx, 'graph') }],
     ['graph-nodes', [join(fx, 'docs', 'unknown-node.md')], false, { UNBROWSE_GRAPH: join(fx, 'graph') }],
     ['graph-nodes', [join(fx, 'docs', 'no-nodes.md')], false, { UNBROWSE_GRAPH: join(fx, 'graph') }],
+    ['selfbuild-fixture', [], true],
+    ['selfbuild-fixture', ['--no-repair'], false],
   ];
   const wrong = [];
+  const greens = new Set();
   for (const [mode, args, shouldPass, env] of cases) {
     const r = run(process.execPath, [me, mode, ...args], here, env || {});
     const green = r.status === 0 && r.out.includes(`HARNESS_GREEN ${mode}`);
+    if (shouldPass && green) greens.add(`HARNESS_GREEN ${mode}`);
     const marked = r.out.includes('HARNESS_GREEN');
     if (shouldPass ? !green : r.status === 0 || marked) wrong.push(`${mode} ${args.map((a) => a.replace(fx, 'fixtures')).join(' ')}: expected ${shouldPass ? 'green' : 'a refusal'}`);
   }
   if (wrong.length) refuse(`the runner misjudged ${wrong.length} of ${cases.length} cases:\n${wrong.join('\n')}`);
-  return `${cases.length} cases judged right`;
+  return `${[...greens].join('\n')}\n${cases.length} cases judged right, each mode green on its passing fixture and refused on its failing one`;
 }
 
 const modes = {
@@ -238,6 +268,7 @@ const modes = {
   'census-explained': censusExplained,
   'graph-nodes': graphNodes,
   'doc-rows': docRows,
+  'selfbuild-fixture': selfbuildFixture,
   'self-test': selfTest,
 };
 
