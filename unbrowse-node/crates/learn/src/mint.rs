@@ -509,6 +509,9 @@ pub struct BrowserMint {
     pub frames: Option<agent_browser_core::screencast::FrameSink>,
     /// The session the node keeps for the site, which the walk's browser starts with (`MintOptions::cookies`).
     pub seed: Vec<agent_browser_core::session::SeedCookie>,
+    /// A light engine the walk tries first, as a CDP endpoint (the node's own Obscura): the walk climbs to Chrome only
+    /// when the light engine fails or its walk ends on a wall (`climb_for`). None: Chrome walks, as before.
+    pub light: Option<String>,
 }
 
 /// Passes a site's front door, returning the session it mints.
@@ -960,6 +963,44 @@ mod navigates_tests {
 pub struct Sighting {
     pub trace: crate::trace::Trace,
     pub session: MintedSession,
+    /// Which engine made the walk, and why that one.
+    pub walked_by: Walker,
+}
+
+/// The engine that made a walk: the light engine, the browser named by `cdp_endpoint`, or Chrome; and, when Chrome
+/// walked after another was tried, why. Nothing climbs or falls back without it being said here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Walker {
+    pub engine: String,
+    pub why: Option<String>,
+}
+
+impl Walker {
+    fn chrome(why: Option<String>) -> Self {
+        Walker { engine: "chrome".into(), why }
+    }
+}
+
+/// Whether a light engine's walk should be made again by Chrome, and why: the walk saw no document of the site, the
+/// page's own document is a wall (`refusal::read`) or a refusal, or the walk kept no body for it. An iframe's
+/// document is not the page (its refusal is the iframe's), so it never makes the walk climb. None: the light walk
+/// stands.
+pub fn climb_for(trace: &crate::trace::Trace, asked: &url::Url) -> Option<String> {
+    let site = crate::identity::site_of(asked.host_str().unwrap_or_default());
+    let page = trace
+        .exchanges
+        .iter()
+        .filter(|e| e.resource_type.as_deref() == Some("Document") && e.main_frame != Some(false))
+        .rfind(|e| e.url.host_str().is_some_and(|h| crate::identity::on_site(h, &site)));
+    let Some(page) = page else { return Some("the light engine saw no document of the site".into()) };
+    let body = page.response_body.as_deref().unwrap_or_default();
+    if let Some(wall) = crate::refusal::read(&crate::refusal::Answer { status: page.status, body, url: &page.url, asked: Some(asked) }) {
+        return Some(format!("the light engine's walk ended on a wall ({wall:?}, {})", page.status));
+    }
+    if page.status >= 400 {
+        return Some(format!("the light engine's walk ended on {}", page.status));
+    }
+    body.trim().is_empty().then(|| "the light engine's walk kept no body for the page".into())
 }
 
 impl BrowserMint {
@@ -970,15 +1011,55 @@ impl BrowserMint {
     pub fn sight(&mut self, root: &str) -> Result<Sighting, MintError> {
         let at = url::Url::parse(root).map_err(|e| MintError::Browser(format!("{root}: {e}")))?;
         let _visit = crate::hold::visit(&at).map_err(MintError::Browser)?;
+        // The ladder's first rung: the light engine, with nothing to fall back to inside it. Its walk stands unless it
+        // failed or ended on a wall (`climb_for`); then Chrome walks the page, and the sighting says why.
+        let mut climbed = None;
+        if let Some(light) = self.light.clone().filter(|_| self.cdp_endpoint.is_none()) {
+            let _ = std::fs::remove_dir_all(&self.capture_dir);
+            match self.sight_through(&at, &light) {
+                Ok(sighting) => match climb_for(&sighting.trace, &at) {
+                    None => return Ok(sighting),
+                    Some(why) => climbed = Some(why),
+                },
+                Err(e) => climbed = Some(format!("the light engine did not walk the page: {e}")),
+            }
+            eprintln!("[ladder] {}: Chrome walks it", climbed.as_deref().unwrap_or_default());
+        }
+        let mut sighting = self.sight_chrome(root)?;
+        if climbed.is_some() {
+            sighting.walked_by.why = climbed;
+        }
+        Ok(sighting)
+    }
+
+    /// The light engine's walk of `at`, through its endpoint and nothing else: no browser is launched if it fails.
+    fn sight_through(&mut self, at: &url::Url, endpoint: &str) -> Result<Sighting, MintError> {
+        let kept = self.cdp_endpoint.replace(endpoint.to_string());
+        let walked = self.mint_or_clear(at);
+        self.cdp_endpoint = kept;
+        let session = walked?.ok_or_else(|| MintError::Browser(format!("nothing answered at {endpoint}")))?;
+        let trace = crate::walk::trace_from_walk(&self.capture_dir, &self.session)
+            .ok_or_else(|| MintError::Browser("the light engine's walk left no capture".into()))?;
+        Ok(Sighting { trace, session, walked_by: Walker { engine: format!("light {endpoint}"), why: None } })
+    }
+
+    /// The walk as it was before the ladder: the browser `cdp_endpoint` names, else the engine's Chrome, else the
+    /// browser program's. A named browser that does not walk is said, not passed over.
+    fn sight_chrome(&mut self, root: &str) -> Result<Sighting, MintError> {
         let _ = std::fs::remove_dir_all(&self.capture_dir);
         // The linked engine first, as `mint` does: one library call walks the root with capture on. The CLI below is
         // the fallback for a machine where the engine can't launch Chrome.
         if let Ok(url) = url::Url::parse(root) {
             if let Some(session) = self.mint_or_clear(&url)? {
                 if let Some(trace) = crate::walk::trace_from_walk(&self.capture_dir, &self.session) {
-                    return Ok(Sighting { trace, session });
+                    let engine = self.cdp_endpoint.clone().map_or_else(|| "chrome".to_string(), |e| format!("browser at {e}"));
+                    return Ok(Sighting { trace, session, walked_by: Walker { engine, why: None } });
                 }
             }
+        }
+        let fell_back = self.cdp_endpoint.clone().map(|e| format!("the browser at {e} did not walk the page; the browser program's Chrome did"));
+        if let Some(why) = &fell_back {
+            eprintln!("[walk] {why}");
         }
         let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {
@@ -998,7 +1079,9 @@ impl BrowserMint {
             // The walk settled inside the poll budget: the sidecar was attached
             // from the start, so this pass already captured the page whole and
             // no second pass is needed. A door settles too, once it stops logging: it is not the walk.
-            return Ok(Self::finish_sighting(self, &ab, url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from)).as_deref().unwrap_or_default()));
+            let mut s = Self::finish_sighting(self, &ab, url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from)).as_deref().unwrap_or_default());
+            s.walked_by = Walker::chrome(fell_back);
+            return Ok(s);
         }
         if at_a_door(&ab, &asked)? {
             // Escalate to headed: a person can pass the challenge.
@@ -1010,7 +1093,9 @@ impl BrowserMint {
         ab(&["open", root])?;
         wait_settled(&ab, &self.capture_dir, 12)?;
         ab(&["get", "url"])?;
-        Ok(Self::finish_sighting(self, &ab, url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from)).as_deref().unwrap_or_default()))
+        let mut s = Self::finish_sighting(self, &ab, url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from)).as_deref().unwrap_or_default());
+        s.walked_by = Walker::chrome(fell_back);
+        Ok(s)
     }
 
     /// Reads the capture back as a sighting: the trace plus the session values.
@@ -1031,10 +1116,10 @@ impl BrowserMint {
             session.judged = false;
         }
         match trace {
-            Ok(trace) => Sighting { trace, session },
+            Ok(trace) => Sighting { trace, session, walked_by: Walker::chrome(None) },
             // An unparseable capture still yields the session; the caller's
             // rebuild reports the missing target.
-            Err(_) => Sighting { trace: crate::trace::Trace { exchanges: Vec::new(), inputs: Vec::new() }, session },
+            Err(_) => Sighting { walked_by: Walker::chrome(None), trace: crate::trace::Trace { exchanges: Vec::new(), inputs: Vec::new() }, session },
         }
     }
 }
@@ -1934,6 +2019,47 @@ mod tests {
         (program.to_string_lossy().into_owned(), log)
     }
 
+    fn exchange(url: &str, status: u16, body: &str, main_frame: Option<bool>) -> crate::trace::Exchange {
+        crate::trace::Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers: vec![],
+            response_body: Some(body.into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame,
+        }
+    }
+
+    /// The ladder climbs to Chrome only for what the light engine could not get past: a page that is a wall or a
+    /// refusal, no document of the site at all, or a page kept with no body. A page of the site stands, and an
+    /// iframe's refusal (an ad, a sensor answering 429) is the iframe's, never the page's, so it does not climb.
+    #[test]
+    fn an_engine_ladder_climbs_only_for_a_challenge() {
+        let asked: url::Url = "https://shop.example.com/search?q=lamp".parse().unwrap();
+        let trace = |exchanges| crate::trace::Trace { exchanges, inputs: vec![] };
+        let page = r#"<html><head><title>Lamps</title></head><body><a href="/lamps/1">Brass lamp</a><a href="/lamps/2">Desk lamp</a><p>Two lamps</p></body></html>"#;
+        let check = r#"<html><head><title>One moment</title></head><body><script src="/check.js"></script><p>Checking.</p></body></html>"#;
+
+        assert_eq!(climb_for(&trace(vec![exchange("https://shop.example.com/search?q=lamp", 200, page, Some(true))]), &asked), None, "a page of the site stands");
+        let walled = climb_for(&trace(vec![exchange("https://shop.example.com/search?q=lamp", 403, check, Some(true))]), &asked);
+        assert!(walled.as_deref().is_some_and(|w| w.contains("wall")), "{walled:?}");
+        let iframe = trace(vec![
+            exchange("https://shop.example.com/search?q=lamp", 200, page, Some(true)),
+            exchange("https://shop.example.com/sensor/frame", 429, "", Some(false)),
+        ]);
+        assert_eq!(climb_for(&iframe, &asked), None, "an iframe's refusal is not the page's");
+        let none = climb_for(&trace(vec![exchange("https://captcha.example.net/c", 200, check, Some(true))]), &asked);
+        assert!(none.as_deref().is_some_and(|w| w.contains("no document")), "{none:?}");
+        let empty = climb_for(&trace(vec![exchange("https://shop.example.com/search?q=lamp", 200, "", Some(true))]), &asked);
+        assert!(empty.as_deref().is_some_and(|w| w.contains("no body")), "{empty:?}");
+        let refused = climb_for(&trace(vec![exchange("https://shop.example.com/search?q=lamp", 503, page, Some(true))]), &asked);
+        assert!(refused.is_some(), "a refusal with a page still climbs");
+    }
+
     fn a_mint(browser: String, dir: &std::path::Path) -> BrowserMint {
         BrowserMint {
             browser,
@@ -1945,6 +2071,7 @@ mod tests {
             profile: None,
             try_controls: false,
             frames: None,
+            light: None,
             seed: Vec::new(),
         }
     }

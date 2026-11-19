@@ -300,7 +300,10 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
         frames: None,
         // The session the node keeps for the site: what an agent signed in to by browsing, or the owner imported. A
         // session cookie dies with the browser that got it, and a walk often launches a new one (spec §104).
-        seed: kept_session(&host),
+        // A light engine the walk tries first (the node's own Obscura, as a CDP endpoint): Chrome walks only when it
+        // fails or its walk ends on a wall (`mint::climb_for`).
+        light: std::env::var("UNBROWSE_LIGHT_ENGINE").ok().filter(|s| !s.trim().is_empty()),
+            seed: kept_session(&host),
     };
     let log = capture_dir.join(format!("{session}.jsonl"));
     let done = AtomicBool::new(false);
@@ -6245,7 +6248,8 @@ fn try_the_page(id: &str) {
         user_agent: None,
         cdp_endpoint: None,
         frames: None,
-        seed: Vec::new(),
+        light: None,
+            seed: Vec::new(),
     };
     let walked = url::Url::parse(&route.root).ok().map(|u| mint.mint(&u));
     let trace = walked.filter(Result::is_ok).and_then(|_| trace_from_walk(&dir, &session));
