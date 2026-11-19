@@ -1013,23 +1013,38 @@ impl BrowserMint {
         let _visit = crate::hold::visit(&at).map_err(MintError::Browser)?;
         // The ladder's first rung: the light engine, with nothing to fall back to inside it. Its walk stands unless it
         // failed or ended on a wall (`climb_for`); then Chrome walks the page, and the sighting says why.
-        let mut climbed = None;
-        if let Some(light) = self.light.clone().filter(|_| self.cdp_endpoint.is_none()) {
-            let _ = std::fs::remove_dir_all(&self.capture_dir);
-            match self.sight_through(&at, &light) {
-                Ok(sighting) => match climb_for(&sighting.trace, &at) {
-                    None => return Ok(sighting),
-                    Some(why) => climbed = Some(why),
-                },
-                Err(e) => climbed = Some(format!("the light engine did not walk the page: {e}")),
-            }
-            eprintln!("[ladder] {}: Chrome walks it", climbed.as_deref().unwrap_or_default());
-        }
+        let _ = std::fs::remove_dir_all(&self.capture_dir);
+        let climbed = match self.light_walk(&at) {
+            Some(Ok(sighting)) => return Ok(sighting),
+            Some(Err(why)) => Some(why),
+            None => None,
+        };
         let mut sighting = self.sight_chrome(root)?;
         if climbed.is_some() {
             sighting.walked_by.why = climbed;
         }
         Ok(sighting)
+    }
+
+    /// The ladder's first rung, shared by `sight` and `mint`: the light engine's walk of `at`, if one is set (and no
+    /// browser is named by `cdp_endpoint`). `Ok`: its walk stands. `Err(why)`: it failed or ended on a wall
+    /// (`climb_for`), its capture is set aside, and Chrome walks the page. Both are said in the log.
+    fn light_walk(&mut self, at: &url::Url) -> Option<Result<Sighting, String>> {
+        let light = self.light.clone().filter(|_| self.cdp_endpoint.is_none())?;
+        let why = match self.sight_through(at, &light) {
+            Ok(sighting) => match climb_for(&sighting.trace, at) {
+                None => {
+                    eprintln!("[ladder] {at}: the light engine walked it");
+                    return Some(Ok(sighting));
+                }
+                Some(why) => why,
+            },
+            Err(e) => format!("the light engine did not walk the page: {e}"),
+        };
+        eprintln!("[ladder] {at}: {why}: Chrome walks it");
+        // The light walk's capture is not this walk's: Chrome's is read in its place.
+        let _ = std::fs::remove_file(self.capture_dir.join(format!("{}.jsonl", self.session)));
+        Some(Err(why))
     }
 
     /// The light engine's walk of `at`, through its endpoint and nothing else: no browser is launched if it fails.
@@ -1807,6 +1822,10 @@ impl BrowserMint {
 impl Mint for BrowserMint {
     fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
         let _visit = crate::hold::visit(url).map_err(MintError::Browser)?;
+        // The engine ladder, as in `sight`: the light engine first, Chrome below only when it cannot get past.
+        if let Some(Ok(sighting)) = self.light_walk(url) {
+            return Ok(sighting.session);
+        }
         // In-process first: the engine is linked (agent-browser-core), so the
         // mint is a library call — launch, walk, harvest — with no daemon, no
         // socket, and no launch-frozen environment. The CLI path below stays as
