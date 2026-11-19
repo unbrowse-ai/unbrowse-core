@@ -1518,6 +1518,9 @@ fn json_bytes(c: char) -> usize {
     }
 }
 
+/// An object of more members than this, each larger than its share of a reply, is cut as a list is: by its members.
+const MANY_MEMBERS: usize = 20;
+
 /// A text shorter than this is never cut: it is a value, not a body.
 const SHORT_TEXT: usize = 1000;
 
@@ -1563,6 +1566,30 @@ fn fit(v: serde_json::Value, budget: usize, at: &str, path: &str, named: &[&str]
             // A member the caller named, or one a named field sits in, is kept first: the rest are left what it leaves.
             let is_named = |p: &str| named.iter().any(|n| *n == p || n.starts_with(&format!("{p}.")) || n.starts_with(&format!("{p}[]")));
             let firsts: Vec<usize> = (0..members.len()).filter(|&i| is_named(&paths[i])).collect();
+            // Hundreds of records filed by id (a map, not a list) can't each be cut to a share smaller than one of
+            // them: each came back whole and the reply went out at three times its budget. Such a map is a list: it
+            // keeps the members the caller named, then its first others whole while they fit, and says how many.
+            let mut sizes: Vec<usize> = members.iter().map(|(_, _, s)| *s).collect();
+            sizes.sort_unstable();
+            if members.len() > MANY_MEMBERS && sizes[sizes.len() / 2] > room / members.len() {
+                let total = members.len();
+                let entry = |k: &str, s: usize| size(&Value::String(k.to_string())) + 1 + s + 1;
+                let mut used = 2 + firsts.iter().map(|&i| entry(&members[i].0, members[i].2)).sum::<usize>();
+                let mut out = serde_json::Map::new();
+                let mut full = false;
+                for (i, (k, v, s)) in members.into_iter().enumerate() {
+                    if firsts.contains(&i) {
+                        out.insert(k, v);
+                    } else if !full && used + entry(&k, s) <= budget {
+                        used += entry(&k, s);
+                        out.insert(k, v);
+                    } else {
+                        full = true;
+                    }
+                }
+                cuts.insert(cuts.iter().position(|c| c.at.starts_with(&format!("{at}/"))).unwrap_or(cuts.len()), Cut { at: at.to_string(), kept: out.len(), total, unit: "items" });
+                return Value::Object(out);
+            }
             let mut share = vec![0usize; members.len()];
             // Max-min fair shares: the smallest members first, each kept whole while it fits its share; the named
             // ones among themselves first, then the rest.
@@ -2164,6 +2191,25 @@ mod tests {
     /// Every call leaves one line saying what it cost (`learn.rung`): the highest rung it reached, each answering
     /// step's rung, whether a browser ran and how many requests it sent to a model. A plain route against a site that
     /// answers is the first rung, with no browser and no model; the line names the route and site, nothing it sent.
+    /// The answer that exposed it (Carousell's search page, UNB-208 step 8): the page's own state files the site's
+    /// category directory as a map of 725 small members keyed by id, beside the listings. Each member got a share of the
+    /// reply smaller than itself, none could be cut, and the reply went out at 111 KB, three times what a reply carries,
+    /// saying it was cut with nothing cut. A map of many members keeps its first ones that fit, as a list does, and says
+    /// how many of them it kept; a member the caller named is kept first.
+    #[test]
+    fn an_object_of_many_small_members_is_cut_to_what_a_reply_carries() {
+        let directory: serde_json::Map<String, serde_json::Value> = (0..725).map(|i| (format!("{}", 1000 + i), serde_json::json!({ "deep_link": format!("https://www.shop.example/categories/category-number-{i}/"), "image_url": format!("https://media.shop.example/categories/photos/{i}_thumbnail.png") }))).collect();
+        let answer = serde_json::json!({ "Collection": { "collections": directory }, "Listing": { "results": [{ "title": "Desk lamp", "price": "S$20" }] } });
+        assert!(size(&answer) > REPLY_BUDGET * 3, "{}", size(&answer));
+        let (kept, cut) = fit_reply(answer, REPLY_BUDGET, &["Listing.results[].title".to_string()]);
+        let (kept_bytes, total, cuts, _) = cut.expect("cut");
+        assert!(kept_bytes <= REPLY_BUDGET + REPLY_BUDGET / 10, "{kept_bytes} of {total}: {cuts:?}");
+        let members = kept["Collection"]["collections"].as_object().unwrap().len();
+        assert!(members > 0 && members < 725, "{members} members kept");
+        assert!(cuts.iter().any(|c| c.at == "/Collection/collections" && c.kept == members && c.total == 725), "{cuts:?}");
+        assert_eq!(kept["Listing"]["results"][0]["title"], "Desk lamp", "the named field is kept");
+    }
+
     #[test]
     fn a_calls_log_line_says_its_highest_rung_and_whether_a_browser_ran() {
         let home = store::scratch_home("run-made");
