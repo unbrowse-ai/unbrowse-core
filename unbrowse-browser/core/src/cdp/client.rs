@@ -1117,6 +1117,13 @@ mod tests {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // A crash on a tab nothing waits on, and one that names no tab: neither ends anything.
+            for crash in [
+                json!({"method": "Inspector.targetCrashed", "params": {}, "sessionId": "idle"}),
+                json!({"method": "Inspector.targetCrashed", "params": {}}),
+            ] {
+                ws.send(Message::Text(crash.to_string())).await.unwrap();
+            }
             let mut ids = std::collections::HashMap::new();
             for _ in 0..2 {
                 let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
@@ -1156,7 +1163,11 @@ mod tests {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            while let Some(Ok(_)) = ws.next().await {}
+            // Two calls it never answers, then it holds the line until the client closes it.
+            for _ in 0..2 {
+                let _ = ws.next().await;
+            }
+            let _ = ws.next().await;
         });
         let client = CdpClient::connect(&url).await.unwrap();
         let timed_out = client
@@ -1173,7 +1184,7 @@ mod tests {
         assert!(dropped.is_err(), "the caller stopped waiting");
         assert!(client.waiting_on.lock().unwrap().is_empty(), "a dropped call leaves nothing waiting");
         client.close().await;
-        server.abort();
+        server.await.unwrap();
     }
 
     #[tokio::test]
