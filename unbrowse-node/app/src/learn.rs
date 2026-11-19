@@ -7627,7 +7627,8 @@ fn kept_secret(session: &unbrowse_learn::session::Session, value: &str, after: f
 /// Routes that match an agent's words, best first (`rank`): by what they do, their site, their path and the fields their
 /// answer holds. No words lists them all.
 pub fn search(query: &str) -> Vec<Route> {
-    rank::ranked(query, store::load_routes(), doc_of)
+    // Ranked as the cache holds them, and only the ones that match are copied out.
+    rank::ranked(query, store::load_routes_shared(), |r| doc_of(r)).iter().map(|r| store::relabeled(r)).collect()
 }
 
 /// What a route is found by: what it does, its site and its path, and the names of the fields its recorded answer holds.
