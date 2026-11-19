@@ -514,7 +514,7 @@ def cause_of(findings=(), outcome=None, error=None, drifted=None):
     drifted (`drifted`, a row's cause), the node's outcome word, the error the reply carries, the route's own record of
     its last failed call, then the route's x-ray findings (a break before a risk). Returns (cause, what it was read from)."""
     if drifted:
-        return 'drifted', 'the repair log: %s' % str(drifted)[:120]
+        return 'drifted', 'the repair log: %s' % re.sub(r'https?://\S+', '<address>', str(drifted))[:120]
     if outcome in CAUSE_OF_OUTCOME:
         return CAUSE_OF_OUTCOME[outcome], 'the outcome %s' % outcome
     by_error = cause_of_error(error)
