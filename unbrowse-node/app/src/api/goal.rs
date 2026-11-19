@@ -13,7 +13,14 @@ use crate::outcome::{Outcome, Said};
 pub(crate) async fn do_goal_said(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Failed> {
     // `browser: never` holds for everything the ask does, the routes it calls as much as the pages it would walk.
     let shut = matches!(crate::browsers::Use::parse(&body.browser), Ok(crate::browsers::Use::Never));
-    let mut r = call::with_the_browser_shut(shut, do_goal_unsaid(node, a, body)).await;
+    // An ask with a page to walk repairs a drifted route behind its answer, from that walk (`learn::repair`); one that
+    // may open no browser walks nothing, and its calls learn nothing again.
+    let begun = (!shut && !body.url.trim().is_empty()).then(crate::learn::repair::Begun::default);
+    let mut r = call::with_the_browser_shut(shut, call::with_the_walk_behind(begun.clone(), do_goal_unsaid(node, a, body))).await;
+    // A repair the ask began and its walk never ended (the ask ended before one learned) is ended, the route as it was.
+    if let Some(begun) = begun {
+        crate::learn::repair::end_unended(&begun);
+    }
     crate::outcome::stamp("unbrowse_do", &mut r);
     r
 }
@@ -525,6 +532,11 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             }
         };
     };
+    // The walk that answered the ask is the sighting a route that drifted in it is learned again from: the route the
+    // walk learned takes its place, or, where it learned none, the route stands as it was (`learn::repair::end`).
+    if let Some(begun) = call::walk_behind() {
+        crate::learn::repair::end(&begun, learned.as_ref().map(|(route, _, _)| route).map_err(|why| why.to_string()));
+    }
     let mut reply = match learned {
         Ok((route, by, r)) => {
             // A route that does the goal for the pages older ones were learned on too takes their place.

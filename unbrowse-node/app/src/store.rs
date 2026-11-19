@@ -498,7 +498,21 @@ pub struct Route {
     /// and what shrinking left out. The node's own record, for a later look to read; never shared, stripped as the body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<Checked>,
+    /// A repair the node has begun and not ended: the route's call found the site drifted, and it is learned again
+    /// from the walk that answers the ask (`learn::repair`). Written before that walk, so a node stopped mid-repair
+    /// finds it on the route and ends it at the next call. The node's own record, never shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<Repair>,
     pub graph: Graph,
+}
+
+/// A repair begun on a route (`Route::repair`): why, and when.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Repair {
+    /// What the site answered that says it drifted.
+    pub cause: String,
+    /// When it was begun (seconds).
+    pub since: u64,
 }
 
 /// What the site said of a route learned by example, when the node checked it.
@@ -881,6 +895,7 @@ impl Route {
     pub fn shown(mut self) -> Self {
         self.body = None;
         self.checked = None;
+        self.repair = None;
         self
     }
 
@@ -960,6 +975,7 @@ impl Route {
             session_gave: false,
             body: None,
             checked: None,
+            repair: None,
             graph,
         })
     }
