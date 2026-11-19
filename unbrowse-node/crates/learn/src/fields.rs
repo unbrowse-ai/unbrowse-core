@@ -1158,7 +1158,12 @@ pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Valu
 /// markup added (`copies`) is left out, and the field it copies comes back in its place, unless the goal names the copy
 /// by a word of its own or the caller asked for it. The copies left out are named in the reply's `copies`.
 pub fn shown_for(answer: &Value, defaults: &[String], asked_for: &[String], goal_text: &str) -> (Value, Shown) {
-    let all = paths(answer);
+    shown_for_read(answer, paths(answer), defaults, asked_for, goal_text)
+}
+
+/// [`shown_for`], with the answer's fields already read (`paths`): a call reads them once to choose its defaults, and
+/// a page's state takes hundreds of milliseconds to read.
+pub fn shown_for_read(answer: &Value, all: Vec<Field>, defaults: &[String], asked_for: &[String], goal_text: &str) -> (Value, Shown) {
     let small = answer.to_string().len() < WHOLE_UNDER;
     // A page read off its rendered text (title, text, links, and no state) is its text: trimming it leaves nothing.
     let rendered = answer.get("text").is_some() && answer.get("title").is_some() && answer.get("state").is_none_or(Value::is_null);
@@ -1211,7 +1216,9 @@ pub fn shown_for(answer: &Value, defaults: &[String], asked_for: &[String], goal
         *rich.entry(records_of(&f.path).to_string()).or_default() += 1;
     }
     let named = |f: &Field| NAMES.iter().any(|n| name_words(leaf(&f.path)).last().is_some_and(|w| w == n));
-    more.sort_by_key(|f| {
+    // Each field's place is worked out once, not at every comparison: a page's state has thousands of fields, and
+    // sorting them by a key read afresh each time (its words split and lowered) took seconds of every reply.
+    more.sort_by_cached_key(|f| {
         let list = records_of(&f.path);
         (list.is_empty(), !lists.contains(&list), std::cmp::Reverse(rich.get(list).copied().unwrap_or(0)), !named(f))
     });
