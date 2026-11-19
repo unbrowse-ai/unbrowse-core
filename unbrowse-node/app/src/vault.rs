@@ -6,7 +6,9 @@
 //! (`fill @e3 vault:github.com:me`), and the node types the password itself, only into a page of the login's own
 //! site; the walk record says the reference, never the password. A route learned from that typing keeps the
 //! reference as its secret input, so every later call signs in again from the vault. `vault:new:<site>:<account>`
-//! makes a login on the spot with a derived password, for signing up.
+//! makes a login on the spot with a derived password, for signing up. `vault:ask:<site>:<account>` is a login for an
+//! account that already exists: one the vault holds fills as `vault:<site>:<account>`, and one it doesn't is asked of
+//! the owner, who types it into the Unbrowse window, never into the agent's conversation (`vault.ask-owner`).
 //!
 //! A login can keep the key for its site's one-time codes too (two-step sign-in). `vault:code:<site>:<account>` names
 //! the code: the node makes it from the key when it types it, so an agent gets past both steps holding neither the
@@ -772,6 +774,13 @@ fn official_twins(a: &str, b: &str) -> bool {
     OFFICIAL_SITES.iter().any(|set| set.contains(&a) && set.contains(&b))
 }
 
+/// The login a `vault:ask:<site>:<account>` reference names: one the agent fills as it would `vault:<site>:<account>`,
+/// and that the owner is asked to add, in their window, when the vault doesn't hold it. Never a new login or a code.
+pub fn ask_ref(s: &str) -> Option<Ref> {
+    let rest = s.trim().strip_prefix("vault:ask:")?;
+    Ref::parse(&format!("vault:{rest}")).filter(|r| !r.new && !r.code)
+}
+
 /// The secret `r` names, for the node to type or send itself: the login's password, or its one-time code as of now.
 /// A `vault:new:` login that isn't in the vault yet gets its derived password here, and is kept by [`keep_new`] once
 /// that password went in.
@@ -857,10 +866,10 @@ pub fn held_secret(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Option<Z
 }
 
 /// What an agent is told when it names a login the vault doesn't hold: it can make one itself where it is signing up,
-/// and how; only a login for an account that already exists is the owner's to add.
+/// and how, or ask the owner for one that already exists (`vault:ask:`), who types it in their window.
 fn missing(r: &Ref) -> String {
     format!(
-        "{name} isn't in the vault. To make this account new, on its sign-up page fill the password box with vault:new:{site}:{account}: the node makes the password, types it, and keeps the login once the site accepts the sign-up. If the account already exists, its login is the owner's to add, in the Unbrowse app (Vault).",
+        "{name} isn't in the vault. If the account already exists, fill the password box with vault:ask:{site}:{account} instead: the node asks the owner to type it in the Unbrowse window, keeps it in the vault and types it itself, and you never see it. To make this account new, on its sign-up page fill the password box with vault:new:{site}:{account}: the node makes the password, types it, and keeps the login once the site accepts the sign-up.",
         name = r.name(),
         site = r.site,
         account = r.account
@@ -1457,6 +1466,7 @@ mod tests {
         let said = secret_for(&keep, &keys, &Ref::parse("vault:new-shop.example:someone").unwrap()).unwrap_err();
         assert!(said.contains("vault:new:new-shop.example:someone"), "{said}");
         assert!(said.contains("sign-up") && said.contains("already exists"), "{said}");
+        assert!(said.contains("vault:ask:new-shop.example:someone"), "an existing account's login is asked of the owner: {said}");
         let named = Ref::parse("vault:new:new-shop.example:someone").unwrap();
         assert!(secret_for(&keep, &keys, &named).is_ok(), "the reference the error names makes the login's password");
     }
@@ -1878,6 +1888,20 @@ mod tests {
         assert_eq!((p.site.as_str(), p.account.as_str(), p.port()), ("example.org:2083", "admin", Some(2083)));
         assert_eq!(p.name(), "vault:example.org:2083:admin");
         assert_eq!(Ref::parse("vault:github.com:me").unwrap().port(), None);
+    }
+
+    /// `vault:ask:` names the same login as `vault:`, for the owner to add when the vault lacks it: it fills as the
+    /// plain reference, and never asks for a new login or a code.
+    #[test]
+    fn an_ask_reference_names_the_login_it_asks_the_owner_for() {
+        let r = ask_ref("vault:ask:Ticketing.example:me@x.com").unwrap();
+        assert_eq!((r.site.as_str(), r.account.as_str(), r.new, r.code), ("ticketing.example", "me@x.com", false, false));
+        assert_eq!(r.name(), "vault:ticketing.example:me@x.com");
+        assert_eq!(ask_ref("vault:ask:example.org:2083:admin").map(|r| r.name()), Some("vault:example.org:2083:admin".into()));
+        assert_eq!(ask_ref("vault:ask:new:shop.example:me"), None, "a new login is the node's to make, not the owner's");
+        assert_eq!(ask_ref("vault:ask:code:shop.example:me"), None, "a code is filled from its key");
+        assert_eq!(ask_ref("vault:shop.example:me"), None);
+        assert_eq!(ask_ref("vault:ask:shop.example:"), None);
     }
 
     /// A route whose steps are at `urls`, each taking the secret input `pw` (the last is the target).
