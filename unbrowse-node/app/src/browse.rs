@@ -3074,10 +3074,15 @@ pub(crate) fn session_cookies() -> Result<Vec<String>, String> {
     for door in doors {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let read = send_at(&door, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), ASK_WAIT).and_then(|data| {
-                let ws = data.get("cdpUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("ws")).ok_or_else(|| "no DevTools address".to_string())?.to_string();
-                cookie_values_at(&ws)
-            });
+            let read = match send_at(&door, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), ASK_WAIT) {
+                // A browser's daemon whose browser never started, or went (a cancelled ask can leave one, core #643),
+                // holds no session to keep out: it is passed over, where it used to fail every answer.
+                Err(e) if e == NOT_LAUNCHED => Ok(Vec::new()),
+                read => read.and_then(|data| {
+                    let ws = data.get("cdpUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("ws")).ok_or_else(|| "no DevTools address".to_string())?.to_string();
+                    cookie_values_at(&ws)
+                }),
+            };
             let _ = tx.send(read);
         });
     }
@@ -3093,6 +3098,9 @@ pub(crate) fn session_cookies() -> Result<Vec<String>, String> {
     }
     Ok(out)
 }
+
+/// What a browser's daemon says when it has no browser (`unbrowse-browser`'s `native/actions.rs`).
+const NOT_LAUNCHED: &str = "Browser not launched";
 
 /// The value of every cookie the browser at the DevTools address `ws` holds (`Storage.getCookies`), asked on a thread
 /// of its own so a caller inside the node's runtime can wait for it.
@@ -3766,6 +3774,34 @@ mod tests {
         let took = started.elapsed();
         assert!(read.unwrap_err().contains("can't keep it out of this answer"));
         assert!(took < ASK_WAIT + ASK_WAIT / 2, "asked at once: {took:?}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// core #643: a browser's daemon that answers at its door but has no browser ("Browser not launched", as one a
+    /// cancelled ask left behind does) holds no session, so it is passed over and the answer goes out; one that answers
+    /// with any other error still fails it closed.
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_that_is_not_launched_holds_no_session_and_fails_no_answer() {
+        use std::io::{BufRead, BufReader, Write};
+        let home = short_home("notlaunched");
+        std::fs::create_dir_all(sockets()).unwrap();
+        let saying = |site: &str, error: &'static str| {
+            let l = std::os::unix::net::UnixListener::bind(door(site)).unwrap();
+            std::thread::spawn(move || {
+                for mut s in l.incoming().flatten() {
+                    let mut line = String::new();
+                    if BufReader::new(&s).read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let _ = s.write_all(format!("{}\n", serde_json::json!({ "id": "cdp", "success": false, "error": error })).as_bytes());
+                }
+            });
+        };
+        saying("idle.example", NOT_LAUNCHED);
+        assert_eq!(session_cookies(), Ok(Vec::new()), "no session to keep out, and the answer goes out");
+        saying("broken.example", "the page crashed");
+        assert!(session_cookies().unwrap_err().contains("can't keep it out of this answer"), "another error still fails closed");
         let _ = std::fs::remove_dir_all(home);
     }
 
