@@ -73,6 +73,12 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
           cargo llvm-cov --workspace --locked --no-fail-fast --no-report > "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::some node tests failed under coverage: see the log artifact"
+          # The primitive matrix's rows walk their page in the real browser built above, so plain `cargo test` skips
+          # them (`#[ignore]`). Only the person row runs here: the other rows serve their pages on 127.0.0.1, which the
+          # browser proxy refuses (learn's proxy::browser_may_reach), and the app's test build has no fixture allowance,
+          # so they fail on staging too (UNB-208; run 44301275301 named them).
+          cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-fail-fast --no-report -- --ignored --test-threads=1 \
+            primitives::tests::every_person_row_asks_the_owner_and_never_runs_headless >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::a primitive-matrix row failed under coverage: see the log artifact"
           cargo llvm-cov --locked -p unbrowse-node-app --bin unbrowse-node --no-fail-fast --no-report -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::the live view test failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-node.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-node.lcov"
