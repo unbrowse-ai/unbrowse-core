@@ -660,4 +660,23 @@ mod fit_tests {
         assert!(after.len() <= PAGES_BUDGET);
         std::fs::write(format!("{path}.fitted.json"), after).unwrap();
     }
+
+    /// A batch waits only as long as it was given: pages still being walked when its limit runs out are left to go on, and
+    /// what had finished is all it hands back.
+    #[tokio::test]
+    async fn a_batch_hands_back_what_finished_when_its_limit_runs_out() {
+        static WALKS: std::sync::LazyLock<std::sync::Mutex<Walks>> = std::sync::LazyLock::new(Default::default);
+        let body = |url: &str| DoBody { goal: "list the items".into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
+        let sites = vec![vec![(0, body("https://slow.example/a"))], vec![(1, body("https://quick.example/b"))]];
+        let run = |(i, page): (usize, DoBody)| async move {
+            if page.url.contains("slow") {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            }
+            (i, std::time::Duration::ZERO, Ok::<Value, Failed>(json!({ "how": "called" })))
+        };
+        let began = std::time::Instant::now();
+        let done = pages_run(sites, std::time::Duration::from_millis(500), &WALKS, run).await;
+        assert!(began.elapsed() < std::time::Duration::from_secs(3), "it did not wait for the slow page: {:?}", began.elapsed());
+        assert_eq!(done.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1], "only the page that finished");
+    }
 }

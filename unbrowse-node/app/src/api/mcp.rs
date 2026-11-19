@@ -318,6 +318,37 @@ mod stop_tests {
         assert!(!ask_stop().load(std::sync::atomic::Ordering::Relaxed), "outside a call, a flag nobody sets");
     }
 
+    /// A `notifications/cancelled` message is a notification: it is accepted with no body, and it stops the call it
+    /// names, in the session that sent it; one naming no call changes nothing.
+    #[test]
+    fn a_cancel_notification_is_accepted_without_an_answer_and_stops_its_call() {
+        let node = Arc::new(Node {
+            keys: Box::new(unbrowse_core::MemoryStore::default()),
+            identity: std::sync::RwLock::new(None),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: crate::chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("mcp-session-id", "cancel-notice-test".parse().unwrap());
+        let (stop, other) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        ASKS.lock().unwrap().push((ask_key(&headers, &json!(41)), stop.clone()));
+        ASKS.lock().unwrap().push((ask_key(&headers, &json!(42)), other.clone()));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let notice = |id: u64| json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id, "reason": "the client timed out" } });
+        let (status, body) = rt.block_on(mcp_answer(node.clone(), &headers, notice(41)));
+        assert_eq!((status, body.0), (StatusCode::ACCEPTED, Value::Null));
+        let set = |f: &Arc<std::sync::atomic::AtomicBool>| f.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(set(&stop) && !set(&other), "only the call it names");
+        let (status, _) = rt.block_on(mcp_answer(node, &headers, notice(99)));
+        assert_eq!(status, StatusCode::ACCEPTED, "a call that is gone is nothing to answer either");
+        ASKS.lock().unwrap().retain(|(k, _)| k.0 != "cancel-notice-test");
+    }
+
     /// A tool call whose params carry a progress token is answered as an event stream: progress events, each with the
     /// token, a growing count and what its ask is doing, before the JSON-RPC answer as the last event. Without a token
     /// the answer is plain JSON. The handler is driven in-process, its tool a learn made slow by a test (`goal::slow`).

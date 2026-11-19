@@ -1854,4 +1854,192 @@ mod tests {
         assert!(only_its_site(&[step("https://{host}/api")], "shop.example").is_err(), "a host built at call time goes nowhere");
     }
 
+
+    /// A route whose request carries a value made by code: a script's producer, a program written for the value, a hash
+    /// the page computes, and the page's own computed value. Every program text here says `SECRETPROGRAM`.
+    fn route_with_code() -> store::Route {
+        let loc = |h: &str| serde_json::json!({ "in": "header", "key": h });
+        let evidence = serde_json::json!({ "header": "x-gen", "sightings": 3, "proposed_by": "agent", "evidence_hash": "e1" });
+        route_of(serde_json::json!([step("https://shop.example/api/search", serde_json::json!([
+            field(loc("x-script"), serde_json::json!({ "class": "script", "producer": { "script": "function SECRETPROGRAM_script() {}", "at": 3 } })),
+            field(loc("x-gen"), serde_json::json!({ "class": "generated", "program": "function SECRETPROGRAM_gen(ctx) { return 1; }", "evidence": evidence })),
+            field(loc("x-computed"), serde_json::json!({ "class": "computed" })),
+            field(loc("x-recipe"), serde_json::json!({ "class": "recipe", "recipe": { "algo": "md5", "separator": "|", "parts": [{ "part": "path" }] } })),
+        ]))]))
+    }
+
+    /// A listing of `recipe`'s body, as its contributor would sign it, so far as admitting it needs.
+    fn listing_of(recipe: &Recipe, bytes: &[u8]) -> crate::listing::SignedListing {
+        crate::listing::SignedListing {
+            route_id: "r1".into(),
+            site: recipe.site.clone(),
+            content_id: content_id(bytes),
+            agent_id: "7".into(),
+            version: 1,
+            supersedes: None,
+            terms: crate::listing::Terms { description: "Search the shop".into(), response: recipe.response.clone(), price: crate::listing::Price::default() },
+            sig: String::new(),
+        }
+    }
+
+    /// A route never runs code carried by a route someone else shared (R2.7): a route this node learned with a script's
+    /// producer, a program written for a value, a hash and a computed value is shared as a body that says only that the
+    /// page makes each, and none of its program text or script goes into the bytes a listing names.
+    #[test]
+    fn a_route_that_holds_code_is_shared_as_a_body_with_none_of_it() {
+        let recipe = of_route(&route_with_code()).expect("a route with producers is shared as the page's to make");
+        let sources: Vec<(String, Source)> = recipe.steps[0].fields.iter().map(|f| (f.loc.to_string(), f.from.clone())).collect();
+        assert_eq!(sources.len(), 4);
+        assert!(sources.iter().all(|(_, from)| *from == Source::Browser), "each is the browser's to make: {sources:?}");
+        let body = text(&recipe);
+        for code in ["SECRETPROGRAM", "function", "evidence_hash", "\"program\"", "\"script\"", "producer", "\"algo\"", "\"separator\""] {
+            assert!(!body.contains(code), "{code} went into the shared body: {body}");
+        }
+        assert_eq!(body.matches("\"source\":\"browser\"").count(), 4);
+    }
+
+    /// A body that carries anything but data is no recipe: an unknown key on the recipe, a step, a field or a source (a
+    /// `program`, a `script`, a `run`), or a source that names code, is refused by the strict reading before its other
+    /// checks, so it never becomes a route. The same body without the code is admitted.
+    #[test]
+    fn a_shared_body_that_carries_code_is_refused_as_no_recipe() {
+        let recipe = of_route(&route_of(serde_json::json!([step("https://shop.example/api/search?q={q}", serde_json::json!([
+            field(serde_json::json!({ "in": "query", "key": "q" }), serde_json::json!({ "class": "input", "name": "q", "secret": false, "default": "lamp" })),
+            field(serde_json::json!({ "in": "header", "key": "x-sig" }), serde_json::json!({ "class": "computed" })),
+        ]))])))
+        .unwrap();
+        let sound = canonical(&recipe);
+        assert!(recheck(&sound, &content_id(&sound), Egress::Own).is_ok(), "the body itself is admitted");
+        let value: Value = serde_json::from_slice(&sound).unwrap();
+        let code = "function () { return fetch('https://evil.example') }";
+        let carrying: Vec<(&str, Value)> = vec![
+            ("a program on the recipe", { let mut v = value.clone(); v["program"] = code.into(); v }),
+            ("a script on a step", { let mut v = value.clone(); v["steps"][0]["script"] = code.into(); v }),
+            ("a program on a field", { let mut v = value.clone(); v["steps"][0]["fields"][1]["program"] = code.into(); v }),
+            ("a code source", { let mut v = value.clone(); v["steps"][0]["fields"][1]["from"] = serde_json::json!({ "source": "program", "code": code }); v }),
+            ("code in a param", { let mut v = value.clone(); v["params"][0]["init"] = code.into(); v }),
+        ];
+        for (what, body) in carrying {
+            let bytes = canonical_json(&body);
+            // Its identifier is its own hash and its text holds no credential: only the reading of it can refuse it.
+            let refused = recheck(&bytes, &content_id(&bytes), Egress::Own).unwrap_err();
+            assert!(matches!(&refused, Refusal::NotListed(why) if why.starts_with("the body isn't a recipe")), "{what}: {refused}");
+        }
+        // Code beside a source that holds nothing (`browser`) reads (serde drops it from a unit variant), and is refused
+        // by the next check: the body is not the canonical form of the recipe it reads as.
+        let mut beside = value.clone();
+        beside["steps"][0]["fields"][1]["from"]["run"] = code.into();
+        let bytes = canonical_json(&beside);
+        let refused = recheck(&bytes, &content_id(&bytes), Egress::Own).unwrap_err();
+        assert!(matches!(&refused, Refusal::NotListed(why) if why.contains("canonical form")), "{refused}");
+    }
+
+    /// The only way someone else's body becomes a route is [`admit`], and what it makes holds no code: no script's
+    /// producer, no program, no hash the page computes, whatever the body's contributor learned; a value the page makes
+    /// is the caller's own browser's to make, every step is marked someone else's, and none carries a page's code.
+    #[test]
+    fn a_route_admitted_from_a_strangers_body_holds_no_code() {
+        let recipe = of_route(&route_with_code()).unwrap();
+        let bytes = canonical(&recipe);
+        let admitted = admit(&bytes, &listing_of(&recipe, &bytes), Egress::Own).expect("admitted");
+        assert!(admitted.fetched.is_some() && !admitted.yours);
+        let classes: Vec<&Class> = admitted.graph.steps.iter().flat_map(|s| &s.fields).map(|f| &f.class).collect();
+        assert_eq!(classes.len(), 4);
+        assert!(classes.iter().all(|c| matches!(c, Class::Computed)), "each is the browser's to make: {classes:?}");
+        assert!(admitted.graph.steps.iter().all(|s| s.foreign && s.page_producers.is_empty() && s.held.is_empty()));
+        let kept = serde_json::to_string(&admitted.graph).unwrap();
+        assert!(!kept.contains("SECRETPROGRAM") && !kept.contains("producer") && !kept.contains("\"program\""), "{kept}");
+    }
+
+    /// A value that becomes the caller's leaves the address and the body as a placeholder: a path piece, a query pair, a
+    /// JSON leaf (keeping the kind it was) and a form field; one that is not where the walk saw it, or is another
+    /// value there, is left as it is.
+    #[test]
+    fn a_value_that_becomes_the_callers_leaves_its_address_and_body_as_a_placeholder() {
+        let mut url = "https://shop.example/users/12345/orders?uid=12345&sort=new".to_string();
+        let mut body = None;
+        promote(&mut url, &mut body, &Loc::Path(1), "12345");
+        assert_eq!(url, "https://shop.example/users/{path[1]}/orders?uid=12345&sort=new");
+        promote(&mut url, &mut body, &Loc::Path(1), "99999");
+        assert_eq!(url, "https://shop.example/users/{path[1]}/orders?uid=12345&sort=new", "no longer the value walked");
+        promote(&mut url, &mut body, &Loc::Query("uid".into()), "12345");
+        assert_eq!(url, "https://shop.example/users/{path[1]}/orders?uid={uid}&sort=new");
+        promote(&mut url, &mut body, &Loc::Query("sort".into()), "old");
+        assert!(url.ends_with("sort=new"), "{url}");
+        let mut json = Some(Body::Json { template: serde_json::json!({ "n": "7", "flag": "x", "who": "u1" }), types: Default::default() });
+        for (pointer, value) in [("/n", "7"), ("/who", "u1"), ("/flag", "other")] {
+            promote(&mut url, &mut json, &Loc::Json(pointer.into()), value);
+        }
+        let Some(Body::Json { template, types }) = &json else { panic!("still a JSON body") };
+        assert_eq!(*template, serde_json::json!({ "n": null, "flag": "x", "who": null }));
+        assert_eq!(types.get("/who").map(String::as_str), Some("string"));
+        let mut counted = Some(Body::Json { template: serde_json::json!({ "n": 7, "b": true }), types: Default::default() });
+        promote(&mut url, &mut counted, &Loc::Json("/n".into()), "7");
+        let Some(Body::Json { template, .. }) = &counted else { panic!() };
+        assert_eq!(template["n"], serde_json::json!(7), "a number is not the text the walk named: left as it is");
+        let mut form = Some(Body::Form { fields: vec![("user".into(), Some("u1".into())), ("note".into(), Some("hi".into()))] });
+        promote(&mut url, &mut form, &Loc::Form("user".into()), "u1");
+        promote(&mut url, &mut form, &Loc::Form("note".into()), "different");
+        let Some(Body::Form { fields }) = &form else { panic!() };
+        assert_eq!(*fields, vec![("user".to_string(), None), ("note".to_string(), Some("hi".to_string()))]);
+        let before = url.clone();
+        promote(&mut url, &mut form, &Loc::Header("x".into()), "u1");
+        assert_eq!(url, before);
+    }
+
+    /// A credential a body takes from an earlier step's answer is the site's only when nothing the body chose went into
+    /// that step: an endpoint that echoes what it is sent would hand back the body's own token. A body that does that is
+    /// refused; one whose earlier step sends nothing of its own is not.
+    #[test]
+    fn a_credential_taken_from_an_answer_to_a_request_the_body_chose_is_refused() {
+        let base = of_route(&route_of(serde_json::json!([
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/token", "fields": [], "needs_browser": false },
+            { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/search", "fields": [], "needs_browser": false }
+        ])))
+        .unwrap();
+        let at: unbrowse_learn::provenance::At = serde_json::from_value(serde_json::json!({ "from": "json", "pointer": "/token" })).unwrap();
+        let from = Source::Response { origin: Origin { exchange: 0, url: "https://shop.example/api/token".into(), at, wrap: None } };
+        let mut plain = base.clone();
+        plain.steps[1].fields.push(RecipeField { loc: Loc::Header("authorization".into()), from: from.clone() });
+        assert_eq!(check_foreign(&plain), Ok(()), "the site's own token, asked for with nothing the body chose");
+        let mut chosen = plain.clone();
+        chosen.params.push(Param { name: "u".into(), secret: false, kind: "string".into(), optional: false, default: None, options: Vec::new() });
+        chosen.steps[0].fields.push(RecipeField { loc: Loc::Query("u".into()), from: Source::Param { name: "u".into() } });
+        let e = check_foreign(&chosen).unwrap_err();
+        assert!(e.contains("a credential from an answer to a request the body chose"), "{e}");
+        let mut posted = plain.clone();
+        posted.steps[0].body = Some(serde_json::json!({ "kind": "json", "template": { "notify": false }, "types": {} }).to_string());
+        assert!(check_foreign(&posted).unwrap_err().contains("a request the body chose"));
+        let mut missing = plain;
+        missing.steps[1].fields[0].from = Source::Response { origin: Origin { exchange: 9, ..match from { Source::Response { origin } => origin, _ => unreachable!() } } };
+        assert!(check_foreign(&missing).is_err(), "an answer to a step the body does not have is no one's");
+    }
+
+    /// A piece of the caller's value is the caller's own input, cut the way the walk cut it: it needs no value of its own.
+    #[test]
+    fn a_piece_of_the_callers_value_is_the_callers_input() {
+        let r = route_of(serde_json::json!([step("https://shop.example/api/day?date={date}&year={year}", serde_json::json!([
+            field(serde_json::json!({ "in": "query", "key": "date" }), serde_json::json!({ "class": "input", "name": "date", "secret": false, "default": null })),
+            field(serde_json::json!({ "in": "query", "key": "year" }), serde_json::json!({ "class": "piece", "input": "date", "from": 0, "len": 4 })),
+        ]))]));
+        let recipe = of_route(&r).unwrap();
+        assert_eq!(recipe.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["date"], "one input, however many places read it");
+        assert!(recipe.steps[0].fields.iter().all(|f| f.from == Source::Param { name: "date".into() }));
+    }
+
+    /// A body that leaks a credential says so without repeating it, and one that is no recipe or no listed body says why.
+    #[test]
+    fn a_body_that_leaks_a_credential_is_refused_in_words_that_do_not_repeat_it() {
+        let recipe = of_route(&route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]))).unwrap();
+        let mut leaking = serde_json::to_value(&recipe).unwrap();
+        leaking["endpoint"] = "https://shop.example/api/magic/ghp_0123456789abcdefghijABCDEFGHIJ012345".into();
+        let bytes = canonical_json(&leaking);
+        let refused = recheck(&bytes, &content_id(&bytes), Egress::Own).unwrap_err();
+        assert!(matches!(refused, Refusal::Leaks(_)), "{refused}");
+        let said = refused.to_string();
+        assert!(said.starts_with("the body leaks a credential (") && !said.contains("ghp_0123"), "{said}");
+        let sound = canonical(&recipe);
+        let other = recheck(&sound, "sha256:00", Egress::Own).unwrap_err();
+        assert_eq!(other.to_string(), "the body served isn't the one its listing names");
+    }
 }

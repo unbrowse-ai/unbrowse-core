@@ -673,4 +673,57 @@ pub(crate) mod tests {
             assert!(!is_our_name(n), "{n}");
         }
     }
+
+    /// M07: an entry the 12.x CLI wrote (`npx -y unbrowse@12 mcp --account x --base-url https://…`, or the same pinned
+    /// anywhere in 12.x, 6.x, 1.x or 0.x) is Legacy, and what it starts, `unb mcp` with those flags, is carried on by the shim: the
+    /// flags are ignored, the node's first agent speaks, and with no grant for it the entry is told the one step to take.
+    #[test]
+    fn m07_a_12x_entry_is_found_and_unb_mcp_carries_it_on_with_its_flags_ignored() {
+        let node = "http://127.0.0.1:7788";
+        let base = "https://unbrowse.ai";
+        for pinned in ["unbrowse@12", "unbrowse@12.5.0", "unbrowse@6.1.0", "unbrowse@1.0.0", "unbrowse@0.9.1"] {
+            let entry = json!({ "type": "stdio", "command": "npx", "args": ["-y", pinned, "mcp", "--account", "x", "--base-url", base] });
+            assert_eq!(classify(&entry, node), Kind::Legacy, "{pinned}");
+            // The same words as one string, as some hosts keep them.
+            assert_eq!(classify(&json!({ "command": format!("npx -y {pinned} mcp --account x --base-url {base}") }), node), Kind::Legacy, "{pinned} as one string");
+            // What the host starts is `unb mcp` with the words after `mcp`: no agent is named, no flag is read.
+            let tail: Vec<String> = ["--account", "x", "--base-url", base].map(String::from).to_vec();
+            assert_eq!(crate::mcp_agent(&tail), Ok(None), "{pinned}: the node's first agent, never an address or an account from the flags");
+        }
+        // A 12.x entry that names a node agent is this node's, not the old client's.
+        assert_eq!(classify(&json!({ "command": "npx", "args": ["-y", "unbrowse", "mcp", "--agent", "first"] }), node), Kind::Core);
+        // With no grant the shim answers, naming the step: no grant file, no token.
+        let h = home("m07");
+        let said = crate::granted_token(&h.0, None).unwrap_err();
+        assert!(said.contains("unbrowse grant first") && said.contains("unbrowse connect"), "{said}");
+        let reply = crate::not_connected_answer(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {} }), &said).unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("unbrowse connect"));
+        // Once the owner has let the first agent in, the same entry speaks for it.
+        write(&h.0.join("bridges/first"), "0");
+        write(&h.0.join("bridges/agent-0.token"), "unb_granted\n");
+        assert_eq!(crate::granted_token(&h.0, None).as_deref(), Ok("unb_granted"));
+    }
+
+    /// An entry in Codex's tables keeps its numbers, flags, dates and nested tables as JSON, and the machine this runs on
+    /// is read from the environment the hosts use; each host has its name.
+    #[test]
+    fn a_codex_entry_keeps_every_kind_of_value_it_holds() {
+        let h = home("codex-values");
+        write(
+            &h.0.join(".codex/config.toml"),
+            "[mcp_servers.unbrowse]\ncommand = \"unbrowse\"\nargs = [\"mcp\", \"--agent\", \"first\"]\nstartup_timeout_sec = 20\nratio = 1.5\nenabled = true\nsince = 2026-01-01T00:00:00Z\nenv = { A = \"1\" }\n\n[[mcp_servers.unbrowse.extra]]\nk = 1\n",
+        );
+        let s = scan(&machine(&h));
+        let f = s.found.iter().find(|f| f.host == Host::Codex).expect("the entry");
+        assert_eq!(f.kind, Kind::Core);
+        assert_eq!((f.raw["startup_timeout_sec"].clone(), f.raw["ratio"].clone(), f.raw["enabled"].clone()), (json!(20), json!(1.5), json!(true)));
+        assert_eq!((f.raw["since"].as_str().map(|d| d.starts_with("2026-01-01")), f.raw["env"]["A"].clone(), f.raw["extra"][0]["k"].clone()), (Some(true), json!("1"), json!(1)));
+        let labels: Vec<&str> = [Host::ClaudeCode, Host::ClaudePlugin, Host::Codex, Host::Cursor, Host::VsCode, Host::Gemini, Host::Zed, Host::Files].iter().map(|h| h.label()).collect();
+        assert_eq!(labels, ["Claude Code", "Claude plugin", "Codex", "Cursor", "VS Code", "Gemini", "Zed", "Files"]);
+        let here = Machine::here("http://127.0.0.1:9999");
+        assert_eq!(here.node, "http://127.0.0.1:9999");
+        let home_var = std::env::var_os("HOME").filter(|v| !v.is_empty()).or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+        assert_eq!(here.home, home_var.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")));
+    }
 }
