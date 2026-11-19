@@ -449,3 +449,96 @@ def rank_functions(per_route):
                         t['routes'] += 1
                         seen.add(key)
     return sorted(table.items(), key=lambda kv: (-kv[1]['routes'], -kv[1]['places']))
+
+
+# ------------------------------------------------------------------------------------------------ causes (G3)
+# Why a failed ask failed, as one word of a closed set the self-build loop acts on (scripts/harness/selfbuild.py).
+# cause -> (how a run counts it, what the loop does, what it means). `apart` is counted beside the failures and never
+# as a pass: the site stood in the way, the route was not shown wrong. `relearn` is the engine's own repair: the ask
+# that failed walks its page, and the route is learned again from that walk (learn/repair.rs, relearn behind the
+# answer). Nothing else is ever said; the order is the order of precedence where more than one is read.
+CAUSES = {
+    'wall':          ('apart', None, 'a check for a person, or a wall, stood in the way'),
+    'gone':          ('apart', None, 'the site or the page is not there: no connection, a 5xx, an offline page'),
+    'session':       ('apart', None, "the site's door: a sign-in only the owner can give, or a session or rate it refused (401, 403, 429)"),
+    'drifted':       ('failure', 'relearn', 'the site moved the call the route makes: it answered 404 or 410 there, or the node said it drifted'),
+    'broken':        ('failure', 'relearn', 'the route as kept cannot run: a value read from a step it lacks or runs after, or a body refused'),
+    'open_hole':     ('failure', 'relearn', "a value the route sends as walked should change with each ask: seen once, the walk's clock or date, the caller's word baked in"),
+    'nothing_found': ('failure', None, 'the site answered, and lists nothing for a value it should have'),
+    'untold':        ('failure', None, 'nothing the node or the x-ray said names a cause'),
+}
+
+# A finding of the route x-ray (route-xray.py CATALOGUE) -> the cause it shows. Findings not here (notes, a route's
+# shape) name no cause of a failure.
+CAUSE_OF = {
+    'dangling': 'broken', 'bad-origin': 'broken', 'backwards': 'broken', 'no-steps': 'broken', 'tree-refused': 'broken',
+    'shell-kept': 'broken', 'replaced-a-route': 'broken',
+    'open': 'open_hole', 'frozen-clock': 'open_hole', 'frozen-date': 'open_hole', 'walk-time-inside': 'open_hole',
+    'baked-word': 'open_hole', 'looks-minted': 'open_hole', 'redirected-piece': 'open_hole', 'deaf': 'open_hole',
+    'provisional': 'open_hole',
+    'fixed-cookie': 'session', 'refused-when-learned': 'session',
+}
+
+# The node's own outcome word on a reply (app/src/outcome.rs, `outcome`) -> the cause. `call_failed` and the words
+# not here are read from the error the reply carries (cause_of_error), then from the route's findings.
+CAUSE_OF_OUTCOME = {
+    'challenge': 'wall', 'gone': 'gone', 'refused': 'session', 'needs_person': 'session', 'answered_empty': 'nothing_found',
+}
+
+# What a failed call's error says, read in this order. Each is a word the engine or the site says, not a site's name:
+# the engine's drift reason carries the status ("answered 404", "410 at /api"), the door words are client.rs's.
+_ERROR_WORDS = (
+    ('wall', re.compile(r'challenge|captcha|check for a person|checking your browser|verify you are human|a wall', re.I)),
+    ('session', re.compile(r"\b(401|403|429)\b|met the site's door|sign.?in|log.?in required|too many requests", re.I)),
+    ('drifted', re.compile(r'\b(404|410)\b|drifted|not found at', re.I)),
+    ('gone', re.compile(r'\b(50[0-4])\b|connection (refused|reset|failed)|could not connect|dns|timed? ?out|no such host|offline', re.I)),
+)
+
+
+def cause_of_error(text):
+    """The cause a failed call's error names, or None where it names none. An address in the error is read as no
+    words: a status or a word inside a path or a key is the site's, not what it answered."""
+    text = re.sub(r'https?://\S+', ' ', str(text or ''))
+    for cause, words in _ERROR_WORDS:
+        if words.search(text):
+            return cause
+    return None
+
+
+def finding_cause(fid):
+    return CAUSE_OF.get(fid)
+
+
+def cause_of(findings=(), outcome=None, error=None, drifted=None):
+    """The one cause of a failed ask, from what was said of it, most direct first: the node's repair log says the route
+    drifted (`drifted`, a row's cause), the node's outcome word, the error the reply carries, the route's own record of
+    its last failed call, then the route's x-ray findings (a break before a risk). Returns (cause, what it was read from)."""
+    if drifted:
+        return 'drifted', 'the repair log: %s' % str(drifted)[:120]
+    if outcome in CAUSE_OF_OUTCOME:
+        return CAUSE_OF_OUTCOME[outcome], 'the outcome %s' % outcome
+    by_error = cause_of_error(error)
+    if by_error:
+        return by_error, 'the error: %s' % re.sub(r'https?://\S+', '<address>', str(error))[:120]
+    # The route's own record of its last failed call (the x-ray's `failing`, its error's first words).
+    for f in findings:
+        by_last = f.get('id') == 'failing' and cause_of_error(f.get('more'))
+        if by_last:
+            return by_last, "the x-ray: the route's last call failed: %s" % str(f.get('more'))[:120]
+    rank = {c: i for i, c in enumerate(CAUSES)}
+    for level in ('break', 'risk'):
+        seen = sorted({finding_cause(f['id']) for f in findings if f.get('level') == level and finding_cause(f['id'])}, key=rank.get)
+        if seen:
+            ids = sorted({f['id'] for f in findings if finding_cause(f['id']) == seen[0]})
+            return seen[0], 'the x-ray: %s' % ', '.join(ids)
+    return 'untold', 'nothing said names a cause'
+
+
+def why_json(x, outcome=None, error=None, drifted=None):
+    """One route's x-ray as the self-build loop reads it: the cause, what it was read from, and each finding with the
+    cause it shows. No value of the route is in it (the findings' `more` is a shape, never a value)."""
+    cause, read_from = cause_of(x.get('findings') or [], outcome, error, drifted)
+    return {'route': x.get('id'), 'site': x.get('site'), 'what': x.get('what'), 'cause': cause, 'counted': CAUSES[cause][0],
+            'repair': CAUSES[cause][1], 'read_from': read_from,
+            'findings': [{'id': f['id'], 'level': f['level'], 'cause': finding_cause(f['id']), 'step': f.get('step'), 'at': f.get('at')}
+                         for f in x.get('findings') or []]}
