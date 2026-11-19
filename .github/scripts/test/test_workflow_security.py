@@ -161,6 +161,19 @@ class WorkflowSecurityTest(unittest.TestCase):
                 self.assertTrue(installs, f"{workflow}: the locked CLI is installed before the picker runs")
                 self.assertTrue(all("secrets." not in s for s in installs), f"{workflow}: the CLI is installed with no secret")
 
+    def test_every_locked_cli_install_links_the_native_binary_and_runs_it(self):
+        # With lifecycle scripts off, the CLI's bin is a stub that answers every ask with "claude native binary not
+        # installed": three nights of QA and every agent job failed on it, read as refused tokens (UNB-235). The CLI's
+        # own install.cjs, from the locked package, links the binary in; `--version` proves it runs before any secret.
+        install = "npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli"
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            for step in workflow.read_text().split("      - ")[1:]:
+                if install not in step:
+                    continue
+                self.assertIn("node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs", step, str(workflow))
+                self.assertIn(".github/tools/claude-cli/node_modules/.bin/claude --version", step, str(workflow))
+                self.assertNotIn("secrets.", step, str(workflow))
+
     def test_sdk_polish_dependency_scripts_cannot_read_write_credentials(self):
         workflow = (ROOT / ".github/workflows/sdk-polish.yml").read_text()
         polish = workflow.split("  polish:\n", 1)[1]
