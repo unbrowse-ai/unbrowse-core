@@ -708,7 +708,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // Nor a session the site's jar filled in at call time, which a site may say back (a debug block, a "signed in
     // as" line): the agent reads the jar entry's name in its place. A value too short to be a session is left alone.
     secrets.extend(jar_secrets(&route.graph));
-    let scrub = Scrub(&secrets);
+    let scrub = Scrub::of(&secrets);
     let mut truncated = None;
     let mut shown = None;
     // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
@@ -1383,21 +1383,50 @@ fn jar_secrets(graph: &unbrowse_learn::Graph) -> Vec<(String, String)> {
     jar.into_iter().filter(|(_, v)| v.chars().count() >= JAR_SECRET_LEN).map(|(name, v)| (v, format!("jar:{name}"))).collect()
 }
 
-struct Scrub<'a>(&'a [(String, String)]);
+/// The jar's session values a call's answer is cleared of, each in every form the one reader knows (`trace::Written`),
+/// found in one pass of one finder built for all of them: an answer of a page's state is tens of thousands of strings,
+/// and asking each of them every value's reader in turn was half of a call's own time.
+struct Scrub {
+    finder: Option<aho_corasick::AhoCorasick>,
+    /// The name each of the finder's forms is said as.
+    names: Vec<String>,
+    /// Each value's own reader, where the finder couldn't be built (it can refuse a set past its limits).
+    each: Vec<(String, String)>,
+}
 
-impl Scrub<'_> {
-    fn text(&self, s: &str) -> String {
-        let mut out = s.to_string();
-        for (secret, name) in self.0 {
-            // Every form the one reader knows (`trace::Written`), each wherever it stands.
-            out = unbrowse_learn::trace::Written::of(secret).replace_all(&out, name);
+impl Scrub {
+    fn of(secrets: &[(String, String)]) -> Scrub {
+        let mut forms: Vec<String> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for (secret, name) in secrets {
+            for (form, _) in unbrowse_learn::trace::Written::of(secret).forms() {
+                if !form.is_empty() && !forms.contains(form) {
+                    forms.push(form.clone());
+                    names.push(name.clone());
+                }
+            }
         }
-        out
+        let finder = (!forms.is_empty()).then(|| aho_corasick::AhoCorasick::builder().match_kind(aho_corasick::MatchKind::LeftmostLongest).build(&forms).ok()).flatten();
+        let each = if finder.is_none() { secrets.to_vec() } else { Vec::new() };
+        Scrub { finder, names, each }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.finder.is_none() && self.each.is_empty()
+    }
+
+    /// `s` with every form of every value, wherever it stands, said as that value's name.
+    fn text(&self, s: &str) -> String {
+        match &self.finder {
+            Some(f) if f.is_match(s) => f.replace_all(s, &self.names),
+            Some(_) => s.to_string(),
+            None => self.each.iter().fold(s.to_string(), |out, (secret, name)| unbrowse_learn::trace::Written::of(secret).replace_all(&out, name)),
+        }
     }
 
     fn json(&self, v: serde_json::Value) -> serde_json::Value {
         use serde_json::Value;
-        if self.0.is_empty() {
+        if self.is_empty() {
             return v;
         }
         match v {
@@ -1941,7 +1970,7 @@ mod tests {
     #[test]
     fn a_vault_secret_is_never_returned_in_a_call_reply() {
         let secrets = [("dummy pw&123".to_string(), "vault:example.com:me".to_string()), ("482913".to_string(), "vault:code:example.com:me".to_string())];
-        let scrub = Scrub(&secrets);
+        let scrub = Scrub::of(&secrets);
         let data = serde_json::json!({ "echo": "you sent dummy pw&123", "code": 482913, "list": [{ "dummy pw&123": "k" }] });
         let out = scrub.json(data).to_string();
         assert!(!out.contains("dummy pw&123") && !out.contains("482913"), "{out}");
@@ -1950,6 +1979,21 @@ mod tests {
         let error = "step 2 (https://example.com/login?pw=dummy%20pw%26123) answered 400: {\"pw\":\"dummy+pw%26123\"}";
         let told = scrub.text(error);
         assert!(!told.contains("dummy") && told.matches("vault:example.com:me").count() == 2, "{told}");
+    }
+
+    /// A call's answer is cleared of the jar's session values by one finder for all of them: a big answer holding none
+    /// of them comes back as it was, and one holding them, in any form, says each value's name in its place.
+    #[test]
+    fn an_answer_is_cleared_of_the_jars_values_in_one_pass() {
+        let secrets: Vec<(String, String)> = (0..40).map(|i| (format!("cookieValue{i:03}XyZ987"), format!("jar:c{i}"))).collect();
+        let scrub = Scrub::of(&secrets);
+        let page = serde_json::json!({ "rows": (0..2000).map(|i| serde_json::json!({ "title": format!("Item {i}"), "url": format!("https://shop.example/p/{i}") })).collect::<Vec<_>>() });
+        assert_eq!(scrub.json(page.clone()), page, "nothing of the jar's: the same answer");
+        let held = serde_json::json!({ "a": "sent cookieValue007XyZ987 back", "b": "x=cookieValue039XyZ987&y=1", "cookieValue001XyZ987": 1 });
+        let out = scrub.json(held).to_string();
+        assert!(!out.contains("cookieValue"), "{out}");
+        assert!(out.contains("jar:c7") && out.contains("jar:c39") && out.contains("jar:c1"), "{out}");
+        assert!(Scrub::of(&[]).is_empty());
     }
 
     /// The caller is told which step failed and how; never the request as it was sent, nor an earlier step's answer.
