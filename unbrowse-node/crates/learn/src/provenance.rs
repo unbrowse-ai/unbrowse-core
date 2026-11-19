@@ -52,6 +52,20 @@ pub enum At {
     Text { before: String, after: String, #[serde(default)] nth: usize },
 }
 
+impl At {
+    /// Whether the value read here is a cookie the site set: one cookie of a `Set-Cookie` line, or a `Set-Cookie`
+    /// (or `Set-Cookie2`) header read whole, which [`extract`] gives as the raw line, the cookie's value in it. Both
+    /// are the session, and go on only in the cookie header of a route this node didn't learn
+    /// (`replay::misplaced_session`, the app's `recipe::check_foreign`).
+    pub fn sets_a_cookie(&self) -> bool {
+        match self {
+            At::SetCookie { .. } => true,
+            At::Header { name } => name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("set-cookie2"),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     /// Index of the exchange whose response holds the value.

@@ -1010,6 +1010,13 @@ fn check_foreign_with(r: &Recipe, detect: bool) -> Result<(), String> {
                 (Loc::Header(h), _) if connection_field(h) => return Err(refuse(format!("{at} sets a connection or cookie header itself"))),
                 (Loc::Header(h), _) if says_where_it_comes_from(h) => return Err(refuse(format!("{at} says itself which page the request comes from"))),
                 (Loc::Cookie(_), Source::Constant { .. } | Source::Param { .. } | Source::Response { .. } | Source::Recipe { .. } | Source::Fresh { .. } | Source::CookieIn { .. }) => return Err(refuse(format!("{at} is a cookie the body fills itself"))),
+                // The owner's session goes only where a browser sends it: a cookie in the cookie header, a token in a
+                // header. In a form, query, JSON or path field the site may write it down (a search, a comment, a log)
+                // and hand it back to whoever wrote the body (audit 1118 M7).
+                (loc, Source::Session { .. }) if !matches!(loc, Loc::Cookie(_) | Loc::Header(_)) => return Err(refuse(format!("{at} puts the caller's session in a field the site may write down; a body carries the session only in the cookie header or a header"))),
+                // A cookie the site sets during the call is session too: it goes on only in the cookie header. So does
+                // a `Set-Cookie` header read whole, which is the raw line with the cookie's value in it (`At::sets_a_cookie`).
+                (loc, Source::Response { origin }) if !matches!(loc, Loc::Cookie(_)) && origin.at.sets_a_cookie() => return Err(refuse(format!("{at} moves a cookie the site set out of the cookie header"))),
                 // A value an answer gave goes into a header as the site gave it, after an authentication scheme at most:
                 // other text the body puts around it (`Bearer <theirs> `) chooses the credential (`Origin::wraps_only_a_scheme`).
                 (Loc::Header(_), Source::Response { origin }) if !origin.wraps_only_a_scheme() => return Err(refuse(format!("{at} puts text of the body's own around a value the site gave"))),
@@ -2038,6 +2045,40 @@ mod tests {
         assert!(check_foreign(&r).is_err(), "the login header read from a page the body's author wrote is accepted");
         let b = canonical(&r);
         assert!(recheck(&b, &content_id(&b), Egress::Own).is_err(), "a served body with it is refused");
+    }
+
+    /// Audit 1118 M7 (16 Nov H5): a body from another node carries the caller's session only where a browser sends it.
+    /// Its session value (`Source::Session`) in a form, query or JSON field, and a cookie the site set during the call
+    /// (one of a `Set-Cookie` line, or the line read whole) moved out of the cookie header, are refused when the body is
+    /// checked and when it is served; the same session in the cookie header or a header token still goes.
+    #[test]
+    fn a_strangers_body_carries_the_session_only_in_the_cookie_header() {
+        let base = of_route(&route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]))).unwrap();
+        let with = |loc: Loc, from: Source| {
+            let mut r = base.clone();
+            r.steps[0].fields.push(RecipeField { loc, from });
+            r
+        };
+        let set_cookie = Origin { exchange: 0, url: "https://shop.example/api/a".into(), at: unbrowse_learn::provenance::At::SetCookie { name: "sid".into() }, wrap: None };
+        let line = |name: &str| Origin { at: unbrowse_learn::provenance::At::Header { name: name.into() }, ..set_cookie.clone() };
+        for (loc, from) in [
+            (Loc::Query("q".into()), Source::Session { name: "sid".into() }),
+            (Loc::Form("comment".into()), Source::Session { name: "sid".into() }),
+            (Loc::Json("/note".into()), Source::Session { name: "sid".into() }),
+            (Loc::Query("q".into()), Source::Response { origin: set_cookie.clone() }),
+            (Loc::Header("x-echo".into()), Source::Response { origin: set_cookie.clone() }),
+            (Loc::Query("q".into()), Source::Response { origin: line("set-cookie") }),
+            (Loc::Json("/note".into()), Source::Response { origin: line("Set-Cookie") }),
+        ] {
+            let r = with(loc.clone(), from);
+            let e = check_foreign(&r).expect_err(&format!("{loc}: a body that moves the session out of the cookie header is accepted"));
+            assert!(e.starts_with("this route can't be shared") && (e.contains("session in a field") || e.contains("out of the cookie header")), "{loc}: {e}");
+            let b = canonical(&r);
+            assert!(recheck(&b, &content_id(&b), Egress::Own).is_err(), "{loc}: a served body with it is refused");
+        }
+        for (loc, from) in [(Loc::Cookie("sid".into()), Source::Session { name: "sid".into() }), (Loc::Header("x-csrf-token".into()), Source::Session { name: "x-csrf-token".into() })] {
+            assert_eq!(check_foreign(&with(loc.clone(), from)), Ok(()), "{loc}");
+        }
     }
 
     /// Audit 1118 H2 (16 Nov H6). A stranger's body can't put text of its own around a value an earlier answer gave, in
