@@ -101,29 +101,6 @@ impl RefMap {
         );
     }
 
-    pub fn add_selector(
-        &mut self,
-        ref_id: String,
-        selector: String,
-        role: &str,
-        name: &str,
-        nth: Option<usize>,
-    ) {
-        self.map.insert(
-            ref_id,
-            RefEntry {
-                backend_node_id: None,
-                role: role.to_string(),
-                name: name.to_string(),
-                nth,
-                selector: Some(selector),
-                frame_id: None,
-                document: None,
-                allow_role_fallback: true,
-            },
-        );
-    }
-
     pub fn get(&self, ref_id: &str) -> Option<&RefEntry> {
         self.map.get(ref_id)
     }
@@ -298,7 +275,7 @@ pub fn set_active_frame(frame_id: Option<&str>) {
         .unwrap() = frame_id.map(String::from);
 }
 
-fn active_frame() -> Option<String> {
+pub(super) fn active_frame() -> Option<String> {
     ACTIVE_FRAME.get().and_then(|m| m.lock().unwrap().clone())
 }
 
@@ -336,6 +313,25 @@ pub(super) async fn frame_owner_object_id(
         .object
         .object_id
         .ok_or_else(|| format!("No objectId for the owner element of frame {}", frame_id))
+}
+
+/// The element that holds `frame_id` (its `<iframe>`), as the session its document is in and an object handle on it.
+/// It is looked for in the page's own session and in each other frame's, never in the frame's own session
+/// (`frame_session`, when it has one of its own): a frame never holds itself. Err when no document here holds it.
+pub(super) async fn frame_owner_in(
+    client: &CdpClient,
+    page_session: &str,
+    frame_session: &str,
+    frame_id: &str,
+    iframe_sessions: &HashMap<String, String>,
+) -> Result<(String, String), String> {
+    let others = iframe_sessions.values().map(String::as_str).filter(|s| *s != frame_session && *s != page_session);
+    for candidate in std::iter::once(page_session).chain(others) {
+        if let Ok(object) = frame_owner_object_id(client, candidate, frame_id).await {
+            return Ok((candidate.to_string(), object));
+        }
+    }
+    Err(format!("no document here holds frame {frame_id}"))
 }
 
 /// Find a selector inside a same-process iframe and return its center in
@@ -1023,6 +1019,26 @@ const BLOCKER_AT_JS: &str = r#"(doc, el, x, y) => {
         const anchored = hit.closest('[id]');
         if (anchored && anchored !== hit)
             desc += ' inside ' + anchored.tagName.toLowerCase() + '#' + anchored.id;
+    }
+    // The cover whole: the outermost element over the point that doesn't hold the target. What it is, and the
+    // control in it that gets it out of the way, are what an agent needs next; a tag and class name alone sent
+    // agents round the same failed click (UNB-144).
+    const body = hit.ownerDocument && hit.ownerDocument.body;
+    let cover = hit;
+    while (cover.parentElement && cover.parentElement !== body && !cover.parentElement.contains(el)) cover = cover.parentElement;
+    const CONSENT = /cookie|consent|gdpr|onetrust|didomi|usercentrics|truste|cookiebot|qc-cmp|cmp-banner|cmpbox/i;
+    const said = (n) => [n.id, typeof n.className === 'string' ? n.className : '', n.getAttribute && n.getAttribute('aria-label'), n.getAttribute && n.getAttribute('aria-describedby')].filter(Boolean).join(' ');
+    let consent = false;
+    for (let n = hit; n && n !== body; n = n.parentElement) { if (CONSENT.test(said(n))) { consent = true; break; } }
+    if (consent) desc += ' (a cookie or consent banner)';
+    const nameOf = (c) => ((c.getAttribute('aria-label') || c.innerText || c.value || c.title || '') + '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    const controls = [hit.closest('button,a[href],[role=button],[role=link]')].concat([...cover.querySelectorAll('button,a[href],[role=button],[role=link],input[type=button],input[type=submit]')])
+        .filter((c) => c && cover.contains(c) && nameOf(c));
+    const OUT = /^(accept|agree|allow|ok|okay|got it|close|dismiss|reject|decline|no thanks|continue|×|✕|x)\b/i;
+    const pick = controls.find((c) => OUT.test(nameOf(c))) || controls[0];
+    if (pick) {
+        const role = pick.matches('a[href],[role=link]') ? 'link' : 'button';
+        desc += ', which holds ' + role + ' "' + nameOf(pick).replace(/"/g, "'") + '"';
     }
     return desc;
 }"#;

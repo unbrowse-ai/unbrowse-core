@@ -9,6 +9,54 @@ use super::*;
 const LONGEST_NAME: usize = 200;
 const MOST_FIELDS: usize = 64;
 const MOST_WRONG_PAGES: usize = 200;
+/// The most values an agent wires in one call.
+const MOST_LINKS: usize = 200;
+
+/// A route as the agent wires it (`unbrowse_judge` with `links`): the agent read the route's values
+/// (`unbrowse_inspect`) and its answers, and says of some what they are, in the words a proposer uses. It is a
+/// proposal: the node applies it to the route's graph, checks it against the walk the route was learned from, and
+/// asks the site, as walked and for a second value. Kept only when both answer and the second answer is its own;
+/// otherwise nothing changes and the reply says why. Never for a route that writes.
+pub(super) async fn do_wire(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, Fail> {
+    let id = text_arg(args, "route_id");
+    let route = store::load_route(&id).ok_or((StatusCode::NOT_FOUND, "no such route on this node: wire a route by the id an unbrowse_do or unbrowse_call reply named".to_string()))?;
+    if route.listing.is_some() || route.fetched.is_some() {
+        return Err((StatusCode::CONFLICT, "this route is another node's or is listed on the network as it is: its values are not rewired here".into()));
+    }
+    let said: Vec<(usize, String, String)> = args
+        .get("links")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|l| Some((l.get("step")?.as_u64()? as usize, l.get("at")?.as_str()?.trim().to_string(), l.get("is")?.as_str()?.trim().to_string())))
+        .collect();
+    let given = args.get("links").and_then(Value::as_array).map_or(0, Vec::len);
+    if said.is_empty() || said.len() != given {
+        return Err((StatusCode::BAD_REQUEST, "links is a list of {step, at, is}: the step as unbrowse_inspect numbers it, the value's place as unbrowse_inspect names it (at), and what it is".into()));
+    }
+    if said.len() > MOST_LINKS {
+        return Err((StatusCode::BAD_REQUEST, format!("links takes at most {MOST_LINKS} values")));
+    }
+    let word = text_arg(args, "word").trim().to_string();
+    let (n, before) = (node.clone(), (route.graph.steps.len(), route.graph.steps.iter().any(|s| s.is_page_signed())));
+    let wired = tokio::task::spawn_blocking(move || learn::wired_by_an_agent(&n.walks, route, &said, Some(word.as_str()).filter(|w| !w.is_empty())))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|why| (StatusCode::CONFLICT, format!("{why}. Nothing was changed.")))?;
+    let plain = !wired.graph.steps.iter().any(|s| s.is_page_signed());
+    let note = format!("wired {given} value(s): {} step(s) where there were {}, {}", wired.graph.steps.len(), before.0, if plain { "all plain" } else { "a step still the page's to make" });
+    store::log_activity(&store::Activity { at: store::now(), who: a.name.clone(), site: wired.site.clone(), what: format!("Wired {}", wired.what), kind: "judge".into(), result: "right".into(), ms: None, unb: None, tx: None, note: Some(note.clone()) });
+    Ok(json!({
+        "route": route_json(&wired),
+        "judged": {
+            "wrong_pages": wired.judged.wrong.iter().map(|w| json!({ "page": w.page, "why": w.why })).collect::<Vec<_>>(),
+            "named": wired.judged.named,
+            "fields": if wired.judged.fields { wired.fields.clone() } else { Vec::new() },
+            "writes": wired.judged.writes,
+        },
+        "next": format!("Kept, on the site's word: {note}. The site answered the route as walked and for the second value with an answer of its own. Call it with unbrowse_call; read its values again with unbrowse_inspect."),
+    }))
+}
 
 pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
     let id = text_arg(args, "route_id");

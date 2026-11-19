@@ -2,6 +2,7 @@
 pub mod a11y;
 #[allow(dead_code)]
 pub mod actions;
+pub mod agent_world;
 #[allow(dead_code)]
 pub mod auth;
 #[allow(dead_code)]
@@ -29,8 +30,6 @@ pub mod interaction;
 pub mod network;
 #[allow(dead_code)]
 pub mod policy;
-#[allow(dead_code)]
-pub mod providers;
 #[allow(dead_code)]
 pub mod react;
 #[allow(dead_code)]

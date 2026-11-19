@@ -246,11 +246,6 @@ impl StreamServer {
         .await
     }
 
-    /// Notify the background CDP listener that the client has changed (browser launched/closed).
-    pub fn notify_client_changed(&self) {
-        self.client_notify.notify_one();
-    }
-
     /// Check whether the server currently has active screencast running.
     pub async fn is_screencasting(&self) -> bool {
         *self.screencasting.lock().await
@@ -526,15 +521,6 @@ impl StreamServer {
         let _ = self.frame_tx.send(msg.to_string());
     }
 
-    /// Broadcast an error message to all connected clients.
-    pub fn broadcast_error(&self, message: &str) {
-        let msg = json!({
-            "type": "error",
-            "message": message,
-        });
-        let _ = self.frame_tx.send(msg.to_string());
-    }
-
     /// Broadcast a command event when a command begins executing.
     pub fn broadcast_command(&self, action: &str, id: &str, params: &Value) {
         let msg = json!({
@@ -591,21 +577,6 @@ impl StreamServer {
             "text": text,
             "line": line,
             "column": column,
-            "timestamp": timestamp_ms(),
-        });
-        let _ = self.frame_tx.send(msg.to_string());
-    }
-
-    /// Broadcast the current tab list so the dashboard can render a tab bar.
-    /// Also caches the list so newly connected WebSocket clients receive it immediately.
-    pub async fn broadcast_tabs(&self, tabs: &[Value]) {
-        {
-            let mut guard = self.last_tabs.write().await;
-            *guard = tabs.to_vec();
-        }
-        let msg = json!({
-            "type": "tabs",
-            "tabs": tabs,
             "timestamp": timestamp_ms(),
         });
         let _ = self.frame_tx.send(msg.to_string());

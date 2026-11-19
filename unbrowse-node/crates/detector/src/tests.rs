@@ -19,7 +19,7 @@ fn each_pattern_finds_its_own_credential() {
             let hits = scan(body.as_bytes());
             assert!(hits.iter().any(|h| h.pattern == k), "pattern {k} seed {seed} missed");
             assert!(matches(body.as_bytes(), k), "find {k} disagrees with scan");
-            assert_eq!(find(body.as_bytes(), k), find_one(body.as_bytes(), k), "the guest's find agrees");
+            assert_eq!(find(body.as_bytes(), k), find_one(body.as_bytes(), k), "the one-pattern find agrees");
         }
     }
 }

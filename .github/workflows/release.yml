@@ -1,80 +1,130 @@
-# A release for every commit on main that CI passes: the next semantic version (.github/scripts/next-version.sh reads
-# it from the commits' `Release:` trailers), the programs for every machine (the Mac app on Apple silicon and Intel,
-# Linux on x64 and arm64, Windows on x64), and `unbrowse` for npm and PyPI, under a vX.Y.Z tag; `unbrowse` and each
-# machine's `@unbrowse/<platform>` go to npm, then `@unbrowse/updates`, the signed metadata nodes update from
-# (.github/scripts/updates.mjs): a release takes canary when canary is free, and updates.yml promotes, halts and refreshes
-# it. Run it by hand to force a major, minor or patch release of main's head. No pull request runs it: this workflow holds the
-# signing keys, so it runs only for main, in the `release` environment (release-check.yml tests a pull request's
-# changes to the release scripts, with no secret in reach).
+# The programs for every machine (the Mac app on Apple silicon and Intel, Linux on x64 and arm64, Windows on x64) and
+# `unbrowse` for npm and PyPI, for each of the three places a commit goes (CONTRIBUTING.md, "Branches and releases"); the
+# version is the ref's (.github/scripts/release-version.sh):
+#
+#   staging       every commit on staging CI passes: X.Y.0-staging.N on npm's `staging` tag, and nothing else
+#   pre-production every commit on a release/X.Y branch CI passes: X.Y.P-rc.N on npm's `next` tag and on canary, which
+#                 it holds until something newer comes and never hands to stable (before stable's first release, `next` alone)
+#   production    a vX.Y.Z tag pushed on main: X.Y.Z on npm's `latest`, a GitHub release, and canary, which updates.yml
+#                 gives to stable once it has soaked
+#
+# `unbrowse` and each machine's `@unbrowse/<platform>` go to npm, then (but for staging) `@unbrowse/updates`, the signed
+# metadata nodes update from (.github/scripts/updates.mjs); updates.yml promotes, halts and refreshes it. Run it by hand
+# on staging, a release branch or a tag to release that ref again under a new run. No pull request runs it: this
+# workflow holds the signing keys, so it runs only for those refs, in the `release` environment (release-check.yml tests a
+# pull request's changes to the release scripts, with no secret in reach).
 name: Release
 
 on:
   workflow_run:
     workflows: [CI]
     types: [completed]
-    branches: [main]
+    branches: [staging, "release/**"]
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
     inputs:
-      bump:
-        description: Which part of the version to raise (auto reads the commits' Release trailers)
-        type: choice
-        options: [auto, patch, minor, major]
-        default: auto
+      # A rehearsal: every job up to the publish runs, with the keys, and nothing leaves (no npm, no GitHub release, no
+      # tag). Npm lacking a package is a warning, not a stop. Used when the workflow moves to a new repository or
+      # environment, to prove the keys sign there before anything ships.
+      dry_run:
+        description: Build and sign, publish nothing
+        type: boolean
+        default: false
+      # Moves npm's next tag up to a release already shipped, and does nothing else: no build, no key, no publish
+      # (unbrowse-core#629). The version must be npm's latest.
+      next_to:
+        description: Only move npm's next tag up to this shipped version (e.g. 13.0.0)
+        type: string
+        default: ""
 
 # One release at a time, each reading the tags the last one made.
 concurrency:
   group: release
   cancel-in-progress: false
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   version:
+    permissions:
+      contents: read
+      # The promotion gate reads the coverage and task-bank artifacts CI kept for the tree it ships.
+      actions: read
     name: Version
-    # A CI run on main that passed (not one for a pull request from a branch named main, nor a push from a fork), or
-    # a run by hand on main.
+    # A CI run that passed for a push to staging or a release branch (not one for a pull request from a branch of that
+    # name, nor a push from a fork), a release tag pushed, or a run by hand; release-version.sh refuses any other ref.
     if: >-
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' ||
+      github.event_name == 'workflow_dispatch' && inputs.next_to == '' || github.event_name == 'push' ||
       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
       version: ${{ steps.free.outputs.version }}
       sha: ${{ steps.next.outputs.sha }}
+      channel: ${{ steps.next.outputs.channel }}
+      npm_tag: ${{ steps.next.outputs.npm_tag }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          # Every branch and tag: the version counts from them, and a tag is checked against main and its release branch.
           fetch-depth: 0
           persist-credentials: false
       - id: next
         env:
-          BUMP: ${{ inputs.bump || 'auto' }}
+          REF: ${{ github.event_name == 'workflow_run' && format('refs/heads/{0}', github.event.workflow_run.head_branch) || github.ref }}
+          RUN: ${{ github.run_number }}
         run: |
-          # A commit a later release already holds (CI on main finishing out of order) has nothing left to release.
-          if git tag --contains HEAD --list 'v*' | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "HEAD is already in a release"
-          else
-            version=$(sh .github/scripts/next-version.sh "$BUMP")
-            echo "version=$version" >> "$GITHUB_OUTPUT"
-            echo "${version:+Releasing v$version}${version:-Nothing to release: every commit since the last release says Release: none}"
-          fi
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      # Before anything is built or tagged: one message naming every package npm doesn't have, where the publish would
-      # stop at the first. It also moves off a version a stopped run left on npm, which the tags can't show, since the
-      # tag comes last. No key and no token, it only reads.
+          version=$(sh .github/scripts/release-version.sh "$REF" "$RUN")
+          case $REF in
+            refs/tags/*) channel=production npm_tag=latest ;;
+            refs/heads/release/*) channel=preproduction npm_tag=next ;;
+            *) channel=staging npm_tag=staging ;;
+          esac
+          { echo "version=$version"; echo "channel=$channel"; echo "npm_tag=$npm_tag"; echo "sha=$(git rev-parse HEAD)"; } >> "$GITHUB_OUTPUT"
+          echo "Releasing $version from $REF to $channel"
+      # Before anything is built: one message naming every package npm doesn't have, where the publish would stop at the
+      # first, and a refusal when npm holds the version already. No key and no token, it only reads.
       - name: Npm has every package
         id: free
         if: steps.next.outputs.version != ''
         env:
           VERSION: ${{ steps.next.outputs.version }}
-        run: node .github/scripts/npm-preflight.mjs "$VERSION"
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+            node .github/scripts/npm-preflight.mjs "$VERSION" || echo "::warning::a dry run: npm can't take $VERSION yet (above), so it is built and signed and not published"
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          else
+            node .github/scripts/npm-preflight.mjs "$VERSION"
+          fi
+      # Public only with the bar met (UNB-208, AGENTS.md "Tests, requirements and the merge scorecard"): 98% line
+      # coverage in every gated part, and the whole task bank on this tree with no task lost from the last promotion,
+      # no confident wrong answer and no fewer passes than the floor. A tag stops here when it isn't met, each rule
+      # named. A dry run reads the gate and goes on; staging and release branches don't reach public, so they skip it.
+      - name: The promotion gate
+        if: steps.next.outputs.version != '' && (steps.next.outputs.channel == 'production' || inputs.dry_run == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ steps.next.outputs.channel }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          status=0
+          sh .github/scripts/promotion-gate.sh "$(git rev-parse 'HEAD^{tree}')" "$RUNNER_TEMP/promotion" || status=$?
+          cat "$RUNNER_TEMP/promotion/verdict.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          if [ "$status" != 0 ]; then
+            if [ "$CHANNEL" = production ] && [ "$DRY_RUN" != true ]; then
+              echo "::error::the promotion gate refuses this release (above)"; exit 1
+            fi
+            echo "::warning::the promotion gate would refuse this ref (a dry run, or not a public release)"
+          fi
 
   # The programs for each machine, built on it: the node, `unb`, the browser and the window. A Mac's are Unbrowse.app;
   # Linux's and Windows' the four programs in one folder.
   programs:
+    permissions:
+      contents: read
     name: Programs (${{ matrix.platform }})
     needs: version
     if: needs.version.outputs.version != ''
@@ -91,9 +141,6 @@ jobs:
           - { platform: linux-arm64, runner: blacksmith-4vcpu-ubuntu-2204-arm }
           - { platform: win32-x64, runner: blacksmith-4vcpu-windows-2025 }
     runs-on: ${{ matrix.runner }}
-    # A Mac build of main runs in the `release` environment, where the Developer ID and notary secrets live (when they
-    # are set), as the release key does: a pull request's dry run and every other machine's build run outside it.
-    environment: ${{ startsWith(matrix.platform, 'darwin') && 'release' || '' }}
     defaults:
       run:
         shell: bash
@@ -101,17 +148,19 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       EXE: ${{ startsWith(matrix.platform, 'win32') && '.exe' || '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
       # A release builds from nothing but the commit and what its own steps fetch and check: no cache, since a cache's
       # key names its inputs, not what was saved under it, and other runs (a pull request's among them) write caches.
       # The script fetches btls-sys and checks it against crates.io's checksum.
       - working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.0
           use-cache: false
@@ -151,52 +200,17 @@ jobs:
       - if: startsWith(matrix.platform, 'darwin')
         name: Build Unbrowse.app
         working-directory: unbrowse-node/window
-        run: zig build app -Doptimize=ReleaseSafe -Dversion="$VERSION"
-      # The Developer ID Application certificate (MACOS_CERTIFICATE, a base64 .p12, and MACOS_CERTIFICATE_PASSWORD) in a
-      # keychain of this run's own, for a release of main. Without them the app is signed ad hoc, as before.
+        # A bundle's version is numbers alone (CFBundleShortVersionString): a prerelease's is its X.Y.Z.
+        run: zig build app -Doptimize=ReleaseSafe -Dversion="${VERSION%%-*}"
       - if: startsWith(matrix.platform, 'darwin')
-        name: Load the Developer ID
-        env:
-          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-        run: |
-          if [ -z "$MACOS_CERTIFICATE" ]; then echo "No Developer ID: the app is signed ad hoc"; exit 0; fi
-          keychain=$RUNNER_TEMP/signing.keychain-db
-          pass=$(openssl rand -hex 16)
-          security create-keychain -p "$pass" "$keychain"
-          security set-keychain-settings -lut 3600 "$keychain"
-          security unlock-keychain -p "$pass" "$keychain"
-          printf %s "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
-          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          rm "$RUNNER_TEMP/developer-id.p12"
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-          identity=$(security find-identity -v -p codesigning "$keychain" | grep -o '"Developer ID Application: [^"]*"' | head -n 1 | tr -d '"')
-          if [ -z "$identity" ]; then echo "::error::MACOS_CERTIFICATE holds no Developer ID Application identity"; exit 1; fi
-          echo "MACOS_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
-      # Notarized when the Developer ID is loaded and the notary's three secrets are set (package-macos.sh).
+        name: Archive unsigned Mac build inputs
+        run: tar -czf mac-inputs.tar.gz unbrowse-node/target/release/unbrowse-node unbrowse-node/target/release/unb unbrowse-browser/cli/target/release/agent-browser unbrowse-node/window/zig-out/Unbrowse.app && shasum -a 256 mac-inputs.tar.gz > mac-inputs.tar.gz.sha256
       - if: startsWith(matrix.platform, 'darwin')
-        name: Pack the Mac app
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: sh .github/scripts/package-macos.sh "$VERSION" dist
-      # The disk image opens to the app, sealed, beside the link to drag it onto.
-      - if: startsWith(matrix.platform, 'darwin')
-        name: Check the disk image
-        run: |
-          dmg=$(ls dist/Unbrowse-"$VERSION"-macos-*.dmg)
-          mount=$(mktemp -d)
-          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
-          trap 'hdiutil detach "$mount"' EXIT
-          test "$(readlink "$mount/Applications")" = /Applications
-          codesign --verify --strict "$mount/Unbrowse.app"
-          for p in unbrowse-window unbrowse-node unb; do test -x "$mount/Unbrowse.app/Contents/MacOS/$p"; done
-          # The browser is an add-on the node fetches when a goal first needs it: the app doesn't carry it.
-          test ! -e "$mount/Unbrowse.app/Contents/MacOS/agent-browser"
-          ls -l dist
-
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-inputs-${{ matrix.platform }}
+          path: mac-inputs.tar.gz*
+          if-no-files-found: error
       - if: ${{ !startsWith(matrix.platform, 'darwin') }}
         name: Build the window
         working-directory: unbrowse-node/window
@@ -210,41 +224,150 @@ jobs:
           # unb says its usage and exits 2.
           { UNBROWSE_AGENT_TOKEN=check unbrowse-node/target/release/unb$EXE 2>&1 || true; } | grep -q '^usage: unb'
           unbrowse-browser/cli/target/release/agent-browser$EXE --version
-      - uses: actions/upload-artifact@v7
+      - if: ${{ !startsWith(matrix.platform, 'darwin') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: programs-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
-      # The browser on its own, as the browser's npm package installs it (unbrowse-browser/scripts/postinstall.js): from
-      # this release only, and only when the release's SHA256SUMS lists its hash. Its name is the one postinstall asks
-      # for on that machine, apart from the programs the machine packages are packed from.
+      # The separately signed browser package is installed by the node from its authenticated targets inventory.
       - name: The browser on its own
         run: mkdir -p browser && cp "unbrowse-browser/cli/target/release/agent-browser$EXE" "browser/agent-browser-${{ matrix.platform }}$EXE"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: browser-${{ matrix.platform }}
           path: browser/*
           if-no-files-found: error
 
-  # Each machine's package and the manifest of their hashes. No secret: what runs here (setup-node, the packing
-  # scripts) never shares a runner with a signing key.
-  platforms:
-    name: Machine packages
+  # This runner receives only hashed build artifacts, installs no dependencies, and performs no compilation.
+  mac-sign:
+    permissions:
+      contents: read
+    name: Sign Mac app (${{ matrix.platform }})
     needs: [version, programs]
+    if: needs.version.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: darwin-arm64, runner: blacksmith-6vcpu-macos-latest }
+          - { platform: darwin-x64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mac-inputs-${{ matrix.platform }}
+          path: inputs
+      - name: Verify and unpack the hashed build data
+        run: |
+          (cd inputs && shasum -a 256 -c mac-inputs.tar.gz.sha256)
+          python3 - <<'PY'
+          import os, tarfile
+          allowed = (
+              "unbrowse-node/target/release/unbrowse-node",
+              "unbrowse-node/target/release/unb",
+              "unbrowse-browser/cli/target/release/agent-browser",
+              "unbrowse-node/window/zig-out/Unbrowse.app",
+          )
+          with tarfile.open("inputs/mac-inputs.tar.gz") as archive:
+              members = archive.getmembers()
+              for member in members:
+                  name = member.name.rstrip("/")
+                  if name.startswith("/") or ".." in name.split("/") or not any(name == root or name.startswith(root + "/") or root.startswith(name + "/") for root in allowed):
+                      raise SystemExit(f"unsafe Mac build artifact path: {name}")
+                  if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+                      raise SystemExit(f"unexpected Mac build artifact type: {name}")
+              destination = os.path.join(os.environ["RUNNER_TEMP"], "mac-inputs")
+              os.makedirs(destination, exist_ok=True)
+              archive.extractall(destination)
+          PY
+          root="$RUNNER_TEMP/mac-inputs"
+          for file in unbrowse-node/target/release/unbrowse-node unbrowse-node/target/release/unb unbrowse-browser/cli/target/release/agent-browser; do
+            mkdir -p "$(dirname "$file")"
+            cp "$root/$file" "$file"
+          done
+          mkdir -p unbrowse-node/window/zig-out
+          ditto "$root/unbrowse-node/window/zig-out/Unbrowse.app" unbrowse-node/window/zig-out/Unbrowse.app
+      - name: Load Developer ID and package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          CHANNEL: ${{ needs.version.outputs.channel }}
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          # A production release is never signed ad hoc: an ad hoc build is quarantined on every machine that downloads it,
+          # and its programs' code identity changes every build, which the Keychain rule for the node's key checks
+          # (unbrowse-core#630).
+          if [ -z "$MACOS_CERTIFICATE" ] && [ "$CHANNEL" = production ]; then
+            echo "::error::MACOS_CERTIFICATE isn't set in the release environment, and a production release isn't signed ad hoc. Add the Developer ID Application certificate (.p12, base64) as MACOS_CERTIFICATE and its password as MACOS_CERTIFICATE_PASSWORD, with APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD to notarize, then rerun"
+            exit 1
+          fi
+          [ -n "$MACOS_CERTIFICATE" ] || echo "::warning::MACOS_CERTIFICATE isn't set: this $CHANNEL build is signed ad hoc"
+          if [ -n "$MACOS_CERTIFICATE" ]; then
+            keychain=$RUNNER_TEMP/signing.keychain-db
+            pass=$(openssl rand -hex 16)
+            security create-keychain -p "$pass" "$keychain"
+            security set-keychain-settings -lut 3600 "$keychain"
+            security unlock-keychain -p "$pass" "$keychain"
+            printf %s "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+            security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            rm "$RUNNER_TEMP/developer-id.p12"
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            identity=$(security find-identity -v -p codesigning "$keychain" | grep -o '"Developer ID Application: [^"]*"' | head -n 1 | tr -d '"')
+            test -n "$identity"
+            export MACOS_SIGN_IDENTITY="$identity"
+          fi
+          mkdir -p dist
+          sh .github/scripts/package-macos.sh "$VERSION" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  # Each machine's package and the manifest of their hashes. No secret: what runs here (setup-node, the packing
+  # scripts) never shares a runner with a signing key. It also records the hash of every program archive and browser
+  # program the GitHub release will publish, as a job output: this job runs nothing from a package registry, and it runs
+  # before `sdks` installs and runs third-party build code, which could otherwise replace those artifacts unseen.
+  platforms:
+    permissions:
+      contents: read
+    name: Machine packages
+    outputs:
+      hashes: ${{ steps.hashes.outputs.hashes }}
+      programs: ${{ steps.programs.outputs.programs }}
+    needs: [version, programs, mac-sign]
     if: needs.version.outputs.version != ''
     runs-on: blacksmith-2vcpu-ubuntu-2404
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: programs-*
           path: programs
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: browser-*
+          path: browser
+          merge-multiple: true
+      - name: Record the program archives and browser programs the release publishes
+        id: programs
+        run: python3 -I .github/scripts/artifact-hashes.py record-files programs browser --key programs --github-output "$GITHUB_OUTPUT"
       - name: Pack each machine's programs
         run: |
           sh .github/scripts/pack-platforms.sh "$VERSION" programs dist
@@ -254,7 +377,10 @@ jobs:
             test -f "dist/unbrowse-browser-$p-$VERSION.tgz"
             if tar -tzf "dist/unbrowse-$p-$VERSION.tgz" | grep -q 'agent-browser'; then echo "::error::@unbrowse/$p carries the browser"; exit 1; fi
           done
-      - uses: actions/upload-artifact@v7
+      - name: Record built package hashes
+        id: hashes
+        run: python3 -I .github/scripts/artifact-hashes.py record dist --github-output "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: platforms
           path: dist/*
@@ -263,16 +389,18 @@ jobs:
   # The release key signs the manifest here and nowhere else. The job installs nothing and runs nothing a package
   # registry gave it: the checkout of the signing script and the node's trusted key, the manifest, and the runner's own
   # Node with its built-in crypto. Its runner is GitHub's, fresh for this job, so no earlier step of another job can
-  # be waiting on it to read the key. The key is a secret of the `release` environment, which GitHub hands only to a
-  # run of main (its deployment branch rule).
+  # be waiting on it to read the key. The key is a secret of the `release` environment, and the job refuses any ref but
+  # the three that release.
   sign-manifest:
+    permissions:
+      contents: read
     name: Sign the manifest
     needs: [version, platforms]
     if: needs.version.outputs.version != ''
     runs-on: ubuntu-24.04
     environment: release
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
@@ -280,18 +408,20 @@ jobs:
             .github/scripts/sign-manifest.mjs
             unbrowse-node/app/src/update.rs
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: platforms
           path: dist
-      - name: Refuse anything but main
+      - name: Refuse any other ref
+        env:
+          NAME: ${{ github.event.workflow_run.head_branch || github.ref_name }}
         run: |
-          test "${{ github.event.workflow_run.head_branch || github.ref_name }}" = main || { echo "::error::a release signs only main"; exit 1; }
+          case $NAME in staging | release/[0-9]*.[0-9]* | v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::a release signs only staging, a release branch or a vX.Y.Z tag, not $NAME"; exit 1 ;; esac
       - name: Sign the manifest
         env:
           UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
         run: node .github/scripts/sign-manifest.mjs dist/manifest.json unbrowse-node/app/src/update.rs
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: manifest-sig
           path: dist/manifest.sig
@@ -300,114 +430,311 @@ jobs:
   # `unbrowse` for npm and PyPI, each with the skill and the client, the signed manifest and each machine's programs
   # beside it. No secret here: building them installs packages from npm and PyPI.
   sdks:
+    permissions:
+      contents: read
     name: unbrowse packages
+    outputs:
+      hashes: ${{ steps.hashes.outputs.hashes }}
+      files: ${{ steps.hashes.outputs.files }}
     needs: [version, platforms, sign-manifest]
     if: needs.version.outputs.version != ''
     runs-on: blacksmith-2vcpu-ubuntu-2404
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 22.23.4
           # No cache in a release, as with the programs.
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
-      - uses: actions/download-artifact@v8
+          python-version: "3.13.18"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: platforms
           path: dist
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: manifest-sig
           path: dist
+      - name: Install lockfile-pinned npm
+        run: |
+          npm ci --ignore-scripts --prefix .github/tools/npm
+          echo "$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pack unbrowse
-        run: sh .github/scripts/pack-sdks.sh "$VERSION" dist
-      - uses: actions/upload-artifact@v7
+        env:
+          NOTARIZED: ${{ vars.MACOS_NOTARIZED }}
+        run: |
+          sh .github/scripts/pack-sdks.sh "$VERSION" dist
+          # A release signed with the Developer ID pins its Team ID in `unbrowse`: the CLI runs an Unbrowse.app found
+          # outside the package only when it is signed by that team, and with none pinned runs none.
+          if [ "$NOTARIZED" = true ]; then
+            tar -xzOf "dist/unbrowse-$VERSION.tgz" package/package.json | grep -Eq '"unbrowseAppTeam": "[A-Z0-9]{10}"' || { echo "::error::unbrowse pins no Mac signing team"; exit 1; }
+          fi
+      - name: Record built package hashes
+        id: hashes
+        run: |
+          python3 -I .github/scripts/artifact-hashes.py record dist --github-output "$GITHUB_OUTPUT"
+          python3 -I .github/scripts/artifact-hashes.py record-files dist --key files --github-output "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sdks
           path: dist/*
           if-no-files-found: error
 
-  # The update metadata: this release on canary, stable as it was, a fresh timestamp. Read from what npm has now,
-  # signed with the targets and timestamp keys (the release key until root 2 names others), and checked against the
-  # root nodes trust before anything is published. Like `sign-manifest`, the keys are in this job alone, which installs
-  # nothing: the runner's own Node and npm (`npm pack` of the metadata, which has no scripts) and the system's tar.
-  sign-updates:
-    name: Sign the update metadata
+  # A detached signature ties every distributable npm and Python package to the untrusted build output. The
+  # hash map is an immutable job output; publishing jobs verify it and this signed inventory before publishing.
+  sign-artifacts:
+    permissions:
+      contents: read
+    name: Sign package hashes
     needs: [version, sdks]
     if: needs.version.outputs.version != ''
     runs-on: ubuntu-24.04
     environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/sign-artifact-manifest.mjs
+            unbrowse-node/app/src/update.rs
+          sparse-checkout-cone-mode: false
+      - name: Sign build output hashes
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          HASHES: ${{ needs.sdks.outputs.hashes }}
+          UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
+        run: node .github/scripts/sign-artifact-manifest.mjs "$VERSION" "$HASHES" unbrowse-node/app/src/update.rs release-artifacts.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-artifacts
+          path: release-artifacts.json
+          if-no-files-found: error
+
+  # The update metadata: this release on canary, stable as it was, a fresh timestamp. Read from what npm has now,
+  # signed with the targets and timestamp keys (the release key until root 2 names others), and checked against the
+  # root nodes trust before anything is published. Like `sign-manifest`, the keys are in this job alone; package
+  # creation runs later with npm installed from this trusted checkout's lockfile, with lifecycle scripts disabled.
+  sign-updates:
+    permissions:
+      contents: read
+    name: Sign the update metadata
+    needs: [version, sdks, sign-artifacts, platforms]
+    # A staging build goes to npm's `staging` tag alone: no node updates to it.
+    if: needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging'
+    runs-on: ubuntu-24.04
+    environment: release
+    outputs:
+      targets_changed: ${{ steps.sign.outputs.targets_changed }}
+      cosign_required: ${{ steps.sign.outputs.cosign_required }}
+      # false only for a release candidate before stable's first release: it publishes no update metadata.
+      published: ${{ steps.sign.outputs.published }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/updates.mjs
+            .github/scripts/artifact-hashes.py
+            .github/scripts/verify-artifact-manifest.mjs
+            unbrowse-node/app/src/update.rs
+            unbrowse-node/updates
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: trusted-main
+          persist-credentials: false
+          sparse-checkout: .github/scripts/updates.mjs
+          sparse-checkout-cone-mode: false
+      - name: Check update root transition metadata before signing
+        run: node .github/scripts/updates.mjs root-check --main-updates "$GITHUB_WORKSPACE/trusted-main/.github/scripts/updates.mjs"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdks
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-artifacts
+          path: release-artifacts
+      - name: Verify every published package against the build output
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          HASHES: ${{ needs.sdks.outputs.hashes }}
+          PLATFORM_HASHES: ${{ needs.platforms.outputs.hashes }}
+        run: |
+          python3 -I .github/scripts/artifact-hashes.py verify-subset dist --expected "$PLATFORM_HASHES"
+          python3 -I .github/scripts/artifact-hashes.py verify dist --expected "$HASHES"
+          node .github/scripts/verify-artifact-manifest.mjs dist "$VERSION" "$HASHES" unbrowse-node/app/src/update.rs release-artifacts/release-artifacts.json
+      - name: Refuse any other ref
+        env:
+          NAME: ${{ github.event.workflow_run.head_branch || github.ref_name }}
+        run: |
+          case $NAME in staging | release/[0-9]*.[0-9]* | v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::a release signs only staging, a release branch or a vX.Y.Z tag, not $NAME"; exit 1 ;; esac
+      - id: sign
+        name: Sign the update metadata
+        env:
+          UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
+          UNBROWSE_TARGETS_KEY: ${{ secrets.UNBROWSE_TARGETS_KEY }}
+          UNBROWSE_TIMESTAMP_KEY: ${{ secrets.UNBROWSE_TIMESTAMP_KEY }}
+        run: |
+          node .github/scripts/updates.mjs release "$VERSION" dist --out "$RUNNER_TEMP/updates" --github-output "$GITHUB_OUTPUT"
+      - if: steps.sign.outputs.published == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: updates-dir
+          path: ${{ runner.temp }}/updates/**
+          if-no-files-found: error
+
+  # A changed targets file needs an independent signature from a separately protected environment.
+  cosign-updates:
+    permissions:
+      contents: read
+    name: Co-sign changed targets
+    needs: [version, sign-updates, sdks, sign-artifacts]
+    if: needs.sign-updates.outputs.cosign_required == 'true'
+    runs-on: ubuntu-24.04
+    environment: targets-cosign
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
           persist-credentials: false
           sparse-checkout: |
             .github/scripts/updates.mjs
             unbrowse-node/app/src/update.rs
             unbrowse-node/updates
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: updates-dir
+          path: ${{ runner.temp }}/partial
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sdks
-          path: dist
-      # The packages and manifest signed or published here are the machine-packages job's own, byte for byte: the
-      # unbrowse packages job runs package managers, so what it hands on is checked, never trusted (external security
-      # review round 4).
-      - uses: actions/download-artifact@v8
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: platforms
-          path: built
-      - name: The packages are the ones the machine packages job made
-        run: |
-          for f in built/*; do cmp "$f" "dist/${f#built/}" || { echo "::error::${f#built/} isn't the one the machine packages job made"; exit 1; }; done
-      - name: Refuse anything but main
-        run: |
-          test "${{ github.event.workflow_run.head_branch || github.ref_name }}" = main || { echo "::error::a release signs only main"; exit 1; }
-      - name: Sign the update metadata
+          name: release-artifacts
+          path: ${{ runner.temp }}/inventory
+      - name: Add the independent targets signature
         env:
-          UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
-          UNBROWSE_TARGETS_KEY: ${{ secrets.UNBROWSE_TARGETS_KEY }}
+          VERSION: ${{ needs.version.outputs.version }}
+          UNBROWSE_TARGETS_KEY_2: ${{ secrets.UNBROWSE_TARGETS_KEY_2 }}
           UNBROWSE_TIMESTAMP_KEY: ${{ secrets.UNBROWSE_TIMESTAMP_KEY }}
+        run: node .github/scripts/updates.mjs co-sign "$RUNNER_TEMP/partial" --action release --release-version "$VERSION" --manifest-dir "$RUNNER_TEMP/dist" --inventory-dir "$RUNNER_TEMP/inventory" --out "$RUNNER_TEMP/updates"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: updates-cosigned
+          path: ${{ runner.temp }}/updates/**
+          if-no-files-found: error
+
+  pack-updates:
+    permissions:
+      contents: read
+    name: Package signed update metadata
+    needs: [version, sign-updates, cosign-updates, sdks]
+    outputs:
+      updates: ${{ steps.updates.outputs.updates }}
+    if: always() && needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging' && needs.sdks.result == 'success' && needs.sign-updates.result == 'success' && needs.sign-updates.outputs.published == 'true' && (needs.cosign-updates.result == 'success' || needs.cosign-updates.result == 'skipped')
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/tools/npm
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.18"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.sign-updates.outputs.cosign_required == 'true' && 'updates-cosigned' || 'updates-dir' }}
+          path: ${{ runner.temp }}/updates
+      - name: Install lockfile-pinned npm without lifecycle scripts
+        run: npm ci --ignore-scripts --prefix .github/tools/npm
+      - name: Pack signed metadata with the lockfile-pinned npm CLI
         run: |
-          node .github/scripts/updates.mjs release "$VERSION" dist --out "$RUNNER_TEMP/updates"
-          mkdir -p updates && (cd "$RUNNER_TEMP/updates" && npm pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/updates" >/dev/null)
-          ls updates
-      - uses: actions/upload-artifact@v7
+          mkdir -p updates
+          cd "$RUNNER_TEMP/updates"
+          "$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin/npm" pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/updates" >/dev/null
+      - name: Record the metadata package's hash
+        id: updates
+        run: python3 -I .github/scripts/artifact-hashes.py record-files updates --key updates --github-output "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: updates
           path: updates/*.tgz
           if-no-files-found: error
 
-  # The tag and the GitHub release come last, once npm has everything: a tag is what the next run reads the version
-  # from, and the notes tell people to `npm install -g unbrowse`. A run that stops before this leaves no tag, so its
-  # commits go out with the next run, and nothing says a release exists that npm doesn't have.
+  # The GitHub release comes last, once npm has everything: its notes tell people to `npm install -g unbrowse`, so
+  # nothing says a release exists that npm doesn't have. Production's alone: a prerelease's programs are this run's
+  # artifacts.
   release:
     name: Release
-    needs: [version, programs, sdks, sign-updates, npm]
-    if: github.event_name != 'pull_request'
+    needs: [version, programs, platforms, sdks, pack-updates, sign-artifacts, npm]
+    if: ${{ !cancelled() && !failure() && needs.version.outputs.channel == 'production' && inputs.dry_run != true }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      SHA: ${{ needs.version.outputs.sha }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/verify-artifact-manifest.mjs
+            .github/scripts/artifact-hashes.py
+            unbrowse-node/app/src/update.rs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.18"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "{programs-*,sdks,browser-*}"
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-artifacts
+          path: release-artifacts
+      - name: Verify every published package against the build output
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          HASHES: ${{ needs.sdks.outputs.hashes }}
+          PLATFORM_HASHES: ${{ needs.platforms.outputs.hashes }}
+          FILES: ${{ needs.sdks.outputs.files }}
+          PROGRAMS: ${{ needs.platforms.outputs.programs }}
+        run: |
+          python3 -I .github/scripts/artifact-hashes.py verify-subset dist --expected "$PLATFORM_HASHES"
+          python3 -I .github/scripts/artifact-hashes.py verify dist --expected "$HASHES"
+          node .github/scripts/verify-artifact-manifest.mjs dist "$VERSION" "$HASHES" unbrowse-node/app/src/update.rs release-artifacts/release-artifacts.json
+          # Every file the release publishes (disk images, archives, browser programs, the sdist, the manifest) is
+          # exactly one the job that made it recorded, byte for byte.
+          python3 -I .github/scripts/artifact-hashes.py verify-files dist --expected "$FILES" --expected "$PROGRAMS"
+      - name: Include the signed package inventory in the release
+        run: cp release-artifacts/release-artifacts.json dist/release-artifacts.json
       - name: Tag and publish
         env:
           NOTARIZED: ${{ vars.MACOS_NOTARIZED }}
@@ -462,7 +789,7 @@ jobs:
           EOF
           gh release create "v$VERSION" * \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$SHA" \
+            --verify-tag \
             --title "v$VERSION" \
             --notes-file "$RUNNER_TEMP/notes.md" \
             --generate-notes \
@@ -474,12 +801,12 @@ jobs:
   # already has: a trusted publisher is set in a package's settings, so each package is published once by hand first
   # (docs/OPERATIONS.md §10). A version npm already has with the same bytes is left as it is, so a rerun finishes what
   # an earlier run started; one it has with other bytes fails the job. The job runs in the `release` environment, and
-  # npm's trusted publisher names it, so only a run of main
-  # GitHub lets into that environment can publish.
+  # npm's trusted publisher names it, so only a run GitHub lets into that environment can publish. A staging build has
+  # no update metadata to publish.
   npm:
     name: Publish to npm
-    needs: [version, sdks, sign-updates]
-    if: github.event_name != 'pull_request'
+    needs: [version, sdks, platforms, sign-updates, pack-updates, sign-artifacts]
+    if: ${{ !cancelled() && !failure() && needs.version.outputs.version != '' && inputs.dry_run != true }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -487,38 +814,100 @@ jobs:
       id-token: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      CHANNEL: ${{ needs.version.outputs.channel }}
+      NPM_TAG: ${{ needs.version.outputs.npm_tag }}
+      # A staging build, or a release candidate before stable's first release, publishes no @unbrowse/updates.
+      WITH_UPDATES: ${{ needs.version.outputs.channel != 'staging' && needs.sign-updates.outputs.published == 'true' }}
     steps:
       # The publishing script only.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
-          sparse-checkout: .github/scripts
-      - uses: actions/download-artifact@v8
+          sparse-checkout: |
+            .github/scripts
+            .github/tools/npm
+            unbrowse-node/app/src/update.rs
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.18"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sdks
           path: dist
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-artifacts
+          path: release-artifacts
+      - if: env.WITH_UPDATES == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: updates
           path: updates
-      # The packages and manifest signed or published here are the machine-packages job's own, byte for byte: the
-      # unbrowse packages job runs package managers, so what it hands on is checked, never trusted (external security
-      # review round 4).
-      - uses: actions/download-artifact@v8
-        with:
-          name: platforms
-          path: built
-      - name: The packages are the ones the machine packages job made
+      - name: Verify every published package against the build output
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          CHANNEL: ${{ needs.version.outputs.channel }}
+          HASHES: ${{ needs.sdks.outputs.hashes }}
+          PLATFORM_HASHES: ${{ needs.platforms.outputs.hashes }}
+          FILES: ${{ needs.sdks.outputs.files }}
+          UPDATES: ${{ needs.pack-updates.outputs.updates }}
         run: |
-          for f in built/*; do cmp "$f" "dist/${f#built/}" || { echo "::error::${f#built/} isn't the one the machine packages job made"; exit 1; }; done
+          python3 -I .github/scripts/artifact-hashes.py verify-subset dist --expected "$PLATFORM_HASHES"
+          python3 -I .github/scripts/artifact-hashes.py verify dist --expected "$HASHES"
+          node .github/scripts/verify-artifact-manifest.mjs dist "$VERSION" "$HASHES" unbrowse-node/app/src/update.rs release-artifacts/release-artifacts.json
+          python3 -I .github/scripts/artifact-hashes.py verify-files dist --expected "$FILES"
+          if [ "$CHANNEL" = production ] && [ "$WITH_UPDATES" != true ]; then echo "::error::a production release always publishes update metadata"; exit 1; fi
+          [ "$WITH_UPDATES" != true ] || python3 -I .github/scripts/artifact-hashes.py verify-files updates --expected "$UPDATES"
       # No registry-url: with one, setup-node writes an .npmrc whose token is a placeholder, and when npm's OIDC exchange
       # fails npm publishes with that placeholder and npm answers 404, which hides why. Without it npm says it couldn't
       # authenticate.
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-      # Trusted publishing needs npm 11.5.1 or later: this exact one, so the publisher is the npm this file names.
-      - run: npm install -g npm@11.6.2
+      # Trusted publishing uses npm installed from this trusted checkout's lockfile with lifecycle scripts disabled.
+      - name: Install lockfile-pinned npm without lifecycle scripts
+        run: npm ci --ignore-scripts --prefix .github/tools/npm
       - name: Publish
-        run: sh .github/scripts/npm-publish.sh "$VERSION" release.yml ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz" ./updates/*.tgz
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin:$PATH"
+          set -- ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz"
+          [ "$WITH_UPDATES" != true ] || set -- "$@" ./updates/*.tgz
+          sh .github/scripts/npm-publish.sh "$VERSION" release.yml "$@"
+
+  # npm install unbrowse@next must never get a candidate the shipped release has passed: after a production release, or
+  # by hand (`next_to`), unbrowse's next tag and its platform packages' move up to the release when they are behind
+  # (unbrowse-core#629). npm authenticates dist-tags by trusted publishing, this workflow's own identity in the release
+  # environment: no token, and no secret in this job. Each package's trusted publisher needs "Allow npm dist-tag" on.
+  npm-next:
+    name: Move npm's next tag up to the release
+    needs: [version, npm]
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'workflow_dispatch' && inputs.next_to != '' ||
+      needs.npm.result == 'success' && needs.version.outputs.channel == 'production' && inputs.dry_run != true) }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/tools/npm
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.2
+      # npm 12.2.0 or later takes dist-tags by trusted publishing; the lockfile pins 12.2.2.
+      - name: Install lockfile-pinned npm without lifecycle scripts
+        run: npm ci --ignore-scripts --prefix .github/tools/npm
+      - name: Move next up to the release
+        env:
+          VERSION: ${{ inputs.next_to || needs.version.outputs.version }}
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin:$PATH"
+          latest=$(npm view unbrowse dist-tags.latest)
+          if [ "$VERSION" != "$latest" ]; then echo "::error::$VERSION isn't npm's latest ($latest): next only moves up to a shipped release"; exit 1; fi
+          sh .github/scripts/npm-next-follows.sh "$VERSION" unbrowse

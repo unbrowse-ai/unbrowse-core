@@ -64,9 +64,9 @@ pub struct Ask {
     pub tab: Option<String>,
 }
 
-/// A payment with a card from the vault, as the owner is asked to approve it. The node can't read what a checkout
-/// costs, so the owner reads the amount where it is: on the page, which the window shows live, or, for a route call
-/// with no page, in the values the call sends.
+/// A payment with a card from the vault, as the owner is asked to approve it. The owner reads the checkout live for
+/// page fills. Route calls include their non-secret sent values; when the graph does not bind a charge amount and
+/// currency to those values, the owner must decide each time.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Pay {
     /// The card, as the owner knows it: its label and last four digits.
@@ -82,6 +82,10 @@ pub struct Pay {
     /// Why this one asks though the owner set a limit on this card and site: it is more than expected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub over: Option<String>,
+    /// What the agent says it costs, when it says: its word, not the site's. The page, or the values sent, are the
+    /// truth the owner checks it against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
 }
 
 /// How an ask ended.
@@ -162,6 +166,12 @@ pub fn payment_waiting(site: &str) -> Option<Pay> {
     ASKS.locked().iter().find_map(|(a, _)| a.pay.clone().filter(|_| a.site == site))
 }
 
+/// The payment the ask `id` waits on at `site`, if that ask still waits and is one: what an approval from outside the
+/// node's dialog names, so a tap on one question never approves another that came after it on the same site.
+pub fn payment_asked(site: &str, id: &str) -> Option<Pay> {
+    ASKS.locked().iter().find_map(|(a, _)| a.pay.clone().filter(|_| a.site == site && a.id == id))
+}
+
 /// `["ask_owner", what…, "--timeout", seconds]`: what the agent needs and how long it waits.
 pub fn parse_ask(args: &[String]) -> Result<(String, Duration), String> {
     let mut words = Vec::new();
@@ -217,8 +227,20 @@ async fn waits_on_owner(site: &str, tab: Option<&str>, why: &str, agent: &str, w
         }
     }
     let _leaves = Leaves(a.id.clone());
+    // The agent's call can be cancelled while its request stays open (MCP `notifications/cancelled` sets its stop
+    // flag): the wait ends then, with no answer, and the page is the agents' again (B07).
+    let stop = crate::api::asks::current().map(|c| c.stop.clone());
+    let cancelled = async move {
+        let Some(stop) = stop else { return std::future::pending().await };
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
     told(&a);
-    Some(tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok).unwrap_or(Answer::NoAnswer))
+    Some(tokio::select! {
+        answer = tokio::time::timeout(wait, rx) => answer.ok().and_then(Result::ok).unwrap_or(Answer::NoAnswer),
+        () = cancelled => Answer::NoAnswer,
+    })
 }
 
 /// How long an ask waits for the owner's window to come up, once it has been opened, before saying the owner can't
@@ -249,6 +271,17 @@ pub async fn reach_owner(watchers: impl Fn() -> usize, open: impl FnOnce() -> Re
     Err(format!(
         "the owner can't see this: no Unbrowse window is open, and {why}. Nothing was asked. The owner can open the window (`unbrowse-window`, or `unbrowse app`) and you ask again; or tell the user what you need them to do."
     ))
+}
+
+/// Whether an ask can reach the owner, as an agent is told before it asks (`unbrowse_whoami`): a window of theirs is
+/// `watching`; none is, and the node opens one at the ask (`can_open`); or the owner keeps windows off this node
+/// (`off`), where [`reach_owner`] refuses every ask at once. Said up front so an agent doesn't find out by asking.
+pub fn owner_reach(watchers: usize, windows_off: bool) -> &'static str {
+    match (watchers > 0, windows_off) {
+        (true, _) => "watching",
+        (false, false) => "can_open",
+        (false, true) => "off",
+    }
 }
 
 /// Opens the owner's window, `unbrowse-window`: the one beside this program, else the one on the PATH. The window is
@@ -324,12 +357,12 @@ fn answer_where(site: &str, how: Answer, which: impl Fn(&Ask) -> bool) -> usize 
 /// Why an agent's command on `site` waits, if the page is the owner's now: they hold it, or an agent asked for them.
 pub fn busy(site: &str) -> Option<String> {
     if held(site) {
-        return Some(format!("the owner has {site}'s page in the node's window: wait until they give it back (ask_owner answers when they do)"));
+        return Some(format!("the owner has {site}'s page in the node's window: you can read it (snapshot, screenshot, get url/title/text), and anything that would change it waits until they give it back (ask_owner answers when they do)"));
     }
     ASKS.locked()
         .iter()
         .find(|(a, _)| a.site == site)
-        .map(|(a, _)| format!("{site}'s page is waiting on the owner ({}: \"{}\"): ask_owner answers when they give it back", a.agent, a.why))
+        .map(|(a, _)| format!("{site}'s page is waiting on the owner ({}: \"{}\"): you can read it (snapshot, screenshot, get url/title/text), and anything that would change it waits until ask_owner answers", a.agent, a.why))
 }
 
 /// The tab of `site`'s browser an ask waiting on the owner is about: the asking session's.
@@ -341,6 +374,16 @@ pub fn asking_tab(site: &str) -> Option<String> {
 pub fn held(site: &str) -> bool {
     lapse_held();
     HELD.locked().iter().any(|(s, _)| s == site)
+}
+
+/// The owner takes `site`'s page (`on`) or gives it back, for a test elsewhere in the node: no window, no flow.
+#[cfg(test)]
+pub(crate) fn hold_for_test(site: &str, on: bool) {
+    let mut held = HELD.locked();
+    held.retain(|(s, _)| s != site);
+    if on {
+        held.push((site.to_string(), Instant::now()));
+    }
 }
 
 // ---- where a click lands, what a key is ----
@@ -550,9 +593,15 @@ pub async fn watch(site: &str, events: &Events) -> Result<Value, String> {
     }
     stop();
     let ws = ws.ok_or_else(|| format!("{site}'s browser isn't open: it opens when an agent browses the site (unbrowse_browse open <url>)"))?;
-    let client = Arc::new(CdpClient::connect(&ws).await?);
+    watch_on(site, &ws, front.as_deref(), events).await
+}
+
+/// Shows the owner `site`'s page in the browser at DevTools address `ws`: the tab `front` names, else the one attached,
+/// else the first.
+async fn watch_on(site: &str, ws: &str, front: Option<&str>, events: &Events) -> Result<Value, String> {
+    let client = Arc::new(CdpClient::connect(ws).await?);
     let targets = client.send_command("Target.getTargets", Some(json!({})), None).await?;
-    let target = pick_page(&targets, front.as_deref()).ok_or("no page is open in that browser")?;
+    let target = pick_page(&targets, front).ok_or("no page is open in that browser")?;
     let attached = client.send_command("Target.attachToTarget", Some(json!({ "targetId": target, "flatten": true })), None).await?;
     let session = attached["sessionId"].as_str().ok_or("the browser didn't let the window attach")?.to_string();
     let _ = client.send_command("Page.enable", None, Some(&session)).await;
@@ -871,8 +920,9 @@ fn forget_failed(site: &str, why: &str) {
 pub fn payment_question(pay: &Pay) -> String {
     let what = pay.route.as_ref().map(|r| format!(" for \"{r}\"")).unwrap_or_default();
     let sent = if pay.inputs.is_empty() { String::new() } else { format!(" The call sends: {}.", pay.inputs.join(", ").chars().take(300).collect::<String>()) };
+    let amount = pay.amount.map(|x| format!(" The agent says it costs {x}: check that on the page.")).unwrap_or_default();
     let over = pay.over.as_ref().map(|o| format!(" It's over what you set: {}.", o.chars().take(160).collect::<String>())).unwrap_or_default();
-    format!("Something on this computer is asking Unbrowse to pay {} with {}{what}.{sent}{over} Allow it only if you asked for this yourself just now.", pay.merchant, pay.card)
+    format!("Something on this computer is asking Unbrowse to pay {} with {}{what}.{amount}{sent}{over} Allow it only if you asked for this yourself just now.", pay.merchant, pay.card)
 }
 
 /// Gives `site`'s page back. A give-back that says done approves a payment waiting there only when it is `approved`,
@@ -929,6 +979,128 @@ async fn give_back_inner(site: &str, how: Answer, approved: Option<&Pay>, events
     Ok(json!({ "site": site, "answered": answered }))
 }
 
+// ---- the owner answers from another device (UNB-147) ----
+
+/// When a device of the owner's that answers asks away from the machine (the daemon hub's Telegram bot) last said it
+/// was there (`remote_answers` with `via`).
+static AWAY_SEEN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long that device counts as there after it last said so: it says so every few seconds while it runs.
+pub const AWAY_FRESH: Duration = Duration::from_secs(30);
+
+/// A device of the owner's that answers asks away from the machine is there now.
+pub fn away_seen() {
+    *AWAY_SEEN.locked() = Some(Instant::now());
+}
+
+/// Whether such a device said it was there within [`AWAY_FRESH`]: then an ask reaches the owner with no window open.
+pub fn away_there() -> bool {
+    AWAY_SEEN.locked().is_some_and(|t| away_fresh(t, Instant::now()))
+}
+
+fn away_fresh(seen: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(seen) < AWAY_FRESH
+}
+
+/// The most a code from another device may be: a two-step code, a backup code, a short word.
+pub const CODE_MOST: usize = 64;
+
+/// Finds the page's field for a code and puts the focus in it: one marked `one-time-code`, else one named for a code
+/// (otp, 2fa, verification, passcode, pin, token), else a numeric one, else the field that has the focus. Through
+/// same-site frames. Answers which it found, never what it holds.
+pub const CODE_FIELD_JS: &str = r#"(() => {
+  const docs = [document];
+  for (const f of document.querySelectorAll("iframe,frame")) { try { if (f.contentDocument) docs.push(f.contentDocument); } catch (_) {} }
+  const seen = (e) => { const r = e.getBoundingClientRect(); const st = e.ownerDocument.defaultView.getComputedStyle(e); return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none"; };
+  const skip = /^(hidden|checkbox|radio|submit|button|file|image|reset|range|color|email|search|url|date|time|password)$/i;
+  const fields = docs.flatMap((d) => [...d.querySelectorAll("input")]).filter((e) => !e.disabled && !e.readOnly && !skip.test(e.type || "") && seen(e));
+  const words = (e) => [e.name, e.id, e.placeholder, e.getAttribute("aria-label"), e.className].join(" ").toLowerCase();
+  const score = (e) => {
+    if (String(e.autocomplete || "").toLowerCase() === "one-time-code") return 3;
+    if (/otp|totp|2fa|mfa|one.?time|verif|passcode|security.?code|sms.?code|\bcode\b|\bpin\b|token/.test(words(e))) return 2;
+    if (String(e.inputMode || "").toLowerCase() === "numeric" || e.type === "tel" || e.type === "number") return 1;
+    return 0;
+  };
+  let best = null, top = 0;
+  for (const e of fields) { const n = score(e); if (n > top) { top = n; best = e; } }
+  if (!best) { const a = document.activeElement; if (a && fields.includes(a)) best = a; }
+  if (!best) return { found: false, fields: fields.length };
+  best.focus();
+  if (best.select) best.select();
+  return { found: true, field: String(best.name || best.id || best.placeholder || best.type || "field").slice(0, 40), boxes: fields.filter((e) => e.maxLength === 1).length };
+})()"#;
+
+/// Whether a code from another device may be typed: printable, one line, up to [`CODE_MOST`] characters.
+pub fn code_ok(code: &str) -> bool {
+    let code = code.trim();
+    !code.is_empty() && code.chars().count() <= CODE_MOST && !code.chars().any(char::is_control)
+}
+
+/// Answers the ask `id` waiting at `site` with a code the owner sent from another device: typed into the page's code
+/// field as the owner's own typing (`input`), said as [typed by the owner] in anything the browser returns to an agent
+/// and kept out of the walk record before anything can send it, Enter pressed when `submit`, and the page given back
+/// with done, which tells the asking agent the owner did it, and nothing of what they typed. Refused, with nothing
+/// typed, when the ask no longer waits, is a card payment, or the page has no field for a code.
+pub async fn answer_code(site: &str, id: &str, code: &str, submit: bool, via: &str, events: &Events) -> Result<Value, String> {
+    if !code_ok(code) {
+        return Err(format!("a code is 1 to {CODE_MOST} printable characters on one line: nothing was typed"));
+    }
+    let code = code.trim();
+    let ask = asks().into_iter().find(|a| a.site == site && a.id == id).ok_or_else(|| {
+        format!("the ask {} on {site} isn't waiting any more (it was answered or it lapsed): nothing was typed", crate::owner_dialog::plain(id).chars().take(60).collect::<String>())
+    })?;
+    if ask.pay.is_some() {
+        return Err("that ask is a card payment: answer it with hands_give_back, which the payment approver decides on. Nothing was typed".into());
+    }
+    let w = match current(site) {
+        Some(w) => w,
+        None => {
+            watch(site, events).await?;
+            current(site).ok_or("the page went away: nothing was typed")?
+        }
+    };
+    let asked = w.client.send_command("Runtime.evaluate", Some(json!({ "expression": CODE_FIELD_JS, "returnByValue": true })), Some(&w.session));
+    let found = match tokio::time::timeout(Duration::from_secs(5), asked).await {
+        Ok(Ok(v)) => v.pointer("/result/value").cloned().unwrap_or(Value::Null),
+        _ => return Err(format!("{site}'s page didn't answer: nothing was typed")),
+    };
+    if found["found"] != true {
+        return Err(format!("{site}'s page has no field for a code that the node could find: nothing was typed. The owner can type it in the node's window"));
+    }
+    let field = found["field"].as_str().unwrap_or("field").to_string();
+    // A code split into one-character boxes takes one character at a time: the page moves the focus on after each,
+    // and a box that holds one character would keep only the first of the whole code.
+    if found["boxes"].as_u64().unwrap_or(0) > 1 {
+        for c in code.chars() {
+            input(site, &json!({ "kind": "text", "text": c.to_string() }), events).await?;
+        }
+    } else {
+        input(site, &json!({ "kind": "text", "text": code }), events).await?;
+    }
+    // A code field the page doesn't mark as one (no one-time-code) reads as plain to the window's own check: the code
+    // leaves the walk record here, before Enter can send it.
+    let page = w.url.locked().clone();
+    put_away(site, vec![code.to_string()], &page).await;
+    if submit {
+        input(site, &json!({ "kind": "key", "key": "Enter" }), events).await?;
+    }
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "You".into(),
+        site: site.to_string(),
+        what: format!("Typed a code from {via} into the page {} asked about", ask.agent),
+        kind: "hands".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    let mut given = give_back(site, Answer::Done, events).await?;
+    given["field"] = json!(field);
+    Ok(given)
+}
+
 /// The browsers the owner can take over (the sites agents have open), the asks waiting, and the site watched.
 pub async fn list() -> Value {
     let watching = WATCH.locked().as_ref().map(|w| (w.site.clone(), w.url.locked().clone()));
@@ -963,6 +1135,17 @@ pub async fn list() -> Value {
 mod tests {
     use super::*;
 
+    /// UNB-147: a device away from the machine counts as there for 30 s after it last said so, and a code it sends is
+    /// one printable line of up to 64 characters.
+    #[test]
+    fn an_away_device_counts_while_fresh_and_a_code_is_one_short_line() {
+        let now = Instant::now();
+        assert!(away_fresh(now, now + Duration::from_secs(29)));
+        assert!(!away_fresh(now, now + AWAY_FRESH));
+        assert!(code_ok("482913") && code_ok(" ABCD-1234 ") && code_ok(&"9".repeat(CODE_MOST)));
+        assert!(!code_ok("") && !code_ok("   ") && !code_ok("48\n29") && !code_ok(&"9".repeat(CODE_MOST + 1)));
+    }
+
     /// A window that went away without giving the page back ends its hold: one click no longer refuses every agent on
     /// the site until the node restarts. A window that still shows the page keeps it.
     #[test]
@@ -993,7 +1176,7 @@ mod tests {
     }
 
     fn asked(site: &str, card: Option<&str>) -> Ask {
-        let pay = card.map(|c| Pay { card: c.into(), merchant: site.into(), route: None, inputs: Vec::new(), over: None });
+        let pay = card.map(|c| Pay { card: c.into(), merchant: site.into(), route: None, inputs: Vec::new(), over: None, amount: None });
         Ask { id: "a".into(), site: site.into(), why: "".into(), agent: "a".into(), asked_at: 0, expires_at: 0, pay, tab: None }
     }
 
@@ -1096,6 +1279,16 @@ mod tests {
         assert!(busy("late.example").is_none(), "and the page is the agents' again");
     }
 
+    /// An agent is told before it asks whether an ask can reach the owner: a window watching takes it whatever the
+    /// setting, none watching is opened at the ask, and with windows kept off the ask would only be refused.
+    #[test]
+    fn an_agent_is_told_before_it_asks_whether_the_owner_can_be_asked() {
+        assert_eq!(owner_reach(1, false), "watching");
+        assert_eq!(owner_reach(2, true), "watching");
+        assert_eq!(owner_reach(0, false), "can_open");
+        assert_eq!(owner_reach(0, true), "off");
+    }
+
     /// An ask reaches the owner or says at once that it can't: a window already watching takes it; with none, the
     /// window is opened and the ask goes on once it connects; one that can't be opened, or never connects, refuses the
     /// ask saying why, instead of a wait nobody can answer.
@@ -1158,11 +1351,28 @@ mod tests {
         assert!(busy("left-behind.example").is_none());
     }
 
+    /// B07: an agent can cancel its ask_owner while its request is still open (MCP `notifications/cancelled` sets the
+    /// call's stop flag): the wait ends at once with no answer, and the page is the agents' again. Before, the flag was
+    /// never read, and the site stayed held until the owner answered or the ask's time ran out.
+    #[tokio::test]
+    async fn an_ask_its_agent_cancels_ends_and_frees_the_page() {
+        let call = crate::api::asks::Ask::begin("unbrowse_browse");
+        let stop = call.stop.clone();
+        let waiting = tokio::spawn(crate::api::asks::within(call, ask_alone("cancelled.example", None, "sign in", "agent", Duration::from_secs(30), |_| {})));
+        while !asks().iter().any(|a| a.site == "cancelled.example") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ended = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        assert_eq!(ended.ok().map(Result::unwrap), Some(Some(Answer::NoAnswer)), "the ask still waited 5 s after its agent cancelled it");
+        assert!(busy("cancelled.example").is_none(), "the page is the agents' again");
+    }
+
     /// A payment ask carries what the owner approves (the card, the site, and for a route what it does and sends),
     /// and an ordinary ask carries none of it.
     #[tokio::test]
     async fn a_payment_ask_shows_the_owner_what_they_approve() {
-        let pay = Pay { over: None, card: "visa (card ending 4242)".into(), merchant: "pay.example".into(), route: Some("buy tickets".into()), inputs: vec!["qty: 2".into()] };
+        let pay = Pay { over: None, card: "visa (card ending 4242)".into(), merchant: "pay.example".into(), route: Some("buy tickets".into()), inputs: vec!["qty: 2".into()], amount: None };
         let waiting = tokio::spawn(ask("pay.example", None, "approve paying", "agent", Duration::from_secs(30), Some(pay.clone()), |_| {}));
         while !asks().iter().any(|a| a.site == "pay.example") {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1216,6 +1426,100 @@ mod tests {
         assert_eq!(field_of(&v(json!({ "kind": "plain" }))), Field::Plain);
         assert_eq!(field_of(&v(json!({ "kind": "none" }))), Field::None);
         assert_eq!(field_of(&json!({ "exceptionDetails": {} })), Field::Unknown, "a page that won't say is taken as holding a secret");
+    }
+
+    /// W03: the owner's live view follows the site's page across a navigation to another site (its own process under
+    /// site isolation): the window hears the new address, and pictures of the new page keep coming. Before, a view that
+    /// lost its page on such a move showed the last picture of the old one.
+    #[test]
+    #[ignore = "drives Chrome: cargo test -p unbrowse-node-app --bin unbrowse-node the_live_view_follows -- --ignored"]
+    fn the_live_view_follows_the_page_to_another_site() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                // Each page paints, and keeps painting, so a live view of it has pictures to send.
+                let (title, colour) = if req.starts_with("GET /second") { ("second", "#36c") } else { ("first", "#c63") };
+                let body = format!(
+                    r#"<!doctype html><html><head><title>{title}</title></head><body style="background:{colour}"><h1 id="n">0</h1>
+<script>let n = 0; setInterval(() => document.getElementById('n').textContent = ++n, 100);</script></body></html>"#
+                );
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let path = agent_browser_core::cdp::chrome::find_chrome().expect("Chrome, or Chrome for Testing from `agent-browser install`");
+        let profile = std::env::temp_dir().join(format!("live-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&profile);
+        let mut chrome = std::process::Command::new(path)
+            .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--site-per-process", "--no-sandbox"])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!("http://127.0.0.1:{port}/first"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut ws = None;
+        for _ in 0..150 {
+            if let Some((p, path)) = agent_browser_core::cdp::chrome::read_devtools_active_port(&profile) {
+                ws = Some(format!("ws://127.0.0.1:{p}{path}"));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let ws = ws.expect("Chrome opened its DevTools");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let result: Result<(), String> = rt.block_on(async {
+            let events = Events::default();
+            let mut heard = events.subscribe_for_test();
+            let site = "live-view.example";
+            // The first page has loaded and painted before the view starts.
+            let cdp = CdpClient::connect(&ws).await?;
+            for _ in 0..100 {
+                let t = cdp.send_command("Target.getTargets", Some(json!({})), None).await?;
+                if t["targetInfos"].as_array().is_some_and(|ts| ts.iter().any(|t| t["type"] == "page" && t["title"] == "first")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            watch_on(site, &ws, None, &events).await?;
+            let mut before = 0;
+            let until = tokio::time::Instant::now() + Duration::from_secs(10);
+            while before < 3 {
+                let Ok(Ok((event, _))) = tokio::time::timeout_at(until, heard.recv()).await else { break };
+                before += usize::from(event == "hands_frame");
+            }
+            assert!(before >= 3, "the view shows the first page: {before} pictures in 10 s");
+            // The page moves itself to another site: 127.0.0.1 and localhost are two sites, so two processes.
+            let targets = cdp.send_command("Target.getTargets", Some(json!({})), None).await?;
+            let page = targets["targetInfos"].as_array().and_then(|ts| ts.iter().find(|t| t["type"] == "page")).and_then(|t| t["targetId"].as_str()).unwrap().to_string();
+            let s = cdp.send_command("Target.attachToTarget", Some(json!({ "targetId": page, "flatten": true })), None).await?;
+            let session = s["sessionId"].as_str().unwrap().to_string();
+            cdp.send_command("Runtime.evaluate", Some(json!({ "expression": format!("location.href = 'http://localhost:{port}/second'") })), Some(&session)).await?;
+            let mut moved = None;
+            let mut after = 0;
+            let until = tokio::time::Instant::now() + Duration::from_secs(15);
+            while after < 3 {
+                let Ok(Ok((event, payload))) = tokio::time::timeout_at(until, heard.recv()).await else { break };
+                match event.as_str() {
+                    "hands" if payload["kind"] == "page" => moved = payload["url"].as_str().map(String::from),
+                    "hands_frame" if moved.is_some() => after += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(moved.as_deref(), Some(format!("http://localhost:{port}/second").as_str()), "the window hears the page's new address");
+            assert!(after >= 3, "pictures of the new page keep coming: {after} in 15 s after the move");
+            assert_eq!(current(site).map(|w| w.url.locked().clone()), moved, "and the view says where the page is");
+            stop();
+            Ok(())
+        });
+        let _ = chrome.kill();
+        let _ = chrome.wait();
+        let _ = std::fs::remove_dir_all(&profile);
+        result.unwrap();
     }
 
     #[test]
