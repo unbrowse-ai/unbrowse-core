@@ -1437,7 +1437,7 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
         let d = unbrowse_learn::fields::defaults_on(&all, &route.what, &asked, &route.root);
         unbrowse_learn::fields::page_defaults(&v, d, &asked)
     };
-    let (v, shown) = shown_of(route, &v, &defaults, asked_for);
+    let (v, shown) = shown_of_read(route, &v, all, &defaults, asked_for);
     let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
     let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
     let truncated = cut.map(|cut| Truncated::of(&route.id, cut, None));
