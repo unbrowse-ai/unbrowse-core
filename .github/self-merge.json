@@ -15,7 +15,8 @@
     "unbrowse-node/crates/detector/src/card.rs",
     ".deploy/**",
     "docs/COVERAGE-EXCLUSIONS.md",
-    "docs/REQUIREMENTS.md"
+    "docs/REQUIREMENTS.md",
+    "scripts/goals/**"
   ],
   "required_sections": [
     "Scorecard"
@@ -68,7 +69,7 @@
     },
     {
       "name": "reply_bytes",
-      "what": "median size of the replies an agent reads for a new value, refusals included",
+      "what": "median size of the answers an agent reads for a new value (answers only)",
       "measure": "python3 scripts/goals/measure.py",
       "target": 4000,
       "better": "lower",

@@ -7,12 +7,14 @@ the goal on a page the node has never seen, then the same goal with a new value 
 JSON object on its last line:
 
   first_reply_s        median seconds to the first answer, page never seen (a still-working reply is followed with
-                       its ask until it answers, so this is time to an answer)     (lower is better)
-  warm_call_ms         median ms to the answer for the same goal with a new value, once the first learn is done (lower)
+                       its ask until it answers; a task with no answer counts at least 120 s) (lower is better)
+  warm_call_ms         median ms to the answer for the same goal with a new value, once the first learn is done; a task
+                       with no answer counts at least 30 s, so failing fast never helps (lower)
   footprint_after_mb   the node's physical footprint 20 s after the learns, compressed pages included (lower)
   resident_after_mb    its resident size then, what PERFORMANCE.md measures (lower; budget idle + 20 MB)
   browserless_share    share of tasks whose new value was answered with browser never (higher)
-  reply_bytes          median size of the replies an agent reads for a new value, refusals included (lower)
+  reply_bytes          median size of the answers an agent reads for a new value (answers only: a refusal is short
+                       because it failed, so it never counts toward a smaller number) (lower)
   agent_steps          tasks that needed the agent's hands (how: browse) or had no answer (lower)
 
 Plus `load` (the machine's 1-minute load average at the start: timings under load are slower) and per-task rows.
@@ -36,7 +38,11 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_SITES = ["pypi.org", "archive.org", "allrecipes.com", "ebay.com"]
+# Eight search cases that answered or failed for the engine's own reasons on 2026-11-19, with the ones whose
+# sites refused the walk then (allrecipes, etsy, ebay) left out: a refusal sets a task aside, and a goal is only
+# met on a run that counts every task.
+DEFAULT_SITES = ["pypi.org", "archive.org", "amazon.com", "target.com", "www.google.com", "bestbuy.com",
+                 "opentable.sg", "carousell.sg"]
 
 
 def log(*a):
@@ -169,6 +175,35 @@ def answered(reply):
     return bool(res.get("ok")) and data not in (None, [], {}, "")
 
 
+# A task with no answer counts as at least this long, so failing fast never improves a median.
+NO_ANSWER_FIRST_S = 120.0
+NO_ANSWER_WARM_MS = 30000
+
+
+def summarize(rows, idle, after, idle_res, after_res):
+    """The goal values from one run's rows. No number improves by failing: a task with no answer counts at least
+    the floor above in the time medians, and reply size reads answers only."""
+    def med(xs):
+        return round(statistics.median(xs), 3) if xs else None
+
+    counted = [r for r in rows if not r.get("set_aside")]
+    firsts = [r["first_s"] if r.get("first_ok") else max(r["first_s"], NO_ANSWER_FIRST_S)
+              for r in counted if "first_s" in r]
+    answered = [r for r in counted if r.get("warm_ok") and r.get("warm_how") in ("called", "network", "learned")]
+    warms = [r["warm_ms"] if r in answered else max(r["warm_ms"], NO_ANSWER_WARM_MS) for r in counted if "warm_ms" in r]
+    return {
+        "first_reply_s": med(firsts),
+        "warm_call_ms": med(warms),
+        "footprint_after_mb": round(after, 1), "footprint_idle_mb": round(idle, 1),
+        "resident_after_mb": round(after_res, 1), "resident_idle_mb": round(idle_res, 1),
+        "browserless_share": round(len(answered) / len(counted), 3) if counted else 0.0,
+        "set_aside": sum(1 for r in rows if r.get("set_aside")),
+        "reply_bytes": med([r["warm_bytes"] for r in answered]),
+        "agent_steps": sum(1 for r in counted if r.get("error") or r.get("first_how") == "browse"
+                           or not r.get("first_ok") or not r.get("warm_ok")),
+    }
+
+
 def main():
     node, program = os.environ.get("NODE"), os.environ.get("BROWSER_PROGRAM")
     if not (node and program):
@@ -236,27 +271,8 @@ def main():
         starter.kill()
         shutil.rmtree(d, ignore_errors=True)
 
-    def med(xs):
-        return round(statistics.median(xs), 3) if xs else None
-
-    counted = [r for r in rows if not r.get("set_aside")]
-    # Every counted task's time goes into the medians, answered or not: a slow refusal is slow, and a task that drops
-    # out of the number when it fails would reward failing.
-    firsts = [r["first_s"] for r in counted if "first_s" in r]
-    warms = [r for r in counted if r.get("warm_ok") and r.get("warm_how") in ("called", "network", "learned")]
-    warm_all = [r for r in counted if "warm_ms" in r]
-    out = {
-        "first_reply_s": med(firsts),
-        "warm_call_ms": med([r["warm_ms"] for r in warm_all]),
-        "footprint_after_mb": round(after, 1), "footprint_idle_mb": round(idle, 1),
-        "resident_after_mb": round(after_res, 1), "resident_idle_mb": round(idle_res, 1),
-        "browserless_share": round(len(warms) / len(counted), 3) if counted else 0.0,
-        "set_aside": sum(1 for r in rows if r.get("set_aside")),
-        "reply_bytes": med([r["warm_bytes"] for r in warm_all]),
-        "agent_steps": sum(1 for r in counted if r.get("error") or r.get("first_how") == "browse" or not r.get("first_ok")
-                           or not r.get("warm_ok")),
-        "load": round(load, 1), "sites": sites, "rows": rows,
-    }
+    out = summarize(rows, idle, after, idle_res, after_res)
+    out.update(load=round(load, 1), sites=sites, rows=rows)
     print(json.dumps(out))
 
 
