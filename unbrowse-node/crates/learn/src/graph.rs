@@ -83,6 +83,21 @@ pub enum Class {
     Fresh { value: String, id: String, clock: crate::fresh::Clock },
     /// A fact about the file the caller passes as input `name` (its size, its file name), read from that file.
     File { name: String, of: crate::upload::FileFact },
+    /// A longer value the page's code wrote a session cookie into (a visitor id inside a JSON parameter): `template` is
+    /// the value with [`COOKIE_IN`] where the cookie's value stood. Every call writes the caller's own cookie `name`
+    /// there, and nothing where its jar holds none, as a page's code with no id yet does. The walker's own id never
+    /// rides in the route.
+    CookieIn { template: String, name: String },
+}
+
+/// Where a session cookie's value stands in a [`Class::CookieIn`] template.
+pub const COOKIE_IN: &str = "{cookie}";
+
+impl Class {
+    /// A `CookieIn` template written for a call: the cookie's value where it stood, nothing where none is held.
+    pub fn cookie_in(template: &str, value: Option<&str>) -> String {
+        template.replace(COOKIE_IN, value.unwrap_or_default())
+    }
 }
 
 impl Step {
@@ -2108,6 +2123,7 @@ impl Graph {
                     Class::Computed => "computed by the page".into(),
                     Class::Script { producer } => format!("made by the page's code ({} @ {})", producer.script, producer.at),
                     Class::Recipe { recipe } => format!("made by a recipe ({:?} over {} parts, {})", recipe.algo, recipe.parts.len(), recipe.separator),
+                    Class::CookieIn { name, .. } => format!("the caller's cookie `{name}` written into the page's value"),
                     Class::Generated { evidence, .. } => format!("made by a generated program ({} sightings, proposed by {})", evidence.sightings, evidence.proposed_by),
                     Class::Minted { name } => format!("browser-minted `{name}` (from the node's session)"),
                     Class::Unconfirmed { value } => format!("provisional constant {value}: needs a second sighting"),

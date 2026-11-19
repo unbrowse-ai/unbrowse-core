@@ -72,6 +72,9 @@ pub enum Expr {
     },
     /// `len` characters of a value, from character `from`.
     Slice { of: Box<Expr>, from: usize, len: usize },
+    /// The value `of` makes, or `or` where it makes none: a session's cookie written into a longer value is the
+    /// caller's own, and a jar that holds none writes nothing in its place (a page's code that has no id yet).
+    Else { of: Box<Expr>, or: String },
     /// The value split at `split`, and the piece at `index`, counted from zero.
     Piece { of: Box<Expr>, split: String, index: usize },
     /// The value written the way its place writes it.
@@ -698,7 +701,7 @@ impl Expr {
         out.push(self);
         match self {
             Expr::Join { parts, .. } => parts.iter().for_each(|p| p.gather(into_digests, out)),
-            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Format { of, .. } => of.gather(into_digests, out),
+            Expr::Slice { of, .. } | Expr::Else { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Format { of, .. } => of.gather(into_digests, out),
             Expr::Swap { within, now, .. } => {
                 within.gather(into_digests, out);
                 now.gather(into_digests, out);
@@ -739,7 +742,7 @@ impl Expr {
             }
             Expr::Lookup { fits: Fits::Equals { is, .. } | Fits::Holds { is, .. }, .. } => is.rename_steps(rename),
             Expr::Join { parts, .. } => parts.iter_mut().for_each(|p| p.rename_steps(rename)),
-            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } | Expr::Format { of, .. } => of.rename_steps(rename),
+            Expr::Slice { of, .. } | Expr::Else { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } | Expr::Format { of, .. } => of.rename_steps(rename),
             Expr::Swap { within, now, .. } => {
                 within.rename_steps(rename);
                 now.rename_steps(rename);
@@ -791,7 +794,7 @@ impl Expr {
             Expr::Slot { .. } | Expr::Given { .. } | Expr::File { .. } => f(self),
             Expr::Pick { fits: Fits::Equals { is, .. } | Fits::Holds { is, .. }, .. } | Expr::Lookup { fits: Fits::Equals { is, .. } | Fits::Holds { is, .. }, .. } => is.each_slot(f),
             Expr::Join { parts, .. } => parts.iter_mut().for_each(|p| p.each_slot(f)),
-            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } | Expr::Format { of, .. } => of.each_slot(f),
+            Expr::Slice { of, .. } | Expr::Else { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } | Expr::Format { of, .. } => of.each_slot(f),
             Expr::Swap { within, now, .. } => {
                 within.each_slot(f);
                 now.each_slot(f);
@@ -905,6 +908,10 @@ impl Expr {
                 }
                 Is(out.join(with))
             }
+            Expr::Else { of, or } => match of.eval(cx)? {
+                Absent => Is(or.clone()),
+                other => other,
+            },
             Expr::Slice { of, from, len } => match of.eval(cx)? {
                 Is(v) => {
                     let piece: String = v.chars().skip(*from).take(*len).collect();

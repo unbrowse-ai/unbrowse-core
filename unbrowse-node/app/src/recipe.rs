@@ -156,6 +156,9 @@ pub enum Source {
     /// A new reading of the caller's clock on every call, written where the walk's was: `template` is the walked value
     /// with its reading as `{id}` (version 3).
     Fresh { template: String, clock: unbrowse_learn::fresh::Clock },
+    /// The caller's own session cookie `name` written into fixed text where the walker's stood: `template` holds
+    /// `{cookie}` in its place, and a caller whose jar holds none writes nothing there (version 3).
+    CookieIn { template: String, name: String },
 }
 
 /// Why a route can't be shared as it is.
@@ -433,9 +436,10 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     // One guard, two triggers: a walk that was at an address with a fragment (or can't say it wasn't), and a route an
     // input of which the owner's own browsing session gave. What the page made from either can't be found by its text.
     let fragment = url::Url::parse(&route.root).ok().and_then(|u| u.fragment().map(String::from)).filter(|f| !f.is_empty());
-    // Evidence is only as good as the reader that judged it: a route judged by another version of either rule, or by
-    // none, reads as one whose walk may have been at an address with a fragment, and its `page_made` as never read.
-    let judged_now = route.read_by == Some(store::ReadBy::current());
+    // Evidence is only as good as the reader that judged it: a route judged by a reader this build doesn't trust
+    // (`ReadBy::trusted`), or by none, reads as one whose walk may have been at an address with a fragment, and its
+    // `page_made` as never read.
+    let judged_now = store::ReadBy::trusted(route.read_by);
     if fragment.is_some() || !(route.walk_without_fragment && judged_now) || route.session_gave {
         match route.page_made.as_ref().filter(|_| judged_now) {
             None => return Err(refuse("the route's walk was not read by this node's current rules (or not at all): walk the page again")),
@@ -531,6 +535,11 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
                 Class::File { .. } => return Err(refuse(format!("{at} belongs to an upload from this machine: a route that uploads isn't shared"))),
                 Class::Fresh { .. } if uploads => return Err(refuse(format!("{at} belongs to an upload from this machine: a route that uploads isn't shared"))),
                 // A reading of the clock the page took for the call: the caller's node takes its own (version 3).
+                // The caller's own cookie inside a longer value: the template goes, the walker's id never does.
+                Class::CookieIn { template, name } => {
+                    unsourced(&at, &f.loc, &template.replace(unbrowse_learn::graph::COOKIE_IN, ""), detect)?;
+                    Source::CookieIn { template: template.clone(), name: name.clone() }
+                }
                 Class::Fresh { value, id, clock } => match value.find(id.as_str()).filter(|_| !id.is_empty()) {
                     Some(at_id) => Source::Fresh { template: format!("{}{{id}}{}", &value[..at_id], &value[at_id + id.len()..]), clock: *clock },
                     None => return Err(refuse(format!("{at} is a clock reading that isn't in its own value"))),
@@ -626,7 +635,7 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     let extended = route.paging.is_some() || !optional.is_empty();
     // The target's address as its step says it: an account id taken out of it is out of the endpoint too.
     let endpoint = steps.last().map_or_else(|| target.url.clone(), |s: &RecipeStep| s.url.clone());
-    let computed = steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.from, Source::Recipe { .. } | Source::Fresh { .. }));
+    let computed = steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.from, Source::Recipe { .. } | Source::Fresh { .. } | Source::CookieIn { .. }));
     let recipe = Recipe {
         format: if computed { FORMAT_3 } else if extended { FORMAT_2 } else { FORMAT }.into(),
         paging: route.paging.clone(),
@@ -728,7 +737,7 @@ pub fn check(r: &Recipe) -> Result<(), String> {
         return Err(format!("not a recipe this client reads ({})", r.format));
     }
     // A computed value is named only by the version that names it: an older reader would take the step for the page's.
-    if r.format != FORMAT_3 && r.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.from, Source::Recipe { .. } | Source::Fresh { .. })) {
+    if r.format != FORMAT_3 && r.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.from, Source::Recipe { .. } | Source::Fresh { .. } | Source::CookieIn { .. })) {
         return Err(refuse(format!("it computes a value its format ({}) doesn't name", r.format)));
     }
     for p in &r.params {
@@ -755,6 +764,13 @@ pub fn check(r: &Recipe) -> Result<(), String> {
                     return Err(refuse(format!("{at} is a clock reading with no single place for it")));
                 }
                 unsourced(&at, &f.loc, &template.replace("{id}", ""), false)?;
+            }
+            // A cookie written into a value holds one place for it, and fixed text around it held to what a constant is.
+            if let Source::CookieIn { template, .. } = &f.from {
+                if template.matches(unbrowse_learn::graph::COOKIE_IN).count() == 0 {
+                    return Err(refuse(format!("{at} is a cookie written into a value with no place for it")));
+                }
+                unsourced(&at, &f.loc, &template.replace(unbrowse_learn::graph::COOKIE_IN, ""), false)?;
             }
             if let Source::Constant { value, seen_in } = &f.from {
                 if matches!(f.loc, Loc::Cookie(_)) {
@@ -956,7 +972,7 @@ fn check_foreign_with(r: &Recipe, detect: bool) -> Result<(), String> {
             match (&f.loc, &f.from) {
                 (Loc::Header(h), _) if connection_field(h) => return Err(refuse(format!("{at} sets a connection or cookie header itself"))),
                 (Loc::Header(h), _) if says_where_it_comes_from(h) => return Err(refuse(format!("{at} says itself which page the request comes from"))),
-                (Loc::Cookie(_), Source::Constant { .. } | Source::Param { .. } | Source::Response { .. } | Source::Recipe { .. } | Source::Fresh { .. }) => return Err(refuse(format!("{at} is a cookie the body fills itself"))),
+                (Loc::Cookie(_), Source::Constant { .. } | Source::Param { .. } | Source::Response { .. } | Source::Recipe { .. } | Source::Fresh { .. } | Source::CookieIn { .. }) => return Err(refuse(format!("{at} is a cookie the body fills itself"))),
                 // A credential taken from an earlier step's answer is the site's only when nothing the body chose went
                 // into that step: an endpoint that echoes what it is sent would otherwise hand back the body's own token.
                 (loc, Source::Response { origin }) if credential_field(loc) => {
@@ -1137,6 +1153,7 @@ pub(crate) fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing
                         Source::Browser => Class::Computed,
                         Source::Recipe { recipe } => Class::Recipe { recipe: recipe.clone() },
                         // A reading of this node's clock in the walk's place: every call replaces it with a new one.
+                        Source::CookieIn { template, name } => Class::CookieIn { template: template.clone(), name: name.clone() },
                         Source::Fresh { template, clock } => {
                             let id = unbrowse_learn::fresh::make(*clock, 0);
                             Class::Fresh { value: template.replace("{id}", &id), id, clock: *clock }
@@ -1796,14 +1813,17 @@ mod tests {
     }
 
     /// Evidence is only as good as the reader that judged it: a route whose walk was judged clean, or whose constants
-    /// were judged explained, by another version of either rule, or by none (kept before the version was recorded),
-    /// reads as unjudged and isn't listed until its page is walked again. Judged by this build's rules, it lists.
+    /// were judged explained, by an address reader older than the oldest this build trusts, a newer one, another rule
+    /// of what explains, or none (kept before the version was recorded), reads as unjudged and isn't listed until its
+    /// page is walked again. Judged by a reader this build trusts, it lists.
     #[test]
     fn evidence_judged_by_another_reader_reads_as_guarded() {
         let now = store::ReadBy::current();
         let r = route_of(serde_json::json!([step("https://shop.example/api/items", serde_json::json!([]))]));
         assert!(compile(&r).is_ok(), "a clean walk judged by this build's reader");
-        for stale in [None, Some(store::ReadBy { addresses: now.addresses - 1, ..now }), Some(store::ReadBy { addresses: now.addresses + 1, ..now })] {
+        let oldest = unbrowse_learn::walk::OLDEST_TRUSTED_ADDRESS_READER;
+        assert!(compile(&store::Route { read_by: Some(store::ReadBy { addresses: oldest, ..now }), ..r.clone() }).is_ok(), "the oldest reader whose verdict still stands");
+        for stale in [None, Some(store::ReadBy { addresses: oldest - 1, ..now }), Some(store::ReadBy { addresses: now.addresses + 1, ..now })] {
             let old = store::Route { read_by: stale, ..r.clone() };
             assert!(compile(&old).is_err_and(|why| why.contains("current rules")), "{stale:?}");
         }
@@ -1885,6 +1905,44 @@ mod tests {
         let mut older = recipe.clone();
         older.format = FORMAT_2.into();
         assert!(check(&older).is_err_and(|why| why.contains("doesn't name")), "an older version names no computed value");
+    }
+
+    /// A session cookie the page's code wrote into a value travels as the text around it and the cookie's name, never
+    /// the walker's id: the fetching node takes it back as the same class and writes its own cookie there. A body that
+    /// names such a value with no place for the cookie is refused, as a cookie the body fills itself is.
+    #[test]
+    fn a_cookie_written_into_a_value_travels_as_its_place() {
+        let template = format!(r#"{{"anonymous_id":"{}","scene":"home"}}"#, unbrowse_learn::graph::COOKIE_IN);
+        let mut route = route_of(serde_json::json!([step("https://shop.example/h5/recommend/1.0/?data={data}", serde_json::json!([
+            { "loc": { "in": "cookie", "key": "cna" }, "class": "minted", "name": "cna" },
+        ]))]));
+        route.graph.steps[0].fields.push(Field { loc: Loc::Query("data".into()), class: Class::CookieIn { template: template.clone(), name: "cna".into() } });
+        let recipe = of_route(&route).expect("shared");
+        assert_eq!(recipe.format, FORMAT_3, "a version that names it");
+        let from = recipe.steps[0].fields.iter().find(|f| f.loc == Loc::Query("data".into())).map(|f| f.from.clone());
+        assert_eq!(from, Some(Source::CookieIn { template: template.clone(), name: "cna".into() }));
+        let bytes = canonical(&recipe);
+        let listing = crate::listing::SignedListing {
+            route_id: "r1".into(),
+            site: "shop.example".into(),
+            content_id: content_id(&bytes),
+            agent_id: "7".into(),
+            version: 1,
+            supersedes: None,
+            terms: crate::listing::Terms { description: "Recommend".into(), response: recipe.response.clone(), price: crate::listing::Price::default() },
+            sig: String::new(),
+        };
+        let back = into_route(recheck(&bytes, &listing.content_id, Egress::Own).unwrap(), &listing).unwrap();
+        let class = back.graph.steps[0].fields.iter().find(|f| f.loc == Loc::Query("data".into())).map(|f| f.class.clone());
+        assert_eq!(class, Some(Class::CookieIn { template: template.clone(), name: "cna".into() }), "taken back as the caller's own cookie");
+        let mut placeless = recipe.clone();
+        for f in placeless.steps[0].fields.iter_mut().filter(|f| f.loc == Loc::Query("data".into())) {
+            f.from = Source::CookieIn { template: r#"{"anonymous_id":"","scene":"home"}"#.into(), name: "cna".into() };
+        }
+        assert!(check(&placeless).is_err_and(|why| why.contains("no place for it")));
+        let mut older = recipe;
+        older.format = FORMAT_2.into();
+        assert!(check(&older).is_err_and(|why| why.contains("doesn't name")), "an older version names no such value");
     }
 
     /// A fixed value that carries what the site handed the owner's browser in a cookie (a visitor id the page's code
@@ -2064,19 +2122,24 @@ mod tests {
     }
 
     /// A route never runs code carried by a route someone else shared (R2.7): a route this node learned with a script's
-    /// producer, a program written for a value, a hash and a computed value is shared as a body that says only that the
-    /// page makes each, and none of its program text or script goes into the bytes a listing names.
+    /// producer, a program written for a value and a computed value is shared as a body that says only that the page
+    /// makes each, and none of its program text or script goes into the bytes a listing names. A hash over named parts
+    /// of the call is data, and travels as its parts (version 3).
     #[test]
     fn a_route_that_holds_code_is_shared_as_a_body_with_none_of_it() {
         let recipe = of_route(&route_with_code()).expect("a route with producers is shared as the page's to make");
         let sources: Vec<(String, Source)> = recipe.steps[0].fields.iter().map(|f| (f.loc.to_string(), f.from.clone())).collect();
         assert_eq!(sources.len(), 4);
-        assert!(sources.iter().all(|(_, from)| *from == Source::Browser), "each is the browser's to make: {sources:?}");
+        // A hash over named parts of the call is data, not code (version 3): the hash, the join and the parts, nothing
+        // to run. Everything else the page's code makes is the browser's to make.
+        let (hashes, made): (Vec<_>, Vec<_>) = sources.iter().partition(|(_, from)| matches!(from, Source::Recipe { .. }));
+        assert_eq!(hashes.len(), 1, "the hash travels as its parts: {sources:?}");
+        assert!(made.iter().all(|(_, from)| *from == Source::Browser), "the rest is the browser's to make: {sources:?}");
         let body = text(&recipe);
-        for code in ["SECRETPROGRAM", "function", "evidence_hash", "\"program\"", "\"script\"", "producer", "\"algo\"", "\"separator\""] {
+        for code in ["SECRETPROGRAM", "function", "evidence_hash", "\"program\"", "\"script\"", "producer"] {
             assert!(!body.contains(code), "{code} went into the shared body: {body}");
         }
-        assert_eq!(body.matches("\"source\":\"browser\"").count(), 4);
+        assert_eq!(body.matches("\"source\":\"browser\"").count(), 3);
     }
 
     /// A body that carries anything but data is no recipe: an unknown key on the recipe, a step, a field or a source (a
@@ -2223,4 +2286,61 @@ mod tests {
         let other = recheck(&sound, "sha256:00", Egress::Own).unwrap_err();
         assert_eq!(other.to_string(), "the body served isn't the one its listing names");
     }
+    /// Every route in UNBROWSE_SWEEP_ROUTES through what sharing does (`of_route`), with the jars of
+    /// UNBROWSE_SWEEP_JARS as this node's: shared or refused and why, and for each shared body every cookie value (12+
+    /// characters) of those jars it still carries. A diagnostic, run by hand.
+    #[test]
+    #[ignore]
+    fn sweep_the_owners_routes_through_sharing() {
+        let (routes, jars) = (std::env::var("UNBROWSE_SWEEP_ROUTES").unwrap(), std::env::var("UNBROWSE_SWEEP_JARS").unwrap());
+        store::scratch_home("sweep");
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        let mut owned: Vec<(String, String)> = Vec::new();
+        for e in std::fs::read_dir(&jars).unwrap().flatten() {
+            let file = e.file_name().to_string_lossy().into_owned();
+            if file.ends_with(".json") {
+                std::fs::copy(e.path(), store::jars_dir().join(&file)).unwrap();
+                let jar: std::collections::BTreeMap<String, String> = store::read_json(&e.path(), &unbrowse_files::JAR);
+                owned.extend(jar.into_iter().filter(|(_, v)| v.len() >= 12));
+            }
+        }
+        let mut files: Vec<_> = std::fs::read_dir(&routes).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+        files.sort();
+        for path in files {
+            let Ok(route) = serde_json::from_str::<store::Route>(&std::fs::read_to_string(&path).unwrap()) else {
+                println!("SWEEP UNREADABLE {}", path.display());
+                continue;
+            };
+            match of_route(&route) {
+                Ok(recipe) => {
+                    let text = String::from_utf8(canonical(&recipe)).unwrap();
+                    let decoded = percent_encoding::percent_decode_str(&text.replace('+', " ")).decode_utf8_lossy().into_owned();
+                    let mut hits: Vec<&str> = owned.iter().filter(|(_, v)| text.contains(v.as_str()) || decoded.contains(v.as_str())).map(|(k, _)| k.as_str()).collect();
+                    hits.sort();
+                    hits.dedup();
+                    println!("SWEEP SHARED\t{}\t{}\t{}\towner-values:{:?}", route.id, route.site, recipe.format, hits);
+                    // As a fetching node takes it: checked again and made a route (`recheck`, `into_route`).
+                    if let Ok(out) = std::env::var("UNBROWSE_SWEEP_OUT") {
+                        let bytes = canonical(&recipe);
+                        let listing = crate::listing::SignedListing {
+                            route_id: route.id.clone(),
+                            site: route.site.clone(),
+                            content_id: content_id(&bytes),
+                            agent_id: "7".into(),
+                            version: 1,
+                            supersedes: None,
+                            terms: crate::listing::Terms { description: route.what.clone(), response: recipe.response.clone(), price: crate::listing::Price::default() },
+                            sig: String::new(),
+                        };
+                        match recheck(&bytes, &listing.content_id, Egress::Own).map_err(|e| format!("{e:?}")).and_then(|r| into_route(r, &listing)) {
+                            Ok(back) => std::fs::write(std::path::Path::new(&out).join(format!("{}.json", back.id)), serde_json::to_vec_pretty(&back).unwrap()).unwrap(),
+                            Err(why) => println!("SWEEP UNFETCHABLE\t{}\t{}", route.id, why),
+                        }
+                    }
+                }
+                Err(why) => println!("SWEEP REFUSED\t{}\t{}\t{}", route.id, route.site, why),
+            }
+        }
+    }
+
 }
