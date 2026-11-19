@@ -11,7 +11,9 @@ use crate::outcome::{Outcome, Said};
 /// never tried again another way: it may have landed. Every reply, answered or failed, names its outcome
 /// (`outcome::stamp`): what was read where it was made, else what its own fields or its status say.
 pub(crate) async fn do_goal_said(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Failed> {
-    let mut r = do_goal_unsaid(node, a, body).await;
+    // `browser: never` holds for everything the ask does, the routes it calls as much as the pages it would walk.
+    let shut = matches!(crate::browsers::Use::parse(&body.browser), Ok(crate::browsers::Use::Never));
+    let mut r = call::with_the_browser_shut(shut, do_goal_unsaid(node, a, body)).await;
     crate::outcome::stamp("unbrowse_do", &mut r);
     r
 }
