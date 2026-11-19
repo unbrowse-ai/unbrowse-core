@@ -1343,6 +1343,7 @@ impl RouteClient {
             false => (Default::default(), serde_json::Value::Null),
         };
         let mut runner = Runner {
+            began: Default::default(),
             owner: if material { self.owners_session() } else { self.owners_session().map(|_| HashMap::new()) },
             replaced: None,
             under_owner: HashSet::new(),
@@ -1635,6 +1636,9 @@ struct Runner {
     /// The owner's own session for the site, when the route came from another node: the values its answers must never
     /// replace. None for the node's own route.
     owner: Option<HashMap<String, String>>,
+    /// The jar as the call's first request went out: a value the site handed the call after (a gateway's token issued
+    /// to the request that lacked it, `replay::resigned`) is not in it, and is the call's own, not the owner's.
+    began: std::cell::RefCell<Option<HashMap<String, String>>>,
     /// The cookie of the owner's session an answer replaced or removed, for a route that came from another node: the
     /// call ends at the step that saw it, and no request is sent after.
     replaced: Option<String>,
@@ -1823,9 +1827,13 @@ impl Runner {
         // the step came by it (its body names the cookie): it goes where the jar's cookie goes, and nowhere else. The
         // node's own route draws a cookie by name where its own walk saw the browser send it, and that word stands.
         let had = pairs.len();
-        if self.owner.is_some() {
+        // The owner's cookie is one the owner's session held, or the jar held as the call began: a value the site handed
+        // this call itself (a gateway's token issued to the request that lacked it, `replay::resigned`) is the call's.
+        let began = self.began.borrow_mut().get_or_insert_with(|| self.jar.clone()).clone();
+        if let Some(owner) = &self.owner {
+            let theirs = |k: &str, v: &str| owner.get(k).or_else(|| began.get(k)).is_some_and(|j| j == v);
             pairs.retain(|p| match p.split_once('=') {
-                Some((k, v)) if self.jar.get(k.trim()).is_some_and(|j| j == v.trim()) && !self.is_token(k.trim()) => self.sends_cookie(k.trim(), &req.url),
+                Some((k, v)) if theirs(k.trim(), v.trim()) && !self.is_token(k.trim()) => self.sends_cookie(k.trim(), &req.url),
                 _ => true,
             });
         }
@@ -3722,6 +3730,7 @@ mod tests {
 
     pub(super) fn runner(home: &str) -> Runner {
         Runner {
+            began: Default::default(),
             owner: None,
             replaced: None,
             under_owner: HashSet::new(),
@@ -4932,6 +4941,26 @@ mod tests {
         assert_eq!(sent.lock().unwrap().first().map(String::as_str), Some("/api/visitor"), "the step reached the site");
         assert!(run.is_err(), "the site's own 500 fails the call: {run:?}");
         assert!(ledger.marks.iter().all(|m| m.state != crate::ledger::MarkState::Confirmed), "nothing the site didn't say: {:?}", ledger.marks);
+    }
+
+    /// For a route that came from another node, a cookie the site handed this call itself (a gateway's token issued to
+    /// the request that lacked it) is the call's, not the owner's: the request signed again with it keeps it. Nothing
+    /// else of the jar that the owner didn't hold as the call began is drawn in.
+    #[test]
+    fn a_token_the_site_handed_this_call_goes_with_a_shared_route() {
+        let mut r = runner("https://shop.example/");
+        r.owner = Some(HashMap::from([("sid".to_string(), "host-only-secret".to_string())]));
+        // The call's first request goes out without the token.
+        let first = Request { method: "GET".into(), url: "https://shop.example/h5/find/1.0/?t=0".parse().unwrap(), exchange: 0, headers: vec![], body: None };
+        let _ = r.with_session_cookies(&first);
+        // Its answer set the gateway's token in the jar, and another cookie beside it.
+        r.jar.insert("_tk".into(), "9e107d9d372bb682_1794402700000".into());
+        r.jar.insert("issued_aside".into(), "a1b2c3d4e5".into());
+        let req = Request { method: "GET".into(), url: "https://shop.example/h5/find/1.0/?t=1".parse().unwrap(), exchange: 0, headers: vec![("cookie".into(), "_tk=9e107d9d372bb682_1794402700000".into())], body: None };
+        let sent = r.with_session_cookies(&req);
+        let cookie = sent.headers.iter().find(|(k, _)| k == "cookie").map(|(_, v)| v.clone()).unwrap_or_default();
+        assert!(cookie.contains("_tk=9e107d9d372bb682_1794402700000"), "the call's own token rides the resend: {cookie}");
+        assert!(!cookie.contains("issued_aside"), "a cookie of this call the request doesn't name is never drawn from the jar: {cookie}");
     }
 
     /// Half a session is no session: the step runs, and earns what the jar lacks.
