@@ -21,6 +21,10 @@ the engine that hurts most routes is at the top.
   (xray.sh makes the first three and passes all four; run that, not this, unless the files are already made)
   --text   print one route's findings as text (for use in a session, straight after a learn)
   --json   print everything found as JSON
+  --why    print one JSON line per route: why a failed ask of it failed, as one cause of a closed set
+           (xray_why.CAUSES), what it was read from, and each finding with the cause it shows. With
+           --outcome WORD (the reply's `outcome`), --error TEXT (the reply's error) and --drifted TEXT (the cause of
+           the node's repair-log row), those are read first. The self-build loop reads this (scripts/harness)
   --out    where the pages go (default ~/.unbrowse-xray). Never inside a repository: a route names its site.
 
 No value of a route is written anywhere: a value is described by its shape (its length and what it is made of).
@@ -846,7 +850,7 @@ def main():
         out = args[args.index('--out') + 1]
         del args[args.index('--out'):args.index('--out') + 2]
     given = {}
-    for flag in ('--map', '--tree', '--walks', '--log'):
+    for flag in ('--map', '--tree', '--walks', '--log', '--outcome', '--error', '--drifted'):
         if flag in args:
             given[flag] = args[args.index(flag) + 1]
             del args[args.index(flag):args.index(flag) + 2]
@@ -874,6 +878,10 @@ def main():
         all_x.append(x)
     learns, unkept, gone = with_log(all_x, read_log)
     if not files: gone = []
+    if '--why' in args:
+        for x in all_x:
+            print(json.dumps(Y.why_json(x, given.get('--outcome'), given.get('--error'), given.get('--drifted'))))
+        return
     if as_json:
         json.dump({'routes': all_x, 'walks': walk_xs}, sys.stdout); return
     if as_text:
