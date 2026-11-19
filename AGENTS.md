@@ -284,13 +284,14 @@ what broke staging that day.
   the branch, with the commit and the date. A number that was not measured is written UNMEASURED and counts as worse.
   Line coverage is checked for you: `Coverage, ratchet` (coverage.yml, `promotion_gate.py ratchet`) refuses a PR when
   a gated part falls 0.05 points or more below the lowest of staging's last five runs, when the lines it adds or
-  changes in a gated part are under 98% covered, or when a part was not measured. It names the part, files and lines.
+  changes in a gated part are under 90% covered, or when a part was not measured. It names the part, files and lines.
 - **A deconflicted merge re-runs the whole scorecard.** Lewis, 17 November 2026, named deconflicted merges as what
   broke staging. After any conflict resolution (a merge or rebase that needed hands), run every item of the scorecard
   again on the result before merging. The scorecard from before the conflict is void.
-- **Staging is promoted to public only at 98% line coverage and with no task lost.** UNB-208; Lewis, 17 November
-  2026 21:47 SGT: 98% stays for code, and the task gate is no regression, not a percentage. Line coverage is at or
-  above 98% in each of the Rust workspaces and both SDKs. The task gate refuses when a task right on the last promoted
+- **Staging is promoted to public only at 90% line coverage and with no task lost.** UNB-208; Lewis, 17 November
+  2026 21:47 SGT: the task gate is no regression, not a percentage. Lewis, 19 November 2026: the code bar is 90%
+  ("change it to 90%"; it was 98%, which no part met, so nothing could ship). Line coverage is at or above 90% in each
+  of the Rust workspaces and both SDKs. The task gate refuses when a task right on the last promoted
   build is wrong now, when any answer is confidently wrong (that number is 0), or when fewer tasks pass than at the
   last promotion (the floor, which only rises). A task the site blocked is set aside and counted apart, never as a
   pass. Every exclusion from the coverage count (generated code, code built only on another OS) is listed in one file,
@@ -391,4 +392,4 @@ The papers repo's `AGENTS.md` says the same.
   reading what it answers.
 - A test written after the fix that never failed, or one that passes whatever the code does.
 - Merging a conflict resolution on the strength of a scorecard taken before it.
-- Excluding code from the coverage count to reach 98%, or calling a task the site blocked a pass.
+- Excluding code from the coverage count to reach the bar, or calling a task the site blocked a pass.
