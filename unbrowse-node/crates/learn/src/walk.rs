@@ -117,6 +117,11 @@ fn stands_whole_in(text: &str, piece: &str) -> bool {
 /// fragment an answer handed the page before the walk reached it as the site's (`owners_addresses_in`).
 pub const ADDRESS_READER: u32 = 6;
 
+/// The oldest reader whose verdict still stands: 5 and 6 only ever find more of a walk's record whole (a preflight
+/// covered, a frame's address from any session) and fewer of its fragments the owner's (one the site handed over), so a
+/// walk 4 read as whole and without the owner's fragment reads so still. One 4 refused stays refused until walked again.
+pub const OLDEST_TRUSTED_ADDRESS_READER: u32 = 4;
+
 /// [`addresses_from_walk`] over a capture's text.
 pub fn addresses_in(text: &str) -> Option<Vec<String>> {
     let mut lines: Vec<serde_json::Value> = Vec::new();

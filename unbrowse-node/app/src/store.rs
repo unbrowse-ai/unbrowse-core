@@ -368,6 +368,13 @@ impl ReadBy {
     pub fn current() -> Self {
         Self { addresses: unbrowse_learn::walk::ADDRESS_READER, page_made: crate::learn::PAGE_MADE_RULE }
     }
+
+    /// Whether a verdict judged by these rules stands in this build: this build's rule of what explains a constant, and
+    /// an address reader no older than the oldest whose verdicts it trusts (`walk::OLDEST_TRUSTED_ADDRESS_READER`) and
+    /// no newer than its own.
+    pub fn trusted(by: Option<Self>) -> bool {
+        by.is_some_and(|b| b.page_made == crate::learn::PAGE_MADE_RULE && (unbrowse_learn::walk::OLDEST_TRUSTED_ADDRESS_READER..=unbrowse_learn::walk::ADDRESS_READER).contains(&b.addresses))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -822,7 +829,7 @@ impl Route {
         if !r.session_gave {
             return r;
         }
-        let judged = r.read_by == Some(ReadBy::current());
+        let judged = ReadBy::trusted(r.read_by);
         let made = r.page_made.clone().unwrap_or_default();
         let origin_only = |u: &str| url::Url::parse(u).ok().map(|u| u.origin().ascii_serialization()).unwrap_or_default();
         for (n, step) in r.graph.steps.iter_mut().enumerate() {
