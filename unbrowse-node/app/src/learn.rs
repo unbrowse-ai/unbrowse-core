@@ -7198,6 +7198,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         session_gave: false,
         body: None,
         checked: None,
+        repair: None,
         graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true, page_origin: None, ..unbrowse_learn::Graph::default() },
     })
 }
@@ -7651,6 +7652,7 @@ pub(crate) mod confirm;
 pub(crate) mod sighted;
 mod experiment;
 pub(crate) mod own_asks;
+pub(crate) mod repair;
 mod trial;
 
 #[cfg(test)]
@@ -10885,6 +10887,36 @@ mod tests {
         let retired = store::load_retired(&old.id).expect("the old route is retired");
         assert_eq!((serde_json::to_value(&retired.graph).unwrap(), retired.body.clone()), (serde_json::to_value(&old.graph).unwrap(), old.body.clone()), "retired as it was learned");
         assert_eq!(store::took_the_place_of(&old.id).map(|r| r.id), Some(new));
+    }
+
+    /// `REBUILD.md` "Next" item 8: where the ask walks its page after a call that fails, the drifted route is not learned
+    /// again inside the call. The call fails as the site answered, asking the site nothing more and handing the learner
+    /// nothing; the repair is marked on the route; the route the ask's walk learns takes its place, the old one retired
+    /// as it was learned.
+    #[test]
+    fn a_drifted_route_is_learned_again_behind_the_answer_from_the_asks_walk_not_inside_the_call() {
+        let _old = crate::learn::own_asks::as_the_old_node();
+        store::scratch_home("learned-behind");
+        let (base, asked) = a_site_on_this_machine(a_shop_whose_search_moved);
+        let old = learned_by_example_on(&base, "/api/search");
+        let (handed, learner) = a_learner(&base, "/api/v2/search");
+        let chair = HashMap::from([("q".to_string(), "green chair".to_string())]);
+        let begun = repair::Begun::default();
+        let before = asked.locked().len();
+        let called = learning_again_by(learner, || repair::with_the_walk_behind(Some(begun.clone()), || crate::run::call(&old.id, &chair, "You"))).unwrap();
+        assert!(!called.ok && called.learned_again.is_none(), "the call fails as the site answered: {:?}", called.error);
+        assert!(handed.borrow().is_empty(), "nothing learned inside the call: {:?}", handed.borrow());
+        assert_eq!(asked.locked()[before..], ["/api/search?q=green+chair".to_string()], "the call's own ask alone");
+        assert!(called.fell_back.iter().any(|n| n.contains("learned again from it")), "{:?}", called.fell_back);
+        assert_eq!(*begun.locked(), vec![old.id.clone()]);
+        assert!(store::load_route(&old.id).and_then(|r| r.repair).is_some(), "the repair is marked on the route before the walk");
+        // The ask's walk learned the moved search.
+        let new = learned_by_example_on(&base, "/api/v2/search");
+        assert_eq!(repair::end(&begun, Ok(&new)), vec![(old.id.clone(), repair::Ended::Kept { by: new.id.clone() })]);
+        assert!(store::load_route(&old.id).is_none(), "the old route no longer stands");
+        let retired = store::load_retired(&old.id).expect("the old route is retired");
+        assert_eq!(serde_json::to_value(&retired.graph).unwrap(), serde_json::to_value(&old.graph).unwrap(), "retired as it was learned");
+        assert_eq!(store::took_the_place_of(&old.id).map(|r| r.id), Some(new.id));
     }
 
     /// A wall, a door's refusal or a site out of asks is no drift: the call fails and says what the site said, and

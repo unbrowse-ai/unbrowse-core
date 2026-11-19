@@ -97,6 +97,22 @@ fn browser_shut() -> bool {
     BROWSER_SHUT.try_with(|s| *s).unwrap_or(false)
 }
 
+tokio::task_local! {
+    /// The repairs begun by the ask this task answers, where its own walk of the page comes after a call that fails
+    /// (`learn::repair`).
+    static WALK_BEHIND: Option<crate::learn::repair::Begun>;
+}
+
+/// `work`, every route call it makes repairing behind the ask's walk where `begun` is given (`learn::repair`).
+pub(crate) async fn with_the_walk_behind<F: std::future::Future>(begun: Option<crate::learn::repair::Begun>, work: F) -> F::Output {
+    WALK_BEHIND.scope(begun, work).await
+}
+
+/// The repairs begun by the ask this task answers, where it walks its page after a call that fails.
+pub(crate) fn walk_behind() -> Option<crate::learn::repair::Begun> {
+    WALK_BEHIND.try_with(|b| b.clone()).ok().flatten()
+}
+
 /// A route called by an agent straight after it was learned: the node is still holding that route to a second walk,
 /// in the site's one browser. The call waits for the verdict, as a goal for the page does, so it runs the route
 /// that stood, and a repair it may need finds the browser free and not a page half loaded under another walk.
@@ -625,7 +641,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     let stop = super::mcp::ask_stop();
     // An ask that said `browser: never` holds every call it makes to that, on the thread the call runs on.
     let shut = browser_shut();
-    let r = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || run::with_the_browser_shut(shut, || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener)))))
+    // An ask that walks its page after a call that fails repairs a drifted route from that walk.
+    let behind = walk_behind();
+    let r = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || run::with_the_browser_shut(shut, || crate::learn::repair::with_the_walk_behind(behind, || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener))))))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)));

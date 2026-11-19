@@ -472,6 +472,11 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     if let Some(why) = crate::optout::refuses(&route) {
         return Err(why);
     }
+    // A repair a stopped node left open on the route is ended first: finished, and the route that took its place
+    // called, or let go, the route called as it stands (`learn::repair::settle`).
+    if let Some((_, Some(standing))) = crate::learn::repair::settle(&route) {
+        route = standing;
+    }
     // Whose rule every request of the call is held to: a route made from another contributor's body is someone else's.
     let egress = crate::share::egress(&route);
     if route.socket.is_some() && egress != unbrowse_learn::egress::Egress::Own {
@@ -840,8 +845,15 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     });
     // The site drifted: the route is learned again from its plan, for this call's values, as a new route, and the
     // call is answered by it. The old route is never edited; the new one took its place (`learn::learned_again`).
-    // A call that may open no browser (`browser: never`) learns nothing again: the walk is the browser's.
-    if let Some(why) = drifted.filter(|_| !ok && !browser_shut()) {
+    // A call that may open no browser (`browser: never`) learns nothing again: the walk is the browser's. Where the
+    // ask that made the call walks its page next anyway, the route is learned again from that walk, behind the answer
+    // (`learn::repair`): the call fails as the site answered, and the repair is marked on the route.
+    if let Some(why) = drifted.as_deref().filter(|_| !ok && !browser_shut() && crate::learn::repair::walk_behind()) {
+        if crate::learn::repair::begin(&route, why) {
+            fell_back.push(format!("the site no longer answered the route as it was learned ({why}); the walk of its page answers, and the route is learned again from it"));
+        }
+    }
+    if let Some(why) = drifted.filter(|_| !ok && !browser_shut() && !crate::learn::repair::walk_behind()) {
         match crate::learn::learned_again(&route, &values, who, node.as_deref()) {
             Ok(again) => {
                 eprintln!("   [call] {}: the site drifted, so the route was learned again from its plan, as {}", route.id, again.id);
