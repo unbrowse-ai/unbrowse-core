@@ -1534,8 +1534,22 @@ pub(crate) fn fit_reply(v: serde_json::Value, budget: usize, named: &[String]) -
     (kept.clone(), Some((size(&kept), total, cuts, v)))
 }
 
+/// How many bytes `v` takes written as JSON, the bytes `serde_json` writes, counted as they are written and never
+/// kept: a reply is cut by asking each of its parts its size, and writing each part out to measure it copied a page's
+/// state again at every level.
 fn size(v: &serde_json::Value) -> usize {
-    serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0)
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, v).map(|_| count.0).unwrap_or(0)
 }
 
 /// How many bytes `c` takes in a JSON text, as `serde_json` writes it.
@@ -1994,6 +2008,14 @@ mod tests {
         assert!(!out.contains("cookieValue"), "{out}");
         assert!(out.contains("jar:c7") && out.contains("jar:c39") && out.contains("jar:c1"), "{out}");
         assert!(Scrub::of(&[]).is_empty());
+    }
+
+    /// A value's size is the bytes `serde_json` writes for it, counted without writing them anywhere.
+    #[test]
+    fn a_values_size_is_the_bytes_its_json_takes() {
+        for v in [serde_json::json!(null), serde_json::json!({ "a": [1, 2.5, "x\"y\n"], "é": { "b": true } }), serde_json::json!("ünïcode \u{1}")] {
+            assert_eq!(size(&v), serde_json::to_vec(&v).unwrap().len(), "{v}");
+        }
     }
 
     /// The caller is told which step failed and how; never the request as it was sent, nor an earlier step's answer.
