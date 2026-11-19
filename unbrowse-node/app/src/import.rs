@@ -171,7 +171,9 @@ pub fn session(host: &str) -> Result<Kept, String> {
 /// the Chrome for Testing it downloaded (which holds no one's session), one entry per cookie-store directory so a
 /// family that shows up under two names is read once. Each is (name, program, the directory it keeps its cookies in).
 fn cookie_sources() -> Vec<(String, String, PathBuf)> {
-    dedupe_sources(browsers::found(), browsers::profile_dir)
+    let mut all = browsers::found();
+    all.extend(browsers::flatpak_browsers());
+    dedupe_sources(all, browsers::profile_dir)
 }
 
 /// Drops the node's own downloaded browser and any second name for a cookie store already taken, keeping the browsers
@@ -1009,6 +1011,27 @@ mod tests {
         let got = dedupe_sources(found, home);
         let names: Vec<&str> = got.iter().map(|(n, _, _)| n.as_str()).collect();
         assert_eq!(names, ["Chromium", "Brave"], "downloaded, unplaceable and same-store browsers are left out");
+    }
+
+    /// A Flatpak Chromium keeps its cookies in its own sandbox folder, so a session is read from it beside an ordinary
+    /// Chromium of the same family, not left out as a second name for the ordinary one's store.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn import_reads_a_flatpak_chromium_beside_an_ordinary_one() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-import-flatpak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, config) = (dir.join("home"), dir.join("config"));
+        let sandbox = home.join(".var/app/org.chromium.Chromium/config/chromium");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::create_dir_all(config.join("chromium")).unwrap();
+        let found = vec![
+            browsers::Found { name: "Chromium".into(), path: "/usr/bin/chromium".into(), downloaded: false },
+            browsers::Found { name: "org.chromium.Chromium (Flatpak)".into(), path: "/var/lib/flatpak/exports/bin/org.chromium.Chromium".into(), downloaded: false },
+        ];
+        let got = dedupe_sources(found, |exe| browsers::profile_dir_in(exe, &home, config.clone()));
+        let read: Vec<(&str, &Path)> = got.iter().map(|(n, _, d)| (n.as_str(), d.as_path())).collect();
+        assert_eq!(read, [("Chromium", config.join("chromium").as_path()), ("org.chromium.Chromium (Flatpak)", sandbox.as_path())]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An export holding two cookies of one name keeps one, the jar's way: the narrower, its value with its own line's

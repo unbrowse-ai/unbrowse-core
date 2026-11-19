@@ -3362,4 +3362,122 @@ mod tests {
         assert!(!release_build_enabled(Some("true")));
         assert!(!release_build_enabled(None));
     }
+
+    /// Dates compare as the text of a day (`YYYY-MM-DD`): earlier is before, equal and later are not, and anything not ten
+    /// bytes long is before nothing.
+    #[test]
+    fn a_date_is_before_another_only_when_both_are_days_and_it_is_earlier() {
+        assert!(date_before("2026-11-01", "2026-11-02"));
+        assert!(date_before("2025-12-31", "2026-01-01"));
+        assert!(!date_before("2026-11-02", "2026-11-01"));
+        assert!(!date_before("2026-11-01", "2026-11-01"));
+        assert!(!date_before("2026-11-1", "2026-11-02"));
+        assert!(!date_before("2026-11-01", ""));
+    }
+
+    /// Two keys are the same only when every byte is, and keys of another length are never the same.
+    #[test]
+    fn two_strings_are_equal_only_when_every_byte_is() {
+        assert!(str_eq("abc", "abc") && str_eq("", ""));
+        assert!(!str_eq("abc", "abd") && !str_eq("abc", "ab") && !str_eq("ab", "abc"));
+    }
+
+    /// A role's keys must be 64 lowercase hex digits each, at least `minimum` of them, none repeated, none the release key.
+    #[test]
+    fn a_roles_keys_are_valid_only_as_64_distinct_hex_digits_and_not_the_release_key() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        assert!(role_keys_valid(&[a.as_str(), b.as_str()], 2));
+        assert!(role_keys_valid(&[a.as_str()], 1));
+        assert!(!role_keys_valid(&[a.as_str()], 2), "too few");
+        assert!(!role_keys_valid(&[a.as_str(), a.as_str()], 2), "a key twice");
+        assert!(!role_keys_valid(&["abc"], 1), "too short");
+        assert!(!role_keys_valid(&["A".repeat(64).as_str()], 1), "capitals");
+        assert!(!role_keys_valid(&["g".repeat(64).as_str()], 1), "not hex");
+        assert!(!role_keys_valid(&[RELEASE_KEY], 1), "the online release key is not an offline key");
+        assert!(role_keys_valid(&[], 0));
+    }
+
+    /// Two roles may not share a key.
+    #[test]
+    fn two_roles_are_disjoint_only_when_they_share_no_key() {
+        assert!(roles_disjoint(&["a", "b"], &["c"]));
+        assert!(roles_disjoint(&[], &["c"]));
+        assert!(!roles_disjoint(&["a", "b"], &["c", "b"]));
+    }
+
+    /// This build holds no offline keys yet, so a release build of it is allowed only by the dated online-root exception:
+    /// the keys are empty, not partial, and not valid.
+    #[test]
+    fn the_build_holds_no_offline_keys_and_says_so() {
+        assert!(offline_roles_empty());
+        assert!(!release_offline_keys_valid());
+    }
+
+    /// A build that isn't a release has no package to fetch for the browser or for itself, and says why; it never asks a
+    /// registry.
+    #[test]
+    fn a_build_from_source_fetches_no_browser_and_does_not_update_itself() {
+        if released() {
+            return;
+        }
+        let e = browser_package().unwrap_err();
+        assert!(e.starts_with("this node was built from source, so no release holds its browser"), "{e}");
+        assert!(e.contains("unbrowse browser install --from"), "{e}");
+    }
+
+    /// The machine this runs on has a released package named for it.
+    #[test]
+    fn this_machine_has_a_named_package() {
+        let name = platform().expect("a tested machine");
+        assert!(["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"].contains(&name), "{name}");
+        assert!(name.starts_with(match std::env::consts::OS { "macos" => "darwin", "windows" => "win32", o => o }));
+    }
+
+    /// A node's place for a rollout carries the channel its owner chose (and none when the owner chose nothing), and a
+    /// word that is no channel is none.
+    #[test]
+    fn the_place_holds_the_channel_the_owner_chose() {
+        let _home = store::scratch_home("update-place");
+        assert_eq!(place(None).chosen, None);
+        let mut s = store::load_settings();
+        s.update_channel = Some("canary".into());
+        store::save_settings(&s).unwrap();
+        assert_eq!(place(None).chosen, Some(Channel::Canary));
+        s.update_channel = Some("beta".into());
+        store::save_settings(&s).unwrap();
+        assert_eq!(place(None).chosen, None);
+        assert!(place(None).seed.is_none(), "no node, no identity to place by");
+        assert!(place(None).now > 1_700_000_000);
+    }
+
+    /// A restart that didn't happen leaves the status with the reason and no promise of a release ready.
+    #[test]
+    fn a_restart_that_did_not_happen_leaves_the_reason_and_no_release_ready() {
+        set(|s| s.ready = Some("9.9.9".into()));
+        say_stayed("9.9.9 wasn't started".into());
+        let s = status();
+        assert_eq!(s.ready, None);
+        assert_eq!(s.error.as_deref(), Some("9.9.9 wasn't started"));
+    }
+
+    /// A release waits to be run only when it is unpacked here with its program and is newer than this one: none unpacked,
+    /// an older one, or a newer one with no program, wait for nothing.
+    #[test]
+    fn a_release_waits_only_when_it_is_newer_and_has_its_program() {
+        let home = store::scratch_home("update-waiting");
+        let versions = home.join("versions");
+        assert!(waiting().is_none(), "nothing unpacked");
+        for v in ["0.0.1", "9999.0.0"] {
+            std::fs::create_dir_all(versions.join(v).join("bin")).unwrap();
+        }
+        std::fs::write(versions.join(CURRENT), "9999.0.0\n").unwrap();
+        assert!(waiting().is_none(), "newer, but its program isn't there");
+        let exe = versions.join("9999.0.0/bin").join(format!("unbrowse-node{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(versions.join("0.0.1/bin").join(exe.file_name().unwrap()), "").unwrap();
+        assert_eq!(waiting(), Some(("9999.0.0".to_string(), exe)));
+        std::fs::write(versions.join(CURRENT), "0.0.1").unwrap();
+        assert!(waiting().is_none(), "older than this program");
+    }
 }
