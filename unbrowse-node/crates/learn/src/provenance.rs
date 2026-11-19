@@ -64,6 +64,26 @@ pub struct Origin {
     pub wrap: Option<(String, String)>,
 }
 
+/// The HTTP authentication schemes a value may be wrapped in on its own (RFC 9110 §11.4, `auth-scheme 1*SP token68`;
+/// the IANA registry's and the common unregistered `Token`, `Bot`, `JWT`): a word that says how the credential reads,
+/// never part of it.
+const AUTH_SCHEMES: &[&str] = &["Basic", "Bearer", "Bot", "Digest", "DPoP", "JWT", "Negotiate", "OAuth", "Token"];
+
+impl Origin {
+    /// Whether the text this origin puts around the value it reads can't choose the credential the request carries:
+    /// none, or an authentication scheme alone and one space before it (`Bearer {value}`) with nothing after. The wrap
+    /// is the route's own text, not the site's: in a body someone else wrote, `Bearer <their token> ` before the site's
+    /// value, or `; sid=<theirs>` after it, sets the credential whole and leaves the site's value a stray word
+    /// (`replay::chosen_credential`, the app's `recipe::check_foreign`).
+    pub fn wraps_only_a_scheme(&self) -> bool {
+        match &self.wrap {
+            None => true,
+            Some((before, after)) if after.is_empty() => before.is_empty() || before.strip_suffix(' ').is_some_and(|s| AUTH_SCHEMES.iter().any(|a| a.eq_ignore_ascii_case(s))),
+            Some(_) => false,
+        }
+    }
+}
+
 /// How much of one answer's body [`session_values`] reads for a value a later request sent back: the first 4 MiB. A
 /// token an answer delivers further in than that (inside a larger script or page) is not found there, and is not in
 /// what the node holds as the session unless a cookie, a credential field or a smaller answer carries it too
