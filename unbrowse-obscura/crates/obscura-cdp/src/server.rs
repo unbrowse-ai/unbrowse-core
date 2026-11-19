@@ -978,14 +978,15 @@ fn run_connection(
                 );
                 tokio::pin!(processor);
                 tokio::select! {
-                    _ = &mut processor => {}
+                    _ = &mut processor => { tracing::debug!("connection: the processor ended"); }
                     // Dropping the processor cancels an in-flight command.
                     // Detached navigation tasks are dropped with the LocalSet.
-                    _ = io_done_rx => {}
+                    _ = io_done_rx => { tracing::debug!("connection: the socket side ended"); }
                 }
             });
             let _ = io_stop_tx.send(());
             let _ = io_thread.join();
+            tracing::debug!("connection: socket thread joined");
 
             // `LocalSet` owns any detached local navigation tasks, and the
             // runtime owns their scheduler allocations. Drop both before the
@@ -996,6 +997,7 @@ fn run_connection(
             // Apply only this connection's cookie changes to the persistence
             // template. Unchanged cookies cannot overwrite another connection's
             // updates, while explicit deletes and replacements still persist.
+            tracing::debug!("connection: persisting (storage dir set: {})", persistence_context.storage_dir.is_some());
             if persistence_context.storage_dir.is_some() {
                 let _guard = persistence_lock.lock().unwrap_or_else(|e| e.into_inner());
                 merge_cookie_delta(
