@@ -2143,6 +2143,12 @@ impl Fetch for Runner {
         }
     }
 
+    /// What the call fell back on, said where the reply carries it: a step the page's own code made nothing for, sent
+    /// as the route builds it (`replay::run`'s read of [`Fetch::sign_request`]'s None).
+    fn fell_back(&mut self, why: String) {
+        said(&self.fell_back, why);
+    }
+
     /// What the store holds of a session step's cookies, when it holds them all. A jar short of any leaves the step to
     /// run for real, and earn them: there is nothing to serve, and nothing to say the step answered.
     fn session_values(&mut self, exchange: usize) -> Option<Vec<(String, String)>> {
@@ -2867,21 +2873,12 @@ impl Runner {
 }
 
 /// Whether `signed`, the call a page made, carries each caller's value (`inputs`, two characters or more) that `req`,
-/// the request the route built for the caller, carries in its address or its body. Err, the first it lacks.
+/// the request the route built for the caller, carries in its address or its body. Err, the first it lacks. One
+/// reader for the question ([`crate::replay::carries_what_the_caller_asked`]): the page's call is held to it before it
+/// stands for the route's request, and so is a step sent as the route builds it.
 fn carries_the_values(req: &Request, inputs: &HashMap<String, String>, signed: &crate::sandbox::Signed) -> Result<(), String> {
-    let decoded = |url: &str, body: Option<&str>| {
-        let mut all = percent_encoding::percent_decode_str(&url.replace('+', " ")).decode_utf8_lossy().to_lowercase();
-        if let Some(b) = body {
-            all.push('\n');
-            all.push_str(&percent_encoding::percent_decode_str(&b.replace('+', " ")).decode_utf8_lossy().to_lowercase());
-            all.push('\n');
-            all.push_str(&b.to_lowercase());
-        }
-        all
-    };
-    let text = |b: Option<&Vec<u8>>| b.map(|b| String::from_utf8_lossy(b).into_owned());
-    let ours = decoded(req.url.as_str(), text(req.body.as_ref()).as_deref());
-    let theirs = decoded(&signed.url, text(signed.body.as_ref()).as_deref());
+    let ours = crate::replay::what_it_says(req.url.as_str(), req.body.as_deref());
+    let theirs = crate::replay::what_it_says(&signed.url, signed.body.as_deref());
     let mut values: Vec<String> = inputs.values().map(|v| v.trim().to_lowercase()).filter(|v| v.chars().count() >= 2).collect();
     values.sort();
     match values.into_iter().find(|v| ours.contains(v.as_str()) && !theirs.contains(v.as_str())) {
