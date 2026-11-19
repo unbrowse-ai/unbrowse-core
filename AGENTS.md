@@ -349,6 +349,11 @@ proven first on `lekt9/hoysan-ops` (#22, #23, #24 merged through it).
   (`pr-gate tick`, under `/loop 1h`) verifies it with a fresh agent, reruns a red check once, reports what waits on
   Lewis, and names READY PRs; the agent judges each cell (`~/.claude/skills/contract/scripts/contract iterate`,
   then `… _mark`) and runs `pr-gate merge`.
+- **Goals.** `.github/self-merge.json` names numbers this repo holds itself to (first reply, warm call, memory,
+  browserless share, reply size, agent steps), measured by `scripts/goals/measure.py` on a scratch node built from
+  the tree. `pr-gate goal measure` records them; each goal is a `/contract` loop that stays open until trunk meets
+  its target, and a regression reopens it. A change for a goal lands only if its own baseline and treatment show
+  the number moving the right way. Changing a target is a policy change, so Lewis countersigns it.
 - **A PR that asks for a person's decision waits for it.** Requesting steefpls' review (see below) holds the PR at
   merge-ready until he answers.
 
