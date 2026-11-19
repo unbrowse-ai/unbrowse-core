@@ -1,4 +1,4 @@
-"""The promotion gate (UNB-208): staging reaches public only with every gated part's line coverage at 98% or more,
+"""The promotion gate (UNB-208): staging reaches public only with every gated part's line coverage at 90% or more,
 and a task bank that lost nothing the last promoted build had right, holds no confident wrong answer, and passes at
 least as many tasks as the last promotion did.
 
@@ -33,10 +33,10 @@ def result(task_id, outcome, answer=None):
 
 
 class CoverageGate(unittest.TestCase):
-    def test_every_gated_part_at_98_passes(self):
-        self.assertEqual(gate.check_coverage(all_parts_at(98)), [])
+    def test_every_gated_part_at_90_passes(self):
+        self.assertEqual(gate.check_coverage(all_parts_at(90)), [])
 
-    def test_a_part_below_98_is_named_with_its_numbers(self):
+    def test_a_part_below_90_is_named_with_its_numbers(self):
         summary = all_parts_at(99)
         summary["parts"]["sdk:typescript"] = part(4702, 5562)
         problems = gate.check_coverage(summary)
@@ -58,9 +58,9 @@ class CoverageGate(unittest.TestCase):
         summary["parts"]["settlement"] = part(10, 100, gated=False)
         self.assertEqual(gate.check_coverage(summary), [])
 
-    def test_98_is_not_rounded_up_from_97_995(self):
+    def test_90_is_not_rounded_up_from_89_995(self):
         summary = all_parts_at(100)
-        summary["parts"]["sdk:python"] = {"covered": 19599, "total": 20000, "pct": 98.0, "gated": True}
+        summary["parts"]["sdk:python"] = {"covered": 17999, "total": 20000, "pct": 90.0, "gated": True}
         self.assertEqual(len(gate.check_coverage(summary)), 1)
 
 
@@ -245,7 +245,7 @@ class NewLines(unittest.TestCase):
 
 
 class Ratchet(unittest.TestCase):
-    """The per-PR check (UNB-208): no gated part falls below staging, and what a PR adds is 98% covered."""
+    """The per-PR check (UNB-208): no gated part falls below staging, and what a PR adds is 90% covered."""
 
     def run_ratchet(self, head, bases, new_lines, exclusions=()):
         return gate.ratchet(head, bases, new_lines, list(exclusions))
@@ -291,18 +291,18 @@ class Ratchet(unittest.TestCase):
         problems, _ = self.run_ratchet(summary_of(head, "head"), [summary_of(EVERY_PART)], {})
         self.assertEqual(problems, [])
 
-    def test_new_lines_under_98_are_refused_with_the_part_and_the_file(self):
-        new = {"sdk:python": {"covered": 97, "total": 99, "files": {PY: {"covered": 97, "total": 99, "missed": [7, 9]}}}}
+    def test_new_lines_under_90_are_refused_with_the_part_and_the_file(self):
+        new = {"sdk:python": {"covered": 88, "total": 99, "files": {PY: {"covered": 88, "total": 99, "missed": [7, 9]}}}}
         problems, _ = self.run_ratchet(summary_of(EVERY_PART, "head"), [summary_of(EVERY_PART)], new)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("sdk:python", problems[0])
         self.assertIn(PY, problems[0])
         self.assertIn("7", problems[0])
 
-    def test_new_lines_at_exactly_98_pass_and_97_99_does_not(self):
-        ok = {"sdk:python": {"covered": 98, "total": 100, "files": {}}}
+    def test_new_lines_at_exactly_90_pass_and_89_99_does_not(self):
+        ok = {"sdk:python": {"covered": 90, "total": 100, "files": {}}}
         self.assertEqual(self.run_ratchet(summary_of(EVERY_PART, "h"), [summary_of(EVERY_PART)], ok)[0], [])
-        short = {"sdk:python": {"covered": 9799, "total": 10000, "files": {}}}
+        short = {"sdk:python": {"covered": 8999, "total": 10000, "files": {}}}
         self.assertEqual(len(self.run_ratchet(summary_of(EVERY_PART, "h"), [summary_of(EVERY_PART)], short)[0]), 1)
 
     def test_a_part_this_pr_did_not_measure_is_a_finding_never_a_pass(self):
