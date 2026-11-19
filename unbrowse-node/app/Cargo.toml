@@ -61,8 +61,17 @@ tar = { version = "0.4", default-features = false }
 # is built unless a feature below asks for it.
 antithesis_sdk = { version = "0.3", optional = true }
 antithesis-instrumentation = { version = "0.1", optional = true }
+# The owner's own authenticator for a page's passkey request (`owner_authn`): CTAP2 here, and on macOS a security key
+# over USB and a phone over the hybrid QR as well (below). Pinned: its caBLE and CTAP code is read against this version.
+webauthn-authenticator-rs = { version = "=0.6.2", default-features = false, features = ["ctap2"] }
+webauthn-rs-proto = "=0.6.2"
+serde_cbor_2 = "0.13"
+# The QR a phone scans to answer a page's passkey request (`owner_authn`).
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 [dev-dependencies]
+# A software authenticator, standing in for the owner's key in owner_authn's tests.
+webauthn-authenticator-rs = { version = "=0.6.2", default-features = false, features = ["softtoken"] }
 # Compresses a test RPC answer in brotli, as a provider's cache may (rpc::tests::an_rpc_that_compresses_its_answer_is_read).
 brotli = "8"
 
@@ -84,6 +93,8 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha1 = "0.10"
 # Web logins the owner saved in the login keychain, listed and read where the vault holds none (keychain_logins).
 security-framework = "3"
+# The owner's security key over USB, and their phone over the hybrid QR (Bluetooth nearby, then a tunnel) (`owner_authn`).
+webauthn-authenticator-rs = { version = "=0.6.2", default-features = false, features = ["ctap2", "usb", "cable"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 # The console, read with echo off for the owner passphrase (`tty`).

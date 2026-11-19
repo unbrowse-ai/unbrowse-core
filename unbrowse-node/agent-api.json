@@ -3387,8 +3387,12 @@
           "type": "string",
           "enum": [
             "auto",
-            "manual"
+            "manual",
+            "phone"
           ]
+        },
+        "approve": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -3397,7 +3401,8 @@
         "account",
         "created",
         "used",
-        "how"
+        "how",
+        "approve"
       ],
       "additionalProperties": false
     },
