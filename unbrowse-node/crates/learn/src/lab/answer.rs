@@ -159,6 +159,11 @@ impl<'a> Two<'a> {
     /// taken before the page (the same answer without the page around it), and of those one that reads (a GET) before
     /// one that sends a body (a page often posts what it showed to a call that records it). Err, saying why, when no
     /// candidate both hears and says its value back on two lines of its own or more: then two walks settled nothing.
+    ///
+    /// The page is the exception, and it is the site's own answer: a page renders the value in the site's own words
+    /// (`Flights from SIN to BKK` drawn as `singapore to bangkok`, a word translated, a code written out), so a page
+    /// whose own document changed with the value has answered it where no call says it back. A data call is only such
+    /// evidence with the word on two lines of its own, a page's own rendering being the whole answer.
     pub fn settle(&self, candidates: &[(usize, bool)]) -> Result<usize, Unsettled> {
         if self.asked.is_empty() {
             return Err(Unsettled::AskedAlike);
@@ -171,6 +176,11 @@ impl<'a> Two<'a> {
         }
         let heard: Vec<(usize, bool, usize)> = lines.iter().copied().filter(|(_, _, lines)| *lines >= 2).collect();
         let Some(most) = heard.iter().map(|(_, _, lines)| *lines).max() else {
+            // No call says the value back, and a page that heard may still have answered: it says it in its own
+            // words, and its own rendering changing with the value is what says so.
+            if let Some((i, _, _)) = lines.iter().find(|(_, page, _)| *page) {
+                return Ok(*i);
+            }
             return Err(Unsettled::NoneSaysItBack { heard: lines.len(), most: lines.iter().map(|(_, _, n)| *n).max().unwrap_or(0) });
         };
         let reads = |i: usize| self.first.exchanges[i].method.eq_ignore_ascii_case("GET");
@@ -313,8 +323,8 @@ pub enum Unsettled {
     /// No call of the first walk's reply changed with the value: `deaf` answered the same on both walks, and the
     /// second walk never made the rest, or their replies say too little to tell apart.
     NoneHeard { deaf: usize },
-    /// `heard` calls' replies changed with the value, and none says it back on two lines of its own: the most any
-    /// said was `most`.
+    /// `heard` calls' replies changed with the value, none of them the page, and none says it back on two lines of
+    /// its own: the most any said was `most`.
     NoneSaysItBack { heard: usize, most: usize },
 }
 
@@ -458,6 +468,73 @@ mod tests {
         let (one, two) = (walked("brass", true, 12), walked("glass", true, 12));
         assert!(Two::of(&walk(&one, &[("q", "brass")]), &walk(&two, &[("q", "glass")])).speaks_against(2) && !Two::of(&walk(&one, &[("q", "brass")]), &walk(&two, &[("q", "glass")])).speaks_against(1));
         assert!(!Two::of(&walk(&one, &[("q", "brass")]), &walk(&walked("glass", false, 12), &[("q", "glass")])).speaks_against(1), "a call the second walk never made is not spoken against");
+    }
+
+    /// A page answers in the site's own words: asked `Flights from SIN to BKK on 2027-03-10 one way`, it draws
+    /// `singapore to bangkok` and the date it read out, so none of its own lines holds what it was asked whole. A
+    /// ticker beside it changed for its own reason and says nothing of the ask. The page's own rendering moved with
+    /// the value, which is the page's way of answering it, so the page is the answer where no call says the value
+    /// back. A page that renders the same for both values is a shell and answers nothing, and a call that hears and
+    /// says nothing of the value is no answer on its own.
+    #[test]
+    fn a_page_that_renders_the_value_in_its_own_words_is_the_answer() {
+        let ask = |city: &str| format!("Flights from SIN to {city} on 2027-03-10 one way");
+        // The page draws the cities the codes name, and the flights it found between them.
+        let drawn = |city: &str, airline: &str| {
+            let body = format!(
+                "<html><head><title>{city} | flights</title></head><body><main><h1>singapore to {city}</h1>\
+                 <p>track prices from singapore to {city} departing 2027-03-10</p><p>{airline}</p>\
+                 <p>1 stop in kuala lumpur</p><p>2 hr 20 min</p><p>104 kg co2e</p></main></body></html>"
+            );
+            let mut e = get(&format!("https://flights.example/search?q={}", ask(city)), &body);
+            e.response_mime = "text/html".into();
+            e.resource_type = Some("Document".into());
+            e.main_frame = Some(true);
+            e
+        };
+        // The page as served to both values: the app's shell, with nothing of the ask drawn in it.
+        let shell = |city: &str| {
+            let mut e = get(&format!("https://flights.example/search?q={}", ask(city)), "<html><body><main><h1>Flights</h1><p>Loading results…</p></main></body></html>");
+            e.response_mime = "text/html".into();
+            e.resource_type = Some("Document".into());
+            e.main_frame = Some(true);
+            e
+        };
+        // A ticker that changed between the two walks for its own reason, and says nothing of the ask.
+        let ticker = |headline: &str| {
+            let items = [
+                format!(r#"{{"title":"{headline}"}}"#),
+                format!(r#"{{"title":"more on {headline}"}}"#),
+                format!(r#"{{"title":"and {headline} again"}}"#),
+            ];
+            let rest = ["airport strike called off", "rail fares rise in april", "runway closed for repairs", "cabin crew talks resume", "new terminal opens", "weather delays expected", "baggage rules tightened"];
+            let mut all = items.to_vec();
+            all.extend(rest.iter().map(|t| format!(r#"{{"title":"{t}"}}"#)));
+            get("https://flights.example/api/ticker", &format!(r#"{{"items":[{}]}}"#, all.join(",")))
+        };
+        let walked = |page: Exchange, headline: &str, city: &str| trace(vec![page, ticker(headline)]);
+
+        let (first, second) = (walked(drawn("bangkok", "thai airways"), "thai airways adds a route", "BKK"), walked(drawn("tokyo", "japan airlines"), "japan airlines adds a route", "TYO"));
+        assert_eq!(candidates(&walk(&first, &[("q", &ask("BKK"))])), [(0, true), (1, false)], "the main frame's document is the page");
+        assert_eq!(says_back(&first, 0, &of(&ask("BKK"))), 0, "the page says none of the ask whole");
+        assert_eq!(answer(&[walk(&first, &[("q", &ask("BKK"))]), walk(&second, &[("q", &ask("TYO"))])]), Some(0), "the page, which drew the cities the codes name");
+        assert_eq!(
+            settle(&[walk(&first, &[("q", &ask("BKK"))]), walk(&second, &[("q", &ask("TYO"))])]),
+            Ok(0),
+            "and it settles rather than saying the walks settled nothing"
+        );
+
+        // The same page served to both values is a shell: its own rendering says nothing, and neither does the ticker.
+        let (one, two) = (walked(shell("BKK"), "strike called off", "BKK"), walked(shell("TYO"), "fares rise", "TYO"));
+        assert_eq!(answer(&[walk(&one, &[("q", &ask("BKK"))]), walk(&two, &[("q", &ask("TYO"))])]), None);
+        // And a call that hears with nothing of its own of the ask is no answer without the page beside it.
+        let heard = |headline: &str| trace(vec![ticker(headline), get("https://flights.example/api/strip", STRIP)]);
+        assert_eq!(answer(&[walk(&heard("strike called off"), &[("q", &ask("BKK"))]), walk(&heard("fares rise"), &[("q", &ask("TYO"))])]), None);
+        assert_eq!(
+            settle(&[walk(&heard("strike called off"), &[("q", &ask("BKK"))]), walk(&heard("fares rise"), &[("q", &ask("TYO"))])]),
+            Err(Unsettled::NoneSaysItBack { heard: 1, most: 0 }),
+            "what the walks settled is said: a call that hears and says nothing back is not the answer"
+        );
     }
 
     /// A call that posts what the page showed says the value back as often as the search that read it: the call that
