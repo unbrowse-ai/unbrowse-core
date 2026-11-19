@@ -2179,8 +2179,9 @@ mod tests {
     }
 
     /// The only way someone else's body becomes a route is [`admit`], and what it makes holds no code: no script's
-    /// producer, no program, no hash the page computes, whatever the body's contributor learned; a value the page makes
-    /// is the caller's own browser's to make, every step is marked someone else's, and none carries a page's code.
+    /// producer, no program, whatever the body's contributor learned; a value the page makes is the caller's own
+    /// browser's to make, every step is marked someone else's, and none carries a page's code. A hash over named parts of
+    /// the call is data (version 3), and comes in as those parts, which the caller's node computes itself.
     #[test]
     fn a_route_admitted_from_a_strangers_body_holds_no_code() {
         let recipe = of_route(&route_with_code()).unwrap();
@@ -2189,7 +2190,9 @@ mod tests {
         assert!(admitted.fetched.is_some() && !admitted.yours);
         let classes: Vec<&Class> = admitted.graph.steps.iter().flat_map(|s| &s.fields).map(|f| &f.class).collect();
         assert_eq!(classes.len(), 4);
-        assert!(classes.iter().all(|c| matches!(c, Class::Computed)), "each is the browser's to make: {classes:?}");
+        let (hashes, made): (Vec<&&Class>, Vec<&&Class>) = classes.iter().partition(|c| matches!(c, Class::Recipe { .. }));
+        assert_eq!(hashes.len(), 1, "the hash comes in as its parts: {classes:?}");
+        assert!(made.iter().all(|c| matches!(c, Class::Computed)), "the rest is the browser's to make: {classes:?}");
         assert!(admitted.graph.steps.iter().all(|s| s.foreign && s.page_producers.is_empty() && s.held.is_empty()));
         let kept = serde_json::to_string(&admitted.graph).unwrap();
         assert!(!kept.contains("SECRETPROGRAM") && !kept.contains("producer") && !kept.contains("\"program\""), "{kept}");
