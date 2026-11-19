@@ -5851,15 +5851,8 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             page_detoured(&w.trace, url)
                 .or_else(|| walk_met_a_clearable_check(&w.trace, &site).then(|| "the site's check turned the page's own ask away".to_string()))
         });
-        if let Some(why) = sent {
-            match crate::import::when_signed_out(&host) {
-                Some(Ok(kept)) => {
-                    eprintln!("   [learn] {why}; took in the owner's browser session for {} ({} cookies) and walked the page again", kept.host, kept.cookies);
-                    view = walk_as(walks, url, id, who, eye)?;
-                }
-                Some(Err(none)) => eprintln!("   [learn] {why}; the owner's browser holds no session for it: {none}"),
-                None => {}
-            }
+        if let Some(again) = crate::import::again_signed_in("learn", sent.as_deref(), &host, crate::import::when_signed_out, || walk_as(walks, url, id, who, eye)) {
+            view = again?;
         }
     }
     // What the site's answers on this walk say of how many asks it has left (`budget`).
