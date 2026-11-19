@@ -21,6 +21,19 @@ system, or written by a generator, is the kind of thing that belongs here; code 
 | `unbrowse-sdk/python/src/unbrowse/_generated.py` | Written by `unbrowse-sdk/codegen/generate.py` from `unbrowse-node/agent-api.json`; the codegen check guards it | 18 Nov 2026, approved by Lewis (programme 7f35ecb8 plan, 09:10 SGT) |
 | `unbrowse-settlement/src/lean/v4/*.sol` | Uniswap v4's maths copied unchanged (its LICENSE is in the folder); tested upstream | 18 Nov 2026, approved by Lewis (programme 7f35ecb8 plan, 09:10 SGT) |
 
+## Sizes of what is left out
+
+Measured on staging `0df04b63`, 19 Nov 2026 (UNB-208 step 13). Lines are the ones the coverage tools count, not file lengths.
+
+- `unbrowse-sdk/typescript/src/types.ts`: 478 lines. Compiles to `export {}`.
+- `unbrowse-sdk/typescript/src/owner-types.ts`: 219 lines. Compiles to `export {}`.
+- `unbrowse-sdk/typescript/src/generated.ts`: 2,231 lines, written by `unbrowse-sdk/codegen/generate.py`.
+- `unbrowse-sdk/python/src/unbrowse/_generated.py`: 1,516 lines, written by the same script.
+- `unbrowse-settlement/src/lean/v4/*.sol`: 1,050 lines in nine files (the settlement part is reported apart, not gated).
+- Not applied: `unbrowse-node/crates/learn/src/generated.rs`, 861 lines (see below).
+
+The two SDKs without these rows: TypeScript 86.64% (4,987 of 5,756 lines), Python 98.65% (2,987 of 3,028). With them: TypeScript 99.93% (2,826 of 2,828), Python 100% (1,512 of 1,512).
+
 ## Not applied
 
 `unbrowse-node/crates/learn/src/generated.rs` was on the list Lewis approved on 18 Nov 2026 as generated code. It is

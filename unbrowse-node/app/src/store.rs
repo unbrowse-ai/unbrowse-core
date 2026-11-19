@@ -57,8 +57,19 @@ pub fn has_scratch_home() -> bool {
     TEST_HOME.with(|h| h.borrow().is_some())
 }
 
-/// The folder of session jars, one file per host the node holds a session for.
+/// The folder of session jars, one file per host the node holds a session for. A public peer's calls keep theirs apart
+/// (`public-jars`): what they run with is never a session the owner's home held, whatever is in `owner_jars_dir`
+/// (graph `gateway.no-credentials`).
 pub fn jars_dir() -> PathBuf {
+    if crate::remote::public_home() {
+        return home().join("public-jars");
+    }
+    owner_jars_dir()
+}
+
+/// The folder of the owner's session jars: their sign-ins, imported or walked. A public peer refuses a home with any
+/// (`remote::credentials_held`).
+pub fn owner_jars_dir() -> PathBuf {
     home().join("jars")
 }
 
@@ -290,6 +301,14 @@ pub struct RouteStats {
     /// again on the next call, once, unless an agent set them.
     #[serde(default)]
     pub fields_rule: u32,
+    /// What each step last did when the route was called (`unbrowse_learn::health`): the step a refusal landed on,
+    /// how and when, and when each step last answered.
+    #[serde(default, skip_serializing_if = "health_is_empty")]
+    pub health: unbrowse_learn::health::Health,
+}
+
+fn health_is_empty(h: &unbrowse_learn::health::Health) -> bool {
+    h.steps.is_empty()
 }
 
 impl RouteStats {
@@ -348,6 +367,13 @@ impl ReadBy {
     /// The rules this build judges by.
     pub fn current() -> Self {
         Self { addresses: unbrowse_learn::walk::ADDRESS_READER, page_made: crate::learn::PAGE_MADE_RULE }
+    }
+
+    /// Whether a verdict judged by these rules stands in this build: this build's rule of what explains a constant, and
+    /// an address reader no older than the oldest whose verdicts it trusts (`walk::OLDEST_TRUSTED_ADDRESS_READER`) and
+    /// no newer than its own.
+    pub fn trusted(by: Option<Self>) -> bool {
+        by.is_some_and(|b| b.page_made == crate::learn::PAGE_MADE_RULE && (unbrowse_learn::walk::OLDEST_TRUSTED_ADDRESS_READER..=unbrowse_learn::walk::ADDRESS_READER).contains(&b.addresses))
     }
 }
 
@@ -803,7 +829,7 @@ impl Route {
         if !r.session_gave {
             return r;
         }
-        let judged = r.read_by == Some(ReadBy::current());
+        let judged = ReadBy::trusted(r.read_by);
         let made = r.page_made.clone().unwrap_or_default();
         let origin_only = |u: &str| url::Url::parse(u).ok().map(|u| u.origin().ascii_serialization()).unwrap_or_default();
         for (n, step) in r.graph.steps.iter_mut().enumerate() {

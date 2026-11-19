@@ -731,13 +731,14 @@ pub const PageAnswer = struct {
 };
 
 pub const Passkey = struct {
-    pub const How = enum { auto, manual };
+    pub const How = enum { auto, manual, phone };
     id: []const u8 = "",
     site: []const u8 = "",
     account: []const u8 = "",
     created: f64 = 0,
     used: ?f64 = null,
     how: []const u8 = "",
+    approve: bool = false,
 };
 
 pub const PasskeyArmed = struct {

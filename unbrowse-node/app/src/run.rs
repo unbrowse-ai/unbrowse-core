@@ -529,6 +529,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // variant and status alone (`failure_variant`), the only words of it a bug report may carry.
     let mut refused = None;
     let mut variant = None;
+    // What the call said of the route's steps (`health::Said`): nothing, until a replay of its chain says.
+    let mut said = unbrowse_learn::health::Said::Nothing;
     // The chain a heal found and a retry proved: the route from now on.
     let mut healed = None;
     // What the site answered that says it drifted, where the call learns the route again rather than heal it.
@@ -601,6 +603,10 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         let signed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut chose = false;
         let mut client = client.with_sign_in(if own { crate::setups::signing_in(site.clone(), root_host.clone(), who.to_string(), node.clone(), signed.clone()) } else { None });
+        // What the node can do against a wall that the client can't (`clearance`): for its own routes only.
+        if own {
+            client = client.with_clearer(unbrowse_learn::refusal::Source::OwnerSession, crate::clearance::owners_session(root_host.clone()));
+        }
         // A choice the route's calls depend on that the jar has lost is made again first: a store picked on the page asks
         // nothing back, so nothing later would show it had gone. A write's own steps are left as they were learned.
         if own && !route.write {
@@ -679,6 +685,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         let steps = route.graph.steps.len();
         variant = answer.as_ref().err().map(|e| failure_variant(e, steps));
+        said = unbrowse_learn::health::said(&answer, steps);
         (answer.map_err(|e| (told(&e, steps), e.to_string())), ledger)
     };
     let ms = t0.elapsed().as_millis() as u64;
@@ -759,7 +766,10 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             // Fields an agent said are the answer stay the defaults even on an answer that lacks them: a page that
             // came back without its records then reads as empty, for the agent to judge, never as other fields.
             // Defaults chosen before the rule could tell records from counts miss the records: they are chosen again.
-            let stale = !held || unbrowse_learn::fields::misses_the_records(&route.fields, &all) || route.stats.fields_rule < unbrowse_learn::fields::DEFAULTS_RULE;
+            let stale = !held
+                || unbrowse_learn::fields::misses_the_records(&route.fields, &all)
+                || unbrowse_learn::fields::records_gone(&route.fields, &all)
+                || route.stats.fields_rule < unbrowse_learn::fields::DEFAULTS_RULE;
             // What the call drew is what it answers with: the links of the markup it carried are the defaults,
             // whatever was chosen from the flags and notes around it, unless an agent said which fields are.
             let links_drawn: Vec<String> = drawn.iter().flat_map(|at| [format!("{at}.links[].text"), format!("{at}.links[].url")]).collect();
@@ -780,7 +790,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             } else {
                 route.fields.clone()
             };
-            let (v, s) = shown_of(&route, &v, &defaults, asked_for);
+            let (v, s) = shown_of_read(&route, &v, all, &defaults, asked_for);
             let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
             shown = Some(s);
             let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
@@ -789,12 +799,18 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
     };
-    // The call's line in the route (its stats, the fields learned, a heal's chain) is written beside the reply: the
-    // route's file is megabytes for a busy page, and every route update reads and writes it under the routes' lock,
-    // so a later update still starts from this one.
+    // A call whose replay passed and whose answer was then found to hold none of the route's records was refused at
+    // its target: the site answered, with no answer.
+    let said = match (said, ok) {
+        (unbrowse_learn::health::Said::Answered, false) => unbrowse_learn::health::Said::Refused(route.graph.steps.len(), unbrowse_learn::health::Refused::NotAnAnswer, None),
+        (said, _) => said,
+    };
+    // The call's line in the route (its stats, the fields learned, a heal's chain, its health) is written beside the
+    // reply: the route's file is megabytes for a busy page, and every route update reads and writes it under the
+    // routes' lock, so a later update still starts from this one.
     {
         let (route, error) = (route.clone(), whole.clone());
-        beside(move || record(&route, socket_before, ok, ms, error, learned_fields, healed));
+        beside(move || record(&route, socket_before, ok, ms, error, learned_fields, healed, said));
     }
     log_made(&CallMade::of(&route, ok, ms, &made, unbrowse_learn::judge::requests_made() - model_before));
     // The sighting reads the answer whole, as the site sent it, as a later call for another value is read
@@ -1288,7 +1304,7 @@ fn writes(route: &store::Route) -> bool {
 /// a listed route or the owner's own is repaired too and keeps its place: a listing names a body already published,
 /// which this leaves alone. A route deleted while the call ran stays deleted, and a listing set or ended meanwhile
 /// stays as it was set.
-fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>) {
+fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>, said: unbrowse_learn::health::Said) {
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
     // The graph is read as text only where a heal brought a new one: a route's graph carries its page and scripts
     // (megabytes), and reading it twice on every call was a sixth of the call's own time.
@@ -1311,6 +1327,8 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
         now.stats.last_ms = Some(ms);
         now.stats.last_at = Some(store::now());
         now.stats.last_error = error;
+        // The call's word on each step it reached, written on the chain as it now stands (a heal's, when it healed).
+        now.stats.health.note(&now.graph, said, store::now());
         if let Some(h) = healed {
             if now.socket.as_ref().and_then(|s| serde_json::to_value(s).ok()) == socket_before {
                 now.socket = Some(h);
@@ -1506,7 +1524,10 @@ pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Valu
 /// the site; what the ask cost is written by `served_by_the_browser`.
 pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], v: serde_json::Value) -> serde_json::Value {
     let all = unbrowse_learn::fields::paths(&v);
-    let held = !route.fields.is_empty() && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len() && !unbrowse_learn::fields::misses_the_records(&route.fields, &all);
+    let held = !route.fields.is_empty()
+        && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len()
+        && !unbrowse_learn::fields::misses_the_records(&route.fields, &all)
+        && !unbrowse_learn::fields::records_gone(&route.fields, &all);
     let defaults = if held {
         route.fields.clone()
     } else {
@@ -1526,11 +1547,16 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
 /// shown as asked for. Else a default that says another field of its record again with markup added is left out and
 /// that field comes back in its place, whoever chose the defaults: the route's stored fields are not chosen again.
 fn shown_of(route: &store::Route, answer: &serde_json::Value, defaults: &[String], asked_for: &[String]) -> (serde_json::Value, unbrowse_learn::fields::Shown) {
+    shown_of_read(route, answer, unbrowse_learn::fields::paths(answer), defaults, asked_for)
+}
+
+/// [`shown_of`], with the answer's fields already read.
+fn shown_of_read(route: &store::Route, answer: &serde_json::Value, all: Vec<unbrowse_learn::fields::Field>, defaults: &[String], asked_for: &[String]) -> (serde_json::Value, unbrowse_learn::fields::Shown) {
     let shown_as: Vec<String> = match route.judged.fields {
         true => defaults.iter().chain(asked_for).cloned().collect(),
         false => asked_for.to_vec(),
     };
-    unbrowse_learn::fields::shown_for(answer, defaults, &shown_as, &route.what)
+    unbrowse_learn::fields::shown_for_read(answer, all, defaults, &shown_as, &route.what)
 }
 
 /// Writes what an ask of `route` the browser served (a confirming browse, `learn::confirm`) cost, as a call's cost is
@@ -1594,6 +1620,9 @@ fn json_bytes(c: char) -> usize {
     }
 }
 
+/// An object of more members than this, each larger than its share of a reply, is cut as a list is: by its members.
+const MANY_MEMBERS: usize = 20;
+
 /// A text shorter than this is never cut: it is a value, not a body.
 const SHORT_TEXT: usize = 1000;
 
@@ -1645,6 +1674,30 @@ fn fit_sized(v: serde_json::Value, whole: usize, budget: usize, at: &str, path: 
             // A member the caller named, or one a named field sits in, is kept first: the rest are left what it leaves.
             let is_named = |p: &str| named.iter().any(|n| *n == p || n.starts_with(&format!("{p}.")) || n.starts_with(&format!("{p}[]")));
             let firsts: Vec<usize> = (0..members.len()).filter(|&i| is_named(&paths[i])).collect();
+            // Hundreds of records filed by id (a map, not a list) can't each be cut to a share smaller than one of
+            // them: each came back whole and the reply went out at three times its budget. Such a map is a list: it
+            // keeps the members the caller named, then its first others whole while they fit, and says how many.
+            let mut sizes: Vec<usize> = members.iter().map(|(_, _, s)| *s).collect();
+            sizes.sort_unstable();
+            if members.len() > MANY_MEMBERS && sizes[sizes.len() / 2] > room / members.len() {
+                let total = members.len();
+                let entry = |k: &str, s: usize| size(&Value::String(k.to_string())) + 1 + s + 1;
+                let mut used = 2 + firsts.iter().map(|&i| entry(&members[i].0, members[i].2)).sum::<usize>();
+                let mut out = serde_json::Map::new();
+                let mut full = false;
+                for (i, (k, v, s)) in members.into_iter().enumerate() {
+                    if firsts.contains(&i) {
+                        out.insert(k, v);
+                    } else if !full && used + entry(&k, s) <= budget {
+                        used += entry(&k, s);
+                        out.insert(k, v);
+                    } else {
+                        full = true;
+                    }
+                }
+                cuts.insert(cuts.iter().position(|c| c.at.starts_with(&format!("{at}/"))).unwrap_or(cuts.len()), Cut { at: at.to_string(), kept: out.len(), total, unit: "items" });
+                return Value::Object(out);
+            }
             let mut share = vec![0usize; members.len()];
             // Max-min fair shares: the smallest members first, each kept whole while it fits its share; the named
             // ones among themselves first, then the rest.
@@ -1959,18 +2012,54 @@ mod tests {
         r.listing = Some(store::Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
         store::save_route(&r).unwrap();
 
-        record(&r, None, true, 1, None, None, Some(chain("https://shop.example/new")));
+        record(&r, None, true, 1, None, None, Some(chain("https://shop.example/new")), unbrowse_learn::health::Said::Nothing);
         let kept = store::load_route("healed").unwrap();
         assert_eq!(kept.graph.steps[0].url, "https://shop.example/new");
         assert!(kept.listing.is_some_and(|l| l.live), "the route keeps its place");
 
         // The copy this call ran is older than what's on disk now.
-        record(&r, None, true, 1, None, None, Some(chain("https://shop.example/late")));
+        record(&r, None, true, 1, None, None, Some(chain("https://shop.example/late")), unbrowse_learn::health::Said::Nothing);
         assert_eq!(store::load_route("healed").unwrap().graph.steps[0].url, "https://shop.example/new", "a route changed meanwhile keeps the change");
 
         let now = store::load_route("healed").unwrap();
-        record(&now, None, false, 1, None, None, None);
+        record(&now, None, false, 1, None, None, None, unbrowse_learn::health::Said::Nothing);
         assert_eq!(store::load_route("healed").unwrap().graph.steps[0].url, "https://shop.example/new", "a call with no proved heal changes nothing");
+    }
+
+    /// A refusal is written on the step that got it, in the route's own record: which step, how, with what status and
+    /// when. The step before it answered in that call; the route's last error alone no longer has to say all of that.
+    /// The next call that passes clears it and keeps when it was.
+    #[test]
+    fn a_refusal_is_recorded_on_the_step_that_got_it() {
+        use unbrowse_learn::health::{Refused, Said};
+        store::scratch_home("run-step-health");
+        let mut r = route();
+        r.id = "stepped".into();
+        r.graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/me", "fields": [], "needs_browser": false },
+            { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/list?q=lamp", "fields": [], "needs_browser": false }
+        ]}))
+        .unwrap();
+        store::save_route(&r).unwrap();
+
+        record(&r, None, false, 1, Some("step 2 met the site's door".into()), None, None, Said::Refused(2, Refused::Door, Some(403)));
+        let kept = store::load_route("stepped").unwrap();
+        let (me, list) = (kept.stats.health.of(&kept.graph.steps[0]).expect("the first step"), kept.stats.health.of(&kept.graph.steps[1]).expect("the refused step"));
+        assert!(me.answered_at.is_some() && !me.stale(), "the step before the refusal answered: {me:?}");
+        assert_eq!((list.how, list.status, list.refusals), (Some(Refused::Door), Some(403), 1), "{list:?}");
+        assert!(list.refused_at.is_some() && list.answered_at.is_none());
+        assert_eq!(kept.stats.health.stale(&kept.graph), vec![1]);
+        assert!(kept.stats.health.steps.keys().any(|k| k == "GET https://shop.example/api/list"), "a step is named without the values it was asked with: {:?}", kept.stats.health.steps.keys());
+
+        record(&kept, None, true, 1, None, None, None, Said::Answered);
+        let kept = store::load_route("stepped").unwrap();
+        let list = kept.stats.health.of(&kept.graph.steps[1]).unwrap();
+        assert!(!list.stale() && list.answered_at.is_some() && list.refused_at.is_some() && list.refusals == 0, "{list:?}");
+
+        // A failure that says nothing of the site leaves the record as it was.
+        let before = kept.stats.health.clone();
+        record(&kept, None, false, 1, Some("no value given".into()), None, None, Said::Nothing);
+        assert_eq!(store::load_route("stepped").unwrap().stats.health, before);
     }
 
     /// A route's body is learned from the walks its graph is: a heal's chain, found on a walk of its own, takes the
@@ -1995,9 +2084,9 @@ mod tests {
         let r = bodied("https://shop.example/old");
         store::save_route(&r).unwrap();
         assert_eq!(store::load_route("bodied").unwrap().body, r.body, "a body is kept on the route's record");
-        record(&r, None, true, 1, None, None, None);
+        record(&r, None, true, 1, None, None, None, unbrowse_learn::health::Said::Nothing);
         assert!(store::load_route("bodied").unwrap().body.is_some(), "a call that healed nothing keeps it");
-        record(&store::load_route("bodied").unwrap(), None, true, 1, None, None, Some(chain("https://shop.example/new")));
+        record(&store::load_route("bodied").unwrap(), None, true, 1, None, None, Some(chain("https://shop.example/new")), unbrowse_learn::health::Said::Nothing);
         let healed = store::load_route("bodied").unwrap();
         assert_eq!(healed.graph.steps[0].url, "https://shop.example/new");
         assert!(healed.body.is_none(), "the heal's chain is from another walk, and the body goes");
@@ -2189,7 +2278,7 @@ mod tests {
         let mut r = read_route("once", url);
         r.provisional = true;
         store::save_route(&r).unwrap();
-        let mark = |ok: bool| record(&r, None, ok, 1, None, None, None);
+        let mark = |ok: bool| record(&r, None, ok, 1, None, None, None, unbrowse_learn::health::Said::Nothing);
         let provisional = || store::load_route("once").unwrap().provisional;
         mark(true);
         mark(true);
@@ -2314,6 +2403,25 @@ mod tests {
     /// Every call leaves one line saying what it cost (`learn.rung`): the highest rung it reached, each answering
     /// step's rung, whether a browser ran and how many requests it sent to a model. A plain route against a site that
     /// answers is the first rung, with no browser and no model; the line names the route and site, nothing it sent.
+    /// The answer that exposed it (Carousell's search page, UNB-208 step 8): the page's own state files the site's
+    /// category directory as a map of 725 small members keyed by id, beside the listings. Each member got a share of the
+    /// reply smaller than itself, none could be cut, and the reply went out at 111 KB, three times what a reply carries,
+    /// saying it was cut with nothing cut. A map of many members keeps its first ones that fit, as a list does, and says
+    /// how many of them it kept; a member the caller named is kept first.
+    #[test]
+    fn an_object_of_many_small_members_is_cut_to_what_a_reply_carries() {
+        let directory: serde_json::Map<String, serde_json::Value> = (0..725).map(|i| (format!("{}", 1000 + i), serde_json::json!({ "deep_link": format!("https://www.shop.example/categories/category-number-{i}/"), "image_url": format!("https://media.shop.example/categories/photos/{i}_thumbnail.png") }))).collect();
+        let answer = serde_json::json!({ "Collection": { "collections": directory }, "Listing": { "results": [{ "title": "Desk lamp", "price": "S$20" }] } });
+        assert!(size(&answer) > REPLY_BUDGET * 3, "{}", size(&answer));
+        let (kept, cut) = fit_reply(answer, REPLY_BUDGET, &["Listing.results[].title".to_string()]);
+        let (kept_bytes, total, cuts, _) = cut.expect("cut");
+        assert!(kept_bytes <= REPLY_BUDGET + REPLY_BUDGET / 10, "{kept_bytes} of {total}: {cuts:?}");
+        let members = kept["Collection"]["collections"].as_object().unwrap().len();
+        assert!(members > 0 && members < 725, "{members} members kept");
+        assert!(cuts.iter().any(|c| c.at == "/Collection/collections" && c.kept == members && c.total == 725), "{cuts:?}");
+        assert_eq!(kept["Listing"]["results"][0]["title"], "Desk lamp", "the named field is kept");
+    }
+
     #[test]
     fn a_calls_log_line_says_its_highest_rung_and_whether_a_browser_ran() {
         let home = store::scratch_home("run-made");
@@ -2507,12 +2615,12 @@ mod tests {
         store::save_route(&r).unwrap();
         // The call began with `r`; meanwhile the owner delisted it.
         store::update_route("r1", |now| now.listing.as_mut().unwrap().live = false).unwrap();
-        record(&r, None, true, 10, None, None, None);
+        record(&r, None, true, 10, None, None, None, unbrowse_learn::health::Said::Nothing);
         let now = store::load_route("r1").unwrap();
         assert!(!now.listing.unwrap().live);
         assert_eq!(now.stats.calls, 1);
         store::delete_route("r1").unwrap();
-        record(&r, None, true, 10, None, None, None);
+        record(&r, None, true, 10, None, None, None, unbrowse_learn::health::Said::Nothing);
         assert!(store::load_route("r1").is_none());
     }
 

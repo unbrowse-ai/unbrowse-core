@@ -83,6 +83,21 @@ pub enum Class {
     Fresh { value: String, id: String, clock: crate::fresh::Clock },
     /// A fact about the file the caller passes as input `name` (its size, its file name), read from that file.
     File { name: String, of: crate::upload::FileFact },
+    /// A longer value the page's code wrote a session cookie into (a visitor id inside a JSON parameter): `template` is
+    /// the value with [`COOKIE_IN`] where the cookie's value stood. Every call writes the caller's own cookie `name`
+    /// there, and nothing where its jar holds none, as a page's code with no id yet does. The walker's own id never
+    /// rides in the route.
+    CookieIn { template: String, name: String },
+}
+
+/// Where a session cookie's value stands in a [`Class::CookieIn`] template.
+pub const COOKIE_IN: &str = "{cookie}";
+
+impl Class {
+    /// A `CookieIn` template written for a call: the cookie's value where it stood, nothing where none is held.
+    pub fn cookie_in(template: &str, value: Option<&str>) -> String {
+        template.replace(COOKIE_IN, value.unwrap_or_default())
+    }
 }
 
 impl Step {
@@ -544,6 +559,11 @@ pub struct Door {
     pub ttl: Option<u64>,
     /// What earns a fresh one.
     pub earn: Earn,
+    /// Where the wall stood in the walk: the address whose answer was the door. The route never asks it over its own
+    /// wire (a door is passed by a page's code, not by a request), and it is kept as the step the node's engine runs
+    /// again when the pass must be earned again: the page at this address, let run, earns it as the walk's did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
 }
 
 fn refused() -> Vec<u16> {
@@ -561,7 +581,7 @@ impl Door {
             (refused || challenge) && Door::kind_of(e).is_some()
         })?;
         let kind = Door::kind_of(gated).or_else(|| trace.exchanges.iter().find_map(Door::kind_of))?;
-        Some(Door::classified(trace, kind))
+        Some(Door { at: Some(gated.url.to_string()), ..Door::classified(trace, kind) })
     }
 
     /// The wall one answer a call just got belongs to: the same classification, over the response alone. None when
@@ -591,7 +611,7 @@ impl Door {
             k if k.device_bound() => Earn::BrowserOrOwner,
             _ => Earn::Recompute,
         };
-        Door { kind, statuses: refused(), credential, ttl, earn }
+        Door { kind, statuses: refused(), credential, ttl, earn, at: None }
     }
 
     /// The door in a sentence, for a person or an agent reading why a call or a walk stopped: what the wall is, the
@@ -1569,8 +1589,13 @@ pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)
     for step in graph.steps.iter_mut() {
         let mut made = false;
         for f in step.fields.iter_mut() {
-            if let (Loc::Header(_), Class::Unconfirmed { value }) = (&f.loc, &f.class) {
-                if issued(value) {
+            if let (Loc::Header(name), Class::Unconfirmed { value }) = (&f.loc, &f.class) {
+                // A header that only describes the body or the answer wanted (a media type, a coding, a language list)
+                // is the call's own, the same on every call: neither a value the page made (a script may spell the same
+                // type) nor one its session holds. A second walk would find it fixed; one walk is enough to say so.
+                if crate::signing::says_what_the_body_is(name, value) {
+                    f.class = Class::Constant { value: value.clone(), origin: None };
+                } else if issued(value) {
                     f.class = Class::Computed;
                     made = true;
                 }
@@ -1677,6 +1702,39 @@ mod session_header_tests {
         unconfirmed(&mut g);
         assert_eq!(session_headers(&mut g, &kept).len(), 1, "no call issued it: the session's");
         assert!(matches!(field(&g), Some(Class::Minted { .. })));
+    }
+
+    /// A header that only says what the body is, spelled also in a script the page loaded, was not issued for the visit
+    /// and is not the session's: a media type is the same for every call, sent as the call sent it, and the step stays a
+    /// plain one.
+    #[test]
+    fn a_media_type_a_script_also_spells_was_not_issued_for_the_visit() {
+        let mime = "application/x-www-form-urlencoded";
+        let bundle = Exchange {
+            method: "GET".into(),
+            url: "https://cdn.example/app.js".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(format!(r#"function send(x){{x.setRequestHeader("content-type","{mime}")}}"#)),
+            response_mime: "application/javascript".into(),
+            resource_type: Some("Script".into()),
+            main_frame: None,
+        };
+        let call = Exchange { url: "https://api.example/h5/find/1.0/?q=lamps".parse().unwrap(), request_headers: vec![("content-type".into(), mime.into())], response_body: Some(r#"{"ret":["SUCCESS"]}"#.into()), response_mime: "application/json".into(), resource_type: Some("XHR".into()), ..bundle.clone() };
+        let trace = Trace { exchanges: vec![bundle, call], inputs: vec![] };
+        let mut g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/h5/find/1.0/").expect("a graph");
+        for f in g.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+            if matches!(&f.loc, Loc::Header(h) if h == "content-type") {
+                f.class = Class::Unconfirmed { value: mime.into() };
+            }
+        }
+        session_headers(&mut g, &trace);
+        let step = g.steps.last().unwrap();
+        let class = step.fields.iter().find(|f| matches!(&f.loc, Loc::Header(h) if h == "content-type")).map(|f| f.class.clone());
+        assert_eq!(class, Some(Class::Constant { value: mime.into(), origin: None }), "the call's own, as sent");
+        assert!(!step.needs_browser, "a plain call");
     }
 
     /// A value the page kept in its storage under the same name a request sends is the session's too: the page read
@@ -2065,6 +2123,7 @@ impl Graph {
                     Class::Computed => "computed by the page".into(),
                     Class::Script { producer } => format!("made by the page's code ({} @ {})", producer.script, producer.at),
                     Class::Recipe { recipe } => format!("made by a recipe ({:?} over {} parts, {})", recipe.algo, recipe.parts.len(), recipe.separator),
+                    Class::CookieIn { name, .. } => format!("the caller's cookie `{name}` written into the page's value"),
                     Class::Generated { evidence, .. } => format!("made by a generated program ({} sightings, proposed by {})", evidence.sightings, evidence.proposed_by),
                     Class::Minted { name } => format!("browser-minted `{name}` (from the node's session)"),
                     Class::Unconfirmed { value } => format!("provisional constant {value}: needs a second sighting"),
@@ -2087,6 +2146,40 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The door is kept as a step of the route: the address the wall stood at in the walk, which need not be the
+    /// page the walk began on. It is what the node's engine runs again to earn the pass; the route's own wire never
+    /// asks it, so it is no step of the chain.
+    #[test]
+    fn a_door_is_a_step_the_route_can_run_again() {
+        let answer = |url: &str, status: u16, headers: Vec<(&str, &str)>| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers: headers.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            response_body: Some("<html></html>".into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let walk = Trace {
+            exchanges: vec![
+                answer("https://shop.example/", 200, vec![]),
+                answer("https://shop.example/gate?to=%2Fsearch", 403, vec![("set-cookie", "_abck=abc; Path=/; Max-Age=3600")]),
+                answer("https://shop.example/search?q=lamp", 200, vec![]),
+            ],
+            inputs: vec![],
+        };
+        let door = Door::met(&walk, "shop.example").expect("a wall");
+        assert_eq!(door.at.as_deref(), Some("https://shop.example/gate?to=%2Fsearch"), "the address the wall stood at, not the walk's first page");
+        // It survives being written and read back, and a door kept before this was recorded reads with none.
+        let kept: Door = serde_json::from_value(serde_json::to_value(&door).unwrap()).unwrap();
+        assert_eq!(kept.at, door.at);
+        let old: Door = serde_json::from_value(serde_json::json!({"kind": "akamai", "earn": "browser_or_owner"})).unwrap();
+        assert_eq!(old.at, None);
+    }
 
     /// A wall is read from what it answered with, never from its host: the vendor's cookie, header or page names the
     /// class; the credential it issued is kept with the life its line gave; and a device-bound one is a browser's to
@@ -2122,6 +2215,8 @@ mod tests {
         };
         let door = Door::met(&cloudflare, "shop.example").expect("a wall");
         assert_eq!(door.kind, DoorKind::Cloudflare);
+
+        assert_eq!(door.at.as_deref(), Some("https://shop.example/search?q=lamp"), "where the wall stood");
 
         // A refusal with no vendor's mark is the site's own rule: no door is claimed, and the values are what the
         // replay has to diagnose.

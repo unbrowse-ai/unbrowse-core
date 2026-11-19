@@ -1,0 +1,188 @@
+"""What the release gates must keep doing (UNB-208, ledger rows G13, G14 and G16), held by reading the workflows and
+running the promotion gate's own script on made-up results. Standard library only; nothing is fetched.
+
+G15 (a feature is done only when its gate ledger re-checks all met) is a rule for whoever reports work done, not
+something the repository can see: it stays a person's check.
+"""
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github" / "workflows"
+GATE = ROOT / ".github" / "scripts" / "promotion_gate.py"
+BANK = ROOT / "test-banks" / "gate"
+HARD_SITES = ROOT / "test-banks" / "popular-sites" / "hard-sites.json"
+
+
+def workflow(name):
+    return (WORKFLOWS / name).read_text(encoding="utf-8")
+
+
+def push_branches(text):
+    """The branches a workflow's `on: push:` names, and whether the push trigger is narrowed by paths."""
+    on = re.search(r"^on:\n((?:[ \t]+.*\n|\n)+)", text, re.M)
+    assert on, "the workflow has an on: block"
+    block = on.group(1)
+    push = re.search(r"^  push:\n((?:    .*\n)*)", block, re.M)
+    if not push:
+        return [], False
+    branches = re.search(r"branches:\s*\[([^\]]*)\]", push.group(1))
+    names = [b.strip().strip("\"'") for b in branches.group(1).split(",")] if branches else []
+    return names, bool(re.search(r"^\s+paths(?:-ignore)?:", push.group(1), re.M))
+
+
+def gate(*args):
+    r = subprocess.run([sys.executable, "-I", str(GATE), "check", *args], capture_output=True, text=True, timeout=60)
+    return r.returncode, r.stdout
+
+
+class EveryMergeIsMeasuredAgain(unittest.TestCase):
+    """G13: a pull request merged by hand (past its checks) is measured again: every push to staging, whatever made
+    it, runs coverage and the task slice on staging's head, and the release gate reads the numbers of the tree it
+    ships and refuses without them."""
+
+    def test_coverage_and_the_task_slice_run_on_every_push_to_staging(self):
+        for name in ("coverage.yml", "gate-bank.yml", "promotion-gate.yml"):
+            branches, narrowed = push_branches(workflow(name))
+            self.assertIn("staging", branches, f"{name} runs on a push to staging")
+            self.assertFalse(narrowed, f"{name}'s push to staging is not narrowed by paths: a merge touching any file is measured")
+
+    def test_the_coverage_of_staging_is_kept_by_its_tree_whatever_part_failed(self):
+        cov = workflow("coverage.yml")
+        report = cov[cov.index("\n  report:") : cov.index("\n  ratchet:")]
+        self.assertIn("if: ${{ !cancelled() }}", report, "the report runs after a part's job fails")
+        self.assertIn("name: coverage-summary-${{ steps.tree.outputs.tree }}", report)
+        self.assertIn("retention-days: 90", report)
+
+    def test_the_release_gate_reads_the_tree_it_ships_and_refuses_when_it_was_not_measured(self):
+        sh = (ROOT / ".github" / "scripts" / "promotion-gate.sh").read_text(encoding="utf-8")
+        self.assertIn('"coverage-summary-$tree"', sh)
+        self.assertIn('--coverage "$dir/coverage-summary-$tree/coverage-summary.json"', sh)
+        release = workflow("release.yml")
+        self.assertIn("promotion-gate.sh", release, "release.yml runs the gate before a tag publishes")
+        with tempfile.TemporaryDirectory() as d:
+            rc, out = gate("--coverage-only", "--coverage", os.path.join(d, "missing.json"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("REFUSE code coverage: no summary at", out)
+        self.assertIn("PROMOTION_REFUSED", out)
+
+
+class EveryPullRequestIsJudgedOnTheBank(unittest.TestCase):
+    """G14: a pull request into staging (the Deck-issue ones among them) is judged on real tasks against the best
+    reference run: none that was right may stop being right, and no answer may be confidently wrong."""
+
+    def setUp(self):
+        self.slice = json.loads((BANK / "slice.json").read_text(encoding="utf-8"))
+        self.bank = {t["id"] for t in json.loads((BANK / "bank.json").read_text(encoding="utf-8"))["tasks"]}
+
+    def test_the_slice_is_tasks_of_the_bank_each_right_on_its_reference_run(self):
+        ids = self.slice["ids"]
+        self.assertGreaterEqual(len(ids), 6)
+        self.assertLessEqual(set(ids), self.bank, "every slice task is a bank task")
+        verdicts = self.slice["reference"]["verdicts"]
+        self.assertEqual({i: verdicts.get(i) for i in ids}, {i: "right" for i in ids}, "the reference is a run that got every slice task right")
+
+    def test_the_deck_runs_the_slice_on_every_pull_request_head_into_staging_and_says_so_on_it(self):
+        sh = (BANK / "deck-slice.sh").read_text(encoding="utf-8")
+        self.assertIn("CTX=unb-208/task-slice", sh)
+        # The run takes only the slice's tasks, and the verdict is judged on the slice against its reference.
+        self.assertRegex(sh, r"run_gate\.py[^\n]*(?:\\\n[^\n]*)*?--slice \"\$H/test-banks/gate/slice\.json\"")
+        self.assertRegex(sh, r"promotion_gate\.py\" check --tasks-only[^\n]*\\\n\s+--slice \"\$G/slice\.json\"")
+        self.assertRegex(sh, r"statuses/\$sha")
+
+    def _judge(self, outcomes):
+        with tempfile.TemporaryDirectory() as d:
+            res = os.path.join(d, "results.jsonl")
+            with open(res, "w") as f:
+                for tid, out in outcomes.items():
+                    f.write(json.dumps({"id": tid, "outcome": out, "answer": f"answer of {tid}"}) + "\n")
+            empty = os.path.join(d, "promoted.json")
+            with open(empty, "w") as f:
+                json.dump({}, f)
+            return gate("--tasks-only", "--bank", str(BANK / "bank.json"), "--bank-results", res, "--slice", str(BANK / "slice.json"),
+                        "--baseline", empty, "--rereads", os.path.join(d, "none.json"))
+
+    def test_the_slice_passes_a_pull_request_that_keeps_every_task_right(self):
+        rc, out = self._judge({i: "right" for i in self.slice["ids"]})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PROMOTION_OK", out)
+
+    def test_one_confidently_wrong_answer_refuses_the_pull_request(self):
+        outcomes = {i: "right" for i in self.slice["ids"]}
+        outcomes[self.slice["ids"][0]] = "confidently_wrong"
+        rc, out = self._judge(outcomes)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("confidently wrong (must be 0)", out)
+
+    def test_a_task_right_on_the_reference_that_is_not_right_now_refuses_the_pull_request(self):
+        outcomes = {i: "right" for i in self.slice["ids"]}
+        outcomes[self.slice["ids"][-1]] = "honest_fail"
+        rc, out = self._judge(outcomes)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("are not right now: changed", out)
+
+    def test_a_slice_task_that_did_not_run_refuses_the_pull_request(self):
+        outcomes = {i: "right" for i in self.slice["ids"][1:]}
+        rc, out = self._judge(outcomes)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not run", out)
+
+
+def ledger_problems(ledger):
+    """What breaks the hard-site ledger's rule, as sentences; none when it holds."""
+    problems, sites = [], ledger.get("sites", [])
+    names = [s.get("site") for s in sites]
+    if len(set(names)) != len(names):
+        problems.append("a site is listed twice")
+    pinned = [s["site"] for s in sites if s.get("pinned")]
+    if len(pinned) != 1:
+        problems.append(f"{len(pinned)} sites pinned as the next target; exactly one is")
+    for s in sites:
+        name = s.get("site")
+        if s.get("status") not in ("open", "won"):
+            problems.append(f"{name}: status is open or won")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(s.get("date", ""))):
+            problems.append(f"{name}: no date it was seen")
+        won = s.get("won")
+        if s.get("status") == "won":
+            if s.get("pinned"):
+                problems.append(f"{name}: won, so another site is pinned")
+            if not isinstance(won, dict) or won.get("browserless") is not True or not won.get("build") or not won.get("run") \
+                    or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(won.get("date", ""))):
+                problems.append(f"{name}: won only with a measured browserless pass (won: date, build, run, browserless true)")
+        elif won is not None:
+            problems.append(f"{name}: open, yet it names a win")
+    return problems
+
+
+class HardSites(unittest.TestCase):
+    """G16: a ledger of the sites Unbrowse can't pass, one pinned as the next target, marked won only on a measured
+    browserless pass."""
+
+    def test_the_ledger_holds_its_rule(self):
+        ledger = json.loads(HARD_SITES.read_text(encoding="utf-8"))
+        self.assertGreater(len(ledger["sites"]), 10)
+        self.assertEqual(ledger_problems(ledger), [])
+
+    def test_the_rule_refuses_two_pins_a_pinned_win_and_a_win_with_no_measured_browserless_run(self):
+        site = {"site": "a.example", "gate": "DataDome", "status": "open", "pinned": True, "date": "2026-11-19"}
+        self.assertEqual(ledger_problems({"sites": [site]}), [])
+        self.assertIn("2 sites pinned as the next target; exactly one is", ledger_problems({"sites": [site, {**site, "site": "b.example"}]}))
+        won = {**site, "status": "won", "won": {"date": "2026-11-19", "build": "staging 0df04b63", "run": "gate-bank 1", "browserless": True}}
+        self.assertIn("a.example: won, so another site is pinned", ledger_problems({"sites": [won]}))
+        moved = [{**won, "pinned": False}, {**site, "site": "b.example"}]
+        self.assertEqual(ledger_problems({"sites": moved}), [])
+        for bad in ({"browserless": False}, {"run": ""}, {"date": "soon"}):
+            broken = [{**moved[0], "won": {**moved[0]["won"], **bad}}, moved[1]]
+            self.assertTrue(any("measured browserless pass" in p for p in ledger_problems({"sites": broken})), bad)
+        self.assertIn("b.example: open, yet it names a win", ledger_problems({"sites": [moved[0], {**moved[1], "won": moved[0]["won"]}]}))
+
+
+if __name__ == "__main__":
+    unittest.main()

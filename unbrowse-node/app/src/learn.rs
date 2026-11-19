@@ -416,7 +416,14 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
         tx: None,
         note: Some(format!("{} of the site's calls seen", view.candidates.len())),
     });
-    let addresses = unbrowse_learn::walk::addresses_from_walk(&capture_dir, &session);
+    // Where the walk was, as the share guard reads it: a fragment an answer handed the page first is the site's.
+    let addresses = unbrowse_learn::walk::owners_addresses_from_walk(&capture_dir, &session);
+    // Whether the walk can show where its browser was: a route learned from a walk that can't is shared only when
+    // nothing it sends could be the page's own work (`page_made`).
+    match &addresses {
+        Some(at) => eprintln!("   [walk] {id}: its address record is whole ({} addresses)", at.len()),
+        None => eprintln!("   [walk] {id}: its address record is not whole: read as a walk that may have been at an address with a fragment"),
+    }
     keep_walk(&mut walks.0.locked(), id.clone(), Walk { url: url.to_string(), trace, probes, recording, at: std::time::Instant::now(), addresses });
     Ok(view)
 }
@@ -2521,7 +2528,9 @@ pub(crate) fn holds_records(v: &serde_json::Value) -> bool {
 fn parts_on_records(walk: &Trace, at: Option<usize>, other: &Trace) -> bool {
     let asked: Vec<String> = walk.inputs.iter().filter(|i| !i.secret && i.value.trim().chars().count() >= 2).map(|i| i.value.to_lowercase()).collect();
     let sends = |e: &Exchange| unbrowse_learn::slots::slots(e).iter().any(|s| asked.iter().any(|v| s.value.to_lowercase().contains(v.as_str())));
-    let holds = |e: &Exchange| if (200..300).contains(&e.status) { e.own_json().map(|v| holds_records(&v)) } else { None };
+    // An answer that is no answer (a refusal, the site's challenge, one that says it failed: a wall's own page asked at
+    // an address that names the word) says nothing of what the ask found, records or none.
+    let holds = |e: &Exchange| if (200..300).contains(&e.status) && unbrowse_learn::answer::not_an_answer(e, false).is_none() { e.own_json().map(|v| holds_records(&v)) } else { None };
     (0..walk.exchanges.len())
         .filter(|&i| Some(i) == at || (!walk.exchanges[i].is_asset() && sends(&walk.exchanges[i])))
         .filter_map(|i| Some((i, holds(&walk.exchanges[i])?)))
@@ -2711,6 +2720,97 @@ fn with_the_recording<T>(recording: Option<unbrowse_learn::recording::Recording>
 /// `visited` is every address the walk's browser was at, fragment and all (`walk::addresses_from_walk`), when the walk
 /// recorded them; None when it couldn't say, which is read as a walk that may have been at an address with a fragment.
 #[allow(clippy::too_many_arguments)]
+/// A value the page's code wrote a session cookie into (a visitor id the site handed the browser, inside a JSON
+/// parameter) is the walker's as it stands, however alike the owner's own walks all sent it. Where one cookie the
+/// request sent stands in it, whole, it becomes that cookie written into the rest (`Class::CookieIn`): each caller
+/// writes their own. A value fixed across the walks is that already; one that differed is so only where every other
+/// walk's same call sent the same text with that walk's own cookie (or none) in its place. Anything else that carries
+/// a sent cookie goes back to unconfirmed, held to what a value seen once with no source is held to
+/// (`recipe::compile` keeps it off a shared body). Only a value long enough to be the walker's (`OWNED`).
+/// `address` with its query value for `key` written as `{key}`: the place a call writes its own value into. None when
+/// the address names `key` other than once.
+fn with_its_place(address: &str, key: &str) -> Option<String> {
+    let (head, rest) = address.split_once('?')?;
+    let (query, fragment) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+    let mut found = 0;
+    let pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let name = pair.split('=').next().unwrap_or_default();
+            if percent_encoding::percent_decode_str(&name.replace('+', " ")).decode_utf8_lossy() == key {
+                found += 1;
+                format!("{name}={{{key}}}")
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect();
+    (found == 1).then(|| format!("{head}?{}{}", pairs.join("&"), fragment.map(|f| format!("#{f}")).unwrap_or_default()))
+}
+
+fn the_walkers_cookies_in_values(graph: &mut unbrowse_learn::Graph, trace: &Trace, history: &[(Trace, Vec<unbrowse_learn::trace::Probe>)]) {
+    use unbrowse_learn::{graph::COOKIE_IN, Class};
+    const OWNED: usize = 12;
+    let carries = |value: &str, v: &str| {
+        let decoded = percent_encoding::percent_decode_str(&value.replace('+', " ")).decode_utf8_lossy().into_owned();
+        value.contains(v) || decoded.contains(v)
+    };
+    for step in &mut graph.steps {
+        let Some(sent) = trace.exchanges.get(step.exchange).map(|e| e.cookies()) else { continue };
+        let sent: Vec<(String, String)> = sent.into_iter().filter(|(_, v)| v.len() >= OWNED).collect();
+        for f in &mut step.fields {
+            if matches!(f.loc, unbrowse_learn::Loc::Cookie(_)) {
+                continue;
+            }
+            let (value, fixed) = match &f.class {
+                Class::Constant { value, origin: None } => (value.clone(), true),
+                Class::Unconfirmed { value } => (value.clone(), false),
+                _ => continue,
+            };
+            if !sent.iter().any(|(_, v)| carries(&value, v)) {
+                continue;
+            }
+            // The longest cookie standing whole in the value, and nothing else of the session's left in the rest.
+            let Some((name, v)) = sent.iter().filter(|(_, v)| value.contains(v.as_str())).max_by_key(|(_, v)| v.len()) else {
+                f.class = Class::Unconfirmed { value };
+                continue;
+            };
+            let template = value.replace(v.as_str(), COOKIE_IN);
+            let clean = !value.contains(COOKIE_IN) && !sent.iter().any(|(_, other)| carries(&template.replace(COOKIE_IN, ""), other));
+            let seen_so = || {
+                let mut sightings = history.iter().filter_map(|(t, _)| {
+                    let j = unbrowse_learn::graph::the_same_call_there(trace, step.exchange, t, &[], None)?;
+                    let there = &t.exchanges[j];
+                    let theirs = unbrowse_learn::slots::slots(there).into_iter().find(|s| s.loc == f.loc)?.value;
+                    let cookie = there.cookies().into_iter().find(|(k, _)| k == name).map(|(_, v)| v);
+                    Some(theirs == Class::cookie_in(&template, cookie.as_deref()))
+                });
+                let first = sightings.next();
+                first == Some(true) && sightings.all(|same| same)
+            };
+            // Only a query's value for now: the step's address holds its place as `{key}`, as for any value the call
+            // writes, so the walker's id leaves the address too. One in a body or a header stays unconfirmed.
+            let unbrowse_learn::Loc::Query(key) = &f.loc else {
+                f.class = Class::Unconfirmed { value };
+                continue;
+            };
+            if !(clean && (fixed || seen_so())) {
+                f.class = Class::Unconfirmed { value };
+                continue;
+            }
+            let Some(url) = with_its_place(&step.url, key) else {
+                f.class = Class::Unconfirmed { value };
+                continue;
+            };
+            step.url = url;
+            f.class = Class::CookieIn { template, name: name.clone() };
+        }
+    }
+}
+
 fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, probes: &[unbrowse_learn::trace::Probe], history: &[(Trace, Vec<unbrowse_learn::trace::Probe>)], visited: Option<&[String]>, by_example: bool) -> Result<Route, String> {
     let mut picked = trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
     // The walk before its assets are set aside: a page's scripts are where the values its own code makes come from.
@@ -2800,7 +2900,12 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     if by_example {
         use unbrowse_learn::lab::compile::{body_by_example_stored, counted, counted_body};
         // Every walk of the page in hand that made the call, not the newest alone.
-        let made_it = |t: &&Trace| t.exchanges.iter().any(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status));
+        // The same call by the one reader for that (`graph::the_same_call_there`): a walk for another word asks it at an
+        // address that names that word (`/tag/airpods/` beside `/tag/mechanical-keyboard/`), and is a sighting all the same.
+        let made_it = |t: &&Trace| {
+            t.exchanges.iter().any(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status))
+                || here.and_then(|i| unbrowse_learn::graph::the_same_call_there(trace, i, t, &[], None)).is_some_and(|j| (200..300).contains(&t.exchanges[j].status))
+        };
         let others: Vec<&Trace> = sighted.iter().copied().filter(made_it).collect();
         let others_stored: Vec<Option<unbrowse_learn::sandbox::Storage>> = THE_OTHERS_STORED.with(|s| others.iter().map(|t| s.borrow().iter().find(|(k, _)| *k == walked_as(t)).map(|(_, v)| v.clone())).collect());
         let learned = THE_RECORDING.with(|rec| body_by_example_stored(trace, root, &others, is_target, rec.borrow().as_ref(), &others_stored));
@@ -3035,6 +3140,7 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
         jar.extend(held);
         store::write_json(&path, &unbrowse_files::JAR, &jar)?;
     }
+    the_walkers_cookies_in_values(&mut route.graph, trace, history);
     withhold_secrets(&mut route, &trace.inputs)?;
     // Read from the whole walk, its scripts included: the lean trace the graph was built from sets them aside.
     route.page_made = page_made(&route.graph, walked, root);
@@ -3456,7 +3562,14 @@ fn same_operation(a: &unbrowse_learn::Exchange, b: &unbrowse_learn::Exchange, as
         let only = |x: &std::collections::BTreeMap<String, String>, y: &std::collections::BTreeMap<String, String>| {
             x.iter().filter(|(k, _)| !y.contains_key(*k)).all(|(_, v)| !name(v))
         };
-        if !(only(&qa, &qb) && only(&qb, &qa)) {
+        // A first page also asks for what it shows once beside the list (`aggregations[...]=category.slug`, words),
+        // which its later pages leave out, sending the cursor they were handed in their place: words only one call
+        // sends, while the other alone sends a cursor, are that first page's, not another operation's.
+        let a_cursor = |x: &std::collections::BTreeMap<String, String>, y: &std::collections::BTreeMap<String, String>| {
+            x.iter().any(|(k, v)| !y.contains_key(k) && !name(v) && v.chars().count() >= 8)
+        };
+        let read_on = |x: &std::collections::BTreeMap<String, String>, y: &std::collections::BTreeMap<String, String>| only(x, y) && a_cursor(x, y);
+        if !(only(&qa, &qb) && only(&qb, &qa)) && !read_on(&qa, &qb) && !read_on(&qb, &qa) {
             return false;
         }
     }
@@ -5581,10 +5694,28 @@ fn needs_the_page(route: &Route) -> bool {
     laid.steps.iter().any(|s| s.page || s.holes.iter().any(|h| h.ways.first().is_none_or(|w| w.rung >= 3)))
 }
 
+/// A wall the walk shows read from a walk that ended on `Loading` (`stood_in_the_way`): a sign-in, a check or a door.
+/// `None` when the walk only loaded a page with no wall — then a warm rewalk is still worth it. This lets a bounced
+/// walk be read from its own trace before a rewalk would mask the bounce with a second `Loading`.
+fn wall_read(trace: &Trace, url: &str) -> Option<Unlearned> {
+    match stood_in_the_way(trace, url, Unlearned::Loading) {
+        Unlearned::Loading => None,
+        read => Some(read),
+    }
+}
+
 fn learn_goal_from(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>, id: &str) -> Result<(Route, &'static str), Unlearned> {
     let id = id.to_string();
     eye(Eye::Started { walk: id.clone(), url: url.to_string(), goal: goal.to_string(), agent: who.to_string() });
     let mut r = pick_and_keep(walks, url, goal, who, &id, eye, node, false);
+    // A walk the site bounced to a sign-in or a wall is already read from this walk (`wall_read`): it won't be helped
+    // by a warm rewalk (the site bounces it again), and it must not be surfaced as "the page needs clicks". Read it
+    // now, before the rewalk below would mask it with a second Loading on a trace that no longer holds the bounce.
+    if matches!(r, Err(Unlearned::Loading)) {
+        if let Some(read) = walks.0.locked().get(&id).and_then(|w| wall_read(&w.trace, url)) {
+            r = Err(read);
+        }
+    }
     // A cold browser can end its walk before the page's script asks for anything. The page is walked once more, warm,
     // before it is handed over: what it asked for may have been a moment away.
     if matches!(r, Err(Unlearned::Loading)) && unbrowse_learn::goal::only_reads(goal) && !asked_values(url, &[]).is_empty() && !own_asks::held_at(own_asks::Ask::Rewalk, "learn::learn_goal_from") {
@@ -5851,15 +5982,8 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             page_detoured(&w.trace, url)
                 .or_else(|| walk_met_a_clearable_check(&w.trace, &site).then(|| "the site's check turned the page's own ask away".to_string()))
         });
-        if let Some(why) = sent {
-            match crate::import::when_signed_out(&host) {
-                Some(Ok(kept)) => {
-                    eprintln!("   [learn] {why}; took in the owner's browser session for {} ({} cookies) and walked the page again", kept.host, kept.cookies);
-                    view = walk_as(walks, url, id, who, eye)?;
-                }
-                Some(Err(none)) => eprintln!("   [learn] {why}; the owner's browser holds no session for it: {none}"),
-                None => {}
-            }
+        if let Some(again) = crate::import::again_signed_in("learn", sent.as_deref(), &host, crate::import::when_signed_out, || walk_as(walks, url, id, who, eye)) {
+            view = again?;
         }
     }
     // What the site's answers on this walk say of how many asks it has left (`budget`).
@@ -7518,6 +7642,11 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 }
 
 mod checked;
+// Tests of the walk and keep path, apart from `tests` so two writers don't share one module (UNB-208).
+#[cfg(test)]
+mod cov_walk;
+#[cfg(test)]
+mod cov_pick;
 pub(crate) mod confirm;
 pub(crate) mod sighted;
 mod experiment;
@@ -9949,6 +10078,30 @@ mod tests {
         assert!(target.url.query_pairs().any(|(k, v)| k == "page" && v == "0"), "the first page is the route: {}", target.url);
     }
 
+    /// The walk that exposed it (WordPress.com's support search, UNB-208 step 8): the first page also asks for what it
+    /// shows once beside the list (`aggregations[...]=category.slug`, words), and each later page leaves that out and
+    /// sends the cursor the answer before it handed over (`page_handle`) instead. Read as two operations, the route
+    /// chained the first call to a later page and answered page five's titles as the search's first five: confidently
+    /// wrong. They are one call read on, and the first page is the route; a filter's word with no cursor beside it is
+    /// still another operation.
+    #[test]
+    fn a_first_page_that_asks_for_its_facets_once_is_the_same_call_as_its_later_pages() {
+        let first = walked(
+            "GET",
+            "https://api.shop.example/search?query=lamp&aggregations%5Bt0%5D%5Bfield%5D=category.slug&size=10",
+            r#"{"results":[{"id":"p1","title":"Lamp one"}],"page_handle":"ZnJvbT0xMCZhbGc9","aggregations":{"t0":[]}}"#,
+            false,
+        );
+        let later = walked("GET", "https://api.shop.example/search?query=lamp&size=10&page_handle=ZnJvbT0xMCZhbGc9", r#"{"results":[{"id":"p11","title":"Lamp eleven"}],"page_handle":"ZnJvbT0yMCZhbGc9","aggregations":{"t0":[]}}"#, false);
+        let fifth = walked("GET", "https://api.shop.example/search?query=lamp&size=10&page_handle=ZnJvbT0yMCZhbGc9", r#"{"results":[{"id":"p21","title":"Lamp twenty-one"}],"page_handle":"ZnJvbT0zMCZhbGc9","aggregations":{"t0":[]}}"#, false);
+        assert!(same_operation(&later, &first, &["lamp"]) && same_operation(&first, &later, &["lamp"]), "a later page is the first page's call");
+        let filter = walked("GET", "https://api.shop.example/search?query=lamp&aggregations%5Bt0%5D%5Bfield%5D=category.slug&size=10&brand=ikea", r#"{"results":[]}"#, false);
+        assert!(!same_operation(&filter, &first, &["lamp"]), "a filter's word, with no cursor beside it, is another operation");
+        let trace = Trace { exchanges: vec![first, later, fifth], inputs: Vec::new() };
+        let (target, _) = first_of_repeats(&trace, &trace.exchanges[2].clone());
+        assert!(target.url.query().unwrap_or_default().contains("aggregations"), "the first page is the route: {}", target.url);
+    }
+
     /// A search box's suggestion call is a hint: `autocomplete`/`suggest`/`typeahead` say so, and a call beside it that
     /// answers with results is the answer (itch.io, roblox).
     #[test]
@@ -10315,6 +10468,83 @@ mod tests {
             ],
             inputs: walk_inputs(&root, &[], &[]),
         }
+    }
+
+    /// A call that sends the word and is answered by the site's wall, saying it failed (a challenge asked at an address
+    /// that names the word), says nothing of what the ask found: two walks that both found records are two sightings,
+    /// whatever their walls said.
+    #[test]
+    fn a_walls_failure_parts_no_walks() {
+        let walk = |word: &str, wall: &str| {
+            let mut t = a_search_walk(word, true);
+            t.exchanges.push(walked("GET", &format!("https://shop.example/search/{word}/_check/verify"), wall, false));
+            t
+        };
+        let (blocked, through) = (walk("lantern", r#"{"ret":["FAIL_SYS_USER_VALIDATE::the request was refused"],"data":{"url":"https://shop.example/_check"}}"#), walk("kettle", &records("kettle")));
+        assert!(unbrowse_learn::answer::not_an_answer(&blocked.exchanges[3], false).is_some(), "the wall's answer says it failed");
+        assert!(!parts_on_records(&blocked, Some(1), &through), "a wall's failure is no answer to part on");
+        assert!(parts_on_records(&blocked, Some(1), &a_search_walk("qzxvorb", false)), "an empty answer still parts");
+    }
+
+    /// A visitor id the site handed the browser in a cookie, written by the page's code into a call's JSON parameter,
+    /// is the caller's own cookie written into the rest: fixed across the owner's walks (both sent the owner's id), or
+    /// differing where every other walk's call sent the same text with its own cookie in the id's place. The address
+    /// holds the value's place, and no walker's id rides in the route. A value no other walk sent with its own cookie
+    /// there, or seen once, stays unconfirmed.
+    #[test]
+    fn a_cookie_the_page_wrote_into_a_value_is_the_callers_own() {
+        store::scratch_home("cookie-in");
+        let call = |id: Option<&str>, n: u32| {
+            let data = match id {
+                Some(id) => format!(r#"{{"anonymous_id":"{id}","pageSize":50}}"#),
+                None => r#"{"pageSize":50}"#.to_string(),
+            };
+            let url = format!("https://api.shop.example/h5/recommend/1.0/?appKey=1234&data={}", url::form_urlencoded::byte_serialize(data.as_bytes()).collect::<String>());
+            let mut e = walked("GET", &url, &records(&format!("lamp{n}")), false);
+            e.request_headers = vec![("cookie".into(), format!("lang=en{}", id.map(|id| format!("; cna={id}")).unwrap_or_default()))];
+            e
+        };
+        let root = "https://www.shop.example/";
+        let walk = |id: Option<&str>, n: u32| Trace { exchanges: vec![walked("GET", root, "<html><body>a shop</body></html>", true), call(id, n)], inputs: walk_inputs(root, &[], &[]) };
+        let learn = |first: Trace, others: Vec<Trace>| {
+            let history: Vec<_> = others.into_iter().map(|t| (t, Vec::new())).collect();
+            route_of_by(&first, 1, "list the shop's picks", root, true, &[], &history, None, true).unwrap()
+        };
+        let data = |r: &store::Route| r.graph.steps.last().unwrap().fields.iter().find(|f| f.loc == unbrowse_learn::Loc::Query("data".into())).map(|f| f.class.clone());
+        let template = format!(r#"{{"anonymous_id":"{}","pageSize":50}}"#, unbrowse_learn::graph::COOKIE_IN);
+        let theirs = Some(unbrowse_learn::Class::CookieIn { template: template.clone(), name: "cna".into() });
+        let (owner, other) = ("qC6EI4RJtwUCAbT/dirWksqV", "IDCFI/94iW8CAYrHPAzqsjUR");
+        // The owner's two walks, the owner's id in both.
+        let r = learn(walk(Some(owner), 1), vec![walk(Some(owner), 2)]);
+        assert_eq!(data(&r), theirs, "fixed across the owner's walks");
+        let target = &r.graph.steps.last().unwrap().url;
+        assert!(target.contains("data={data}") && !target.contains("qC6EI4RJ"), "the address holds its place: {target}");
+        assert!(!serde_json::to_string(&r.graph).unwrap().contains(owner), "no walker's id in the route");
+        // Two walks, each its own id.
+        assert_eq!(data(&learn(walk(Some(owner), 1), vec![walk(Some(other), 2)])), theirs, "each walk's own cookie in the same place");
+        // Another walk's call sent no id at all: no sighting of the same text.
+        assert!(matches!(data(&learn(walk(Some(owner), 1), vec![walk(None, 2)])), Some(unbrowse_learn::Class::Unconfirmed { .. })));
+        // Seen once.
+        assert!(matches!(data(&learn(walk(Some(owner), 1), vec![])), Some(unbrowse_learn::Class::Unconfirmed { .. })));
+    }
+
+    /// The learner by example takes a walk of the page for another word as a sighting of the same call even where the
+    /// word sits in the call's path (`/tag/red-lamp/` beside `/tag/blue-sofa/`): what both walks sent alike is the
+    /// call's own, settled, not left unconfirmed.
+    #[test]
+    fn a_word_in_the_path_still_makes_two_sightings() {
+        store::scratch_home("word-in-path");
+        let walk = |word: &str| {
+            let root = format!("https://shop.example/catalog/?q={}", word.replace(' ', "+"));
+            let call = format!("https://shop.example/tag/{}/?ajax=true&page=1&q={}", word.replace(' ', "-"), word.replace(' ', "%20"));
+            Trace { exchanges: vec![walked("GET", &root, "<html><body>a shop</body></html>", true), walked("GET", &call, &records(word), false)], inputs: walk_inputs(&root, &[], &[]) }
+        };
+        let (first, history) = (walk("red lamp"), vec![(walk("blue sofa"), Vec::new())]);
+        let route = route_of_by(&first, 1, "search the shop", "https://shop.example/catalog/?q=red+lamp", true, &[], &history, None, true).unwrap();
+        let class = |key: &str| route.graph.steps.last().unwrap().fields.iter().find(|f| f.loc == unbrowse_learn::Loc::Query(key.into())).map(|f| f.class.clone());
+        assert!(matches!(class("ajax"), Some(unbrowse_learn::Class::Constant { .. })), "{:?}", class("ajax"));
+        assert!(matches!(class("page"), Some(unbrowse_learn::Class::Constant { .. })), "{:?}", class("page"));
+        assert!(!route.graph.provisional, "nothing left unconfirmed");
     }
 
     /// The page walked for a word nobody searches for found nothing: its results call answered an empty list where
@@ -10896,6 +11126,11 @@ mod tests {
         let door = stood_in_the_way(&walk(vec![refused.clone()]), url, Unlearned::Loading);
         assert_eq!(kind(&door).0, Outcome::Refused);
         assert_eq!(door.to_string(), NEEDS_HANDS);
+        // `wall_read`: a Loading walk that shows a wall is read as that wall (so a warm rewalk can't mask a bounce);
+        // a plain page that merely loaded is None, and a rewalk is still worth it.
+        assert_eq!(wall_read(&walk(vec![check.clone()]), url).map(|u| u.outcome().0), Some(Outcome::Challenge));
+        assert_eq!(wall_read(&walk(vec![sign_in.clone()]), url).map(|u| u.outcome().0), Some(Outcome::NeedsPerson));
+        assert!(wall_read(&walk(vec![page.clone()]), url).is_none());
         assert!(matches!(stood_in_the_way(&walk(vec![page.clone()]), url, Unlearned::Loading), Unlearned::Loading), "nothing read, nothing changed");
         // The page's own ask refused is a door, unless the walk was sent on to a check.
         let asked = Unlearned::Door("the site refused the page's own call for \"lamp\": it was asked too often (429)".into(), "learn.the_pages_ask_was_refused");
@@ -12681,6 +12916,112 @@ $(document).ready(function() {
         let text = serde_json::to_string(&seen).unwrap();
         assert!(!text.contains("hunter2") && !text.contains("secret") && !text.contains("hits"));
         assert!(text.contains(r#""method":"POST""#) && text.contains(r#""sort":"data""#) && text.contains(r#""sort":"noise""#));
+    }
+
+    /// A walk past a bot wall, as the owner's window watches it (L12): the refused page and what the wall fetched while
+    /// it decided are the door's, and from the page the site let the walk through to on, the site's calls are its data,
+    /// not more of the door. A page refused later in the walk is the door again.
+    #[test]
+    fn the_window_reads_what_follows_a_door_as_the_sites_data() {
+        let dir = std::env::temp_dir().join(format!("eye-door-{}-{}", std::process::id(), store::now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("w.jsonl");
+        let req = |id: &str, url: &str, kind: &str| {
+            let frame = if kind == "Document" { "F1" } else { "" };
+            format!("{}\n", serde_json::json!({ "type": "request", "requestId": id, "method": "GET", "url": url, "resourceType": kind, "frameId": frame, "headers": {} }))
+        };
+        let res = |id: &str, url: &str, mime: &str, status: u16| format!("{}\n", serde_json::json!({ "type": "response", "requestId": id, "url": url, "status": status, "mimeType": mime, "headers": {}, "body": "{}" }));
+        let lines = [
+            req("1", "https://shop.example/search?q=lamp", "Document"),
+            res("1", "https://shop.example/search?q=lamp", "text/html", 403),
+            req("2", "https://shop.example/door/probe", "XHR"),
+            res("2", "https://shop.example/door/probe", "application/json", 200),
+            req("3", "https://shop.example/search?q=lamp", "Document"),
+            res("3", "https://shop.example/search?q=lamp", "text/html", 200),
+            req("4", "https://shop.example/api/search?q=lamp", "XHR"),
+            res("4", "https://shop.example/api/search?q=lamp", "application/json", 200),
+            req("5", "https://shop.example/next", "Document"),
+            res("5", "https://shop.example/next", "text/html", 429),
+            req("6", "https://shop.example/door/again", "XHR"),
+            res("6", "https://shop.example/door/again", "application/json", 200),
+        ];
+        std::fs::write(&log, lines.concat()).unwrap();
+        let seen = Mutex::new(Vec::new());
+        let eye = |e: Eye| {
+            if let Eye::Seen { path, sort, .. } = e {
+                seen.locked().push((path, sort));
+            }
+        };
+        follow(&log, "w", "shop.example", None, &AtomicBool::new(true), &eye);
+        let _ = std::fs::remove_dir_all(&dir);
+        let seen = seen.into_inner().unwrap();
+        let sorts: Vec<(&str, &str)> = seen.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+        assert_eq!(
+            sorts,
+            [("/search", "gate"), ("/door/probe", "gate"), ("/search", "page"), ("/api/search", "data"), ("/next", "gate"), ("/door/again", "gate")],
+            "the door is what the wall fetched; what follows it is the site's"
+        );
+    }
+
+    /// What a walk's door fetched while it decided is no candidate for the answer, however much it reads like data; the
+    /// site's call after the door let the walk through is (L12).
+    #[test]
+    fn a_call_after_the_door_is_a_candidate_and_the_doors_own_is_not() {
+        let url = "https://shop.example/search?q=lamp";
+        let mut refused = walked("GET", url, "<html><body><h1>One moment</h1><p>Checking your browser before you reach shop.example</p></body></html>", true);
+        refused.status = 403;
+        // Fetched while the door decided, and as readable as the site's own answer: only where it sat says it is the door's.
+        let probe = walked("GET", "https://shop.example/api/prefetch?q=lamp", r#"{"results":[{"id":"c-1001","name":"lamp one"},{"id":"c-1002","name":"lamp two"}],"total":2}"#, false);
+        let page = walked("GET", url, "<html><body><h1>Lamps</h1><ul><li>Desk lamp</li></ul></body></html>", true);
+        let api = walked("GET", "https://shop.example/api/search?q=lamp", r#"{"results":[{"id":"p-1","name":"Desk lamp"},{"id":"p-2","name":"Floor lamp"}]}"#, false);
+        let trace = Trace { exchanges: vec![refused, probe, page, api], inputs: walk_inputs(url, &[], &[]) };
+        let view = view_of("t", url, &site_of("shop.example"), &trace, 0);
+        let offered: Vec<usize> = view.candidates.iter().map(|c| c.index).collect();
+        assert!(offered.contains(&3), "the site's call after the door: {offered:?}");
+        assert!(!offered.contains(&1) && !offered.contains(&0), "nothing the door fetched: {offered:?}");
+        assert_eq!(view.gates, ["shop.example"]);
+    }
+
+    /// A walk the site sent to its sign-in, naming the page to come back to, takes in the owner's browser session and
+    /// walks the page again (L21). A walk that reached its page opens no browser of the owner's.
+    #[test]
+    fn a_walk_sent_to_a_sign_in_is_walked_again_with_the_owners_session() {
+        let url = "https://app.example/orders";
+        let login = walked("GET", "https://app.example/login?next=%2Forders", r#"<html><body><form><input name="email"><input type="password" name="pw"></form></body></html>"#, true);
+        let sent = page_detoured(&Trace { exchanges: vec![login], inputs: Vec::new() }, url);
+        assert!(sent.is_some(), "the walk was sent to the sign-in");
+        let mut walked_again = 0;
+        let again = crate::import::again_signed_in("learn", sent.as_deref(), "app.example", |_| Some(Ok(crate::import::Kept { host: "app.example".into(), cookies: 2, profiles: 1, profile_error: None })), || {
+            walked_again += 1;
+            "the orders page"
+        });
+        assert_eq!((again, walked_again), (Some("the orders page"), 1));
+        let orders = walked("GET", url, "<html><body><h1>Your orders</h1></body></html>", true);
+        let reached = page_detoured(&Trace { exchanges: vec![orders], inputs: Vec::new() }, url);
+        let not_again = crate::import::again_signed_in("learn", reached.as_deref(), "app.example", |_| -> Option<Result<crate::import::Kept, String>> { unreachable!("the page was reached") }, || "x");
+        assert_eq!(not_again, None);
+    }
+
+    /// An account holder's walk, signed in (L24): the page and its call carry the owner's session cookie and token, and
+    /// the call names their account. The route is mapped and kept here; what leaves the machine, the recipe, carries
+    /// none of the session and names the account only as the caller's input, so another holder runs it under theirs.
+    #[test]
+    fn a_signed_in_route_is_mapped_and_only_its_scrubbed_recipe_leaves() {
+        let (sid, token, account) = ("s3ss10n9f8e7d6c5b4a3", "tok_live_7Hq2Lr9Xw4Kp8Zm3", "48213977");
+        let root = "https://app.shop.example/account/orders";
+        let mut page = walked("GET", root, "<html><body><h1>Your orders</h1></body></html>", true);
+        page.request_headers.push(("cookie".into(), format!("sid={sid}")));
+        let mut api = walked("GET", &format!("https://app.shop.example/api/accounts/{account}/orders"), r#"{"orders":[{"id":"o-1001","item":"Desk lamp","total":"39.00"},{"id":"o-1002","item":"Shade","total":"12.00"}]}"#, false);
+        api.request_headers.push(("cookie".into(), format!("sid={sid}")));
+        api.request_headers.push(("authorization".into(), format!("Bearer {token}")));
+        let trace = Trace { exchanges: vec![page, api], inputs: walk_inputs(root, &[], &[]) };
+        let route = route_of(&trace, 1, "list my orders", root, true, &[], &[], Some(&[root.to_string()])).expect("the signed-in call is mapped");
+        let recipe = crate::recipe::of_route(&route).expect("and shared");
+        let out = String::from_utf8(crate::recipe::canonical(&recipe)).unwrap();
+        for (what, value) in [("session cookie", sid), ("token", token), ("account", account)] {
+            assert!(!out.contains(value), "the owner's {what} left the machine: {out}");
+        }
+        assert_ne!(recipe.session, crate::recipe::SessionType::None, "the call runs under the caller's own session: {out}");
     }
 
     /// A page the walk saw refused, an answer that says it failed, a HEAD with no body, and a sign-in page the site

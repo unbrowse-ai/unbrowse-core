@@ -36,6 +36,7 @@ mod listing;
 mod link;
 mod money;
 mod network;
+mod owner_authn;
 mod owner_dialog;
 mod tty;
 mod owner_nodes;
@@ -61,6 +62,7 @@ mod share;
 mod session_held;
 mod socket;
 mod challenge;
+mod clearance;
 mod outcome;
 mod store;
 mod telemetry;
@@ -2744,6 +2746,7 @@ fn network_cli(args: &[String]) -> i32 {
                 println!("{a}");
             }
             println!("From another machine: unb mcp --peer {peer}{}", addrs.iter().map(|a| format!(" --addr {a}")).collect::<String>());
+            println!("with a key made for the peer network (`unbrowse-node remote peer key`): until there is one, the node takes no MCP over it");
             return 0;
         }
         Some("full") => {
@@ -4358,6 +4361,8 @@ fn main() {
         // and no peer network: it starts with the node, not after the chain.
         let remote = node.clone();
         tokio::spawn(sync::keep_running("remote", move || remote::keep_attached(remote.clone())));
+        // A sign-in with a kept passkey that waits on the owner's yes asks them as any ask does (`passkey`).
+        passkey::set_node(node.clone());
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
         // batched, always inside the payer's window). Each step that can fail at boot is tried again until it
         // works, so a node that booted while its chain didn't answer comes all the way up once it does.

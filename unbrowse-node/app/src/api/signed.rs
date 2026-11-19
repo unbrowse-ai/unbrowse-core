@@ -241,10 +241,12 @@ fn token_for(node: &Node, owner: &str, key: &str) -> Result<Option<String>, (Sta
     let Ok(root) = unbrowse_core::RootKey::load(node.keys.as_ref()) else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, crate::WAITING_FOR_KEY.into()));
     };
-    // A remote key opens the node only through its gateway (`gateway.remote-key`), never at this door.
+    // A remote key opens the node only through its gateway (`gateway.remote-key`), never at this door; over the peer
+    // network (`api::Direct`) only a key made for it does, never an agent's key for this machine.
+    let via = crate::remote::arrived_via();
     Ok(agents::list()
         .into_iter()
-        .filter(|a| !a.revoked && a.expires > store::now() && a.gateway.is_none())
+        .filter(|a| !a.revoked && a.expires > store::now() && a.gateway == via)
         .map(|a| agents::token_of(&root, &a))
         .find(|t| agents::constant_time_eq(&hex::encode(unbrowse_core::token_key(t)), &key)))
 }
@@ -738,5 +740,20 @@ mod tests {
             taken.held = (0..NONCES_HELD).map(|i| (format!("k/{i}"), now + 100)).collect();
         }
         assert_eq!(take_nonce("k", "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", now, now, false), Err(NotTaken::CantRecord));
+    }
+
+    /// A nonce is taken only once it is on disk: where the journal can't be written the request is refused (a restart
+    /// would forget the nonce), and the nonce isn't held as taken, so the same request is still new when the journal can
+    /// be written again.
+    #[test]
+    fn a_nonce_that_cannot_be_written_down_is_refused_and_not_held() {
+        let _home = store::scratch_home("nonce-unwritable");
+        let now = 7_000;
+        std::fs::create_dir_all(journal()).unwrap();
+        assert_eq!(take_nonce("k", "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", now, now, false), Err(NotTaken::CantRecord));
+        assert!(nonces().lock().unwrap()[&store::home()].held.is_empty(), "nothing is held that isn't on disk");
+        std::fs::remove_dir(journal()).unwrap();
+        assert_eq!(take_nonce("k", "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", now, now, false), Ok(()));
+        assert_eq!(take_nonce("k", "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", now, now, false), Err(NotTaken::Again));
     }
 }
