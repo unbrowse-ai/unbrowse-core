@@ -109,9 +109,19 @@ impl Held {
 
     /// `text` with every session value said as [`SAID`].
     pub(crate) fn text(&self, text: &str) -> String {
+        // Said as SAID where a value stands, with nothing built for a text that holds none: an answer of a page's state is
+        // tens of thousands of texts, and a list of the replacement as long as the finder's forms (thousands) was
+        // made for each of them.
         let mut out = match &self.anywhere {
-            Some(ac) => ac.replace_all(text, &vec![SAID; ac.patterns_len()]),
-            None => text.to_string(),
+            Some(ac) if ac.is_match(text) => {
+                let mut out = String::with_capacity(text.len());
+                ac.replace_all_with(text, &mut out, |_, _, dst| {
+                    dst.push_str(SAID);
+                    true
+                });
+                out
+            }
+            _ => text.to_string(),
         };
         if let Some(ac) = &self.whole {
             let t = out.clone();
