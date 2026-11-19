@@ -241,7 +241,7 @@ class TheCiSteps(Fixture):
 class TheBank(unittest.TestCase):
     def test_every_task_has_a_check_the_judge_is_told_in_words(self):
         tasks = json.loads((HERE / "bank.json").read_text())["tasks"]
-        self.assertEqual(len(tasks), 88)
+        self.assertEqual(len(tasks), 91)
         for t in tasks:
             words = run_gate.describe_check(t["check"])
             self.assertFalse(words.startswith(t["check"].split(":")[0] + ":"), (t["id"], words))
@@ -251,6 +251,18 @@ class TheBank(unittest.TestCase):
         sl = json.loads((HERE / "slice.json").read_text())
         self.assertTrue(set(sl["ids"]) <= ids)
         self.assertEqual(set(sl["reference"]["verdicts"]), set(sl["ids"]))
+
+    def test_the_slice_runs_the_criteria_sites(self):
+        # Lewis, 18 Nov 2026: staging is fast, browserless and complete "on sites like lazada carousell and
+        # ticketmaster". A pull request is checked on those three, by the judge reading the answer.
+        sl = json.loads((HERE / "slice.json").read_text())
+        tasks = {t["id"]: t for t in json.loads((HERE / "bank.json").read_text())["tasks"]}
+        for site in ("lazada.sg", "carousell.sg", "ticketmaster.com"):
+            tid = "criteria:" + site
+            self.assertIn(tid, sl["ids"], site)
+            self.assertIn(site, tasks[tid]["url"])
+            self.assertTrue(tasks[tid]["check"].startswith("count>=5:"), tasks[tid]["check"])
+            self.assertIn("link", tasks[tid]["check"])
 
     def test_each_check_agrees_with_what_a_person_found_on_the_site(self):
         # The checks are read literally here (the judge reads the same words): an answer a person found right on
