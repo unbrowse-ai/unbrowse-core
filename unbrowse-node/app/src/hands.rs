@@ -527,11 +527,13 @@ const FOCUS_JS: &str = r#"(() => {
   const attr = (n) => String((e.getAttribute && e.getAttribute(n)) || "");
   let labels = "";
   try { labels = Array.from(e.labels || []).map((l) => l.textContent || "").join(" "); } catch (_) {}
+  let named = "";
+  try { named = attr("aria-labelledby").split(/\s+/).map((id) => { const l = id && document.getElementById(id); return (l && l.textContent) || ""; }).join(" "); } catch (_) {}
   return {
     kind: "field",
     type: String(e.type || ""),
     autocomplete: attr("autocomplete"),
-    words: [attr("name"), String(e.id || ""), attr("aria-label"), attr("placeholder"), attr("data-elements-stable-field-name"), labels].join(" "),
+    words: [attr("name"), String(e.id || ""), attr("aria-label"), attr("placeholder"), attr("title"), attr("data-elements-stable-field-name"), labels, named].join(" "),
     value: String(e.value),
   };
 })()"#;
@@ -540,14 +542,20 @@ const FOCUS_JS: &str = r#"(() => {
 /// expiry (whole or in parts) and security code. A card's holder name and type are not secret.
 const SECRET_AUTOCOMPLETE: &[&str] = &["current-password", "new-password", "one-time-code", "cc-number", "cc-exp", "cc-exp-month", "cc-exp-year", "cc-csc"];
 
-/// What a card's number, expiry or security code field calls itself in its name, id, label or placeholder, letters
-/// and digits only, run together: what a checkout that sets no autocomplete still says of the field.
+/// What a card's number, expiry or security code field, or a password or PIN shown as text, calls itself in its name,
+/// id, label, title or placeholder, letters and digits only, run together: what a checkout that sets no autocomplete,
+/// or a sign-in whose "show password" made the field text, still says of the field.
 const CARD_WORDS: &[&str] = &[
     "cardnumber", "cardnum", "cardno", "ccnumber", "ccnum", "numberoncard", "pan",
     "cvc", "cvv", "cvn", "csc", "securitycode", "cardcode", "cardverification", "verificationcode",
     "expiry", "expiration", "expdate", "expmonth", "expyear", "ccexp", "cardexp", "mmyy", "mmyyyy", "validthru", "validuntil",
-    "cvv2", "cvc2", "ccv", "cardcvv", "cardcvc",
+    "cvv2", "cvc2", "ccv", "cardcvv", "cardcvc", "securitynumber", "cardidentification", "cid",
+    "password", "passwd", "pwd", "passcode", "pin",
 ];
+
+/// Word starts that say a card's expiry or code however the rest of the word runs (`Expires`, `cvvCode`, `cvcNumber`):
+/// a field's name or label word that begins with one ([`is_secret_field`]).
+const CARD_STEMS: &[&str] = &["expir", "cvv", "cvc", "csc", "ccv"];
 
 /// Whether a field is secret from what it says of itself: a password field, a field whose autocomplete names a
 /// secret ([`SECRET_AUTOCOMPLETE`]), or one whose name, id, label or placeholder says a card's number, expiry or code
@@ -566,7 +574,9 @@ pub fn is_secret_field(kind: &str, autocomplete: &str, words: &str) -> bool {
     let tokens: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
     let joined: String = tokens.concat();
     // A short word ("pan", "cvc", "csc") only as a word of its own; a longer one anywhere, run together or not.
-    CARD_WORDS.iter().any(|w| tokens.contains(w) || (w.len() > 3 && joined.contains(w))) || tokens.contains(&"exp")
+    CARD_WORDS.iter().any(|w| tokens.contains(w) || (w.len() > 3 && joined.contains(w)))
+        || tokens.contains(&"exp")
+        || tokens.iter().any(|t| CARD_STEMS.iter().any(|s| t.starts_with(s)))
 }
 
 fn field_of(v: &Value) -> Field {
@@ -1982,5 +1992,17 @@ mod tests {
         });
         drop(rt);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // ---- audit 1118 review (R7): words the first list missed ----
+    /// Audit 1118 H6 (adversarial). Words a card's expiry, code or a visible password field go by that the first list missed.
+    #[test]
+    fn more_names_a_card_expiry_code_or_password_goes_by() {
+        for words in ["Expires", "Expire date", "cvvCode", "cvcCode", "cvvNumber", "securityNumber", "CID", "Card Identification Number", "password", "pwd", "PIN"] {
+            assert!(is_secret_field("text", "", words), "{words}");
+        }
+        for words in ["Email", "Search", "Company", "experience", "Phone"] {
+            assert!(!is_secret_field("text", "", words), "{words}");
+        }
     }
 }
