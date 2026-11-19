@@ -595,3 +595,68 @@ fn what_shrinking_would_try_of_each_learned_body() {
     let tried: usize = by_kind.values().sum();
     println!("\n{learned} bodies learned; {tried} parts shrinking would try, by kind: {by_kind:?}; of their {headers} headers and {cookies} cookies, the browser's own, the body's framing and every cookie are never tried");
 }
+
+/// Of the places `lab::synth` leaves open in the call at `at` of the first walk, those provenance's string traversal
+/// (`provenance::find_origin_on`) finds a source for on every walk, each walk read on its own. `Lab::read` asks it of
+/// the first walk alone and holds the second to the same place; this asks what a fallback reading each walk for itself
+/// could close. How many places are open, and the ones it sources.
+fn open_places_each_walk_sources(walks: &[Walk], at: usize) -> (usize, Vec<String>) {
+    let lab = Lab::new(walks);
+    let seen = lab.sightings(at);
+    let open: Vec<_> = lab.holes(at).into_iter().filter(|h| h.kind == Kind::Open).collect();
+    let sourced = open
+        .iter()
+        .filter(|h| {
+            h.sent.len() == walks.len()
+                && h.sent.iter().enumerate().all(|(w, v)| match (v, seen.get(w).copied().flatten()) {
+                    (Some(v), Some(i)) => {
+                        let t = walks[w].trace;
+                        crate::provenance::find_origin_on(t, i, v, t.exchanges[i].url.host_str()).is_some()
+                    }
+                    _ => false,
+                })
+        })
+        .map(|h| h.at.to_string())
+        .collect();
+    (open.len(), sourced)
+}
+
+/// The G5 premise, on a page made to have it: a token each walk reads from another place of an earlier reply (the
+/// session answer moved it between the walks). The lab leaves it open; read walk by walk, provenance sources it on both.
+#[test]
+fn a_value_each_walk_reads_from_another_place_is_open_and_provenance_sources_it_walk_by_walk() {
+    use crate::lab::sighting::tests::{call, trace, walk};
+    let walked = |word: &str, session: String, token: &str| {
+        trace(vec![
+            call("GET", "https://shop.example/api/session", &[], None, &session),
+            call("GET", &format!("https://shop.example/api/search?q={word}"), &[("x-token", token)], None, "{}"),
+        ])
+    };
+    let first = walked("lamp", r#"{"token":"tok_9f8e7d6c5b"}"#.into(), "tok_9f8e7d6c5b");
+    let second = walked("desk", r#"{"auth":{"key":"tok_1a2b3c4d5e"}}"#.into(), "tok_1a2b3c4d5e");
+    let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+    let (open, sourced) = open_places_each_walk_sources(&walks, 1);
+    assert_eq!((open, sourced), (1, vec!["header x-token".to_string()]));
+}
+
+/// The G5 count over a corpus: open places, and those provenance sources walk by walk. Prints; judges nothing.
+/// `UNBROWSE_CORPUS=<folder> cargo test -p unbrowse-learn open_places_provenance -- --nocapture`.
+#[test]
+fn open_places_provenance_sources_walk_by_walk_over_the_corpus() {
+    let _offline = crate::http::offline();
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
+    let (mut open, mut sourced, mut sites) = (0usize, 0usize, 0usize);
+    for (site, cases) in &by_site(&corpus) {
+        let [first, second, ..] = cases.as_slice() else { continue };
+        let Some(at) = kept_call(first) else { continue };
+        let walks = [Walk { trace: &first.trace, asked: asked(first), session: 1 }, Walk { trace: &second.trace, asked: asked(second), session: 1 }];
+        let (o, s) = open_places_each_walk_sources(&walks, at);
+        sites += 1;
+        open += o;
+        sourced += s.len();
+        if o > 0 {
+            println!("{site}: {o} open, provenance sources {s:?}");
+        }
+    }
+    println!("\n{sites} sites read: {open} places open, {sourced} of them sourced by provenance on every walk");
+}
