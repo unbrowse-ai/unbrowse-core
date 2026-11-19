@@ -10727,6 +10727,8 @@ mod tests {
         assert_eq!(route.inputs.iter().map(|i| (i.name.as_str(), i.default.as_deref(), i.optional)).collect::<Vec<_>>(), [("q", Some("red lamp"), true)]);
         let mut graphs = route.clone().shown();
         graphs.inputs = off.inputs.clone();
+        // Learned a moment apart, the two may fall either side of a second: when is no part of what they say.
+        graphs.learned_at = off.learned_at;
         // The page a signing bridge boots is written with the caller's value where the route takes one: now it does.
         assert_eq!(route.graph.page.as_deref(), Some(format!("{base}/search?q={{q}}").as_str()));
         graphs.graph.page = off.graph.page.clone();
