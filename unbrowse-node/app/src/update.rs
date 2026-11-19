@@ -939,6 +939,25 @@ fn give_up(dir: &Path, v: &str) {
     }
 }
 
+/// Forgets the release this node gave up on once it holds nothing back: the node runs that release or a newer one (a
+/// newer install landed, or the owner put it in by hand). Core #630: it used to be kept for good.
+fn forget_gave_up_behind(dir: &Path, running: &str) {
+    if word_in(dir, GAVE_UP).is_some_and(|v| !newer(&v, running)) {
+        let _ = std::fs::remove_file(dir.join(GAVE_UP));
+    }
+}
+
+/// The owner asking for an update (`unbrowse update`) tries a release given up on once more, on a count of starts of
+/// its own: they may have fixed what stopped it (core #630).
+fn try_gave_up_again(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(GAVE_UP));
+}
+
+/// What the owner is told of release `w`, given up on here, while the node stays on `running`.
+fn stays_on(w: &str, running: &str) -> String {
+    format!("{w} didn't start here, so this node stays on {running} until a newer release; `unbrowse update` tries {w} again")
+}
+
 /// The node has stayed up as `running`: a release on trial has proved itself.
 fn prove(dir: &Path, running: &str) {
     let trial: Option<Trial> = word_in(dir, TRIAL).and_then(|t| serde_json::from_str(&t).ok());
@@ -1441,7 +1460,8 @@ pub fn check(
     let (channel, want) = choose(&targets, place);
     forget_unwanted(versions, &targets, place, running);
     // Never an older release than this one: a channel moved back is a rollback, and isn't followed. Nor one that didn't
-    // stay up here: it is fetched again only when a newer one comes.
+    // stay up here: it is fetched again only when a newer one comes, or the owner asks for it (`try_gave_up_again`).
+    forget_gave_up_behind(versions, running);
     let gave_up = word_in(versions, GAVE_UP);
     let Some(next) = want
         .clone()
@@ -1703,7 +1723,7 @@ pub fn check_now(node: Option<&crate::Node>) -> Result<Option<(String, PathBuf)>
     let gave_up = word_in(&versions(), GAVE_UP);
     set(|s| match &r {
         Ok(c) => {
-            s.error = c.want.as_ref().filter(|w| gave_up.as_ref() == Some(*w) && newer(w, RUNNING)).map(|w| format!("{w} didn't start here, so this node stays on {RUNNING} until a newer release"));
+            s.error = c.want.as_ref().filter(|w| gave_up.as_ref() == Some(*w) && newer(w, RUNNING)).map(|w| stays_on(w, RUNNING));
             s.ready = c
                 .unpacked
                 .as_ref()
@@ -1725,6 +1745,7 @@ pub fn update_now(node: &Arc<crate::Node>) -> Result<Status, String> {
     if !released() {
         return Err("this node was built from source, so it doesn't update itself".into());
     }
+    try_gave_up_again(&versions());
     let found = check_now(Some(node));
     node.events.emit("update", ());
     if let Some((v, dir)) = found? {
@@ -1801,6 +1822,26 @@ mod tests {
             about_to_start(&dir, "2.0.1"),
             "a newer release starts on a count of its own"
         );
+    }
+
+    /// Core #630: a release given up on is forgotten once the node runs it or a newer one, kept while it is still ahead,
+    /// and the owner is told how to try it again, which `unbrowse update` does.
+    #[test]
+    fn a_release_given_up_on_is_forgotten_once_passed_and_the_owner_can_try_it_again() {
+        let dir = tried("gave-up-again", "2.0.0");
+        give_up(&dir, "2.0.0");
+        forget_gave_up_behind(&dir, "1.9.0");
+        assert_eq!(word_in(&dir, GAVE_UP).as_deref(), Some("2.0.0"), "still ahead of the node: kept");
+        forget_gave_up_behind(&dir, "2.0.1");
+        assert_eq!(word_in(&dir, GAVE_UP), None, "a newer install landed: nothing to hold back");
+        give_up(&dir, "2.0.0");
+        forget_gave_up_behind(&dir, "2.0.0");
+        assert_eq!(word_in(&dir, GAVE_UP), None, "the owner put it in by hand");
+        give_up(&dir, "2.0.0");
+        assert!(stays_on("2.0.0", "1.9.0").contains("`unbrowse update` tries 2.0.0 again"));
+        try_gave_up_again(&dir);
+        assert_eq!(word_in(&dir, GAVE_UP), None);
+        assert!(about_to_start(&dir, "2.0.0"), "and it starts on a count of its own");
     }
 
     /// A release that stops before it proves itself can't say why, so each start notes how far it got, and the start that
