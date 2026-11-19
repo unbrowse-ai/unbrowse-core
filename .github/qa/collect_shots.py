@@ -21,7 +21,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-from mcp_check import chrome_shot, draw_card, is_png
+# The report job runs this with `python3 -I`, which leaves the script's own folder off the import path: put it back
+# (only this trusted checkout's .github/qa), or the import below fails and no check gets a picture (UNB-235).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mcp_check import chrome_shot, draw_card, is_png  # noqa: E402
 
 
 def allowed(path, roots):
