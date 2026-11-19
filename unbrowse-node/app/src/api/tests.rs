@@ -3161,26 +3161,189 @@ fn an_answer_without_a_price_for_another_value_is_a_search_that_found_nothing() 
     let given = said("zqxv");
     let ask = super::goal::Asked { url: "https://www.shop.example/s?k=zqxv", goal, subject: &[], reworded: false, sibling: false, given: &given };
     assert_eq!(super::goal::unanswered(&serde_json::json!({"ok": true, "data": empty}), &route, &ask), Some(serde_json::json!(super::goal::LACKS_THE_GOAL)));
-    // Asked again for its own value the site still shows prices: nothing was found for this one.
+    // Asked again for its own value the site still shows prices, and the page asked for shows nothing either: nothing
+    // was found for this one. The page is asked for the caller's value, not the route's.
     let mut lists = |_: &unbrowse_learn::Graph, v: &HashMap<String, String>| (v["k"] == "lamps").then(|| results.clone());
-    assert!(super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut lists));
+    let mut page_empty = |asked: &[String]| {
+        assert_eq!(asked, ["zqxv".to_string()], "the page is read for what the caller asked");
+        false
+    };
+    assert!(super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut lists, &mut page_empty));
     // The route's own answer has lost its prices too: the route is at fault, and the page is learned again.
+    let mut unread = |_: &[String]| -> bool { panic!("the page is read only when the route still answers its own value") };
     let mut bare = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| Some(empty.clone());
-    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut bare));
+    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut bare, &mut unread));
     // The site does not answer the route's own value either.
     let mut silent = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| None;
-    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut silent));
+    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut silent, &mut unread));
     // The route's own value, a route the site never showed hears, a deaf one and a write: the site is not asked.
     let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked again") };
-    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("lamps"), goal, &mut never));
+    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("lamps"), goal, &mut never, &mut unread));
     let mut unheard = route.clone();
     unheard.heard = Default::default();
-    assert!(!super::goal::found_nothing_of_the_goal(&unheard, &said("zqxv"), goal, &mut never));
+    assert!(!super::goal::found_nothing_of_the_goal(&unheard, &said("zqxv"), goal, &mut never, &mut unread));
     let mut deaf = route.clone();
     deaf.heard = crate::store::Heard { probed: true, deaf: vec!["k".into()], ..Default::default() };
-    assert!(!super::goal::found_nothing_of_the_goal(&deaf, &said("zqxv"), goal, &mut never));
+    assert!(!super::goal::found_nothing_of_the_goal(&deaf, &said("zqxv"), goal, &mut never, &mut unread));
     route.write = true;
-    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut never));
+    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut never, &mut unread));
+}
+
+/// UNB-165. Carousell's search page lists dozens of MacBook Airs, and beside them calls its strip of certified
+/// products, which a walk for `iphone 15` kept as the route. For `macbook air` the strip is empty: no price, so the
+/// goal is lacked, and the strip still answers `iphone 15`. Before this the node took that as a search that found
+/// nothing and answered `ok` with nothing for every such search; the page the caller named lists the value, so the
+/// strip's empty answer is the strip's, and the page is learned again.
+#[test]
+fn an_empty_answer_from_a_call_beside_a_page_that_lists_the_value_is_not_a_search_that_found_nothing() {
+    use std::collections::HashMap;
+    let goal = "search listings with titles and prices";
+    let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+        "exchange": 0, "method": "POST", "status": 200, "needs_browser": false,
+        "url": "https://www.market.example/aps/cf/1.0/certified-search/?l=en",
+        "body": {"kind": "json", "template": {"query": {"queryString": null}}, "types": {"/query/queryString": "string"}},
+        "fields": [{"loc": {"in": "json", "key": "/query/queryString"}, "class": "input", "name": "search", "default": "iphone 15", "secret": false}]
+    }], "provisional": false}))
+    .unwrap();
+    let mut route = crate::store::Route::from_graph("strip".into(), goal.into(), "https://www.market.example/search/iphone%2015/".into(), graph).unwrap();
+    route.write = false;
+    route.heard = crate::store::Heard { probed: true, ..Default::default() };
+    let said = |v: &str| HashMap::from([("search".to_string(), v.to_string())]);
+    // The strip's answers, as the site sent them: priced cards for its own value, none for this one.
+    let strip = serde_json::json!({"results": [
+        {"productCard": {"title": "iPhone 15 128GB Certified", "price": "S$799"}},
+        {"productCard": {"title": "iPhone 15 Pro 256GB Certified", "price": "S$1,099"}}
+    ], "pagination": {}, "isSupported": true});
+    let empty = serde_json::json!({"results": [], "pagination": {}, "isSupported": true});
+    let given = said("macbook air");
+    let ask = super::goal::Asked { url: "https://www.market.example/search/macbook%20air/", goal, subject: &[], reworded: false, sibling: false, given: &given };
+    assert_eq!(super::goal::unanswered(&serde_json::json!({"ok": true, "data": empty}), &route, &ask), Some(serde_json::json!(super::goal::LACKS_THE_GOAL)), "the strip's empty answer lacks the goal");
+    let mut own = |_: &unbrowse_learn::Graph, v: &HashMap<String, String>| (v["search"] == "iphone 15").then(|| strip.clone());
+    // The page lists the value: the site found plenty, and the strip's nothing is not its answer.
+    let mut page_lists = |asked: &[String]| asked == ["macbook air".to_string()];
+    assert!(!super::goal::found_nothing_of_the_goal(&route, &given, goal, &mut own, &mut page_lists));
+    // Where the page shows nothing for the value either, the site found nothing, and that is the answer.
+    let mut page_empty = |_: &[String]| false;
+    assert!(super::goal::found_nothing_of_the_goal(&route, &said("zqdqxmhdqsfv"), goal, &mut own, &mut page_empty));
+}
+
+/// A site on this machine for a pair of searches, as Carousell answered them on 17 November 2026: its strip of certified
+/// products (POST /aps/cf/1.0/certified-search/) holds priced cards for `iphone 15` and none for anything else, and its
+/// search page (/search/?q=<value>) lists priced results that say the value back. Returns the port.
+fn a_market_with_a_strip_beside_its_results() -> u16 {
+    use std::io::{BufRead, Read, Write};
+    let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = site.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in site.incoming().flatten() {
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut sent = vec![0u8; length];
+            let _ = reader.read_exact(&mut sent);
+            let sent = String::from_utf8_lossy(&sent).to_string();
+            let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let body = if path.starts_with("/aps/cf/1.0/certified-search/") {
+                match sent.contains("iphone 15") {
+                    true => json!({"results": [
+                        {"productCard": {"title": "iPhone 15 128GB Certified", "price": "S$799"}},
+                        {"productCard": {"title": "iPhone 15 Pro 256GB Certified", "price": "S$1,099"}},
+                        {"productCard": {"title": "iPhone 15 Plus 128GB Certified", "price": "S$899"}}
+                    ], "pagination": {}, "isSupported": true}),
+                    false => json!({"results": [], "pagination": {}, "isSupported": true}),
+                }
+            } else if let Some(value) = path.strip_prefix("/search/?q=").map(|v| v.replace("%20", " ").replace('+', " ")) {
+                let named = |n: usize| match value.as_str() {
+                    "macbook air" => format!("MacBook Air M{} 13-inch", n % 4 + 1),
+                    "iphone 15" => format!("iPhone 15 {} GB", 128 * (n % 3 + 1)),
+                    _ => format!("Listing {n}"),
+                };
+                let cards: Vec<Value> = (0..12).map(|n| json!({"id": format!("l{n}"), "title": named(n), "price": format!("S${}", 400 + 25 * n), "seller": format!("seller{n}")})).collect();
+                json!({"query": value, "listings": cards})
+            } else {
+                json!({"error": "no such page"})
+            };
+            let body = body.to_string();
+            let mut out = stream;
+            let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    port
+}
+
+/// UNB-165, the whole way through `do_goal`: each search gets its own listings. A route kept from a walk for `iphone
+/// 15` (the strip beside the results) answers `iphone 15` with its iPhones; asked for `macbook air`, the strip is empty
+/// while the page lists MacBook Airs, so the answer is the page's MacBook Airs, never an `ok` with nothing in it and
+/// never the iPhones. Red on staging before #591 (f5d63f00): the second search answered `ok` with an empty list.
+#[test]
+fn each_search_gets_its_own_listings_not_an_empty_strip_beside_them() {
+    let _old = crate::learn::own_asks::as_the_old_node();
+    let (home, rt, node, a, _) = node_and_site("each-search-its-own", vec![(200, "{}")]);
+    let port = a_market_with_a_strip_beside_its_results();
+    let goal = "search listings with titles and prices";
+    let graph: unbrowse_learn::Graph = serde_json::from_value(json!({"steps": [{
+        "exchange": 0, "method": "POST", "status": 200, "needs_browser": false, "on_load": true,
+        "url": format!("http://127.0.0.1:{port}/aps/cf/1.0/certified-search/?l=en"),
+        "body": {"kind": "json", "template": {"query": {"queryString": null}}, "types": {"/query/queryString": "string"}},
+        "fields": [{"loc": {"in": "json", "key": "/query/queryString"}, "class": "input", "name": "q", "default": "iphone 15", "secret": false}]
+    }], "provisional": false}))
+    .unwrap();
+    let mut route = crate::store::Route::from_graph("strip".into(), goal.into(), format!("http://127.0.0.1:{port}/search/?q=iphone%2015"), graph).unwrap();
+    route.write = false;
+    route.heard = crate::store::Heard { probed: true, ..Default::default() };
+    store::save_route(&route).unwrap();
+    // The kept route is the one this page's goal finds, and it does the page for another value: the page differs from
+    // the one it was learned on only in the value the route takes.
+    let page = format!("http://127.0.0.1:{port}/search/?q=macbook%20air");
+    let routes = store::load_routes();
+    let found = super::goal::reads_only(super::goal::routes_for(&routes, goal, &page), goal);
+    assert!(found.len() == 1 && super::goal::fits(found[0], &page), "the kept strip is the page's read for another value");
+    let ask = |value: &str| DoBody {
+        goal: goal.into(),
+        url: format!("http://127.0.0.1:{port}/search/?q={}", value.replace(' ', "%20")),
+        inputs: HashMap::new(),
+        session: String::new(),
+        browser: "never".into(),
+        fields: Vec::new(),
+        many: true,
+        budget_usdc: None,
+    };
+    let titles = |r: &Value| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![r["result"].clone()];
+        while let Some(v) = stack.pop() {
+            match v {
+                Value::Object(o) => {
+                    if let Some(t) = o.get("title").and_then(|t| t.as_str()) {
+                        out.push(t.to_string());
+                    }
+                    stack.extend(o.into_iter().map(|(_, v)| v));
+                }
+                Value::Array(items) => stack.extend(items),
+                _ => {}
+            }
+        }
+        out
+    };
+    let (n, b) = (node.clone(), a.clone());
+    let first = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&n, &b, ask("iphone 15"))).await.expect("answered") }).expect("the first search is answered");
+    let said = titles(&first);
+    assert!(said.iter().any(|t| t.contains("iPhone 15")) && !said.iter().any(|t| t.contains("MacBook")), "the first search answers its iPhones: {first}");
+    let second = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, ask("macbook air"))).await.expect("answered") }).expect("the second search is answered");
+    let said = titles(&second);
+    assert!(said.iter().filter(|t| t.contains("MacBook Air")).count() >= 10, "the second search answers its own MacBook Airs, not an empty strip: {second}");
+    assert!(!said.iter().any(|t| t.contains("iPhone")), "and none of the first search's iPhones: {second}");
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 

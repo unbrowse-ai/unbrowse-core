@@ -77,3 +77,16 @@ test("a Privy access token names its user only when Privy signed it for this app
   assert.match((await privyUser(await token(pair, "k9", good), { keys: [jwk, (await privyKey("k2")).jwk] }, app, now)).why, /doesn't publish/);
   assert.match((await privyUser("a.b", jwks, app, now)).why, /not a token/);
 });
+
+// A node refused a moment before its owner signed in is served at once: a refusal is kept for seconds, a membership
+// for minutes (seen 2026-11-18 on the production gateway, where a refusal was kept 5 minutes).
+test("a refusal is kept for seconds, a membership for minutes", async () => {
+  const { cachedMember, MEMBER_TTL_MS, NOT_MEMBER_TTL_MS } = await import("../src/gate.js");
+  assert.ok(NOT_MEMBER_TTL_MS <= 15_000, "a refusal is asked again within seconds");
+  assert.equal(cachedMember(undefined, 0), undefined);
+  assert.equal(cachedMember({ at: 0, yes: false }, NOT_MEMBER_TTL_MS - 1), false);
+  assert.equal(cachedMember({ at: 0, yes: false }, NOT_MEMBER_TTL_MS), undefined, "past it: the member list is asked again");
+  assert.equal(cachedMember({ at: 0, yes: false }, 60_000), undefined, "a minute later the refusal is long gone");
+  assert.equal(cachedMember({ at: 0, yes: true }, 60_000), true, "a member is still a member a minute later");
+  assert.equal(cachedMember({ at: 0, yes: true }, MEMBER_TTL_MS), undefined);
+});

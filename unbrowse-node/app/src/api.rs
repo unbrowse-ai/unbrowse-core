@@ -129,7 +129,10 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
     // A message that came over the node's attachment to a gateway opens it only with a key made for that gateway
     // (`gateway.remote-key`); one at the node's own door, only with any other key.
     match crate::remote::arrived_via() {
-        Some(gateway) => agents::by_gateway_token(node.keys.as_ref(), token, &gateway).ok_or((StatusCode::UNAUTHORIZED, crate::remote::NOT_THIS_GATEWAY.into())),
+        Some(gateway) => agents::by_gateway_token(node.keys.as_ref(), token, &gateway).ok_or_else(|| {
+            let why = if gateway == crate::remote::PEER_NETWORK { crate::remote::NOT_A_PEER_KEY } else { crate::remote::NOT_THIS_GATEWAY };
+            (StatusCode::UNAUTHORIZED, why.into())
+        }),
         None => agents::by_token(node.keys.as_ref(), token).ok_or((StatusCode::UNAUTHORIZED, STALE_KEY.into())),
     }
 }
@@ -242,6 +245,12 @@ impl Default for Events {
 impl Events {
     pub fn emit<T: serde::Serialize>(&self, event: &str, payload: T) {
         let _ = self.0.send((event.to_string(), serde_json::to_value(payload).unwrap_or(Value::Null)));
+    }
+
+    /// The node's events from now on, as a window watching them hears them, for a test elsewhere in the node.
+    #[cfg(test)]
+    pub(crate) fn subscribe_for_test(&self) -> tokio::sync::broadcast::Receiver<(String, Value)> {
+        self.0.subscribe()
     }
 
     /// How many watch the node's events now (`GET /owner/events`): the owner's windows, native or web.

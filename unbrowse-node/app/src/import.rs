@@ -397,6 +397,10 @@ pub fn session_from(host: &str, text: &str) -> Result<Kept, String> {
 
 /// Keeps `host`'s cookies as its session for calls, and puts them in the node's browser profile for the site.
 fn keep(host: &str, mine: Vec<Cookie>, from: &str) -> Result<Kept, String> {
+    // A public peer keeps no one's session, from a browser or a file (`gateway.no-credentials`).
+    if crate::remote::public_home() {
+        return Err("a public peer keeps no one's session".into());
+    }
     let before: std::collections::HashMap<String, String> = store::read_json::<BTreeMap<String, String>>(&store::jar_path(host), &unbrowse_files::JAR).into_iter().collect();
     let lines = lines_of(&mine);
     let jar: BTreeMap<String, String> = lines.iter().map(|(k, l)| (k.clone(), l.value.clone())).collect();

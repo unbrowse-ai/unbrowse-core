@@ -84,7 +84,8 @@
    "source": "unbrowse6",
    "url": "https://www.gebiz.gov.sg/",
    "task": "List open tenders for 'cleaning services' closing in the next 14 days",
-   "check": "count>=3:tender"
+   "check": "count>=1:open GeBIZ tender for cleaning services, with its closing date",
+   "check_before_2026_11_18": "count>=3:tender"
   },
   {
    "id": "u6:tender-hunter-2",
@@ -546,7 +547,8 @@
    "source": "lundy",
    "url": "https://www.nasa.gov/?search=solar%20sail%20propulsion",
    "task": "On nasa.gov, search NASA site for \"solar sail propulsion\" and list the first 5 results (title of each).",
-   "check": "items_match>=3:(?i)solar sail|sail"
+   "check": "items_match>=3:(?i)solar|sail|propulsion",
+   "check_before_2026_11_18": "items_match>=3:(?i)solar sail|sail"
   },
   {
    "id": "lundy:mayoclinic.org",
@@ -581,7 +583,8 @@
    "source": "lundy",
    "url": "https://substack.com/search/rural%20broadband%20policy?searching=all_posts",
    "task": "On substack.com, search Substack posts for \"rural broadband policy\" and list the first 5 results (title of each).",
-   "check": "items_match>=3:(?i)broadband"
+   "check": "items_match>=2:(?i)rural|broadband|polic",
+   "check_before_2026_11_18": "items_match>=3:(?i)broadband"
   },
   {
    "id": "lundy:wordpress.com",
@@ -595,7 +598,8 @@
    "source": "lundy",
    "url": "https://www.foodnetwork.com/search/gluten%20free%20pancakes-",
    "task": "On foodnetwork.com, search Food Network recipes for \"gluten free pancakes\" and list the first 5 results (title of each).",
-   "check": "items_match>=3:(?i)pancake"
+   "check": "items_match>=3:(?i)gluten|pancake",
+   "check_before_2026_11_18": "items_match>=3:(?i)pancake"
   },
   {
    "id": "lundy:accuweather.com",
@@ -609,14 +613,17 @@
    "source": "lundy",
    "url": "https://www.postgresql.org/search/?q=logical%20replication%20slots",
    "task": "On postgresql.org, search PostgreSQL docs and site for \"logical replication slots\" and list the first 5 results (title of each).",
-   "check": "items_match>=3:(?i)replication|slot"
+   "check": "items_match>=3:(?i)logical|replication|slot",
+   "check_before_2026_11_18": "items_match>=3:(?i)replication|slot"
   },
   {
    "id": "lundy:mastodon.social",
    "source": "lundy",
    "url": "https://mastodon.social/search?q=open%20source%20gardening",
    "task": "On mastodon.social, search Mastodon posts and people for \"open source gardening\" and list the first 5 results (title of each).",
-   "check": "items_match>=3:(?i)garden"
+   "check": "items_match>=3:(?i)open ?source|garden",
+   "check_before_2026_11_18": "items_match>=3:(?i)garden"
   }
- ]
+ ],
+ "check_fixes": "18 Nov 2026 (UNB-208, approved by Lewis 18 Nov): six checks failed answers that a hand audit found right (programme 887958 step 7, BASELINE.md section 2). Lundy searches rank by relevance, so a title need not hold the value's distinctive word: those checks now ask for the most titles that name any word of the query that the site's own first 5 results met on audit (substack 2, the rest 3). GeBIZ had one open cleaning tender, so its check asks for at least one. Each task keeps its old check in check_before_2026_11_18. A GeBIZ answer of 'none open' fails this check: re-read it by hand."
 }

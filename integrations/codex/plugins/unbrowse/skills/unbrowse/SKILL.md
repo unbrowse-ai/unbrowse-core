@@ -207,8 +207,8 @@ waits until they give it back, 5 minutes by default, and the reply's `owner` say
 - `no_answer`: nobody answered in time. The page is as it was.
 
 You never see what the owner types: a password or code they type shows as `[typed by the owner]` in anything the
-browser returns, and the page runs no `eval` while it may still hold it. While the owner has the page, your other
-commands on that site wait. Say plainly what you need in the ask: it is what the owner reads.
+browser returns, and the page runs no `eval` while it may still hold it. While the owner has the page, you can still
+read it (`snapshot`, `screenshot`, `get url`/`title`/`text`); anything that would change it waits. Say plainly what you need in the ask: it is what the owner reads.
 
 ## CLI
 
