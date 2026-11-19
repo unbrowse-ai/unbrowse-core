@@ -81,12 +81,16 @@ class EveryPullRequestIsJudgedOnTheBank(unittest.TestCase):
         self.slice = json.loads((BANK / "slice.json").read_text(encoding="utf-8"))
         self.bank = {t["id"] for t in json.loads((BANK / "bank.json").read_text(encoding="utf-8"))["tasks"]}
 
-    def test_the_slice_is_tasks_of_the_bank_each_right_on_its_reference_run(self):
+    def test_the_slice_is_tasks_of_the_bank_right_or_set_aside_on_its_reference_run(self):
+        # A task the site blocked on the reference run (set_aside: a bot check no person or agent could pass) stays in
+        # the slice: it runs on every pull request and refuses one that answers it confidently wrong, but it was never
+        # right, so it can't be lost (Lewis, 19 Nov 2026: ticketmaster's Kasada wall). At least six must be right.
         ids = self.slice["ids"]
         self.assertGreaterEqual(len(ids), 6)
         self.assertLessEqual(set(ids), self.bank, "every slice task is a bank task")
         verdicts = self.slice["reference"]["verdicts"]
-        self.assertEqual({i: verdicts.get(i) for i in ids}, {i: "right" for i in ids}, "the reference is a run that got every slice task right")
+        self.assertEqual({i for i in ids if verdicts.get(i) not in ("right", "set_aside")}, set(), "each slice task is right or set aside on the reference")
+        self.assertGreaterEqual(sum(1 for i in ids if verdicts.get(i) == "right"), 6, "the reference got at least six slice tasks right")
 
     def test_the_deck_runs_the_slice_on_every_pull_request_head_into_staging_and_says_so_on_it(self):
         sh = (BANK / "deck-slice.sh").read_text(encoding="utf-8")
@@ -120,12 +124,33 @@ class EveryPullRequestIsJudgedOnTheBank(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("confidently wrong (must be 0)", out)
 
+    def _right_on_the_reference(self):
+        verdicts = self.slice["reference"]["verdicts"]
+        return [i for i in self.slice["ids"] if verdicts.get(i) == "right"]
+
+    def _set_aside_on_the_reference(self):
+        verdicts = self.slice["reference"]["verdicts"]
+        return [i for i in self.slice["ids"] if verdicts.get(i) == "set_aside"]
+
     def test_a_task_right_on_the_reference_that_is_not_right_now_refuses_the_pull_request(self):
         outcomes = {i: "right" for i in self.slice["ids"]}
-        outcomes[self.slice["ids"][-1]] = "honest_fail"
+        outcomes[self._right_on_the_reference()[-1]] = "honest_fail"
         rc, out = self._judge(outcomes)
         self.assertEqual(rc, 1, out)
         self.assertIn("are not right now: changed", out)
+
+    def test_a_task_set_aside_on_the_reference_is_not_lost_but_never_confidently_wrong(self):
+        aside = self._set_aside_on_the_reference()
+        if not aside:
+            self.skipTest("no slice task is set aside on the reference")
+        outcomes = {i: "right" for i in self.slice["ids"]}
+        outcomes[aside[0]] = "honest_fail"
+        rc, out = self._judge(outcomes)
+        self.assertEqual(rc, 0, out)
+        outcomes[aside[0]] = "confidently_wrong"
+        rc, out = self._judge(outcomes)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("confidently wrong (must be 0)", out)
 
     def test_a_slice_task_that_did_not_run_refuses_the_pull_request(self):
         outcomes = {i: "right" for i in self.slice["ids"][1:]}
