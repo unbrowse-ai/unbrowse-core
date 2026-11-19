@@ -132,7 +132,8 @@ impl Remote {
         Remote { sign_in_until: 0, ..self.clone() }
     }
 
-    /// Whether a sign-in through the gateway may ask the owner now.
+    /// Whether a sign-in through the gateway may ask the owner now. Read by the tests alone since #685.
+    #[cfg(test)]
     pub fn expects_sign_in(&self) -> bool {
         self.sign_in_until > now_ms()
     }
