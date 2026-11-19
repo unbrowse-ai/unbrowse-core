@@ -862,26 +862,43 @@ pub struct Written {
     /// The forms as written, longest first where they overlap, for a mask.
     replace: Option<aho_corasick::AhoCorasick>,
     long: bool,
+    /// What this reader holds in memory: its forms and both finders.
+    bytes: usize,
 }
 
-/// The values a [`Written`] was built for lately; dropped whole when it grows past this.
+/// Keeps `w` for `value`, first dropping every reader kept when one more would pass `most` readers or `cap` bytes held.
+fn keep(map: &mut std::collections::HashMap<String, std::sync::Arc<Written>>, held: &mut usize, value: &str, w: std::sync::Arc<Written>, most: usize, cap: usize) {
+    if map.len() >= most || *held + w.bytes > cap {
+        map.clear();
+        *held = 0;
+    }
+    *held += w.bytes;
+    map.insert(value.to_string(), w);
+}
+
+/// The values a [`Written`] was built for lately; dropped whole when they grow past this many, or past
+/// [`WRITTEN_BYTES_KEPT`] held. A long value (a token, a cookie) has many long forms three layers deep, and their finders
+/// are megabytes each: a count alone let the readers kept for one listing of a node's routes reach gigabytes (UNB-139).
 const WRITTEN_KEPT: usize = 1024;
-static WRITTEN: std::sync::Mutex<Option<std::collections::HashMap<String, std::sync::Arc<Written>>>> = std::sync::Mutex::new(None);
+const WRITTEN_BYTES_KEPT: usize = 64 << 20;
+static WRITTEN: std::sync::Mutex<Option<(std::collections::HashMap<String, std::sync::Arc<Written>>, usize)>> = std::sync::Mutex::new(None);
 
 impl Written {
     /// The reader for `value`.
     pub fn of(value: &str) -> std::sync::Arc<Written> {
         let mut kept = WRITTEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let map = kept.get_or_insert_with(Default::default);
+        let (map, held) = kept.get_or_insert_with(Default::default);
         if let Some(w) = map.get(value) {
             return w.clone();
         }
-        if map.len() >= WRITTEN_KEPT {
-            map.clear();
-        }
         let w = std::sync::Arc::new(Written::build(value));
-        map.insert(value.to_string(), w.clone());
+        keep(map, held, value, w.clone(), WRITTEN_KEPT, WRITTEN_BYTES_KEPT);
         w
+    }
+
+    /// What the readers kept lately hold in memory, and how many there are.
+    pub fn kept() -> (usize, usize) {
+        WRITTEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|(m, held)| (*held, m.len())).unwrap_or_default()
     }
 
     fn build(value: &str) -> Written {
@@ -900,7 +917,10 @@ impl Written {
         let replace = (!forms.is_empty())
             .then(|| aho_corasick::AhoCorasick::builder().match_kind(aho_corasick::MatchKind::LeftmostLongest).build(forms.iter().map(|(f, _)| f.as_str())).ok())
             .flatten();
-        Written { forms, detect, replace, long: value.chars().count() >= WRITTEN_ANYWHERE }
+        let bytes = forms.iter().map(|(f, _)| f.len()).sum::<usize>()
+            + detect.as_ref().map(|(ac, _)| ac.memory_usage()).unwrap_or(0)
+            + replace.as_ref().map(|ac| ac.memory_usage()).unwrap_or(0);
+        Written { forms, detect, replace, long: value.chars().count() >= WRITTEN_ANYWHERE, bytes }
     }
 
     /// The reader for `value` with no finder, as one that couldn't build reads: for tests of that path.
@@ -1279,6 +1299,23 @@ struct HarHeader {
 mod tests {
     use super::{asked_pairs, fragment_credential, guarded_json, carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
     use super::{carries_written, written_forms, WRITTEN_FORMS_MOST, WRITTEN_FORM_LONGEST};
+
+    /// The readers kept for long values (tokens, cookies: many long forms, megabytes of finder each) are held to a size,
+    /// not only a count: one listing of a node's routes, each with its owner's values, held gigabytes (UNB-139).
+    #[test]
+    fn the_readers_kept_for_long_values_stay_under_their_size() {
+        let token = |i: usize| format!("{i:04}{}", "eyJhbGciOiJIUzI1NiJ9.".repeat(8));
+        let one = std::sync::Arc::new(super::Written::build(&token(0)));
+        assert!(one.bytes > token(0).len(), "a reader counts its forms and finders: {}", one.bytes);
+        let cap = one.bytes * 3;
+        let (mut map, mut held) = (std::collections::HashMap::new(), 0);
+        for i in 0..10 {
+            let w = std::sync::Arc::new(super::Written::build(&token(i)));
+            super::keep(&mut map, &mut held, &token(i), w, super::WRITTEN_KEPT, cap);
+            assert!(held <= cap, "kept {held} bytes after {i} values, over {cap}");
+            assert!(!map.is_empty() && map.len() <= 3);
+        }
+    }
 
     /// The reader applies its own forms to its own output, three layers deep: a value base64'd twice, base64 of its
     /// address escape, the escape of its base64, three wrappings; a fourth isn't read, and the forms stay bounded.

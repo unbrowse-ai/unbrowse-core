@@ -11,6 +11,10 @@ pub(super) const NETWORK_WAIT_ALONE: std::time::Duration = std::time::Duration::
 /// The routes for an agent's words: this node's and other nodes', ranked as one list. No words lists this node's own.
 pub(super) async fn do_search(node: &Node, query: &str) -> Value {
     let local = learn::search(query);
+    if std::env::var_os("UNBROWSE_MEM_DEBUG").is_some() {
+        let (held, readers) = unbrowse_learn::trace::Written::kept();
+        eprintln!("   [mem] search: {} routes; {readers} value readers kept, {} MB", local.len(), held >> 20);
+    }
     if query.trim().is_empty() || !node.unlocked() {
         return json!({ "routes": local.iter().map(route_json).collect::<Vec<_>>() });
     }
