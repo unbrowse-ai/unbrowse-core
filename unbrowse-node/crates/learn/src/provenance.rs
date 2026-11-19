@@ -547,7 +547,7 @@ fn response_index(trace: &Trace, i: usize) -> Option<Rc<HashMap<String, At>>> {
 }
 
 fn find_in_text(trace: &Trace, i: usize, value: &str) -> Option<At> {
-    if echoes(trace, i) {
+    if echoes(trace, i) || says_back(&trace.exchanges[i], value) {
         return None;
     }
     let body = trace.exchanges[i].response_body.as_deref()?;
@@ -854,6 +854,14 @@ fn response_values(trace: &Trace, i: usize) -> Rc<Vec<(String, At)>> {
     v
 }
 
+/// Whether `value` is one this exchange's own request sent in its address (a query value or a path piece, as written or
+/// in another case): its answer saying it back is no source of it.
+fn says_back(ex: &crate::trace::Exchange, value: &str) -> bool {
+    !value.is_empty()
+        && (ex.url.query_pairs().any(|(_, v)| v.eq_ignore_ascii_case(value))
+            || ex.url.path_segments().into_iter().flatten().any(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().eq_ignore_ascii_case(value)))
+}
+
 fn read_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
     READS.with(|n| n.set(n.get() + 1));
     let ex = &trace.exchanges[i];
@@ -869,7 +877,13 @@ fn read_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
         }
     }
     if let Some(json) = ex.json_body().filter(|_| !echoes(trace, i)) {
+        // A leaf that only says back what this same request sent in its address (a gateway answering
+        // `"api": "<the operation the request named>"`) is no source of it: a later call that sends it takes it from
+        // wherever this request did, and an answer that is refused (or says something else) leaves it standing.
         for (pointer, v) in json_leaves(&json) {
+            if says_back(ex, &v) {
+                continue;
+            }
             out.push((v, At::Json { pointer }));
         }
     }
@@ -1280,6 +1294,20 @@ mod tests {
 
     fn trace(exchanges: Vec<Exchange>) -> Trace {
         Trace { exchanges, inputs: vec![] }
+    }
+
+    /// A gateway answers each operation by naming it back (`"api": "<the operation the request named>"`). The next call
+    /// to the gateway sends that name in its own address, but the answer that said it back is no source of it: a later
+    /// call takes it from where the request did, so an answer that is refused leaves it standing. What the answer
+    /// itself gave (a token the request never sent) is still found there.
+    #[test]
+    fn an_answer_that_says_back_what_its_request_sent_is_no_source_of_it() {
+        let mut gateway = ex(r#"{"api":"mtop.shop.Recommend.list","v":"1.0","ret":["SUCCESS"],"data":{"next":"cursor_7f3a9c21e4"}}"#, &[]);
+        gateway.url = "https://api.shop.example/h5/mtop.shop.recommend.list/1.0/?api=mtop.shop.Recommend.list&v=1.0".parse().unwrap();
+        let t = trace(vec![gateway, ex("{}", &[])]);
+        assert_eq!(find_origin(&t, 1, "mtop.shop.recommend.list"), None, "the path's own word, said back");
+        assert_eq!(find_origin(&t, 1, "mtop.shop.Recommend.list"), None, "the query's own value, said back");
+        assert_eq!(find_origin(&t, 1, "cursor_7f3a9c21e4").map(|o| o.at), Some(At::Json { pointer: "/data/next".into() }), "what it gave");
     }
 
     /// A page says a value in its text, and a POST it sent first says it back as JSON, as every answer of the site does.
