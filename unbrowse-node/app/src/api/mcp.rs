@@ -233,7 +233,7 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
             "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
             "capabilities": { "tools": {}, "resources": {} },
             "serverInfo": { "name": "unbrowse-public-peer", "version": node.info.version },
-            "instructions": "Unbrowse turns websites into calls. This is a public Unbrowse peer: it calls routes only, with no browser and no sign-in. Say what you want with unbrowse_do, with the url of a page that does it: the peer calls a route that does it, from the network or one it keeps, straight to the site's own API. For many pages, make one unbrowse_do call with all of them in pages. A page that needs a browser or a sign-in needs the user's own node: tell them to install Unbrowse (unbrowse.ai) and run `unbrowse-node remote on`."
+            "instructions": "Unbrowse is the universal connector: it connects to websites and calls them. This is a public Unbrowse peer: it calls routes only, with no browser and no sign-in. Say what you want with unbrowse_do, with the url of a page that does it: the peer calls a route that does it, from the network or one it keeps, straight to the site's own API. For many pages, make one unbrowse_do call with all of them in pages. A page that needs a browser or a sign-in needs the user's own node: tell them to install Unbrowse (unbrowse.ai) and run `unbrowse-node remote on`."
         })),
         "initialize" => ok(json!({
             "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),

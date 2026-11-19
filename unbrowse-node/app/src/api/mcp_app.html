@@ -41,7 +41,7 @@
 <main id="app" data-layout="waiting" aria-live="polite"></main>
 <script>
 "use strict";
-// Picks a layout from the answer's shape: cards when the items carry pictures, a table for rows without, text
+// Picks a layout from the answer's shape: cards (3 to 8, each with its picture) when at least three items carry pictures, a table for rows without, text
 // otherwise. Speaks the MCP Apps view protocol (ui/initialize, ui/notifications/tool-result, ui/open-link,
 // ui/notifications/size-changed); a host that only sets window.openai (ChatGPT's older bridge) is read as well.
 const app = document.getElementById("app");
@@ -96,7 +96,7 @@ function metaOf(o, used) {
 
 // The data an answer carries: a call's result.data, each page's data for many pages, or the answer itself.
 function dataOf(a) {
-  if (a == null) return null;
+  if (a == null || typeof a !== "object") return a;
   if (a.result && "data" in a.result) return a.result.data;
   if (Array.isArray(a.pages)) {
     const all = [];
@@ -219,7 +219,7 @@ function render(answer, isError) {
   if (list && list.length) {
     const items = list.map((o) => { const image = imageOf(o); return { o, image, title: titleOf(o), price: priceOf(o), link: linkOf(o, image) }; });
     const pictured = items.filter((i) => i.image);
-    if (pictured.length && pictured.length >= Math.min(3, items.length)) { layout = "cards"; nodes = cards(pictured); }
+    if (pictured.length >= 3) { layout = "cards"; nodes = cards(pictured); }
     else { const t = table(list); if (t.cols.length) { layout = "table"; nodes = t.nodes; } }
   }
   if (layout === "text") nodes = [el("p", { class: "text", text: words(answer, d) })];

@@ -1170,6 +1170,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A public peer never walks a page or tries one: either would launch a browser and leave a profile in its home,
+    /// after which it answers no one (UNB-234: a page whose door wanted a browser did exactly that on staging).
+    #[test]
+    fn a_public_peer_never_walks_or_tries_a_page() {
+        let home = store::scratch_home("remote-public-walk");
+        store::use_home(&home);
+        turn_on_as("https://unbrowse.ai", true).unwrap();
+        assert!(public_home());
+        let walked = crate::learn::walk_as(&crate::learn::Walks::default(), "https://shop.example.com/", "public-walk", "You", &crate::learn::no_eye);
+        assert_eq!(walked.err().as_deref(), Some(NEEDS_OWN_NODE));
+        assert!(!store::profiles_dir().exists(), "no browser profile is made");
+        assert!(credentials_held().is_empty(), "so it still answers: {:?}", credentials_held());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// A public peer: anyone's message runs as the node's own public key, the list holds only the calling tools, the
     /// rest is refused as needing the caller's own node, and no sign-in is taken.
     #[test]

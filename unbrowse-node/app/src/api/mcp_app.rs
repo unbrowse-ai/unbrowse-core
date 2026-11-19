@@ -32,7 +32,7 @@ const SESSIONS_HELD: usize = 10_000;
 pub(super) fn hints(tool: &str) -> Option<(&'static str, bool, bool, bool)> {
     Some(match tool {
         "unbrowse_search" => ("Find routes", true, false, true),
-        "unbrowse_do" => ("Get a site's data", false, false, true),
+        "unbrowse_do" => ("Connect to a site", false, false, true),
         "unbrowse_walk" => ("List a page's calls", false, false, true),
         "unbrowse_browse" => ("Use the node's browser", false, true, true),
         "unbrowse_challenge" => ("Pass a person check", false, false, true),
@@ -63,8 +63,8 @@ pub(super) fn tool(name: &str, description: &str, input: Value) -> Value {
             "ui": { "resourceUri": URI },
             // The standard's flat key from before `ui.resourceUri`, which hosts still read until it goes.
             "ui/resourceUri": URI,
-            "openai/toolInvocation/invoking": "Asking the site",
-            "openai/toolInvocation/invoked": "Answered",
+            "openai/toolInvocation/invoking": "Connecting to the site",
+            "openai/toolInvocation/invoked": "Connected",
         });
     }
     t
@@ -72,7 +72,7 @@ pub(super) fn tool(name: &str, description: &str, input: Value) -> Value {
 
 /// The screen as `resources/list` names it.
 pub(super) fn listed() -> Value {
-    json!([{ "uri": URI, "name": "answer", "title": "Unbrowse answer", "description": "Draws an answer as cards when its items have pictures, a table for rows, text otherwise.", "mimeType": MIME }])
+    json!([{ "uri": URI, "name": "answer", "title": "Unbrowse answer", "description": "Unbrowse, the universal connector: draws what a site answered as cards when its items have pictures, a table for rows, text otherwise.", "mimeType": MIME }])
 }
 
 /// `resources/read` of `uri`: the screen, with what it may load. None for any other address.
