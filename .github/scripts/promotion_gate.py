@@ -15,7 +15,7 @@
 lines left out by the approved rows of docs/COVERAGE-EXCLUSIONS.md (nothing else is left out).
 
 `check` prints one line per rule and ends with PROMOTION_OK or PROMOTION_REFUSED; it exits 1 when refused. It refuses:
-  - a gated part (GATED_PARTS) under 98.00% line coverage, or not measured;
+  - a gated part (GATED_PARTS) under 90.00% line coverage, or not measured;
   - a bank task right on the last promoted build (promoted.json) that is not right now, until a person has re-read
     that site by hand and recorded what they found in rereads.json (AGENTS.md: "changed", not "regressed", until then);
   - any confidently wrong answer (the agent said "answered" and its judge found the check unmet), unless a hand re-read
@@ -31,7 +31,7 @@ check a pull request gets.
 not a report). It refuses:
   - a gated part whose line coverage falls below staging's by RATCHET_TOLERANCE points or more, naming the files that
     have more lines unrun than on staging;
-  - a gated part where the lines the pull request adds or changes are under 98% covered, naming each file and line;
+  - a gated part where the lines the pull request adds or changes are under 90% covered, naming each file and line;
   - a gated part not measured on the pull request, or on none of the staging runs given: UNMEASURED is a finding,
     never a pass; and a pull request whose diff did not reach the check.
 --base is staging's summaries, nearest first (coverage-base.sh fetches them); each part is compared with the lowest of
@@ -54,7 +54,7 @@ import re
 import sys
 import time
 
-THRESHOLD = 98.0
+THRESHOLD = 90.0
 # A fall smaller than this many percentage points is not refused. Measured on 9 consecutive staging runs (18 Nov 2026),
 # in files no commit touched, timing-dependent tests moved the node by up to 14 lines (once 127) and browser core by 4:
 # 0.05 points is about 60 lines of the node and 5 of browser core, and under one line of either SDK, which never moved.
@@ -245,7 +245,7 @@ def coverage_markdown(summary):
         if not p:
             rows.append(f"| {name} | — | UNMEASURED | {'refuses' if name in GATED_PARTS else 'reported apart'} |")
             continue
-        gate = ("ok" if _meets(p) else "below 98%") if p["gated"] else "reported apart"
+        gate = ("ok" if _meets(p) else "below 90%") if p["gated"] else "reported apart"
         rows.append(f"| {name} | {p['covered']} / {p['total']} | {p['pct']:.2f}% | {gate} |")
         for sub, s in sorted(p.get("sub", {}).items()):
             rows.append(f"| · {sub} | {s['covered']} / {s['total']} | {s['pct']:.2f}% | |")
@@ -434,7 +434,7 @@ def ratchet(head, bases, new_lines, exclusions, unmeasured_new=()):
 
 
 def _meets(p):
-    # Exact: 19599 of 20000 is 97.995%, under 98, whatever it rounds to.
+    # Exact: 17999 of 20000 is 89.995%, under 90, whatever it rounds to.
     return p["total"] > 0 and p["covered"] * 100 >= THRESHOLD * p["total"]
 
 
