@@ -198,14 +198,73 @@ fn dedupe_sources(found: Vec<browsers::Found>, profile_dir: impl Fn(&str) -> Opt
 /// headless on every page of it.
 const SIGNED_OUT_AGAIN: Duration = Duration::from_secs(10 * 60);
 
-/// The owner's browser session for `host`, imported by the node itself because a page of the site sent the node to its
-/// sign-in: the owner is signed in there in their own browser, so the node is too, with no window to click. At most
-/// once per site in [`SIGNED_OUT_AGAIN`] (`None` when it was reached for within that), whatever the import answered,
-/// so a site the owner isn't signed in to costs one headless open of their browser, not one per page.
-pub fn when_signed_out(host: &str) -> Option<Result<Kept, String>> {
+/// The owner's browser session for `host`, imported by the node itself because a page `who` (an agent, or the node's
+/// own work) opened on the site was sent to its sign-in or turned away by its check: the owner may be signed in there
+/// in their own browser. Only on the owner's yes, asked by `ask` in the node's own window ([`ask_in_the_nodes_window`]),
+/// never through the agent ([`owner_lets`]): the session is the owner's, and an agent signed in as them acts as them.
+/// At most once per site in [`SIGNED_OUT_AGAIN`] (`None` when it was reached for within that), whatever the owner or
+/// the import answered, so a site costs one question and one headless open of their browser, not one per page.
+pub fn when_signed_out(host: &str, who: &str, ask: impl FnOnce(String) -> Result<(), String>) -> Option<Result<Kept, String>> {
+    reach_for(host, who, ask, session)
+}
+
+/// [`when_signed_out`], reading the session with `read`.
+fn reach_for(host: &str, who: &str, ask: impl FnOnce(String) -> Result<(), String>, read: impl FnOnce(&str) -> Result<Kept, String>) -> Option<Result<Kept, String>> {
     static TRIED: std::sync::Mutex<BTreeMap<String, std::time::Instant>> = std::sync::Mutex::new(BTreeMap::new());
-    let mut tried = TRIED.lock().unwrap_or_else(|p| p.into_inner());
-    reach_again(&mut tried, &site_of(host), std::time::Instant::now()).then(|| session(host))
+    let site = site_of(host);
+    if !reach_again(&mut TRIED.lock().unwrap_or_else(|p| p.into_inner()), &site, std::time::Instant::now()) {
+        return None;
+    }
+    // A public peer reads no one's browser: its owner isn't asked for what it would refuse anyway.
+    if crate::remote::public_home() {
+        return Some(read(host));
+    }
+    Some(owner_lets(&site, who, ask).and_then(|()| read(host)))
+}
+
+/// The sites whose owner said yes, while this node runs, to the node taking their browser's session in for an agent.
+/// Held in memory only: a file any program of this user can write would be a yes nobody gave, and a restart asks again.
+static LET_IN: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether the owner lets the node take their own browser's session for `site` in, for `who`: asked by `ask` in the
+/// node's own window, naming the site and who wants it, and logged under `who` (the agent, never the owner). A yes is
+/// remembered for the site while the node runs, so the owner isn't asked again on its next page; a no, or no answer,
+/// is a no, and nothing of their browser is read.
+pub fn owner_lets(site: &str, who: &str, ask: impl FnOnce(String) -> Result<(), String>) -> Result<(), String> {
+    if LET_IN.lock().unwrap_or_else(|p| p.into_inner()).contains(site) {
+        return Ok(());
+    }
+    let question = format!(
+        "{who} opened a page of {site} that asks to sign in.\n\nLet the node take in your own browser's session for {site}, so {who} is signed in there as you? What it does on {site} after that, it does as you.\n\nIf you allow it, the node won't ask again for {site} until it restarts."
+    );
+    let answer = ask(question);
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: who.to_string(),
+        site: site.to_string(),
+        what: format!("Asked to use your browser's sign-in for {site}"),
+        kind: "vault".into(),
+        result: if answer.is_ok() { "done" } else { "declined" }.into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: answer.as_ref().err().cloned(),
+    });
+    match answer {
+        Ok(()) => {
+            LET_IN.lock().unwrap_or_else(|p| p.into_inner()).insert(site.to_string());
+            Ok(())
+        }
+        Err(no) => Err(format!("the owner didn't let the node take their browser's session for {site} ({no})")),
+    }
+}
+
+/// Asks the owner `question` in the node's own window (`owner_dialog`), from one of the node's blocking threads: Err
+/// with no node, or off the node's runtime, where no one can be asked.
+pub fn ask_in_the_nodes_window(node: Option<&crate::Node>, question: String) -> Result<(), String> {
+    let node = node.ok_or("no one to ask")?;
+    let handle = tokio::runtime::Handle::try_current().map_err(|_| "no one to ask".to_string())?;
+    handle.block_on(crate::owner_dialog::ask(node.key().ok(), question))
 }
 
 /// Whether the node reaches for `site`'s session now, `tried` holding when it last did for each site: not within
@@ -219,9 +278,10 @@ fn reach_again(tried: &mut BTreeMap<String, std::time::Instant>, site: &str, now
 }
 
 /// What follows a page sent to `host`'s sign-in (`sent` says how; None when it wasn't): the owner's browser session for
-/// the site is taken in by `take_in` ([`when_signed_out`] on a node), and once some was, the page is gone over again by
-/// `again`, whose answer is returned. None, and the page as it was, when it wasn't sent, the site was reached for within
-/// [`SIGNED_OUT_AGAIN`], or the owner's browser holds no session for it. `who` names the caller in the log.
+/// the site is taken in by `take_in` ([`when_signed_out`] on a node, which asks the owner first), and once some was, the
+/// page is gone over again by `again`, whose answer is returned. None, and the page as it was, when it wasn't sent, the
+/// site was reached for within [`SIGNED_OUT_AGAIN`], the owner said no, or their browser holds no session for it. `who`
+/// names the caller in the log.
 pub fn again_signed_in<T>(who: &str, sent: Option<&str>, host: &str, take_in: impl FnOnce(&str) -> Option<Result<Kept, String>>, again: impl FnOnce() -> T) -> Option<T> {
     let why = sent?;
     match take_in(host)? {
@@ -230,7 +290,7 @@ pub fn again_signed_in<T>(who: &str, sent: Option<&str>, host: &str, take_in: im
             Some(again())
         }
         Err(none) => {
-            eprintln!("   [{who}] {why}; the owner's browser holds no session for it: {none}");
+            eprintln!("   [{who}] {why}; the owner's browser session wasn't taken in: {none}");
             None
         }
     }
@@ -1285,35 +1345,52 @@ done
     fn a_public_peer_signs_in_from_no_browser_and_a_site_is_reached_for_once() {
         let home = store::scratch_home("import-public");
         store::write_json(&home.join("remote.json"), &unbrowse_files::REMOTE, &json!({ "public": true })).unwrap();
-        let first = when_signed_out("www.reached-once.example").expect("the first time a site is reached for");
+        let unasked = |_: String| -> Result<(), String> { unreachable!("a public peer asks its owner nothing for a browser it never reads") };
+        let first = when_signed_out("www.reached-once.example", "agent", unasked).expect("the first time a site is reached for");
         assert!(first.unwrap_err().contains("public peer"), "it reads no one's browser");
-        assert!(when_signed_out("app.reached-once.example").is_none(), "another page of the same site, a moment later, is not reached for");
+        assert!(when_signed_out("app.reached-once.example", "agent", unasked).is_none(), "another page of the same site, a moment later, is not reached for");
     }
 
     /// Audit 1118 H1. An agent's page that lands on a sign-in takes the owner's browser session into the node only on the
     /// owner's yes, given in the node's window (naming the site and the agent): with no yes, no browser of theirs is
-    /// opened for cookies and the page is not gone over again signed in as them. Today `again_signed_in` reaches for the
-    /// session by itself, with no owner and no agent in the call, and logs it under the caller's name only.
-    /// The control: a page that wasn't sent to a sign-in reaches for nothing.
+    /// opened for cookies and the page is not gone over again signed in as them. The ask is logged under the agent, not
+    /// the owner. A yes reads the session once and is remembered for the site; the control, a page that wasn't sent to
+    /// a sign-in, reaches for nothing and asks nothing.
     #[test]
-    #[ignore = "audit 1118 H1: red until UNB-236 fixes it"]
     fn a_sign_in_an_agents_page_landed_on_takes_the_owners_session_only_on_their_yes() {
+        store::scratch_home("import-owners-yes");
         let reached = std::cell::Cell::new(0);
-        let kept = || Kept { host: "app.example".into(), cookies: 2, profiles: 1, profile_error: None };
-        let not_sent = again_signed_in("browse", None, "app.example", |_| -> Option<Result<Kept, String>> { unreachable!("the page wasn't sent to a sign-in") }, || "again");
-        assert_eq!(not_sent, None, "the control: a page that wasn't sent to a sign-in is left as it was");
-        let again = again_signed_in(
-            "browse",
-            Some("https://app.example/login asked the page to sign in"),
-            "app.example",
-            |_| {
-                reached.set(reached.get() + 1);
-                Some(Ok(kept()))
-            },
-            || "opened again signed in as the owner",
-        );
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let kept = |host: &str| Kept { host: host.into(), cookies: 2, profiles: 1, profile_error: None };
+        let reach = |host: &str, yes: bool| {
+            reach_for(
+                host,
+                "shopping-agent",
+                |q| {
+                    asked.borrow_mut().push(q);
+                    if yes { Ok(()) } else { Err("the owner said no".into()) }
+                },
+                |h| {
+                    reached.set(reached.get() + 1);
+                    Ok(kept(h))
+                },
+            )
+        };
+        let not_sent = again_signed_in("browse", None, "app.no-yes.example", |h| reach(h, true), || "again");
+        assert_eq!((not_sent, reached.get(), asked.borrow().len()), (None, 0, 0), "the control: a page that wasn't sent to a sign-in is left as it was");
+        let again = again_signed_in("browse", Some("https://app.no-yes.example/login asked the page to sign in"), "app.no-yes.example", |h| reach(h, false), || "opened again signed in as the owner");
         assert_eq!(reached.get(), 0, "the owner's browser session was read with no yes from the owner");
         assert_eq!(again, None, "the page was opened again signed in as the owner with no yes from the owner");
+        let q = asked.borrow().last().cloned().expect("the owner was asked");
+        assert!(q.contains("no-yes.example") && q.contains("shopping-agent"), "the question names the site and the agent: {q}");
+        let logged = store::read_activity(50);
+        assert!(logged.iter().any(|a| a.who == "shopping-agent" && a.site == "no-yes.example" && a.result == "declined"), "the ask is logged under the agent: {logged:?}");
+        // On their yes, the session is read once and the page gone over again; the yes holds for the site.
+        let again = again_signed_in("browse", Some("sent to /login"), "app.yes.example", |h| reach(h, true), || "signed in");
+        assert_eq!((again, reached.get()), (Some("signed in"), 1));
+        let before = asked.borrow().len();
+        assert_eq!(owner_lets("yes.example", "another-agent", |_| -> Result<(), String> { unreachable!("asked again for a site the owner let in") }), Ok(()));
+        assert_eq!(asked.borrow().len(), before);
     }
 
     /// A cookie with no name is no cookie, a cookies.txt line short of its fields is skipped, a work folder's name is made
