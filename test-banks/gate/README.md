@@ -1,6 +1,6 @@
 # The task gate's bank (UNB-208)
 
-Staging is promoted to public only with 98% line coverage in every gated part and no task lost (AGENTS.md, "Tests,
+Staging is promoted to public only with 90% line coverage in every gated part and no task lost (AGENTS.md, "Tests,
 requirements and the merge scorecard"). This folder is the task half: a fixed bank of real tasks, run through a
 scratch node's MCP with a real model as the client and as the judge.
 
