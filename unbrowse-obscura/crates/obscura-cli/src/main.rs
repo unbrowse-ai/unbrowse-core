@@ -487,6 +487,10 @@ async fn run_cli() -> anyhow::Result<()> {
             quiet: _,
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
+            // The global `--storage-dir` (given before `serve`) is the serve's own unless `serve --storage-dir` says
+            // otherwise, as the other global flags are. Before this it was dropped for serve: nothing was persisted,
+            // and the per-connection save skipped without a word.
+            let storage_dir = storage_dir.or_else(|| global_storage_dir.clone());
             let policy = pool::RecyclePolicy {
                 max_connections: worker_max_connections,
                 max_rss_mb: worker_max_rss,

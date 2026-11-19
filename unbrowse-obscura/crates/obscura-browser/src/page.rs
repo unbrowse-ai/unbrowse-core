@@ -378,7 +378,9 @@ pub struct Page {
 
 const MAX_STYLESHEET_IMPORT_DEPTH: u8 = 4;
 const MAX_STYLESHEET_RESOURCES: usize = 128;
-const DEFAULT_NAVIGATION_TIMEOUT_MS: u64 = 30_000;
+/// Under the 30 s a CDP client gives a command (the node's `COMMAND_TIMEOUT` among them): a navigation that runs to
+/// its deadline still answers inside the client's window, instead of a moment after the client has given up.
+const DEFAULT_NAVIGATION_TIMEOUT_MS: u64 = 25_000;
 
 /// The first navigation counts. The low default stops a page that resets
 /// `location` on every load.
@@ -3203,12 +3205,7 @@ impl Page {
         .await
         {
             Ok(r) => r,
-            Err(_) => {
-                self.lifecycle = crate::lifecycle::LifecycleState::Failed;
-                Err(PageError::NetworkError(format!(
-                    "navigation exceeded {nav_timeout_ms}ms deadline"
-                )))
-            }
+            Err(_) => self.past_the_deadline(nav_timeout_ms),
         };
         if result.is_ok() {
             self.push_history(self.url_string());
@@ -5346,12 +5343,29 @@ impl Page {
             self.navigate_with_wait_post_inner(
                 url, crate::lifecycle::WaitUntil::Load, method, body, &source_url, initiator.as_ref(),
             ),
-        ).await.map_err(|_| {
-            self.lifecycle = crate::lifecycle::LifecycleState::Failed;
-            PageError::NetworkError(format!("navigation exceeded {nav_timeout_ms}ms deadline"))
-        })??;
+        ).await.unwrap_or_else(|_| self.past_the_deadline(nav_timeout_ms))?;
         self.push_history(self.url_string());
         Ok(())
+    }
+
+    /// A navigation that ran to its deadline. If the page's own document had arrived, the page is kept as it stands
+    /// (its document, the resources it had loaded, its DOM as far as its scripts had got) and the navigation
+    /// succeeds, as a browser keeps a page whose scripts are still running: before this a JS-heavy page that had loaded
+    /// was thrown away whole, with every event it had produced, and a client was told the network failed. With no
+    /// document yet, it is the failure it always was.
+    fn past_the_deadline(&mut self, nav_timeout_ms: u64) -> Result<(), PageError> {
+        let committed = self.url.as_ref().is_some_and(|at| {
+            self.network_events.iter().any(|e| e.resource_type == "Document" && e.status != 0 && e.url == at.as_str())
+        });
+        if committed {
+            tracing::warn!("navigation passed its {nav_timeout_ms}ms deadline after its document arrived: the page is kept as it stands");
+            if matches!(self.lifecycle, crate::lifecycle::LifecycleState::Loading | crate::lifecycle::LifecycleState::Idle) {
+                self.lifecycle = crate::lifecycle::LifecycleState::DomContentLoaded;
+            }
+            return Ok(());
+        }
+        self.lifecycle = crate::lifecycle::LifecycleState::Failed;
+        Err(PageError::NetworkError(format!("navigation exceeded {nav_timeout_ms}ms deadline")))
     }
 
     pub fn set_intercept_tx(
