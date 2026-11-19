@@ -320,7 +320,7 @@ code is `app/src/telemetry.rs`; the worker that takes the events is [`unbrowse-t
 
 A failed call is never reported on the chain. A route call or paid fetch that ran and failed is counted here instead
 (`route_failed`, or `fetch_failed` for a paid fetch of another identity's entry), by its kind of failure alone. With
-bug reports on (`unbrowse-node reports on`), a failed call of a route made from another contributor's body is also
+bug reports on (the default; `unbrowse-node reports off` stops them), a failed call of a route made from another contributor's body is also
 filed by the node as an issue on unbrowse-ai/unbrowse: its kind of failure, step and status and the route's shape,
 never what the site said, at most once a day for one problem.
 
