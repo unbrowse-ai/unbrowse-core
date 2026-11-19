@@ -24,6 +24,7 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
             Class::Unconfirmed { .. } => "unconfirmed",
             Class::Fresh { .. } => "fresh",
             Class::File { .. } => "file",
+            Class::CookieIn { .. } => "cookie_in",
         }
     };
     let mut steps = Vec::new();

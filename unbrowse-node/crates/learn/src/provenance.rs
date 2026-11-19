@@ -479,13 +479,22 @@ fn find_origin_reading_every_answer(trace: &Trace, before: usize, value: &str, h
             if candidate.len() < MIN_TRACEABLE || candidate == value || candidate.len() * 2 < value.len() {
                 continue;
             }
-            if let Some(pos) = value.find(candidate.as_str()) {
+            if let Some(pos) = value.find(candidate.as_str()).filter(|&pos| stands_apart(value, pos, candidate.len())) {
                 let wrap = (value[..pos].to_string(), value[pos + candidate.len()..].to_string());
                 return Some(origin(trace, i, at.clone(), Some(wrap)));
             }
         }
     }
     None
+}
+
+/// Whether the text at `pos..pos + len` of `value` stands apart from what wraps it: no letter or digit runs on across
+/// either edge. A wrap is text around a value (`Bearer `), never the rest of one run of digits or letters: a clock
+/// reading in milliseconds holds the same clock in seconds as its head, and that is two readings, not one wrapped.
+fn stands_apart(value: &str, pos: usize, len: usize) -> bool {
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let inner = &value[pos..pos + len];
+    !(word(value[..pos].chars().next_back()) && word(inner.chars().next())) && !(word(value[pos + len..].chars().next()) && word(inner.chars().next_back()))
 }
 
 /// Where a value sits in a script or stylesheet the page loaded before `before`. Never a step
@@ -1337,6 +1346,17 @@ mod tests {
         let t = trace(vec![ex(r#"{"guestToken":"g_424242"}"#, &[])]);
         let o = find_origin(&t, 1, "Bearer g_424242").unwrap();
         assert_eq!(o.wrap, Some(("Bearer ".into(), String::new())));
+    }
+
+    /// A value is never found as the head of a longer run of digits or letters: a call's clock reading in milliseconds
+    /// begins with the clock in seconds that an earlier answer stamped in a header, and that is two readings taken in
+    /// the same second, not the answer's value with digits stuck on. Text that stands apart still wraps.
+    #[test]
+    fn a_wrap_never_splits_a_run_of_digits() {
+        let t = trace(vec![ex("", &[("x-saved-at", "1794995285")])]);
+        assert_eq!(find_origin(&t, 1, "1794995285684"), None, "a clock in milliseconds is not one in seconds wrapped");
+        assert_eq!(find_origin(&t, 1, "9991794995285"), None, "nor with digits before it");
+        assert_eq!(find_origin(&t, 1, "at:1794995285").unwrap().wrap, Some(("at:".into(), String::new())), "text that stands apart wraps");
     }
 
     /// A word an earlier answer holds, inside a long text the request sends (a GraphQL query naming the type
