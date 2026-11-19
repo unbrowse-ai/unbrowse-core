@@ -33,7 +33,7 @@ impl crate::replay::Fetch for Answering<'_> {
         let id = crate::body::step_id(req.exchange);
         let step = self.body.step(&id).ok_or_else(|| ReplayError::Transport(format!("no step {id} in the body")))?;
         let built = unbrowse_route::Built { method: req.method.clone(), url: req.url.clone(), headers: req.headers.clone(), body: req.text().map(String::from), made: Vec::new() };
-        match (Recorded { walk: self.walk }).ask(step, &built) {
+        match (Recorded::of(self.walk)).ask(step, &built) {
             Said::Reply { at, reply } => {
                 self.heard.push((id, at));
                 Ok(reply)
@@ -187,7 +187,7 @@ fn a_route_the_learner_writes_from_two_walks_is_called_against_each_walks_record
             let slots: std::collections::HashMap<String, String> = walk.asked.iter().cloned().collect();
             // The session as the walk's own call carried it: a value a page copies from a cookie is made from the jar.
             let jar: std::collections::HashMap<String, String> = found[k].map(|i| crate::lab::sighting::jar_of(walk, i)).unwrap_or_default();
-            match call(&body, &slots, &jar, 0, &mut Recorded { walk }) {
+            match call(&body, &slots, &jar, 0, &mut Recorded::of(walk)) {
                 // A reply to another sighting of the same call is a reply to the same ask: the walk made it twice.
                 Ok(called) => {
                     reached += 1;
@@ -361,7 +361,7 @@ fn a_learned_body_said_as_a_graph_is_run_by_the_nodes_caller_as_by_the_learners(
             let slots: std::collections::HashMap<String, String> = walk.asked.iter().cloned().collect();
             let jar: std::collections::HashMap<String, String> = crate::lab::sighting::jar_of(walk, sighting);
             // The learner's own caller.
-            let ours = call(&body, &slots, &jar, 0, &mut Recorded { walk });
+            let ours = call(&body, &slots, &jar, 0, &mut Recorded::of(walk));
             // Gate A: the body and the body its graph says fill alike, with the replies the recording gave.
             let heard: Vec<(String, Option<usize>)> = match &ours {
                 Ok(called) => called.heard.clone(),
@@ -543,7 +543,7 @@ fn the_sites_tests_over_each_walks_recording() {
         let walked: std::collections::HashMap<String, String> = walks[0].asked.iter().cloned().collect();
         let second_value: std::collections::HashMap<String, String> = walks[1].asked.iter().cloned().collect();
         let jar = crate::lab::sighting::jar_of(&walks[0], sighting);
-        let verdict = verify(&body, &walked, Some(&second_value), &jar, 1_794_398_400_000, &mut crate::lab::site::Recorded { walk: &walks[0] });
+        let verdict = verify(&body, &walked, Some(&second_value), &jar, 1_794_398_400_000, &mut crate::lab::site::Recorded::of(&walks[0]));
         if verdict.checks.iter().any(|(t, o)| *t == Test::WalksOwnValue && o.held()) {
             judged += 1;
         }
