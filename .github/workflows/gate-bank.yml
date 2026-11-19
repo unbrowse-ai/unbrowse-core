@@ -2,7 +2,7 @@
 # model as the client and as the judge (test-banks/gate/run_gate.py; AGENTS.md, "The task gate and the 13 November
 # rule").
 #
-#   push to staging       the slice (test-banks/gate/slice.json): six tasks right on staging on 17 Nov 2026. Red on a
+#   push to staging/main  the slice (test-banks/gate/slice.json): six tasks right on staging on 17 Nov 2026. Red on a
 #                         confident wrong answer, or on a slice task right on the reference that is not right now
 #                         ("changed" until a person re-reads that site by hand)
 #   nightly, on staging   the whole bank: a number to read, and the floor's early warning
@@ -22,7 +22,7 @@ name: Gate bank
 
 on:
   push:
-    branches: [staging, "release/**"]
+    branches: [staging, main, "release/**"]
   schedule:
     - cron: '47 18 * * *'
   workflow_dispatch:
@@ -42,13 +42,13 @@ permissions: {}
 jobs:
   bank:
     if: github.event_name != 'schedule' || github.ref == 'refs/heads/staging'
-    name: Gate bank (${{ (inputs.scope == 'slice' || github.ref == 'refs/heads/staging' && github.event_name == 'push') && 'slice' || 'full' }})
+    name: Gate bank (${{ (inputs.scope == 'slice' || github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) && 'slice' || 'full' }})
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 300
     permissions:
       contents: read
     env:
-      SCOPE: ${{ (inputs.scope == 'slice' || github.ref == 'refs/heads/staging' && github.event_name == 'push') && 'slice' || 'full' }}
+      SCOPE: ${{ (inputs.scope == 'slice' || github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) && 'slice' || 'full' }}
       CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

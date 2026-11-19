@@ -86,10 +86,13 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertNotRegex(text, r"(?m)^\s*pull_request(?:_[a-z_]+)?:", str(workflow))
             self.assertNotRegex(text, r"(?i)pull_request\.head|refs/pull/|github\.event\.pull_request\.head")
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
-        # Nightly and by hand on staging: no push starts it, and no pull request.
+        # A push to staging or main (trusted code someone with write access put there), nightly, and by hand: never a
+        # pull request, and no other branch's push.
         self.assertIn("schedule:", qa)
-        self.assertNotRegex(qa, r"(?m)^  push:")
-        self.assertNotIn("pull_request:", qa)
+        self.assertRegex(qa, r"(?m)^  push:\n    branches: \[staging, main\]\n")
+        self.assertNotIn("pull_request", qa.split("\njobs:")[0].split("\non:")[1])
+        self.assertNotRegex(qa, r"(?m)^\s*pull_request(?:_target)?:")
+        self.assertIn("cancel-in-progress: true", qa)
         # It posts on no pull request, so no job of it holds a permission to: its report goes in the run's summary.
         self.assertNotIn("pull-requests: write", qa)
         self.assertNotIn("gh pr comment", qa)
