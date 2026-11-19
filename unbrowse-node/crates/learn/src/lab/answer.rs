@@ -139,6 +139,24 @@ impl<'a> Two<'a> {
         saying(&own, &self.asked)
     }
 
+    /// Whether the second walk met the site's door where call `i` of the first was answered with its page: the call
+    /// paired with a page that runs code and says nothing, or with a refusal ([`crate::page::a_door`]). A door is no
+    /// second sighting of the page: the site never showed this walk what it would have answered, so the experiment
+    /// did not run for it, and what it answered says nothing of the page.
+    pub fn answered_by_the_door(&self, i: usize) -> bool {
+        let Some(there) = self.paired.get(&i).and_then(|j| self.second.exchanges.get(*j)) else { return false };
+        there.is_main_document() && crate::page::a_door(there.status, there.response_body.as_deref().unwrap_or_default(), &there.url)
+    }
+
+    /// How many lines of what `i` answered as a page say back what its page was asked, read as the page's own text
+    /// alone: not its title, its links, nor the state it was built from. A search page sets each result on a line of
+    /// its own; a page that only sends the value back in its address or in its search box says it nowhere.
+    pub fn text_lines_back(&self, i: usize) -> usize {
+        let Some(answer) = answer_of(&self.first.exchanges[i]) else { return 0 };
+        let text = answer["text"].as_str().unwrap_or_default();
+        saying(&said_lines(&Value::String(text.to_string()), &[]), &self.asked)
+    }
+
     /// Whether the two walks speak against call `i` of the first as an answer: the second walk made it too, and
     /// either it answered the same for both values, or its reply changed and still says nothing of its own of what its
     /// page was asked (a map beside the results changes with the city and names no hotel; a menu that lists the word
@@ -164,6 +182,10 @@ impl<'a> Two<'a> {
     /// (`Flights from SIN to BKK` drawn as `singapore to bangkok`, a word translated, a code written out), so a page
     /// whose own document changed with the value has answered it where no call says it back. A data call is only such
     /// evidence with the word on two lines of its own, a page's own rendering being the whole answer.
+    ///
+    /// A page whose walk the site's door answered was never walked: the second walk met a wall where the page was, so
+    /// it says nothing of what the page would answer, and the first walk's own page stands where its text sets the
+    /// results of what it was asked on two lines or more ([`Two::answered_by_the_door`], [`Two::text_lines_back`]).
     pub fn settle(&self, candidates: &[(usize, bool)]) -> Result<usize, Unsettled> {
         if self.asked.is_empty() {
             return Err(Unsettled::AskedAlike);
@@ -171,15 +193,28 @@ impl<'a> Two<'a> {
         let told: Vec<(usize, bool, Told)> = candidates.iter().map(|(i, page)| (*i, *page, self.told(*i))).collect();
         let deaf = told.iter().filter(|(_, _, t)| *t == Told::Deaf).count();
         let lines: Vec<(usize, bool, usize)> = told.iter().filter(|(_, _, t)| *t == Told::Hears).map(|(i, page, _)| (*i, *page, self.own_lines_back(*i))).collect();
+        let heard: Vec<(usize, bool, usize)> = lines.iter().copied().filter(|(_, _, lines)| *lines >= 2).collect();
+        // A walk the door answered where the page was was never walked: the door is no second sighting, so no reply of
+        // the other walk can say what this page answered. The page whose own text sets the results of what it was asked,
+        // on two lines or more, answered the search by itself; a page that sends the value back in its address or its
+        // search box alone is the site's form, not its answer.
+        let the_door_never_saw = || {
+            candidates.iter().find(|(i, page)| *page && self.answered_by_the_door(*i) && self.text_lines_back(*i) >= 2).map(|(i, _)| *i)
+        };
         if lines.is_empty() {
+            if let Some(i) = the_door_never_saw() {
+                return Ok(i);
+            }
             return Err(Unsettled::NoneHeard { deaf });
         }
-        let heard: Vec<(usize, bool, usize)> = lines.iter().copied().filter(|(_, _, lines)| *lines >= 2).collect();
         let Some(most) = heard.iter().map(|(_, _, lines)| *lines).max() else {
             // No call says the value back, and a page that heard may still have answered: it says it in its own
             // words, and its own rendering changing with the value is what says so.
             if let Some((i, _, _)) = lines.iter().find(|(_, page, _)| *page) {
                 return Ok(*i);
+            }
+            if let Some(i) = the_door_never_saw() {
+                return Ok(i);
             }
             return Err(Unsettled::NoneSaysItBack { heard: lines.len(), most: lines.iter().map(|(_, _, n)| *n).max().unwrap_or(0) });
         };
@@ -535,6 +570,61 @@ mod tests {
             Err(Unsettled::NoneSaysItBack { heard: 1, most: 0 }),
             "what the walks settled is said: a call that hears and says nothing back is not the answer"
         );
+    }
+
+    /// A walk that met the site's door where the page was was never walked: the door is no second sighting of the
+    /// page, so the experiment did not run for it and nothing of the second walk says the page answered nothing. The
+    /// page whose own text sets each result of what it was asked is the answer (eBay serves its results in the page
+    /// and walls the second walk); a page that only sends the value back in its address, or in its search box, is the
+    /// site's form, and a walk the door never stopped still leaves the two walks unsettled.
+    #[test]
+    fn a_page_the_other_walks_door_refused_is_answered_by_its_own_text() {
+        // The results the page serves: a line for each record, as eBay's search page has them.
+        let results = |word: &str| {
+            let kinds = if word == "brass" { ["table lamp", "door knocker", "candle holder", "picture frame"] } else { ["mixing bowl", "storage jar", "flower vase", "water carafe"] };
+            let items: String = (0..8).map(|n| format!("<li><a href='/p/{word}{n}'>{word} {} number {n}</a></li>", kinds[n % 4])).collect();
+            format!("<html><head><title>{word} | search</title></head><body><main><h1>Results for {word}</h1><ul>{items}</ul></main></body></html>")
+        };
+        let page = |word: &str, body: String| {
+            let mut e = get(&format!("https://shop.example/s?q={word}"), &body);
+            e.response_mime = "text/html".into();
+            e.resource_type = Some("Document".into());
+            e.main_frame = Some(true);
+            e
+        };
+        // The site's door: a refusal where the page was, saying nothing of the search.
+        let door = |word: &str| {
+            let mut e = get(&format!("https://shop.example/s?q={word}"), "<html><body><p>Access denied: a check is running</p></body></html>");
+            e.status = 403;
+            e.response_mime = "text/html".into();
+            e.resource_type = Some("Document".into());
+            e.main_frame = Some(true);
+            e
+        };
+        let results_page = trace(vec![page("brass", results("brass"))]);
+        let stopped = trace(vec![door("glass")]);
+        let bounced = [walk(&results_page, &[("q", "brass")]), walk(&stopped, &[("q", "glass")])];
+        assert!(Two::of(&bounced[0], &bounced[1]).answered_by_the_door(0), "the second walk met the door where the page was");
+        assert_eq!(Two::of(&bounced[0], &bounced[1]).told(0), Told::Unseen, "a door is no sighting, so it is not heard either");
+        assert_eq!(settle(&bounced), Ok(0), "the page its own text answers the search with");
+
+        // The same page with the value only in its title, its address and its search box: the site's form, not its
+        // answer, whatever the door did.
+        let form = |word: &str| {
+            format!("<html><head><title>{word} | search</title></head><body><main><form><input name=q value='{word}'/></form><p>Type a word to search.</p></main></body></html>")
+        };
+        let form_page = trace(vec![page("brass", form("brass"))]);
+        let bounced = [walk(&form_page, &[("q", "brass")]), walk(&stopped, &[("q", "glass")])];
+        assert_eq!(settle(&bounced), Err(Unsettled::NoneHeard { deaf: 0 }), "an echo of the ask is no answer");
+
+        // And where no door stopped the second walk, the page it served for another value is a sighting: two shells
+        // answered the same for both, so the walks settle nothing, and no door is there to say why.
+        let shell = "<html><head><title>Search results</title></head><body><main><h1>Search</h1><p>loading results…</p><p>this page needs its code to run</p><p>one moment please</p><a href='/about'>about this shop</a></main></body></html>";
+        let one = trace(vec![page("brass", shell.to_string())]);
+        let two = trace(vec![page("glass", shell.to_string())]);
+        let walked = [walk(&one, &[("q", "brass")]), walk(&two, &[("q", "glass")])];
+        assert!(!Two::of(&walked[0], &walked[1]).answered_by_the_door(0), "the page itself answered the second walk");
+        assert_eq!(settle(&walked), Err(Unsettled::NoneHeard { deaf: 1 }), "a shell is a sighting, and it says the page answered nothing");
     }
 
     /// A call that posts what the page showed says the value back as often as the search that read it: the call that
