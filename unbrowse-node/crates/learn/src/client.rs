@@ -136,7 +136,9 @@ pub struct RouteClient {
 }
 
 impl RouteClient {
-    pub fn new(graph: Graph) -> Self {
+    pub fn new(mut graph: Graph) -> Self {
+        // A graph read without its page's code (a listing's) runs with it: the signing bridge boots on it.
+        graph.rejoined();
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
@@ -2662,6 +2664,45 @@ fn a_drift(e: &ReplayError) -> bool {
         ReplayError::NotAnAnswer { challenge, .. } => !challenge,
         ReplayError::ShapeMismatch { .. } | ReplayError::SourceMissing { .. } => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod apart_tests {
+    use super::*;
+
+    fn whole(at: &std::path::Path) -> Option<Graph> {
+        serde_json::from_slice(&std::fs::read(at).ok()?).ok()
+    }
+
+    /// A graph read without its page's code (a listing's, UNB-139) writes none of it and takes it back from its file
+    /// whenever it runs, made into a client directly or through a body set beside it.
+    #[test]
+    fn a_graph_read_apart_runs_with_its_page_code() {
+        crate::graph::set_rejoin(whole);
+        let dir = std::env::temp_dir().join(format!("unbrowse-apart-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = dir.join("graph.json");
+        let script = crate::signing::Script { url: "https://shop.example/app.js".into(), body: "function sign(){}".into() };
+        let graph = Graph { scripts: vec![script.clone()], page_html: Some("<html>kept</html>".into()), ..Graph::default() };
+        std::fs::write(&at, serde_json::to_vec(&graph).unwrap()).unwrap();
+
+        let mut light = graph.clone();
+        assert!(light.set_apart(&at));
+        let said = serde_json::to_string(&light).unwrap();
+        assert!(!said.contains("function sign") && !said.contains("kept"), "a graph read apart writes none of its code: {said}");
+
+        let client = RouteClient::new(light.clone());
+        assert_eq!(client.graph.scripts, vec![script.clone()], "a client runs with the page's code");
+        assert_eq!(client.graph.page_html.as_deref(), Some("<html>kept</html>"));
+        assert!(client.graph.apart.is_none());
+
+        let beside = crate::body::skeleton_beside(&crate::body::from_graph(&light, "shop.example"), &light);
+        assert_eq!(RouteClient::new(beside).graph.scripts, vec![script], "and so does one made from its body");
+
+        let mut plain = Graph::default();
+        assert!(!plain.set_apart(&at) && plain.apart.is_none(), "a graph with no code is left whole");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
