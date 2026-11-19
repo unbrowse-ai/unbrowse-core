@@ -853,11 +853,17 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             fell_back.push(format!("the site no longer answered the route as it was learned ({why}); the walk of its page answers, and the route is learned again from it"));
         }
     }
-    // One that may open no browser learns nothing again: the route is marked drifted, as its life now stands.
+    // One that may open no browser learns nothing again: the route is marked drifted, as its life now stands. So is
+    // one whose ask walks no page after it while the node's own mends are held (`own_asks::Ask::Heal`): a walk of the
+    // route's plan inside the call is a site request nobody asked for.
+    let mends_held = !browser_shut() && !crate::learn::repair::walk_behind() && own_asks::held(own_asks::Ask::Heal);
     if let Some(why) = drifted.as_deref().filter(|_| !ok && browser_shut()) {
         crate::learn::repair::drifted(&route, why, "the call may open no browser, so nothing learns it again");
     }
-    if let Some(why) = drifted.filter(|_| !ok && !browser_shut() && !crate::learn::repair::walk_behind()) {
+    if let Some(why) = drifted.as_deref().filter(|_| !ok && mends_held) {
+        crate::learn::repair::drifted(&route, why, "no walk of its page follows the call, and the node's own mends are held, so nothing learns it again");
+    }
+    if let Some(why) = drifted.filter(|_| !ok && !browser_shut() && !crate::learn::repair::walk_behind() && !mends_held) {
         match crate::learn::learned_again(&route, &values, who, node.as_deref()) {
             Ok(again) => {
                 eprintln!("   [call] {}: the site drifted, so the route was learned again from its plan, as {}", route.id, again.id);

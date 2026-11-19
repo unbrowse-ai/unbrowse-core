@@ -167,6 +167,16 @@ impl RouteClient {
         self.drifted.as_deref()
     }
 
+    /// Whether `failed` says the site drifted (`a_drift`) on a call learning again (`learning_again`): what it answered
+    /// is kept (`drifted`) and said on the log.
+    fn says_it_drifted(&mut self, failed: &Result<Value, ReplayError>) -> bool {
+        let Some(e) = failed.as_ref().err().filter(|e| self.learn_again && a_drift(e)) else { return false };
+        let why = e.to_string().chars().take(200).collect::<String>();
+        eprintln!("   [call] the site drifted ({why}): the route is learned again, not healed in place");
+        self.drifted = Some(why);
+        true
+    }
+
     /// Runs the body the route was learned as (`stored`) where it says what the graph cannot: the graph as it stands,
     /// said as a body, with the stored body's holes a graph cannot say laid over it (`body::overlay`), so every pass
     /// the node made on the graph after the learn is in what runs. Each step's request is that body's
@@ -1139,9 +1149,12 @@ impl RouteClient {
             });
             return (first, first_ledger);
         }
-        // Held, nothing of the node's own mends the call: it fails as it failed (`holding_the_heal`).
+        // Held, nothing of the node's own mends the call: it fails as it failed (`holding_the_heal`). A drift is still
+        // said: saying it asks the site nothing, and the caller learns the route again from a walk of its own.
         if self.heal_held {
-            eprintln!("   [own-ask] held: heal at RouteClient::call_with_ledger");
+            if !self.says_it_drifted(&first) {
+                eprintln!("   [own-ask] held: heal at RouteClient::call_with_ledger");
+            }
             return (first, first_ledger);
         }
         // The call failed. If the site has drifted — a step now answers 422, a
@@ -1193,13 +1206,8 @@ impl RouteClient {
         }
         // Where the site drifted and the route can be learned again, it is not healed in place: the call fails here,
         // before any browser walks, and says so. The caller learns the route again as a new one.
-        if self.learn_again {
-            if let Some(e) = first.as_ref().err().filter(|e| a_drift(e)) {
-                let why = e.to_string().chars().take(200).collect::<String>();
-                eprintln!("   [call] the site drifted ({why}): the route is learned again, not healed in place");
-                self.drifted = Some(why);
-                return (first, first_ledger);
-            }
+        if self.says_it_drifted(&first) {
+            return (first, first_ledger);
         }
         if self.browser.is_none() {
             return (first, first_ledger);
@@ -5419,6 +5427,18 @@ mod tests {
         let (answer, _) = client(false).call_with_ledger(&HashMap::new());
         assert!(answer.is_err());
         assert_eq!(*hits.lock().unwrap(), ["/api/search", "/"], "not held, the page is fetched again for a fresh session");
+    }
+
+    /// A drift is said whether the heal is held or not: saying it asks the site nothing more, and the caller learns
+    /// the route again from a walk of its own. Held, the site is still asked the call once and nothing after it.
+    #[test]
+    fn a_held_heal_still_says_the_site_drifted() {
+        let (port, hits) = site_counting(vec![("/api/search", 404, "application/json", r#"{"message":"Index gone does not exist"}"#), ("/", 200, "text/html", "<html><body>Shop</body></html>")]);
+        let mut client = RouteClient::new(one_read(&format!("http://127.0.0.1:{port}/api/search"))).with_root(&format!("http://127.0.0.1:{port}/"), "GET", "/api/search").learning_again().holding_the_heal();
+        let (answer, _) = client.call_with_ledger(&HashMap::new());
+        assert!(matches!(answer, Err(ReplayError::Failed { status: 404, .. })), "{answer:?}");
+        assert!(client.drifted().is_some_and(|why| why.contains("404")), "{:?}", client.drifted());
+        assert_eq!(*hits.lock().unwrap(), ["/api/search"], "the call alone, asked once");
     }
 }
 

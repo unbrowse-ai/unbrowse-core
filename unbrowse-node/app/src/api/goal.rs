@@ -242,6 +242,13 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 }
             };
             let standing = confirmation.standing;
+            // The confirming walk answered the ask, so a route its call found drifted is learned again from it: where
+            // the walk wrote a route (another, or the same call learned again), that one takes its place; where the
+            // route it was compared beside just stands, the repair ends with it as it was (`learn::repair::end`).
+            if let Some(begun) = call::walk_behind() {
+                let relearned = standing.id != route.id || standing.learned_at != route.learned_at;
+                crate::learn::repair::end(&begun, if relearned { Ok(&standing) } else { Err("the confirming walk left the route as it stood".into()) });
+            }
             // The browser's own answer for the value is the reply: the route that stands is noted beside it, and
             // called only where the walk made neither route's call.
             let answered = match confirmation.answer {
