@@ -219,8 +219,8 @@ page host and last failed call, as the node says them (an agent's own words neve
 whose issue was closed opens a new one. The node also reports a few problems it notices itself: a crash, an internal error, a route that still failed
 after its page was walked again.
 
-Reports are off until you turn them on (`unbrowse-node reports on`), since each becomes a public issue. Once on, they
-follow telemetry: off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever telemetry is.
+Reports are on by default in a release, as telemetry is, and turn off with one command (`unbrowse-node reports off`).
+They follow telemetry: off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever telemetry is.
 
 **An agent's report waits for you.** An agent writes its own words into a report, and a page it read can steer what it
 writes, so nothing an agent reports leaves until you have read it, scrubbed, in your window and sent it
@@ -229,7 +229,7 @@ or `report_discard`). The agent is told its report waits (`waiting_for_owner`). 
 words from a site, and are sent as before.
 
 ```bash
-unbrowse-node reports on         # opt in; `reports off` turns them off again
+unbrowse-node reports on         # back on after `reports off`
 unbrowse-node reports off        # kept in ~/.unbrowse/reports.json, and a running node stops at once; `unbrowse-node reports` shows the state
 UNBROWSE_REPORTS=0               # in the environment: off, whatever the file says
 ```
