@@ -737,7 +737,8 @@ impl Ref {
     /// [`fits_page`](Ref::fits_page) at fill time, where the page's full origin is known.
     pub fn fits(&self, host: &str) -> bool {
         let site = unbrowse_learn::identity::site_of(&self.site);
-        !site.is_empty() && unbrowse_learn::identity::site_of(host) == site
+        let there = unbrowse_learn::identity::site_of(host);
+        !site.is_empty() && (there == site || official_twins(&site, &there))
     }
 
     /// The port a port-scoped reference names (`example.org:2083` -> 2083), if any.
@@ -754,6 +755,21 @@ impl Ref {
         let Some(host) = u.host_str() else { return false };
         u.scheme() == "https" && self.fits(host) && self.port().is_none_or(|port| u.port() == Some(port))
     }
+}
+
+/// Sites one owner runs as one, a login of any of which the others take: a company's regional twins and its sign-in
+/// domain. Written by hand from what each publishes, never guessed from a shared name: a domain that only looks like
+/// one of these (`amazon.xyz`) is another site, and so is every site not listed.
+const OFFICIAL_SITES: &[&[&str]] = &[
+    &["amazon.com", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.it", "amazon.es", "amazon.ca", "amazon.co.jp", "amazon.com.au", "amazon.in", "amazon.sg"],
+    &["google.com", "youtube.com"],
+    &["microsoft.com", "live.com", "office.com", "microsoftonline.com"],
+    &["apple.com", "icloud.com"],
+];
+
+/// Whether sites `a` and `b` (registrable domains) are two of one official set.
+fn official_twins(a: &str, b: &str) -> bool {
+    OFFICIAL_SITES.iter().any(|set| set.contains(&a) && set.contains(&b))
 }
 
 /// The secret `r` names, for the node to type or send itself: the login's password, or its one-time code as of now.
@@ -2151,6 +2167,31 @@ mod tests {
         // A plain login fills any page on its site, any port.
         let g = Ref::parse("vault:github.com:me").unwrap();
         assert!(g.fits_page("https://github.com/") && g.fits_page("https://api.github.com:8443/"));
+    }
+
+    /// A login saved for one of a site's official domains (a regional twin: amazon.com and amazon.co.uk) fills on the
+    /// site's other official domains, over https, at the fill and on a route's requests; a look-alike of either, or a
+    /// site that merely shares a word with it, still gets nothing.
+    #[test]
+    fn a_login_saved_for_one_official_domain_fills_on_the_sites_other_official_domains() {
+        let com = Ref::parse("vault:amazon.com:me").unwrap();
+        for twin in ["amazon.co.uk", "www.amazon.de", "smile.amazon.co.jp", "amazon.com.au"] {
+            assert!(com.fits(twin), "{twin} is an official Amazon domain");
+        }
+        assert!(com.fits_page("https://www.amazon.co.uk/ap/signin") && !com.fits_page("http://www.amazon.co.uk/ap/signin"), "https only, as on its own site");
+        let uk = Ref::parse("vault:amazon.co.uk:me").unwrap();
+        assert!(uk.fits("amazon.com") && uk.fits("amazon.de"), "the other way round too");
+        for fake in ["amazon.co.uk.evil.example", "amazon.xyz", "amazon-co-uk.com", "amazoon.com", "notamazon.de", "amazon.evil.example", "co.uk"] {
+            assert!(!com.fits(fake) && !uk.fits(fake), "{fake} is no official Amazon domain");
+        }
+        let google = Ref::parse("vault:google.com:me").unwrap();
+        assert!(google.fits("accounts.youtube.com") && !google.fits("youtube.com.evil.example"));
+        let github = Ref::parse("vault:github.com:me").unwrap();
+        assert!(!github.fits("amazon.com") && !com.fits("github.com"), "a family stays its own");
+        assert!(!github.fits("githubusercontent.com"), "a site outside every family has only its own site");
+
+        assert!(may_carry(&com, "https://www.amazon.co.uk/ap/signin") && may_carry(&com, "wss://smile.amazon.de/socket"), "a route's request to a twin");
+        assert!(!may_carry(&com, "https://www.amazon.co.uk.evil.example/ap/signin") && !may_carry(&com, "http://www.amazon.co.uk/"), "a look-alike's request, or one in the clear");
     }
 
     #[test]
