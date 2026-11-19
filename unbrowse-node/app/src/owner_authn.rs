@@ -111,7 +111,7 @@ fn rp_fits(host: &str, rp_id: &str) -> bool {
         return true;
     }
     let site = site_of(&host);
-    !site.is_empty() && (rp == site || rp.ends_with(&format!(".{site}")))
+    !site.is_empty() && unbrowse_learn::identity::at_or_under(&rp, &site)
 }
 
 /// Whether a page at `origin` is one a passkey may be used from: https, or http on this machine.

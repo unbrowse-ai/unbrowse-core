@@ -2745,10 +2745,10 @@ mod tests {
     fn each_failure_is_told_in_its_own_words_and_counted_under_its_variant() {
         use unbrowse_learn::ReplayError as E;
         let url = || "https://shop.example/api/x".to_string();
-        let door = unbrowse_learn::graph::Door { kind: unbrowse_learn::graph::DoorKind::Cloudflare, statuses: vec![403], credential: Some("cf_clearance".into()), ttl: None, earn: unbrowse_learn::graph::Earn::BrowserOrOwner };
+        let door = unbrowse_learn::graph::Door { kind: unbrowse_learn::graph::DoorKind::Cloudflare, statuses: vec![403], credential: Some("cf_clearance".into()), ttl: None, earn: unbrowse_learn::graph::Earn::BrowserOrOwner, at: None };
         let loc = || unbrowse_learn::Loc::Header("x-sig".into());
         let said = |e: E| told(&e, 3);
-        let door_said = said(E::Door { step: 2, url: url(), status: 403, door: door.clone() });
+        let door_said = said(E::Door { step: 2, url: url(), status: 403, door: door.clone(), wall: None });
         assert!(door_said.starts_with("step 2 of 3 answered 403: the site's door") && door_said.contains("cf_clearance") && door_said.contains("the owner's hand"), "{door_said}");
         assert_eq!(said(E::NeedsBrowser { step: 1, url: url(), loc: loc() }), "step 1 of 3 needs a browser: the page computes a value it sends");
         assert_eq!(said(E::MissingInput("city".into())), "no value given for input `city`");
@@ -2766,7 +2766,7 @@ mod tests {
         assert_eq!(said(E::Failed { step: 2, url: url(), status: 401, body: String::new() }), "step 2 of 3 answered 401");
         assert_eq!(said(E::Failed { step: 3, url: url(), status: 503, body: String::new() }), "the site answered 503");
         let variant = |e: E| failure_variant(&e, 3);
-        assert_eq!(variant(E::Door { step: 2, url: url(), status: 403, door }), "Door: step 2 of 3 answered 403 (Cloudflare)");
+        assert_eq!(variant(E::Door { step: 2, url: url(), status: 403, door, wall: None }), "Door: step 2 of 3 answered 403 (Cloudflare)");
         assert_eq!(variant(E::SourceMissing { step: 2, url: url(), loc: loc() }), "SourceMissing: step 2 of 3");
         assert_eq!(variant(E::UnsupportedBody { step: 1, url: url() }), "UnsupportedBody: step 1 of 3");
         assert_eq!(variant(E::BreaksBody { step: 2, url: url(), part: "file".into() }), "BreaksBody: step 2 of 3");
