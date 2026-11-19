@@ -15319,6 +15319,22 @@ mod tests {
         }
     }
 
+    /// iOS and Safari, the device providers, are not refused: each goes to its own device's launch. Here, with no
+    /// Xcode, each fails on its own tool, never on the remote-provider refusal.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_device_provider_launches_its_own_device() {
+        for (provider, tool) in [("ios", "xcrun simctl"), ("IOS", "xcrun simctl"), ("safari", "safaridriver")] {
+            let mut state = super::DaemonState::new();
+            let err = super::handle_launch(&json!({ "action": "launch", "provider": provider }), &mut state)
+                .await
+                .unwrap_err();
+            assert!(err.contains(tool), "{provider}: {err}");
+            assert!(!err.contains("is disabled in the Unbrowse build"), "{provider}: {err}");
+            assert!(state.effective_ca_cert.is_none() && state.browser.is_none(), "{provider}");
+        }
+    }
+
     #[tokio::test]
     async fn explicit_input_mode_sets_session_default() {
         let _runtime_browser = crate::test_utils::RUNTIME_BROWSER.lock().await;
