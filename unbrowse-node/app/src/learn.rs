@@ -5876,15 +5876,8 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             page_detoured(&w.trace, url)
                 .or_else(|| walk_met_a_clearable_check(&w.trace, &site).then(|| "the site's check turned the page's own ask away".to_string()))
         });
-        if let Some(why) = sent {
-            match crate::import::when_signed_out(&host) {
-                Some(Ok(kept)) => {
-                    eprintln!("   [learn] {why}; took in the owner's browser session for {} ({} cookies) and walked the page again", kept.host, kept.cookies);
-                    view = walk_as(walks, url, id, who, eye)?;
-                }
-                Some(Err(none)) => eprintln!("   [learn] {why}; the owner's browser holds no session for it: {none}"),
-                None => {}
-            }
+        if let Some(again) = crate::import::again_signed_in("learn", sent.as_deref(), &host, crate::import::when_signed_out, || walk_as(walks, url, id, who, eye)) {
+            view = again?;
         }
     }
     // What the site's answers on this walk say of how many asks it has left (`budget`).
@@ -7543,6 +7536,11 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 }
 
 mod checked;
+// Tests of the walk and keep path, apart from `tests` so two writers don't share one module (UNB-208).
+#[cfg(test)]
+mod cov_walk;
+#[cfg(test)]
+mod cov_pick;
 pub(crate) mod confirm;
 pub(crate) mod sighted;
 mod experiment;
@@ -12735,6 +12733,112 @@ $(document).ready(function() {
         let text = serde_json::to_string(&seen).unwrap();
         assert!(!text.contains("hunter2") && !text.contains("secret") && !text.contains("hits"));
         assert!(text.contains(r#""method":"POST""#) && text.contains(r#""sort":"data""#) && text.contains(r#""sort":"noise""#));
+    }
+
+    /// A walk past a bot wall, as the owner's window watches it (L12): the refused page and what the wall fetched while
+    /// it decided are the door's, and from the page the site let the walk through to on, the site's calls are its data,
+    /// not more of the door. A page refused later in the walk is the door again.
+    #[test]
+    fn the_window_reads_what_follows_a_door_as_the_sites_data() {
+        let dir = std::env::temp_dir().join(format!("eye-door-{}-{}", std::process::id(), store::now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("w.jsonl");
+        let req = |id: &str, url: &str, kind: &str| {
+            let frame = if kind == "Document" { "F1" } else { "" };
+            format!("{}\n", serde_json::json!({ "type": "request", "requestId": id, "method": "GET", "url": url, "resourceType": kind, "frameId": frame, "headers": {} }))
+        };
+        let res = |id: &str, url: &str, mime: &str, status: u16| format!("{}\n", serde_json::json!({ "type": "response", "requestId": id, "url": url, "status": status, "mimeType": mime, "headers": {}, "body": "{}" }));
+        let lines = [
+            req("1", "https://shop.example/search?q=lamp", "Document"),
+            res("1", "https://shop.example/search?q=lamp", "text/html", 403),
+            req("2", "https://shop.example/door/probe", "XHR"),
+            res("2", "https://shop.example/door/probe", "application/json", 200),
+            req("3", "https://shop.example/search?q=lamp", "Document"),
+            res("3", "https://shop.example/search?q=lamp", "text/html", 200),
+            req("4", "https://shop.example/api/search?q=lamp", "XHR"),
+            res("4", "https://shop.example/api/search?q=lamp", "application/json", 200),
+            req("5", "https://shop.example/next", "Document"),
+            res("5", "https://shop.example/next", "text/html", 429),
+            req("6", "https://shop.example/door/again", "XHR"),
+            res("6", "https://shop.example/door/again", "application/json", 200),
+        ];
+        std::fs::write(&log, lines.concat()).unwrap();
+        let seen = Mutex::new(Vec::new());
+        let eye = |e: Eye| {
+            if let Eye::Seen { path, sort, .. } = e {
+                seen.locked().push((path, sort));
+            }
+        };
+        follow(&log, "w", "shop.example", None, &AtomicBool::new(true), &eye);
+        let _ = std::fs::remove_dir_all(&dir);
+        let seen = seen.into_inner().unwrap();
+        let sorts: Vec<(&str, &str)> = seen.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+        assert_eq!(
+            sorts,
+            [("/search", "gate"), ("/door/probe", "gate"), ("/search", "page"), ("/api/search", "data"), ("/next", "gate"), ("/door/again", "gate")],
+            "the door is what the wall fetched; what follows it is the site's"
+        );
+    }
+
+    /// What a walk's door fetched while it decided is no candidate for the answer, however much it reads like data; the
+    /// site's call after the door let the walk through is (L12).
+    #[test]
+    fn a_call_after_the_door_is_a_candidate_and_the_doors_own_is_not() {
+        let url = "https://shop.example/search?q=lamp";
+        let mut refused = walked("GET", url, "<html><body><h1>One moment</h1><p>Checking your browser before you reach shop.example</p></body></html>", true);
+        refused.status = 403;
+        // Fetched while the door decided, and as readable as the site's own answer: only where it sat says it is the door's.
+        let probe = walked("GET", "https://shop.example/api/prefetch?q=lamp", r#"{"results":[{"id":"c-1001","name":"lamp one"},{"id":"c-1002","name":"lamp two"}],"total":2}"#, false);
+        let page = walked("GET", url, "<html><body><h1>Lamps</h1><ul><li>Desk lamp</li></ul></body></html>", true);
+        let api = walked("GET", "https://shop.example/api/search?q=lamp", r#"{"results":[{"id":"p-1","name":"Desk lamp"},{"id":"p-2","name":"Floor lamp"}]}"#, false);
+        let trace = Trace { exchanges: vec![refused, probe, page, api], inputs: walk_inputs(url, &[], &[]) };
+        let view = view_of("t", url, &site_of("shop.example"), &trace, 0);
+        let offered: Vec<usize> = view.candidates.iter().map(|c| c.index).collect();
+        assert!(offered.contains(&3), "the site's call after the door: {offered:?}");
+        assert!(!offered.contains(&1) && !offered.contains(&0), "nothing the door fetched: {offered:?}");
+        assert_eq!(view.gates, ["shop.example"]);
+    }
+
+    /// A walk the site sent to its sign-in, naming the page to come back to, takes in the owner's browser session and
+    /// walks the page again (L21). A walk that reached its page opens no browser of the owner's.
+    #[test]
+    fn a_walk_sent_to_a_sign_in_is_walked_again_with_the_owners_session() {
+        let url = "https://app.example/orders";
+        let login = walked("GET", "https://app.example/login?next=%2Forders", r#"<html><body><form><input name="email"><input type="password" name="pw"></form></body></html>"#, true);
+        let sent = page_detoured(&Trace { exchanges: vec![login], inputs: Vec::new() }, url);
+        assert!(sent.is_some(), "the walk was sent to the sign-in");
+        let mut walked_again = 0;
+        let again = crate::import::again_signed_in("learn", sent.as_deref(), "app.example", |_| Some(Ok(crate::import::Kept { host: "app.example".into(), cookies: 2, profiles: 1, profile_error: None })), || {
+            walked_again += 1;
+            "the orders page"
+        });
+        assert_eq!((again, walked_again), (Some("the orders page"), 1));
+        let orders = walked("GET", url, "<html><body><h1>Your orders</h1></body></html>", true);
+        let reached = page_detoured(&Trace { exchanges: vec![orders], inputs: Vec::new() }, url);
+        let not_again = crate::import::again_signed_in("learn", reached.as_deref(), "app.example", |_| -> Option<Result<crate::import::Kept, String>> { unreachable!("the page was reached") }, || "x");
+        assert_eq!(not_again, None);
+    }
+
+    /// An account holder's walk, signed in (L24): the page and its call carry the owner's session cookie and token, and
+    /// the call names their account. The route is mapped and kept here; what leaves the machine, the recipe, carries
+    /// none of the session and names the account only as the caller's input, so another holder runs it under theirs.
+    #[test]
+    fn a_signed_in_route_is_mapped_and_only_its_scrubbed_recipe_leaves() {
+        let (sid, token, account) = ("s3ss10n9f8e7d6c5b4a3", "tok_live_7Hq2Lr9Xw4Kp8Zm3", "48213977");
+        let root = "https://app.shop.example/account/orders";
+        let mut page = walked("GET", root, "<html><body><h1>Your orders</h1></body></html>", true);
+        page.request_headers.push(("cookie".into(), format!("sid={sid}")));
+        let mut api = walked("GET", &format!("https://app.shop.example/api/accounts/{account}/orders"), r#"{"orders":[{"id":"o-1001","item":"Desk lamp","total":"39.00"},{"id":"o-1002","item":"Shade","total":"12.00"}]}"#, false);
+        api.request_headers.push(("cookie".into(), format!("sid={sid}")));
+        api.request_headers.push(("authorization".into(), format!("Bearer {token}")));
+        let trace = Trace { exchanges: vec![page, api], inputs: walk_inputs(root, &[], &[]) };
+        let route = route_of(&trace, 1, "list my orders", root, true, &[], &[], Some(&[root.to_string()])).expect("the signed-in call is mapped");
+        let recipe = crate::recipe::of_route(&route).expect("and shared");
+        let out = String::from_utf8(crate::recipe::canonical(&recipe)).unwrap();
+        for (what, value) in [("session cookie", sid), ("token", token), ("account", account)] {
+            assert!(!out.contains(value), "the owner's {what} left the machine: {out}");
+        }
+        assert_ne!(recipe.session, crate::recipe::SessionType::None, "the call runs under the caller's own session: {out}");
     }
 
     /// A page the walk saw refused, an answer that says it failed, a HEAD with no body, and a sign-in page the site
