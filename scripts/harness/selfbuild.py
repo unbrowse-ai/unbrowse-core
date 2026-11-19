@@ -45,7 +45,7 @@ VERIFY = os.path.join(REPO, 'skills', 'verify-unbrowse', 'scripts', 'unbrowse-ve
 XRAY = os.path.join(REPO, 'scripts', 'xray', 'route-xray.py')
 BANK = os.path.join(REPO, 'test-banks', 'gate', 'bank.json')
 OWNER_PORT = 7788
-sys.path.insert(0, os.path.join(REPO, 'scripts', 'xray'))
+sys.path[:0] = [HERE, os.path.join(REPO, 'scripts', 'xray')]
 import xray_why as Y  # noqa: E402  the closed set of causes, read here and nowhere else
 
 COLUMNS = ('ts', 'site', 'phase', 'decision', 'why', 'evidence', 'result')
