@@ -1154,6 +1154,8 @@ pub fn skeleton_beside(body: &route::Route, graph: &Graph) -> Graph {
     skeleton.scripts = graph.scripts.clone();
     skeleton.api = graph.api.clone();
     skeleton.page_origin = graph.page_origin.clone().or(skeleton.page_origin);
+    // Read without them (a listing's graph), they are taken back from the same route file when the graph runs.
+    skeleton.apart = graph.apart.clone();
     skeleton
 }
 
