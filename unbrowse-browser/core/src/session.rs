@@ -118,6 +118,32 @@ mod tests {
     // session shape and the capture reader.
     use super::*;
 
+    /// Where a tab's frames are, read from the browser's own frame tree: every frame, nested ones included, the tab's
+    /// own first, each with the fragment Chrome reports apart and its id. A frame the tree gives no address or id for
+    /// is left out rather than made up.
+    #[test]
+    fn a_tabs_frames_are_read_from_its_frame_tree() {
+        let tree = serde_json::json!({
+            "frame": { "id": "F1", "url": "chrome://new-tab-page/" },
+            "childFrames": [
+                { "frame": { "id": "F2", "url": "chrome-untrusted://new-tab-page/one-google-bar", "urlFragment": "#x=1" },
+                  "childFrames": [{ "frame": { "id": "F3", "url": "about:blank" } }] },
+                { "frame": { "id": "F4" } },
+                { "frame": { "id": "F5", "url": "https://example.com/" } }
+            ]
+        });
+        assert_eq!(
+            frames_of_tree(&tree),
+            vec![
+                ("chrome://new-tab-page/".to_string(), "F1".to_string()),
+                ("chrome-untrusted://new-tab-page/one-google-bar#x=1".to_string(), "F2".to_string()),
+                ("about:blank".to_string(), "F3".to_string()),
+                ("https://example.com/".to_string(), "F5".to_string()),
+            ]
+        );
+        assert!(frames_of_tree(&serde_json::json!({})).is_empty());
+    }
+
     /// A reply the page's script read whose bytes are no text is kept as those bytes, in base64, and the HAR says so;
     /// bytes nobody's script read (an image) are kept as before, which is not at all, and so are bytes past the cap.
     /// A line from before carries no encoding and reads as it did.
@@ -2034,6 +2060,14 @@ async fn mint_at(opts: MintOptions, asked: u8) -> Result<MintedSession, String> 
         return Err("no attachable page target".to_string());
     }
 
+    // A browser this walk launched opens on a page of its own choosing (a profile's new tab page, with frames of its
+    // own inside it). The walk starts from a blank tab, as one opened in someone else's browser does: nothing the
+    // browser showed by itself is in the walk's record, and every address in it is one the walk went to.
+    if own_tab.is_none() {
+        if let Err(e) = client.send_command("Page.navigate", Some(serde_json::json!({ "url": "about:blank" })), Some(&session_id)).await {
+            eprintln!("[mint] the walk's tab wasn't cleared before the walk: {e}");
+        }
+    }
     let walked = walk_tab(&client, &session_id, &mut chrome, &opts, asked).await;
     // The tab the walk opened in someone else's browser closes with the walk: a burst of walks must not leave a tab
     // each. Only a door left for a person to pass keeps its tab open: a plain refusal or a page that never answered
@@ -2332,6 +2366,19 @@ async fn walk_tab(
         // with a line that counts them (`addresses_end`): a reader takes the record as whole only with that line.
         log.write(serde_json::json!({ "type": "addresses", "recorded": true, "t": now_secs() }));
     }
+    // Where the walk's tab already is as the record opens: its frames at the address it was handed with (a fresh
+    // browser's new tab page and the frames inside it), whose requests are still on their way into the record. Read
+    // from the browser, never assumed; a tab whose frames can't be read records none, and its requests stay
+    // unaccounted for.
+    let mut addresses_at_open: u64 = 0;
+    if let Some(log) = log.as_mut() {
+        if let Ok(tree) = client.send_command("Page.getFrameTree", Some(serde_json::json!({})), Some(&session_id)).await {
+            for (url, frame) in frames_of_tree(tree.get("frameTree").unwrap_or(&tree)) {
+                log.write(serde_json::json!({ "type": "address", "t": now_secs(), "url": url, "session": null, "frame": frame }));
+                addresses_at_open += 1;
+            }
+        }
+    }
     // Wait for the door, not for the clock: a challenge page runs its own
     // script and reloads when it passes, so a fixed wait harvests the
     // challenge. Poll the document until it is no longer a challenge (or the
@@ -2374,7 +2421,9 @@ async fn walk_tab(
 
     let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
     // How many address and target lines the walk wrote: its closing line says so.
-    let mut addresses_written: u64 = 0;
+    let mut addresses_written: u64 = addresses_at_open;
+    // The sessions of targets the walk's own code attached at the browser's root: never the page's.
+    let mut walks_own: std::collections::HashSet<String> = std::collections::HashSet::new();
     // The body text this walk keeps, in all (`WALK_BODIES_CAP`).
     let mut kept_bodies = KeptBodies::default();
     // The session each logged request came from: its body is read on that session, not the page's.
@@ -2481,6 +2530,18 @@ async fn walk_tab(
                     missed += 1;
                     continue;
                 }
+                // A target attached at the browser's root is one this walk's own code opened and asked (the page it
+                // reads the browser's identity on): the page's frames and workers attach under the page's session. It
+                // is not where the page was, and nothing of it goes in the record.
+                if msg.session_id.is_none() && msg.text.contains("\"Target.attachedToTarget\"") {
+                    if let Some(child) = serde_json::from_str::<serde_json::Value>(&msg.text).ok().and_then(|v| v.pointer("/params/sessionId").and_then(|x| x.as_str()).map(String::from)) {
+                        walks_own.insert(child);
+                    }
+                    continue;
+                }
+                if walks_own.contains(&event_session) {
+                    continue;
+                }
                 // A session attaching (its network and code are turned on by the walk's own task, `_attaching`): an
                 // out-of-process frame says where it navigates only once asked to, so every address the walk's browser
                 // was at is recorded, a frame's included. The target's own address as it attached, and whether its moves
@@ -2492,12 +2553,24 @@ async fn walk_tab(
                             let info = v.pointer("/params/targetInfo").cloned().unwrap_or_default();
                             let kind = info.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
                             let navigates = matches!(kind.as_str(), "iframe" | "page");
-                            let enabled = !navigates || client.send_command("Page.enable", Some(serde_json::json!({})), Some(child)).await.is_ok();
+                            let enabled = if navigates { client.send_command("Page.enable", Some(serde_json::json!({})), Some(child)).await.map(|_| ()).map_err(|e| e.to_string()) } else { Ok(()) };
                             if let Some(log) = log.as_mut() {
                                 log.write(serde_json::json!({ "type": "target", "t": now_secs(), "session": child, "kind": kind, "url": info.get("url").cloned().unwrap_or_default() }));
                                 addresses_written += 1;
-                                if !enabled {
-                                    log.write(serde_json::json!({ "type": "address_off", "t": now_secs(), "session": child }));
+                                // Why its moves can't be recorded, as the browser said it: for whoever reads the walk.
+                                match enabled {
+                                    Err(why) => log.write(serde_json::json!({ "type": "address_off", "t": now_secs(), "session": child, "why": why })),
+                                    // Where its frames already are once its moves are recorded: a frame that navigated
+                                    // between attaching and being asked is at an address no event will report.
+                                    Ok(()) if navigates => {
+                                        if let Ok(tree) = client.send_command("Page.getFrameTree", Some(serde_json::json!({})), Some(child)).await {
+                                            for (url, frame) in frames_of_tree(tree.get("frameTree").unwrap_or(&tree)) {
+                                                log.write(serde_json::json!({ "type": "address", "t": now_secs(), "url": url, "session": child, "frame": frame }));
+                                                addresses_written += 1;
+                                            }
+                                        }
+                                    }
+                                    Ok(()) => {}
                                 }
                             }
                         }
@@ -3063,6 +3136,25 @@ pub fn page_address(method: &str, event: &serde_json::Value) -> Option<(String, 
 /// dropped (`missed`).
 pub fn event_lost(text: &str) -> bool {
     serde_json::from_str::<serde::de::IgnoredAny>(text).is_err()
+}
+
+/// Every frame of a `Page.getFrameTree` answer's tree, the tab's own first: its address (with the fragment Chrome
+/// reports apart) and its id.
+fn frames_of_tree(tree: &serde_json::Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut pending = vec![tree];
+    while let Some(node) = pending.pop() {
+        if let Some(frame) = node.get("frame") {
+            if let (Some(url), Some(id)) = (frame.get("url").and_then(|u| u.as_str()), frame.get("id").and_then(|i| i.as_str())) {
+                let fragment = frame.get("urlFragment").and_then(|f| f.as_str()).unwrap_or_default();
+                out.push((format!("{url}{fragment}"), id.to_string()));
+            }
+        }
+        if let Some(children) = node.get("childFrames").and_then(|c| c.as_array()) {
+            pending.extend(children.iter().rev());
+        }
+    }
+    out
 }
 
 fn page_address_of(method: &str, event: &serde_json::Value) -> Option<(String, String)> {

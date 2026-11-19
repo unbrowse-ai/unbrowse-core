@@ -152,6 +152,19 @@ fn ways_of(graph: &Graph, step: &Step, loc: &Loc, class: &Class, open: &mut bool
         Class::Computed | Class::Script { .. } => vec![Way { rung: 3, expr: Expr::Nothing { after: None } }],
         Class::Piece { input, from, len } => vec![way(0, Expr::Slice { of: Box::new(Expr::Given { name: input.clone() }), from: *from, len: *len })],
         Class::Recipe { recipe } => vec![way(1, recipe_expr(recipe))],
+        // The caller's cookie where the walker's stood, nothing where the jar holds none (`Class::cookie_in`).
+        Class::CookieIn { template, name } => {
+            let mut parts = Vec::new();
+            for (n, piece) in template.split(crate::graph::COOKIE_IN).enumerate() {
+                if n > 0 {
+                    parts.push(Expr::Else { of: Box::new(Expr::Cookie { name: name.clone(), here: false }), or: String::new() });
+                }
+                if !piece.is_empty() {
+                    parts.push(Expr::text(piece));
+                }
+            }
+            vec![way(0, Expr::Join { parts, with: String::new() })]
+        }
         Class::Generated { program, evidence } => vec![way(2, Expr::Program { source: program.clone(), evidence: serde_json::to_value(evidence).ok() })],
         Class::Fresh { value, id, clock } => {
             let clock = match clock {
@@ -499,6 +512,27 @@ fn held_way(loc: &Loc, expr: &Expr) -> Option<Result<(String, Vec<Held>), &'stat
 
 /// The walk's value, the id and its clock, where `parts` are fixed texts and one made-up id, which may stand in them
 /// more than once. None for anything else: two ids, or a part that is neither.
+/// A session cookie written into fixed text, as `from_graph` says a graph's `CookieIn`: the template and the cookie,
+/// one cookie to a value.
+fn cookie_in_text(parts: &[Expr]) -> Option<(String, String)> {
+    let mut name: Option<&str> = None;
+    let mut template = String::new();
+    for part in parts {
+        match part {
+            Expr::Text { is } if !is.contains(crate::graph::COOKIE_IN) => template.push_str(is),
+            Expr::Else { of, or } if or.is_empty() => match of.as_ref() {
+                Expr::Cookie { name: n, here: false } if name.is_none_or(|had| had == n) => {
+                    name = Some(n);
+                    template.push_str(crate::graph::COOKIE_IN);
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some((template, name?.to_string()))
+}
+
 fn fresh_in_text(parts: &[Expr]) -> Option<(String, String, crate::fresh::Clock)> {
     let mut found: Option<(&str, route::Clock)> = None;
     let mut value = String::new();
@@ -548,6 +582,10 @@ fn class_of(body: &route::Route, hole: &route::Hole, expr: &Expr) -> Result<(Cla
         Expr::Read { step, at } => origin(step, at, None)?,
         // A made-up id inside a longer value, as `from_graph` says a graph's fresh id: fixed text around one id, read
         // anew for each call wherever it stood. Said back as that fresh id, the walk's value with the id in place.
+        Expr::Join { parts, with } if with.is_empty() && cookie_in_text(parts).is_some() => {
+            let (template, name) = cookie_in_text(parts).expect("matched just above");
+            Class::CookieIn { template, name }
+        }
         Expr::Join { parts, with } if with.is_empty() && fresh_in_text(parts).is_some() => {
             let (value, id, clock) = fresh_in_text(parts).expect("matched just above");
             Class::Fresh { value, id, clock }
@@ -1456,10 +1494,20 @@ pub(crate) mod tests {
                 assert_eq!(ours.ok(), theirs.map(route::Outcome::Is), "{algo:?} joined by {separator:?}");
             }
         }
-        // A part the request does not carry makes no value, for the recipe and for the expression alike.
-        let recipe = Recipe { algo: Algo::Md5, separator: ";".into(), parts: vec![Part::Path, Part::Cookie { name: "absent".into() }] };
+        // A part the request does not carry makes no value, for the recipe and for the expression alike; but a cookie
+        // the session doesn't hold yet is signed over as nothing when a call is made, by replay's first call
+        // (`compute_before_token`) and the expression alike: a gateway hands its token over to that call.
+        let recipe = Recipe { algo: Algo::Md5, separator: ";".into(), parts: vec![Part::Path, Part::Header { name: "x-absent".into() }] };
         assert_eq!(compute_with(&recipe, &request, None, &cookies, 0, |n| "4".repeat(n)), None);
         assert!(recipe_expr(&recipe).eval(&mut route::expr::Cx { world: &mut Still, host: None, sent: Some(&built) }).is_err());
+        for absent in [Part::Cookie { name: "absent".into() }, Part::CookiePiece { name: "absent".into(), separator: "_".into(), index: 0 }] {
+            let recipe = Recipe { algo: Algo::Md5, separator: ";".into(), parts: vec![Part::Path, absent] };
+            assert_eq!(compute_with(&recipe, &request, None, &cookies, 0, |n| "4".repeat(n)), None, "learning makes no value from a gap");
+            let theirs = crate::signing::compute_before_token(&recipe, &request, None, &cookies, 0, |n| "4".repeat(n));
+            assert!(theirs.is_some(), "signed over nothing in its place");
+            let ours = recipe_expr(&recipe).eval(&mut route::expr::Cx { world: &mut Still, host: None, sent: Some(&built) });
+            assert_eq!(ours.ok(), theirs.map(route::Outcome::Is));
+        }
     }
 
     /// What a value is written as is the same text from either side: the body's own writers are not a second
@@ -1880,6 +1928,46 @@ pub(crate) mod tests {
         fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             self.fetch(req)
         }
+    }
+
+    /// A session cookie the page's code wrote into a longer value (a visitor id inside a JSON parameter) is the
+    /// caller's own on every call: the jar's cookie where the walker's stood, and nothing there where the jar holds none,
+    /// whichever builder sends. The body says it as the text around the cookie, and says it back as the graph's own.
+    #[test]
+    fn a_cookie_written_into_a_value_is_the_callers_own_whichever_builder_sends() {
+        struct Jarred(Option<String>, Vec<url::Url>);
+        impl Fetch for Jarred {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.1.push(req.url.clone());
+                Empty { jar: false }.fetch(req)
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn minted(&self, name: &str) -> Option<String> {
+                self.0.clone().filter(|_| name == "cna")
+            }
+        }
+        let mut graph = one_call();
+        let step = graph.steps.last_mut().unwrap();
+        step.url = format!("{}&data={{data}}", step.url);
+        let template = format!(r#"{{"anonymous_id":"{}","scene":"home"}}"#, crate::graph::COOKIE_IN);
+        step.fields.push(crate::graph::Field { loc: Loc::Query("data".into()), class: Class::CookieIn { template: template.clone(), name: "cna".into() } });
+        let body = from_graph(&graph, "shop.example");
+        let way = &body.steps[0].holes.iter().find(|h| h.at == route::Place::Query("data".into())).unwrap().ways[0].expr;
+        let cookie = Expr::Else { of: Box::new(Expr::Cookie { name: "cna".into(), here: false }), or: String::new() };
+        assert_eq!(way, &Expr::Join { parts: vec![Expr::text(r#"{"anonymous_id":""#), cookie, Expr::text(r#"","scene":"home"}"#)], with: String::new() });
+        let sent = |jar: Option<&str>, fill_body: bool| {
+            let mut asked = Jarred(jar.map(String::from), Vec::new());
+            let _ = crate::replay::replay_by(&graph, &HashMap::from([("q".to_string(), "desk".to_string())]), &mut asked, fill_body);
+            asked.1.iter().find(|u| u.path() == "/api/search").and_then(|u| u.query_pairs().find(|(k, _)| k == "data").map(|(_, v)| v.into_owned())).expect("the call sends its data")
+        };
+        for fill_body in [false, true] {
+            assert_eq!(sent(Some("CALLERS0wnId+/9"), fill_body), r#"{"anonymous_id":"CALLERS0wnId+/9","scene":"home"}"#, "the caller's own");
+            assert_eq!(sent(None, fill_body), r#"{"anonymous_id":"","scene":"home"}"#, "nothing where the jar holds none");
+        }
+        let back = to_graph(&body).unwrap();
+        assert_eq!(back.steps[0].fields.iter().find(|f| f.loc == Loc::Query("data".into())).map(|f| f.class.clone()), Some(Class::CookieIn { template, name: "cna".into() }), "said back as the graph's own");
     }
 
     /// A caller's word that the walked value already says somewhere else (a key of the JSON it rides in) is still

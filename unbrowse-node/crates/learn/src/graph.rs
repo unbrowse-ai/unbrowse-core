@@ -83,6 +83,21 @@ pub enum Class {
     Fresh { value: String, id: String, clock: crate::fresh::Clock },
     /// A fact about the file the caller passes as input `name` (its size, its file name), read from that file.
     File { name: String, of: crate::upload::FileFact },
+    /// A longer value the page's code wrote a session cookie into (a visitor id inside a JSON parameter): `template` is
+    /// the value with [`COOKIE_IN`] where the cookie's value stood. Every call writes the caller's own cookie `name`
+    /// there, and nothing where its jar holds none, as a page's code with no id yet does. The walker's own id never
+    /// rides in the route.
+    CookieIn { template: String, name: String },
+}
+
+/// Where a session cookie's value stands in a [`Class::CookieIn`] template.
+pub const COOKIE_IN: &str = "{cookie}";
+
+impl Class {
+    /// A `CookieIn` template written for a call: the cookie's value where it stood, nothing where none is held.
+    pub fn cookie_in(template: &str, value: Option<&str>) -> String {
+        template.replace(COOKIE_IN, value.unwrap_or_default())
+    }
 }
 
 impl Step {
@@ -1574,8 +1589,13 @@ pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)
     for step in graph.steps.iter_mut() {
         let mut made = false;
         for f in step.fields.iter_mut() {
-            if let (Loc::Header(_), Class::Unconfirmed { value }) = (&f.loc, &f.class) {
-                if issued(value) {
+            if let (Loc::Header(name), Class::Unconfirmed { value }) = (&f.loc, &f.class) {
+                // A header that only describes the body or the answer wanted (a media type, a coding, a language list)
+                // is the call's own, the same on every call: neither a value the page made (a script may spell the same
+                // type) nor one its session holds. A second walk would find it fixed; one walk is enough to say so.
+                if crate::signing::says_what_the_body_is(name, value) {
+                    f.class = Class::Constant { value: value.clone(), origin: None };
+                } else if issued(value) {
                     f.class = Class::Computed;
                     made = true;
                 }
@@ -1682,6 +1702,39 @@ mod session_header_tests {
         unconfirmed(&mut g);
         assert_eq!(session_headers(&mut g, &kept).len(), 1, "no call issued it: the session's");
         assert!(matches!(field(&g), Some(Class::Minted { .. })));
+    }
+
+    /// A header that only says what the body is, spelled also in a script the page loaded, was not issued for the visit
+    /// and is not the session's: a media type is the same for every call, sent as the call sent it, and the step stays a
+    /// plain one.
+    #[test]
+    fn a_media_type_a_script_also_spells_was_not_issued_for_the_visit() {
+        let mime = "application/x-www-form-urlencoded";
+        let bundle = Exchange {
+            method: "GET".into(),
+            url: "https://cdn.example/app.js".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(format!(r#"function send(x){{x.setRequestHeader("content-type","{mime}")}}"#)),
+            response_mime: "application/javascript".into(),
+            resource_type: Some("Script".into()),
+            main_frame: None,
+        };
+        let call = Exchange { url: "https://api.example/h5/find/1.0/?q=lamps".parse().unwrap(), request_headers: vec![("content-type".into(), mime.into())], response_body: Some(r#"{"ret":["SUCCESS"]}"#.into()), response_mime: "application/json".into(), resource_type: Some("XHR".into()), ..bundle.clone() };
+        let trace = Trace { exchanges: vec![bundle, call], inputs: vec![] };
+        let mut g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/h5/find/1.0/").expect("a graph");
+        for f in g.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+            if matches!(&f.loc, Loc::Header(h) if h == "content-type") {
+                f.class = Class::Unconfirmed { value: mime.into() };
+            }
+        }
+        session_headers(&mut g, &trace);
+        let step = g.steps.last().unwrap();
+        let class = step.fields.iter().find(|f| matches!(&f.loc, Loc::Header(h) if h == "content-type")).map(|f| f.class.clone());
+        assert_eq!(class, Some(Class::Constant { value: mime.into(), origin: None }), "the call's own, as sent");
+        assert!(!step.needs_browser, "a plain call");
     }
 
     /// A value the page kept in its storage under the same name a request sends is the session's too: the page read
@@ -2070,6 +2123,7 @@ impl Graph {
                     Class::Computed => "computed by the page".into(),
                     Class::Script { producer } => format!("made by the page's code ({} @ {})", producer.script, producer.at),
                     Class::Recipe { recipe } => format!("made by a recipe ({:?} over {} parts, {})", recipe.algo, recipe.parts.len(), recipe.separator),
+                    Class::CookieIn { name, .. } => format!("the caller's cookie `{name}` written into the page's value"),
                     Class::Generated { evidence, .. } => format!("made by a generated program ({} sightings, proposed by {})", evidence.sightings, evidence.proposed_by),
                     Class::Minted { name } => format!("browser-minted `{name}` (from the node's session)"),
                     Class::Unconfirmed { value } => format!("provisional constant {value}: needs a second sighting"),
