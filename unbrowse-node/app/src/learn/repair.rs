@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::store::{self, Repair, Route};
+use crate::store::{self, Life, Route, Turn};
 use crate::sync::Locked;
 
 /// How long a begun repair waits for the walk that ends it before a call lets it go: longer than a walk and its learn.
@@ -60,7 +60,7 @@ pub(crate) enum Ended {
 /// Marks `route`'s repair begun for `cause`, where this thread's calls repair behind the ask's walk. Whether it was.
 pub(crate) fn begin(route: &Route, cause: &str) -> bool {
     let Some(begun) = BEHIND.with(|b| b.borrow().clone()) else { return false };
-    let marked = store::update_route(&route.id, |r| r.repair = Some(Repair { cause: cause.to_string(), since: store::now() }));
+    let marked = store::update_route(&route.id, |r| r.turn = Some(Turn::Relearning { cause: cause.to_string(), since: store::now() }));
     if !matches!(marked, Ok(Some(_))) {
         return false;
     }
@@ -76,13 +76,14 @@ pub(crate) fn end(begun: &Begun, learned: Result<&Route, String>) -> Vec<(String
     ids.into_iter()
         .map(|id| {
             let ended = match &learned {
+                // The walk learned the very call again: it answers as learned.
                 Ok(new) if new.id == id => {
-                    let _ = store::update_route(&id, |r| r.repair = None);
+                    let _ = store::update_route(&id, |r| r.turn = None);
                     Ended::Kept { by: id.clone() }
                 }
                 Ok(new) => retired_for(&id, new),
                 Err(why) => {
-                    let _ = store::update_route(&id, |r| r.repair = None);
+                    let _ = store::update_route(&id, ended_at_its_turn);
                     Ended::Reverted(format!("the walk learned no route: {why}"))
                 }
             };
@@ -90,6 +91,24 @@ pub(crate) fn end(begun: &Begun, learned: Result<&Route, String>) -> Vec<(String
             (id, ended)
         })
         .collect()
+}
+
+/// A route's repair ended with nothing learned in its place: it stands as it was, drifted (what its call found).
+fn ended_at_its_turn(r: &mut Route) {
+    r.turn = match r.turn.take() {
+        Some(Turn::Relearning { cause, since }) => Some(Turn::Drifted { cause, since }),
+        other => other,
+    };
+}
+
+/// Marks `route` drifted for `cause`, where its call found the site drifted and nothing learns it again: no walk came
+/// after (`browser: never`), or learning it again inside the call failed. A repair already under way is left be.
+pub(crate) fn drifted(route: &Route, cause: &str) {
+    let _ = store::update_route(&route.id, |r| {
+        if !matches!(r.turn, Some(Turn::Relearning { .. })) {
+            r.turn = Some(Turn::Drifted { cause: cause.to_string(), since: store::now() });
+        }
+    });
 }
 
 /// Ends the repairs `begun` still holds once its ask is answered: its walk never learned (the ask ended before one).
@@ -100,29 +119,31 @@ pub(crate) fn end_unended(begun: &Begun) -> Vec<(String, Ended)> {
 /// `id` retired for `new`, its repair ended either way.
 fn retired_for(id: &str, new: &Route) -> Ended {
     // Already gone from the store (the learn that answered retired it for what it learned): kept, by what took its place.
-    if store::load_route(id).is_none() {
-        let by = store::took_the_place_of(id).map(|r| r.id).unwrap_or_else(|| new.id.clone());
-        return Ended::Kept { by };
+    match store::life_of(id) {
+        Some(Life::Retired { by }) => return Ended::Kept { by: by.unwrap_or_else(|| new.id.clone()) },
+        None => return Ended::Kept { by: new.id.clone() },
+        Some(_) => {}
     }
     match store::retire_route_for(id, &new.id) {
         Ok(true) => Ended::Kept { by: new.id.clone() },
         Ok(false) => {
-            let _ = store::update_route(id, |r| r.repair = None);
+            let _ = store::update_route(id, ended_at_its_turn);
             Ended::Reverted(format!("it is the owner's own or listed, and stands beside {}", new.id))
         }
         Err(e) => {
-            let _ = store::update_route(id, |r| r.repair = None);
+            let _ = store::update_route(id, ended_at_its_turn);
             Ended::Reverted(format!("it could not be retired for {}: {e}", new.id))
         }
     }
 }
 
 fn said(id: &str, ended: &Ended) {
+    let life = store::life_of(id).map_or("gone", |l| l.name());
     match ended {
-        Ended::Kept { by } if by == id => eprintln!("   [repair] {id}: kept, the walk learned the same call again"),
-        Ended::Kept { by } => eprintln!("   [repair] {id}: kept, retired for {by}, learned from the walk that answered the ask"),
-        Ended::Reverted(why) => eprintln!("   [repair] {id}: reverted, the route stands as it was: {why}"),
-        Ended::Discarded(why) => eprintln!("   [repair] {id}: discarded, the route stands as it was: {why}"),
+        Ended::Kept { by } if by == id => eprintln!("   [repair] {id}: kept, the walk learned the same call again (now {life})"),
+        Ended::Kept { by } => eprintln!("   [repair] {id}: kept, retired for {by}, learned from the walk that answered the ask (now {life})"),
+        Ended::Reverted(why) => eprintln!("   [repair] {id}: reverted, the route stands as it was (now {life}): {why}"),
+        Ended::Discarded(why) => eprintln!("   [repair] {id}: discarded, the route stands as it was (now {life}): {why}"),
     }
 }
 
@@ -130,17 +151,20 @@ fn said(id: &str, ended: &Ended) {
 /// began, for the same goal on the same site, stands (the old one is retired for it, and that route is handed back to
 /// be called); let go once open past [`OPEN_FOR`]. A repair still within its time is left to its walk.
 pub(crate) fn settle(route: &Route) -> Option<(Ended, Option<Route>)> {
-    let repair = route.repair.as_ref()?;
-    let learned_since = store::load_routes().into_iter().filter(|r| r.id != route.id && r.site == route.site && r.what == route.what && r.learned_at >= repair.since && r.repair.is_none()).max_by_key(|r| r.learned_at);
+    let Life::Relearning { cause, since } = route.life() else { return None };
+    let learned_since = store::load_routes()
+        .into_iter()
+        .filter(|r| r.id != route.id && r.site == route.site && r.what == route.what && r.learned_at >= since && !matches!(r.life(), Life::Relearning { .. }))
+        .max_by_key(|r| r.learned_at);
     let ended = match learned_since {
         Some(new) => {
             let ended = retired_for(&route.id, &new);
             let by = matches!(ended, Ended::Kept { .. }).then_some(new);
             (ended, by)
         }
-        None if store::now().saturating_sub(repair.since) >= OPEN_FOR => {
-            let _ = store::update_route(&route.id, |r| r.repair = None);
-            (Ended::Discarded(format!("begun {}s ago for '{}', and no walk ended it", store::now().saturating_sub(repair.since), repair.cause)), None)
+        None if store::now().saturating_sub(since) >= OPEN_FOR => {
+            let _ = store::update_route(&route.id, ended_at_its_turn);
+            (Ended::Discarded(format!("begun {}s ago for '{}', and no walk ended it", store::now().saturating_sub(since), cause)), None)
         }
         None => return None,
     };
@@ -164,6 +188,33 @@ mod tests {
         route
     }
 
+    /// A route's life is one typed state (`store::Life`), read whole: learned; confirmed by use on two days; drifted
+    /// where a call found the site drifted and nothing learns it again; relearning behind an answer, which a later
+    /// drift leaves be; retired for the route that took its place.
+    #[test]
+    fn a_routes_life_is_one_state_from_learned_to_retired() {
+        store::scratch_home("repair-life");
+        let mut old = a_route("old", "search the shop");
+        store::save_route(&old).unwrap();
+        assert_eq!(store::life_of("old"), Some(Life::Learned));
+        old.stats.passed_at(86_400 * 3);
+        old.stats.passed_at(86_400 * 4);
+        store::save_route(&old).unwrap();
+        assert_eq!(store::life_of("old"), Some(Life::Confirmed));
+        drifted(&old, "410 at /api/search");
+        assert!(matches!(store::life_of("old"), Some(Life::Drifted { cause, .. }) if cause == "410 at /api/search"));
+        let begun = Begun::default();
+        assert!(with_the_walk_behind(Some(begun.clone()), || begin(&old, "410 again")));
+        drifted(&old, "404");
+        assert!(matches!(store::life_of("old"), Some(Life::Relearning { cause, .. }) if cause == "410 again"), "a repair under way is left be");
+        let new = a_route("new", "search the shop");
+        store::save_route(&new).unwrap();
+        end(&begun, Ok(&new));
+        assert_eq!(store::life_of("old"), Some(Life::Retired { by: Some("new".into()) }));
+        assert_eq!(store::life_of("new").map(|l| l.name()), Some("learned"));
+        assert_eq!(store::life_of("never"), None);
+    }
+
     /// Outside an ask whose walk comes after, nothing is marked: the call learns again inside itself, as before.
     #[test]
     fn no_repair_is_begun_where_no_walk_comes_after() {
@@ -171,7 +222,7 @@ mod tests {
         let old = a_route("old", "search the shop");
         store::save_route(&old).unwrap();
         assert!(!begin(&old, "410 at /api/search"));
-        assert!(store::load_route("old").unwrap().repair.is_none());
+        assert_eq!(store::life_of("old"), Some(Life::Learned));
     }
 
     /// The walk that answered the ask learned a route: the drifted one is retired for it, as it was learned, its repair
@@ -183,7 +234,7 @@ mod tests {
         store::save_route(&old).unwrap();
         let begun = Begun::default();
         assert!(with_the_walk_behind(Some(begun.clone()), || begin(&old, "410 at /api/search")));
-        assert_eq!(store::load_route("old").unwrap().repair.map(|r| r.cause), Some("410 at /api/search".into()));
+        assert!(matches!(store::life_of("old"), Some(Life::Relearning { cause, .. }) if cause == "410 at /api/search"));
         let new = a_route("new", "search the shop");
         store::save_route(&new).unwrap();
         let ended = end(&begun, Ok(&new));
@@ -206,7 +257,7 @@ mod tests {
         let ended = end_unended(&begun);
         assert!(matches!(&ended[..], [(id, Ended::Reverted(_))] if id == "old"), "{ended:?}");
         let stands = store::load_route("old").unwrap();
-        assert!(stands.repair.is_none());
+        assert!(matches!(stands.life(), Life::Drifted { cause, .. } if cause == "410"), "it stands as it was, drifted");
         assert_eq!(serde_json::to_value(&stands.graph).unwrap(), serde_json::to_value(&old.graph).unwrap());
     }
 
@@ -216,15 +267,15 @@ mod tests {
     fn a_repair_left_open_by_a_stopped_node_is_finished_or_let_go_at_the_next_call() {
         store::scratch_home("repair-settle");
         let mut old = a_route("old", "search the shop");
-        old.repair = Some(Repair { cause: "410".into(), since: store::now() });
+        old.turn = Some(Turn::Relearning { cause: "410".into(), since: store::now() });
         store::save_route(&old).unwrap();
         assert!(settle(&old).is_none(), "within its time, the walk may still end it");
-        old.repair = Some(Repair { cause: "410".into(), since: store::now() - OPEN_FOR - 1 });
+        old.turn = Some(Turn::Relearning { cause: "410".into(), since: store::now() - OPEN_FOR - 1 });
         store::save_route(&old).unwrap();
         assert!(matches!(settle(&old), Some((Ended::Discarded(_), None))));
-        assert!(store::load_route("old").is_some_and(|r| r.repair.is_none()), "let go, the route as it was");
+        assert!(matches!(store::life_of("old"), Some(Life::Drifted { .. })), "let go, the route as it was, drifted");
 
-        old.repair = Some(Repair { cause: "410".into(), since: store::now() - 5 });
+        old.turn = Some(Turn::Relearning { cause: "410".into(), since: store::now() - 5 });
         store::save_route(&old).unwrap();
         let mut other_goal = a_route("other", "list the shop's offers");
         other_goal.learned_at = store::now();

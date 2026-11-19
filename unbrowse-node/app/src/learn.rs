@@ -7198,7 +7198,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         session_gave: false,
         body: None,
         checked: None,
-        repair: None,
+        turn: None,
         graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true, page_origin: None, ..unbrowse_learn::Graph::default() },
     })
 }
@@ -10909,14 +10909,15 @@ mod tests {
         assert_eq!(asked.locked()[before..], ["/api/search?q=green+chair".to_string()], "the call's own ask alone");
         assert!(called.fell_back.iter().any(|n| n.contains("learned again from it")), "{:?}", called.fell_back);
         assert_eq!(*begun.locked(), vec![old.id.clone()]);
-        assert!(store::load_route(&old.id).and_then(|r| r.repair).is_some(), "the repair is marked on the route before the walk");
+        assert!(matches!(store::life_of(&old.id), Some(store::Life::Relearning { .. })), "the repair is marked on the route before the walk");
         // The ask's walk learned the moved search.
         let new = learned_by_example_on(&base, "/api/v2/search");
         assert_eq!(repair::end(&begun, Ok(&new)), vec![(old.id.clone(), repair::Ended::Kept { by: new.id.clone() })]);
         assert!(store::load_route(&old.id).is_none(), "the old route no longer stands");
         let retired = store::load_retired(&old.id).expect("the old route is retired");
         assert_eq!(serde_json::to_value(&retired.graph).unwrap(), serde_json::to_value(&old.graph).unwrap(), "retired as it was learned");
-        assert_eq!(store::took_the_place_of(&old.id).map(|r| r.id), Some(new.id));
+        assert_eq!(store::took_the_place_of(&old.id).map(|r| r.id), Some(new.id.clone()));
+        assert_eq!(store::life_of(&old.id), Some(store::Life::Retired { by: Some(new.id) }));
     }
 
     /// A wall, a door's refusal or a site out of asks is no drift: the call fails and says what the site said, and

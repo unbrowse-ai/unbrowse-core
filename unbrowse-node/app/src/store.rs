@@ -498,21 +498,58 @@ pub struct Route {
     /// and what shrinking left out. The node's own record, for a later look to read; never shared, stripped as the body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<Checked>,
-    /// A repair the node has begun and not ended: the route's call found the site drifted, and it is learned again
-    /// from the walk that answers the ask (`learn::repair`). Written before that walk, so a node stopped mid-repair
-    /// finds it on the route and ends it at the next call. The node's own record, never shared.
+    /// The turn the route's life has taken that its stats cannot say ([`Turn`]): none while it answers as learned. Read
+    /// whole as [`Route::life`]. The node's own record, never shared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repair: Option<Repair>,
+    pub turn: Option<Turn>,
     pub graph: Graph,
 }
 
-/// A repair begun on a route (`Route::repair`): why, and when.
+/// A turn in a route's life, written on its record: a call found the site drifted from it, and since when. Written
+/// whole and renamed into place with the route, so a node stopped in the middle finds it at the route's next call.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Repair {
-    /// What the site answered that says it drifted.
-    pub cause: String,
-    /// When it was begun (seconds).
-    pub since: u64,
+#[serde(tag = "turn", rename_all = "snake_case")]
+pub enum Turn {
+    /// The site no longer answers the route as it was learned, and nothing is learning it again: no walk came after
+    /// (`browser: never`, no page to walk), or one learned nothing. A call that passes again ends it.
+    Drifted { cause: String, since: u64 },
+    /// Learned again from the walk that answers the ask whose call found it drifted (`learn::repair`), and not ended.
+    Relearning { cause: String, since: u64 },
+}
+
+/// A route's life, one typed state (`docs/REBUILD.md` §7): everything that asks where a route stands reads this,
+/// never the fields it is made of.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "life", rename_all = "snake_case")]
+pub enum Life {
+    /// Learned, and not yet seen working on two days.
+    Learned,
+    /// Seen working by use, on two days or more (`RouteStats::sighted`).
+    Confirmed,
+    /// The site drifted from it and nothing is learning it again ([`Turn::Drifted`]).
+    Drifted { cause: String, since: u64 },
+    /// Being learned again behind an answer ([`Turn::Relearning`]).
+    Relearning { cause: String, since: u64 },
+    /// Retired for a newer route (`retire_route`): the one that does its goal now, where the node still holds one.
+    Retired { by: Option<String> },
+}
+
+impl Life {
+    /// The name of the state alone, as the repair log and the x-ray write it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Life::Learned => "learned",
+            Life::Confirmed => "confirmed",
+            Life::Drifted { .. } => "drifted",
+            Life::Relearning { .. } => "relearning",
+            Life::Retired { .. } => "retired",
+        }
+    }
+}
+
+/// The life of route `id`, standing or retired; None for a route the node never held or no longer keeps aside.
+pub fn life_of(id: &str) -> Option<Life> {
+    load_route(id).map(|r| r.life()).or_else(|| load_retired(id).map(|_| Life::Retired { by: took_the_place_of(id).map(|r| r.id) }))
 }
 
 /// What the site said of a route learned by example, when the node checked it.
@@ -663,6 +700,16 @@ impl Route {
     /// record remembers). A learn adds to such a record and never removes it; the owner still can.
     pub fn stands(&self) -> bool {
         self.listing.is_some() || self.yours || !self.judged.is_empty()
+    }
+
+    /// Where the standing route is in its life ([`Life`]): its turn, where it has taken one, else what use has said.
+    pub fn life(&self) -> Life {
+        match &self.turn {
+            Some(Turn::Drifted { cause, since }) => Life::Drifted { cause: cause.clone(), since: *since },
+            Some(Turn::Relearning { cause, since }) => Life::Relearning { cause: cause.clone(), since: *since },
+            None if self.stats.sighted() => Life::Confirmed,
+            None => Life::Learned,
+        }
     }
 
     /// Whether this route stays on the node for good, learned before the owner signed in at `since` (or with no
@@ -895,7 +942,7 @@ impl Route {
     pub fn shown(mut self) -> Self {
         self.body = None;
         self.checked = None;
-        self.repair = None;
+        self.turn = None;
         self
     }
 
@@ -975,7 +1022,7 @@ impl Route {
             session_gave: false,
             body: None,
             checked: None,
-            repair: None,
+            turn: None,
             graph,
         })
     }

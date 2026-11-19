@@ -853,6 +853,10 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             fell_back.push(format!("the site no longer answered the route as it was learned ({why}); the walk of its page answers, and the route is learned again from it"));
         }
     }
+    // One that may open no browser learns nothing again: the route is marked drifted, as its life now stands.
+    if let Some(why) = drifted.as_deref().filter(|_| !ok && browser_shut()) {
+        crate::learn::repair::drifted(&route, why);
+    }
     if let Some(why) = drifted.filter(|_| !ok && !browser_shut() && !crate::learn::repair::walk_behind()) {
         match crate::learn::learned_again(&route, &values, who, node.as_deref()) {
             Ok(again) => {
@@ -865,6 +869,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             Err(not) => {
                 eprintln!("   [call] {}: the site drifted, and the route was not learned again: {not}", route.id);
                 fell_back.push(format!("the site no longer answered the route as it was learned ({why}), and it was not learned again: {not}"));
+                crate::learn::repair::drifted(&route, &why);
             }
         }
     }
@@ -1369,6 +1374,10 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
         if ok {
             now.stats.passed_at(store::now());
             now.provisional &= !now.stats.sighted();
+            // A drifted route that answers again is drifted no more; one being learned again is left to its walk.
+            if matches!(now.turn, Some(store::Turn::Drifted { .. })) {
+                now.turn = None;
+            }
         }
         now.stats.last_ms = Some(ms);
         now.stats.last_at = Some(store::now());
