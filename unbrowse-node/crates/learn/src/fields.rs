@@ -402,6 +402,13 @@ fn names_as(key: &str) -> Option<String> {
     }
 }
 
+/// How surely a field is its record's name, the surest first: the shallowest, then the one whose key is the name word
+/// alone (`name` before `sellerName`, which names another thing the record holds). A name is a name however long: a
+/// shop's product names run past `LONG_TEXT`, and read as body text they were passed over for the seller's name.
+fn name_rank(f: &Field) -> (usize, usize) {
+    (depth_in(&f.path), name_words(leaf(&f.path)).len())
+}
+
 /// A field's own name: the last key of its path (`items[].price.amount` is `amount`, under `price`).
 fn leaf(path: &str) -> &str {
     let last = path.rsplit('.').next().unwrap_or(path);
@@ -770,7 +777,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     // The records come back with their names, whatever else was kept.
     if let Some(list) = main_list {
         if !keep.is_empty() {
-            let named = NAMES.iter().filter_map(|n| usable.iter().filter(|f| records_of(&f.path) == list && name_words(leaf(&f.path)).last().is_some_and(|w| w == n) && f.kind != "long text").min_by_key(|f| depth_in(&f.path)));
+            let named = NAMES.iter().filter_map(|n| usable.iter().filter(|f| records_of(&f.path) == list && name_words(leaf(&f.path)).last().is_some_and(|w| w == n)).min_by_key(|f| name_rank(f)));
             keep.extend(named.take(2).map(|f| f.path.as_str()));
         }
     }
@@ -831,7 +838,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     // Two names at most: a title and a code (`title`, `ticker`) tell records apart; more is the record again.
     for list in &lists {
         let named = NAMES.iter().filter_map(|n| {
-            usable.iter().filter(|f| records_of(&f.path) == *list && names_as(leaf(&f.path)).is_some_and(|w| w == *n) && f.kind != "long text").min_by_key(|f| depth_in(&f.path))
+            usable.iter().filter(|f| records_of(&f.path) == *list && names_as(leaf(&f.path)).is_some_and(|w| w == *n)).min_by_key(|f| name_rank(f))
         });
         keep.extend(named.take(2).map(|f| f.path.as_str()));
     }
@@ -1304,6 +1311,24 @@ mod tests {
         let chosen = defaults(&paths(&answer), "search stays", &["Tokyo".into()]);
         let at = |p: &str| chosen.iter().position(|c| c == p);
         assert!(at("results[].title").is_some_and(|t| at("results[].priceBox.heading.title").is_none_or(|h| t < h)), "{chosen:?}");
+    }
+
+    /// A record's name is its name however long it runs: a shop's product names often pass `LONG_TEXT`, and when the
+    /// first record's did, `name` read as body text and the seller's name (`sellerName`) came back in its place. The
+    /// run that exposed it: a shop search for "usb c cable" on 2026-11-19, whose replies held prices and sellers and no
+    /// product names.
+    #[test]
+    fn a_long_name_is_still_the_records_name_not_another_things() {
+        let long = format!("Braided USB C cable 3A fast charging {}", "with nylon jacket and aluminium shell ".repeat(5));
+        assert!(long.chars().count() > LONG_TEXT);
+        let items: Vec<Value> = (0..6)
+            .map(|i| json!({ "name": if i == 0 { long.clone() } else { format!("USB C cable {i}") }, "sellerName": format!("Seller {i}"), "priceShow": format!("${i}.50"), "itemId": format!("{i}") }))
+            .collect();
+        let answer = json!({ "mods": { "listItems": items }, "mainInfo": { "title": "usb c cable" } });
+        let d = defaults(&paths(&answer), "search products with names and prices", &["usb c cable".into()]);
+        assert!(d.contains(&"mods.listItems[].name".to_string()), "{d:?}");
+        let at = |p: &str| d.iter().position(|c| c == p);
+        assert!(at("mods.listItems[].sellerName").is_none_or(|s| at("mods.listItems[].name").is_some_and(|n| n < s)), "the product's name before the seller's: {d:?}");
     }
     use serde_json::json;
 
