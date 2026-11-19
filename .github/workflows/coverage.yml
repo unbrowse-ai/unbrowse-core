@@ -92,9 +92,15 @@ jobs:
   rust-browser:
     permissions:
       contents: read
-    name: Coverage, browser
+    name: Coverage, browser (${{ matrix.part }})
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 60
+    # The engine (6 minutes on staging 549788a0) and the CLI (15) side by side: one job ran both, 21.5 minutes, the
+    # longest check of a push (UNB-235). Each writes its own files, and the report reads both by the cov-* pattern.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [core, cli]
     env:
       AGENT_BROWSER_NO_SANDBOX: "1"
     steps:
@@ -105,14 +111,18 @@ jobs:
         with:
           toolchain: 1.99.1
           components: llvm-tools-preview
+      # One cache for both halves (a matrix shares the job's id), saved by the longer CLI half; the engine half restores
+      # the dependencies it shares.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: coverage
+          save-if: ${{ matrix.part == 'cli' }}
           workspaces: |
             unbrowse-browser/core -> target
             unbrowse-browser/cli -> target
       - run: cargo install cargo-llvm-cov --locked --version "$CARGO_LLVM_COV"
       - name: Engine tests, measured
+        if: matrix.part == 'core'
         working-directory: unbrowse-browser/core
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
@@ -124,10 +134,12 @@ jobs:
       # ci.yml's three CLI runs: the rest, the timed tests one at a time, and every #[ignore]d test in a real browser
       # less tests/ignored-not-run.txt.
       - name: CLI tests, measured
+        if: matrix.part == 'cli'
         working-directory: unbrowse-browser/cli
         env:
           RUST_MIN_STACK: "16777216"
         run: |
+          mkdir -p "$RUNNER_TEMP/cov"
           log="$RUNNER_TEMP/cov/rust-browser-cli.log"
           cargo llvm-cov --locked --no-fail-fast --no-report -- \
             --skip test_failed_local_initialization_disconnects_and_reaps \
@@ -144,7 +156,7 @@ jobs:
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-cli.lcov"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cov-rust-browser
+          name: cov-rust-browser-${{ matrix.part }}
           path: ${{ runner.temp }}/cov/
           retention-days: 14
 
