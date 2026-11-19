@@ -145,6 +145,14 @@ class SchemasTest(unittest.TestCase):
         self.assertIn("'page' was unexpected", problems[0])
         self.assertNotIn("entry", problems[0])
 
+    def test_a_known_drift_hides_no_other_way_the_reply_leaves_its_schema(self):
+        schemas = self.schemas({"t_do": ["at /result: Additional properties are not allowed ('page' was unexpected)"]})
+        schemas.returns["t_do"] = {"$ref": "#/types/Do"}
+        self.assertEqual(schemas.problems("t_do", {"how": "learned", "result": {"ok": True, "page": "p"}}), [])
+        problems = schemas.problems("t_do", {"how": "learned", "result": {"ok": "yes", "page": "p"}})
+        self.assertEqual(len(problems), 1)
+        self.assertIn("at /result/ok", problems[0])
+
     def test_known_drift_is_said_not_failed_and_a_fixed_one_is_reported(self):
         drift = {"t_read": ["'extra' was unexpected", "'gone' was unexpected"]}
         schemas = self.schemas(drift)

@@ -14,7 +14,15 @@
   "reply_schema_drift": {
     "unbrowse_inspect": [
       "'carried_page', 'page_reads', 'page_signed_steps', 'plain_trial' were unexpected"
+    ],
+    "unbrowse_do": [
+      "at /result: 'ms' is a required property",
+      "at /result: 'paid_usdc' is a required property",
+      "at /result: 'paid_unb' is a required property",
+      "at /result: 'possible_commit' is a required property",
+      "at /result: 'retry' is a required property",
+      "at /result: Additional properties are not allowed ('answered_by' was unexpected)"
     ]
   },
-  "_reply_schema_drift": "Replies that leave the schema unbrowse-node/agent-api.json publishes for their tool, by words of the problem mcp_check.py reports. The node is the truth (apischema.rs): the fix is the schema in api.rs/apischema.rs, regenerated with UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current, and the SDKs regenerated. Seen 19 Nov 2026 on QA run 44548395439, UNB-235."
+  "_reply_schema_drift": "Replies that leave the schema unbrowse-node/agent-api.json publishes for their tool, by words of the problem mcp_check.py reports. The node is the truth (apischema.rs): the fix is the schema in api.rs/apischema.rs, regenerated with UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current, and the SDKs regenerated. Seen 19 Nov 2026, UNB-235: unbrowse_inspect on QA run 44548395439; unbrowse_do's result when the browser's walk answered (answered_by, and no ms, paid_usdc, paid_unb, possible_commit or retry) on QA run 44553149239."
 }
