@@ -258,6 +258,35 @@ fn autosave_interval_ms_from_env() -> u64 {
         .unwrap_or(30_000)
 }
 
+/// The process this daemon works for, if the program that started it named one (`AGENT_BROWSER_OWNER_PID`): the
+/// unbrowse node names itself, so its daemons and their browsers go when it does, however it ended (UNB-208 B10).
+/// Unset, the daemon outlives the CLI that started it, as it always has.
+#[cfg(unix)]
+fn owner_pid_from_env() -> Option<i32> {
+    env::var("AGENT_BROWSER_OWNER_PID").ok().and_then(|v| v.trim().parse::<i32>().ok()).filter(|pid| *pid > 0)
+}
+
+/// Whether the process `pid` still runs. One that has ended but is not yet reaped by its parent counts as gone.
+#[cfg(unix)]
+fn owner_runs(pid: i32) -> bool {
+    // SAFETY: signal 0 sends nothing; it only asks whether the process exists.
+    let exists = unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    exists
+        && fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| !rest.starts_with('Z')))
+            .unwrap_or(true)
+}
+
+/// Ends once the process the daemon works for has gone; never, when it works for none.
+#[cfg(unix)]
+async fn owner_gone(owner: Option<i32>) {
+    let Some(pid) = owner else { return std::future::pending().await };
+    while owner_runs(pid) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 #[cfg(unix)]
 async fn run_socket_server(
     socket_path: &PathBuf,
@@ -303,6 +332,8 @@ async fn run_socket_server(
     let idle_sleep = idle_timeout_ms.map(|ms| tokio::time::sleep(Duration::from_millis(ms)));
     let mut idle_sleep_pin = idle_sleep.map(Box::pin);
     let mut idle_lock: Option<IdleLock> = None;
+    let owner_gone = owner_gone(owner_pid_from_env());
+    tokio::pin!(owner_gone);
 
     loop {
         tokio::select! {
@@ -380,6 +411,16 @@ async fn run_socket_server(
                 // "close" command was handled; browser already closed by
                 // handle_close(). Break to run cleanup and exit gracefully
                 // so destructors fire.
+                break;
+            }
+            _ = &mut owner_gone => {
+                let _ = writeln!(std::io::stderr(), "The program this daemon works for has gone; closing its browser and shutting down");
+                let mut s = match idle_lock.take() {
+                    Some(idle_lock) => idle_lock.await,
+                    None => state.clone().lock_owned().await,
+                };
+                let _ = auto_save_restore_state(&mut s).await;
+                let _ = close_all_browser_backends(&mut s).await;
                 break;
             }
             _ = shutdown_signal() => {

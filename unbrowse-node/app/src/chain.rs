@@ -355,24 +355,42 @@ async fn check_rpc(l: &Live) -> Result<(), String> {
     match tokio::time::timeout(Duration::from_secs(10), p.get_chain_id()).await {
         Ok(Ok(id)) if id == l.net.chain_id => Ok(()),
         Ok(Ok(id)) => Err(format!("the RPC at {at} is chain {id}, not {} ({})", l.net.name, l.net.chain_id)),
-        Ok(Err(e)) => Err(format!("{} doesn't answer at {at}: {e}", l.net.name)),
+        Ok(Err(e)) => Err(format!("{} doesn't answer at {at}: {}", l.net.name, crate::gateway::scrub(&e.to_string()))),
         Err(_) => Err(format!("{} didn't answer at {at} within 10 seconds", l.net.name)),
     }
 }
 
-/// `check_rpc` for the RPC the node chose; when that is Unbrowse's gateway and it refuses this node (not a member), the
-/// owner is told once, and the node goes on with the network's public RPC. The live network it ends on.
+/// `check_rpc` for the RPC the node chose. When that is Unbrowse's gateway and it fails, the node goes on with the
+/// network's public RPC: for good when the gateway refused this node (not a member; the owner is told once), for this
+/// start when it didn't answer (down, or its name doesn't resolve), so a renewed pass can take the gateway again. The
+/// live network it ends on.
 async fn check_or_public(l: Live) -> Result<Live, String> {
-    match check_rpc(&l).await {
-        Err(e) if crate::gateway::is_gateway(l.rpc.as_str()) && crate::gateway::refusal(&e) => {
-            crate::gateway::refuse(&e);
-            store::tell_once(&dir().join("gateway-refused"), &crate::gateway::refused_note(&e));
-            let public = Live { net: l.net, rpc: l.net.rpc.parse().map_err(|e| format!("the RPC {} isn't a URL: {e}", l.net.rpc))? };
-            set_live(Some(public.clone()));
-            check_rpc(&public).await?;
+    let through = crate::gateway::is_gateway(l.rpc.as_str());
+    check_or_public_from(l, through).await
+}
+
+async fn check_or_public_from(l: Live, through_gateway: bool) -> Result<Live, String> {
+    let e = match check_rpc(&l).await {
+        Ok(()) => return Ok(l),
+        Err(e) if through_gateway => e,
+        Err(e) => return Err(e),
+    };
+    let refused = crate::gateway::refusal(&e);
+    if refused {
+        crate::gateway::refuse(&e);
+        store::tell_once(&dir().join("gateway-refused"), &crate::gateway::refused_note(&e));
+    }
+    let public = Live { net: l.net, rpc: l.net.rpc.parse().map_err(|e| format!("the RPC {} isn't a URL: {e}", l.net.rpc))? };
+    set_live(Some(public.clone()));
+    match check_rpc(&public).await {
+        Ok(()) => {
+            if !refused {
+                eprintln!("chain: Unbrowse's RPC didn't answer ({e}): the node reads {}'s public RPC until its pass is renewed", l.net.name);
+            }
             Ok(public)
         }
-        other => other.map(|()| l),
+        Err(p) if refused => Err(p),
+        Err(p) => Err(format!("{e}; and the public RPC: {p}")),
     }
 }
 
@@ -678,6 +696,34 @@ pub fn not_deployed(network: &str) -> String {
     format!(
         "{network} has no route-coin contracts yet: this build runs only on them (the deployment from before route coins is no longer used), so the node sends no transaction on {network} until they are deployed and recorded in its network file (`unbrowse-node chain deploy`)"
     )
+}
+
+/// Back onto Unbrowse's gateway at `url`, for a node that fell to the public RPC because the gateway refused it or
+/// didn't answer: the live network to read from now on when the gateway answers there as that network (its owner
+/// signed in since), `None` when the node is on the gateway already or the gateway still doesn't take it.
+async fn retaken(l: &Live, url: &str) -> Option<Live> {
+    if crate::gateway::is_gateway(l.rpc.as_str()) {
+        return None;
+    }
+    let back = Live { net: l.net, rpc: url.parse().ok()? };
+    check_rpc(&back).await.ok().map(|()| back)
+}
+
+/// `retaken` for the live network: true when the node reads through the gateway again from now on.
+pub async fn retake(url: &str) -> bool {
+    let Some(l) = live() else { return false };
+    match retaken(&l, url).await {
+        Some(back) => {
+            set_live(Some(back));
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whether the live network is read through Unbrowse's gateway.
+pub fn on_gateway() -> bool {
+    live().is_some_and(|l| crate::gateway::is_gateway(l.rpc.as_str()))
 }
 
 /// Points the live network's reads at `url` from now on (the gateway's, with a renewed pass): every provider made after
