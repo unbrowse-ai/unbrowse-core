@@ -1795,6 +1795,8 @@ mod tests {
     /// `returns` says. The rest are named in `UNEXERCISED`, with why, so a new command is put in one list or the other.
     #[test]
     fn what_each_command_answers_is_what_its_schema_says() {
+        // `hands_stop` below would stop the picture `hands::tests` keeps running.
+        let _one = crate::hands::WATCH_FOR_TEST.locked();
         const UNEXERCISED: &[(&str, &str)] = &[
             ("hands_answer", "types into a live page: needs a waiting ask and a browser; a_code_from_another_device_answers_only_a_waiting_sign_in_ask covers its refusals"),
             ("card_limit", "needs a card in the vault; vault.rs tests it"),
@@ -2600,5 +2602,41 @@ mod tests {
             owner(&node, "hands_give_back", json!({ "site": "code-pay.example", "done": false, "ask": id })).await.ok().unwrap();
             assert_eq!(waiting.await.unwrap(), hands::Answer::Declined);
         });
+    }
+
+    /// The owner is shown the writes the node keeps (each by what it is and what it moved, and a hint only where the chain
+    /// was read), none when none is kept; and a rank asked of entries that aren't entries is answered with none, with
+    /// nothing read.
+    #[test]
+    fn the_owner_is_shown_the_writes_the_node_keeps_and_ranks_for_no_entries_come_back_empty() {
+        let home = store::scratch_home("owner-kept-shown");
+        let (rt, node) = scratch_node(&home);
+        let run = |cmd: &str, a: Value| match rt.block_on(owner(&node, cmd, a)) {
+            Ok(v) => v,
+            Err(OwnerError::Failed(m)) => panic!("{cmd}: {m}"),
+            Err(OwnerError::Unknown) => panic!("{cmd} is unknown"),
+        };
+        assert_eq!(run("chain_kept", json!({})), json!([]), "nothing is kept");
+        crate::inflight::keep_for_test(crate::inflight::Sending {
+            key: "deposit".into(),
+            what: "the deposit".into(),
+            signer: alloy::primitives::Address::ZERO,
+            nonce: 7,
+            tx: alloy::primitives::B256::repeat_byte(4),
+            raw: alloy::primitives::Bytes::new(),
+            at: 11,
+            amount: 5.0,
+            book: None,
+            others: Vec::new(),
+            told: false,
+            watch: None,
+        });
+        let kept = run("chain_kept", json!({}));
+        let t = types();
+        let c = OWNER_COMMANDS.iter().find(|c| c.name == "chain_kept").unwrap();
+        check(&(c.returns)(), &kept, &t).unwrap_or_else(|e| panic!("chain_kept answered {kept}: {e}"));
+        assert_eq!((kept[0]["key"].as_str(), kept[0]["nonce"].as_u64(), kept[0]["amount"].as_f64(), kept[0]["changed"].clone()), (Some("deposit"), Some(7), Some(5.0), Value::Null), "{kept}");
+        assert_eq!(kept.as_array().map(Vec::len), Some(1));
+        assert_eq!(run("coin_rank", json!({ "entries": ["not an entry", " "] })), json!({}), "an id that isn't one names no rank");
     }
 }
