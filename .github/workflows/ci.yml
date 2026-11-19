@@ -126,6 +126,20 @@ jobs:
           persist-credentials: false
       - run: python3 -I -m unittest discover -s skills/verify-unbrowse/scripts -p 'test_*.py' -v
 
+  rules:
+    permissions:
+      contents: read
+    # Requirements the source itself holds (scripts/rules, UNB-208): what must be absent (delegation, a bridge dialog,
+    # a web window, canned answers in the window, a hosted or paid service on the call path) and what the release
+    # gates must keep doing. Standard library only; nothing is built, started or fetched.
+    name: Requirements held by the source
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I -m unittest discover -s scripts/rules -p 'test_*.py' -v
+
   sdk-python:
     permissions:
       contents: read

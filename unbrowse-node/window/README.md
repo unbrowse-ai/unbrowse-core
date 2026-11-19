@@ -24,7 +24,11 @@ Zig 0.17. The window builds and runs on macOS, Linux (GTK 4) and Windows.
 zig build run
 zig build test
 zig build app                                  # zig-out/Unbrowse.app: the window with its icon, for the Dock and Finder (-Dversion=1.2.3 stamps it)
+zig build test-bin                             # zig-out/bin/window-tests, built by LLVM and not run: for kcov
 ```
+
+Line coverage is reported apart, never gating (`coverage.yml`, job `window`): the tests from `test-bin`, run under
+kcov, counting `src/` without `tests.zig`.
 
 `Unbrowse.app`'s icon, and the Dock icon the window sets when run bare, are drawn from the U-magnet by
 `../app/icons/make.sh`.
