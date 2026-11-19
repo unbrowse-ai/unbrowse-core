@@ -140,9 +140,19 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         // learned again as the goal goes on (a plain request), never walked to learn nothing.
         if learn::own_asks::confirms_by_use() && learn::own_asks::calls_first() && !url.is_empty() && !browsed && learn::confirm::served_by_the_browser(&route, &inputs) {
             let began = std::time::Instant::now();
-            let doubt = match do_call_fields(node, a, route.id.clone(), inputs.clone(), vec!["*".to_string()]).await {
-                Ok(r) if r["ok"].as_bool() == Some(true) => {
-                    let whole = r["truncated"]["whole"].as_str().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_else(|| r["data"].clone());
+            // The call is made as a reply's, and its whole answer is read here, where the call kept it
+            // (`run::take_whole_here`), never cut to a reply's size and read back from a file; where it isn't there, the
+            // call is made again for the whole answer.
+            let called = match do_call_fields(node, a, route.id.clone(), inputs.clone(), Vec::new()).await {
+                Ok(r) if r["ok"].as_bool() == Some(true) => match crate::run::take_whole_here(&route.id, &inputs) {
+                    Some(whole) => Ok((r, Some(whole))),
+                    None => do_call_fields(node, a, route.id.clone(), inputs.clone(), vec!["*".to_string()]).await.map(|r| (r, None)),
+                },
+                other => other.map(|r| (r, None)),
+            };
+            let doubt = match called {
+                Ok((r, kept)) if r["ok"].as_bool() == Some(true) => {
+                    let whole = kept.unwrap_or_else(|| r["truncated"]["whole"].as_str().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_else(|| r["data"].clone()));
                     let reply = crate::run::as_a_reply(&route, &inputs, &body.fields, whole.clone());
                     let held = unanswered(&reply, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &inputs }).map(|w| w.as_str().unwrap_or("its answer is not this page's").to_string());
                     match held.map_or_else(|| learn::confirm::by_its_call(&route, &inputs, &whole), Err) {
@@ -168,7 +178,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                         Err(why) => why,
                     }
                 }
-                Ok(r) => r["error"].as_str().unwrap_or("its call failed").to_string(),
+                Ok((r, _)) => r["error"].as_str().unwrap_or("its call failed").to_string(),
                 Err((_, e)) => e,
             };
             eprintln!("   [confirm] {}: in doubt by its own call for the value: {doubt}", route.id);
