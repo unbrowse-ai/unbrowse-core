@@ -524,6 +524,22 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
             };
             fields.push(RecipeField { loc: f.loc.clone(), from });
         }
+        // A segment of the address no field names is written into the step as it was walked: one that names the
+        // contributor's account (`/accounts/48213977/orders`, the id read from their session where the walk shows no
+        // source) goes out as the caller's input too, as a field's would.
+        let walked_path: Vec<String> = step.url.split(['?', '#']).next().unwrap_or_default().split('/').skip(3).map(String::from).collect();
+        for (i, seg) in walked_path.iter().enumerate() {
+            let loc = Loc::Path(i);
+            if seg.starts_with('{') || step.fields.iter().any(|f| f.loc == loc) {
+                continue;
+            }
+            if let Some(name) = identity_param(&loc, seg, &step.url) {
+                removed.push((seg.clone(), format!("step {} {loc}", n + 1)));
+                add_param(&name, false, type_at(step, &loc));
+                promote(&mut url, &mut body, &loc, seg);
+                fields.push(RecipeField { loc, from: Source::Param { name } });
+            }
+        }
         steps.push(RecipeStep {
             exchange: step.exchange,
             method: step.method.clone(),
@@ -554,12 +570,14 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
         }
     }
     let extended = route.paging.is_some() || !optional.is_empty();
+    // The target's address as its step says it: an account id taken out of it is out of the endpoint too.
+    let endpoint = steps.last().map_or_else(|| target.url.clone(), |s: &RecipeStep| s.url.clone());
     let recipe = Recipe {
         format: if extended { FORMAT_2 } else { FORMAT }.into(),
         paging: route.paging.clone(),
         site: route.site.clone(),
         method: target.method.clone(),
-        endpoint: target.url.clone(),
+        endpoint,
         root: bare_root(&route.root),
         params,
         session,
@@ -1825,6 +1843,7 @@ mod tests {
         // The address itself takes the caller's value: the id is not left in the template either.
         assert!(recipe.steps[0].url.contains("{path[1]}"), "{}", recipe.steps[0].url);
         assert!(!recipe.steps[0].url.contains("42"), "{}", recipe.steps[0].url);
+        assert_eq!(recipe.endpoint, recipe.steps[0].url, "nor in the endpoint the body names");
     }
 
     /// Someone else's body goes only to the site it was listed for: another site, or a host built at call time, is

@@ -1818,4 +1818,97 @@ mod tests {
         assert!(by_its_call(&search, &thirteen, &page("apollo 11", 100)).is_err(), "the first value's records, more of them");
         assert!(by_its_call(&search, &thirteen, &page("apollo 13", 100)).is_ok(), "its own records");
     }
+
+    /// The verdict is named by its own word, with its why where it has one.
+    #[test]
+    fn a_verdict_is_said_by_its_word_and_its_why() {
+        let said = |v: Confirmed| (v.word(), v.said());
+        assert_eq!(said(Confirmed::Agreed), ("agreed", "agreed".to_string()));
+        assert_eq!(said(Confirmed::Differed { why: "other records".into() }), ("differed", "differed: other records".to_string()));
+        assert_eq!(said(Confirmed::Failed { why: "403".into() }), ("failed", "failed: 403".to_string()));
+        assert_eq!(said(Confirmed::CannotTell { why: "no records".into() }), ("cannot-tell", "cannot-tell: no records".to_string()));
+    }
+
+    /// A kept walk says what a confirming browse would: the route's call answered as the second walk recorded it,
+    /// held against the first; a walk that holds no such call is a call that failed, not a disagreement.
+    #[test]
+    fn a_kept_walk_says_what_a_confirming_browse_would_say_of_the_route() {
+        let first = walk("brass", true);
+        assert_eq!(as_a_kept_walk_says(&first, &route(), &walk("glass", true), &glass()), Confirmed::Agreed);
+        assert_eq!(as_a_kept_walk_says(&first, &route(), &walk("glass", false), &glass()), Confirmed::Failed { why: "the recording holds no such call".into() });
+        let given = HashMap::from([("q".to_string(), "brass".to_string())]);
+        assert!(matches!(compared(Some(&first), &route(), Ok(&records("brass")), &first, &given), Confirmed::Differed { why } if why.contains("no value other")), "the value the route was learned on is no new value");
+    }
+
+    /// The first walk of a page is the newest other walk of it that made the route's call: a later walk of the page
+    /// that made another call is not it, and with none the browse has no first walk to hold the second beside.
+    #[test]
+    fn the_first_walk_is_the_newest_other_walk_that_made_the_routes_call() {
+        let held = |trace: Trace, url: &str, age: u64| crate::learn::Walk { url: url.into(), trace, probes: Vec::new(), recording: None, at: std::time::Instant::now() - std::time::Duration::from_secs(age), addresses: None };
+        let walks = Walks::default();
+        walks.0.locked().insert("second".into(), held(walk("glass", true), "https://shop.example/search?q=glass", 1));
+        assert!(first_walk(&walks, "second", "https://shop.example/search?q=glass", &route()).is_none(), "no other walk");
+        walks.0.locked().insert("elsewhere".into(), held(walk("iron", false), "https://shop.example/search?q=iron", 5));
+        assert!(first_walk(&walks, "second", "https://shop.example/search?q=glass", &route()).is_none(), "a walk that made another call");
+        walks.0.locked().insert("first".into(), held(walk("brass", true), "https://shop.example/search?q=brass", 20));
+        let found = first_walk(&walks, "second", "https://shop.example/search?q=glass", &route()).expect("the first walk");
+        assert_eq!(found.exchanges[1].url.query(), Some("q=brass"));
+    }
+
+    /// A place is followed down the lists and the keys of an answer by name: how many records are there, whether there
+    /// is one, and how many of them name a word.
+    #[test]
+    fn a_place_is_followed_down_lists_and_keys() {
+        let answer = serde_json::json!({ "query": "x", "groups": [{ "items": [{ "t": "brass lamp" }, { "t": "glass jar" }] }, { "items": [{ "t": "brass bell" }] }, { "other": 1 }] });
+        let empty = serde_json::json!({ "query": "x", "groups": [{ "items": [] }, { "items": [] }] });
+        assert_eq!(count_at(&answer, "groups/[]/items"), Some(3));
+        assert_eq!(count_at(&answer, "groups/[]/nothing"), None);
+        assert_eq!(count_at(&empty, "groups/[]/items"), Some(0));
+        assert_eq!(at_place(&answer, "groups/[]/items"), Some(true));
+        assert_eq!(at_place(&empty, "groups/[]/items"), Some(false), "there, and empty");
+        assert_eq!(at_place(&answer, "groups/[]/nothing"), None);
+        assert_eq!(naming_at(&answer, "groups/[]/items", &["brass".to_string()]), (2, 3));
+        assert_eq!(naming_at(&answer, "groups/[]/nothing", &["brass".to_string()]), (0, 0));
+    }
+
+    /// A route a confirming browse gave way to the route of two sightings is retired for it, once; one that is not in the
+    /// store gives way to nothing.
+    #[test]
+    fn the_route_of_one_sighting_gives_way_to_the_route_of_two_once() {
+        let home = store::scratch_home("confirm-gives-way");
+        store::use_home(&home);
+        let (once, twice) = (sighted("gives-once", 1), sighted("gives-twice", 2));
+        for r in [&once, &twice] {
+            store::save_route(r).unwrap();
+        }
+        assert!(gives_way(&once, &twice));
+        assert!(store::load_route("gives-once").is_none());
+        assert_eq!(store::took_the_place_of("gives-once").map(|r| r.id), Some("gives-twice".to_string()));
+        assert!(!gives_way(&once, &twice), "already retired: nothing to give way");
+    }
+
+    /// An answer that holds only records the first walk's answer held too, with that answer holding many more of its
+    /// own (a feed of every value), is the feed's frame and found nothing: it cannot tell.
+    #[test]
+    fn an_answer_that_is_a_part_of_the_first_walks_feed_cannot_tell() {
+        let feed = |words: &[&str]| {
+            let rows: Vec<serde_json::Value> = words.iter().flat_map(|w| (0..8).map(move |n| serde_json::json!({ "id": n, "title": format!("{w} {} number {n}", ["table lamp", "door knocker", "candle holder", "picture frame"][n % 4]) }))).collect();
+            serde_json::json!({ "query": "everything", "results": rows })
+        };
+        let mut first = walk("brass", false);
+        first.exchanges.push(call("https://shop.example/api/search?q=brass", &feed(&["brass", "glass"]).to_string()));
+        let mut second = walk("glass", false);
+        second.exchanges.push(call("https://shop.example/api/search?q=glass", &feed(&["glass"]).to_string()));
+        let verdict = compared(Some(&first), &route(), Ok(&feed(&["glass"])), &second, &glass());
+        assert_eq!(verdict, Confirmed::CannotTell { why: NO_RECORDS.into() });
+    }
+
+    /// A confirming browse of a page the node never walks (not a web page) learns nothing, and says so as the walk
+    /// failed.
+    #[test]
+    fn a_confirming_browse_of_a_page_that_is_never_walked_learns_nothing() {
+        let walks = Walks::default();
+        let verdict = confirm_by_use(&walks, "ftp://shop.example/search?q=glass", "search", "You", &route(), &glass(), None);
+        assert!(matches!(verdict, Err(Unlearned::Unwalkable(_))), "{:?}", verdict.map(|c| c.verdict));
+    }
 }
