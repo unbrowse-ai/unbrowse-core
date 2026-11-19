@@ -943,12 +943,36 @@ pub fn routes_dir() -> PathBuf {
     home().join("routes")
 }
 
+/// Routes as last read from their files, each by its file's length and when it was last written: a route's file
+/// holds its graph and its page's code (megabytes for a busy page), every ask reads every route, and each call writes
+/// one. A file changed since, by this node or anything else, is read again. Holds no route that isn't on disk.
+static READ_ROUTES: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (std::time::SystemTime, u64, std::sync::Arc<Route>)>>> = std::sync::Mutex::new(None);
+
+fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// The route in the file at `path`, read once for each time the file is written.
+fn read_route(path: &Path) -> Option<Route> {
+    let (at, len) = stamp(path)?;
+    if let Some(r) = READ_ROUTES.locked().as_ref().and_then(|m| m.get(path)).filter(|(t, l, _)| *t == at && *l == len).map(|(_, _, r)| r.clone()) {
+        return Some((*r).clone());
+    }
+    let route: Route = read_json_opt(path, &unbrowse_files::ROUTE)?;
+    // Kept as read only if the file wasn't written while it was being read.
+    if stamp(path) == Some((at, len)) {
+        READ_ROUTES.locked().get_or_insert_with(std::collections::HashMap::new).insert(path.to_path_buf(), (at, len, std::sync::Arc::new(route.clone())));
+    }
+    Some(route)
+}
+
 pub fn load_routes() -> Vec<Route> {
     let Ok(dir) = fs::read_dir(routes_dir()) else { return Vec::new() };
     let mut out: Vec<Route> = dir
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| read_json_opt(&e.path(), &unbrowse_files::ROUTE))
+        .filter_map(|e| read_route(&e.path()))
         .map(relabel)
         .collect();
     out.sort_by_key(|r: &Route| std::cmp::Reverse(r.learned_at));
@@ -959,7 +983,7 @@ pub fn load_route(id: &str) -> Option<Route> {
     if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return None;
     }
-    read_json_opt(&routes_dir().join(format!("{id}.json")), &unbrowse_files::ROUTE).map(relabel)
+    read_route(&routes_dir().join(format!("{id}.json"))).map(relabel)
 }
 
 /// Whether a call of `r` changes state on the site: its target does. A route made from another contributor's body is
@@ -1001,7 +1025,21 @@ fn routes_held() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn write_route(route: &Route) -> Result<(), String> {
-    write_json(&routes_dir().join(format!("{}.json", route.id)), &unbrowse_files::ROUTE, route)
+    let path = routes_dir().join(format!("{}.json", route.id));
+    let written = write_json(&path, &unbrowse_files::ROUTE, route);
+    // What was written is what the file now holds: the next read takes it as it is, unless something wrote the file
+    // since (its stamp then differs, and it is read again).
+    let mut kept = READ_ROUTES.locked();
+    let map = kept.get_or_insert_with(std::collections::HashMap::new);
+    match (&written, stamp(&path)) {
+        (Ok(()), Some((at, len))) => {
+            map.insert(path, (at, len, std::sync::Arc::new(route.clone())));
+        }
+        _ => {
+            map.remove(&path);
+        }
+    }
+    written
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2545,6 +2583,27 @@ mod route_record_tests {
     fn listed(mut r: Route) -> Route {
         r.listing = Some(Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
         r
+    }
+
+    /// A route is read from its file once for each time the file is written: a read after the node's own write is
+    /// the route written, and a file another program changed is read again, never answered from what was read before.
+    #[test]
+    fn a_route_file_changed_since_it_was_read_is_read_again() {
+        scratch_home("read-routes");
+        let mut r = route("c1");
+        r.what = "list items".into();
+        save_route(&r).unwrap();
+        assert_eq!(load_route("c1").unwrap().what, "list items");
+        update_route("c1", |r| r.stats.calls = 3).unwrap();
+        assert_eq!(load_route("c1").unwrap().stats.calls, 3, "the node's own write");
+        let path = routes_dir().join("c1.json");
+        let text = std::fs::read_to_string(&path).unwrap().replace("list items", "list other things");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(load_route("c1").unwrap().what, "list other things", "another program's write");
+        assert_eq!(load_routes().iter().find(|r| r.id == "c1").unwrap().what, "list other things");
+        std::fs::remove_file(&path).unwrap();
+        assert!(load_route("c1").is_none(), "a file gone is no route");
     }
 
     #[test]
