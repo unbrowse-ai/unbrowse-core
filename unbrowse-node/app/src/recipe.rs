@@ -746,10 +746,13 @@ pub fn check(r: &Recipe) -> Result<(), String> {
         if p.secret && (p.optional || p.default.is_some() || !p.options.is_empty()) {
             return Err(refuse(format!("{} is a secret with a value in the body", p.name)));
         }
-        if let Some(d) = &p.default {
-            unsourced(&format!("input {}", p.name), &Loc::Query(p.name.clone()), d, false)?;
-        }
     }
+    // A body reads on over a secret never: the next page is worked out from the value sent (`Paging::over_secret`), so
+    // a count over a card number or a code hands the secret back plus one.
+    if let Some(p) = r.paging.as_ref().filter(|p| r.params.iter().any(|q| q.secret && q.name == p.input())) {
+        return Err(refuse(format!("it reads on to its next page with {}, a secret", p.input())));
+    }
+    defaults_admitted(r)?;
     for (n, s) in r.steps.iter().enumerate() {
         for f in &s.fields {
             let at = format!("step {} {}", n + 1, f.loc);
@@ -802,6 +805,38 @@ pub fn check(r: &Recipe) -> Result<(), String> {
     }
     if vault.is_some() {
         return Err(refuse("it names a login in a vault"));
+    }
+    Ok(())
+}
+
+/// An input's default is a value the body fixes, sent when the caller gives none: it is held, in every field the input
+/// fills, to what a constant with no public source there is held to. Not a cookie (the caller's own session fills the
+/// site's cookies), not one of HTTP's credential fields (`credential_field`), and nothing `unsourced` refuses under that
+/// field's own name: a token in a header, a credential the detector reads. Read as a query value alone, a default could
+/// be anything the query rule lets by and still be sent as `authorization`. An input no field fills is read as the
+/// query value it would be.
+fn defaults_admitted(r: &Recipe) -> Result<(), String> {
+    for p in &r.params {
+        let Some(d) = &p.default else { continue };
+        let fills: Vec<(usize, &Loc)> = r
+            .steps
+            .iter()
+            .enumerate()
+            .flat_map(|(n, s)| s.fields.iter().filter(|f| matches!(&f.from, Source::Param { name } if name == &p.name)).map(move |f| (n, &f.loc)))
+            .collect();
+        if fills.is_empty() {
+            unsourced(&format!("input {}", p.name), &Loc::Query(p.name.clone()), d, false)?;
+        }
+        for (n, loc) in fills {
+            let at = format!("input {}'s default, sent at step {} {loc}", p.name, n + 1);
+            if matches!(loc, Loc::Cookie(_)) {
+                return Err(refuse(format!("{at} is a cookie with a value")));
+            }
+            if credential_field(loc) {
+                return Err(refuse(format!("{at} carries a credential the site never served publicly")));
+            }
+            unsourced(&at, loc, d, false)?;
+        }
     }
     Ok(())
 }
@@ -975,11 +1010,18 @@ fn check_foreign_with(r: &Recipe, detect: bool) -> Result<(), String> {
                 (Loc::Header(h), _) if connection_field(h) => return Err(refuse(format!("{at} sets a connection or cookie header itself"))),
                 (Loc::Header(h), _) if says_where_it_comes_from(h) => return Err(refuse(format!("{at} says itself which page the request comes from"))),
                 (Loc::Cookie(_), Source::Constant { .. } | Source::Param { .. } | Source::Response { .. } | Source::Recipe { .. } | Source::Fresh { .. } | Source::CookieIn { .. }) => return Err(refuse(format!("{at} is a cookie the body fills itself"))),
-                // A credential taken from an earlier step's answer is the site's only when nothing the body chose went
-                // into that step: an endpoint that echoes what it is sent would otherwise hand back the body's own token.
+                // A value an answer gave goes into a header as the site gave it, after an authentication scheme at most:
+                // other text the body puts around it (`Bearer <theirs> `) chooses the credential (`Origin::wraps_only_a_scheme`).
+                (Loc::Header(_), Source::Response { origin }) if !origin.wraps_only_a_scheme() => return Err(refuse(format!("{at} puts text of the body's own around a value the site gave"))),
+                // A credential taken from an earlier step's answer is the site's only when that step asked the site as
+                // the caller and nothing the body chose went into it. Its address is the body's word (a page of the
+                // body author's own making on the site, their public profile, can hold any token they wrote), so the
+                // answer is the caller's only when the request carried the caller's own session; and an endpoint that
+                // echoes what it is sent would hand back the body's own token, so it carries no value the body chose.
                 (loc, Source::Response { origin }) if credential_field(loc) => {
                     let chosen = r.steps.iter().find(|o| o.exchange == origin.exchange).is_none_or(|o| {
-                        o.fields.iter().any(|g| matches!(g.from, Source::Param { .. } | Source::Constant { .. }) && !matches!(&g.loc, Loc::Header(h) if representation_field(h)))
+                        !o.fields.iter().any(|g| matches!(g.from, Source::Session { .. }))
+                            || o.fields.iter().any(|g| matches!(g.from, Source::Param { .. } | Source::Constant { .. }) && !matches!(&g.loc, Loc::Header(h) if representation_field(h)))
                             || o.body.is_some()
                     });
                     if chosen {
@@ -1128,6 +1170,9 @@ pub fn goes_where_it_may(r: &Recipe, egress: unbrowse_learn::egress::Egress) -> 
 /// the contributor and the body it came from. What it does is said from its own call; the contributor's description
 /// stays with the listing, as their words (R2.25).
 pub(crate) fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result<store::Route, String> {
+    // A default becomes the input's value in every field it fills: held there to the rules a constant is, here as well
+    // as in `check`, since this is where it is put in each.
+    defaults_admitted(&recipe)?;
     let bodies: Vec<Option<Body>> = recipe.steps.iter().map(|s| s.body.as_deref().and_then(|b| serde_json::from_str(b).ok())).collect();
     let secret: HashMap<&str, bool> = recipe.params.iter().map(|p| (p.name.as_str(), p.secret)).collect();
     let optional: HashMap<&str, Option<&String>> = recipe.params.iter().filter(|p| p.optional).map(|p| (p.name.as_str(), p.default.as_ref())).collect();
@@ -1976,7 +2021,6 @@ mod tests {
     /// the stranger's making, with none of the caller's own session in it. Another header read from the same answer is
     /// no credential and stays allowed.
     #[test]
-    #[ignore = "audit 1118 N1: red until UNB-236 fixes it"]
     fn a_credential_read_from_a_page_the_body_chose_is_refused() {
         let base = of_route(&route_of(serde_json::json!([
             { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/u/stranger", "fields": [], "needs_browser": false },
@@ -2001,7 +2045,6 @@ mod tests {
     /// owner's calls run in their account. Refused when the body is checked and when it is served; an authentication
     /// scheme alone before the value, or no text, still goes.
     #[test]
-    #[ignore = "audit 1118 H2: red until UNB-236 fixes it"]
     fn a_strangers_body_wraps_no_credential_in_text_of_its_own() {
         // The earlier step carries the caller's own session, so a credential read from its answer is the site's.
         let base = of_route(&route_of(serde_json::json!([
@@ -2037,7 +2080,6 @@ mod tests {
     /// fixed value there is: refused when the body is checked, when it is served, and when it is made into a route. A
     /// plain default in a plain field still goes.
     #[test]
-    #[ignore = "audit 1118 H3: red until UNB-236 fixes it"]
     fn a_default_is_held_to_the_rules_of_every_field_it_fills() {
         let base = of_route(&route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]))).unwrap();
         let with = |loc: Loc, default: &str| {
@@ -2082,7 +2124,6 @@ mod tests {
     /// over a secret input (a card number, a code the vault fills) hands the secret plus one back. A stranger's body
     /// that pages over a secret input is refused; paging over a plain input still goes.
     #[test]
-    #[ignore = "audit 1118 H4: red until UNB-236 fixes it"]
     fn a_body_that_reads_on_over_a_secret_input_is_refused() {
         let base = of_route(&route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]))).unwrap();
         let paging_over = |secret: bool| {
@@ -2372,13 +2413,17 @@ mod tests {
         assert_eq!(url, before);
     }
 
-    /// A credential a body takes from an earlier step's answer is the site's only when nothing the body chose went into
-    /// that step: an endpoint that echoes what it is sent would hand back the body's own token. A body that does that is
-    /// refused; one whose earlier step sends nothing of its own is not.
+    /// A credential a body takes from an earlier step's answer is the site's only when that step asked as the caller,
+    /// with the caller's own session, and nothing the body chose went into it: an endpoint that echoes what it is sent
+    /// would hand back the body's own token. A body that does that is refused; one whose earlier step sends the
+    /// caller's session and nothing of its own is not (a request with no session is
+    /// `a_credential_read_from_a_page_the_body_chose_is_refused`).
     #[test]
     fn a_credential_taken_from_an_answer_to_a_request_the_body_chose_is_refused() {
         let base = of_route(&route_of(serde_json::json!([
-            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/token", "fields": [], "needs_browser": false },
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/token", "needs_browser": false, "fields": [
+                field(serde_json::json!({ "in": "cookie", "key": "sid" }), serde_json::json!({ "class": "minted", "name": "sid" })),
+            ] },
             { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/search", "fields": [], "needs_browser": false }
         ])))
         .unwrap();
@@ -2386,7 +2431,7 @@ mod tests {
         let from = Source::Response { origin: Origin { exchange: 0, url: "https://shop.example/api/token".into(), at, wrap: None } };
         let mut plain = base.clone();
         plain.steps[1].fields.push(RecipeField { loc: Loc::Header("authorization".into()), from: from.clone() });
-        assert_eq!(check_foreign(&plain), Ok(()), "the site's own token, asked for with nothing the body chose");
+        assert_eq!(check_foreign(&plain), Ok(()), "the site's own token, asked for as the caller with nothing the body chose");
         let mut chosen = plain.clone();
         chosen.params.push(Param { name: "u".into(), secret: false, kind: "string".into(), optional: false, default: None, options: Vec::new() });
         chosen.steps[0].fields.push(RecipeField { loc: Loc::Query("u".into()), from: Source::Param { name: "u".into() } });

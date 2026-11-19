@@ -852,6 +852,11 @@ fn run(
             }
             Err((stuck, built)) => Err(crate::body::refusal_of(&stuck, n, step, built.as_ref())),
         };
+        // Before either builder reads a value (the graph's fields or the body's filler, whichever sends): a stranger's
+        // step that would choose a credential's text itself is refused whole, with nothing of it sent.
+        if let Some(why) = chosen_credential(n, step) {
+            return Err(ReplayError::Refused(why));
+        }
         let made = match requests {
             Requests::Body(body) => {
                 said_by_name(n, step);
@@ -1266,6 +1271,23 @@ fn upload(
     }
 }
 
+/// Where a step of a route this node didn't learn wraps a value an earlier answer gave in text of its own that can
+/// choose a credential: a header or cookie whose `Derived` origin puts anything around the value but an authentication
+/// scheme before it ([`crate::provenance::Origin::wraps_only_a_scheme`]). The wrap is the body's word, sent as it is:
+/// `Bearer <their token> ` before the site's value makes the whole `authorization` value theirs. Said as the field,
+/// never the text. The node's own step is what its own walk saw, and is never asked. `n` is the step's number, from 1.
+pub fn chosen_credential(n: usize, step: &Step) -> Option<String> {
+    if !step.foreign {
+        return None;
+    }
+    step.fields.iter().find_map(|f| match &f.class {
+        Class::Derived { origin } if matches!(f.loc, Loc::Header(_) | Loc::Cookie(_)) && !origin.wraps_only_a_scheme() => {
+            Some(format!("step {n} {} puts text of the route's own around a value the site gave: a route this node didn't learn sends a credential only as the site gave it, after an authentication scheme at most", f.loc))
+        }
+        _ => None,
+    })
+}
+
 /// Every field's value for this run.
 fn realize(
     graph: &Graph,
@@ -1277,6 +1299,11 @@ fn realize(
     fresh: &HashMap<String, String>,
     bridged: bool,
 ) -> Result<Vec<(Loc, String)>, ReplayError> {
+    // Checked before any value is read, whoever calls this: a stranger's step that wraps a value an answer gave in a
+    // credential text of its own is refused whole, with nothing of it sent.
+    if let Some(why) = chosen_credential(n, step) {
+        return Err(ReplayError::Refused(why));
+    }
     let mut out = Vec::new();
     for f in &step.fields {
         let value = match &f.class {
@@ -2161,7 +2188,6 @@ mod tests {
     /// value alone; either way no header carries the body's own text. An authentication scheme alone before the value,
     /// or none, is sent as it is.
     #[test]
-    #[ignore = "audit 1118 H2: red until UNB-236 fixes it"]
     fn a_strangers_credential_carries_no_text_of_its_own() {
         /// A site that hands out a token and answers every other call with an empty list, remembering what it was sent.
         struct Site {

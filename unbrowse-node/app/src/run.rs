@@ -749,7 +749,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             records = records_where_seen(&route, &v);
             whole_answer = Some(v.clone());
             keep_whole_here(&route.id, &filled.values, &v);
-            more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
+            more = next_page(&route, filled, &values, &v, &scrub);
             // Results a call hands back drawn already, markup in a field, are read as a page is before the fields a
             // reply shows are chosen: what it lists is in that markup. A caller who names fields gets them as sent.
             let (v, drawn) = match (asked_for.is_empty(), url::Url::parse(&route.root)) {
@@ -1466,6 +1466,20 @@ fn jar_secrets(graph: &unbrowse_learn::Graph) -> Vec<(String, String)> {
     let Some(host) = unbrowse_learn::client::jar_name(graph) else { return Vec::new() };
     let jar: HashMap<String, String> = store::read_json(&store::jar_path(&host), &unbrowse_files::JAR);
     jar.into_iter().filter(|(_, v)| v.chars().count() >= JAR_SECRET_LEN).map(|(name, v)| (v, format!("jar:{name}"))).collect()
+}
+
+/// The inputs that read on from `answer` to the list's next page, never worked out from a secret: None when the route
+/// reads on over a secret input (`Paging::over_secret`), or over one the vault filled for this call (`Filled::held`,
+/// or a value sent that is one of `Filled::secrets`), since the next page is the value sent plus a step and would hand
+/// the secret back. What is handed back is scrubbed as the answer is: a page token that says a secret says its name.
+fn next_page(route: &store::Route, filled: &crate::vault::Filled, values: &HashMap<String, String>, answer: &serde_json::Value, scrub: &Scrub) -> Option<HashMap<String, String>> {
+    let p = route.paging.as_ref()?;
+    let sent = values.get(p.input());
+    if p.over_secret(&route.graph) || filled.held.iter().any(|h| h == p.input()) || sent.is_some_and(|v| filled.secrets.iter().any(|(s, _)| s == v)) {
+        return None;
+    }
+    let next = p.next(sent.map(String::as_str), answer)?;
+    Some(HashMap::from([(p.input().to_string(), scrub.text(&next))]))
 }
 
 /// The jar's session values a call's answer is cleared of, each in every form the one reader knows (`trace::Written`),
@@ -2347,7 +2361,6 @@ mod tests {
     /// vault filled (a card number, a code) would say the secret plus one, in clear, to the agent. It says no next page
     /// for such an input (and a plain count still reads on).
     #[test]
-    #[ignore = "audit 1118 H4: red until UNB-236 fixes it"]
     fn the_next_page_never_says_a_secret_the_vault_filled() {
         store::scratch_home("run-next-page-secret");
         let port = test_site(vec![("/rows", 200, "application/json", serde_json::json!({ "items": [{ "id": 1 }, { "id": 2 }] }).to_string())]);

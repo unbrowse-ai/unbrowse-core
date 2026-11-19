@@ -1076,7 +1076,10 @@ impl RouteClient {
             // rule refuses fails the call with nothing sent, not after the steps before it ran. A body's steps are what
             // is sent when it runs, and are checked too.
             let sent = self.graph.steps.iter().enumerate().chain(self.body.is_some().then_some(runs.steps.iter().enumerate()).into_iter().flatten());
-            let refused = sent.into_iter().find_map(|(n, s)| self.egress.template(&s.url).err().map(|e| (ReplayError::Refused(format!("step {} of the route: {e}", n + 1)), Ledger::of_route(&runs, self.judged_write))));
+            let refused = sent.into_iter().find_map(|(n, s)| {
+                let why = self.egress.template(&s.url).err().map(|e| format!("step {} of the route: {e}", n + 1)).or_else(|| crate::replay::chosen_credential(n + 1, s));
+                why.map(|why| (ReplayError::Refused(why), Ledger::of_route(&runs, self.judged_write)))
+            });
             (writes, refused, target_may_run_alone(&runs, self.judged_write))
         };
         self.writes = writes;
