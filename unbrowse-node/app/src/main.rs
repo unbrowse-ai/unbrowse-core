@@ -2744,6 +2744,7 @@ fn network_cli(args: &[String]) -> i32 {
                 println!("{a}");
             }
             println!("From another machine: unb mcp --peer {peer}{}", addrs.iter().map(|a| format!(" --addr {a}")).collect::<String>());
+            println!("with a key made for the peer network (`unbrowse-node remote peer key`): until there is one, the node takes no MCP over it");
             return 0;
         }
         Some("full") => {

@@ -46,8 +46,10 @@
 //!                                           the same, to a node on another machine over the peer network, with no
 //!                                           gateway between (graph `gateway.direct`): each message goes over
 //!                                           `/unbrowse/mcp/1`, signed with the agent's token for that node alone. The
-//!                                           node's addresses: `unbrowse-node network addrs` on its machine, or
-//!                                           UNBROWSE_NODE_ADDRS
+//!                                           token is a key made for the peer network (`unbrowse-node remote peer key`
+//!                                           on the node's machine), in UNBROWSE_AGENT_TOKEN: no other key opens a node
+//!                                           over the peer network. The node's addresses: `unbrowse-node network addrs`
+//!                                           on its machine, or UNBROWSE_NODE_ADDRS
 //!
 //! Every request is signed with the agent's token (`unbrowse_core::signed`): the token never goes over the wire, and an
 //! answer is used only when the node signed it.

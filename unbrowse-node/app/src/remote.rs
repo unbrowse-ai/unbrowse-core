@@ -14,6 +14,13 @@
 //!   node through the gateway: how a message arrived is a task-local here (`arrived_via`) that only this module sets.
 //! - The gateway can read what it carries (`assume.gateway-sees`): the key is narrowed to this one path, capped and
 //!   revocable, and each call through it is in the owner's activity.
+//! - A remote key never goes on a command line: the Claude Code line it comes with signs in through the node (OAuth),
+//!   so the client keeps its own token, and the key itself is shown once for a client to keep in its own settings.
+//! - A sign-in through the gateway asks the owner only while the owner expects one (`expect_sign_in`: for
+//!   `SIGN_IN_OPEN` after the owner turns the remote on, makes a key, or runs `unbrowse-node remote sign-in`); at any
+//!   other time it is refused at once, so a stranger who knows the node's URL can neither put a dialog in front of the
+//!   owner nor use up the asks the owner's own sign-in needs. The dialog says the app's name and return address are
+//!   what the app chose.
 //!
 //! A node may instead be a **public peer** (`unbrowse-node remote public`, graph `gateway.calls-only`,
 //! `gateway.no-credentials`): it attaches as `public` and answers anyone who calls the gateway's `/mcp`, with calls
@@ -74,6 +81,15 @@ pub struct Remote {
     /// The gateway's peer ID, kept the first time the node asks it who it is (`gateway_peer`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     gateway_peer: String,
+    /// Until when (milliseconds since 1970) a sign-in through the gateway may ask the owner (`expect_sign_in`): 0 when
+    /// none may. Each opening has its own, so the asks counted against one never count against the next. Not part of
+    /// the link: changing it doesn't link again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    sign_in_until: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 fn path() -> std::path::PathBuf {
@@ -111,6 +127,16 @@ impl Remote {
         Some(format!("{}/p/{}/mcp", self.gateway.trim_end_matches('/'), self.peer()?))
     }
 
+    /// The setting as the link reads it: everything but when a sign-in is expected, which the link doesn't hold.
+    fn linked(&self) -> Remote {
+        Remote { sign_in_until: 0, ..self.clone() }
+    }
+
+    /// Whether a sign-in through the gateway may ask the owner now.
+    pub fn expects_sign_in(&self) -> bool {
+        self.sign_in_until > now_ms()
+    }
+
     /// The name a message through this attachment arrives by (`arrived_via`), and the gateway the keys that open it
     /// are made for: the gateway's host, or `public@<host>` for a public peer's own key.
     fn arrival(&self) -> Option<String> {
@@ -139,7 +165,26 @@ pub fn credentials_held() -> Vec<String> {
     if passkeys > 0 {
         held.push(format!("{passkeys} passkey{}", if passkeys == 1 { "" } else { "s" }));
     }
+    // A session jar is a sign-in as much as a saved login is: a call that sends it runs as whoever signed in.
+    let sessions = session_jars(&store::owner_jars_dir());
+    if sessions > 0 {
+        held.push(format!("{sessions} signed-in session{}", if sessions == 1 { "" } else { "s" }));
+    }
+    // So is a browser profile the node walked a site in: it keeps that site's cookies.
+    let profiles = std::fs::read_dir(store::profiles_dir()).map(|d| d.flatten().filter(|e| e.path().is_dir()).count()).unwrap_or(0);
+    if profiles > 0 {
+        held.push(format!("{profiles} browser profile{}", if profiles == 1 { "" } else { "s" }));
+    }
     held
+}
+
+/// The session jars in `dir` that hold a cookie: `<host>.json` files with at least one value.
+fn session_jars(dir: &std::path::Path) -> usize {
+    let Ok(dir) = std::fs::read_dir(dir) else { return 0 };
+    dir.flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".json")))
+        .filter(|e| store::read_json_opt::<serde_json::Map<String, Value>>(&e.path(), &unbrowse_files::JAR).is_some_and(|j| !j.is_empty()))
+        .count()
 }
 
 /// A gateway's host from its address: `https://unbrowse.ai` → `unbrowse.ai`. Only http and https.
@@ -200,6 +245,26 @@ pub fn turn_off() -> Result<Remote, String> {
 tokio::task_local! {
     /// The gateway (its host) the message being answered came through, set only by `answer` here.
     static ARRIVED: String;
+}
+
+/// The name a message over the peer network arrives by (`arrived_via`), and what the keys that open the node that way are
+/// made for (`unbrowse-node remote peer key`, graph `gateway.direct`). A host never has a space, so no gateway's keys
+/// share it.
+pub const PEER_NETWORK: &str = "peer network";
+/// What an ask over the peer network hears when its key wasn't made for the peer network.
+pub(crate) const NOT_A_PEER_KEY: &str = "this key doesn't open this node over the peer network: on the node's machine, run `unbrowse-node remote peer key` to make one that does";
+/// What an ask over the peer network hears while the owner has made no key for it: the door is shut.
+pub(crate) const PEER_MCP_OFF: &str = "this node doesn't take MCP over the peer network: its owner turns it on by running `unbrowse-node remote peer key` on its machine";
+
+/// `f`, answered as a message that came over the peer network (`api::Direct`): only a key made for the peer network
+/// opens the node then, at the door (`signed::token_for`) and at each tool (`api::agent`).
+pub(crate) fn over_peer_network<F: Future>(f: F) -> impl Future<Output = F::Output> {
+    ARRIVED.scope(PEER_NETWORK.into(), f)
+}
+
+/// The live keys made for the peer network: none until the owner makes one, so the door is shut by default.
+pub(crate) fn peer_keys() -> Vec<agents::Agent> {
+    live_keys(PEER_NETWORK)
 }
 
 /// The gateway the message being answered came through, if it came through one.
@@ -317,7 +382,7 @@ async fn link_once(node: Arc<Node>, r: &Remote) -> Result<(), String> {
                 }
             }
             _ = tokio::time::sleep(RECHECK) => {
-                if Remote::load() != r {
+                if Remote::load().linked() != r.linked() {
                     return Ok(());
                 }
             }
@@ -382,6 +447,11 @@ async fn mcp_ask(node: Arc<Node>, arrival: String, public: bool, asked: Vec<(Str
     // A public peer answers anyone: each message runs as the node's own public key, whose cap bounds what it spends
     // for all of them. A gateway never hands a public peer a caller's key, and one that did is ignored.
     if public {
+        // Checked on every message, not only when it linked: a sign-in kept here since would be every caller's.
+        let held = credentials_held();
+        if !held.is_empty() {
+            return json_answer(503, json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32003, "message": format!("this public peer's home holds {}: it answers no one until they are gone", held.join(", ")) } }));
+        }
         headers.remove("authorization");
         match public_token(&node, &arrival).and_then(|t| HeaderValue::from_str(&format!("Bearer {t}")).ok()) {
             Some(v) => {
@@ -425,41 +495,89 @@ async fn mcp_ask(node: Arc<Node>, arrival: String, public: bool, asked: Vec<(Str
     }
 }
 
-/// Sign-in asks the node has had lately, and whether one is open: anyone who knows a node's address can start a
-/// sign-in, so the owner is asked about one at a time, and at most `SIGN_INS_PER_WINDOW` in `SIGN_IN_WINDOW`.
-static SIGN_INS: std::sync::Mutex<(bool, Vec<std::time::Instant>)> = std::sync::Mutex::new((false, Vec::new()));
-const SIGN_INS_PER_WINDOW: usize = 5;
-const SIGN_IN_WINDOW: Duration = Duration::from_secs(600);
+/// How long after the owner turns the remote on, makes a key or runs `unbrowse-node remote sign-in` a sign-in through
+/// the gateway may ask them: long enough to add the URL to an app and connect it.
+pub const SIGN_IN_OPEN: Duration = Duration::from_secs(600);
+/// What a sign-in hears when the owner isn't expecting one.
+pub(crate) const NOT_EXPECTING_SIGN_IN: &str = "this node isn't expecting a sign-in: on its machine, run `unbrowse-node remote sign-in` (or turn the remote on in its window), then connect the app again within 10 minutes";
+/// The most sign-ins that ask the owner each time the owner opens sign-ins.
+const SIGN_INS_PER_OPENING: usize = 5;
 
-/// Whether a sign-in may ask the owner now; when it may, it is counted and holds the one open place.
-fn sign_in_may_ask() -> Result<(), String> {
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Lets a sign-in through the gateway ask the owner for the next `SIGN_IN_OPEN`, until one is allowed. Only the owner
+/// opens it: from their shell, their window or their token.
+pub fn expect_sign_in() -> Result<(), String> {
+    let mut r = Remote::load();
+    if r.public {
+        return Err("a public peer takes no sign-ins".into());
+    }
+    // Never the same as the last opening's, so a new opening starts with every ask.
+    r.sign_in_until = (now_ms() + SIGN_IN_OPEN.as_millis() as u64).max(r.sign_in_until + 1);
+    r.save()
+}
+
+/// Stops sign-ins asking the owner: one was just allowed. The next opening starts with every ask.
+fn sign_ins_done() {
+    *SIGN_INS.lock().unwrap_or_else(|p| p.into_inner()) = (0, 0, false);
+    let mut r = Remote::load();
+    if r.sign_in_until != 0 {
+        r.sign_in_until = 0;
+        let _ = r.save();
+    }
+}
+
+/// The sign-ins that asked the owner since they last opened sign-ins (which opening, how many), and whether one is
+/// being asked now.
+static SIGN_INS: std::sync::Mutex<(u64, usize, bool)> = std::sync::Mutex::new((0, 0, false));
+
+/// Whether a sign-in may ask the owner now: only while they expect one (`expect_sign_in`), one at a time, and at most
+/// `SIGN_INS_PER_OPENING` for each time they open sign-ins. A sign-in at any other time is refused before it counts, so
+/// nobody but the owner spends what the owner's own sign-in needs. When it may, it is counted and holds the one place.
+fn sign_in_may_ask(open_until: u64, now: u64) -> Result<(), String> {
+    if open_until <= now {
+        return Err(NOT_EXPECTING_SIGN_IN.into());
+    }
     let mut s = SIGN_INS.lock().unwrap_or_else(|p| p.into_inner());
-    s.1.retain(|t| t.elapsed() < SIGN_IN_WINDOW);
-    if s.0 {
+    if s.0 != open_until {
+        *s = (open_until, 0, s.2);
+    }
+    if s.2 {
         return Err("the owner is being asked about another sign-in: try again in a minute".into());
     }
-    if s.1.len() >= SIGN_INS_PER_WINDOW {
-        return Err("too many sign-ins asked of this node lately: try again in a few minutes".into());
+    if s.1 >= SIGN_INS_PER_OPENING {
+        return Err("too many sign-ins asked of this node since its owner opened sign-ins: on its machine, run `unbrowse-node remote sign-in` again".into());
     }
-    s.0 = true;
-    s.1.push(std::time::Instant::now());
+    s.1 += 1;
+    s.2 = true;
     Ok(())
 }
 
+/// What the owner is asked about a sign-in: the app's name and return address are said as what the app chose, which
+/// nothing checks, so the owner decides by whether they started it.
+fn sign_in_question(host: &str, client: &str, from: &str) -> String {
+    let client = crate::owner_dialog::plain(client);
+    let from = crate::owner_dialog::plain(from);
+    let from = if from.trim().is_empty() { "an address it didn't say".to_string() } else { from };
+    format!(
+        "Did you just connect an app to this Unbrowse node? A sign-in through {host} is asking to use it from anywhere, browser and logins included, spending up to {KEY_CAP_USDC} USDC a day, for {KEY_DAYS} days. The app calls itself \"{client}\" and returns to {from}: it chose both itself, and Unbrowse can't check them. Allow it only if you started this sign-in yourself, just now; if you didn't, say no."
+    )
+}
+
 /// An OAuth sign-in the gateway peer handed over: the owner is asked in the node's own dialog, which nothing over the
-/// network answers; on a yes the node makes a remote key for this gateway, named for the app: the grant.
+/// network answers, and only while they expect a sign-in; on a yes the node makes a remote key for this gateway, named
+/// for the app: the grant. Then sign-ins stop asking until the owner opens them again.
 async fn sign_in(node: Arc<Node>, host: String, client: String, from: String) -> Result<String, String> {
-    sign_in_may_ask()?;
-    let client = crate::owner_dialog::plain(&client);
-    let from = crate::owner_dialog::plain(&from);
-    let question = format!(
-        "An app, \"{client}\", is signing in to use this Unbrowse node from anywhere, through {host}: browser and logins included, spending up to {KEY_CAP_USDC} USDC a day, for {KEY_DAYS} days. It returns to {from}. Allow it only if you are connecting that app just now."
-    );
+    sign_in_may_ask(Remote::load().sign_in_until, now_ms())?;
+    let question = sign_in_question(&host, &client, &from);
     let asked = crate::owner_dialog::ask(Some(node.keys.as_ref()), question).await;
-    SIGN_INS.lock().unwrap_or_else(|p| p.into_inner()).0 = false;
+    SIGN_INS.lock().unwrap_or_else(|p| p.into_inner()).2 = false;
     asked?;
-    let made = new_key(node.keys.as_ref(), &format!("Signed in: {client}"))?;
-    made["token"].as_str().map(String::from).ok_or_else(|| "the key was made with no token".to_string())
+    sign_ins_done();
+    let (_, token) = make_remote_key(node.keys.as_ref(), &format!("Signed in: {}", crate::owner_dialog::plain(&client)))?;
+    Ok(token)
 }
 
 /// The token of this public peer's own key for `arrival` (`public@<host>`), made when it was turned on.
@@ -495,24 +613,39 @@ pub fn set(on: bool, gateway: Option<&str>) -> Result<Value, String> {
         let had = Remote::load().gateway;
         let g = gateway.map(str::to_string).filter(|g| !g.trim().is_empty()).unwrap_or(if had.is_empty() { DEFAULT_GATEWAY.into() } else { had });
         turn_on_as(&g, false)?;
+        // The owner turned it on to connect an app: its sign-in may ask them for a while.
+        expect_sign_in()?;
     } else {
         turn_off()?;
     }
     Ok(status())
 }
 
-/// A new remote key for the gateway, with its token, shown once, and how an MCP client uses it
-/// (`NewRemoteKey` in agent-api.json).
-pub fn new_key(keys: &dyn unbrowse_core::KeyStore, name: &str) -> Result<Value, String> {
+/// The Claude Code line for this node's URL: it signs in through the node (OAuth), so no key is on the command line,
+/// in the shell's history or in Claude Code's config.
+pub fn claude_line(url: &str) -> String {
+    format!("claude mcp add --transport http unbrowse-remote {url}")
+}
+
+/// A remote key for the gateway the remote is on, with its token.
+fn make_remote_key(keys: &dyn unbrowse_core::KeyStore, name: &str) -> Result<(agents::Agent, String), String> {
     let r = Remote::load();
     if r.public {
         return Err("a public peer takes no remote keys: it answers anyone, as its own key".into());
     }
-    let (host, url) = (r.host().ok_or("turn the remote on first")?, r.url().ok_or("turn the remote on first")?);
+    let host = r.host().ok_or("turn the remote on first")?;
     let name = if name.trim().is_empty() { "Remote agents" } else { name.trim() };
-    let (agent, token) = agents::create_for_gateway(keys, name, KEY_CAP_USDC, KEY_DAYS, &host)?;
-    let claude = format!("claude mcp add --transport http unbrowse-remote {url} --header \"Authorization: Bearer {token}\"");
-    Ok(json!({ "agent": agent, "token": token, "url": url, "claude": claude }))
+    agents::create_for_gateway(keys, name, KEY_CAP_USDC, KEY_DAYS, &host)
+}
+
+/// A new remote key for the gateway, with its token, shown once, for an MCP client to keep in its own settings, and
+/// the Claude Code line, which signs in instead and carries no key (`NewRemoteKey` in agent-api.json). The owner is
+/// setting a client up: a sign-in may ask them for the next `SIGN_IN_OPEN`.
+pub fn new_key(keys: &dyn unbrowse_core::KeyStore, name: &str) -> Result<Value, String> {
+    let url = Remote::load().url().ok_or("turn the remote on first")?;
+    let (agent, token) = make_remote_key(keys, name)?;
+    expect_sign_in()?;
+    Ok(json!({ "agent": agent, "token": token, "url": url, "claude": claude_line(&url) }))
 }
 
 /// Revokes every remote key for the gateway; answers the remote as it stands then.
@@ -527,11 +660,16 @@ pub fn revoke_all() -> Result<Value, String> {
 /// `unbrowse-node remote …`: this node's own remote MCP URL.
 ///
 ///   unbrowse-node remote                    on or off, and the URL
-///   unbrowse-node remote on [<gateway>]     attach to the gateway (https://unbrowse.ai unless named), and make a remote
-///                                           key if there is none for it
+///   unbrowse-node remote on [<gateway>]     attach to the gateway (https://unbrowse.ai unless named), print the Claude
+///                                           Code line, and let an app sign in for the next 10 minutes
 ///   unbrowse-node remote off                stop attaching; the URL stays this node's for when it is turned on again
-///   unbrowse-node remote key [<name>]       a new remote key for the gateway, shown once
+///   unbrowse-node remote sign-in            let an app sign in through the gateway for the next 10 minutes
+///   unbrowse-node remote key [<name>]       a new remote key for the gateway, shown once, for a client that can't sign in
 ///   unbrowse-node remote revoke             revoke every remote key for the gateway
+///   unbrowse-node remote peer               whether this node takes MCP over the peer network (`unb mcp --peer`)
+///   unbrowse-node remote peer key [<name>]  a key that opens it over the peer network, shown once: until there is one,
+///                                           the node takes no MCP over the peer network
+///   unbrowse-node remote peer off           revoke every key for the peer network: it takes none again
 ///   unbrowse-node remote public [<gateway>] make this node a public peer of the gateway: calls only, for anyone, in a
 ///                                           home with no login, card or passkey (run it under its own UNBROWSE_HOME)
 pub(crate) fn cli(args: &[String]) -> i32 {
@@ -555,13 +693,43 @@ pub(crate) fn cli(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            println!("on: this node's MCP is at {}", r.url().unwrap_or_default());
+            let url = r.url().unwrap_or_default();
+            println!("on: this node's MCP is at {url}");
             println!("The running node attaches within a few seconds; it needs to be running for the address to answer.");
-            let host = r.host().unwrap_or_default();
-            if live_keys(&host).is_empty() {
-                return make_key(&r, "Remote agents");
+            sign_in_cli(&url)
+        }
+        ["sign-in"] => {
+            let r = Remote::load();
+            match (r.on, r.url()) {
+                (true, Some(url)) if !r.public => sign_in_cli(&url),
+                _ => {
+                    eprintln!("turn the remote on first: `unbrowse-node remote on`");
+                    1
+                }
             }
-            println!("Agents use it with a remote key for {host}: `unbrowse-node remote key` makes another.");
+        }
+        ["peer"] => {
+            let keys = peer_keys();
+            if keys.is_empty() {
+                println!("off: this node takes no MCP over the peer network. `unbrowse-node remote peer key` makes a key that opens it");
+            } else {
+                println!("on: {} key{} open this node over the peer network (`unbrowse-node remote peer off` revokes them)", keys.len(), if keys.len() == 1 { "" } else { "s" });
+                for a in &keys {
+                    println!("  {} (number {})", a.name, a.index);
+                }
+            }
+            0
+        }
+        ["peer", "key"] | ["peer", "key", _] => make_peer_key(words.get(2).copied().unwrap_or("Peer agents")),
+        ["peer", "off"] => {
+            let keys = peer_keys();
+            for a in &keys {
+                if let Err(e) = agents::revoke(a.index) {
+                    eprintln!("couldn't revoke {}: {e}", a.name);
+                    return 1;
+                }
+            }
+            println!("off: revoked {} key{} for the peer network; the node takes no MCP over it now", keys.len(), if keys.len() == 1 { "" } else { "s" });
             0
         }
         ["public"] | ["public", _] => public_cli(words.get(1).copied().unwrap_or(DEFAULT_GATEWAY)),
@@ -597,7 +765,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             }
         }
         _ => {
-            eprintln!("usage: unbrowse-node remote [on [<gateway>]|public [<gateway>]|off|key [<name>]|revoke]");
+            eprintln!("usage: unbrowse-node remote [on [<gateway>]|public [<gateway>]|off|sign-in|key [<name>]|revoke|peer [key [<name>]|off]]");
             2
         }
     }
@@ -690,11 +858,72 @@ fn make_key(r: &Remote, name: &str) -> i32 {
             println!("Remote key \"{}\" (number {}), shown once:", made["agent"]["name"].as_str().unwrap_or_default(), made["agent"]["index"]);
             println!("  {token}");
             println!();
-            println!("Claude Code:");
+            println!("Give it to an MCP client that can't sign in: {url}, with this key as its bearer token, kept in the client's own");
+            println!("settings for the server. Never put it on a command line, where the shell's history keeps it.");
+            println!();
+            println!("Claude Code signs in instead, with no key (for the next 10 minutes, then `unbrowse-node remote sign-in`):");
             println!("  {}", made["claude"].as_str().unwrap_or_default());
-            println!("Any MCP client: {url}, with the header  Authorization: Bearer {token}");
             println!();
             println!("Whoever has this key can use this node through {host}, within {KEY_CAP_USDC} USDC a day, until it expires in {KEY_DAYS} days or you run `unbrowse-node remote revoke`.");
+            0
+        }
+        Err(e) => {
+            eprintln!("couldn't make the key: {e}");
+            1
+        }
+    }
+}
+
+/// Lets an app sign in for the next `SIGN_IN_OPEN`, and says how: the Claude Code line, which carries no key.
+fn sign_in_cli(url: &str) -> i32 {
+    if let Err(e) = expect_sign_in() {
+        eprintln!("{e}");
+        return 1;
+    }
+    println!();
+    println!("For the next {} minutes an app may sign in: you are asked on this machine, and say yes only to an app you are", SIGN_IN_OPEN.as_secs() / 60);
+    println!("connecting yourself. Claude Code:");
+    println!("  {}", claude_line(url));
+    println!("Another MCP client: give it {url}; if it can't sign in, `unbrowse-node remote key` makes a key for it.");
+    0
+}
+
+/// Makes a key that opens this node over the peer network, asking the owner first as any key that leaves the keystore
+/// is asked about, and prints it once with how `unb mcp --peer` on another machine uses it: never on a command line.
+fn make_peer_key(name: &str) -> i32 {
+    let keys = match crate::root_store() {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("couldn't read the node's root key: {e}");
+            return 1;
+        }
+    };
+    let question = format!(
+        "Make a peer key, \"{name}\", that lets an agent on another machine use this node over the peer network, browser and logins included, spending up to {KEY_CAP_USDC} USDC a day, for {KEY_DAYS} days? Until there is one, this node takes no MCP over the peer network. Allow it only if you are setting that agent up just now."
+    );
+    if let Err(e) = unbrowse_core::load_or_create(keys.as_ref()) {
+        eprintln!("couldn't make the node's root key: {e}");
+        return 1;
+    }
+    if let Err(e) = crate::shell_owner_yes(keys.as_ref(), crate::root_in_file(), &question) {
+        eprintln!("{e}");
+        return 1;
+    }
+    match agents::create_for_gateway(keys.as_ref(), name, KEY_CAP_USDC, KEY_DAYS, PEER_NETWORK) {
+        Ok((agent, token)) => {
+            let (peer, addrs) = crate::peers::dial_addresses();
+            println!();
+            println!("Peer key \"{}\" (number {}), shown once:", agent.name, agent.index);
+            println!("  {token}");
+            println!();
+            println!("On the other machine, the agent host runs this MCP server, with UNBROWSE_AGENT_TOKEN set to the key in the");
+            println!("host's own settings for the server, never on a command line, where the shell's history keeps it:");
+            match peer {
+                Some(peer) => println!("  unb mcp --peer {peer}{}", addrs.iter().map(|a| format!(" --addr {a}")).collect::<String>()),
+                None => println!("  unb mcp --peer <peer id> --addr <address>   (`unbrowse-node network addrs` once the node has joined the network)"),
+            }
+            println!();
+            println!("Whoever has this key can use this node over the peer network, within {KEY_CAP_USDC} USDC a day, until it expires in {KEY_DAYS} days or you run `unbrowse-node remote peer off`.");
             0
         }
         Err(e) => {
@@ -823,11 +1052,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// An OAuth sign-in: the owner is asked in the node's own dialog; a yes is a remote key for the gateway, named for
-    /// the app, that opens the node through it; a no is a denial with no key; and past a few asks in a while the node
-    /// refuses without asking, since anyone who knows its address can start one.
+    /// An OAuth sign-in: refused at once, with no dialog and nothing counted, unless the owner expects one; while they
+    /// do, the owner is asked in the node's own dialog, which says the app's name and return address are the app's own
+    /// word; a yes is a remote key for the gateway, named for the app, that opens the node through it, and stops
+    /// sign-ins asking; a no is a denial with no key; and past a few asks in one opening the node refuses without asking.
     #[test]
-    fn a_sign_in_asks_the_owner_and_a_yes_is_a_key_for_the_gateway() {
+    fn a_sign_in_asks_the_owner_only_while_they_expect_one_and_a_yes_is_a_key_for_the_gateway() {
         let _home = store::scratch_home("remote-sign-in");
         let node = node_for_test();
         turn_on("https://unbrowse.ai").unwrap();
@@ -836,19 +1066,107 @@ mod tests {
             crate::owner_dialog::answer_in_test(Some(yes));
             rt.block_on(sign_in(node.clone(), "unbrowse.ai".into(), "Claude".into(), "claude.ai".into()))
         };
+        let asks = || crate::owner_dialog::asked_in_test().len();
+
+        // Not expected: refused without a dialog, however often a stranger tries.
+        let before = asks();
+        for _ in 0..10 {
+            assert_eq!(run(true).unwrap_err(), NOT_EXPECTING_SIGN_IN);
+        }
+        assert_eq!(asks(), before, "the owner isn't asked");
+
+        expect_sign_in().unwrap();
+        assert!(Remote::load().expects_sign_in());
         let token = run(true).expect("a yes is a key");
         let made = agents::by_gateway_token(node.keys.as_ref(), &token, "unbrowse.ai").expect("a key for the gateway");
         assert_eq!(made.name, "Signed in: Claude");
         assert!(agents::by_token(node.keys.as_ref(), &token).is_none(), "never a key for the door");
         let asked = crate::owner_dialog::asked_in_test();
-        assert!(asked.last().is_some_and(|q| q.contains("\"Claude\"") && q.contains("claude.ai")), "{asked:?}");
+        let q = asked.last().unwrap();
+        assert!(q.contains("calls itself \"Claude\"") && q.contains("claude.ai") && q.contains("chose both itself"), "{q}");
+        assert!(q.contains("started this sign-in yourself"), "{q}");
+        // A yes closes sign-ins: the next one isn't asked.
+        assert!(!Remote::load().expects_sign_in());
+        let before = asks();
+        assert_eq!(run(true).unwrap_err(), NOT_EXPECTING_SIGN_IN);
+        assert_eq!(asks(), before);
+
+        // Opened again: a no is no key; five asks in one opening at most.
+        expect_sign_in().unwrap();
         assert!(run(false).is_err(), "a no is no key");
-        for _ in 0..3 {
+        for _ in 0..4 {
             let _ = run(false);
         }
-        let before = crate::owner_dialog::asked_in_test().len();
-        assert!(run(true).is_err(), "past five asks in ten minutes");
-        assert_eq!(crate::owner_dialog::asked_in_test().len(), before, "and the owner isn't asked");
+        let before = asks();
+        assert!(run(true).unwrap_err().contains("too many"), "past five asks in one opening");
+        assert_eq!(asks(), before, "and the owner isn't asked");
+        // The owner opening sign-ins again starts afresh.
+        expect_sign_in().unwrap();
+        assert!(run(true).is_ok());
+    }
+
+    /// Turning the remote on or making a key is the owner setting a client up: a sign-in may ask them then. The key's
+    /// Claude Code line carries no key: it signs in.
+    #[test]
+    fn a_remote_keys_claude_line_carries_no_key() {
+        let _home = store::scratch_home("remote-claude-line");
+        let node = node_for_test();
+        set(true, None).unwrap();
+        assert!(Remote::load().expects_sign_in(), "turning it on opens sign-ins");
+        sign_ins_done();
+        let made = new_key(node.keys.as_ref(), "laptop").unwrap();
+        let token = made["token"].as_str().unwrap();
+        let claude = made["claude"].as_str().unwrap();
+        assert!(!token.is_empty());
+        assert!(!claude.contains(token) && !claude.contains("Bearer") && !claude.contains("--header"), "{claude}");
+        assert_eq!(claude, format!("claude mcp add --transport http unbrowse-remote {}", made["url"].as_str().unwrap()));
+        assert!(Remote::load().expects_sign_in(), "making a key opens sign-ins");
+        // Opening sign-ins doesn't link again.
+        let r = Remote::load();
+        assert_eq!(r.linked(), Remote { sign_in_until: 0, ..r.clone() });
+    }
+
+    /// A public peer holds no one's sign-in: a session jar or a browser profile in its home counts as one, as a saved
+    /// login does, so `remote public` refuses the home and a linked public peer answers no one while it holds one.
+    /// Its own calls keep their cookies apart from the owner's jars, and it has no browser.
+    #[test]
+    fn a_public_peer_counts_sessions_and_profiles_as_credentials() {
+        let home = store::scratch_home("remote-public-jars");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        store::use_home(&home);
+        let jar = store::owner_jars_dir().join("shop.example.com.json");
+        std::fs::create_dir_all(store::owner_jars_dir()).unwrap();
+        store::write_json(&jar, &unbrowse_files::JAR, &std::collections::BTreeMap::from([("sid", "owners-session")])).unwrap();
+        assert_eq!(credentials_held(), vec!["1 signed-in session".to_string()]);
+        assert_eq!(public_cli("https://unbrowse.ai"), 1, "the home holds a session");
+        assert!(!public_home(), "and it isn't made a public peer");
+        std::fs::remove_file(&jar).unwrap();
+        std::fs::create_dir_all(store::profile_dir("shop.example.com")).unwrap();
+        assert_eq!(credentials_held(), vec!["1 browser profile".to_string()]);
+        std::fs::remove_dir_all(store::profiles_dir()).unwrap();
+        assert!(credentials_held().is_empty());
+
+        let node = node_for_test();
+        turn_on_as("https://unbrowse.ai", true).unwrap();
+        assert!(store::jars_dir().ends_with("public-jars"), "its calls' cookies are kept apart: {}", store::jars_dir().display());
+        crate::browsers::for_this_test(Some("chromium".into()));
+        assert_eq!(crate::browsers::current(), None, "no browser");
+        crate::browsers::for_this_test(None);
+        let cookies = r#"[{"name":"sid","value":"x","domain":"shop.example.com","path":"/","expirationDate":4102444800}]"#;
+        assert!(crate::import::session_from("shop.example.com", cookies).unwrap_err().contains("public peer"), "it keeps no session");
+
+        agents::create_for_gateway(node.keys.as_ref(), "Public callers", PUBLIC_SPEND_PER_DAY_USDC, 30, "public@unbrowse.ai").unwrap();
+        let door = RemoteDoor { node, arrival: "public@unbrowse.ai".into(), public: true };
+        let list = || rt.block_on(unbrowse_net::Mcp::answer(&door, unbrowse_net::PeerId::random(), ask("/mcp", None, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))));
+        assert_eq!(list().status, 200);
+        // A session lands in the owner's jars after it linked: it answers no one until it is gone.
+        store::write_json(&jar, &unbrowse_files::JAR, &std::collections::BTreeMap::from([("sid", "owners-session")])).unwrap();
+        let refused = list();
+        assert_eq!(refused.status, 503);
+        assert!(said(&refused)["error"]["message"].as_str().unwrap().contains("signed-in session"), "{}", said(&refused));
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A public peer: anyone's message runs as the node's own public key, the list holds only the calling tools, the
