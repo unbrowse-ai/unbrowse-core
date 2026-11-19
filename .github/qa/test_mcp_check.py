@@ -111,6 +111,37 @@ class McpCheckTest(unittest.TestCase):
         self.assertEqual(self.failed(result), {"read", "list", "t_list"})
 
 
+class SchemasTest(unittest.TestCase):
+    API = {"primitives": [{"tool": "t_read", "returns": {"$ref": "#/types/Read"}}], "types": {"Read": {"anyOf": [
+        {"type": "object", "properties": {"thing": {"type": "string"}}, "required": ["thing"], "additionalProperties": False},
+        {"type": "object", "properties": {"how": {"enum": ["browse"]}}, "required": ["how"], "additionalProperties": False},
+    ]}}}  # fmt: skip
+
+    def schemas(self, drift=None):
+        try:
+            import jsonschema  # noqa: F401
+        except ImportError:
+            self.skipTest("jsonschema isn't installed")
+        api = Path(tempfile.mkdtemp()) / "api.json"
+        api.write_text(json.dumps(self.API))
+        return mcp_check.Schemas(str(api), drift)
+
+    def test_a_large_reply_that_breaks_its_schema_says_why_within_the_cut(self):
+        reply = {"thing": "x" * 5000, "extra": True}
+        problems = self.schemas().problems("t_read", reply)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("'extra' was unexpected", problems[0])
+        self.assertLess(len(problems[0]), 400)
+
+    def test_known_drift_is_said_not_failed_and_a_fixed_one_is_reported(self):
+        drift = {"t_read": ["'extra' was unexpected", "'gone' was unexpected"]}
+        schemas = self.schemas(drift)
+        self.assertEqual(schemas.problems("t_read", {"thing": "a", "extra": 1}), [])
+        self.assertEqual(len(schemas.fixed()), 1)
+        self.assertIn("'gone' was unexpected", schemas.fixed()[0])
+        self.assertTrue(schemas.problems("t_read", {"thing": "a", "new_field": 1}))
+
+
 class CollectShotsTest(unittest.TestCase):
     def test_every_check_gets_a_picture_and_says_from_where(self):
         import collect_shots

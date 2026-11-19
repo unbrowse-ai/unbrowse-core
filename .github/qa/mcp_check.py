@@ -161,9 +161,13 @@ def expect_problems(expect, is_error, body, text, protocol_error):
 class Schemas:
     """The schemas the node publishes for each tool's successful reply, `#/types/...` resolved against the document."""
 
-    def __init__(self, api_path):
+    def __init__(self, api_path, drift=None):
         self.why_not = None
         self.returns = {}
+        # Known drift between a tool's replies and its published schema (mcp-baseline.json `reply_schema_drift`): a
+        # problem holding one of these words is said, not failed; one never seen again is reported fixed.
+        self.drift = {tool: list(words) for tool, words in (drift or {}).items() if not tool.startswith("_")}
+        self.seen, self.checked = set(), set()
         try:
             import jsonschema  # noqa: F401
         except ImportError:
@@ -183,7 +187,33 @@ class Schemas:
         schema = dict(self.returns[tool])
         schema["types"] = self.doc.get("types", {})
         validator = jsonschema.Draft202012Validator(schema)
-        return [f"reply breaks its schema at /{'/'.join(map(str, e.absolute_path))}: {e.message[:200]}" for e in list(validator.iter_errors(body))[:3]]
+        self.checked.add(tool)
+        new = []
+        for problem in (schema_problem(e) for e in validator.iter_errors(body)):
+            known = next((words for words in self.drift.get(tool, []) if words in problem), None)
+            if known:
+                self.seen.add((tool, known))
+            else:
+                new.append(problem)
+        return new[:3]
+
+    def fixed(self):
+        return [f"{tool}'s replies no longer break its schema with \"{words}\": drop it from mcp-baseline.json reply_schema_drift."
+                for tool, all_words in self.drift.items() if tool in self.checked
+                for words in all_words if (tool, words) not in self.seen]  # fmt: skip
+
+
+def schema_problem(error):
+    """Where a reply leaves its schema and what about it, short. jsonschema's own message opens with the whole value it
+    rejects, so a large reply hid the reason past the cut (UNB-235: "reply breaks its schema at /: {'how': ...")."""
+    from jsonschema.exceptions import best_match
+
+    if error.context:  # anyOf / oneOf: the branch that came closest says what is wrong
+        error = best_match(error.context)
+    shown = repr(error.instance)
+    message = error.message.replace(shown, f"the {type(error.instance).__name__}") if len(shown) > 60 else error.message
+    where = "/" + "/".join(map(str, error.absolute_path))
+    return f"reply breaks its schema at {where}: {message[:240]} (schema {'/'.join(map(str, error.schema_path))})"
 
 
 def is_png(path):
@@ -390,7 +420,7 @@ def report(result):
     if result.get("schemas"):
         out.append(f"\n_Output schemas: {result['schemas']}_")
     for fixed in result.get("fixed") or []:
-        out.append(f"\n_{fixed} now refuses missing input as a tool error: drop it from mcp-baseline.json._")
+        out.append(f"\n_Fixed: {fixed}_")
     for part, rows in parts.items():
         out += ["", f"#### {part}", "", "| Step | Result | Note |", "| --- | --- | --- |"]
         for s in rows:
@@ -420,12 +450,14 @@ def main(argv=None):
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", str(args.out)), "UNBROWSE_NODE": args.node, "UNBROWSE_AGENT_TOKEN": token}
     mcp = Mcp([args.unb, "mcp"], env)
     steps, fixed = [], []
-    schemas = Schemas(args.api)
+    baseline = json.loads(args.baseline.read_text())
+    schemas = Schemas(args.api, baseline.get("reply_schema_drift"))
     parts = set(args.parts.split(","))
     try:
         tools = contract(mcp, steps)
         if "refusals" in parts:
-            fixed = refusals(mcp, tools, steps, json.loads(args.baseline.read_text()))
+            fixed = [f"{name} now refuses missing input as a tool error: drop it from mcp-baseline.json."
+                     for name in refusals(mcp, tools, steps, baseline)]  # fmt: skip
         if "journey" in parts:
             journey(mcp, json.loads(args.journey.read_text()), tools, steps, args.chrome or None, shots, schemas)
     finally:
@@ -434,6 +466,7 @@ def main(argv=None):
         for card in shots.glob(".*.html"):
             card.unlink()
     (args.out / "tools.json").write_text(json.dumps(tools, indent=2) + "\n")
+    fixed += schemas.fixed()
     result = {"pass": all(s["pass"] for s in steps), "steps": steps, "fixed": fixed, "schemas": schemas.why_not or "every successful reply checked against agent-api.json"}
     (args.out / "mcp-check.json").write_text(json.dumps(result, indent=2) + "\n")
     (args.out / "mcp-check.md").write_text(report(result))
