@@ -105,7 +105,8 @@ fn progress_stream(node: Arc<Node>, headers: HeaderMap, msg: Value, token: Value
     use axum::response::sse::{Event, KeepAlive, Sse};
     use axum::response::IntoResponse;
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    let key = ask_key(&headers, &id);
+    let who = agent(&node, &headers).map(|a| a.address).unwrap_or_default();
+    let key = ask_key(&headers, &who, &id);
     let (tx, rx) = tokio::sync::mpsc::channel::<Event>(8);
     // The answer is worked out on a task of its own, which keeps how the message arrived (`remote::arrived_via`).
     let call = tokio::spawn(crate::remote::keep_arrival(async move { mcp_answer(node, &headers, msg).await.1 .0 }));
@@ -139,13 +140,18 @@ fn progress_stream(node: Arc<Node>, headers: HeaderMap, msg: Value, token: Value
     Sse::new(events).keep_alive(KeepAlive::default()).into_response()
 }
 
-/// The tool calls being answered, by the client's session and the call's id, with their stop flags: what a
-/// `notifications/cancelled` names. A client that sends no session is one session of its own.
-static ASKS: std::sync::Mutex<Vec<((String, String), Arc<std::sync::atomic::AtomicBool>)>> = std::sync::Mutex::new(Vec::new());
+/// A tool call being answered, as a `notifications/cancelled` names it: the client's session, the agent whose key made
+/// the call (its address), and the call's id.
+type AskKey = (String, String, String);
 
-fn ask_key(headers: &HeaderMap, id: &Value) -> (String, String) {
+/// The tool calls being answered, by [`AskKey`], with their stop flags: what a `notifications/cancelled` names. A client
+/// that sends no session is one session of its own, and only the agent that made a call can name it.
+static ASKS: std::sync::Mutex<Vec<(AskKey, Arc<std::sync::atomic::AtomicBool>)>> = std::sync::Mutex::new(Vec::new());
+
+/// The [`AskKey`] of call `id`, made by the agent at address `who` with `headers`.
+fn ask_key(headers: &HeaderMap, who: &str, id: &Value) -> AskKey {
     let session = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-    (session, id.to_string())
+    (session, who.to_string(), id.to_string())
 }
 
 /// The stop flag of the ask this task works for (`asks::current`): the tool call's, set when the agent cancels it
@@ -173,10 +179,11 @@ impl Drop for StopsUnlessAnswered {
     }
 }
 
-/// Sets the stop flag of the call `notifications/cancelled` names, when it is still being answered. True if one was.
-fn cancel(headers: &HeaderMap, params: Option<&Value>) -> bool {
+/// Sets the stop flag of the call `notifications/cancelled` names, when it is still being answered and the agent at
+/// address `who` made it. True if one was.
+fn cancel(headers: &HeaderMap, who: &str, params: Option<&Value>) -> bool {
     let Some(id) = params.and_then(|p| p.get("requestId")) else { return false };
-    let key = ask_key(headers, id);
+    let key = ask_key(headers, who, id);
     let asks = ASKS.lock().unwrap_or_else(|p| p.into_inner());
     asks.iter().filter(|(k, _)| *k == key).inspect(|(_, stop)| stop.store(true, std::sync::atomic::Ordering::Relaxed)).count() > 0
 }
@@ -199,10 +206,17 @@ fn picture_of(tool: &str, v: &Value) -> Option<Vec<u8>> {
 pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value) -> (StatusCode, Json<Value>) {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or_default();
-    // Notifications get no answer. A cancel stops the call it names: its walks end, and what they held goes back.
+    // Notifications get no answer. A cancel stops the call it names, and only when the key that sent it is the key of
+    // the agent that made the call: its walks end, and what they held goes back. One with no key, a wrong key or
+    // another agent's key changes nothing (audit 1118 N5: any program on the machine could stop another agent's call
+    // by guessing a small request id).
     let Some(id) = id else {
-        if method == "notifications/cancelled" && cancel(headers, msg.get("params")) {
-            eprintln!("mcp: a call was cancelled by its agent: its walks stop");
+        if method == "notifications/cancelled" {
+            if let Ok(a) = agent(&node, headers) {
+                if cancel(headers, &a.address, msg.get("params")) {
+                    eprintln!("mcp: a call was cancelled by its agent: its walks stop");
+                }
+            }
         }
         return (StatusCode::ACCEPTED, Json(Value::Null));
     };
@@ -268,10 +282,10 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
             }
             let ask = super::asks::Ask::begin(p.tool);
             let stop = ask.stop.clone();
-            let key = ask_key(headers, &id);
+            let key = ask_key(headers, &a.address, &id);
             ASKS.lock().unwrap_or_else(|p| p.into_inner()).push((key.clone(), stop.clone()));
             /// Takes the call off `ASKS` however it ends, answered or dropped.
-            struct Listed((String, String), Arc<std::sync::atomic::AtomicBool>);
+            struct Listed(AskKey, Arc<std::sync::atomic::AtomicBool>);
             impl Drop for Listed {
                 fn drop(&mut self) {
                     ASKS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(k, s)| !(*k == self.0 && Arc::ptr_eq(s, &self.1)));
@@ -313,14 +327,16 @@ mod stop_tests {
         let (a, b, c) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicBool::new(false)));
         {
             let mut asks = ASKS.lock().unwrap();
-            asks.push((ask_key(&mine, &json!(7)), a.clone()));
-            asks.push((ask_key(&theirs, &json!(7)), b.clone()));
-            asks.push((ask_key(&mine, &json!(8)), c.clone()));
+            asks.push((ask_key(&mine, "0xagent", &json!(7)), a.clone()));
+            asks.push((ask_key(&theirs, "0xagent", &json!(7)), b.clone()));
+            asks.push((ask_key(&mine, "0xagent", &json!(8)), c.clone()));
         }
-        assert!(cancel(&mine, Some(&json!({ "requestId": 7, "reason": "timed out" }))));
+        assert!(!cancel(&mine, "0xother", Some(&json!({ "requestId": 7 }))), "another agent names the same call in the same session");
         let set = |f: &Arc<std::sync::atomic::AtomicBool>| f.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(!set(&a), "another agent's cancel stops nothing");
+        assert!(cancel(&mine, "0xagent", Some(&json!({ "requestId": 7, "reason": "timed out" }))));
         assert!(set(&a) && !set(&b) && !set(&c), "only session a's call 7");
-        assert!(!cancel(&mine, Some(&json!({ "requestId": 99 }))), "a call no longer answered is nothing to stop");
+        assert!(!cancel(&mine, "0xagent", Some(&json!({ "requestId": 99 }))), "a call no longer answered is nothing to stop");
         ASKS.lock().unwrap().retain(|(k, _)| !k.0.starts_with("cancel-test-"));
     }
 
@@ -340,9 +356,15 @@ mod stop_tests {
     /// names, in the session that sent it; one naming no call changes nothing.
     #[test]
     fn a_cancel_notification_is_accepted_without_an_answer_and_stops_its_call() {
+        let home = crate::store::scratch_home("mcp-cancel-notice");
+        crate::store::use_home(&home);
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let (caller, _) = crate::agents::create(&keys, "the-caller", 1.0, 30, 7788).unwrap();
+        let token = crate::agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &caller);
         let node = Arc::new(Node {
-            keys: Box::new(unbrowse_core::MemoryStore::default()),
-            identity: std::sync::RwLock::new(None),
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
             info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
             walks: crate::learn::Walks::default(),
             chain: crate::chain::Chain::default(),
@@ -353,18 +375,20 @@ mod stop_tests {
         });
         let mut headers = HeaderMap::new();
         headers.insert("mcp-session-id", "cancel-notice-test".parse().unwrap());
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
         let (stop, other) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicBool::new(false)));
-        ASKS.lock().unwrap().push((ask_key(&headers, &json!(41)), stop.clone()));
-        ASKS.lock().unwrap().push((ask_key(&headers, &json!(42)), other.clone()));
+        ASKS.lock().unwrap().push((ask_key(&headers, &caller.address, &json!(41)), stop.clone()));
+        ASKS.lock().unwrap().push((ask_key(&headers, &caller.address, &json!(42)), other.clone()));
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let notice = |id: u64| json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id, "reason": "the client timed out" } });
         let (status, body) = rt.block_on(mcp_answer(node.clone(), &headers, notice(41)));
-        assert_eq!((status, body.0), (StatusCode::ACCEPTED, Value::Null));
         let set = |f: &Arc<std::sync::atomic::AtomicBool>| f.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(set(&stop) && !set(&other), "only the call it names");
-        let (status, _) = rt.block_on(mcp_answer(node, &headers, notice(99)));
-        assert_eq!(status, StatusCode::ACCEPTED, "a call that is gone is nothing to answer either");
+        let (only_it, gone) = (set(&stop) && !set(&other), rt.block_on(mcp_answer(node, &headers, notice(99))).0);
         ASKS.lock().unwrap().retain(|(k, _)| k.0 != "cancel-notice-test");
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!((status, body.0), (StatusCode::ACCEPTED, Value::Null));
+        assert!(only_it, "only the call it names");
+        assert_eq!(gone, StatusCode::ACCEPTED, "a call that is gone is nothing to answer either");
     }
 
     /// Audit 1118 N5. A `notifications/cancelled` stops a call only when it comes with the key of the agent that made it:
@@ -372,7 +396,6 @@ mod stop_tests {
     /// client keeps no session (the key is `(session, id)` and a sessionless client's is `("", id)`, a small guess).
     /// The control: the calling agent's own cancel still stops its call.
     #[test]
-    #[ignore = "audit 1118 N5: red until UNB-236 fixes it"]
     fn a_cancel_without_the_calling_agents_key_stops_nothing() {
         let home = crate::store::scratch_home("audit-1118-n5");
         crate::store::use_home(&home);
@@ -402,7 +425,7 @@ mod stop_tests {
             h
         };
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        ASKS.lock().unwrap().push((ask_key(&sent_with(Some(&callers_token)), &json!(41)), stop.clone()));
+        ASKS.lock().unwrap().push((ask_key(&sent_with(Some(&callers_token)), &caller.address, &json!(41)), stop.clone()));
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let notice = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 41 } });
         let set = || stop.load(std::sync::atomic::Ordering::Relaxed);
