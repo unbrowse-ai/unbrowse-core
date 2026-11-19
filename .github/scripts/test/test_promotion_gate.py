@@ -378,6 +378,33 @@ class Ratchet(unittest.TestCase):
         problems, _ = self.run_ratchet(summary_of(head, "head"), [summary_of(base)], {})
         self.assertEqual(problems, [])
 
+    # A coverage run in which no line ran (0/N) is a run that failed, not a measurement: the node read 0.00% with
+    # RATCHET_OK on #690, #691, #692 and #708, and staging's 0.00% was taken as the floor (UNB-208 review, S1-2).
+    NODE_ZERO = dict(EVERY_PART, **{NODE_A: (100, 0), NODE_B: (100, 0)})
+
+    def test_a_part_with_no_line_run_on_the_pr_is_unmeasured_not_a_pass(self):
+        problems, lines = self.run_ratchet(summary_of(self.NODE_ZERO, "head"), [summary_of(self.NODE_ZERO)], {})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("rust:unbrowse-node", problems[0])
+        self.assertIn("UNMEASURED on this pull request", problems[0])
+        self.assertTrue(any("rust:unbrowse-node" in line and "UNMEASURED" in line for line in lines), lines)
+
+    def test_a_staging_run_with_no_line_run_is_never_the_floor(self):
+        # Staging's newest run of the node failed (0/200); the one before measured 85%. A PR at 80% fell from 85%.
+        head = dict(EVERY_PART, **{NODE_B: (100, 80)})
+        problems, _ = self.run_ratchet(summary_of(head, "head"),
+                                       [summary_of(self.NODE_ZERO, "failed"), summary_of(EVERY_PART, "measured")], {})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("rust:unbrowse-node", problems[0])
+        self.assertIn("fell from 85.00%", problems[0])
+        self.assertIn("measured", problems[0])
+
+    def test_staging_with_no_line_run_in_any_recent_run_is_unmeasured(self):
+        problems, _ = self.run_ratchet(summary_of(EVERY_PART, "head"), [summary_of(self.NODE_ZERO)], {})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("rust:unbrowse-node", problems[0])
+        self.assertIn("UNMEASURED on staging", problems[0])
+
 
 class RatchetCommand(unittest.TestCase):
     def files(self, tmp, head_files, new_hits):
@@ -519,8 +546,23 @@ class TaskGate(unittest.TestCase):
         self.assertTrue(any("floor" in p for p in problems), problems)
 
     def test_a_task_the_site_blocked_is_counted_apart_never_as_a_pass(self):
-        problems, stats = self.check([result("a", "right"), result("b", "set_aside"), result("c", "right")])
+        # c was never right, so its block costs nothing against the baseline; it is still not a pass.
+        problems, stats = self.check([result("a", "right"), result("b", "right"), result("c", "set_aside")])
         self.assertEqual((stats["right"], stats["set_aside"]), (2, 1))
+        self.assertEqual(problems, [])
+
+    # UNB-208 review, S1-4: only the floor caught these, and the floor misses them when another task rises.
+    def test_a_task_right_on_the_last_promotion_and_set_aside_now_is_a_regression(self):
+        problems, _ = self.check([result("a", "right"), result("b", "set_aside"), result("c", "right")])
+        self.assertTrue(any("regressed" in p and "b" in p and "set aside" in p for p in problems), problems)
+
+    def test_a_task_right_on_the_last_promotion_and_dropped_from_the_bank_is_a_regression(self):
+        bank = ["a", "c"]
+        problems, _ = gate.check_tasks(bank, [result("a", "right"), result("c", "right")], self.BASELINE, [])
+        self.assertTrue(any("regressed" in p and "b" in p and "bank" in p for p in problems), problems)
+
+    def test_a_slice_never_counts_the_tasks_outside_it_as_dropped(self):
+        problems, _ = gate.check_tasks(["a"], [result("a", "right")], self.BASELINE, [], slice_mode=True)
         self.assertEqual(problems, [])
 
     def test_a_bank_that_did_not_finish_refuses(self):
