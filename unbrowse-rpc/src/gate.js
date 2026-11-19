@@ -134,3 +134,10 @@ export function cachedMember(hit, now) {
   if (!hit) return undefined;
   return now - hit.at < (hit.yes ? MEMBER_TTL_MS : NOT_MEMBER_TTL_MS) ? hit.yes : undefined;
 }
+
+/** Whether `node` may make `calls` now: the limiter (`limit({ key })`, one unit a use) is charged one unit a call, so a
+ *  batch costs what the same calls sent one by one would. */
+export async function withinRate(limiter, node, calls) {
+  const results = await Promise.all(calls.map(() => limiter.limit({ key: node })));
+  return results.every((r) => r.success);
+}
