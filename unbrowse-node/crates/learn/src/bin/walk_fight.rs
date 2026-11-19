@@ -13,6 +13,8 @@ fn main() {
     let cdp = args.iter().position(|a| a == "--cdp").and_then(|i| args.get(i + 1)).cloned();
     let dump = args.iter().position(|a| a == "--dump").and_then(|i| args.get(i + 1)).cloned();
     let profile = args.iter().position(|a| a == "--profile").and_then(|i| args.get(i + 1)).cloned();
+    // `--light <endpoint>`: the engine ladder, the light engine first and Chrome only when it cannot get past.
+    let light = args.iter().position(|a| a == "--light").and_then(|i| args.get(i + 1)).cloned();
     let Ok(asked) = url::Url::parse(&url) else {
         eprintln!("usage: walk_fight <url> [--cdp <endpoint>]");
         std::process::exit(2);
@@ -33,6 +35,7 @@ fn main() {
         try_controls: false,
         frames: None,
         seed: Vec::new(),
+        light,
     };
     let started = std::time::Instant::now();
     let out = match mint.sight(&url) {
@@ -65,7 +68,7 @@ fn main() {
                     let wall = read(&Answer { status: last.status, body, url: &last.url, asked: Some(&asked) });
                     let page = unbrowse_learn::page::read(body, &last.url);
                     let text = page["text"].as_str().unwrap_or_default();
-                    serde_json::json!({ "ok": wall.is_none() && last.status < 400, "wall": wall, "status": last.status, "statuses": statuses, "final": last.url.as_str(),
+                    serde_json::json!({ "walkedBy": sighting.walked_by.engine, "climbed": sighting.walked_by.why, "ok": wall.is_none() && last.status < 400, "wall": wall, "status": last.status, "statuses": statuses, "final": last.url.as_str(),
                         "title": page["title"], "textLen": text.chars().count(), "links": page["links"].as_array().map_or(0, Vec::len), "bodyLen": body.len(),
                         "exchanges": sighting.trace.exchanges.len(), "cookies": sighting.session.cookies.len() })
                 }
