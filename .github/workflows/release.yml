@@ -879,11 +879,13 @@ jobs:
   # by hand (`next_to`), unbrowse's next tag and its platform packages' move up to the release when they are behind
   # (unbrowse-core#629). npm authenticates dist-tags by trusted publishing, this workflow's own identity in the release
   # environment: no token, and no secret in this job. Each package's trusted publisher needs "Allow npm dist-tag" on.
+  # By hand (`next_to`) it skips the version job, so the ref is named here: only a run on main moves the tag, as only a
+  # release merged into main ships.
   npm-next:
     name: Move npm's next tag up to the release
     needs: [version, npm]
     if: >-
-      ${{ !cancelled() && (github.event_name == 'workflow_dispatch' && inputs.next_to != '' ||
+      ${{ !cancelled() && (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.next_to != '' ||
       needs.npm.result == 'success' && needs.version.outputs.channel == 'production' && inputs.dry_run != true) }}
     runs-on: ubuntu-24.04
     environment: release
