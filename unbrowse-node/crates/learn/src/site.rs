@@ -265,6 +265,7 @@ impl Site {
         let mut mint = BrowserMint {
             try_controls: false,
             frames: None,
+            light: None,
             seed: Vec::new(),
             browser: "in-process".into(),
             session: session.clone(),

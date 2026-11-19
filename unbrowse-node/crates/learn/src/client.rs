@@ -574,6 +574,7 @@ impl RouteClient {
             BrowserMint {
             try_controls: false,
             frames: self.frames.clone(),
+            light: None,
             seed: Vec::new(),
             browser: browser.to_string(),
             cdp_endpoint: cdp,
@@ -4819,6 +4820,7 @@ mod tests {
             session: "walled".into(),
             profile: None,
             _host: "shop.example".into(),
+            light: None,
             seed: Vec::new(),
         });
         (r, log, plain)
