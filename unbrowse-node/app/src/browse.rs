@@ -688,7 +688,10 @@ fn no_secret_after_a_script(site: &str, tab: &str) -> Result<(), String> {
 /// field without the value leaving it, so no count of password fields can say the secret has gone. Once the browser
 /// loads another document (the sign-in went through, or the agent opened something else), scripts run again.
 fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), String> {
-    if !held_near_a_secret(args) {
+    // The node's own sign-in waits for, clicks and counts its fields by the selectors its walk recorded, on the page it
+    // just filled: none of them is an agent's question.
+    let own = tab == tab_of(HEAL);
+    if !(if own { shows_the_field(args) } else { held_near_a_secret(args) }) {
         return Ok(());
     }
     if !FILLED.locked().iter().any(|(s, ..)| s == site) && !PLACES.locked().iter().any(|p| p.site == site) && !in_doubt(site) {
@@ -703,6 +706,9 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
     let now = address_without_the_turn(site, tab);
     let holds = holds_at(site, document.as_deref(), &now);
     if holds {
+        if !shows_the_field(args) {
+            return Err(format!("this page holds a secret the node filled from the vault or the owner typed by hand, so it takes no selector here that tests more than an element's kind, id or class (an attribute, a pseudo-class, an escape): such a selector asks the page about a field's value. Use a reference from a snapshot (@e3) or a plain selector. {HOLD_RELEASES}"));
+        }
         return Err(held_from_scripts());
     }
     Ok(())
@@ -872,10 +878,44 @@ fn unhidden_at(doubted: bool, places: &[Place], known: &dyn Fn(&str) -> bool, do
 /// the page put it, and scrubbing ([`unsaid`]) knows only the forms it lists: a page that writes the value reversed,
 /// split or in an encoding of its own gets it past them. So they are refused where a secret sits, not scrubbed. The
 /// page's text and its snapshot still go, said back with references: they show what a person reads, not the fields.
+/// A selector that asks the page a question ([`asks_by_selector`]) waits too.
 fn held_near_a_secret(args: &[String]) -> bool {
+    shows_the_field(args) || asks_by_selector(args)
+}
+
+/// [`held_near_a_secret`] without the selector rule: a script, a picture, or a raw read of a field's value, an
+/// attribute or the markup. The node's own sign-in is held to this alone: its selectors are the walk's, not an agent's.
+fn shows_the_field(args: &[String]) -> bool {
     runs_script(args)
         || matches!(args.first().map(String::as_str), Some("screenshot"))
         || (args.first().map(String::as_str) == Some("get") && matches!(args.get(1).map(String::as_str), Some("value" | "html" | "attr")))
+}
+
+/// The selectors a command carries, by the place each verb takes one: the element it acts on or reads, what it waits
+/// for, the part of the page a snapshot covers.
+fn selectors(args: &[String]) -> Vec<&str> {
+    let at = |i: usize| args.get(i).map(String::as_str);
+    let mut out: Vec<&str> = match (at(0), at(1)) {
+        (Some("click" | "dblclick" | "hover" | "focus" | "check" | "uncheck" | "fill" | "type" | "select" | "scrollintoview" | "upload"), _) => at(1).into_iter().collect(),
+        (Some("drag"), _) => at(1).into_iter().chain(at(2)).collect(),
+        (Some("get"), Some("text" | "html" | "value" | "attr" | "count" | "box" | "styles")) | (Some("is"), _) | (Some("find"), Some("first" | "last")) => at(2).into_iter().collect(),
+        (Some("find"), Some("nth")) => at(3).into_iter().collect(),
+        (Some("wait"), Some(w)) if !w.starts_with('-') && !w.chars().all(|c| c.is_ascii_digit()) => vec![w],
+        _ => Vec::new(),
+    };
+    out.extend(args.windows(2).filter(|w| w[0] == "-s" || w[0] == "--selector").map(|w| w[1].as_str()));
+    out
+}
+
+/// Whether a command carries a selector the agent wrote that asks more of the page than which elements are of a kind,
+/// an id or a class: an attribute test, a pseudo-class, an escape. `input[value^="a"]` counted, waited for, clicked or
+/// checked is a question the page answers yes or no, and where a framework mirrors a field into its `value` attribute
+/// (the classic CSS keylogger) a few such questions spell a held password out letter by letter with no script and no
+/// text to scrub (audit 1118 review R5). So on a held page the agent asks with a reference from a snapshot (`@e3`) or
+/// a plain selector (`body`, `#login`, `form .submit`); the selector's text isn't filtered for words, which escapes
+/// get round, only held to that small alphabet.
+fn asks_by_selector(args: &[String]) -> bool {
+    selectors(args).into_iter().any(|s| !s.starts_with('@') && !s.chars().all(|c| c.is_ascii_alphanumeric() || " -_#.>+~,*".contains(c)))
 }
 
 /// Whether the page at `now` (a document's name, or an address) in `site`'s browser may still hold a secret the node
@@ -1187,8 +1227,19 @@ pub fn owner_typed_in(site: &str, secret: &str, page: &str, document: Option<&st
     }
     let held = held_pages();
     let mut filled = FILLED.locked();
-    filled.retain(|(s, p, _, g)| !(s == site && p == secret && g == page));
-    filled.push((site.to_string(), secret.to_string(), crate::hands::BY_OWNER.to_string(), page.to_string()));
+    // A card number is noted as every way a page may write it back too, as the vault's fill notes it (audit 1118
+    // review R8): the owner's `4242424242424242` comes back from the page as `4242 4242 4242 4242`.
+    let digits: String = secret.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
+    let mut forms = vec![secret.to_string()];
+    if (13..=19).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) && unbrowse_detector::card::luhn(digits.as_bytes()) {
+        forms.push(digits.clone());
+        forms.extend(card_groupings(&digits));
+    }
+    forms.dedup();
+    for form in forms {
+        filled.retain(|(s, p, _, g)| !(s == site && *p == form && g == page));
+        filled.push((site.to_string(), form, crate::hands::BY_OWNER.to_string(), page.to_string()));
+    }
     keep_filled(&mut filled, &held);
 }
 
@@ -5145,9 +5196,13 @@ mod tests {
         for read in [&["get", "value", "#pw"][..], &["get", "html", "body"], &["get", "attr", "#pw", "value"]] {
             assert!(no_script_near_a_login(site, "1:t", &args(read)).is_err_and(|e| e.contains("reads no field's value")), "{read:?}");
         }
-        for read in [&["get", "text", "body"][..], &["snapshot"], &["get", "url"], &["get", "count", "input"]] {
+        for read in [&["get", "text", "body"][..], &["snapshot"], &["get", "url"], &["get", "count", "input"], &["click", "@e3"], &["click", "form .submit"]] {
             assert!(no_script_near_a_login(site, "1:t", &args(read)).is_ok(), "{read:?}");
         }
+        let asked = no_script_near_a_login(site, "1:t", &args(&["get", "count", "input[value^=\"Hun\"]"])).unwrap_err();
+        assert!(asked.contains("takes no selector here"), "{asked}");
+        assert!(no_script_near_a_login(site, &tab_of(HEAL), &args(&["get", "count", "input[name=password]"])).is_ok(), "the node's own sign-in counts its field");
+        assert!(no_script_near_a_login(site, &tab_of(HEAL), &args(&["eval", "1"])).is_err(), "and runs no script there either");
         FILLED.locked().retain(|(s, ..)| s != site);
     }
 
@@ -5564,5 +5619,33 @@ mod order_tests {
         scripts_closed_with(site, None, || Some(0));
         assert!(sign_ups_waiting(site).is_empty());
         let _ = std::fs::remove_file(&log);
+    }
+
+    // ---- audit 1118 review (R5, R8): bypasses the first fixes left open ----
+    /// Audit 1118 H5 (adversarial). A selector the agent writes asks the page about a field's value without a script:
+    /// `input[value^="a"]` counted, waited for, or checked is a prefix oracle on a held password. None of these may
+    /// reach a page that holds a secret.
+    #[test]
+    fn a_selector_the_agent_writes_is_no_way_to_read_a_held_field() {
+        for probe in [
+            &["get", "count", "input[value^=\"Hun\"]"][..],
+            &["wait", "input[value^=\"Hun\"]"],
+            &["is", "visible", "input[value^=\"Hun\"]"],
+            &["snapshot", "-i", "-s", "input[value^=\"Hun\"]"],
+            &["get", "count", "input:valid"],
+        ] {
+            assert!(held_near_a_secret(&args(probe)), "{probe:?} reads a field through its selector and must wait where a secret sits");
+        }
+    }
+
+    /// Audit 1118 H6 (adversarial). A card number the owner typed is hidden however the page groups it.
+    #[test]
+    fn an_owner_typed_card_number_is_hidden_as_the_page_groups_it() {
+        let site = "typed-card.example";
+        owner_typed_in(site, "4242424242424242", "https://typed-card.example/pay", Some("document:TC1"));
+        let said = unsaid(site, "textbox \"Card number\": 4242 4242 4242 4242".to_string());
+        FILLED.locked().retain(|(s, ..)| s != site);
+        PLACES.locked().retain(|p| p.site != site);
+        assert!(!said.contains("4242 4242"), "{said}");
     }
 }

@@ -90,12 +90,15 @@ impl Origin {
     /// value, or `; sid=<theirs>` after it, sets the credential whole and leaves the site's value a stray word
     /// (`replay::chosen_credential`, the app's `recipe::check_foreign`).
     pub fn wraps_only_a_scheme(&self) -> bool {
-        match &self.wrap {
-            None => true,
-            Some((before, after)) if after.is_empty() => before.is_empty() || before.strip_suffix(' ').is_some_and(|s| AUTH_SCHEMES.iter().any(|a| a.eq_ignore_ascii_case(s))),
-            Some(_) => false,
-        }
+        self.wrap.as_ref().is_none_or(|(before, after)| only_a_scheme(before, after))
     }
+}
+
+/// Whether text `before` and `after` a value can't choose the credential it makes: none, or an authentication scheme
+/// alone and one space (`Bearer {value}`) with nothing after ([`Origin::wraps_only_a_scheme`]; a template's fixed text
+/// around the caller's cookie or a clock reading, in the app's `recipe::check_foreign`).
+pub fn only_a_scheme(before: &str, after: &str) -> bool {
+    after.is_empty() && (before.is_empty() || before.strip_suffix(' ').is_some_and(|s| AUTH_SCHEMES.iter().any(|a| a.eq_ignore_ascii_case(s))))
 }
 
 /// How much of one answer's body [`session_values`] reads for a value a later request sent back: the first 4 MiB. A
