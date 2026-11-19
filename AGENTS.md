@@ -240,24 +240,41 @@ weird deterministic code".
   that read the result, and then the same build on a site that did not expose the gap. Driving by hand finds a gap
   and judges a result; it never closes one.
 
-## Run it end to end before any pull request
+## Push, then watch the run
 
-Lewis, 18 November 2026: "stop using ci as a usage test. we need to actually run the application end to end before you
-make any pr." That day a change to the browse reply path (#645) went up, and was merged, on a clean clippy alone, with
-CI named as the first run of its tests.
+Lewis, 19 November 2026 (UNB-235, "full"): CI runs the node end to end on every push, an agent and a model-free MCP
+check included, so push early and read what it found. This replaces the 18 November rules "No pull request before the
+change has run in the real application, on your machine" and "CI is a gate, never the first run".
 
-- **No pull request before the change has run in the real application, on your machine.** Build the node from the
-  branch, start it on a scratch home (`UB_DIR`, its own port), and drive it as an agent does, through its own tools
-  against a real site (the section above says how). Exercise the path the change touches. "It compiles", a clean
-  clippy and passing unit tests are necessary and say nothing about use.
-- **CI is a gate, never the first run.** It checks what you have already seen work. Don't push to find out.
+- **Push, then watch the run, in the same session.** CI is where the change first meets a built node, a real browser
+  and an agent; the session that pushed reads the result and fixes it before it stops. A pushed branch nobody watched
+  is not finished.
+
+  ```sh
+  git push -u origin <branch>
+  gh run list --branch <branch> --limit 10              # the runs this push started, with their ids
+  gh run watch <run-id> --exit-status                   # wait; exits non-zero if the run failed
+  gh run view <run-id> --log-failed                     # the failed steps' log, and only those
+  gh run view <run-id> --json jobs --jq '.jobs[] | select(.conclusion=="failure") | .name'
+  gh run download <run-id> -D /tmp/run-<run-id>         # artifacts: qa-mcp-check (step report and a picture per
+                                                        # step), qa-screenshots, qa-report, coverage files
+  gh workflow run qa.yml --ref <branch>                 # Agent QA on a branch, by hand (pushes to staging and
+                                                        # main run it on their own)
+  ```
+
+  Read the failed job's log and its artifacts, say what broke and why, fix it, push again and watch the new run. A
+  failure that is not this change's (red on staging too) is named with the staging run that shows it.
+- **Use it as a person would before you call it done.** The QA run drives the built node through its MCP tools and
+  window and pictures each step; read the pictures for the path your change touches. On your own machine, when you
+  can, build the node and drive it as an agent does too (the section above says how). "It compiles", a clean clippy
+  and passing unit tests are necessary and say nothing about use.
 - **Baseline, then treatment.** State the claim so it can fail: what, measured how, by how much ("a `fill` replies in
   under 500 ms; it took 3 s"). Run the same steps on the build before the change and on the build with it, and compare
   the raw output: timings, replies, the node's log.
 - **The pull request carries the evidence:** the commands run, the before and after, and one verdict: verified, not
   verified or inconclusive. A negative result is said plainly, not softened.
-- **If it can't be run** (no disk, no browser, a missing secret), say what blocks it and stop there. Free the blocker
-  or ask. A draft pull request is not a way round this.
+- **If CI can't run it** (a missing secret, a refused credential, a runner that will not start), say what blocks it,
+  with the run's own words, and stop there. Free the blocker or ask.
 - A docs-only change needs no run; its pull request says it is docs-only.
 
 ## Tests, requirements and the merge scorecard
