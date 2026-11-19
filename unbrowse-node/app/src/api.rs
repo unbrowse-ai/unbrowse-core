@@ -50,6 +50,7 @@ mod judge;
 mod open;
 mod peers;
 mod mcp;
+mod mcp_app;
 mod signed;
 mod direct;
 pub(crate) use direct::Direct;
