@@ -389,6 +389,26 @@ pub fn leaks(bytes: &[u8]) -> Result<(), String> {
 /// and another user runs it under their own sign-in. Refused, with the reason, when it is a socket's, or its recording
 /// still carries a credential that removing would change the call around (R2.11). The detector isn't run on the whole
 /// body here: `of_route` runs it on the bytes this gives.
+/// A cookie value this node holds for `site` (any jar of a host on that site) that `text` or `decoded` carries, by
+/// the cookie's name. Only values long enough to be the owner's rather than a word anyone's page writes (`OWNED`).
+fn owners_cookie_in(text: &str, decoded: &str, site: &str) -> Option<String> {
+    const OWNED: usize = 12;
+    let site = unbrowse_learn::identity::site_of(site.split(':').next().unwrap_or(site));
+    let jars = std::fs::read_dir(store::jars_dir()).ok()?;
+    for entry in jars.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some(host) = file.strip_suffix(".json") else { continue };
+        if site.is_empty() || unbrowse_learn::identity::site_of(host) != site {
+            continue;
+        }
+        let jar: std::collections::BTreeMap<String, String> = store::read_json(&entry.path(), &unbrowse_files::JAR);
+        if let Some((name, _)) = jar.iter().find(|(_, v)| v.len() >= OWNED && (text.contains(v.as_str()) || decoded.contains(v.as_str()))) {
+            return Some(name.clone());
+        }
+    }
+    None
+}
+
 pub fn compile(route: &store::Route) -> Result<Recipe, String> {
     compile_with(route, true)
 }
@@ -636,6 +656,12 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     let gone_whole = |v: &str| fragment.is_some() && !v.is_empty() && (unbrowse_learn::trace::carries_written(&text, v) || unbrowse_learn::trace::carries_written(&decoded, v));
     if let Some((_, at)) = removed.iter().find(|(v, _)| gone_whole(v) || (v.len() >= MIN_TRACEABLE && (text.contains(v.as_str()) || decoded.contains(v.as_str()) || unbrowse_learn::trace::carries_written(&text, v)))) {
         return Err(refuse(format!("the value at {at} is personal and still appears elsewhere in the route")));
+    }
+    // What the owner's own session holds for the site appears nowhere either: a value the site handed this browser (a
+    // visitor id in a cookie) that the page's code also wrote into a call is the owner's, however fixed it looked
+    // across the owner's own walks, which all carried the same one.
+    if let Some(name) = owners_cookie_in(&text, &decoded, &route.site) {
+        return Err(refuse(format!("the owner's cookie {name} for this site still appears in the route: what the site handed the owner's browser never leaves this node")));
     }
     // And a value the fragment carried appears nowhere at all, whatever its length: the body isn't listed rather than
     // trusting that a short one is a coincidence. Its format name is the only text not the route's own.
@@ -1859,6 +1885,27 @@ mod tests {
         let mut older = recipe.clone();
         older.format = FORMAT_2.into();
         assert!(check(&older).is_err_and(|why| why.contains("doesn't name")), "an older version names no computed value");
+    }
+
+    /// A fixed value that carries what the site handed the owner's browser in a cookie (a visitor id the page's code
+    /// writes into its calls) is the owner's, however fixed it looked across the owner's own walks: the body isn't
+    /// shared while the owner's jar for the site holds it. A short cookie value a page writes anyway (`en`) is no match,
+    /// and the same body shares once no jar of the site holds the value.
+    #[test]
+    fn a_fixed_value_carrying_the_owners_cookie_is_not_shared() {
+        store::scratch_home("owners-cookie");
+        let id = "qC6EI4RJtwUCAbT/dirWksqV";
+        let data = format!(r#"{{"params":"{{\"anonymous_id\":\"{id}\",\"language\":\"en\"}}"}}"#);
+        let url = format!("https://www.shop.example/h5/recommend/1.0/?data={}", url::form_urlencoded::byte_serialize(data.as_bytes()).collect::<String>());
+        let route = route_of(serde_json::json!([step(&url, serde_json::json!([
+            { "loc": { "in": "query", "key": "data" }, "class": "constant", "value": data, "origin": null },
+            { "loc": { "in": "cookie", "key": "cna" }, "class": "minted", "name": "cna" },
+        ]))]));
+        let jar = |cna: &str| store::write_json(&store::jar_path("www.shop.example"), &unbrowse_files::JAR, &std::collections::BTreeMap::from([("cna".to_string(), cna.to_string()), ("lang".to_string(), "en".to_string())])).unwrap();
+        jar(id);
+        assert!(compile(&route).is_err_and(|why| why.contains("owner's cookie cna")), "the owner's visitor id");
+        jar("someone-else-entirely-0001");
+        assert!(compile(&route).is_ok(), "no jar of the site holds it");
     }
 
     /// A route that reads on keeps doing so on another node: the next page, the filter left unset, and the value the

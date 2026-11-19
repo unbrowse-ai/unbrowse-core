@@ -2720,6 +2720,27 @@ fn with_the_recording<T>(recording: Option<unbrowse_learn::recording::Recording>
 /// `visited` is every address the walk's browser was at, fragment and all (`walk::addresses_from_walk`), when the walk
 /// recorded them; None when it couldn't say, which is read as a walk that may have been at an address with a fragment.
 #[allow(clippy::too_many_arguments)]
+/// A fixed value that carries a cookie value its own request sent (a visitor id the site handed the browser, written
+/// into the call by the page's code) is the walker's, however alike the owner's own walks all sent it: it goes back to
+/// unconfirmed, held to what a value seen once with no source is held to (`recipe::compile` keeps it off a shared
+/// body). Only a value long enough to be the walker's rather than a word any page writes (`OWNED`).
+fn unfix_the_walkers_cookies(graph: &mut unbrowse_learn::Graph, trace: &Trace) {
+    const OWNED: usize = 12;
+    for step in &mut graph.steps {
+        let Some(sent) = trace.exchanges.get(step.exchange).map(|e| e.cookies()) else { continue };
+        for f in &mut step.fields {
+            let unbrowse_learn::Class::Constant { value, origin: None } = &f.class else { continue };
+            if matches!(f.loc, unbrowse_learn::Loc::Cookie(_)) {
+                continue;
+            }
+            let decoded = percent_encoding::percent_decode_str(&value.replace('+', " ")).decode_utf8_lossy().into_owned();
+            if sent.iter().any(|(_, v)| v.len() >= OWNED && (value.contains(v.as_str()) || decoded.contains(v.as_str()))) {
+                f.class = unbrowse_learn::Class::Unconfirmed { value: value.clone() };
+            }
+        }
+    }
+}
+
 fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, probes: &[unbrowse_learn::trace::Probe], history: &[(Trace, Vec<unbrowse_learn::trace::Probe>)], visited: Option<&[String]>, by_example: bool) -> Result<Route, String> {
     let mut picked = trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
     // The walk before its assets are set aside: a page's scripts are where the values its own code makes come from.
@@ -3049,6 +3070,7 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
         jar.extend(held);
         store::write_json(&path, &unbrowse_files::JAR, &jar)?;
     }
+    unfix_the_walkers_cookies(&mut route.graph, trace);
     withhold_secrets(&mut route, &trace.inputs)?;
     // Read from the whole walk, its scripts included: the lean trace the graph was built from sets them aside.
     route.page_made = page_made(&route.graph, walked, root);
