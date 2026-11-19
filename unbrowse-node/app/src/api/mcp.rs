@@ -8,7 +8,7 @@ use super::*;
 
 /// The MCP tools: the primitives, as MCP lists them.
 pub(super) fn tools() -> Value {
-    Value::Array(PRIMITIVES.iter().map(|p| json!({ "name": p.tool, "description": p.description, "inputSchema": listed((p.schema)()) })).collect())
+    Value::Array(PRIMITIVES.iter().map(|p| super::mcp_app::tool(p.tool, p.description, listed((p.schema)()))).collect())
 }
 
 /// A primitive's input as a model's tool schema takes it: without a combinator at its top level (`anyOf`, `oneOf`,
@@ -61,9 +61,13 @@ pub(super) async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(
     if let Some(token) = progress_token(&msg).filter(|_| streams) {
         return progress_stream(node, headers, msg, token).into_response();
     }
+    let draws = fresh && super::mcp_app::declares(&msg);
     let answer = mcp_answer(node, &headers, msg).await;
     if fresh {
         let sid = new_mcp_session();
+        if draws {
+            super::mcp_app::remember(&sid);
+        }
         return ([(axum::http::HeaderName::from_static("mcp-session-id"), sid)], answer).into_response();
     }
     answer.into_response()
@@ -227,13 +231,13 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
     match method {
         "initialize" if crate::remote::arrived_public() => ok(json!({
             "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
-            "capabilities": { "tools": {} },
+            "capabilities": { "tools": {}, "resources": {} },
             "serverInfo": { "name": "unbrowse-public-peer", "version": node.info.version },
             "instructions": "Unbrowse turns websites into calls. This is a public Unbrowse peer: it calls routes only, with no browser and no sign-in. Say what you want with unbrowse_do, with the url of a page that does it: the peer calls a route that does it, from the network or one it keeps, straight to the site's own API. For many pages, make one unbrowse_do call with all of them in pages. A page that needs a browser or a sign-in needs the user's own node: tell them to install Unbrowse (unbrowse.ai) and run `unbrowse-node remote on`."
         })),
         "initialize" => ok(json!({
             "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
-            "capabilities": { "tools": {} },
+            "capabilities": { "tools": {}, "resources": {} },
             "serverInfo": { "name": "unbrowse-node", "version": node.info.version },
             "instructions": "Unbrowse turns websites into calls. Say what you want with unbrowse_do, with the url of a page that does it: the node calls the route that does it, or learns one from the page and calls that. Calls go straight to the site's own API, no browser. For many pages (one per item, coin or user, on one site or several), make one unbrowse_do call with all of them in pages: the node runs them side by side, and a route learned on a site's first page answers the rest. Only when unbrowse_do says the page needs hands (how: browse), drive it with unbrowse_browse, never another browser: the node learns from every step."
         })),
@@ -241,6 +245,13 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
         // A public peer lists only the tools that find and call a route (`gateway.calls-only`).
         "tools/list" if crate::remote::arrived_public() => ok(json!({ "tools": tools().as_array().map(|t| t.iter().filter(|t| t["name"].as_str().is_some_and(|n| crate::remote::PUBLIC_TOOLS.contains(&n))).cloned().collect::<Vec<_>>()).unwrap_or_default() })),
         "tools/list" => ok(json!({ "tools": tools() })),
+        // The one screen MCP Apps hosts draw answers with (`mcp_app`), for every client, public or own.
+        "resources/list" => ok(json!({ "resources": super::mcp_app::listed() })),
+        "resources/templates/list" => ok(json!({ "resourceTemplates": [] })),
+        "resources/read" => match super::mcp_app::read(msg.pointer("/params/uri").and_then(Value::as_str).unwrap_or_default()) {
+            Some(r) => ok(r),
+            None => err(-32002, "no such resource".into()),
+        },
         "tools/call" => {
             let a = match agent(&node, headers) {
                 Ok(a) => a,
@@ -270,6 +281,13 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
             let r = run_as_ask(p, &node, &a, args, p.tool, ask).await;
             drop(listed);
             match r {
+                // A client that draws screens (`mcp_app`) also gets the answer as `structuredContent`, which its screen
+                // reads; every other client's reply is what it was.
+                Ok(v) if super::mcp_app::DRAWN.contains(&p.tool) && v.is_object() && super::mcp_app::draws(headers) => {
+                    let mut r = shot(p.tool, v.clone());
+                    r["structuredContent"] = v;
+                    ok(r)
+                }
                 // A reply that carries a picture of a page is given to the agent as an MCP image content block beside
                 // its text: the agent's own model looks at it (`unbrowse_challenge`).
                 Ok(v) => ok(shot(p.tool, v)),
