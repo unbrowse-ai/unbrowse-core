@@ -2220,10 +2220,11 @@ fn a_voucher_never_covers_a_line_written_under_another_settlement() {
 }
 
 /// What stays in a chain's folder over a deployment is what belongs to the chain, whatever new file a deployment's
-/// state comes to be kept in.
+/// state comes to be kept in. A dev build's root key lives in the devnet's folder (`root.key`): it is the node's
+/// identity, never a deployment's state (audit 1118 N3).
 #[test]
 fn only_the_chains_own_files_outlast_a_deployment() {
-    for f in ["deployer.key", "mark.key", "deployment.json", "network.json", "state.json", "sending.json", "before-0xab-1", "node.lock", "sending.lock"] {
+    for f in ["root.key", "deployer.key", "mark.key", "deployment.json", "network.json", "state.json", "sending.json", "before-0xab-1", "node.lock", "sending.lock"] {
         assert!(outlasts_a_deployment(f), "{f}");
     }
     for f in ["owed.json", "served.json", "refused-payers.json", "watching.json", "handed.json", "receipts", "bounty-auto-0xab.json", "anything-new.json"] {

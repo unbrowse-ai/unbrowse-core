@@ -281,7 +281,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             // The page's own host, not the site: a session cookie set for www.example.com is never sent to example.com,
             // so an import for the site alone finds none where the owner is signed in.
             let host = args.get(1).and_then(|u| url::Url::parse(u).ok()).and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| on.clone());
-            match crate::import::when_signed_out(&host) {
+            // Only on the owner's yes, asked in the node's window and naming this agent (`import::owner_lets`).
+            match crate::import::when_signed_out(&host, &who2, |q| crate::import::ask_in_the_nodes_window(Some(&*n), q)) {
                 Some(Ok(kept)) => {
                     eprintln!("   [browse] {on} sent the page to {at}; took in the owner's browser session ({} cookies) and opened it again", kept.cookies);
                     mark = crate::browse::log_mark(&on);

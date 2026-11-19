@@ -11,8 +11,8 @@
 // The provider's key is a secret (ALCHEMY_KEY), never in a URL a node sees. Nothing a request carries is logged.
 
 import { DurableObject } from "cloudflare:workers";
-import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, cachedMember } from "./gate.js";
-import { DRIP_WEI, day, send, withheld } from "./drip.js";
+import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, cachedMember, withinRate } from "./gate.js";
+import { day, dripCost, feeCap, send, withheld } from "./drip.js";
 
 /** How many nodes one Privy user may have as members. */
 const MAX_NODES_PER_USER = 10;
@@ -50,11 +50,13 @@ export class Members extends DurableObject {
         return body.result;
       };
       const balance = sentBefore ? 0n : BigInt(await rpc("eth_getBalance", [node, "latest"]));
-      const why = withheld({ sentBefore, spentToday, balance });
+      const fee = await feeCap(rpc);
+      const cost = dripCost(fee);
+      const why = withheld({ sentBefore, spentToday, balance, cost });
       if (why) return { why };
-      this.sql.exec("INSERT INTO drips (node, network, tx, wei, day) VALUES (?, ?, NULL, ?, ?)", node, network, DRIP_WEI.toString(), today);
+      this.sql.exec("INSERT INTO drips (node, network, tx, wei, day) VALUES (?, ?, NULL, ?, ?)", node, network, cost.toString(), today);
       try {
-        const tx = await send(rpc, this.env.GAS_KEY, chainId, node, DRIP_WEI);
+        const tx = await send(rpc, this.env.GAS_KEY, chainId, node, DRIP_WEI, fee);
         this.sql.exec("UPDATE drips SET tx = ? WHERE node = ? AND network = ?", tx, node, network);
         return { tx };
       } catch (e) {
@@ -144,10 +146,8 @@ async function relay(request, env, ctx, network, pass) {
     gassed.add(`${p.node}/${network}`);
     ctx.waitUntil(members(env).gas(p.node, network, net.chainId, net.upstream + env.ALCHEMY_KEY).catch(() => gassed.delete(`${p.node}/${network}`)));
   }
-  if (env.PER_NODE) {
-    const { success } = await env.PER_NODE.limit({ key: p.node });
-    if (!success) return rpcError(null, -32005, "rate limit exceeded", 429);
-  }
+  // One unit before the body is read, so a request that never parses still costs one; the batch's other calls after.
+  if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, [null]))) return rpcError(null, -32005, "rate limit exceeded", 429);
   let body;
   try {
     body = await request.json();
@@ -156,6 +156,7 @@ async function relay(request, env, ctx, network, pass) {
   }
   const calls = Array.isArray(body) ? body : [body];
   if (calls.length === 0 || calls.length > MAX_BATCH) return rpcError(null, -32600, `1 to ${MAX_BATCH} calls a request`, 400);
+  if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, calls.slice(1)))) return rpcError(null, -32005, "rate limit exceeded", 429);
   for (const c of calls) {
     const why = refusal(c);
     if (why) return rpcError(c && c.id, -32601, why);
