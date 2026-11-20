@@ -248,14 +248,6 @@
       "pinned": false,
       "seen": "WON 2026-11-21 (wave2, isolated node): corporate services/news SSR. Route 76d4951245850f63 BROWSERLESS browser:false ok:true (197/184ms). Twenty-sixth browserless win.",
       "date": "2026-11-21"
-    },
-    {
-      "site": "mastercard.com",
-      "gate": "challenge_or_denial (HTTP pass)",
-      "status": "won",
-      "pinned": false,
-      "seen": "WON 2026-11-21 (wave2, isolated node): corporate services/news SSR. Route 76d4951245850f63 BROWSERLESS browser:false ok:true (197ms + warm). Twenty-sixth browserless win.",
-      "date": "2026-11-21"
     }
   ]
 }
