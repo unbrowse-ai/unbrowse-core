@@ -19,6 +19,11 @@ on:
   schedule:
     - cron: '17 19 * * *'
   workflow_dispatch:
+    inputs:
+      benchmark:
+        description: The public benchmark (test-banks/benchmark, UNB-260) instead of the staging read
+        type: boolean
+        default: false
 
 # A newer push to staging replaces the read of the one before; the nightly run has its own group, so a push never
 # cancels it.
@@ -32,7 +37,7 @@ jobs:
   hard-sites:
     # By hand on any branch too (gh workflow run bank.yml --ref <branch>), as QA is: these jobs hold no secret and
     # write nothing. The writes job, which holds the model credential, stays on staging.
-    if: github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch'
+    if: (github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch') && !inputs.benchmark
     name: Hard sites ${{ matrix.shard }}
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 100
@@ -144,7 +149,7 @@ jobs:
           if-no-files-found: ignore
 
   report:
-    if: always() && (github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch')
+    if: always() && (github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch') && !inputs.benchmark
     needs: hard-sites
     name: Hard sites, report
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -178,7 +183,7 @@ jobs:
           if-no-files-found: ignore
 
   writes:
-    if: github.ref == 'refs/heads/staging' && github.event_name != 'push'
+    if: github.ref == 'refs/heads/staging' && github.event_name != 'push' && !inputs.benchmark
     name: Writes
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 90
@@ -308,3 +313,218 @@ jobs:
         if: always()
         run: |
           jq -e '.pass == true' writes-verdict.json > /dev/null || { echo "::error::A write failed, or wrote no verdict: see the summary"; exit 1; }
+
+  # The public benchmark (test-banks/benchmark/METHOD.md, UNB-260), by hand only: `gh workflow run bank.yml --ref <branch>
+  # -f benchmark=true`. The frozen cohort (30 hard sites, 9 ordinary ones) in three configurations, each run twice on a
+  # fresh machine, every attempt kept: Unbrowse with every browser launch refused (NO_BROWSER=1), Unbrowse with a
+  # headless browser allowed as a fallback, and a plain HTTP fetch of the same addresses. The probe is run_bank.py's
+  # five asks (no model chooses a step); a model with no tools judges each attempt in the job after.
+  bench:
+    if: github.event_name == 'workflow_dispatch' && inputs.benchmark
+    name: Benchmark ${{ matrix.config }} run ${{ matrix.repeat }} shard ${{ matrix.shard }}
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 110
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [browserless, fallback]
+        repeat: [1, 2]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The page sandbox and scratch-node.sh need Node 25 or later (26 is the LTS): older Nodes let a page's scripts reach the network
+      # under --permission.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      # Restored, never saved: the tree this job ends with has been in reach of the web the node read.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      # Restored only: the hard-sites job saves this key, right after its build.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            unbrowse-node/target
+            unbrowse-browser/cli/target
+          key: bank-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}
+          restore-keys: bank-${{ runner.os }}-rust-1.99.1-
+      - name: Build the node and its browser
+        run: |
+          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
+      - name: Start a scratch node
+        env:
+          NO_BROWSER: ${{ matrix.config == 'browserless' && '1' || '' }}
+        run: |
+          dir="$RUNNER_TEMP/b"
+          echo "SCRATCH=$dir" >> "$GITHUB_ENV"
+          sh test-banks/popular-sites/scratch-node.sh "$dir"
+          echo "::add-mask::$(cat "$dir/token")"
+
+      # As the hard-sites job reads, one site a call, each capped; the four jobs of a shard start at different sites
+      # (--rotate) so no site is asked by all of them at once. Each site's line in times-bench.jsonl also counts the
+      # browsers its read started (chrome_headless_launch) and the starts the guard refused (NO_BROWSER_HELD).
+      - name: Reads
+        timeout-minutes: 95
+        env:
+          SHARD: ${{ matrix.shard }}
+          CONFIG: ${{ matrix.config }}
+          REPEAT: ${{ matrix.repeat }}
+          SITE_SECS: 1200
+          SEED: bench-${{ github.run_id }}
+        run: |
+          out="$RUNNER_TEMP/bench"
+          mkdir -p "$out/samples"
+          guard="$SCRATCH/guard.log"
+          [ "$CONFIG" = fallback ] && rotate=$((REPEAT + 1)) || rotate=$((REPEAT - 1))
+          sites=$(python3 test-banks/benchmark/benchmark.py shard --shard "$SHARD" --of 10 --rotate "$rotate")
+          echo "Shard $SHARD: $sites"
+          IFS=,
+          for site in $sites; do
+            mkdir -p "$(dirname "$out/samples/$site.json")"
+            l0=$(grep -c chrome_headless_launch "$guard" || true); h0=$(grep -c NO_BROWSER_HELD "$guard" || true)
+            start=$(date +%s)
+            perl -e 'alarm shift; exec @ARGV' "$SITE_SECS" python3 test-banks/popular-sites/run_bank.py run --node http://127.0.0.1:17810 \
+              --token-file "$SCRATCH/token" --cases test-banks/benchmark/cohort.json --sites "$site" --seed "$SEED" \
+              --out "$out/reads-bench.json" --samples "$out/samples" --browser-program none --node-home "$SCRATCH/home/node" \
+              --node-log "$SCRATCH/node.log" --guard-log "$guard" || echo "::warning::$site stopped short"
+            l1=$(grep -c chrome_headless_launch "$guard" || true); h1=$(grep -c NO_BROWSER_HELD "$guard" || true)
+            jq -nc --arg site "$site" --argjson seconds "$(( $(date +%s) - start ))" --argjson cap "$SITE_SECS" \
+              --argjson launches "$(( l1 - l0 ))" --argjson held "$(( h1 - h0 ))" \
+              '{site: $site, seconds: $seconds, capped: ($seconds >= $cap), launches: $launches, held: $held}' >> "$out/times-bench.jsonl"
+          done
+      - name: Census
+        if: always()
+        continue-on-error: true
+        run: |
+          python3 test-banks/popular-sites/run_bank.py census --node-home "$SCRATCH/home/node" --out "$RUNNER_TEMP/bench/reads-bench.json" \
+            --commit "$GITHUB_SHA" --census "$RUNNER_TEMP/bench/census.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          cp "$SCRATCH/guard.log" "$RUNNER_TEMP/bench/guard.log"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ matrix.config }}-r${{ matrix.repeat }}-s${{ matrix.shard }}
+          path: ${{ runner.temp }}/bench/
+          if-no-files-found: ignore
+
+  # The plain-HTTP configuration: no node, no browser, the same asks and the same rule, on the same kind of machine.
+  bench-http:
+    if: github.event_name == 'workflow_dispatch' && inputs.benchmark
+    name: Benchmark http run ${{ matrix.repeat }}
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        repeat: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: test-banks
+      - name: Reads
+        env:
+          SEED: bench-${{ github.run_id }}
+        run: |
+          out="$RUNNER_TEMP/bench"
+          mkdir -p "$out/samples"
+          sites=$(python3 test-banks/benchmark/benchmark.py shard --shard 0 --of 1 --rotate "$(( ${{ matrix.repeat }} * 20 ))")
+          python3 test-banks/benchmark/http_baseline.py --cases test-banks/benchmark/cohort.json --sites "$sites" --seed "$SEED" \
+            --out "$out/reads-bench.json" --samples "$out/samples"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-http-r${{ matrix.repeat }}
+          path: ${{ runner.temp }}/bench/
+          if-no-files-found: ignore
+
+  # The judge: a model with no tools reads each attempt's answers against what a right answer holds (judge.md). As in
+  # gate-bank.yml, the credential sits only on the step that runs the locked CLI on the argument files a step without
+  # it wrote; the artifacts are JSON this job parses, never runs.
+  bench-judge:
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.benchmark
+    needs: [bench, bench-http]
+    name: Benchmark, judge and results
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bench-*
+          path: ${{ runner.temp }}/bench
+      - name: Install the pinned Claude CLI
+        run: |
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+          # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
+          # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
+          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
+          .github/tools/claude-cli/node_modules/.bin/claude --version
+      - name: Pick the Claude credential that answers
+        id: credential
+        env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
+      - name: Write the judges' runs
+        run: |
+          n=$(python3 -I test-banks/benchmark/benchmark.py judges --bench "$RUNNER_TEMP/bench" --dir "$RUNNER_TEMP/judging" --claude "$CLAUDE_BIN")
+          echo "$n attempt(s) to judge"
+      - name: The judges
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          for f in "$RUNNER_TEMP/judging/judge"/*.args; do
+            [ -e "$f" ] || continue
+            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
+            perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
+              300 "$CLAUDE_BIN" "$f" < /dev/null > "${f%.args}.out" 2> "${f%.args}.err" &
+          done
+          wait
+      - name: Results
+        if: ${{ !cancelled() }}
+        run: |
+          r="$RUNNER_TEMP/results"
+          mkdir -p "$r"
+          python3 -I test-banks/benchmark/benchmark.py collect --dir "$RUNNER_TEMP/judging" --out "$r/latest.json" \
+            --run-id "$GITHUB_RUN_ID" --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --commit "$GITHUB_SHA" --ref "$GITHUB_REF_NAME" --finished "$(date -u +%FT%TZ)"
+          python3 -I test-banks/benchmark/benchmark.py charts --results "$r/latest.json" --dir "$r"
+          python3 -I test-banks/benchmark/benchmark.py readme --results "$r/latest.json" --out "$r/README.md"
+          cat "$r/README.md" >> "$GITHUB_STEP_SUMMARY"
+          python3 -I test-banks/benchmark/benchmark.py check --results "$r/latest.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-results
+          path: |
+            ${{ runner.temp }}/results/
+            ${{ runner.temp }}/judging/
+          if-no-files-found: ignore
