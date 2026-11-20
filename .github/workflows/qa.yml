@@ -190,9 +190,11 @@ jobs:
       - if: always()
         run: kill "$(cat "$UNBROWSE_HOME/node.pid")" 2>/dev/null || true
 
+  # A push or the nightly run has no inputs, and GitHub's == reads a missing input as false, so the model switch is read
+  # on a dispatch only (`inputs.model != false` skipped these jobs on every push: run 44710075088, test_qa_workflow.py).
   qa:
     name: Claude QA
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && inputs.model != false
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'workflow_dispatch' || inputs.model)
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 60
     permissions:
@@ -440,7 +442,7 @@ jobs:
 
   skills:
     name: Skill triggers
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && inputs.model != false
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'workflow_dispatch' || inputs.model)
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 25
     permissions:
