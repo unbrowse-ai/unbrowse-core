@@ -30,7 +30,7 @@
       "gate": "AWS WAF captcha",
       "status": "open",
       "pinned": false,
-      "seen": "2026-11-20 AWS WAF grid captcha REACHABLE + solvable by eye via unbrowse_challenge url ('Let's confirm you are human' -> Begin -> 'choose all the chairs'); correctly identified 4 chairs (wingback TR, round ML, wooden BL, wingback BR; ottoman BM excluded) but 'Time limit exceeded' - grid timer shorter than turn-based read+click latency. Needs a faster solve loop (tooling), not user action.",
+      "seen": "2026-11-20: AWS WAF grid captcha PROVEN solvable by eye across 3 grids (chairs/buckets/hats all correctly selected via fast_challenge.py persistent-session burst) but ~5s WAF timer expires during turn latency ('Time limit exceeded'). Automated in-timer vision+click subagent attempted, no pass yet. Needs a vision model running in-process within the timer (tooling), not user. Fresh load (challenge look url) resets to Begin + new random grid.",
       "date": "2026-11-20"
     },
     {
@@ -142,7 +142,7 @@
       "gate": "rate limit / bot wall",
       "status": "open",
       "pinned": false,
-      "seen": "2026-11-20: headed walk still refused (mint unresolved refused; 475 CDN assets loaded but the search page refused the browser, tab closed with nothing for a person). The 13 Nov rate limit / bot wall persists for the Deck IP. Needs a cooled IP or residential egress, not a transport fix.",
+      "seen": "2026-11-20 RE-TRY after cooldown: walk loads CDN assets but search page refused (mint unresolved refused) = IP rate limit; also '[door] its page's scripts are not run (UNBROWSE_DOOR_PASS=1 turns the door pass on)' - door-pass flag off in scratch launch. Environment-gated (IP) + needs UNBROWSE_DOOR_PASS=1. No route.",
       "date": "2026-11-20"
     }
   ]
