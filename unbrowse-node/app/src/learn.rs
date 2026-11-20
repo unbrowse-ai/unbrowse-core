@@ -37,6 +37,29 @@ pub struct Walk {
     pub addresses: Option<Vec<String>>,
 }
 
+/// A walk kept on disk, learned again with no browser: its capture (`learn_<id>.jsonl`, as a walk writes it) is read
+/// as a walk the node has just made is read, held as that walk, and the goal's call picked and kept by the same rule
+/// (`pick_and_keep`, on the walk already held, as the experiment reads it). Nothing is walked and no site is asked.
+/// The values a route sends come from the node's own home: on a fresh one the jar is empty, so the route kept is
+/// one that has to answer from nothing the walk's browser held. Returns the route kept, saved in the node's store.
+pub fn learn_kept_walk(capture: &std::path::Path, url: &str, goal: &str) -> Result<Route, String> {
+    let dir = capture.parent().ok_or("the capture has no folder")?;
+    let session = capture.file_stem().and_then(|s| s.to_str()).ok_or("the capture has no name")?;
+    let trace = trace_from_walk(dir, session).ok_or("the capture holds no walk")?;
+    let walk = Walk {
+        url: url.to_string(),
+        trace,
+        probes: unbrowse_learn::walk::probes_from_walk(dir, session),
+        recording: unbrowse_learn::recording::Recording::read(dir, session),
+        at: std::time::Instant::now(),
+        addresses: unbrowse_learn::walk::owners_addresses_from_walk(dir, session),
+    };
+    let walks = Walks::default();
+    let id = walk_id(url);
+    keep_walk(&mut walks.0.locked(), id.clone(), walk);
+    pick_and_keep(&walks, url, goal, "You", &id, &|_| {}, None, true).map(|(route, _)| route).map_err(|e| e.to_string())
+}
+
 /// How many walks are held for the owner to choose from: each is a whole trace, bodies and all, and nothing else lets one go.
 const WALKS_KEPT: usize = 16;
 
@@ -8977,6 +9000,42 @@ mod tests {
             resource_type: Some("Document".into()),
             main_frame: Some(true),
         }
+    }
+
+    /// A walk kept on disk is learned again with no browser: its capture, read as the walk the node had just made,
+    /// keeps the call that answers the goal as a route in this home, under the value the page was asked for. Nothing
+    /// is walked: the test has no browser, and a learn that tried to start one would fail here.
+    #[test]
+    fn a_kept_walk_is_learned_again_without_a_browser() {
+        let home = store::scratch_home("learn-kept-walk");
+        let walks = home.join("walks");
+        std::fs::create_dir_all(&walks).unwrap();
+        let url = "https://shop.example/search?q=lamp";
+        let page = "<html><body><form><input name=q value=lamp></form><div id=results></div></body></html>";
+        let answer = r#"{"items":[{"name":"Lamp shade","price":"12.00"},{"name":"Desk lamp","price":"34.00"},{"name":"Floor lamp","price":"80.00"}]}"#;
+        let line = |v: serde_json::Value| v.to_string();
+        let capture = [
+            line(serde_json::json!({ "type": "mint", "url": url, "t": 1.0 })),
+            line(serde_json::json!({ "type": "request", "t": 1.1, "requestId": "1.1", "method": "GET", "url": url,
+                "headers": { "Accept": "text/html" }, "postData": null, "resourceType": "Document", "frameId": "F1" })),
+            line(serde_json::json!({ "type": "response", "t": 1.2, "requestId": "1.1", "url": url, "status": 200,
+                "mimeType": "text/html", "headers": { "content-type": "text/html" }, "body": page })),
+            line(serde_json::json!({ "type": "request", "t": 1.3, "requestId": "1.2", "method": "GET",
+                "url": "https://shop.example/api/search?q=lamp", "headers": { "Accept": "application/json", "Referer": url },
+                "postData": null, "resourceType": "Fetch", "frameId": "F1" })),
+            line(serde_json::json!({ "type": "response", "t": 1.4, "requestId": "1.2", "url": "https://shop.example/api/search?q=lamp",
+                "status": 200, "mimeType": "application/json", "headers": { "content-type": "application/json" }, "body": answer })),
+        ]
+        .join("\n");
+        let path = walks.join("learn_walk_kept.jsonl");
+        std::fs::write(&path, capture + "\n").unwrap();
+
+        let route = learn_kept_walk(&path, url, "search the shop for lamps").expect("the kept walk is learned");
+        assert_eq!(route.site, "shop.example");
+        assert!(route.path.starts_with("/api/search"), "the call that answers is kept, not the page: {}", route.path);
+        assert!(route.inputs.iter().any(|i| i.default.as_deref() == Some("lamp")), "the asked value is the route's input: {:?}", route.inputs.iter().map(|i| (&i.name, &i.default)).collect::<Vec<_>>());
+        assert!(store::load_route(&route.id).is_some(), "the route is kept in this home");
+        assert!(learn_kept_walk(&walks.join("learn_none.jsonl"), url, "search").is_err(), "a capture that isn't there is no walk");
     }
 
     /// A network block that answers 200 with a title and one line: read back, the call fails, so it is never kept. A
