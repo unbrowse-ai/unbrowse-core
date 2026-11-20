@@ -267,7 +267,7 @@ pub fn view(walks: &Walks, id: &str) -> Option<WalkView> {
     let guard = walks.0.locked();
     let w = guard.get(id)?;
     let host = url::Url::parse(&w.url).ok()?.host_str()?.to_string();
-    Some(view_of(id, &w.url, &site_of(&host), &w.trace, 0))
+    Some(view_of(id, &w.url, &walked_site(&w.trace.exchanges, &host), &w.trace, 0))
 }
 
 /// Keeps candidate `index` (the exchange index a [`WalkView`] names) as a route, named `what`: the agent's pick, with
@@ -5769,9 +5769,13 @@ fn learn_goal_from(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, n
 /// own site, not its document and not one of its calls (only the browser's own pages, `chrome://` and the like, or
 /// nothing). Such a walk is a capture that failed, not a reading of the page: whatever the page does as it loads is
 /// not in it. None when anything of the site's is there, however little.
+///
+/// The site read is where the walk landed (`walked_site`): a site that moves its page to another name answered from
+/// there, and the capture holds that page whole. Only a capture that holds nothing of the page *anywhere* is a
+/// capture that failed.
 fn unseen(trace: &Trace, url: &str) -> Option<String> {
     let host = url::Url::parse(url).ok()?.host_str()?.to_string();
-    let site = site_of(&host);
+    let site = walked_site(&trace.exchanges, &host);
     let theirs = |e: &Exchange| matches!(e.url.scheme(), "http" | "https") && e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, &site));
     if trace.exchanges.iter().any(theirs) {
         return None;
@@ -5980,7 +5984,10 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // The site asked what the owner's browsing already answered once: a question, or the sign-in its page was sent to.
     // It is answered the same way, in the browser the walk then runs in, so the walk reads what that leads to.
     let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
-    let site = site_of(&host);
+    // The site the walk is of: where its browser landed, not only the address it was asked for. A site that moves a
+    // page to another of its own names (a country's store, a search the site hosts elsewhere) is the walk of where it
+    // landed (`walked_site`), which is how a live walk was already read.
+    let site = walks.0.locked().get(&view.walk).map_or_else(|| site_of(&host), |w| walked_site(&w.trace.exchanges, &host));
     let asked = if experiment {
         None
     } else {
@@ -9903,6 +9910,39 @@ mod tests {
         let mut elsewhere = blind;
         elsewhere.exchanges.push(walked("GET", "https://cdn.other.example/app.js", "", false));
         assert!(unseen(&elsewhere, url).is_some(), "another site's traffic is not the page");
+    }
+
+    /// A site that moves its page to another of its names (a country's store, a search it hosts elsewhere) answered
+    /// from there, and the capture holds that page whole: the walk is read at the site it landed on — that page and
+    /// its calls, from the list a learn picks from — never as a capture that failed because nothing came from the
+    /// address that was asked. A waiting room on another host is the door, so a walk with nothing of the asked site
+    /// but it is still a capture that failed.
+    #[test]
+    fn a_walk_the_site_moved_to_another_name_is_read_there_not_as_a_capture_that_failed() {
+        let asked = "https://www.shop.example/s?k=lamps";
+        let mut moved = walked("GET", asked, "", true);
+        moved.status = 302;
+        let mut there = walked("GET", "https://www.shop.example.sg/s?k=lamps&ref=local", "<html><body>lamps in Singapore</body></html>", true);
+        there.main_frame = Some(true);
+        let called = walked("POST", "https://api.example.sg/search", r#"{"records":[{"name":"lamps, desk","price":"19.00"},{"name":"lamps, floor","price":"39.00"},{"name":"lamps, ceiling","price":"59.00"}]}"#, false);
+        let trace = Trace { exchanges: vec![moved, there, called], inputs: walk_inputs(asked, &[], &[]) };
+        assert_eq!(walked_site(&trace.exchanges, "www.shop.example"), "example.sg", "the walk is of where it landed");
+        assert_eq!(unseen(&trace, asked), None, "the page the site moved to is the page the walk saw");
+        // The calls a learn picks from are the site it landed on's, while the walk keeps the address it was asked.
+        let walks = Walks::default();
+        let id = "moved".to_string();
+        let held = Walk { url: asked.into(), trace: trace.clone(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None };
+        keep_walk(&mut walks.0.locked(), id.clone(), held);
+        let view = view(&walks, &id).expect("the walk is held");
+        assert_eq!(view.url, asked, "the walk says the address it was asked");
+        assert_eq!(view.site, "example.sg", "and the site it read");
+        assert!(view.candidates.iter().any(|c| c.host == "api.example.sg"), "the landing site's call is a candidate: {:?}", view.candidates.iter().map(|c| c.host.clone()).collect::<Vec<_>>());
+        // A waiting room on another host is the door, not a page the site moved to: nothing of the asked site is the
+        // capture that failed.
+        let mut room = walked("GET", "https://queue.gate.example/wait?c=stay", "<html><head><script>setTimeout(()=>location.reload(),5000)</script></head><body>Please wait</body></html>", true);
+        room.main_frame = Some(true);
+        let queued = Trace { exchanges: vec![room], inputs: Vec::new() };
+        assert!(unseen(&queued, asked).is_some(), "a waiting room is not the page the walk was sent for");
     }
 
     /// A walked address with a fragment of any shape keeps what the page made from it at home: a token in a path-style

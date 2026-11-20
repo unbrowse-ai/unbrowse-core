@@ -3182,6 +3182,7 @@ mod rekey_tests {
             fields: vec![piece("/date", 0, 10), piece("/time", 11, 5)],
             body: Some(Body::Json { template: serde_json::json!({"date": null, "time": null}), types: [("/date", "string"), ("/time", "string")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }),
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+            fallbacks: Vec::new(),
         };
         let graph = Graph { steps: vec![step], provisional: false, page_origin: None, ..Graph::default() };
         let mut seen = None;
@@ -3226,6 +3227,7 @@ mod rekey_tests {
             on_load: false,
             foreign: false,
             held: vec![held(Loc::Query("data".into()), "kitchen", Written::Json), held(Loc::Query("from".into()), "kitchen", Written::Percent)],
+            fallbacks: Vec::new(),
         };
         let graph = Graph { steps: vec![step], provisional: false, page_origin: None, ..Graph::default() };
         let mut seen = None;
@@ -3260,6 +3262,7 @@ mod rekey_tests {
             page_producers: Vec::new(),
             exchange: 0, method: "POST".into(), status: 200, url: "https://book.example/api".into(), fields, body: Some(body),
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+            fallbacks: Vec::new(),
         };
         let list = step(
             Body::Json {
@@ -3294,6 +3297,7 @@ mod rekey_tests {
                 types: (0..4).map(|n| (format!("/ids/{n}"), "number".to_string())).collect(),
             }),
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+            fallbacks: Vec::new(),
         };
         assert!(follows_a_list(&step, &Loc::Json("/ids/2".into()), 0) && !follows_a_list(&step, &Loc::Json("/ids/0".into()), 0));
         let read = |ns: &[usize]| ns.iter().map(|n| (Loc::Json(format!("/ids/{n}")), (n + 7).to_string())).collect::<Vec<_>>();
@@ -3318,6 +3322,7 @@ mod rekey_tests {
             ],
             body: Some(Body::Form { fields: vec![("q".into(), None), ("count".into(), Some("10".into())), ("first".into(), Some("0".into()))] }),
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+            fallbacks: Vec::new(),
         };
         let given = [(Loc::Form("q".into()), "index funds".to_string()), (Loc::Form("count".into()), "25".to_string())];
         assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), "q=index+funds&count=25&first=0");
@@ -3339,6 +3344,7 @@ mod rekey_tests {
             fields: vec![Field { loc: Loc::Json("/offset".into()), class: Class::Unconfirmed { value: "10".into() } }],
             body: Some(Body::Json { template: serde_json::json!({ "q": "backup", "size": 10, "offset": 0 }), types: Default::default() }),
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+            fallbacks: Vec::new(),
         };
         let given = [(Loc::Json("/offset".into()), "10".to_string())];
         assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), r#"{"q":"backup","size":10,"offset":0}"#, "unopened, the walk's copy");
@@ -3383,6 +3389,7 @@ mod rekey_tests {
             page_producers: Vec::new(),
             exchange: 0, method: "POST".into(), status: 200, url: "https://shop.example/api".into(), fields, body,
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+            fallbacks: Vec::new(),
         };
         let json = step(
             Some(Body::Json { template: serde_json::json!({"q": "lamp", "after": null}), types: [("/after".to_string(), "string".to_string())].into() }),
@@ -3548,6 +3555,7 @@ mod rekey_tests {
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false,
             held: vec![Held { loc: Loc::Json("/q".into()), input: "q".into(), sits: "red lamp".into(), written: Written::Plain, inside: None }],
             reads_page: false,
+            fallbacks: Vec::new(),
         };
         let given = [(Loc::Json("/q".into()), "blue desk, cheap".to_string())];
         assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), r#"{"q":"blue desk, cheap","n":3}"#);
