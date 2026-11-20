@@ -181,6 +181,10 @@ Every reply is the page again: `image` (a path to the picture, at `w` x `h` CSS 
 page's own answer to whether it still asks. Read the picture after every step, and stop when `asks` is false. Ask the
 owner only for what a picture cannot settle: a password, a one-time code.
 
+A check on a short timer (an image grid, then Confirm) can lapse between your steps. Read the grid with a `look`, then
+land every click and the Confirm at once with `steps: [{action: "click", x, y}, ...]` — one browser attachment, no
+picture between — or set `quick: true` on a single hand step to skip the picture after it. `look` afterwards.
+
 ## When the page needs the owner
 
 Some pages only the owner can get past: a sign-in the vault has no login for, a two-step code the vault has no key
