@@ -27,6 +27,8 @@ name: QA
 # A push to staging or main runs it on the commit pushed, which only someone who may push there put there: never a pull
 # request, labelled or not, and never a fork's code. A job that holds the model's credential runs no code a pull request
 # brought (test_workflow_security.py). A newer push to the same branch cancels the older run.
+# A ready pull request into staging from a branch of this repository runs these checks in pr-agent-checks.yml (UNB-248),
+# before it merges.
 on:
   push:
     branches: [staging, main]
