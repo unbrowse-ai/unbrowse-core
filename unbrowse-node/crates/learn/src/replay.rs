@@ -999,7 +999,7 @@ fn run(
                 let ex = fetch.fetch(&req)?;
                 // A gateway that signs with a token it issues itself hands the token over on the first call that
                 // lacks it: the call is signed again with it and sent once more. A write is never sent twice.
-                match resigned(step, &req, &ex, reading.now).filter(|_| !crate::ledger::writes(step)) {
+                let ex = match resigned(step, &req, &ex, reading.now).filter(|_| !crate::ledger::writes(step)) {
                     Some(again) => {
                         eprintln!("   [replay] step {} {} handed over the token its signature is over: signed again and sent once more", n, req.url.path());
                         fetch.allows(&again)?;
@@ -1007,7 +1007,8 @@ fn run(
                         fetch.fetch(&req)?
                     }
                     None => ex,
-                }
+                };
+                asked_again_when_busy(fetch, &req, ex, step)?
             }
         };
         ledger.heard(n, &req.url, &ex);
@@ -1522,11 +1523,56 @@ fn cookie_parts(recipe: &crate::signing::Recipe) -> Vec<String> {
         .collect()
 }
 
+/// How many times a call asks a site that said it was out of asks, and how long it waits before each: the interval the
+/// site names in `Retry-After` when it names a whole number of seconds, else the node's own, growing. Bounded, so a
+/// call never hangs on a site's own number.
+const ASKED_AGAIN: usize = 2;
+const OUR_WAITS: [std::time::Duration; ASKED_AGAIN] = [std::time::Duration::from_millis(1000), std::time::Duration::from_millis(2500)];
+const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A site that answers "too many requests" is asking to be asked again, not refusing: the answer is read as the wall it
+/// is (`refusal::read` names it `Wall::Rate`) and waiting is the only source that clears it (`Wall::sources`). So a
+/// step the write rule names a read is asked again, after the interval the site names when it names a short one, else
+/// after the node's own — at most [`ASKED_AGAIN`] more times, and never past [`LONGEST_WAIT`]. A step that may change
+/// the site is never sent twice, as a heal is never run on one.
+fn asked_again_when_busy(fetch: &mut impl Fetch, req: &Request, first: Exchange, step: &Step) -> Result<Exchange, ReplayError> {
+    let busy = |ex: &Exchange| {
+        matches!(
+            crate::refusal::read(&crate::refusal::Answer { status: ex.status, body: ex.response_body.as_deref().unwrap_or_default(), url: &ex.url, asked: Some(&req.url) }),
+            Some(crate::refusal::Wall::Rate)
+        )
+    };
+    if !busy(&first) || crate::ledger::writes(step) {
+        return Ok(first);
+    }
+    let mut ex = first;
+    for own in OUR_WAITS {
+        let wait = wait_called_for(&ex).unwrap_or(own).min(LONGEST_WAIT);
+        eprintln!("   [replay] step {} {} answered {} (out of asks): asked again after {} ms", step.url, req.url.path(), ex.status, wait.as_millis());
+        fetch.fell_back(format!("the site was out of asks ({}): asked again after {} ms", ex.status, wait.as_millis()));
+        std::thread::sleep(wait);
+        ex = fetch.fetch(req)?;
+        if !busy(&ex) {
+            return Ok(ex);
+        }
+    }
+    Ok(ex)
+}
+
+/// The interval the answer names, in `Retry-After`, as a whole number of seconds. A date is not read — the node's own
+/// wait stands in its place — so a site's own number can never hold a call for long.
+fn wait_called_for(ex: &Exchange) -> Option<std::time::Duration> {
+    ex.response_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_secs)
+}
+
 /// `req` again, carrying every cookie `answer` set and signed over the ones its signatures are over and it was sent
 /// without: the request a page's code sends once its gateway hands it the token. None when the step signs over no
 /// cookie it lacked, or the answer set none of them.
-fn resigned(step: &Step, req: &Request, answer: &Exchange, now: u64) -> Option<Request> {
-    let sent = sent_cookies(req);
+fn resigned(step: &Step, req: &Request, answer: &Exchange, now: u64) -> Option<Request> {    let sent = sent_cookies(req);
     let lacked: Vec<String> = step
         .fields
         .iter()
@@ -3501,9 +3547,78 @@ mod rekey_tests {
         assert!(matches!(refused, ReplayError::Door { .. }), "{refused:?}");
     }
 
+    /// A site that says it is out of asks (429) is asking to be asked again, not refusing: the second ask is the
+    /// call's answer. The wait is the interval the site names, so the test costs nothing.
     #[test]
-    fn an_unset_optional_input_is_not_sent() {
-        use crate::graph::{Body, Class, Field, Step};
+    fn a_site_out_of_asks_is_asked_again_and_the_second_ask_is_the_calls_answer() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{"exchange": 0, "method": "GET", "status": 200, "url": "https://site.example/search?q={q}", "needs_browser": false,
+                "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "secret": false, "default": "mars"}]}],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut answers = BusyThenFree { busy: 2, asked: 0 };
+        let got = replay(&graph, &HashMap::new(), &mut answers).expect("the second ask is the answer");
+        assert_eq!(got.target.response_body.as_deref(), Some("{\"results\":[{\"title\":\"Mars\"}]}"));
+        assert_eq!(answers.asked, 3, "one ask and the two the site asked for");
+    }
+
+    /// A site that keeps saying it is busy is refused with its own status, after a bounded number of asks: a call
+    /// never sits on a wall that only time clears.
+    #[test]
+    fn a_site_that_keeps_saying_it_is_busy_is_refused_with_its_own_status() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{"exchange": 0, "method": "GET", "status": 200, "url": "https://site.example/search?q={q}", "needs_browser": false,
+                "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "secret": false, "default": "mars"}]}],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut answers = BusyThenFree { busy: 99, asked: 0 };
+        let refused = replay(&graph, &HashMap::new(), &mut answers).expect_err("still busy");
+        assert!(matches!(refused, ReplayError::Failed { status: 429, .. }), "{refused:?}");
+        assert_eq!(answers.asked, 1 + ASKED_AGAIN, "asked, and asked the bounded number of times more");
+    }
+
+    /// A step that may change the site is never sent twice, whatever the site says: the same rule that holds a heal
+    /// holds this.
+    #[test]
+    fn a_step_that_may_write_is_not_sent_again_when_the_site_says_it_is_busy() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{"exchange": 0, "method": "POST", "status": 200, "url": "https://site.example/api/orders", "needs_browser": false,
+                "fields": [], "body": {"kind": "json", "template": {"q": "mars"}, "types": {}}}],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut answers = BusyThenFree { busy: 1, asked: 0 };
+        let refused = replay(&graph, &HashMap::new(), &mut answers).expect_err("a write is not retried");
+        assert!(matches!(refused, ReplayError::Failed { status: 429, .. }), "{refused:?}");
+        assert_eq!(answers.asked, 1, "the commit was sent once");
+    }
+
+    /// A site that answers "too many requests" a few times and then the answer, and counts the asks, each answered
+    /// with the interval the node's own wait is held to (`Retry-After: 0`), so a test is not spent on waiting.
+    struct BusyThenFree {
+        busy: usize,
+        asked: usize,
+    }
+    impl Fetch for BusyThenFree {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.asked += 1;
+            let (status, headers, body) = if self.asked <= self.busy {
+                (429, vec![("retry-after".to_string(), "0".to_string())], "429 Too Many Requests".to_string())
+            } else {
+                (200, Vec::new(), "{\"results\":[{\"title\":\"Mars\"}]}".to_string())
+            };
+            Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status,
+                response_headers: headers, response_body: Some(body), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+        }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+    }
+
+    #[test]
+    fn an_unset_optional_input_is_not_sent() {        use crate::graph::{Body, Class, Field, Step};
         let optional = |loc: Loc, name: &str| Field { loc, class: Class::Input { name: name.into(), secret: false, default: None, optional: true } };
         let step = |body: Option<Body>, fields: Vec<Field>| Step {
             page_signed: false,
