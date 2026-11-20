@@ -547,7 +547,7 @@ mod tests {
             all.extend(rest.iter().map(|t| format!(r#"{{"title":"{t}"}}"#)));
             get("https://flights.example/api/ticker", &format!(r#"{{"items":[{}]}}"#, all.join(",")))
         };
-        let walked = |page: Exchange, headline: &str, city: &str| trace(vec![page, ticker(headline)]);
+        let walked = |page: Exchange, headline: &str, _city: &str| trace(vec![page, ticker(headline)]);
 
         let (first, second) = (walked(drawn("bangkok", "thai airways"), "thai airways adds a route", "BKK"), walked(drawn("tokyo", "japan airlines"), "japan airlines adds a route", "TYO"));
         assert_eq!(candidates(&walk(&first, &[("q", &ask("BKK"))])), [(0, true), (1, false)], "the main frame's document is the page");

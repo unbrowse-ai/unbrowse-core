@@ -2381,6 +2381,28 @@ const AGENT_USER_USAGE: &str = "usage: unbrowse-node agent-user install [--agent
        unbrowse-node agent-user remove [--yes]                                     remove the user and its home";
 
 /// `unbrowse-node agent-user …`: agents as an OS user of their own (`agent_user`).
+const LEARN_WALK_USAGE: &str = "usage: unbrowse-node learn-walk <capture.jsonl> <url> <goal>";
+
+/// `unbrowse-node learn-walk <capture.jsonl> <url> <goal>`: learn the goal's route from a walk kept on disk, with no
+/// browser and no site asked (`learn::learn_kept_walk`), and keep it in this home's routes. Prints the route's id.
+/// A fresh home learns it with an empty jar, so whatever answers the route afterwards answers from the route alone.
+fn learn_walk_cli(args: &[String]) -> i32 {
+    let [capture, url, goal] = args else {
+        eprintln!("{LEARN_WALK_USAGE}");
+        return 2;
+    };
+    match learn::learn_kept_walk(std::path::Path::new(capture), url, goal) {
+        Ok(route) => {
+            println!("{}", route.id);
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn agent_user_cli(args: &[String]) -> i32 {
     let flag = |f: &str| args.iter().any(|a| a == f);
     let done = match args.first().map(String::as_str) {
@@ -4052,9 +4074,9 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 30] = [
+const NODE_COMMAND_WORDS: [&str; 31] = [
     "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty", "domain",
-    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
+    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "learn-walk", "--help",
 ];
 
 /// Whether the words after the program's name start the node, and the source tag they give: `Some(None)` for no
@@ -4191,6 +4213,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("confirm") {
         std::process::exit(confirm_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("learn-walk") {
+        std::process::exit(learn_walk_cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("agent-user") {
         std::process::exit(agent_user_cli(&args[2..]));

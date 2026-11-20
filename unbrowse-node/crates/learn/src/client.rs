@@ -2905,6 +2905,24 @@ impl Runner {
                 self.sandbox_pages.borrow_mut().insert(page.clone(), made);
             }
         }
+        // A plain read the page's own code made no call for is the route's to send: `Fetch::sign_request` already says
+        // None here means the step goes out as the route builds it, and the site's answer says whether it needed the
+        // page's values. Opening a browser instead answers a question the site was never asked, and a page's code that
+        // writes only a reporting header (a trace id, a span) is no reason to load the page again: the route's own
+        // request asks the site, and a refusal there is a failure the call reports.
+        // Whether a step may go plainly is the write rule's question, not its method's (`ledger::writes`, the engine's
+        // one reader of it): a request it names a read — the page sent it as it loaded, it answered with data and set
+        // no cookie, or its path is a query's — asks and changes nothing, so it is sent as the route builds it even
+        // when it is a POST, and the site's answer says whether it needed the page's signature (trip.com's flight list
+        // answers a caller's cities without the page's tokens, and opening a browser for them answered nothing).
+        let goes_plainly = self.steps.get(&req.exchange).map_or_else(
+            || matches!(req.method.to_ascii_uppercase().as_str(), "GET" | "HEAD"),
+            |step| !crate::ledger::writes(step),
+        );
+        if goes_plainly {
+            eprintln!("   [sign] the page made no call at {} {}: a plain read goes as the route builds it", req.method, req.url.path());
+            return None;
+        }
         // Otherwise the page's own code signs it, in the browser the node runs: one page load per run, its calls kept
         // for every step after.
         if self.page_read.get() {
@@ -4800,6 +4818,7 @@ mod tests {
             on_load: false,
             foreign,
             held: vec![],
+            fallbacks: Vec::new(),
         };
         let sent_to_sibling = |foreign: bool| {
             let graph = Graph { steps: vec![step(0, "https://api.shop.example/v1/me", foreign), step(1, "https://www.shop.example/api", foreign)], provisional: false, page_origin: None, ..Graph::default() };
@@ -4892,6 +4911,69 @@ mod tests {
         (r, log, plain)
     }
 
+    /// Whether a step may go plainly is the write rule's question, not its method's: a POST the page sent as it loaded,
+    /// that answered with data and set no cookie, changes nothing (`ledger::writes`), so the page's own code making no
+    /// call for it opens no browser — the route's own request asks the site, and the site's answer says whether it
+    /// needed the page's signature. A POST that may change the site still asks the page, as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_signed_post_that_only_asks_opens_no_browser() {
+        let step = |on_load: bool, sets_cookie: bool| crate::graph::Step {
+            page_signed: true,
+            page_producers: vec![crate::graph::PageProducer {
+                loc: Loc::Header("x-canva-analytics".into()),
+                producer: crate::signing::Producer { script: "https://shop.example/app.js".into(), at: 12, frame: false },
+            }],
+            exchange: 2,
+            method: "POST".into(),
+            status: 200,
+            url: "https://shop.example/_ajax/tiles".into(),
+            fields: vec![],
+            body: None,
+            response_shape: None,
+            needs_browser: true,
+            reads_page: false,
+            sets_cookie,
+            on_load,
+            foreign: false,
+            held: vec![],
+            fallbacks: Vec::new(),
+        };
+        let posting = |url: &str| Request { method: "POST".into(), url: url.parse().unwrap(), exchange: 2, headers: vec![], body: Some(br#"{"query":"resume"}"#.to_vec()) };
+        let (mut r, log, _) = a_walled_site("[200,\"application/json\",[],\"{}\"]", "plain-post");
+        r.page = Some("https://shop.example/templates?query=resume".into());
+        r.page_html = Some("<!doctype html><html><body>templates</body></html>".into());
+        r.sandbox_off.set(true);
+        r.steps.insert(2, step(true, false));
+        assert!(r.sign_request(&posting("https://shop.example/_ajax/tiles"), &HashMap::new()).is_none(), "the route's own request is the step's");
+        assert!(!log.exists(), "the browser was told nothing");
+        assert!(!r.used_browser.load(std::sync::atomic::Ordering::Relaxed), "no browser ran");
+        // The same request setting a cookie may have changed the site: the page's own code is what sends it.
+        r.page_read.set(false);
+        r.steps.insert(2, step(true, true));
+        r.sign_request(&posting("https://shop.example/_ajax/tiles"), &HashMap::new());
+        assert!(log.exists(), "the browser was told, for the write");
+    }
+
+    /// A plain read the page's own code makes no call for goes out as the route builds it: the browser is not opened,
+    /// whatever the page's scripts sign, because `Fetch::sign_request`'s None on a GET already means the route's own
+    /// request and the site's answer says whether the page's values were needed. A page whose only page-written value
+    /// is a reporting header (`sentry-trace`) answered nothing cheaper through a browser.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_read_the_page_makes_no_call_for_opens_no_browser() {
+        let (mut r, log, _) = a_walled_site("[200,\"application/json\",[],\"{}\"]", "plain-read");
+        r.page = Some("https://shop.example/search?q=apollo%2011".into());
+        r.page_html = Some("<!doctype html><html><body>a search</body></html>".into());
+        // The page's code is on the route, and it makes no call of its own: a script that defines a reporter.
+        r.scripts = vec![crate::signing::Script { url: "https://shop.example/app.js".into(), body: "window.__ub_trace = 'x';".into() }];
+        r.sandbox_off.set(true);
+        let asked = get("https://shop.example/services/search/page_production/?user_query=apollo%2011");
+        assert!(r.sign_request(&asked, &HashMap::new()).is_none(), "the route's own request is the step's");
+        assert!(!log.exists(), "the browser was told nothing");
+        assert!(!r.used_browser.load(std::sync::atomic::Ordering::Relaxed), "no browser ran");
+    }
+
     /// The walk saw this step refused, so a refusal is what it answers. No browser opens for it, on any call.
     #[cfg(unix)]
     #[test]
@@ -4945,6 +5027,7 @@ mod tests {
             on_load: false,
             foreign: false,
             held: vec![],
+            fallbacks: Vec::new(),
         };
         let mut first = plain(0, "POST", "https://shop.example/api/visitor");
         first.sets_cookie = true;
@@ -5548,6 +5631,7 @@ mod strangers_tests {
             on_load: false,
             foreign,
             held: vec![],
+            fallbacks: Vec::new(),
         }
     }
 
@@ -6298,6 +6382,7 @@ mod session_refresh_tests {
             on_load: false,
             foreign: false,
             held: vec![],
+            fallbacks: Vec::new(),
         }
     }
 
@@ -6598,6 +6683,7 @@ mod client_state_tests {
             on_load: false,
             foreign: false,
             held: vec![],
+            fallbacks: Vec::new(),
         }
     }
 

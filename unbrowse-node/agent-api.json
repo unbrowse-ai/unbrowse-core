@@ -1281,6 +1281,12 @@
             "ask": {
               "type": "string"
             },
+            "notes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "route_failed": {
               "$ref": "#/types/RouteFailure"
             },
@@ -3889,6 +3895,24 @@
               "items": {
                 "$ref": "#/types/RouteStep"
               }
+            },
+            "verdict": {
+              "type": "string",
+              "enum": [
+                "agreed",
+                "differed",
+                "failed",
+                "cannot-tell"
+              ]
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "was": {
+              "type": "string"
             }
           },
           "required": [

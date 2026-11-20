@@ -37,6 +37,29 @@ pub struct Walk {
     pub addresses: Option<Vec<String>>,
 }
 
+/// A walk kept on disk, learned again with no browser: its capture (`learn_<id>.jsonl`, as a walk writes it) is read
+/// as a walk the node has just made is read, held as that walk, and the goal's call picked and kept by the same rule
+/// (`pick_and_keep`, on the walk already held, as the experiment reads it). Nothing is walked and no site is asked.
+/// The values a route sends come from the node's own home: on a fresh one the jar is empty, so the route kept is
+/// one that has to answer from nothing the walk's browser held. Returns the route kept, saved in the node's store.
+pub fn learn_kept_walk(capture: &std::path::Path, url: &str, goal: &str) -> Result<Route, String> {
+    let dir = capture.parent().ok_or("the capture has no folder")?;
+    let session = capture.file_stem().and_then(|s| s.to_str()).ok_or("the capture has no name")?;
+    let trace = trace_from_walk(dir, session).ok_or("the capture holds no walk")?;
+    let walk = Walk {
+        url: url.to_string(),
+        trace,
+        probes: unbrowse_learn::walk::probes_from_walk(dir, session),
+        recording: unbrowse_learn::recording::Recording::read(dir, session),
+        at: std::time::Instant::now(),
+        addresses: unbrowse_learn::walk::owners_addresses_from_walk(dir, session),
+    };
+    let walks = Walks::default();
+    let id = walk_id(url);
+    keep_walk(&mut walks.0.locked(), id.clone(), walk);
+    pick_and_keep(&walks, url, goal, "You", &id, &|_| {}, None, true).map(|(route, _)| route).map_err(|e| e.to_string())
+}
+
 /// How many walks are held for the owner to choose from: each is a whole trace, bodies and all, and nothing else lets one go.
 const WALKS_KEPT: usize = 16;
 
@@ -244,7 +267,7 @@ pub fn view(walks: &Walks, id: &str) -> Option<WalkView> {
     let guard = walks.0.locked();
     let w = guard.get(id)?;
     let host = url::Url::parse(&w.url).ok()?.host_str()?.to_string();
-    Some(view_of(id, &w.url, &site_of(&host), &w.trace, 0))
+    Some(view_of(id, &w.url, &walked_site(&w.trace.exchanges, &host), &w.trace, 0))
 }
 
 /// Keeps candidate `index` (the exchange index a [`WalkView`] names) as a route, named `what`: the agent's pick, with
@@ -5746,9 +5769,13 @@ fn learn_goal_from(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, n
 /// own site, not its document and not one of its calls (only the browser's own pages, `chrome://` and the like, or
 /// nothing). Such a walk is a capture that failed, not a reading of the page: whatever the page does as it loads is
 /// not in it. None when anything of the site's is there, however little.
+///
+/// The site read is where the walk landed (`walked_site`): a site that moves its page to another name answered from
+/// there, and the capture holds that page whole. Only a capture that holds nothing of the page *anywhere* is a
+/// capture that failed.
 fn unseen(trace: &Trace, url: &str) -> Option<String> {
     let host = url::Url::parse(url).ok()?.host_str()?.to_string();
-    let site = site_of(&host);
+    let site = walked_site(&trace.exchanges, &host);
     let theirs = |e: &Exchange| matches!(e.url.scheme(), "http" | "https") && e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, &site));
     if trace.exchanges.iter().any(theirs) {
         return None;
@@ -5957,7 +5984,10 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // The site asked what the owner's browsing already answered once: a question, or the sign-in its page was sent to.
     // It is answered the same way, in the browser the walk then runs in, so the walk reads what that leads to.
     let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
-    let site = site_of(&host);
+    // The site the walk is of: where its browser landed, not only the address it was asked for. A site that moves a
+    // page to another of its own names (a country's store, a search the site hosts elsewhere) is the walk of where it
+    // landed (`walked_site`), which is how a live walk was already read.
+    let site = walks.0.locked().get(&view.walk).map_or_else(|| site_of(&host), |w| walked_site(&w.trace.exchanges, &host));
     let asked = if experiment {
         None
     } else {
@@ -8979,6 +9009,42 @@ mod tests {
         }
     }
 
+    /// A walk kept on disk is learned again with no browser: its capture, read as the walk the node had just made,
+    /// keeps the call that answers the goal as a route in this home, under the value the page was asked for. Nothing
+    /// is walked: the test has no browser, and a learn that tried to start one would fail here.
+    #[test]
+    fn a_kept_walk_is_learned_again_without_a_browser() {
+        let home = store::scratch_home("learn-kept-walk");
+        let walks = home.join("walks");
+        std::fs::create_dir_all(&walks).unwrap();
+        let url = "https://shop.example/search?q=lamp";
+        let page = "<html><body><form><input name=q value=lamp></form><div id=results></div></body></html>";
+        let answer = r#"{"items":[{"name":"Lamp shade","price":"12.00"},{"name":"Desk lamp","price":"34.00"},{"name":"Floor lamp","price":"80.00"}]}"#;
+        let line = |v: serde_json::Value| v.to_string();
+        let capture = [
+            line(serde_json::json!({ "type": "mint", "url": url, "t": 1.0 })),
+            line(serde_json::json!({ "type": "request", "t": 1.1, "requestId": "1.1", "method": "GET", "url": url,
+                "headers": { "Accept": "text/html" }, "postData": null, "resourceType": "Document", "frameId": "F1" })),
+            line(serde_json::json!({ "type": "response", "t": 1.2, "requestId": "1.1", "url": url, "status": 200,
+                "mimeType": "text/html", "headers": { "content-type": "text/html" }, "body": page })),
+            line(serde_json::json!({ "type": "request", "t": 1.3, "requestId": "1.2", "method": "GET",
+                "url": "https://shop.example/api/search?q=lamp", "headers": { "Accept": "application/json", "Referer": url },
+                "postData": null, "resourceType": "Fetch", "frameId": "F1" })),
+            line(serde_json::json!({ "type": "response", "t": 1.4, "requestId": "1.2", "url": "https://shop.example/api/search?q=lamp",
+                "status": 200, "mimeType": "application/json", "headers": { "content-type": "application/json" }, "body": answer })),
+        ]
+        .join("\n");
+        let path = walks.join("learn_walk_kept.jsonl");
+        std::fs::write(&path, capture + "\n").unwrap();
+
+        let route = learn_kept_walk(&path, url, "search the shop for lamps").expect("the kept walk is learned");
+        assert_eq!(route.site, "shop.example");
+        assert!(route.path.starts_with("/api/search"), "the call that answers is kept, not the page: {}", route.path);
+        assert!(route.inputs.iter().any(|i| i.default.as_deref() == Some("lamp")), "the asked value is the route's input: {:?}", route.inputs.iter().map(|i| (&i.name, &i.default)).collect::<Vec<_>>());
+        assert!(store::load_route(&route.id).is_some(), "the route is kept in this home");
+        assert!(learn_kept_walk(&walks.join("learn_none.jsonl"), url, "search").is_err(), "a capture that isn't there is no walk");
+    }
+
     /// A network block that answers 200 with a title and one line: read back, the call fails, so it is never kept. A
     /// page that says what was asked, or links to anything, is a page.
     #[test]
@@ -9844,6 +9910,39 @@ mod tests {
         let mut elsewhere = blind;
         elsewhere.exchanges.push(walked("GET", "https://cdn.other.example/app.js", "", false));
         assert!(unseen(&elsewhere, url).is_some(), "another site's traffic is not the page");
+    }
+
+    /// A site that moves its page to another of its names (a country's store, a search it hosts elsewhere) answered
+    /// from there, and the capture holds that page whole: the walk is read at the site it landed on — that page and
+    /// its calls, from the list a learn picks from — never as a capture that failed because nothing came from the
+    /// address that was asked. A waiting room on another host is the door, so a walk with nothing of the asked site
+    /// but it is still a capture that failed.
+    #[test]
+    fn a_walk_the_site_moved_to_another_name_is_read_there_not_as_a_capture_that_failed() {
+        let asked = "https://www.shop.example/s?k=lamps";
+        let mut moved = walked("GET", asked, "", true);
+        moved.status = 302;
+        let mut there = walked("GET", "https://www.shop.example.sg/s?k=lamps&ref=local", "<html><body>lamps in Singapore</body></html>", true);
+        there.main_frame = Some(true);
+        let called = walked("POST", "https://api.example.sg/search", r#"{"records":[{"name":"lamps, desk","price":"19.00"},{"name":"lamps, floor","price":"39.00"},{"name":"lamps, ceiling","price":"59.00"}]}"#, false);
+        let trace = Trace { exchanges: vec![moved, there, called], inputs: walk_inputs(asked, &[], &[]) };
+        assert_eq!(walked_site(&trace.exchanges, "www.shop.example"), "example.sg", "the walk is of where it landed");
+        assert_eq!(unseen(&trace, asked), None, "the page the site moved to is the page the walk saw");
+        // The calls a learn picks from are the site it landed on's, while the walk keeps the address it was asked.
+        let walks = Walks::default();
+        let id = "moved".to_string();
+        let held = Walk { url: asked.into(), trace: trace.clone(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None };
+        keep_walk(&mut walks.0.locked(), id.clone(), held);
+        let view = view(&walks, &id).expect("the walk is held");
+        assert_eq!(view.url, asked, "the walk says the address it was asked");
+        assert_eq!(view.site, "example.sg", "and the site it read");
+        assert!(view.candidates.iter().any(|c| c.host == "api.example.sg"), "the landing site's call is a candidate: {:?}", view.candidates.iter().map(|c| c.host.clone()).collect::<Vec<_>>());
+        // A waiting room on another host is the door, not a page the site moved to: nothing of the asked site is the
+        // capture that failed.
+        let mut room = walked("GET", "https://queue.gate.example/wait?c=stay", "<html><head><script>setTimeout(()=>location.reload(),5000)</script></head><body>Please wait</body></html>", true);
+        room.main_frame = Some(true);
+        let queued = Trace { exchanges: vec![room], inputs: Vec::new() };
+        assert!(unseen(&queued, asked).is_some(), "a waiting room is not the page the walk was sent for");
     }
 
     /// A walked address with a fragment of any shape keeps what the page made from it at home: a token in a path-style

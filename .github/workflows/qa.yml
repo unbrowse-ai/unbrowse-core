@@ -27,12 +27,19 @@ name: QA
 # A push to staging or main runs it on the commit pushed, which only someone who may push there put there: never a pull
 # request, labelled or not, and never a fork's code. A job that holds the model's credential runs no code a pull request
 # brought (test_workflow_security.py). A newer push to the same branch cancels the older run.
+# A ready pull request into staging from a branch of this repository runs these checks in pr-agent-checks.yml (UNB-248),
+# before it merges.
 on:
   push:
     branches: [staging, main]
   schedule:
     - cron: '47 20 * * *'
   workflow_dispatch:
+    inputs:
+      model:
+        description: Run the model jobs too (Claude QA, skill triggers). Off runs the MCP check alone, spending no model use.
+        type: boolean
+        default: true
 
 concurrency:
   group: qa-${{ github.ref }}
@@ -62,7 +69,7 @@ jobs:
         id: vendor
         with:
           path: unbrowse-node/vendor
-          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch') }}
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
       - if: steps.vendor.outputs.cache-hit != 'true'
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
@@ -185,9 +192,11 @@ jobs:
       - if: always()
         run: kill "$(cat "$UNBROWSE_HOME/node.pid")" 2>/dev/null || true
 
+  # A push or the nightly run has no inputs, and GitHub's == reads a missing input as false, so the model switch is read
+  # on a dispatch only (`inputs.model != false` skipped these jobs on every push: run 44710075088, test_qa_workflow.py).
   qa:
     name: Claude QA
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'workflow_dispatch' || inputs.model)
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 60
     permissions:
@@ -245,7 +254,7 @@ jobs:
         id: vendor
         with:
           path: unbrowse-node/vendor
-          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch') }}
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
       - if: steps.auth.outputs.ok == 'true' && steps.vendor.outputs.cache-hit != 'true'
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
@@ -284,8 +293,13 @@ jobs:
             unbrowse-browser/cli/target
           key: qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-${{ github.sha }}
 
+      # The node's browser writes files only under its file root, which the owner picks: the agent's screenshots go to
+      # SHOTS, where the step that takes them looks. With the default root (~/.agent-browser/files) every one was
+      # refused and the report fell back to pictures of each check's page (run 44656967013, UNB-235).
       - name: Start the node
         if: steps.auth.outputs.ok == 'true'
+        env:
+          AGENT_BROWSER_FILE_ROOT: ${{ github.workspace }}/qa-shots
         run: mkdir -p qa-shots && sh .github/qa/start-node.sh unbrowse-node/target/debug/unbrowse-node "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unbrowse"
 
       # Whether an agent reaches for the node when nothing tells it to: the QA below turns every other web tool off, so it
@@ -344,24 +358,28 @@ jobs:
         if: always()
         run: kill "$(cat "$RUNNER_TEMP/tc/node.pid")" 2>/dev/null || true
 
+      # The agent, run by the pinned CLI as the tool choice sessions are. claude-code-action throws "Unsupported event
+      # type: push" for every push (it takes issues, pull requests, comments, dispatch, schedule and workflow_run, to
+      # its main of 20 Nov 2026), so Claude QA never ran on a push to staging (runs 44596008842 to 44691479204, UNB-235).
+      # The node's tools, Read for the checklist and Write for the report. No shell, no web of its own, no GitHub token,
+      # and nothing read or written in the runner's temp folder, where the node's keys and the MCP config are. Capped
+      # in turns, and the job in minutes. Its stream (the result event says what it cost) goes to the temp folder.
       - name: QA
         id: claude
         if: steps.auth.outputs.ok == 'true'
-        uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed # v1.0.271
-        with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude_code_oauth_token: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ github.token }}
-          prompt: |
-            Read .github/qa/checklist.md and do what it says. VAULT_READY: ${{ env.VAULT_READY }}. SHOTS: ${{ github.workspace }}/qa-shots
-          # The node's tools, Read for the checklist and Write for the report. No shell, no web of its own, and nothing
-          # read or written in the runner's temp folder, where the node's keys and the MCP config are. Capped in turns,
-          # and the job in minutes.
-          claude_args: >-
-            --mcp-config ${{ runner.temp }}/unbrowse/mcp.json
-            --allowedTools "mcp__unbrowse__unbrowse_do,mcp__unbrowse__unbrowse_browse,mcp__unbrowse__unbrowse_search,mcp__unbrowse__unbrowse_call,mcp__unbrowse__unbrowse_judge,mcp__unbrowse__unbrowse_report,Read,Write"
-            --disallowedTools "Bash,WebFetch,WebSearch,Edit,NotebookEdit,Glob,Grep,Read(/${{ runner.temp }}/**),Write(/${{ runner.temp }}/**)"
-            --max-turns 90
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          PROMPT: 'Read .github/qa/checklist.md and do what it says. VAULT_READY: ${{ env.VAULT_READY }}. SHOTS: ${{ github.workspace }}/qa-shots'
+        run: |
+          echo "execution_file=$RUNNER_TEMP/qa-execution.jsonl" >> "$GITHUB_OUTPUT"
+          "$GITHUB_WORKSPACE/.github/tools/claude-cli/node_modules/.bin/claude" -p "$PROMPT" --output-format stream-json --verbose \
+            --strict-mcp-config --mcp-config "$RUNNER_TEMP/unbrowse/mcp.json" --setting-sources project \
+            --tools Read,Write \
+            --allowedTools "mcp__unbrowse__unbrowse_do,mcp__unbrowse__unbrowse_browse,mcp__unbrowse__unbrowse_search,mcp__unbrowse__unbrowse_call,mcp__unbrowse__unbrowse_judge,mcp__unbrowse__unbrowse_report,Read,Write" \
+            --disallowedTools "Bash,WebFetch,WebSearch,Edit,NotebookEdit,Glob,Grep,Read(/$RUNNER_TEMP/**),Write(/$RUNNER_TEMP/**)" \
+            --max-turns 90 --no-session-persistence \
+            > "$RUNNER_TEMP/qa-execution.jsonl" < /dev/null
 
       # Nothing shaped like a key leaves in the report: the node's owner token by value, and agent keys, GitHub tokens
       # and Anthropic keys by their shape. From here on this job runs only shell, jq and perl: the agent could write
@@ -375,10 +393,10 @@ jobs:
           [ -f qa-report.md ] || echo "Claude QA wrote no report: see the QA step's log." > qa-report.md
           cp qa-report.md "$RUNNER_TEMP/qa-out/qa-report.md"
           cp qa-verdict.json "$RUNNER_TEMP/qa-out/qa-verdict.json" 2>/dev/null || echo '{"pass": false, "checks": []}' > "$RUNNER_TEMP/qa-out/qa-verdict.json"
-          # What the run cost, from the action's own record: its result event alone, never the conversation. When the
+          # What the run cost, from the CLI's stream: its result event alone, never the conversation. When the
           # run ended in an error, its first words say why (a spent or expired token says so here).
           if [ -n "$EXECUTION" ] && [ -f "$EXECUTION" ]; then
-            jq -c '[.[] | select(.type == "result")] | last | {type, subtype, is_error, total_cost_usd, num_turns, duration_ms, usage,
+            jq -sc '[.[] | select(.type == "result")] | last | {type, subtype, is_error, total_cost_usd, num_turns, duration_ms, usage,
               result: (if .is_error then ((.result // "") | tostring | .[0:300]) else null end)}' "$EXECUTION" > "$RUNNER_TEMP/qa-out/qa-cost.json" || true
           fi
           cp "$RUNNER_TEMP"/tool-choice/*.md "$RUNNER_TEMP"/tool-choice/*.json "$RUNNER_TEMP/qa-out/" 2>/dev/null || true
@@ -426,7 +444,7 @@ jobs:
 
   skills:
     name: Skill triggers
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'workflow_dispatch' || inputs.model)
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 25
     permissions:
@@ -548,7 +566,7 @@ jobs:
           mkdir -p "$qa/shots"
           chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)
           python3 -I .github/qa/collect_shots.py --verdict "$qa/qa-verdict.json" --shots "$qa/shots" --chrome "$chrome" || true
-          python3 -I .github/qa/costs.py --label "Claude QA (claude-code-action)" "$qa/qa-cost.json" > "$qa/cost.md" || true
+          python3 -I .github/qa/costs.py --label "Claude QA (claude CLI)" "$qa/qa-cost.json" > "$qa/cost.md" || true
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -577,3 +595,16 @@ jobs:
             cat "$qa/tool-choice.md" 2>/dev/null || echo "**Tool choice: didn't finish.** See the QA job's log."
           } >> "$GITHUB_STEP_SUMMARY"
           jq -e '.pass == true' "$qa/shots/shots.json" > /dev/null || { echo "::error::A check has no picture: see the summary"; exit 1; }
+
+  # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red.
+  dashboard:
+    needs: [check, qa, skills, report]
+    if: always()
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/dashboard-post.yml
+    with:
+      conclusion: ${{ (contains(needs.*.result, 'failure') && 'failure') || (contains(needs.*.result, 'cancelled') && 'cancelled') || 'success' }}
+    secrets:
+      DASHBOARD_INGEST_KEY: ${{ secrets.DASHBOARD_INGEST_KEY }}
