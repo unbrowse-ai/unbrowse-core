@@ -152,6 +152,14 @@
       "pinned": false,
       "seen": "WON 2026-11-20 (wave2, 48-challenge pool): headed walk passes (no 403/captcha); plans.html prices client-rendered (no answer call) but homepage SSR answers 'Adobe products and what they do'. Route 6213d73ae141e717 (2 steps) BROWSERLESS browser:false ok:true (126/307ms, two calls). Fourteenth browserless win.",
       "date": "2026-11-20"
+    },
+    {
+      "site": "nytimes.com",
+      "gate": "challenge_or_denial (HTTP pass)",
+      "status": "won",
+      "pinned": false,
+      "seen": "WON 2026-11-20 (wave2): headed walk passes; headlines via samizdat-graphql.nytimes.com API. Route 16e7ba197232f6c5 (2 steps) BROWSERLESS browser:false ok:true (679/751ms, two calls, made.jsonl). Fifteenth browserless win.",
+      "date": "2026-11-20"
     }
   ]
 }
