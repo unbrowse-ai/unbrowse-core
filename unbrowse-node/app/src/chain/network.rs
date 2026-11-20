@@ -274,10 +274,9 @@ pub(super) fn named_by_file(net: &arc::Network, what: &str, file: Option<Address
 mod named_by_file_tests {
     use super::*;
 
-    /// The networks this build ships name no deployment of its contracts yet. This branch changed Settlement, Listings,
-    /// Domains and the coin contracts (K1, K2 and their audits), so no set deployed before it is this build's: until
-    /// `unbrowse-node chain deploy` records a new set in a network's file, a node on that network sends nothing, and
-    /// says why (`not_deployed`), rather than calling contracts it wasn't built from. A file that names a set is held
+    /// A network whose file names no deployment (arc-mainnet today) sends nothing and says why (`not_deployed`), rather
+    /// than calling contracts it wasn't built from. One whose file names a set (arc-testnet: the K set from block
+    /// 72543263) names a route-coin set, and that set is held
     /// to this build's code on the chain itself before anything is sent (`usable`, `conform::check`; the network test
     /// `conform::tests::the_shipped_networks_run_this_builds_code` reads it there, and
     /// `a_live_network_is_judged_by_the_code_on_it` refuses one byte of any contract changed).

@@ -327,12 +327,12 @@ owner's own account.
   characters (and a flag) isn't masked, nor one under 12 of plain words (a site's setting, `en-us`), any other under 12 only where it stands as a whole word, and a value a site returns as
   a JSON number isn't masked at all: only text is read. The one reader of a value however it is written (`trace::written_forms`, `carries_written`) knows it as itself, as an address, a form, JSON and markup escape it, and as base64 whole or inside a longer encoding, and those applied to each other three layers deep (`trace::WRITTEN_DEPTH`: base64 of base64, the escape of base64, base64 of a JSON string, at most 2,048 forms a value); a transform it doesn't know (a reversal, a cipher, a split) or nesting deeper than three isn't seen, by the masks, an agent's call guard or the sharing boundary.
 - **Answers.** No one re-runs a call to check what a route answered. The contract pays a line the payer's agent signed
-  as passed; a wrong but well-formed answer is the caller's to catch. Nothing is bonded and nothing is forfeited: a route that
-  fails its payers loses rank once the failure is shown on chain, since a stake counts only while its wallet's own
-  latest paid call passed. The node shows no failure on chain: it claims no failed line and sends no
-  `CoinStakes.reportFailed`. It reports a failed fetch to the telemetry worker and, when the owner has reports on, as
-  a public issue (`decide.failures-reported-off-chain`). So stake behind a route that broke keeps counting until its
-  holder sells or reports the failure itself ([docs/MONEY.md](docs/MONEY.md) §7). A failed line costs its payer nothing, so a payer
+  as passed; a wrong but well-formed answer is the caller's to catch. Nothing is bonded and nothing is forfeited, and the chain keeps no failure record
+  (`decide.failures-reported-off-chain`): the node claims no failed line, and reports a failed fetch to the telemetry
+  worker and, when the owner has reports on, as a public issue. A route that fails a payer loses that payer's stake
+  from its rank: after the owner's own paid call on an entry runs and fails, its node asks back every coin it holds
+  staked there (`coin.unstake-on-fail`). Stake of holders who never call the route keeps counting until they sell or
+  unstake ([docs/MONEY.md](docs/MONEY.md) §7). A failed line costs its payer nothing, so a payer
   that marks good answers failed keeps them unpaid, and nothing on chain stops it
   ([unbrowse-settlement/README.md](unbrowse-settlement/README.md)).
 - **The chain.** Settlement is only as sound as the chain it runs on. Calls to routes a node already holds go

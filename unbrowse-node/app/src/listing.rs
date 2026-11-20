@@ -43,8 +43,9 @@ mod typed {
     }
 }
 
-/// How a listing is priced: by the contributor's detail fee on Settlement, one fee for every entry it lists, read at
-/// call time, and never under `amount`, the listed price, in USDC's smallest unit as a decimal string: the least a use
+/// How a listing is priced: by `amount`, the listed price, which the entry takes on the chain when a claim first
+/// credits it (a newer listing re-prices it from the next epoch, `Listings.relist`); a use pays the entry's price on the
+/// chain and never under `amount`. `amount` is in USDC's smallest unit as a decimal string: the least a use
 /// pays, and what a check is held to (R6.29). The contract reads it from the terms in full (`Listings.priceOf`),
 /// which canonical JSON puts first in the price object. A listing with no amount, from before, lists no price a check
 /// can be held to, and its terms hash as they always did.
@@ -309,7 +310,8 @@ pub struct Verified {
     /// The contributor's wallet: the key that signed, the identity's owner and, once a claim has shown a listing of
     /// the body, the entry's contributor.
     pub contributor: Address,
-    /// What a use pays, in USDC: the contributor's fee on the chain, never under the price the listing lists.
+    /// What a use pays, in USDC: the price the entry holds on the chain this epoch, never under the price the listing
+    /// lists (`price`).
     pub fee: f64,
     /// The same, in units of Settlement's USDC: what a voucher or line paying it is checked against.
     pub fee_units: alloy::primitives::U256,
@@ -792,12 +794,21 @@ impl Book {
         self.listings.iter().filter(|k| k.listing.route_id == route_id).max_by_key(|k| k.listing.version)
     }
 
-    /// The newest version of each route, once its root is posted: what the node serves.
+    /// The newest proven version of each route (signed, under a posted root): what the node serves. A newer version
+    /// still waiting for its signature or its root (`reprice` writes one each epoch under auto pricing) leaves the one
+    /// before it served, so the route never drops out of peers' answers between the two.
     pub fn current(&self) -> Vec<Proven> {
         let mut routes: Vec<&str> = self.listings.iter().map(|k| k.listing.route_id.as_str()).collect();
         routes.sort();
         routes.dedup();
-        routes.into_iter().filter_map(|r| self.proven(self.latest(r)?)).collect()
+        routes
+            .into_iter()
+            .filter_map(|r| {
+                let mut versions: Vec<&Kept> = self.listings.iter().filter(|k| k.listing.route_id == r).collect();
+                versions.sort_by_key(|k| std::cmp::Reverse(k.listing.version));
+                versions.into_iter().find_map(|k| self.proven(k))
+            })
+            .collect()
     }
 
     /// Every listing of this node's own once its root is posted, superseded or not: a body an older version listed is
@@ -1115,8 +1126,8 @@ pub fn held_listing_at(d: &chain::Deployment, entry: FixedBytes<32>) -> Option<P
 /// serve, writing nothing to the chain for it (R2.15). A root holding it is posted before anything spreads it: by this
 /// node (R2.19), or, when it sends its leaves to the reserve's poster (`reserve::endpoint`), by the poster at its next
 /// root (R2.20), and until then the listing waits, unspread. Listing the same body again changes nothing. Returns the
-/// listing as it now spreads, or `None` while it waits for the reserve's root. `fee` prices it when the wallet has set
-/// no fee on the chain, as a wallet that lists with no gas hasn't.
+/// listing as it now spreads, or `None` while it waits for the reserve's root. `fee` is its listed price (`Price::listed`),
+/// the price the entry takes on the chain when a claim first credits it.
 pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str, route_id: &str, description: &str, recipe: &Recipe, fee: f64) -> Result<Option<Proven>, String> {
     publish_as(chain, keys, name, route_id, description, recipe, fee, false).await
 }
@@ -1222,8 +1233,16 @@ pub async fn reprice(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &
             listing.supersedes = Some(k.listing.content_id.clone());
             listing.terms.price = price.clone();
             listing.sig = String::new();
+            // One listing that can't be signed again (a description from before the cap, over it) stays at its price
+            // and holds up no other route's.
             let listing = match &who.key {
-                Some(key) => listing.signed(key, &domain)?,
+                Some(key) => match listing.signed(key, &domain) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("reprice: route {id} keeps its price: {e}");
+                        continue;
+                    }
+                },
                 None => listing,
             };
             let leaf = listing.leaf(&domain);
@@ -1772,6 +1791,15 @@ mod tests {
         let leaf = l.leaf(&d);
         book.listings.push(Kept { listing: l, leaf, root: None });
         assert_eq!(book.current().len(), 3);
+        // A newer version of r1 not yet under a posted root (a reprice): r1's proven version is still the one served.
+        let mut l = listing(2);
+        l.route_id = "r1".into();
+        l.content_id = format!("sha256:{:064x}", 0);
+        let l = l.signed(&key, &d).unwrap();
+        let leaf = l.leaf(&d);
+        book.listings.push(Kept { listing: l, leaf, root: None });
+        let r1: Vec<u64> = book.current().iter().filter(|p| p.listing.route_id == "r1").map(|p| p.listing.version).collect();
+        assert_eq!(r1, vec![1], "the newest proven version, until the newer one is posted");
     }
 
     /// Positional roots climb as `Listings.rootOf` does: each pair left then right, a level's odd node with zero, a
