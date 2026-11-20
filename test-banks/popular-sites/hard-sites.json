@@ -192,6 +192,14 @@
       "pinned": false,
       "seen": "WON 2026-11-21 (wave2): headlines SSR/API. Route 64bdaac78e85fae8 BROWSERLESS browser:false ok:true (467ms + warm, real headlines 'GTA VI hijacks America','Senate passes permitting bill'). Nineteenth browserless win.",
       "date": "2026-11-21"
+    },
+    {
+      "site": "ndtv.com",
+      "gate": "challenge_or_denial (HTTP pass)",
+      "status": "won",
+      "pinned": false,
+      "seen": "WON 2026-11-21 (wave2): headlines. Route d3e3e0a40f9bba97 BROWSERLESS browser:false ok:true (839ms + warm). Twentieth browserless win.",
+      "date": "2026-11-21"
     }
   ]
 }
