@@ -219,7 +219,7 @@ pub(crate) fn dir() -> PathBuf {
 fn outlasts_a_deployment(name: &str) -> bool {
     // The locks too: a lock moved aside while held is no lock, since the next process to ask makes a new file in its
     // place and takes that.
-    matches!(name, "deployer.key" | "mark.key" | "deployment.json" | "network.json" | "state.json" | "sending.json") || name.starts_with("before-") || name.ends_with(".lock")
+    matches!(name, "root.key" | "deployer.key" | "mark.key" | "deployment.json" | "network.json" | "state.json" | "sending.json") || name.starts_with("before-") || name.ends_with(".lock")
 }
 
 /// Makes `d` the deployment `dir()` holds the state of, recording it in `deployment.json`, on the devnet and on a live

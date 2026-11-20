@@ -6,7 +6,9 @@
 //! (`fill @e3 vault:github.com:me`), and the node types the password itself, only into a page of the login's own
 //! site; the walk record says the reference, never the password. A route learned from that typing keeps the
 //! reference as its secret input, so every later call signs in again from the vault. `vault:new:<site>:<account>`
-//! makes a login on the spot with a derived password, for signing up.
+//! makes a login on the spot with a derived password, for signing up. `vault:ask:<site>:<account>` is a login for an
+//! account that already exists: one the vault holds fills as `vault:<site>:<account>`, and one it doesn't is asked of
+//! the owner, who types it into the Unbrowse window, never into the agent's conversation (`vault.ask-owner`).
 //!
 //! A login can keep the key for its site's one-time codes too (two-step sign-in). `vault:code:<site>:<account>` names
 //! the code: the node makes it from the key when it types it, so an agent gets past both steps holding neither the
@@ -737,7 +739,8 @@ impl Ref {
     /// [`fits_page`](Ref::fits_page) at fill time, where the page's full origin is known.
     pub fn fits(&self, host: &str) -> bool {
         let site = unbrowse_learn::identity::site_of(&self.site);
-        !site.is_empty() && unbrowse_learn::identity::site_of(host) == site
+        let there = unbrowse_learn::identity::site_of(host);
+        !site.is_empty() && (there == site || official_twins(&site, &there))
     }
 
     /// The port a port-scoped reference names (`example.org:2083` -> 2083), if any.
@@ -754,6 +757,28 @@ impl Ref {
         let Some(host) = u.host_str() else { return false };
         u.scheme() == "https" && self.fits(host) && self.port().is_none_or(|port| u.port() == Some(port))
     }
+}
+
+/// Sites one owner runs as one, a login of any of which the others take: a company's regional twins and its sign-in
+/// domain. Written by hand from what each publishes, never guessed from a shared name: a domain that only looks like
+/// one of these (`amazon.xyz`) is another site, and so is every site not listed.
+const OFFICIAL_SITES: &[&[&str]] = &[
+    &["amazon.com", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.it", "amazon.es", "amazon.ca", "amazon.co.jp", "amazon.com.au", "amazon.in", "amazon.sg"],
+    &["google.com", "youtube.com"],
+    &["microsoft.com", "live.com", "office.com", "microsoftonline.com"],
+    &["apple.com", "icloud.com"],
+];
+
+/// Whether sites `a` and `b` (registrable domains) are two of one official set.
+fn official_twins(a: &str, b: &str) -> bool {
+    OFFICIAL_SITES.iter().any(|set| set.contains(&a) && set.contains(&b))
+}
+
+/// The login a `vault:ask:<site>:<account>` reference names: one the agent fills as it would `vault:<site>:<account>`,
+/// and that the owner is asked to add, in their window, when the vault doesn't hold it. Never a new login or a code.
+pub fn ask_ref(s: &str) -> Option<Ref> {
+    let rest = s.trim().strip_prefix("vault:ask:")?;
+    Ref::parse(&format!("vault:{rest}")).filter(|r| !r.new && !r.code)
 }
 
 /// The secret `r` names, for the node to type or send itself: the login's password, or its one-time code as of now.
@@ -841,10 +866,10 @@ pub fn held_secret(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Option<Z
 }
 
 /// What an agent is told when it names a login the vault doesn't hold: it can make one itself where it is signing up,
-/// and how; only a login for an account that already exists is the owner's to add.
+/// and how, or ask the owner for one that already exists (`vault:ask:`), who types it in their window.
 fn missing(r: &Ref) -> String {
     format!(
-        "{name} isn't in the vault. To make this account new, on its sign-up page fill the password box with vault:new:{site}:{account}: the node makes the password, types it, and keeps the login once the site accepts the sign-up. If the account already exists, its login is the owner's to add, in the Unbrowse app (Vault).",
+        "{name} isn't in the vault. If the account already exists, fill the password box with vault:ask:{site}:{account} instead: the node asks the owner to type it in the Unbrowse window, keeps it in the vault and types it itself, and you never see it. To make this account new, on its sign-up page fill the password box with vault:new:{site}:{account}: the node makes the password, types it, and keeps the login once the site accepts the sign-up.",
         name = r.name(),
         site = r.site,
         account = r.account
@@ -1441,6 +1466,7 @@ mod tests {
         let said = secret_for(&keep, &keys, &Ref::parse("vault:new-shop.example:someone").unwrap()).unwrap_err();
         assert!(said.contains("vault:new:new-shop.example:someone"), "{said}");
         assert!(said.contains("sign-up") && said.contains("already exists"), "{said}");
+        assert!(said.contains("vault:ask:new-shop.example:someone"), "an existing account's login is asked of the owner: {said}");
         let named = Ref::parse("vault:new:new-shop.example:someone").unwrap();
         assert!(secret_for(&keep, &keys, &named).is_ok(), "the reference the error names makes the login's password");
     }
@@ -1864,6 +1890,20 @@ mod tests {
         assert_eq!(Ref::parse("vault:github.com:me").unwrap().port(), None);
     }
 
+    /// `vault:ask:` names the same login as `vault:`, for the owner to add when the vault lacks it: it fills as the
+    /// plain reference, and never asks for a new login or a code.
+    #[test]
+    fn an_ask_reference_names_the_login_it_asks_the_owner_for() {
+        let r = ask_ref("vault:ask:Ticketing.example:me@x.com").unwrap();
+        assert_eq!((r.site.as_str(), r.account.as_str(), r.new, r.code), ("ticketing.example", "me@x.com", false, false));
+        assert_eq!(r.name(), "vault:ticketing.example:me@x.com");
+        assert_eq!(ask_ref("vault:ask:example.org:2083:admin").map(|r| r.name()), Some("vault:example.org:2083:admin".into()));
+        assert_eq!(ask_ref("vault:ask:new:shop.example:me"), None, "a new login is the node's to make, not the owner's");
+        assert_eq!(ask_ref("vault:ask:code:shop.example:me"), None, "a code is filled from its key");
+        assert_eq!(ask_ref("vault:shop.example:me"), None);
+        assert_eq!(ask_ref("vault:ask:shop.example:"), None);
+    }
+
     /// A route whose steps are at `urls`, each taking the secret input `pw` (the last is the target).
     fn route_sending_pw(urls: &[&str], default: Option<&str>) -> store::Route {
         let steps: Vec<serde_json::Value> = urls
@@ -2151,6 +2191,31 @@ mod tests {
         // A plain login fills any page on its site, any port.
         let g = Ref::parse("vault:github.com:me").unwrap();
         assert!(g.fits_page("https://github.com/") && g.fits_page("https://api.github.com:8443/"));
+    }
+
+    /// A login saved for one of a site's official domains (a regional twin: amazon.com and amazon.co.uk) fills on the
+    /// site's other official domains, over https, at the fill and on a route's requests; a look-alike of either, or a
+    /// site that merely shares a word with it, still gets nothing.
+    #[test]
+    fn a_login_saved_for_one_official_domain_fills_on_the_sites_other_official_domains() {
+        let com = Ref::parse("vault:amazon.com:me").unwrap();
+        for twin in ["amazon.co.uk", "www.amazon.de", "smile.amazon.co.jp", "amazon.com.au"] {
+            assert!(com.fits(twin), "{twin} is an official Amazon domain");
+        }
+        assert!(com.fits_page("https://www.amazon.co.uk/ap/signin") && !com.fits_page("http://www.amazon.co.uk/ap/signin"), "https only, as on its own site");
+        let uk = Ref::parse("vault:amazon.co.uk:me").unwrap();
+        assert!(uk.fits("amazon.com") && uk.fits("amazon.de"), "the other way round too");
+        for fake in ["amazon.co.uk.evil.example", "amazon.xyz", "amazon-co-uk.com", "amazoon.com", "notamazon.de", "amazon.evil.example", "co.uk"] {
+            assert!(!com.fits(fake) && !uk.fits(fake), "{fake} is no official Amazon domain");
+        }
+        let google = Ref::parse("vault:google.com:me").unwrap();
+        assert!(google.fits("accounts.youtube.com") && !google.fits("youtube.com.evil.example"));
+        let github = Ref::parse("vault:github.com:me").unwrap();
+        assert!(!github.fits("amazon.com") && !com.fits("github.com"), "a family stays its own");
+        assert!(!github.fits("githubusercontent.com"), "a site outside every family has only its own site");
+
+        assert!(may_carry(&com, "https://www.amazon.co.uk/ap/signin") && may_carry(&com, "wss://smile.amazon.de/socket"), "a route's request to a twin");
+        assert!(!may_carry(&com, "https://www.amazon.co.uk.evil.example/ap/signin") && !may_carry(&com, "http://www.amazon.co.uk/"), "a look-alike's request, or one in the clear");
     }
 
     #[test]

@@ -260,6 +260,10 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
 
 /// The same, a walk that failed said as what stood in its way (`walk_failed`).
 fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result<WalkView, Unlearned> {
+    // A public peer never walks a page: a walk launches a browser, whatever `browsers::current` says (UNB-234).
+    if crate::remote::public_home() {
+        return Err(crate::remote::NEEDS_OWN_NODE.into());
+    }
     if let Some(why) = unwalkable(url, &store::load_settings().excluded) {
         return Err(why.into());
     }
@@ -5982,7 +5986,9 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             page_detoured(&w.trace, url)
                 .or_else(|| walk_met_a_clearable_check(&w.trace, &site).then(|| "the site's check turned the page's own ask away".to_string()))
         });
-        if let Some(again) = crate::import::again_signed_in("learn", sent.as_deref(), &host, crate::import::when_signed_out, || walk_as(walks, url, id, who, eye)) {
+        // Only on the owner's yes, asked in the node's window and naming who the walk is for (`import::owner_lets`).
+        let take_in = |h: &str| crate::import::when_signed_out(h, who, |q| crate::import::ask_in_the_nodes_window(node, q));
+        if let Some(again) = crate::import::again_signed_in("learn", sent.as_deref(), &host, take_in, || walk_as(walks, url, id, who, eye)) {
             view = again?;
         }
     }
@@ -6344,6 +6350,10 @@ pub(crate) fn try_the_page_again(route: &Route) {
 /// page can change what an account holds, so this runs in a new, empty profile, thrown away after: nothing in it is signed
 /// in, whatever the page does. A site that won't answer an empty profile simply shows nothing here.
 fn try_the_page(id: &str) {
+    // Trying a page launches a browser, which a public peer never does (UNB-234).
+    if crate::remote::public_home() {
+        return;
+    }
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let Ok(_one) = ONE_AT_A_TIME.try_lock() else {
         // Another route's try has the one place: this one's comes up again on a call that passes.
@@ -7620,7 +7630,8 @@ fn kept_secret(session: &unbrowse_learn::session::Session, value: &str, after: f
 /// Routes that match an agent's words, best first (`rank`): by what they do, their site, their path and the fields their
 /// answer holds. No words lists them all.
 pub fn search(query: &str) -> Vec<Route> {
-    rank::ranked(query, store::load_routes(), doc_of)
+    // Ranked as the cache holds them, and only the ones that match are copied out.
+    rank::ranked(query, store::load_routes_shared(), |r| doc_of(r)).iter().map(|r| store::relabeled(r)).collect()
 }
 
 /// What a route is found by: what it does, its site and its path, and the names of the fields its recorded answer holds.
@@ -10729,6 +10740,8 @@ mod tests {
         assert_eq!(route.inputs.iter().map(|i| (i.name.as_str(), i.default.as_deref(), i.optional)).collect::<Vec<_>>(), [("q", Some("red lamp"), true)]);
         let mut graphs = route.clone().shown();
         graphs.inputs = off.inputs.clone();
+        // Learned a moment apart, the two may fall either side of a second: when is no part of what they say.
+        graphs.learned_at = off.learned_at;
         // The page a signing bridge boots is written with the caller's value where the route takes one: now it does.
         assert_eq!(route.graph.page.as_deref(), Some(format!("{base}/search?q={{q}}").as_str()));
         graphs.graph.page = off.graph.page.clone();

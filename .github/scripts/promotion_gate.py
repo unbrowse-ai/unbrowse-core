@@ -23,7 +23,8 @@ lines left out by the approved rows of docs/COVERAGE-EXCLUSIONS.md (nothing else
   - fewer tasks right than the last promotion had (the floor, which only rises);
   - a bank that did not finish (a task not run, or only run into an infrastructure failure);
   - no promoted baseline recorded at all.
-A task the site blocked (set_aside) is counted apart and is never a pass. With --slice, only the slice's tasks are
+A task the site blocked (set_aside) is counted apart and is never a pass; one that was right on the baseline and is
+set aside now, or has left bank.json, is a regression, named. With --slice, only the slice's tasks are
 read, against the slice's reference verdicts when promoted.json has none for them, and there is no floor: that is the
 check a pull request gets.
 
@@ -33,7 +34,8 @@ not a report). It refuses:
     have more lines unrun than on staging;
   - a gated part where the lines the pull request adds or changes are under 90% covered, naming each file and line;
   - a gated part not measured on the pull request, or on none of the staging runs given: UNMEASURED is a finding,
-    never a pass; and a pull request whose diff did not reach the check.
+    never a pass; and a pull request whose diff did not reach the check. A run in which no line of a part ran (0/N)
+    failed: it is UNMEASURED, on the pull request and on staging alike.
 --base is staging's summaries, nearest first (coverage-base.sh fetches them); each part is compared with the lowest of
 the first RATCHET_BASES that measured it, so a staging run that lost a job, or whose browser run had a Chrome the pull
 request's did not, is not held against it. Staging is read with the pull request's exclusions, so a newly approved row is not a fall.
@@ -381,6 +383,12 @@ def touched_parts(changed, exclusions):
     return out
 
 
+def _measured(p):
+    # A run in which not one line of a part ran is a run that failed (the node read 0/N on #690, #691, #692 and #708),
+    # not a measurement: it is never a pass, and never the floor staging is held to.
+    return bool(p and p["total"] and p["covered"])
+
+
 def ratchet(head, bases, new_lines, exclusions, unmeasured_new=()):
     """(problems, lines): head is the pull request's summary (None when none reached the check), bases staging's,
     nearest first; new_lines diff_coverage's answer, or None when no diff reached the check; unmeasured_new the parts
@@ -393,8 +401,8 @@ def ratchet(head, bases, new_lines, exclusions, unmeasured_new=()):
              f"or more, and its new lines are {THRESHOLD:.0f}% covered"]
     for name in GATED_PARTS:
         h = head["parts"].get(name) if head else None
-        h = h if h and h["total"] else None
-        measured = [b for b in bases if b["parts"].get(name, {}).get("total")][:RATCHET_BASES]
+        h = h if _measured(h) else None
+        measured = [b for b in bases if _measured(b["parts"].get(name))][:RATCHET_BASES]
         base_summary = min(measured, key=lambda b: Fraction(b["parts"][name]["covered"], b["parts"][name]["total"]),
                            default=None)
         b = base_summary["parts"][name] if base_summary else None
@@ -406,7 +414,7 @@ def ratchet(head, bases, new_lines, exclusions, unmeasured_new=()):
         lines.append(row)
         if not h:
             problems.append(f"coverage ratchet: {name} UNMEASURED on this pull request (its coverage job failed, was "
-                            f"skipped or wrote no report): a part not measured is a finding, never a pass")
+                            f"skipped, wrote no report or ran no line): a part not measured is a finding, never a pass")
         elif not b:
             problems.append(f"coverage ratchet: {name} UNMEASURED on staging (none of the {len(bases)} staging "
                             f"summaries read measured it), so a fall cannot be ruled out")
@@ -485,6 +493,10 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False):
         problems.append("task baseline: none recorded (test-banks/gate/promoted.json). Run the full bank on the last "
                         "promoted build and record it (promotion_gate.py record) before the first promotion")
     not_run, wrong, changed, regressed = [], [], [], []
+    # A task right on the baseline that the site now blocks, or that left the bank, answers nothing it answered before:
+    # a regression, named, not a gap only the floor might notice. A slice reads a few tasks, so the rest are not dropped.
+    blocked = []
+    dropped = [] if slice_mode else sorted(t for t, v in verdicts.items() if v == "right" and t not in set(bank_ids))
     for tid in bank_ids:
         res = results.get(tid)
         if not res or res.get("outcome") == "infra":
@@ -498,13 +510,15 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False):
             stats[out] += 1
         if out == "confidently_wrong" and finding != "check_fault":
             wrong.append(tid)
-        if verdicts.get(tid) == "right" and out not in ("right", "set_aside"):
+        if verdicts.get(tid) == "right" and out == "set_aside":
+            blocked.append(tid)
+        elif verdicts.get(tid) == "right" and out != "right":
             if finding == "regression" or finding == "confirmed_wrong":
                 regressed.append(tid)
             elif finding not in ("not_a_regression", "check_fault"):
                 changed.append(tid)
     stats["not_run"] = len(not_run)
-    stats["changed"], stats["regressed"] = len(changed), len(regressed)
+    stats["changed"], stats["regressed"] = len(changed), len(regressed) + len(blocked) + len(dropped)
     if not_run:
         problems.append(f"task bank: {len(not_run)} of {len(bank_ids)} tasks not run or only hit infrastructure "
                         f"trouble: {', '.join(not_run[:12])}{' …' if len(not_run) > 12 else ''}")
@@ -513,6 +527,12 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False):
     if regressed:
         problems.append(f"task bank: {len(regressed)} task(s) right on {baseline.get('build') or 'the reference'} "
                         f"regressed (re-read by hand): {', '.join(regressed)}")
+    if blocked:
+        problems.append(f"task bank: {len(blocked)} task(s) right on {baseline.get('build') or 'the reference'} "
+                        f"regressed: set aside now (the site blocked them): {', '.join(blocked)}")
+    if dropped:
+        problems.append(f"task bank: {len(dropped)} task(s) right on {baseline.get('build') or 'the reference'} "
+                        f"regressed: missing from the bank (bank.json): {', '.join(dropped)}")
     if changed:
         problems.append(f"task bank: {len(changed)} task(s) right on {baseline.get('build') or 'the reference'} are not "
                         f"right now: changed, to be re-read by hand one site at a time (rereads.json): "

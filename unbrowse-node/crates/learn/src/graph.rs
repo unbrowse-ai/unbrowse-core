@@ -485,6 +485,51 @@ pub struct Graph {
     /// (`body::to_graph`), for a step the body asks for as a page.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visited: Vec<usize>,
+    /// Where `scripts`, `api` and `page_html` were left when this graph was read without them (`set_apart`): the
+    /// route file they are still in. Never written: a graph that runs or is saved takes them back first (`rejoined`).
+    #[serde(skip)]
+    pub apart: Option<std::sync::Arc<std::path::PathBuf>>,
+}
+
+/// What a graph read without its page's code is given back from: the route file at the path, read whole. The node
+/// sets it once (`set_rejoin`); with none set a graph read apart stays without them.
+pub type Rejoin = fn(&std::path::Path) -> Option<Graph>;
+static REJOIN: std::sync::OnceLock<Rejoin> = std::sync::OnceLock::new();
+
+/// Sets how a graph read apart is given its page's code back (`Graph::rejoined`). The first setting holds.
+pub fn set_rejoin(f: Rejoin) {
+    let _ = REJOIN.set(f);
+}
+
+impl Graph {
+    /// Leaves out the page's code a route carries for its signing bridge (`scripts`, the answers the page read and the
+    /// page itself), noting that they are still in the route file at `at`. They are most of a route's bytes (megabytes
+    /// on a site that signs its calls), and nothing that lists, ranks or shows routes reads them: only running the
+    /// graph does. Whether anything was left out.
+    pub fn set_apart(&mut self, at: &std::path::Path) -> bool {
+        if self.scripts.is_empty() && self.api.is_empty() && self.page_html.is_none() {
+            return false;
+        }
+        self.scripts = Vec::new();
+        self.api = Vec::new();
+        self.page_html = None;
+        self.apart = Some(std::sync::Arc::new(at.to_path_buf()));
+        true
+    }
+
+    /// The page's code back on a graph read without it (`set_apart`), from its route file: what running the graph, or
+    /// keeping it again, needs. A graph read whole is left as it is. Whether the graph is whole after.
+    pub fn rejoined(&mut self) -> bool {
+        let Some(at) = self.apart.take() else { return true };
+        let Some(whole) = REJOIN.get().and_then(|f| f(&at)) else {
+            self.apart = Some(at);
+            return false;
+        };
+        self.scripts = whole.scripts;
+        self.api = whole.api;
+        self.page_html = whole.page_html;
+        true
+    }
 }
 
 /// The origin (scheme and host, and a port that isn't the scheme's) of `page`, if it is a web address.

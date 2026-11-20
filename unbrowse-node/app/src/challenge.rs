@@ -428,46 +428,155 @@ impl Page for CdpPage {
     }
 
     fn state(&mut self) -> Result<State, String> {
-        let said = self.send(
-            "Runtime.evaluate",
-            json!({
-                "expression": "JSON.stringify((()=>{const f=(document.documentElement&&document.documentElement.outerHTML)||'';const cut=f.length>300000;return {url:location.href,title:document.title,text:(document.body&&document.body.innerText||'').slice(0,4000),html:f.slice(0,300000),body:cut?((document.body&&document.body.outerHTML)||'').slice(0,300000):'',cut:cut,answered:[...document.querySelectorAll('input,textarea')].some(e=>/-response$/i.test(e.name||'')&&String(e.value||'').length>0)}})())",
-                "returnByValue": true
-            }),
-        )?;
-        let raw = said.pointer("/result/value").and_then(|v| v.as_str()).ok_or("the page said nothing")?;
-        let v: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-        self.url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
-        self.title = v.get("title").and_then(|t| t.as_str()).unwrap_or_default().to_string();
-        let html = {
-            let whole = v.get("html").and_then(|h| h.as_str()).unwrap_or_default().to_string();
-            let body = v.get("body").and_then(|h| h.as_str()).unwrap_or_default().to_string();
-            let cut = v.get("cut").and_then(|c| c.as_bool()).unwrap_or(false);
-            page_act::page_or_body(&whole, &body, cut).to_string()
-        };
-        let text = v.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string();
-        let at = url::Url::parse(&self.url).ok();
-        // A widget that has answered (its `<widget>-response` field holds a token) is the site's own word that the check
-        // passed, wherever its frame still sits: the page is no longer asking, even before it navigates.
-        let answered = v.get("answered").and_then(|a| a.as_bool()).unwrap_or(false);
-        // A page that says, in its own words, that it wants a person: a code to type, a slide, a robot check. The same
-        // generic words the test bank labels a challenge by, never a vendor's name; the agent's look settles it.
-        let lower = text.to_lowercase();
-        let says = |words: &[&str]| words.iter().any(|w| lower.contains(w));
-        let cue = wants_a_person(&lower);
-        // The site's own word that the check was passed, on the page itself: a code challenge whose page stays put.
-        let passed = says(&["验证成功", "verification successful", "captcha is passed", "challenge success"]);
-        let asks = !answered && !passed && (at.as_ref().is_some_and(|at| page_act::asks_a_person(&html, at)) || cue);
-        Ok(State {
-            url: self.url.clone(),
-            title: self.title.clone(),
-            text,
-            asks_a_person: asks,
-        })
+        let said = self.send("Runtime.evaluate", json!({ "expression": READ_JS, "returnByValue": true }))?;
+        let top = Read::of(said.pointer("/result/value").and_then(|v| v.as_str()).ok_or("the page said nothing")?)?;
+        self.url = top.url.clone();
+        self.title = top.title.clone();
+        let frames = self.frames_of_the_site(&top.url);
+        // The page's words, then each shown frame's: a check drawn in a frame says what it asks there, not on the page.
+        let mut text = top.text.clone();
+        for f in frames.iter().filter(|f| f.shown && !f.text.trim().is_empty()) {
+            text.push('\n');
+            text.push_str(&f.text);
+        }
+        Ok(State { url: self.url.clone(), title: self.title.clone(), text: text.chars().take(4000).collect(), asks_a_person: page_asks(&top, &frames) })
     }
 
     fn settle(&mut self, ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms.min(20_000)));
+    }
+}
+
+impl CdpPage {
+    /// Each frame of the page's own site, at any depth, read as the page is (`READ_JS`). A check is often drawn in a
+    /// frame the site serves from another of its hosts over its page, and the page under it reads as a page of the
+    /// site. Another site's frame runs apart from the page (its own process) and isn't read here: what it shows is
+    /// judged by the frame of the site that holds it.
+    fn frames_of_the_site(&self, page: &str) -> Vec<Read> {
+        let Some(host) = url::Url::parse(page).ok().and_then(|u| u.host_str().map(String::from)) else { return Vec::new() };
+        let Ok(tree) = self.send("Page.getFrameTree", json!({})) else { return Vec::new() };
+        let mut ids = Vec::new();
+        fn children(node: &Value, host: &str, out: &mut Vec<String>) {
+            for child in node.get("childFrames").and_then(Value::as_array).into_iter().flatten() {
+                let frame = &child["frame"];
+                let ours = frame["url"].as_str().and_then(|u| url::Url::parse(u).ok()).and_then(|u| u.host_str().map(String::from)).is_some_and(|h| unbrowse_learn::identity::same_site(&h, host));
+                if let (true, Some(id)) = (ours, frame["id"].as_str()) {
+                    out.push(id.to_string());
+                }
+                children(child, host, out);
+            }
+        }
+        children(tree.get("frameTree").unwrap_or(&Value::Null), &host, &mut ids);
+        ids.into_iter()
+            .take(FRAMES_MOST)
+            .filter_map(|id| {
+                let world = self.send("Page.createIsolatedWorld", json!({ "frameId": id, "worldName": "unbrowse-challenge" })).ok()?;
+                let context = world.get("executionContextId")?.as_i64()?;
+                let said = self.send("Runtime.evaluate", json!({ "expression": READ_JS, "returnByValue": true, "contextId": context })).ok()?;
+                Read::of(said.pointer("/result/value")?.as_str()?).ok()
+            })
+            .collect()
+    }
+}
+
+/// The most frames of the site read per step: a page of the site frames a few of its own; more is not a check.
+const FRAMES_MOST: usize = 12;
+
+/// What a document says of itself, for the page and for each frame of its site: its address and title, its words, its
+/// markup (its body when the whole is past the cap), whether a widget in it has answered (its `<widget>-response` field
+/// holds a token), and whether it is shown: a frame with no room on screen (an empty or hidden one) shows nothing.
+const READ_JS: &str = "JSON.stringify((()=>{const f=(document.documentElement&&document.documentElement.outerHTML)||'';const cut=f.length>300000;return {url:location.href,title:document.title,text:(document.body&&document.body.innerText||'').slice(0,4000),html:f.slice(0,300000),body:cut?((document.body&&document.body.outerHTML)||'').slice(0,300000):'',cut:cut,answered:[...document.querySelectorAll('input,textarea')].some(e=>/-response$/i.test(e.name||'')&&String(e.value||'').length>0),shown:innerWidth>=40&&innerHeight>=40&&document.visibilityState!=='hidden'}})())";
+
+/// A document as `READ_JS` reads it.
+#[derive(Clone, Debug, Default)]
+struct Read {
+    url: String,
+    title: String,
+    text: String,
+    /// Its markup, or its body when the whole was past the cap (`page_or_body`).
+    html: String,
+    answered: bool,
+    shown: bool,
+}
+
+impl Read {
+    fn of(raw: &str) -> Result<Read, String> {
+        let v: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+        let cut = v.get("cut").and_then(|c| c.as_bool()).unwrap_or(false);
+        let (whole, body) = (s("html"), s("body"));
+        Ok(Read {
+            url: s("url"),
+            title: s("title"),
+            text: s("text"),
+            html: page_act::page_or_body(&whole, &body, cut).to_string(),
+            answered: v.get("answered").and_then(|a| a.as_bool()).unwrap_or(false),
+            shown: v.get("shown").and_then(|a| a.as_bool()).unwrap_or(true),
+        })
+    }
+
+    /// Whether this document, read alone, asks for a person: it is only a script and a check, shows a widget, or says
+    /// in its own words that it wants one.
+    fn asks(&self) -> bool {
+        url::Url::parse(&self.url).is_ok_and(|at| page_act::asks_a_person(&self.html, &at)) || wants_a_person(&self.text)
+    }
+
+    /// The site's own word that the check was passed, on the page itself: a code challenge whose page stays put.
+    fn says_passed(&self) -> bool {
+        let lower = self.text.to_lowercase();
+        ["验证成功", "verification successful", "captcha is passed", "challenge success"].iter().any(|w| lower.contains(w))
+    }
+}
+
+/// Whether the page asks for a person: the page itself does, or a frame of its site shown over it does (a check drawn
+/// in a frame the site serves from another of its hosts, on a page that reads as a page of the site under it). A
+/// widget that has answered, in the page or a frame, or the site's word that the check passed, is the site saying it
+/// no longer asks. A frame with no room on screen asks nobody: a script's own frame, a check not shown. The same
+/// generic words and properties for every site, never a vendor's name; the agent's look settles it.
+fn page_asks(top: &Read, frames: &[Read]) -> bool {
+    let shown: Vec<&Read> = frames.iter().filter(|f| f.shown).collect();
+    let answered = top.answered || shown.iter().any(|f| f.answered);
+    let passed = top.says_passed() || shown.iter().any(|f| f.says_passed());
+    !answered && !passed && (top.asks() || shown.iter().any(|f| f.asks()))
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    fn read(url: &str, html: &str, text: &str) -> Read {
+        Read { url: url.into(), title: String::new(), text: text.into(), html: html.into(), answered: false, shown: true }
+    }
+
+    /// A page of the site, its own links all around, with a search that came back empty under a dialog: the dialog is a
+    /// frame the site serves from another of its hosts, and the check (another site's frame) sits in that frame. Read
+    /// alone, the page asks nobody; with its shown frame, it asks. The run that exposed it: a shop's search page on
+    /// 2026-11-19, where `asks` said false on every step while the box and then the picture grid were on screen.
+    #[test]
+    fn a_check_in_a_shown_frame_of_the_site_is_the_page_asking() {
+        let links: String = (1..=8).map(|i| format!("<a href=\"/c/{i}/\">c{i}</a>")).collect();
+        let top = read("https://www.shop.example/tag/thing/?q=thing", &format!("<html><body><nav>{links}</nav><h1>Search No Result</h1><div><iframe src=\"https://guard.shop.example//h5/x/1.0/_____gate_____/hold?d=1\"></iframe></div></body></html>"), "Search No Result");
+        assert!(!page_asks(&top, &[]), "read alone, the page is a page of the site");
+        let frame = read(
+            "https://guard.shop.example//h5/x/1.0/_____gate_____/hold?d=1",
+            "<html><body><img src=/m.png><p>We need to check if you are a robot.</p><iframe src=\"https://widget.example/api2/anchor?k=1\"></iframe></body></html>",
+            "We need to check if you are a robot.",
+        );
+        assert!(page_asks(&top, std::slice::from_ref(&frame)), "the shown frame of the site holds the check");
+        // Answered in the frame, it asks no more.
+        assert!(!page_asks(&top, &[Read { answered: true, ..frame.clone() }]));
+        // The same frame with no room on screen asks nobody.
+        assert!(!page_asks(&top, &[Read { shown: false, ..frame }]));
+    }
+
+    /// A frame of the site that is part of the page (its comments, its own links around) asks nobody: a frame is read
+    /// as a page is, by the same properties.
+    #[test]
+    fn a_frame_of_the_site_that_is_a_page_asks_nobody() {
+        let links: String = (1..=8).map(|i| format!("<a href=\"/p/{i}/\">p{i}</a>")).collect();
+        let top = read("https://www.shop.example/item/1", &format!("<html><body><nav>{links}</nav><h1>A thing</h1></body></html>"), "A thing");
+        let frame = read("https://reviews.shop.example/item/1", &format!("<html><body><nav>{links}</nav><p>Great thing</p><iframe src=\"https://ads.example/slot\"></iframe></body></html>"), "Great thing");
+        assert!(!page_asks(&top, &[frame]));
     }
 }
 
@@ -476,7 +585,7 @@ impl Page for CdpPage {
 /// route read back: a check handed over as a route's answer is a wrong success.
 pub(crate) fn wants_a_person(text: &str) -> bool {
     let lower = text.to_lowercase();
-    ["captcha", "验证码", "完成验证", "您是真人", "verify you are human", "verify you're a human", "verify you’re a human", "confirm you’re human", "confirm you're human", "confirm you are human", "prove your humanity", "please slide to verify", "slide to verify", "i'm not a robot", "i am not a robot", "human verification", "security check", "unusual browser activity", "unusual traffic"]
+    ["captcha", "验证码", "完成验证", "您是真人", "verify you are human", "verify you're a human", "verify you’re a human", "confirm you’re human", "confirm you're human", "confirm you are human", "prove your humanity", "please slide to verify", "slide to verify", "i'm not a robot", "i am not a robot", "you are a robot", "you're a robot", "human verification", "security check", "unusual browser activity", "unusual traffic"]
         .iter()
         .any(|w| lower.contains(w))
 }
@@ -512,6 +621,7 @@ mod wants_tests {
     fn a_page_that_says_it_wants_a_person_is_one_that_asks() {
         assert!(super::wants_a_person("We’re noticing unusual browser activity\nCheck the box to confirm you’re human."));
         assert!(!super::wants_a_person("1-48 of over 30,000 results for flask\nSort by: Featured"));
+        assert!(super::wants_a_person("We need to check if you are a robot."));
     }
 
     /// A picture of a page is of a signed-in session. It is kept long enough for the agent that asked to read it, and

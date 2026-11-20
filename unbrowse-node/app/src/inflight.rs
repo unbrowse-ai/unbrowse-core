@@ -159,7 +159,8 @@ pub fn done(key: &str) -> Result<(), String> {
 /// It lands, or is let go, only on what is proven (`proof::prove_on`, `verdict`): its own receipt, proven to have run
 /// or reverted, or the receipt of another transaction of the node's at its nonce, proven final. Nothing the RPC says
 /// alone, and no length of time, does either; the owner, who has looked at the chain, may let it go
-/// (`let_go_by_owner`). An RPC whose answers contradict a proof stops every write (`rpc::halt`).
+/// (`let_go_by_owner`). An RPC whose answers contradict a proof stops every write (`rpc::halt`); one that doesn't answer
+/// while a proof is read leaves the write waiting and stops nothing (UNB-171).
 pub async fn settle<P: Provider>(p: &P, key: &str) -> Result<Settled, String> {
     let Some(s) = of(key)? else { return Ok(Settled::Clear) };
     if let Some(r) = p.get_transaction_receipt(s.tx).await.map_err(|e| e.to_string())? {
@@ -171,10 +172,9 @@ pub async fn settle<P: Provider>(p: &P, key: &str) -> Result<Settled, String> {
             Ok(crate::proof::Inclusion::Proven(proven)) if proven.agreed => Some(proven.ran),
             Ok(crate::proof::Inclusion::Proven(_)) => None,
             Ok(crate::proof::Inclusion::Unprovable(_)) => None,
-            Err(e) => {
-                rpc::halt(&e);
-                return Ok(Settled::Waiting(s));
-            }
+            // An RPC that didn't answer leaves the write waiting; an answer that contradicts a proof has stopped every
+            // write where it was found (`proof::prove_on`).
+            Err(_) => return Ok(Settled::Waiting(s)),
         };
         match verdict(r.status(), proven) {
             Verdict::Landed => return Ok(Settled::Landed(s, r)),
@@ -209,10 +209,7 @@ pub async fn settle<P: Provider>(p: &P, key: &str) -> Result<Settled, String> {
                 return Ok(Settled::Clear);
             }
             Ok(crate::proof::Inclusion::Proven(_)) | Ok(crate::proof::Inclusion::Unprovable(_)) => {}
-            Err(e) => {
-                rpc::halt(&e);
-                return Ok(Settled::Waiting(s));
-            }
+            Err(_) => return Ok(Settled::Waiting(s)),
         }
     }
     let used = p.get_transaction_count(s.signer).block_id(rpc::SETTLED).await.map_err(|e| e.to_string())? > s.nonce;
@@ -515,6 +512,40 @@ mod tests {
         let (url, taken) = rpc::tests::scripted_rpc(vec![ok("null"), ok(&receipt(other)), ok("null"), ok("\"0x8\"")]).await;
         assert!(matches!(settle(&rpc::ProviderBuilder::new().connect_http(url), "deposit").await, Ok(Settled::Waiting(_))));
         assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(all().unwrap().len(), 1, "the record stays");
+    }
+
+    /// UNB-171: an RPC that stops answering while a write's proof is read (here it goes away after the write's receipt
+    /// and final block) leaves the write waiting and stops nothing. Only an answer that contradicts a proof stops every
+    /// write; one RPC error used to stop them until the node was restarted.
+    #[tokio::test]
+    async fn an_rpc_outage_while_a_write_is_proven_does_not_stop_writes() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let _home = store::scratch_home("sending-outage");
+        let other = B256::repeat_byte(9);
+        keep(Sending { others: vec![other], ..sending("deposit") }).unwrap();
+        // Block 5, final, at the hash `receipt` names.
+        let final_block = ok(&format!(
+            r#"{{"hash":"0x{h}","number":"0x5","parentHash":"0x{z}","sha3Uncles":"0x{z}","miner":"0x{z40}","stateRoot":"0x{z}","transactionsRoot":"0x{z}","receiptsRoot":"0x{z}","logsBloom":"0x{b}","difficulty":"0x0","gasLimit":"0x0","gasUsed":"0x0","timestamp":"0x0","extraData":"0x","mixHash":"0x{z}","nonce":"0x0000000000000000","uncles":[],"transactions":[]}}"#,
+            h = "1".repeat(64),
+            z = "0".repeat(64),
+            b = "0".repeat(512),
+            z40 = "0".repeat(40)
+        ));
+        // Its own receipt, then its block is final, then the RPC is gone (the scripted RPC stops listening).
+        let (url, _) = rpc::tests::scripted_rpc(vec![ok(&receipt(B256::ZERO)), final_block.clone(), ok(&receipt(B256::ZERO))]).await;
+        let settled = settle(&rpc::ProviderBuilder::new().connect_http(url), "deposit").await;
+        let halted = rpc::halted();
+        rpc::unhalt();
+        assert!(matches!(settled, Ok(Settled::Waiting(_))), "the write waits: {settled:?}");
+        assert_eq!(halted, None, "and writes go on");
+        // The same for another of the node's transactions at its nonce.
+        let (url, _) = rpc::tests::scripted_rpc(vec![ok("null"), ok(&receipt(other)), final_block, ok(&receipt(other))]).await;
+        let settled = settle(&rpc::ProviderBuilder::new().connect_http(url), "deposit").await;
+        let halted = rpc::halted();
+        rpc::unhalt();
+        assert!(matches!(settled, Ok(Settled::Waiting(_))), "the write waits: {settled:?}");
+        assert_eq!(halted, None, "and writes go on");
         assert_eq!(all().unwrap().len(), 1, "the record stays");
     }
 

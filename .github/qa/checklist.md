@@ -77,6 +77,15 @@ with what you saw. Anything else that doesn't work is `fail`, with the reply tha
     `https://news.ycombinator.com/`: `judged.wrong_pages` no longer holds it, and check 1's `unbrowse_do` is `called`
     again. `unbrowse_judge` with verdict `wrong` and no url or what is refused, saying what it needs.
 
+## Pictures
+
+Every check leaves a picture of what it saw, for the run's artifacts. When a check ends with a page open in the node's
+browser (checks 4, 5, 6, 7, 10, 11), `unbrowse_browse` with `["screenshot", "<SHOTS>/check-NN.png"]` in that check's
+session (`SHOTS` is given below; `NN` is the check's number, two digits), and put the path the reply names in the
+check's `shot`. A page that holds a password is pictured by no one, by design: a refused screenshot there is not a
+failure; say so in the note. For every check, put the page it was about in its `url`: a check with no browser is
+pictured from that after you finish. One screenshot per check, no more: pictures cost turns.
+
 ## Report
 
 Write two files in the working directory:
@@ -84,7 +93,7 @@ Write two files in the working directory:
 - `qa-report.md`: a short report for the pull request. One line per check, `pass`, `fail`, `blocked` or `not run`,
   and for anything but `pass` the reply that shows why (trimmed). End with one line: what an owner should look at
   first, or "Nothing to look at".
-- `qa-verdict.json`: `{"pass": true|false, "checks": [{"n": 1, "result": "pass", "note": "..."}]}`. `pass` is false
-  when any check is `fail`; `blocked` and `not run` don't fail it.
+- `qa-verdict.json`: `{"pass": true|false, "checks": [{"n": 1, "result": "pass", "note": "...", "url": "https://...", "shot": "/path/check-01.png"}]}`.
+  `pass` is false when any check is `fail`; `blocked` and `not run` don't fail it. `shot` only where you took one.
 
 Keep going after a failure: every check gets a result.

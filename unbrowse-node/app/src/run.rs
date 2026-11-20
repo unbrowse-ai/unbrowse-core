@@ -608,7 +608,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         let mut client = client.with_sign_in(if own { crate::setups::signing_in(site.clone(), root_host.clone(), who.to_string(), node.clone(), signed.clone()) } else { None });
         // What the node can do against a wall that the client can't (`clearance`): for its own routes only.
         if own {
-            client = client.with_clearer(unbrowse_learn::refusal::Source::OwnerSession, crate::clearance::owners_session(root_host.clone()));
+            client = client.with_clearer(unbrowse_learn::refusal::Source::OwnerSession, crate::clearance::owners_session(root_host.clone(), who.to_string(), node.clone()));
         }
         // A choice the route's calls depend on that the jar has lost is made again first: a store picked on the page asks
         // nothing back, so nothing later would show it had gone. A write's own steps are left as they were learned.
@@ -754,7 +754,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             records = records_where_seen(&route, &v);
             whole_answer = Some(v.clone());
             keep_whole_here(&route.id, &filled.values, &v);
-            more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
+            more = next_page(&route, filled, &values, &v, &scrub);
             // Results a call hands back drawn already, markup in a field, are read as a page is before the fields a
             // reply shows are chosen: what it lists is in that markup. A caller who names fields gets them as sent.
             let (v, drawn) = match (asked_for.is_empty(), url::Url::parse(&route.root)) {
@@ -1494,6 +1494,20 @@ fn jar_secrets(graph: &unbrowse_learn::Graph) -> Vec<(String, String)> {
     let Some(host) = unbrowse_learn::client::jar_name(graph) else { return Vec::new() };
     let jar: HashMap<String, String> = store::read_json(&store::jar_path(&host), &unbrowse_files::JAR);
     jar.into_iter().filter(|(_, v)| v.chars().count() >= JAR_SECRET_LEN).map(|(name, v)| (v, format!("jar:{name}"))).collect()
+}
+
+/// The inputs that read on from `answer` to the list's next page, never worked out from a secret: None when the route
+/// reads on over a secret input (`Paging::over_secret`), or over one the vault filled for this call (`Filled::held`,
+/// or a value sent that is one of `Filled::secrets`), since the next page is the value sent plus a step and would hand
+/// the secret back. What is handed back is scrubbed as the answer is: a page token that says a secret says its name.
+fn next_page(route: &store::Route, filled: &crate::vault::Filled, values: &HashMap<String, String>, answer: &serde_json::Value, scrub: &Scrub) -> Option<HashMap<String, String>> {
+    let p = route.paging.as_ref()?;
+    let sent = values.get(p.input());
+    if p.over_secret(&route.graph) || filled.held.iter().any(|h| h == p.input()) || sent.is_some_and(|v| filled.secrets.iter().any(|(s, _)| s == v)) {
+        return None;
+    }
+    let next = p.next(sent.map(String::as_str), answer)?;
+    Some(HashMap::from([(p.input().to_string(), scrub.text(&next))]))
 }
 
 /// The jar's session values a call's answer is cleared of, each in every form the one reader knows (`trace::Written`),
@@ -2368,6 +2382,46 @@ mod tests {
         .unwrap();
         store::save_route(&r).unwrap();
         r
+    }
+
+    /// Audit 1118 H4 (16 Nov H8), the call's half. The next page a call hands back in `more` is worked out from what
+    /// the caller gave, never from what the vault filled: a route that reads on by a count over a secret input the
+    /// vault filled (a card number, a code) would say the secret plus one, in clear, to the agent. It says no next page
+    /// for such an input (and a plain count still reads on).
+    #[test]
+    fn the_next_page_never_says_a_secret_the_vault_filled() {
+        store::scratch_home("run-next-page-secret");
+        let port = test_site(vec![("/rows", 200, "application/json", serde_json::json!({ "items": [{ "id": 1 }, { "id": 2 }] }).to_string())]);
+        let route = |id: &str, secret: bool| {
+            let mut r = read_route(id, &format!("http://127.0.0.1:{port}/rows?pin=1"));
+            r.graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+                "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/rows?pin={{pin}}"), "needs_browser": false, "sets_cookie": false,
+                "fields": [{ "loc": { "in": "query", "key": "pin" }, "class": "input", "name": "pin", "secret": secret, "default": null }],
+            }] }))
+            .unwrap();
+            r.inputs = vec![store::RouteInput { name: "pin".into(), secret, default: None, file: false, optional: false, options: Vec::new() }];
+            r.paging = Some(unbrowse_learn::paging::Paging::Count { input: "pin".into(), step: 1 });
+            store::save_route(&r).unwrap();
+            store::load_route(id).unwrap()
+        };
+        let secret_value = "4821".to_string();
+        // Control: a plain page number, given by the caller, reads on to the next.
+        let plain = crate::vault::Filled::plain(HashMap::from([("pin".to_string(), "2".to_string())]));
+        let res = call_with(route("pages-plain", false), &plain, "You", None, &[], None).unwrap();
+        assert!(res.ok, "{:?}", res.error);
+        assert_eq!(res.more, Some(HashMap::from([("pin".to_string(), "3".to_string())])), "control: a plain count still reads on");
+        // The same count over a secret the vault filled: nothing of the secret comes back. The test site speaks plain
+        // http, where a held value is never sent at all (`held_input_leaves`), so the value is a vault secret on a
+        // secret input but not held: this checks what `more` says, not where the value may go.
+        let filled = crate::vault::Filled {
+            values: HashMap::from([("pin".to_string(), secret_value.clone())]),
+            secrets: vec![(secret_value.clone(), "vault:card:shop.example:me".to_string())],
+            held: Vec::new(),
+        };
+        let res = call_with(route("pages-secret", true), &filled, "You", None, &[], None).unwrap();
+        assert!(res.ok, "{:?}", res.error);
+        let said = serde_json::to_string(&res.more).unwrap();
+        assert!(!said.contains("4822") && !said.contains(&secret_value), "the next page says the secret plus one: {said}");
     }
 
     /// While a card sits in a checkout of a site, or the owner is deciding on one, a route call to that site sends
