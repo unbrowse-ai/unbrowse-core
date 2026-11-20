@@ -173,7 +173,7 @@ def steps_text(steps):
         return "(nothing came back: no step was answered)"
     out = []
     for s in steps:
-        facts = [f"status {s['status']}", f"ok {s['ok']}", f"answered by {s['answered_by'] or 'nothing'}"]
+        facts = [f"status {s['status']}", f"ok {s['ok']}"] + ([f"answered by {s['answered_by']}"] if s['answered_by'] else [])
         if s["error"]:
             facts.append(f"error: {s['error']}")
         if s["kind"]:
@@ -272,7 +272,8 @@ def cmd_judges(args):
     n = 0
     for a in attempts:
         if a["judge_wanted"]:
-            write_args(folder / "judge" / f"{a['key']}.args", judge_argv(args.claude, judge_prompt(cases[a["site"]], a["nonsense"], a["steps"]), args.model))
+            # The CLI's arguments only: the step that runs them names the CLI itself (as run_gate.py's judges do).
+            write_args(folder / "judge" / f"{a['key']}.args", judge_argv(args.claude, judge_prompt(cases[a["site"]], a["nonsense"], a["steps"]), args.model)[1:])
             n += 1
     meta = {"cohort": str(args.cohort), "cohort_sha256": hashlib.sha256(Path(args.cohort).read_bytes()).hexdigest(),
             "shards": args.of, "judge_model": args.model,

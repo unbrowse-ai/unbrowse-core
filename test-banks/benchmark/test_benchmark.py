@@ -191,7 +191,9 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(benchmark.main(["judges", "--bench", str(self.tmp / "bench"), "--dir", str(judging), "--claude", "claude"]), 0)
         args = sorted((judging / "judge").glob("*.args"))
         self.assertEqual(len(args), 39, "only attempts with an answer go to the judge")
-        prompt = args[0].read_bytes().split(b"\0")[2].decode()
+        argv = args[0].read_bytes().split(b"\0")
+        self.assertEqual(argv[0], b"-p", "the arguments start at the CLI's first flag: the step names the CLI")
+        prompt = argv[1].decode()
         self.assertIn("A right answer holds:", prompt)
         self.assertNotIn("pass", prompt.split("What came back")[1].split("Decide two things")[0].lower().replace("passes", ""),
                          "the judge never sees the probe's verdict")
