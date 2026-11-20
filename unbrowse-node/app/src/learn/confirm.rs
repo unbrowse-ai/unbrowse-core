@@ -306,15 +306,19 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
     }
     let telling = telling_words(&now, &was);
     let place = records_place(&read, &telling);
+    let set = |v: &[String]| v.iter().cloned().collect::<std::collections::BTreeSet<String>>();
+    let kept = super::sighted::first_answer(route);
+    let first_rows = kept.as_ref().map(|h| set(&h.rows)).unwrap_or_default();
     // Said back by the records, never by the page's lines: a results page says the value back in its heading, its
     // crumb, its box and its share link whatever it found, its records empty (the incident this was built against).
+    // Half the records name it, or half of those that are its own: a page read whole holds its results among the
+    // links of its frame, which the first value's page held too (`own_naming_at`).
     let by_records = place.as_deref().filter(|p| *p != WHOLE && route.heard.records_at.as_deref().is_none_or(|seen| seen == *p)).is_some_and(|p| {
         let (naming, all) = naming_at(&read, p, &telling);
-        naming >= 2 && naming * 2 >= all
+        let (own_naming, own) = own_naming_at(&read, p, &telling, &first_rows);
+        (naming >= 2 && naming * 2 >= all) || (own_naming >= 2 && own_naming * 2 >= own)
     });
-    let set = |v: &[String]| v.iter().cloned().collect::<std::collections::BTreeSet<String>>();
     let (said, lines) = (set(&super::sighted::said_of(&read)), set(&super::sighted::marks_of(&read)));
-    let kept = super::sighted::first_answer(route);
     let first = kept.as_ref().map(|h| (set(&h.said), set(&h.marks)));
     // The first answer again says what it said in both: its values (a statement's figures differ for another company)
     // and its lines (a narrower query's one item, beside the first's list), each no more than a tenth its own. Records
@@ -339,7 +343,6 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
         // with a field every record repeats and the clock left out, more than a tenth of them not the first answer's.
         // Whatever a frame changes on each load (a token, a time, a strip that rotates one promotion) lives outside
         // the records or in fields they all repeat, and never counts. No records place, no standing.
-        let first_rows: std::collections::BTreeSet<String> = kept.as_ref().map(|h| h.rows.iter().cloned().collect()).unwrap_or_default();
         let rows: Vec<String> = super::sighted::rows_of(&read).unwrap_or_default();
         if first_rows.is_empty() || rows.is_empty() {
             return Err("its answer names no value, and holds no records to tell it from the first one's by".into());
@@ -418,6 +421,14 @@ fn says_back_by_records(answer: &serde_json::Value, walked: &serde_json::Value, 
 
 /// How many records `data` holds at `place` (`records_place`'s) that name one of `words`, and how many it holds.
 fn naming_at(data: &serde_json::Value, place: &str, words: &[String]) -> (usize, usize) {
+    let data = &as_records(data);
+    let items = items_at(data, place);
+    let naming = items.iter().filter(|x| names_one(x, words)).count();
+    (naming, items.len())
+}
+
+/// The items of every list `data` holds at `place` (`records_place`'s), down the keys by name.
+fn items_at<'a>(data: &'a serde_json::Value, place: &str) -> Vec<&'a serde_json::Value> {
     fn there<'a>(v: &'a serde_json::Value, path: &[&str], out: &mut Vec<&'a serde_json::Value>) {
         match (path.split_first(), v) {
             (None, serde_json::Value::Array(a)) => out.extend(a.iter()),
@@ -426,12 +437,29 @@ fn naming_at(data: &serde_json::Value, place: &str, words: &[String]) -> (usize,
             _ => {}
         }
     }
-    let data = &as_records(data);
     let mut items = Vec::new();
     let path: Vec<&str> = if place.is_empty() { Vec::new() } else { place.split('/').collect() };
     there(data, &path, &mut items);
-    let naming = items.iter().filter(|x| x.is_object() && words.iter().any(|w| x.to_string().to_lowercase().contains(w.as_str()))).count();
-    (naming, items.len())
+    items
+}
+
+/// Whether `x` is a record that names one of `words`.
+fn names_one(x: &serde_json::Value, words: &[String]) -> bool {
+    x.is_object() && words.iter().any(|w| x.to_string().to_lowercase().contains(w.as_str()))
+}
+
+/// [`naming_at`] over the records of `data` at `place` that the first answer did not hold (`first`, its records by
+/// mark, `sighted::rows_of`): how many of them name one of `words`, and how many there are. A record both answers hold
+/// is the page's frame (its menus, its footer, its links to the rest of the site), the same whatever was asked: a page
+/// read whole keeps its own results among a hundred such links, and only the records that are not the first answer's
+/// are this value's.
+fn own_naming_at(data: &serde_json::Value, place: &str, words: &[String], first: &std::collections::BTreeSet<String>) -> (usize, usize) {
+    let data = &as_records(data);
+    let items: Vec<&serde_json::Value> = items_at(data, place).into_iter().filter(|x| x.is_object()).collect();
+    let records: Vec<&serde_json::Map<String, serde_json::Value>> = items.iter().filter_map(|x| x.as_object()).collect();
+    let marks = super::sighted::row_marks(&records);
+    let own: Vec<&serde_json::Value> = items.into_iter().zip(&marks).filter(|(_, m)| !first.contains(*m)).map(|(x, _)| x).collect();
+    (own.iter().filter(|x| names_one(x, words)).count(), own.len())
 }
 
 /// An answer as its records, for comparing: text a site serves as markup data (a feed, an XML list, often one line) is
@@ -1696,6 +1724,32 @@ mod tests {
         super::super::sighted::called(&route, &HashMap::new(), Some(&page("brass")), true, 40, 0);
         assert!(by_its_call(&route, &glass(), &page("glass")).is_ok(), "the new value's records, in the same page");
         assert_eq!(by_its_call(&route, &glass(), &page("brass")), Err("its answer is the first value's records again".into()), "deaf: the first value's records, in the same page");
+    }
+
+    /// A page read whole holds its results among the links of its frame (its menus, its footer, the rest of the site),
+    /// the same links for every value: a hundred beside eight results, so fewer than half its links name the value
+    /// whatever it found. Its own records are the links the first value's page did not hold: where those name the new
+    /// value, the call says it back by its records and stands, with no browser. Live, a location search's page (8
+    /// results among 112 links) and a site search's (26 among 150) went to the browser for every second value, and the
+    /// browser's walk replaced the route. The first value's page again, or the frame alone, is still in doubt.
+    #[test]
+    fn a_pages_own_records_say_the_new_value_back_among_the_links_of_its_frame() {
+        store::scratch_home("calls-first-page-frame");
+        let frame: Vec<serde_json::Value> = (0..100).map(|n| serde_json::json!({ "text": format!("Site section {n}"), "url": format!("https://shop.example/section/{n}") })).collect();
+        let page = |word: &str, found: usize| {
+            let mut links = frame.clone();
+            links.extend((0..found).map(|n| serde_json::json!({ "text": format!("{word} place {n}, region {n}"), "url": format!("https://shop.example/place?key={word}-{n}") })));
+            serde_json::json!({ "title": "Find your place | Shop", "text": format!("Results for {word}\nSite section 1\nSite section 2"), "links": links })
+        };
+        let route = route();
+        super::super::sighted::called(&route, &HashMap::new(), Some(&page("brass", 8)), true, 40, 0);
+        let (naming, all) = naming_at(&page("glass", 8), "links", &["glass".into()]);
+        assert!(naming * 2 < all, "the frame drowns the page's own records: {naming} of {all}");
+        let (place, said) = by_its_call(&route, &glass(), &page("glass", 8)).expect("the page's own records name the new value");
+        assert_eq!((place.as_deref(), said.as_str()), (Some("links"), "glass"));
+        assert_eq!(by_its_call(&route, &glass(), &page("brass", 8)), Err("its answer is the first value's records again".into()), "deaf: the first value's page");
+        assert!(by_its_call(&route, &glass(), &page("glass", 0)).is_err(), "the frame alone, the value said only in its heading");
+        assert!(by_its_call(&route, &glass(), &page("glass", 1)).is_err(), "one record of its own is no list of them");
     }
 
     /// A value that names a thing (an id: a digit in it) is said back by the thing's own record once: such an answer

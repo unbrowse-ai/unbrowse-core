@@ -241,8 +241,16 @@ pub fn rows_of(data: &serde_json::Value) -> Option<Vec<String>> {
     let mut best = None;
     lists(&read, 0, &mut best);
     let records: Vec<&serde_json::Map<String, serde_json::Value>> = best?.iter().filter_map(serde_json::Value::as_object).collect();
+    let mut out = row_marks(&records);
+    out.sort();
+    Some(out)
+}
+
+/// Each of `records`' marks, in their order, as [`rows_of`] marks them: over its values, a field every record repeats
+/// and a reading of the clock left out.
+pub fn row_marks(records: &[&serde_json::Map<String, serde_json::Value>]) -> Vec<String> {
     let repeated = |k: &str, v: &serde_json::Value| records.iter().all(|r| r.get(k) == Some(v));
-    let mut out: Vec<String> = records
+    records
         .iter()
         .map(|r| {
             let mut values: Vec<String> = Vec::new();
@@ -254,9 +262,7 @@ pub fn rows_of(data: &serde_json::Value) -> Option<Vec<String>> {
             values.sort();
             mark(&values.join("\u{1f}"))
         })
-        .collect();
-    out.sort();
-    Some(out)
+        .collect()
 }
 
 /// The texts and numbers `v` holds, trimmed, a reading of the clock aside.
