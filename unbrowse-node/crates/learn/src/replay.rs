@@ -1387,7 +1387,7 @@ fn realize(
                         // state it renders) is not the call failing, as a browser's page holds what its own load gave
                         // it. The value is the walk's, never one made up, and holds no word the page was asked.
                         _ if step.fallback(&f.loc).is_some() => {
-                            eprintln!("   [replay] step {} {:?}: the answer does not hold it, so it is sent as the walk read it", n + 1, &f.loc);
+                            eprintln!("   [replay] step {} {:?}: the answer does not hold it, so it is sent as the walk read it", n + 1, f.loc);
                             step.fallback(&f.loc).expect("just asked").to_string()
                         }
                         _ => {
