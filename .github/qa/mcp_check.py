@@ -189,7 +189,7 @@ class Schemas:
         validator = jsonschema.Draft202012Validator(schema)
         self.checked.add(tool)
         new = []
-        for problem in (schema_problem(e) for e in validator.iter_errors(body)):
+        for problem in (schema_problem(leaf) for e in validator.iter_errors(body) for leaf in leaves(e)):
             known = next((words for words in self.drift.get(tool, []) if words in problem), None)
             if known:
                 self.seen.add((tool, known))
@@ -203,13 +203,32 @@ class Schemas:
                 for words in all_words if (tool, words) not in self.seen]  # fmt: skip
 
 
+def closest_branch(errors):
+    """The errors of the branch the reply meant: not one whose tag (an enum or const a level down, `how`) it
+    fails, and of those the one with fewest errors. jsonschema's best_match picks by a general weight, and named a
+    `network` branch's missing `entry` for a reply that said `how: learned`."""
+    branches = {}
+    for e in errors:
+        branches.setdefault(e.relative_schema_path[0] if e.relative_schema_path else None, []).append(e)
+    meant = [errs for errs in branches.values() if not any(e.validator in ("enum", "const") and len(e.relative_path) <= 1 for e in errs)]
+    if not meant:
+        return None
+    return min(meant, key=len)
+
+
+def leaves(error):
+    """Each separate way a reply leaves its schema, one problem each, so a known one in the baseline hides no other."""
+    if not error.context:
+        return [error]
+    from jsonschema.exceptions import best_match
+
+    branch = closest_branch(error.context) or [best_match(error.context)]
+    return [leaf for e in branch for leaf in leaves(e)]
+
+
 def schema_problem(error):
     """Where a reply leaves its schema and what about it, short. jsonschema's own message opens with the whole value it
     rejects, so a large reply hid the reason past the cut (UNB-235: "reply breaks its schema at /: {'how': ...")."""
-    from jsonschema.exceptions import best_match
-
-    if error.context:  # anyOf / oneOf: the branch that came closest says what is wrong
-        error = best_match(error.context)
     shown = repr(error.instance)
     message = error.message.replace(shown, f"the {type(error.instance).__name__}") if len(shown) > 60 else error.message
     where = "/" + "/".join(map(str, error.absolute_path))
@@ -399,7 +418,7 @@ def journey(mcp, plan, tools, steps, chrome, shots, schemas):
             problems.append(f"no screenshot: {why}")
         steps.append({
             "part": "journey", "id": step["id"], "tool": step["tool"], "pass": not problems, "problems": problems, "ms": ms,
-            "note": step.get("what", ""), "reply": text[:600], "shot": shot.name if shot else None, "shot_source": source,
+            "note": step.get("what", ""), "reply": text if problems else text[:600], "shot": shot.name if shot else None, "shot_source": source,
         })  # fmt: skip
     listed = {t.get("name") for t in tools}
     waived = plan.get("waived") or {}

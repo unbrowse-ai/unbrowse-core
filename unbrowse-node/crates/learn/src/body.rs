@@ -145,6 +145,12 @@ fn ways_of(graph: &Graph, step: &Step, loc: &Loc, class: &Class, open: &mut bool
                 Loc::Header(_) if matches!(origin.at, At::Header { .. }) => ways.push(nothing(Some(origin.exchange))),
                 _ => {}
             }
+            // And the last way: what the walk read for it, where a fresh answer does not hold the place, kept by the
+            // graph (`Step::fallback`). A page's own load is what a browser would have had; a value the walk really
+            // read is no value made up, so a call for another word is not refused for one the page left out.
+            if let Some(seen) = step.fallback(loc) {
+                ways.push(way(0, Expr::text(seen)));
+            }
             ways
         }
         // The page's own code makes it, and the step's request is the page's (rung 3 and below): nothing of this
@@ -665,6 +671,7 @@ fn graph_step(body: &route::Route, step: &route::Step) -> Result<(Step, Vec<bool
     let mut fields: Vec<Field> = Vec::new();
     let mut held: Vec<Held> = Vec::new();
     let mut by_its_ways: Vec<bool> = Vec::new();
+    let mut fallbacks: Vec<(Loc, String)> = Vec::new();
     for hole in &step.holes {
         let (class, h) = match hole.ways.as_slice() {
             [] => return Err(here(Some(&hole.at), "a hole with no way to fill it", String::new())),
@@ -672,6 +679,13 @@ fn graph_step(body: &route::Route, step: &route::Step) -> Result<(Step, Vec<bool
             // graph's own below.
             [first, ..] => class_of(body, hole, &first.expr).map_err(|(why, detail)| here(Some(&hole.at), why, detail))?,
         };
+        // The walk's own reading of a value the first way reads, where the body keeps it as its second way: a graph
+        // keeps it too (`ways_of`, `replay::realize`), so both learners say one hole alike.
+        if matches!(&class, Class::Derived { .. }) {
+            if let Some(Expr::Text { is }) = hole.ways.get(1).map(|w| &w.expr) {
+                fallbacks.push((loc_of(&hole.at), is.clone()));
+            }
+        }
         by_its_ways.push(h.is_empty() && !matches!(class, Class::Fresh { .. }));
         fields.push(Field { loc: loc_of(&hole.at), class });
         held.extend(h);
@@ -744,6 +758,7 @@ fn graph_step(body: &route::Route, step: &route::Step) -> Result<(Step, Vec<bool
         foreign: false,
         held,
         reads_page: is_answer && body.answer.page,
+        fallbacks,
     };
     Ok((graph_step, by_its_ways))
 }
@@ -1128,6 +1143,7 @@ pub fn skeleton(body: &route::Route) -> Graph {
             foreign: false,
             held: Vec::new(),
             reads_page: step.id == body.answer.step && body.answer.page,
+            fallbacks: Vec::new(),
         };
         // Whether it writes, as the body says. A step the body says writes, which the ledger's rule would read as one
         // that only asks, is held to its method, as the rule holds a step that is someone else's.

@@ -11,7 +11,7 @@ with what you saw. Anything else that doesn't work is `fail`, with the reply tha
 
 ## Checks
 
-1. **do learns, then calls.** `unbrowse_do` with goal `top stories` and url `https://news.ycombinator.com/`. The
+1. **do learns, then calls.** `unbrowse_do` with goal `top stories` and url `https://lobste.rs/`. The
    reply's `how` is `learned` or `called`, and `result` holds stories (titles you can read). Then the same
    `unbrowse_do` again: `how` is now `called`, with the same kind of result.
 2. **search finds what was learned.** `unbrowse_search` for `top stories` lists the route check 1 used.
@@ -70,11 +70,11 @@ with what you saw. Anything else that doesn't work is `fail`, with the reply tha
     path) and no `qa@example.com`, no `auth=`, no `p=2` and no `AbCdEf123456GhIjKl`. Then the same `unbrowse_report`
     again: `off` again, never `queued` or `already_sent`.
 13. **a route judged wrong for a page is passed over there.** `unbrowse_judge` the route check 1 used, verdict
-    `wrong`, url `https://news.ycombinator.com/`, why `qa: judged wrong to check it is passed over`. The reply's
+    `wrong`, url `https://lobste.rs/`, why `qa: judged wrong to check it is passed over`. The reply's
     `judged.wrong_pages` holds that page and `next` says what happens. Then check 1's `unbrowse_do` again: its
     `route_failed` names that route with the agent's why, and `how` isn't `called` with it (the page is learned
     afresh, or opened for hands). `unbrowse_judge` the same route, verdict `right`, url
-    `https://news.ycombinator.com/`: `judged.wrong_pages` no longer holds it, and check 1's `unbrowse_do` is `called`
+    `https://lobste.rs/`: `judged.wrong_pages` no longer holds it, and check 1's `unbrowse_do` is `called`
     again. `unbrowse_judge` with verdict `wrong` and no url or what is refused, saying what it needs.
 
 ## Pictures
