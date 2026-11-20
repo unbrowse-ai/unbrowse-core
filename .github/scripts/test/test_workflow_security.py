@@ -480,6 +480,42 @@ class WorkflowSecurityTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             _evaluate("fromJSON(github.event.x)", False, True)
 
+    def test_the_dashboard_key_is_held_by_one_step_and_never_reaches_a_pull_request(self):
+        # UNB-250: runs post their numbers to the test dashboard with DASHBOARD_INGEST_KEY. One step holds it; it runs
+        # this repository's collector from a trusted checkout, installs nothing, and posts no pull request's run.
+        wf = ROOT / ".github/workflows"
+        holders = sorted(p.name for p in wf.glob("*.y*ml") if "secrets.DASHBOARD_INGEST_KEY" in p.read_text())
+        self.assertEqual(holders, ["dashboard-post.yml", "dashboard.yml", "gate-bank.yml", "qa.yml"])
+        post = yaml.safe_load((wf / "dashboard-post.yml").read_text())
+        self.assertEqual(list(_triggers(post)), ["workflow_call"])
+        self.assertEqual(list(post["jobs"]), ["post"])
+        job = post["jobs"]["post"]
+        self.assertEqual(job["permissions"], {"actions": "read", "contents": "read"})
+        checkouts = [s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+        self.assertEqual(len(checkouts), 1)
+        self.assertNotIn("ref", checkouts[0].get("with") or {})
+        self.assertIs((checkouts[0].get("with") or {}).get("persist-credentials"), False)
+        keyed = [s for s in job["steps"] if "DASHBOARD_INGEST_KEY" in str(s)]
+        self.assertEqual(len(keyed), 1)
+        self.assertRegex(keyed[0]["run"], r"node unbrowse-dashboard/collect/collect\.mjs run ")
+        self.assertNotRegex(keyed[0]["run"], r"\b(?:npm|npx|bun|pip|yarn|pnpm|curl|wget)\b")
+        for line in keyed[0]["run"].splitlines():
+            if "collect.mjs" in line:
+                self.assertIn("--soft", line, "a dashboard that is down must not turn a run red")
+        feed = yaml.safe_load((wf / "dashboard.yml").read_text())
+        on = _triggers(feed)
+        self.assertEqual(list(on), ["workflow_run"])
+        self.assertEqual(on["workflow_run"]["branches"], ["staging", "main"])
+        cond = feed["jobs"]["post"]["if"]
+        self.assertNotIn("||", cond)
+        self.assertIn("github.event.workflow_run.event != 'pull_request'", cond)
+        self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", cond)
+        for name in ("qa.yml", "gate-bank.yml"):
+            doc = yaml.safe_load((wf / name).read_text())
+            self.assertFalse(any(t.startswith("pull_request") for t in _triggers(doc)), name)
+            self.assertEqual(doc["jobs"]["dashboard"]["uses"], "./.github/workflows/dashboard-post.yml", name)
+            self.assertEqual(doc["jobs"]["dashboard"]["permissions"], {"actions": "read", "contents": "read"}, name)
+
 
 if __name__ == "__main__":
     unittest.main()
