@@ -260,7 +260,8 @@ class WorkflowSecurityTest(unittest.TestCase):
         for path in workflows:
             for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
                 steps = [s for s in job.get("steps", []) if isinstance(s, dict)]
-                if not any(str(s.get("uses", "")).startswith("anthropics/claude-code-action@") for s in steps):
+                # An agent runs through the action or the pinned CLI (Claude QA moved to the CLI: the action takes no push).
+                if not any(str(s.get("uses", "")).startswith("anthropics/claude-code-action@") or ".github/tools/claude-cli/node_modules/.bin/claude\" -p" in str(s.get("run", "")) or "\"$cli\" -p" in str(s.get("run", "")) for s in steps):
                     continue
                 where = f"{path.name}: job {name}"
                 for step in steps:
