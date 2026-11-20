@@ -1382,6 +1382,14 @@ fn realize(
                         // the page, which hands over the page and not its headers. The header goes unsent, and the
                         // site says whether it needed it; a call refused for it fails as any refused call does.
                         Loc::Header(_) if matches!(origin.at, crate::provenance::At::Header { .. }) && responses.contains_key(&origin.exchange) => continue,
+                        // The walk's own reading, where the graph keeps it (`Step::fallback`): a value of the page's
+                        // own load that a later load leaves out (an experiment's code, a visitor's id, a piece of the
+                        // state it renders) is not the call failing, as a browser's page holds what its own load gave
+                        // it. The value is the walk's, never one made up, and holds no word the page was asked.
+                        _ if step.fallback(&f.loc).is_some() => {
+                            eprintln!("   [replay] step {} {:?}: the answer does not hold it, so it is sent as the walk read it", n + 1, &f.loc);
+                            step.fallback(&f.loc).expect("just asked").to_string()
+                        }
                         _ => {
                             // Name what a page that answered didn't hold: a page whose state moved is diagnosed from
                             // the pointer, not from the step it landed in. (A step with no answer yet is the fast
