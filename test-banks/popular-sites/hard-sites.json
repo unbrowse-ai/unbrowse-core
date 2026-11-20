@@ -256,6 +256,14 @@
       "pinned": false,
       "seen": "WON 2026-11-21 (wave2, isolated node): jobs search (glassdoor.sg). Route 464281a8b02956b4 BROWSERLESS browser:false ok:true (1021/1143ms). Twenty-seventh browserless win.",
       "date": "2026-11-21"
+    },
+    {
+      "site": "easyjet.com",
+      "gate": "challenge_or_denial (HTTP pass)",
+      "status": "won",
+      "pinned": false,
+      "seen": "WON 2026-11-21 (wave2, isolated node): flights/destinations. Route 9b283cd64b6e3192 BROWSERLESS browser:false ok:true (1466/1980ms). Twenty-eighth browserless win.",
+      "date": "2026-11-21"
     }
   ]
 }
