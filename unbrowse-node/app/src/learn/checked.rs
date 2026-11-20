@@ -72,6 +72,10 @@ pub(super) fn checked_with(route: &Route, offered: &[String], jar: &HashMap<Stri
     if route.inputs.iter().any(|i| i.secret) {
         return unchanged("[verify] by example: not checked, the route sends a secret".into());
     }
+    // Held, the route stands as walked and the site is asked nothing: the four tests are asked only to shrink by.
+    if super::own_asks::held_at(super::own_asks::Ask::Shrink, "learn::checked::checked_with") {
+        return unchanged("[verify] by example: not checked, shrinking is held (UNBROWSE_NO_SHRINK)".into());
+    }
     // What the site says of its asks comes first: one that has few left is asked nothing.
     if !spares(route, CHECK_ASKS as u64) {
         return unchanged("[verify] by example: not checked, the site says it has few asks left".into());
@@ -83,7 +87,15 @@ pub(super) fn checked_with(route: &Route, offered: &[String], jar: &HashMap<Stri
     // was asked. Where the second look heard none, the words the page offers, asked in turn by the trial's own reader
     // (`trial::says_back`) until one is said back, while the budget still holds the four tests after it.
     let asked: Vec<String> = walked.values().cloned().collect();
+    // A slot whose kind the body says (a date, a listed word) is the one a second value of that kind goes in, and the
+    // answer is read for it in any form the route writes it (`meaning::says_back`): the trial's reader holds words.
+    let kinded = unbrowse_learn::lab::meaning::kind_slots(&body).into_iter().map(|(name, _)| name).find(|name| walked.contains_key(name));
     let in_the_words = |word: &str| -> Option<HashMap<String, String>> {
+        if let Some(slot) = &kinded {
+            let mut second = walked.clone();
+            second.insert(slot.clone(), word.to_string());
+            return Some(second);
+        }
         let words = words_asked(route, &asked);
         (!words.is_empty()).then(|| {
             let mut second = walked.clone();
@@ -105,6 +117,14 @@ pub(super) fn checked_with(route: &Route, offered: &[String], jar: &HashMap<Stri
                     break;
                 }
                 asked_for.push(word.clone());
+                if let (Some(slot), Some(inputs)) = (&kinded, in_the_words(word)) {
+                    let answer = unbrowse_learn::lab::call::call(&body, &inputs, jar, now, &mut counting).ok().and_then(|c| unbrowse_learn::lab::answer::answer_of(&c.answer));
+                    if answer.is_some_and(|a| unbrowse_learn::lab::meaning::says_back(&body, slot, word, &a)) {
+                        found = Some(inputs);
+                        break;
+                    }
+                    continue;
+                }
                 let mut answers = |_: &unbrowse_learn::Graph, inputs: &HashMap<String, String>| {
                     unbrowse_learn::lab::call::call(&body, inputs, jar, now, &mut counting).ok().and_then(|c| unbrowse_learn::lab::answer::answer_of(&c.answer))
                 };
@@ -151,6 +171,7 @@ pub(super) fn checked_with(route: &Route, offered: &[String], jar: &HashMap<Stri
             }
         }
         graph = shrink::left_out_of(&route.graph, &shrunk.tried);
+        super::own_asks::say_left_out(&route.graph, &graph);
     }
     checked.asks = counting.asks;
     let tests = if verdict.checks.iter().all(|(_, o)| o.held()) {
@@ -277,6 +298,7 @@ mod tests {
     /// four tests and shrinking are held to. Shrinking then runs, and leaves out the header the site does not read.
     #[test]
     fn the_check_finds_a_second_word_the_page_offers_when_the_trial_heard_none() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         store::scratch_home("checked-finds-a-word");
         let (mut route, first) = learned_from("offers.shop.example", &|word| vec![walked("GET", &format!("https://offers.shop.example/api/search?q={word}"), &[("x-client", "web")], &offering(word), false)]);
         route.heard.said_back = None;
@@ -296,6 +318,7 @@ mod tests {
     /// words tried; nothing is shrunk.
     #[test]
     fn the_check_names_the_words_it_tried_when_none_is_said_back() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         store::scratch_home("checked-names-words");
         let (mut route, first) = learned_from("deaf.shop.example", &|word| vec![walked("GET", &format!("https://deaf.shop.example/api/search?q={word}"), &[], &offering(word), false)]);
         route.heard.said_back = None;
@@ -313,6 +336,7 @@ mod tests {
     /// out without it: the site answers the walk's word and a second word as themselves with it gone.
     #[test]
     fn a_learned_route_whose_token_step_nothing_reads_comes_out_without_it() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         store::scratch_home("checked-token-step");
         // The token differs on each walk, and each walk's search sends its own: the search reads it from the token step.
         let token = |word: &str| if word == "lamp" { "tok_9f8e7d6c5b4a3210" } else { "tok_1a2b3c4d5e6f7a8b" };
@@ -341,6 +365,7 @@ mod tests {
     /// as the classifier reads it, and comes from the jar.)
     #[test]
     fn a_part_the_site_refuses_without_is_kept() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         store::scratch_home("checked-kept");
         let route = learned("kept.shop.example", &|word| vec![walked("GET", &format!("https://kept.shop.example/api/search?q={word}"), &[("x-app", "web")], &records(word), false)]);
         let mut site = Shop { needs: |built: &unbrowse_learn::route::Built| header(built, "x-app").as_deref() == Some("web"), asked: Vec::new() };
@@ -354,6 +379,7 @@ mod tests {
     /// A site that says it has few asks left is asked nothing: the check is not made.
     #[test]
     fn a_site_that_says_it_has_few_asks_left_is_asked_nothing() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         store::scratch_home("checked-few-asks");
         let route = learned("few.shop.example", &|word| vec![walked("GET", &format!("https://few.shop.example/api/search?q={word}"), &[], &records(word), false)]);
         let mut said = walked("GET", "https://few.shop.example/api/search", &[], "{}", false);
@@ -375,5 +401,62 @@ mod tests {
         let checking = checked_with(&route, &[], &HashMap::new(), 1, &mut site);
         assert!(site.asked.is_empty(), "asked {:?}", site.asked);
         assert!(checking.said.contains("writes") && checking.route.checked.is_none(), "{}", checking.said);
+    }
+
+    /// A shop on this machine that answers each word of a search with records of its own, and a nonsense word with
+    /// an empty list. Counts what it is asked.
+    fn a_shop() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let target = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                let word = url::Url::parse(&format!("http://shop.example{target}")).ok().and_then(|u| u.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned())).unwrap_or_default();
+                let body = if word.chars().any(|c| "aeiou".contains(c)) { records(&word) } else { r#"{"results":[]}"#.to_string() };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (port, seen)
+    }
+
+    /// The route is checked by the live site over the route's own transport: the four tests are asked of the shop, the
+    /// answer is kept on the route, and what the shop was asked stays within the budget.
+    #[test]
+    fn a_route_is_checked_by_the_site_over_its_own_transport() {
+        let _old = crate::learn::own_asks::as_the_old_node();
+        store::scratch_home("checked-live");
+        let (port, seen) = a_shop();
+        let mut route = learned("live.shop.example", &|word| vec![walked("GET", &format!("https://live.shop.example/api/search?q={word}"), &[], &records(word), false)]);
+        let text = serde_json::to_string(&route.graph).unwrap().replace("https://live.shop.example", &format!("http://127.0.0.1:{port}"));
+        route.graph = serde_json::from_str(&text).unwrap();
+        let checking = checked_by_the_site(&route, None, &[]);
+        let checked = checking.route.checked.clone().expect("what the site said is kept");
+        assert!(checking.said.starts_with("[verify] by example: the four tests held"), "{}", checking.said);
+        assert!(checked.asks >= 3 && checked.asks <= CHECK_ASKS, "{}", checked.asks);
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), checked.asks, "every ask went to the shop, once");
+    }
+
+    /// A route that sends a secret is not checked (a learn does not open the vault), and with shrinking held the site
+    /// is asked nothing; each says why.
+    #[test]
+    fn a_route_with_a_secret_or_a_held_shrink_is_not_checked() {
+        store::scratch_home("checked-secret");
+        let mut route = learned("secret.shop.example", &|word| vec![walked("GET", &format!("https://secret.shop.example/api/search?q={word}"), &[], &records(word), false)]);
+        let mut site = Shop { needs: |_: &unbrowse_learn::route::Built| true, asked: Vec::new() };
+        let (held, said) = crate::learn::own_asks::holding(crate::learn::own_asks::Ask::Shrink, || checked_with(&route, &[], &HashMap::new(), 1, &mut site));
+        assert!(held.said.contains("shrinking is held") && held.route.checked.is_none(), "{}", held.said);
+        assert_eq!(said, vec!["   [own-ask] held: shrink at learn::checked::checked_with".to_string()]);
+        route.inputs[0].secret = true;
+        let checking = checked_with(&route, &[], &HashMap::new(), 1, &mut site);
+        assert!(checking.said.contains("sends a secret") && checking.route.checked.is_none(), "{}", checking.said);
+        assert!(site.asked.is_empty(), "asked {:?}", site.asked);
     }
 }

@@ -114,11 +114,35 @@ So to ship a release:
 
 4. Watch it (`gh run watch`), then check the release page and `npm view unbrowse version`.
 
+**The promotion gate (UNB-208).** A tag publishes only when the tree it ships has 98% line coverage or more in each of
+`unbrowse-node`, `unbrowse-browser/core`, `unbrowse-browser/cli` and both SDKs, and its whole task bank lost no task the
+last promoted build had right, holds no confident wrong answer, and passes at least as many tasks as that build did
+(`test-banks/gate/promoted.json`, the floor). release.yml's `version` job runs it before anything is built
+(`.github/scripts/promotion-gate.sh`), reading the artifacts CI kept for that tree when the release branch was pushed:
+`coverage-summary-<tree>` (coverage.yml) and `gate-bank-full-<tree>` (gate-bank.yml, the whole bank, a few hours on
+macOS). A pull request into `main` shows the same verdict (promotion-gate.yml). When it refuses it names each rule
+unmet; nothing ships until the release branch meets them. A changed task verdict is re-read by hand, one site at a
+time, and recorded in `test-banks/gate/rereads.json` before it is called a regression or cleared. After a release goes
+out, record its bank run as the new floor in a pull request: `python3 .github/scripts/promotion_gate.py record
+--bank-results results.jsonl --build vX.Y.Z --out test-banks/gate/promoted.json`. Exclusions from the coverage count
+are in `docs/COVERAGE-EXCLUSIONS.md`, each approved by Lewis.
+
 To release a ref again (a new run, so a new prerelease number), run it by hand on that ref:
 `gh workflow run release.yml --repo unbrowse-ai/unbrowse-core --ref release/X.Y`.
 
 A pull request that changes the release workflow or its scripts gets a dry run: everything is built and packed, and
 nothing is published.
+
+To prove the keys sign in a repository or environment before anything ships there (a move, a new key), run it by hand
+with `dry_run`: every job up to the publish runs with the keys, npm lacking a package is a warning, and nothing goes to
+npm or a GitHub release: `gh workflow run release.yml --repo unbrowse-ai/unbrowse --ref staging -f dry_run=true`.
+
+The public repository `unbrowse-ai/unbrowse` gets core's tree as one squashed commit per sync, through a pull request,
+without the paths in `.github/public-tree-exclude`. Today that is `unbrowse-settlement/`: the contracts' sources,
+tests and deploy scripts stay private, in `unbrowse-ai/unbrowse-settlement` and here. The node's compiled contracts
+(`unbrowse-node/app/contracts/`) stay in the public tree, since the node deploys and checks deployments from them.
+The contracts' CI jobs run only in unbrowse-core, and `papers/params_check.py` reports their sites as PRIVATE where
+the folder is absent.
 
 | Job | Runner | Does |
 |---|---|---|
@@ -179,7 +203,8 @@ one before it, and starts a clock of its own. So stable moves at most every two 
 skipped, and whatever reaches stable ran on canary for two unhalted days.
 
 A release candidate (`X.Y.P-rc.N`) is pre-production: it runs on canary but never reaches stable, by the daily refresh
-or by `promote`. It holds canary only until something newer comes, which takes canary at once, since its clock counts
+or by `promote`. A candidate made before stable's first release (13.0.0-rc.N ahead of 13.0.0) publishes no
+`@unbrowse/updates` at all: it reaches npm's `next` tag alone, and its nodes read no channel until the release. It holds canary only until something newer comes, which takes canary at once, since its clock counts
 toward nothing. A tagged release queues behind the releases ahead of it alone, never behind a candidate, and a
 candidate never takes a release's place in `waiting`: one made while a release waits is dropped, and the next
 candidate after it goes out. Replaying the first 52 tags
@@ -354,7 +379,7 @@ read instead from `~/.unbrowse/networks/<name>.json` when that exists (`chain::n
 |---|---|---|
 | `chain_id` | 5042002 | 5042 |
 | `registry_from` (the block ERC-8004 registrations are read from) | 69,700,000 | 28,500,000 |
-| `deployment` | `null`: the deployment of the contracts before route coins (Settlement `0xdb93…272f`, 6 November 2026) is no longer read, and the route-coin contracts are not deployed yet | `null` |
+| `deployment` | the route-coin set, deployed 16 November 2026 from block 72,543,263 (Settlement `0x69b3…1567`, RouteCoins `0x4613…6693`, CoinStakes `0xea74…44d3`, test UNB `0x74f0…850e`, stand-in pool `0x2051…c698`); the route-coin set deployed 18 November 2026 from the older contracts (Settlement `0x2043…1ca5`, block 72,792,533) and the one before route coins (Settlement `0xdb93…272f`) are not read: this build's code is not on them | `null` |
 | `existing.usdc` | Arc's USDC, `0x3600…0000` | Arc's USDC, `0x3600…0000` |
 | `existing.unb` | `null`: the deploy makes a test UNB | `null`: named on the deploying machine with `UNBROWSE_ARC_MAINNET_UNB` |
 | `existing.pool` | `null`: the deploy makes a stand-in pool | `null`: the same |
@@ -536,12 +561,17 @@ shows where a domain stands. A node has no domain duty to turn on.
 
 ---
 
-## 4. No sponsor
+## 4. Unbrowse pays its members' gas
 
-There is no sponsor and no faucet to set up (spec §76): every write is paid by its writer in USDC on Arc. A node that
-only earns needs a few cents of USDC once, for its identity; when its key can't pay its gas, the sign-in page offers
-the owner one transfer from their own wallet (`fund=<chain id>`, [MONEY.md](MONEY.md) §5). Nothing the operator runs
-holds or pays out USDC.
+Unbrowse gasses the nodes of owners signed in with Privy (Lewis, 18 November 2026: "the whole point is to make it
+frictionless, so that we gas our users"; this replaces spec §76's "no sponsor"). The RPC gateway (`unbrowse-rpc`,
+`rpc.unbrowse.ai`) does it: the first time a member node reads a network there holding less than 0.05 USDC, it is sent
+0.10 USDC from the gas wallet, once a node a network, at most 20 USDC a network a day (`unbrowse-rpc/src/drip.js`). On
+Arc the gas is USDC, so that pays the identity's registration (about 0.025) and many writes after. The sign-in page asks
+the owner for nothing. A node that isn't a member (its owner never signed in) still pays its own gas.
+
+The gas wallet is the `GAS_KEY` secret of each gateway Worker, made in the operator's keychain (`unbrowse-gas` / `arc`);
+fund it on each network and watch its balance (§8). Arc testnet's was first funded on 18 November 2026 (3 USDC).
 
 ---
 
@@ -590,6 +620,9 @@ jobs that can't.
 | `ci.yml` (CI) | push to `main`, `staging` or `release/**`, pull requests, by hand | `sdk-typescript`, `sdk-python` (3.9, 3.13), `ui`, `telemetry`, `settlement` on `blacksmith-2vcpu-ubuntu-2404`; `engine` on `blacksmith-4vcpu-ubuntu-2404`; `node` and `window` on `blacksmith-6vcpu-macos-latest`; `elsewhere` on `blacksmith-4vcpu-ubuntu-2204` and `blacksmith-4vcpu-windows-2025` |
 | `release.yml` (Release) | CI passing on a push to `staging` or `release/**`, a pushed `vX.Y.Z` tag, by hand | §2 |
 | `main-source-guard.yml` | pull requests into `main` or `release/**` | fails one into `main` from anything but `release/*`, and one into a release branch not titled `fix:` |
+| `coverage.yml` (Coverage) | pull requests into `staging`, `release/**` or `main`; pushes to `staging` and `release/**`; by hand | line coverage per part: `rust-node` on `blacksmith-8vcpu-ubuntu-2404`, `rust-browser` on `blacksmith-4vcpu-ubuntu-2404`, the SDKs and the contracts (reported apart) on `blacksmith-2vcpu-ubuntu-2404`; posts one comment on a pull request and never blocks it; keeps `coverage-summary-<tree>` for the promotion gate |
+| `gate-bank.yml` (Gate bank) | push to `staging` (the six-task slice), nightly on staging and every push to `release/**` (the whole bank), by hand | the task gate's bank through a scratch node's MCP, a model as client and judge, on `blacksmith-6vcpu-macos-latest`; no pull request starts it (it holds a model credential); keeps `gate-bank-<scope>-<tree>` |
+| `promotion-gate.yml` (Promotion gate) | pull requests, pushes to `staging` and `release/**` | the gate's own tests and its refusal of staging as measured on 17 Nov 2026; on a pull request into `main`, the gate's verdict on the release branch's tree |
 | `qa.yml` | nightly on staging, by hand | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
 | `claude.yml`, `claude-review.yml` | `@claude` mentions, pull requests | `blacksmith-2vcpu-ubuntu-2404` |
 
@@ -690,7 +723,7 @@ systemctl --user status unbrowse-node
   written over or read by the node. To restore a file an older build emptied:
   1. Stop the node (quit the app, or `systemctl --user stop unbrowse-node`).
   2. Copy the kept bytes back: `cp -p ~/.unbrowse/vault.json.v0 ~/.unbrowse/vault.json`, and the same for each file
-     that read as empty (`cards.json`, `passkeys.json`, `held.json`, `vault.sealed.json`, jars).
+     that read as empty (`cards.json`, `passkeys.json`, `held.json`, `vault.sealed.json`, `vault.sealed.keychain.json`, jars).
   3. Start the node of this release or later. It reads the file forward again; its copy stays as it was.
 
   The copy is what the file held the first time a node read it forward; anything added under the newer release since
@@ -730,6 +763,7 @@ export BINDGEN_EXTRA_CLANG_ARGS="-isystem $Z/include \
 
 | Role | Key | Fund it with | Why |
 |---|---|---|---|
+| Gas wallet | `GAS_KEY` of the `unbrowse-rpc` Workers (keychain `unbrowse-gas` / `arc`, `0x60a3…7e05`) | USDC on each network: 0.10 a new member node, at most 20 a day | Unbrowse pays its members' gas (§4); it holds nothing else and has no power on chain |
 | Deployer | the root key of the node that runs `chain deploy` | gas (the deploy checks for 2.25 USDC at 25 gwei before it starts, and uses less), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It has no power afterwards: the pool, the DNSSEC trust anchors, the escrow wait and every route-coin number are fixed at deployment, and no function is its alone (R10.3, R1.10) |
 | The curves' fee recipient | `UNBROWSE_<NETWORK>_FEE_RECIPIENT`, else the deployer; must be named on mainnet (§3) | nothing | the 1% trade fee of every route coin accrues to it, for good, and it has no other power. Nobody takes a share of fetch fees |
 | Each node's key | the node's root key | nothing while local. Signed in on a live chain: a few cents of USDC once for its identity, from its owner (the sign-in page offers the transfer), and its deposit when its agents pay others | its writes, deposits and fees |

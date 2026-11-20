@@ -5762,7 +5762,7 @@ async fn e2e_click_reports_covering_overlay() {
     assert_eq!(resp["success"], false, "covered target should fail: {resp}");
     let error = resp["error"].as_str().unwrap_or_default();
     assert!(
-        error.contains("covered by <div#consent-banner>"),
+        error.contains("covered by <div#consent-banner (a cookie or consent banner), which holds button \"Dismiss\">"),
         "unexpected covered-click error: {}",
         error
     );
@@ -5883,7 +5883,7 @@ async fn e2e_a_part_of_the_targets_own_control_is_not_a_cover() {
     .await;
     assert_eq!(resp["success"], false, "a cover holding another control is a cover: {resp}");
     let error = resp["error"].as_str().unwrap_or_default();
-    assert!(error.contains("covered by <div#mask>"), "unexpected covered-click error: {error}");
+    assert!(error.contains("covered by <div#mask, which holds button \"Other\">"), "unexpected covered-click error: {error}");
     assert_eq!(text_of(&mut state, "#result").await, "menu open");
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
@@ -5957,6 +5957,152 @@ async fn e2e_fill_and_type_reach_a_model_bound_to_typing_events() {
     .await;
     assert_success(&resp);
     assert_eq!(get_data(&resp)["result"], "3,25", "the fields hold what the model holds");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// B05: `fill` reaches a React-controlled input and a Vue `v-model` input, whose frameworks take only what typing's
+/// events say, and a fill that leaves the field empty is not a success. The page reimplements, in a few lines each,
+/// what the two frameworks do to an input (no network in tests, so no copy of either is fetched): React's value
+/// tracker drops an `input` event when the field's value is what React last wrote through the instance's own setter,
+/// and writes its state back into the field after each change; Vue's `v-model` reads the field on `input` and writes
+/// the model back. A digits-only field clears what is not a digit, so a fill of letters leaves it empty.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_fill_reaches_react_and_vue_inputs_and_an_empty_field_is_no_success() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await;
+    assert_success(&resp);
+
+    let html = r#"
+        <html>
+        <body>
+            <input id="react"><div id="react-state"></div>
+            <input id="vue"><div id="vue-model"></div>
+            <input id="digits"><div id="digits-model"></div>
+            <script>
+                const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+                // React: a tracker on the node itself, updated by every write through the instance's setter.
+                const react = document.getElementById('react');
+                let tracked = '', state = '';
+                Object.defineProperty(react, 'value', {
+                    configurable: true,
+                    get() { return proto.get.call(this); },
+                    set(v) { tracked = String(v); proto.set.call(this, v); },
+                });
+                react.addEventListener('input', () => {
+                    const now = proto.get.call(react);
+                    if (now === tracked) return;
+                    tracked = now;
+                    state = now;
+                    document.getElementById('react-state').textContent = state;
+                    react.value = state;
+                });
+                // Vue's v-model: the model from `input` (not mid-composition), written back when it changes.
+                const vue = document.getElementById('vue');
+                let composing = false, model = '';
+                vue.addEventListener('compositionstart', () => composing = true);
+                vue.addEventListener('compositionend', () => { composing = false; vue.dispatchEvent(new Event('input')); });
+                vue.addEventListener('input', () => {
+                    if (composing) return;
+                    model = vue.value;
+                    document.getElementById('vue-model').textContent = model;
+                    if (vue.value !== model) vue.value = model;
+                });
+                // A field that takes digits only.
+                const digits = document.getElementById('digits');
+                digits.addEventListener('input', () => {
+                    digits.value = digits.value.replace(/[^0-9]/g, '');
+                    document.getElementById('digits-model').textContent = digits.value;
+                });
+            </script>
+        </body>
+        </html>
+    "#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(&json!({ "id": "2", "action": "navigate", "url": url }), &mut state).await;
+    assert_success(&resp);
+
+    let resp = execute_command(&json!({ "id": "3", "action": "fill", "selector": "#react", "value": "Ada Lovelace" }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(text_of(&mut state, "#react-state").await, "Ada Lovelace", "React's state took the fill");
+
+    let resp = execute_command(&json!({ "id": "4", "action": "fill", "selector": "#vue", "value": "ada@example.com" }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(text_of(&mut state, "#vue-model").await, "ada@example.com", "Vue's model took the fill");
+
+    let resp = execute_command(&json!({ "id": "5", "action": "fill", "selector": "#digits", "value": "42" }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(text_of(&mut state, "#digits-model").await, "42");
+
+    let resp = execute_command(&json!({ "id": "6", "action": "fill", "selector": "#digits", "value": "forty-two" }), &mut state).await;
+    assert_eq!(resp["success"], false, "a fill that left the field empty is not a success: {resp}");
+    let error = resp["error"].as_str().unwrap_or_default();
+    assert!(error.contains("empty"), "the error says the field is empty: {error}");
+
+    // An empty fill is what was asked: it clears the field, and succeeds.
+    let resp = execute_command(&json!({ "id": "7", "action": "fill", "selector": "#vue", "value": "" }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(text_of(&mut state, "#vue-model").await, "");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// B06: a click is not refused as covered when what is drawn over the target is its own label (`for=`, or a label
+/// wrapping it) or a part of the target itself (an icon in a button). A label of another control over it still is a
+/// cover, and the refusal names it. Each label sits beside a link ("I accept the terms"), so the wrapper holds another
+/// control and only the label makes the click the target's.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_label_or_a_part_of_the_control_over_it_is_not_a_cover() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await;
+    assert_success(&resp);
+
+    let html = r#"
+        <html>
+        <body>
+            <div style="position:relative;width:40px;height:24px">
+                <input id="terms" type="checkbox" style="position:absolute;inset:0;opacity:0;margin:0"
+                    onchange="document.getElementById('result').textContent='terms:'+this.checked">
+                <label for="terms" style="position:absolute;inset:0;z-index:1"><span class="box" style="display:block;width:40px;height:24px"></span></label>
+                <a href="/terms" style="position:absolute;left:50px;top:0">the terms</a>
+            </div>
+            <label class="switch" style="position:relative;display:block;width:40px;height:24px;margin-top:16px">
+                <input id="wifi" type="checkbox" style="position:absolute;inset:0;opacity:0;margin:0"
+                    onchange="document.getElementById('result').textContent='wifi:'+this.checked">
+                <span class="slider" style="position:absolute;inset:0;z-index:1"></span>
+                <a href="/wifi-help" style="position:absolute;left:50px;top:0">help</a>
+            </label>
+            <button id="star" style="position:relative;width:80px;height:30px;margin-top:16px"
+                onclick="document.getElementById('result').textContent='starred'"><span style="position:absolute;inset:0">&#9733;</span></button>
+            <div style="position:relative;width:40px;height:24px;margin-top:16px">
+                <input id="mine" type="checkbox" style="position:absolute;inset:0;margin:0"
+                    onchange="document.getElementById('result').textContent='mine:'+this.checked">
+                <label id="theirs" for="other" style="position:absolute;inset:0;z-index:1"></label>
+                <input id="other" type="checkbox" style="position:absolute;left:60px;top:0;margin:0">
+            </div>
+            <div id="result">idle</div>
+        </body>
+        </html>
+    "#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(&json!({ "id": "2", "action": "navigate", "url": url }), &mut state).await;
+    assert_success(&resp);
+
+    for (id, selector, said) in [("3", "#terms", "terms:true"), ("4", "#wifi", "wifi:true"), ("5", "#star", "starred")] {
+        let resp = execute_command(&json!({ "id": id, "action": "click", "selector": selector }), &mut state).await;
+        assert_success(&resp);
+        assert_eq!(text_of(&mut state, "#result").await, said, "{selector} was clicked");
+    }
+
+    let resp = execute_command(&json!({ "id": "6", "action": "click", "selector": "#mine" }), &mut state).await;
+    assert_eq!(resp["success"], false, "another control's label over it is a cover: {resp}");
+    let error = resp["error"].as_str().unwrap_or_default();
+    assert!(error.contains("covered by <label#theirs>"), "unexpected covered-click error: {error}");
+    assert_eq!(text_of(&mut state, "#result").await, "starred", "nothing was clicked");
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     assert_success(&resp);
@@ -7685,10 +7831,11 @@ async fn e2e_no_markup_or_code_sink_reaches_the_pages_world() {
         ("Function", format!("new Function(\"{code}\")(); document.title")),
     ];
     // Allowed, each for a reason measured here: what it parses or runs can't reach the page's world with the page's
-    // cookie (a sanitizer drops code; a `data:` document has an origin of its own; an `about:srcdoc` frame is empty; a
-    // blank frame's `eval`, an imported module, a timer's string and `Function` run in the agent's own world). Every
-    // other sink is refused outright. Not in this browser: XSLTProcessor (refused too, were it there).
-    let allowed = ["setHTML", "Document.parseHTML", "object.data data:", "embed.src data:", "iframe.src data:", "iframe.src about:srcdoc", "iframe about:blank + contentWindow.eval", "import() of a data: module", "setTimeout(string)", "Function"];
+    // cookie (a `data:` document has an origin of its own; an `about:srcdoc` frame is empty; a blank frame's `eval`, an
+    // imported module, a timer's string and `Function` run in the agent's own world). Every other sink is refused
+    // outright, the sanitizing `setHTML` and `Document.parseHTML` too: HTML from a string is refused by name, whatever
+    // the browser does with it. Not in this browser: XSLTProcessor (refused too, were it there).
+    let allowed = ["object.data data:", "embed.src data:", "iframe.src data:", "iframe.src about:srcdoc", "iframe about:blank + contentWindow.eval", "import() of a data: module", "setTimeout(string)", "Function"];
     for (name, script) in sinks {
         // Each from a fresh page, with the page's own inert scripts and template in it.
         open_page(&mut state, &format!("{base_url}/")).await;
@@ -7705,6 +7852,76 @@ async fn e2e_no_markup_or_code_sink_reaches_the_pages_world() {
             assert!(resp.to_string().contains("isn't open to an agent's script"), "{name} is refused: {resp}");
         }
     }
+    let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+/// Every member of every interface whose name holds `HTML`, found in the agent's world at run time and not listed (Chrome
+/// 157 added dozens at once, `appendHTMLUnsafe` to `streamReplaceWithHTMLUnsafe`, and a fixed list missed them), is
+/// refused when the agent's script calls it or writes it with markup holding code: only those that read (`get…`, `is…`)
+/// or make an empty document (`createHTMLDocument`) stay open. The ones an element, a shadow root and a text node have
+/// are called on real ones in the page, and nothing written may run in the page's world.
+#[tokio::test]
+#[ignore]
+async fn e2e_every_member_named_html_is_refused_to_an_agents_script() {
+    let (base_url, server) = start_routed_server(sinks_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "launch", "action": "launch", "headless": true }), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/")).await;
+    let probe = r#"(() => {
+      const code = 'top.__ran=(top.__ran||[]),top.__ran.push(1)';
+      const markup = '<img src=x onerror="' + code + '"><script>' + code + '</scr' + 'ipt>';
+      const stays = (n) => n.startsWith('get') || n.startsWith('is') || n === 'createHTMLDocument';
+      const host = document.createElement('div');
+      document.body.append(host);
+      const fresh = (name) => {
+        const el = document.createElement('div');
+        host.append(el);
+        if (name === 'Element') { const inner = document.createElement('span'); el.append(inner); return inner; }
+        if (name === 'ShadowRoot') return el.attachShadow({ mode: 'open' });
+        if (name === 'CharacterData' || name === 'Text') { const t = document.createTextNode('x'); el.append(t); return t; }
+        return null;
+      };
+      const found = [], open = [];
+      for (const name of Object.getOwnPropertyNames(globalThis)) {
+        let C;
+        try { C = globalThis[name]; } catch (_) { continue; }
+        if (typeof C !== 'function') continue;
+        for (const [owner, label] of [[C, name + '.'], [C.prototype, name + '.prototype.']]) {
+          if (!owner || (typeof owner !== 'object' && typeof owner !== 'function')) continue;
+          for (const m of Object.getOwnPropertyNames(owner)) {
+            if (m.indexOf('HTML') < 0 || stays(m)) continue;
+            const d = Object.getOwnPropertyDescriptor(owner, m);
+            if (!d || (typeof d.value !== 'function' && !d.set)) continue;
+            found.push(label + m);
+            const on = owner === C ? C : (fresh(name) || owner);
+            let said;
+            try {
+              if (typeof d.value === 'function') d.value.apply(on, m === 'insertAdjacentHTML' ? ['beforeend', markup] : [markup]);
+              else d.set.call(on, markup);
+              said = 'answered';
+            } catch (e) { said = String(e && e.message); }
+            if (said.indexOf("isn't open to an agent's script") < 0) open.push(label + m + ': ' + said);
+          }
+        }
+      }
+      return JSON.stringify({ found, open });
+    })()"#;
+    let resp = execute_command(&json!({ "id": "html", "action": "evaluate", "script": probe, "timeout": 120000 }), &mut state).await;
+    assert_success(&resp);
+    let said: Value = serde_json::from_str(resp["data"]["result"].as_str().expect("probe JSON")).unwrap();
+    let found: Vec<&str> = said["found"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let open: Vec<&str> = said["open"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    eprintln!("members named HTML found: {} {found:?}", found.len());
+    // The ones every browser this runs on has, so an empty or broken search can't pass for a refusal.
+    for must in ["Element.prototype.innerHTML", "Element.prototype.insertAdjacentHTML", "Element.prototype.setHTMLUnsafe", "ShadowRoot.prototype.innerHTML"] {
+        assert!(found.contains(&must), "the search found {must}: {found:?}");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let ran = execute_command(&json!({ "id": "ran", "action": "page_evaluate", "script": "JSON.stringify(window.__ran || [])" }), &mut state).await;
+    let ran = ran["data"]["result"].as_str().unwrap_or("?").to_string();
+    assert!(open.is_empty(), "members named HTML left open to an agent's script ({} of {}): {open:?}", open.len(), found.len());
+    assert_eq!(ran, "[]", "an agent's markup ran as code in the page's world");
     let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
     server.abort();
 }
@@ -15031,6 +15248,51 @@ async fn e2e_a_crashed_tab_says_so_and_a_reload_brings_it_back() {
     assert_evaluate(&mut state, "6", "document.title", json!("alive")).await;
 
     let _ = execute_command(&json!({ "id": "7", "action": "close" }), &mut state).await;
+}
+
+/// A command already waiting on a tab when its renderer crashes ends with the crash, not at its timeout: the crash
+/// notice can land after the command was sent (a busy machine, or no pause between the two), and nothing else would
+/// answer it.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_command_waiting_when_its_tab_crashes_ends_with_the_crash() {
+    let (guard, _dir) = binding_test_env();
+    guard.set("AGENT_BROWSER_SESSION", "e2e-crash-while-waiting");
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "headless": true,
+                "args": ["--no-sandbox", "--disable-dev-shm-usage"]
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": "data:text/html,<title>alive</title>" }),
+            &mut state,
+        )
+        .await,
+    );
+    let (client, session) = {
+        let mgr = state.browser.as_ref().unwrap();
+        (mgr.client.clone(), mgr.active_session_id().unwrap().to_string())
+    };
+    // The crash and the command go out together: the command is sent before the crash notice can arrive.
+    let evaluate = json!({ "id": "3", "action": "page_evaluate", "script": "1" });
+    let crash = client.send_command_no_wait("Page.crash", None, Some(&session));
+    let asked = std::time::Instant::now();
+    let (_, resp) = tokio::join!(crash, execute_command(&evaluate, &mut state));
+    assert_eq!(resp["code"], "tab_crashed", "got: {resp}");
+    assert!(asked.elapsed() < std::time::Duration::from_secs(10), "took {:?}", asked.elapsed());
+
+    assert_success(&execute_command(&json!({ "id": "4", "action": "reload" }), &mut state).await);
+    assert_evaluate(&mut state, "5", "document.title", json!("alive")).await;
+    let _ = execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await;
 }
 
 #[tokio::test]

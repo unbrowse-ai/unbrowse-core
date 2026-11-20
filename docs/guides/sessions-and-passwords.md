@@ -24,8 +24,9 @@ Delete an export once it's in: it holds every secret in plain text.
 An import reads the file you chose. The one thing it fetches is for a login saved in an Android app: the app's Play
 Store listing and the `/.well-known/assetlinks.json` of the sites it links to, public pages with no login in the
 request, so the login comes in under the website that names the app as sharing its logins (`app/src/applinks.rs`).
-An app no site claims is left out and counted. A stored password goes beside the root key: the system's
-keystore, or sealed in `~/.unbrowse/vault.sealed.json` on a node whose root key is a file (`app/src/vault.rs`). A
+An app no site claims is left out and counted. A stored password is sealed under the root key, in
+`~/.unbrowse/vault.sealed.keychain.json` (or `vault.sealed.json` on a node whose root key is a file), so the vault
+opens once with the root key and never asks again (`app/src/vault.rs`). A
 derived password is made from the root key when it is typed and never stored, so the backup key brings it back on
 a new machine. Agents fill `vault:<site>:<account>` and the node types the value, only into a field whose page and
 own frame are on that login's site.

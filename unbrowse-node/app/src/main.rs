@@ -5,6 +5,7 @@ mod agent_user;
 mod api;
 mod apischema;
 mod signed_client;
+mod solver;
 mod applinks;
 mod arc;
 mod autobounty;
@@ -23,9 +24,11 @@ mod erc8004;
 #[cfg(test)]
 mod formats;
 mod frames;
+mod gateway;
 mod hands;
 mod health;
 mod import;
+mod keychain_logins;
 mod inflight;
 mod leak;
 mod learn;
@@ -33,6 +36,7 @@ mod listing;
 mod link;
 mod money;
 mod network;
+mod owner_authn;
 mod owner_dialog;
 mod tty;
 mod owner_nodes;
@@ -42,8 +46,10 @@ mod passkey;
 mod peers;
 #[cfg(test)]
 mod primitives;
+mod prune;
 mod rank;
 mod recipe;
+mod remote;
 mod report;
 mod reserve;
 mod routelink;
@@ -56,11 +62,15 @@ mod share;
 mod session_held;
 mod socket;
 mod challenge;
+mod clearance;
+mod outcome;
 mod store;
 mod telemetry;
 mod terms;
 #[cfg(test)]
 mod testchain;
+#[cfg(test)]
+mod test_alloc;
 mod update;
 mod vault;
 mod watchtower;
@@ -170,7 +180,18 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     }
     // A folder of the node's own can't always reach the keystore: say what else it can do.
     let hint = if takes_keychain_key(&store::home(), &account_home()) { "" } else { " (a node in a folder of its own can keep its key in a file instead: UNBROWSE_ROOT_KEY_FILE=1)" };
-    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &root_account()).map_err(|e| format!("{e}{hint}"))?))
+    // Read once a run and held (`vault.unlock-once`): the system's keystore asks the owner at most once, not on every
+    // signature, seal or open. One store a process, so the read that opened the node is the one every later reader
+    // has, whichever of them asked for the store.
+    static HELD: std::sync::Mutex<std::collections::BTreeMap<String, Arc<unbrowse_core::Remembered<KeychainStore>>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let account = root_account();
+    let mut held = HELD.locked();
+    if let Some(store) = held.get(&account) {
+        return Ok(Box::new(store.clone()));
+    }
+    let store = Arc::new(unbrowse_core::Remembered::new(KeychainStore::new(KEYCHAIN_SERVICE, &account).map_err(|e| format!("{e}{hint}"))?));
+    held.insert(account, store.clone());
+    Ok(Box::new(store))
 }
 
 /// This node's keystore account (`keychain_account`), its folder made first: a folder is named as the system resolves
@@ -278,22 +299,21 @@ fn replaced_account(account: &str, previous: &str) -> String {
     format!("{account}.replaced.{previous}")
 }
 
-/// Where the vault keeps logins' secrets: beside the root key (`vault::Keep`). Sealing needs the root key; the
-/// system's keystore doesn't, so a node still waiting on the Keychain can keep a login there.
+/// Where the vault keeps logins' secrets: sealed under the root key (`vault::Keep`, `vault.unlock-once`). Until the
+/// node has its key the vault is locked: what needs it is told so, and nothing asks the owner from here.
 pub fn vault_keep(keys: Result<&dyn KeyStore, String>) -> Result<vault::Keep, String> {
+    let keys = keys.map_err(|why| format!("the vault opens once the node has its key: {why}"))?;
     if root_in_file() {
-        return vault::Keep::sealed(DEV, keys?, &store::home());
+        return vault::Keep::sealed(keys, &store::home());
     }
-    Ok(vault::Keep::keychain(DEV))
+    vault::Keep::sealed_beside_keystore(keys, &store::home())
 }
 
 /// The vault's store for a command run from a shell: the root key read as the node reads it, made if this is the
 /// node's first run, so a headless machine can import before the node has ever started.
 fn cli_vault_keep() -> Result<vault::Keep, String> {
     let keys = root_store()?;
-    if root_in_file() {
-        open_identity(keys.as_ref())?;
-    }
+    open_identity(keys.as_ref())?;
     vault_keep(Ok(keys.as_ref()))
 }
 
@@ -667,7 +687,19 @@ async fn vault_import(node: St<'_>, text: String) -> Result<vault::Imported, Str
 }
 
 fn vault_add(node: St, site: String, account: String, kind: String, password: Option<String>) -> Result<vault::Login, String> {
-    vault::add(&node_vault(node)?, &site, &account, &kind, password.as_deref(), "You")
+    let login = vault::add(&node_vault(node)?, &site, &account, &kind, password.as_deref(), "You")?;
+    // An agent waiting on the owner for this login (`vault:ask:`) goes on now: the vault holds it.
+    hands::login_added(&login.site, &login.account);
+    Ok(login)
+}
+
+/// The window's card, read as `vault card add` reads one: its security code is kept only while the vault keeps them
+/// (`Settings::keep_card_codes`), whatever was sent. Nothing of the card is said back but its label and last four digits.
+fn vault_card_add(node: St, label: &str, number: &str, expiry: &str, cvv: Option<&str>, name: &str) -> Result<vault::CardInfo, String> {
+    let codes = store::load_settings().keep_card_codes;
+    let cvv = cvv.map(str::trim).filter(|c| codes && !c.is_empty());
+    let card = zeroize::Zeroizing::new(unbrowse_core::Card::read(number, expiry, cvv, name)?);
+    vault::add_card(&node_vault(node)?, label, &card, codes, "You")
 }
 
 fn vault_remove(node: St, site: String, account: String) -> Result<(), String> {
@@ -761,7 +793,7 @@ fn no_data_left_behind(keys: &dyn KeyStore, key: &[u8; 32]) -> Result<(), String
         return Ok(());
     }
     let listed = store::load_routes().iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).count();
-    let tied = made_under_this_key(vault::list().iter().filter(|l| l.kind == "derived").count(), vault::sealed_count(), passkey::list().len(), listed);
+    let tied = made_under_this_key(vault::list().iter().filter(|l| l.kind == "derived").count(), vault::sealed_count(!root_in_file()), passkey::list().len(), listed);
     if tied.is_empty() {
         return Ok(());
     }
@@ -892,7 +924,7 @@ fn wallet_cli(args: &[String]) -> i32 {
         eprintln!("couldn't read the words from stdin: {e}");
         return 1;
     }
-    match root_store().and_then(|keys| restore_from_shell(keys.as_ref(), root_in_file(), &words)) {
+    match no_node_holds_the_key().and_then(|()| root_store()).and_then(|keys| restore_from_shell(keys.as_ref(), root_in_file(), &words)) {
         Ok(RestoreView { address, previous: Some(p) }) => {
             println!("restored {address}; the key for {p} is kept in the Keychain");
             0
@@ -971,6 +1003,16 @@ fn shell_write_allowed(argv: &[&str]) -> Result<(), String> {
     shell_owner_yes(keys.as_ref(), root_in_file(), &question)
 }
 
+/// A shell replaces the node's key only while no node runs here: a running node holds the key it read from the system's
+/// keystore from the first read of the run (`vault.unlock-once`), and would go on signing and sealing with the one
+/// replaced. A key in a file is read from the file each time, so nothing holds it.
+fn no_node_holds_the_key() -> Result<(), String> {
+    if !root_in_file() && listening_here(store::api_port()) {
+        return Err("the node is running here, and holds its key until it stops: stop it first (quit the app, or stop its service), then run this again".into());
+    }
+    Ok(())
+}
+
 /// `wallet restore`, from a shell: the key the words make, in the node's key's place, on the owner's yes.
 fn restore_from_shell(keys: &dyn KeyStore, key_in_file: bool, words: &str) -> Result<RestoreView, String> {
     shell_owner_yes(keys, key_in_file, "Something on this computer is asking Unbrowse to replace this node's key with the one some recovery words make: the node would then earn and pay as that key. Allow it only if you ran `unbrowse-node wallet restore` yourself just now.")?;
@@ -1012,6 +1054,7 @@ fn backup_cli(export: bool, file: &str) -> i32 {
             log_key_event("Exported an encrypted backup of the node's key");
             Ok(format!("wrote an encrypted backup of {} to {file}: keep it, and its passphrase, off this machine", v.address))
         } else {
+            no_node_holds_the_key()?;
             let backup = std::fs::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
             Ok(match import_from_shell(keys.as_ref(), root_in_file(), &backup, pass)? {
                 RestoreView { address, previous: Some(p) } => format!("restored {address}; the key for {p} is kept beside it. Sign in again: a sign-in names the key it was made for"),
@@ -1183,7 +1226,7 @@ fn chain_status(node: St) -> ChainStatus {
             // On a live network the chain can be up with no Settlement to use yet: that is why the money is down.
             settlement_missing = error.is_none() && d.is_none();
             error = error.or_else(|| node.chain.deployed().err());
-            (net.name.to_string(), chain::url().to_string())
+            (net.name.to_string(), crate::gateway::shown(chain::url().as_str()))
         }
         None => (chain::DEVNET.to_string(), "Local devnet (Anvil)".into()),
     };
@@ -1821,7 +1864,8 @@ enum Handout {
 /// user's to read already: nothing is asked then, as for every command that uses it (`shell_owner_yes`).
 fn hand_out_token(keys: &dyn unbrowse_core::KeyStore, key_in_file: bool, index: Option<u32>) -> Result<String, Handout> {
     let now = store::now();
-    let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now).collect();
+    // A remote key is handed out by `remote`, never here: it opens the node only through its gateway.
+    let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now && a.gateway.is_none()).collect();
     let Some(agent) = (match index {
         Some(i) => live.iter().find(|a| a.index == i),
         None => live.iter().find(|a| a.auto).or_else(|| live.first()),
@@ -2713,12 +2757,27 @@ fn network_cli(args: &[String]) -> i32 {
                 "kept off: the node announces only the routes you list; using a route says nothing to the network"
             }
         }
+        // Where another machine reaches this node: for `unb mcp --peer` (graph `gateway.direct`).
+        Some("addrs") => {
+            let (peer, addrs) = peers::dial_addresses();
+            let Some(peer) = peer else {
+                println!("the node hasn't published where it is yet: it does once it has joined the peer network");
+                return 0;
+            };
+            println!("peer {peer}");
+            for a in &addrs {
+                println!("{a}");
+            }
+            println!("From another machine: unb mcp --peer {peer}{}", addrs.iter().map(|a| format!(" --addr {a}")).collect::<String>());
+            println!("with a key made for the peer network (`unbrowse-node remote peer key`): until there is one, the node takes no MCP over it");
+            return 0;
+        }
         Some("full") => {
             s.light = false;
             "full: once no call is under way the node restarts, then answers lookups (and seeds the route bodies it fetched, if you serve kept routes)"
         }
         _ => {
-            eprintln!("usage: unbrowse-node network [on|off|light|full|kept on|kept off]");
+            eprintln!("usage: unbrowse-node network [on|off|light|full|kept on|kept off|addrs]");
             return 2;
         }
     };
@@ -3175,7 +3234,7 @@ fn vault_cli(args: &[String]) -> i32 {
             }
         }),
         ("card", 5 | 6) if a(1) == "limit" => card_limit_cli(a(2), a(3), a(4), args.get(5).map(String::as_str)),
-        ("card", 3) if a(1) == "remove" => cli_vault_keep().and_then(|k| vault::remove_card(&k, a(2))).map(|_| println!("removed the card {}", a(2))),
+        ("card", 3) if a(1) == "remove" => cli_vault_keep().and_then(|k| vault::remove_card(&k, a(2), "You")).map(|_| println!("removed the card {}", a(2))),
         ("add", 3) => cli_vault_keep().and_then(|k| vault::add(&k, a(1), a(2), "derived", None, "You")).map(|l| println!("added vault:{}:{} (derived)", l.site, l.account)),
         ("add", 4) if a(3) == "--stored" => {
             let mut password = zeroize::Zeroizing::new(String::new());
@@ -3196,8 +3255,19 @@ fn vault_cli(args: &[String]) -> i32 {
             }
         }
         ("import", 2) => read_input(a(1)).and_then(|text| vault_import_cli(&text, a(1))),
+        ("keychain", 1) => {
+            let kept = vault::list();
+            for s in keychain_logins::listed() {
+                let held = if kept.iter().any(|l| l.site == s.server && l.account == s.account) { "in the vault" } else { "not in the vault yet" };
+                println!("vault:{}:{}\t{held}", s.server, s.account);
+            }
+            Ok(())
+        }
+        ("keychain", 4) if a(1) == "take" => cli_vault_keep()
+            .and_then(|k| vault::take_from_login_keychain(&k, a(2), a(3)))
+            .map(|l| println!("kept vault:{}:{} from the login keychain (sealed in the vault)", l.site, l.account)),
         _ => {
-            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> | card codes [on | off] (keep cards' security codes, which card rules (PCI DSS) forbid keeping after a payment is authorised; off by default) | card approver [sdk | dialog] (who approves a card payment: the dialog, or also the owner SDK, such as the daemon hub's Telegram bot; dialog by default) (a site's cookies: `unbrowse-node session import`)");
+            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | keychain [take <site> <account>] (web logins saved in the macOS login keychain: listed, or kept in the vault now; any is kept on its first use anyway) | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> | card codes [on | off] (keep cards' security codes, which card rules (PCI DSS) forbid keeping after a payment is authorised; off by default) | card approver [sdk | dialog] (who approves a card payment: the dialog, or also the owner SDK, such as the daemon hub's Telegram bot; dialog by default) (a site's cookies: `unbrowse-node session import`)");
             return 2;
         }
     };
@@ -3333,7 +3403,7 @@ fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
         Err(_) if passkeys > 0 => vault::Imported::default(),
         Err(e) => return Err(e),
     };
-    let no_logins = logins.added + logins.known == 0 && logins.skipped.is_empty();
+    let no_logins = logins.added + logins.known + logins.restored == 0 && logins.skipped.is_empty();
     if json && no_logins && passkeys == 0 {
         return Err(format!("nothing to import: no logins in this file, and {}", passkey::NONE_IN_FILE));
     }
@@ -3345,6 +3415,9 @@ fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
             logins.codes,
             logins.known
         );
+        if logins.restored > 0 {
+            println!("restored {} logins the vault couldn't read (an older build kept their passwords in the system's keystore)", logins.restored);
+        }
         for s in &logins.skipped {
             println!("left out {}: {}", s.count, s.why);
         }
@@ -3611,6 +3684,21 @@ fn arg<T: serde::de::DeserializeOwned>(a: &serde_json::Value, k: &str) -> Result
     serde_json::from_value(a.get(k).cloned().unwrap_or(serde_json::Value::Null)).map_err(|e| OwnerError::Failed(format!("{k}: {e}")))
 }
 
+/// A secret argument (a card's number, its code): what was sent is never said back, as serde's own error would say it.
+/// None when it wasn't sent.
+fn secret_arg(a: &serde_json::Value, k: &str) -> Result<Option<zeroize::Zeroizing<String>>, OwnerError> {
+    match a.get(k) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(zeroize::Zeroizing::new(s.clone()))),
+        Some(_) => Err(OwnerError::Failed(format!("{k}: give it as text"))),
+    }
+}
+
+/// A secret argument the command needs.
+fn needed_secret(a: &serde_json::Value, k: &str) -> Result<zeroize::Zeroizing<String>, OwnerError> {
+    secret_arg(a, k)?.ok_or_else(|| OwnerError::Failed(format!("{k}: it is needed")))
+}
+
 fn out<T: Serialize>(v: T) -> Result<serde_json::Value, OwnerError> {
     serde_json::to_value(v).map_err(|e| OwnerError::Failed(e.to_string()))
 }
@@ -3646,9 +3734,72 @@ fn backoff(wait: &mut std::time::Duration) -> std::time::Duration {
     now
 }
 
+/// How long the chain's start waits for the node's key to open before it reads the network's public RPC instead.
+const GATEWAY_KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Signs and holds the running node's pass for Unbrowse's RPC gateway on the network it runs on (`gateway`), before its
+/// chain starts, and again every `gateway::RENEW`: the chain reads through the gateway while it takes the node, and the
+/// network's public RPC otherwise. Nothing on the devnet, and nothing while `UNBROWSE_RPC` names an RPC by hand.
+async fn hold_gateway_pass(n: &Arc<Node>) {
+    let Ok(chain::Mode::Live(l)) = chain::chosen() else { return };
+    if std::env::var("UNBROWSE_RPC").is_ok_and(|v| !v.trim().is_empty()) || crate::gateway::base().is_none() {
+        return;
+    }
+    // The key opens beside the chain's start (the identity is read in parallel): wait for it a little, so a node whose
+    // key opens a moment later still reads through the gateway, and say so when it never opens.
+    let waited = std::time::Instant::now();
+    let keys = loop {
+        match n.key() {
+            Ok(k) => break k,
+            Err(e) if waited.elapsed() >= GATEWAY_KEY_WAIT => {
+                eprintln!("rpc: no pass for Unbrowse's RPC, the node's key isn't open ({e}): the node reads the network's public RPC until it starts again");
+                return;
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+        }
+    };
+    if let Err(e) = crate::gateway::hold(keys, l.net.name) {
+        eprintln!("rpc: no pass for Unbrowse's RPC ({e}): the node reads the network's public RPC");
+        return;
+    }
+    let node = n.clone();
+    let network = l.net.name;
+    tokio::spawn(async move {
+        // Every RETAKE: a node off the gateway (refused before its owner signed in, or the gateway didn't answer) asks
+        // it again and moves back when it answers; every RENEW the pass is renewed, and a node on the gateway reads
+        // with the new one.
+        let mut renewed_at = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(crate::gateway::RETAKE).await;
+            if renewed_at.elapsed() >= crate::gateway::RENEW {
+                renewed_at = std::time::Instant::now();
+                match node.key().and_then(|k| crate::gateway::hold(k, network)) {
+                    Ok(()) if chain::on_gateway() => {
+                        if let Some(url) = crate::gateway::url_for(network) {
+                            chain::use_rpc(&url);
+                        }
+                    }
+                    Ok(()) => {}
+                    Err(e) => eprintln!("rpc: couldn't renew the pass for Unbrowse's RPC: {e}"),
+                }
+            }
+            if chain::on_gateway() {
+                continue;
+            }
+            if let Some(url) = crate::gateway::url_held(network) {
+                if chain::retake(&url).await {
+                    crate::gateway::unrefuse();
+                    eprintln!("chain: {network} is read through Unbrowse's RPC again: it takes this node now");
+                }
+            }
+        }
+    });
+}
+
 /// Starts the chain, trying again until it starts: an RPC that doesn't answer yet, or a devnet that can't start yet,
 /// is said in the chain's status meanwhile.
 async fn start_chain(n: &Arc<Node>) {
+    hold_gateway_pass(n).await;
     let mut wait = BOOT_RETRY;
     loop {
         match n.chain.start().await {
@@ -3656,12 +3807,14 @@ async fn start_chain(n: &Arc<Node>) {
                 *n.chain_error.locked() = None;
                 if let Some(net) = n.chain.network() {
                     let settlement = d.map(|d| format!("Settlement {:#x}", d.settlement)).or_else(|| n.chain.deployed().err()).unwrap_or_default();
-                    eprintln!("chain: {} at {}; {settlement}", net.name, chain::url());
+                    eprintln!("chain: {} at {}; {settlement}", net.name, crate::gateway::shown(chain::url().as_str()));
                 }
                 n.events.emit("chain", ());
                 return;
             }
             Err(e) => {
+                // The chain's status is read by anyone on this machine (`health`), and the log is kept: no pass in either.
+                let e = crate::gateway::scrub(&e);
                 eprintln!("chain: {e}; trying again in {}s", wait.as_secs());
                 *n.chain_error.locked() = Some(e);
                 n.events.emit("chain", ());
@@ -3919,25 +4072,57 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 27] = [
-    "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "coin", "max-fetch", "chain", "bounty",
+const NODE_COMMAND_WORDS: [&str; 30] = [
+    "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty", "domain",
     "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
+
+/// Whether the words after the program's name start the node, and the source tag they give: `Some(None)` for no
+/// words, `Some(Some(tag))` for `--from <tag>` or `--from=<tag>` alone, `None` for anything else (a command, help, a
+/// word it doesn't know). A `--from` with nothing after it still starts the node, with an empty tag for the start's
+/// warning to name (`telemetry::offered_from`): a wrong tag is never fatal.
+fn start_words(words: &[String]) -> Option<Option<String>> {
+    match words {
+        [] => Some(None),
+        [flag] if flag == "--from" => Some(Some(String::new())),
+        [flag, tag] if flag == "--from" => Some(Some(tag.clone())),
+        [one] => one.strip_prefix("--from=").map(|t| Some(t.to_string())),
+        _ => None,
+    }
+}
+
+/// Holds glibc to two heaps for the whole node. By default each thread that allocates gets a heap of its own (up to eight
+/// per core), and a heap keeps what was freed in it: the node's many worker threads each held the peak of the work they
+/// last did, so its memory only ever rose (UNB-139, measured on a copy of a node's routes: three searches in a row took
+/// it to 1,013, 1,425 and 1,710 MB with the default, and stayed near 1,110 MB with two heaps). An owner's own
+/// `MALLOC_ARENA_MAX` wins.
+fn few_heaps() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: mallopt only sets an allocator parameter; it is called before the node starts a thread.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+    }
+}
 
 fn main() {
     // Registers the harness's assertion catalog before anything can reach an assertion.
     #[cfg(feature = "antithesis")]
     antithesis_sdk::antithesis_init();
+    few_heaps();
     let args: Vec<String> = std::env::args().collect();
+    // `--from <tag>` alone runs the node, as no words do (`unbrowse start --from <tag>`): it is a start, not a command.
+    let start = start_words(&args[1..]);
     // A shell's write the window's command would ask about is asked the same way, before it runs: an agent can reach a
     // shell, and the owner's yes is what the window's path asks for.
     if let Err(e) = shell_write_allowed(&args.iter().skip(1).map(String::as_str).collect::<Vec<_>>()) {
         eprintln!("{e}");
         std::process::exit(1);
     }
-    // Any word makes this a shell's command, never the node: each settings write it makes that the window's
-    // `save_settings` would ask about is asked about the same way, whichever command makes it.
-    if args.len() > 1 {
+    // Any word but a start's `--from` makes this a shell's command, never the node: each settings write it makes that
+    // the window's `save_settings` would ask about is asked about the same way, whichever command makes it.
+    if start.is_none() {
         store::ask_before_shell_writes(shell_settings_yes);
     }
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("new") {
@@ -3975,6 +4160,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("network") {
         std::process::exit(network_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("remote") {
+        std::process::exit(remote::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("coin") {
         std::process::exit(coin_cli(&args[2..]));
@@ -4027,12 +4215,12 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("agent-user") {
         std::process::exit(agent_user_cli(&args[2..]));
     }
-    // Started with no words, it runs the node. Anything else is a command it doesn't have, or a request for help:
-    // neither starts a node (a second one, behind the one already serving, fights it for the port).
-    if let Some(word) = args.get(1) {
+    // Started with no words, or `--from <tag>` alone, it runs the node. Anything else is a command it doesn't have, or a
+    // request for help: neither starts a node (a second one, behind the one already serving, fights it for the port).
+    if let (None, Some(word)) = (&start, args.get(1)) {
         let help = matches!(word.as_str(), "--help" | "-h" | "help");
         let out = format!(
-            "usage: unbrowse-node            run the node (the app starts it)\n       unbrowse-node <command> …  one of: {}\n",
+            "usage: unbrowse-node [--from <tag>]  run the node (the app starts it); the tag says where the install came from\n       unbrowse-node <command> …       one of: {}\n",
             NODE_COMMAND_WORDS.join(", ")
         );
         if help {
@@ -4042,8 +4230,28 @@ fn main() {
         eprint!("unbrowse-node: no command {word:?}\n{out}");
         std::process::exit(2);
     }
+    // One node to a home, held from before it reads its key: a second one started while the first is still coming up
+    // (the window starting one each time nothing answers, while the first waits on the owner at the keystore's dialog)
+    // stops here, rather than ask the owner everything again and fight the first for the port. One an update or a
+    // restart starts waits for the node it replaces to let go.
+    let wait = if update::handed_over() { std::time::Duration::from_secs(60) } else { std::time::Duration::ZERO };
+    let _running = match store::hold_node(wait) {
+        Ok(Ok(held)) => Some(held),
+        Ok(Err(pid)) => {
+            let who = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+            eprintln!("unbrowse-node: a node is already running or starting here{who}: that one serves, and this one stops");
+            update::reached(&format!("it stopped: a node was already running or starting here{who}"));
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("unbrowse-node: couldn't take the node's lock on its home ({e}): starting without it");
+            None
+        }
+    };
     // A newer release unpacked here runs instead of this one.
     update::run_newest();
+    // A release on trial notes each step of its start, so a start that doesn't last can be said to have stopped there.
+    update::reached("it started");
     // Settings a newer node wrote stop this one from starting: run on the defaults instead, it could turn back on
     // what the owner turned off there.
     if let Err(e) = store::settings_readable() {
@@ -4053,6 +4261,16 @@ fn main() {
     passkey::announce();
     autolist::announce();
     terms::announce();
+    // The browsers a node of this home launched itself (walks, tries, a bridge's visit) close with it. A node that died
+    // never closed those it had open, and nothing else will: they go before this one launches any.
+    let reaped = agent_browser_core::cdp::launched::keep_records_in(&store::home().join("browsers-launched"));
+    if reaped > 0 {
+        eprintln!("unbrowse-node: closed {reaped} browsers a node of this home left running when it stopped");
+    }
+    let reaped = unbrowse_learn::mint::close_program_sessions(&store::home());
+    if reaped > 0 {
+        eprintln!("unbrowse-node: closed {reaped} browser program sessions a node of this home left running when it stopped");
+    }
     // The browsers outlive a restart, and so do the pages that hold a secret and the tabs scripts ran in.
     browse::restore_holds();
     // While a card sits in a checkout of a site, nothing the node sends reaches that site (`unbrowse_learn::hold`).
@@ -4104,8 +4322,11 @@ fn main() {
         let n = node.clone();
         std::thread::spawn(move || {
             keep_opening(
-                || root_store().and_then(|k| open_identity(k.as_ref())),
+                || open_identity(n.keys.as_ref()),
                 |read| {
+                    if read.is_ok() {
+                        update::reached("it opened its key");
+                    }
                     *n.identity.writing() = Some(read);
                     n.events.emit("identity", ());
                 },
@@ -4170,6 +4391,22 @@ fn main() {
                 let _ = tokio::task::spawn_blocking(browse::sweep_idle).await;
             }
         });
+        // What walks and browsing leave on disk is kept under its caps (`prune`): the walks' captures, the profiles'
+        // caches. As the node starts, once the browsers a dead node left are closed, and hourly after.
+        let n = node.clone();
+        tokio::spawn(async move {
+            loop {
+                let needed = prune::needed_walks(&n.walks);
+                let _ = tokio::task::spawn_blocking(move || prune::run(&needed)).await;
+                tokio::time::sleep(prune::EVERY).await;
+            }
+        });
+        // This node's own remote MCP address, while the owner has it on (`unbrowse-node remote on`). It needs no chain
+        // and no peer network: it starts with the node, not after the chain.
+        let remote = node.clone();
+        tokio::spawn(sync::keep_running("remote", move || remote::keep_attached(remote.clone())));
+        // A sign-in with a kept passkey that waits on the owner's yes asks them as any ask does (`passkey`).
+        passkey::set_node(node.clone());
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
         // batched, always inside the payer's window). Each step that can fail at boot is tried again until it
         // works, so a node that booted while its chain didn't answer comes all the way up once it does.
@@ -4190,7 +4427,7 @@ fn main() {
             .await;
         });
         eprintln!("unbrowse-node: agents and the window reach this node at 127.0.0.1:{port}");
-        telemetry::start(&node.info.version, DEV);
+        telemetry::start(&node.info.version, DEV, start.as_ref().and_then(|f| f.as_deref()));
         report::start(&node.info.version, DEV, &node.info.name);
         // A stop the owner or the system asks for (SIGTERM from a service stop or a logout, SIGINT from the terminal,
         // SIGHUP when it closes) is a clean one: the node tells its peers it is leaving before it goes, so it drops
@@ -4200,17 +4437,34 @@ fn main() {
             served = api::serve(node.clone(), port, owner_token) => {
                 if let Err(e) = served {
                     eprintln!("agent API: {e}");
+                    update::reached(&format!("it stopped: agent API: {e}"));
                     peers::leave(&node).await;
+                    close_own_browsers();
                     std::process::exit(1);
                 }
             }
             why = stop_asked() => {
                 eprintln!("unbrowse-node: {why}: leaving the peer network and stopping");
                 peers::leave(&node).await;
+                close_own_browsers();
                 std::process::exit(0);
             }
         }
     });
+}
+
+/// Closes every browser this node launched itself and still has open, before it exits: an exit runs no other thread's
+/// close, so a walk or a try in flight would leave its browser running after the node.
+fn close_own_browsers() {
+    let closed = agent_browser_core::cdp::launched::close_all();
+    if closed > 0 {
+        eprintln!("unbrowse-node: closed the {closed} browsers its walks still had open");
+    }
+    // And the browser program's daemons its commands started, which outlive a command by design.
+    let closed = unbrowse_learn::mint::close_program_sessions(&store::home());
+    if closed > 0 {
+        eprintln!("unbrowse-node: closed the {closed} browser program sessions it had started");
+    }
 }
 
 /// Resolves when the owner or the system asks the node to stop, naming how.
@@ -4244,6 +4498,21 @@ async fn stop_asked() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `unbrowse start --from <tag>` reaches the node as `--from <tag>`: that alone starts it, with the tag, as no words
+    /// do. A wrong or missing tag still starts it (the warning is telemetry's); anything more is a command, not a start.
+    #[test]
+    fn from_alone_starts_the_node() {
+        let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(start_words(&w(&[])), Some(None));
+        assert_eq!(start_words(&w(&["--from", "hn-e"])), Some(Some("hn-e".into())));
+        assert_eq!(start_words(&w(&["--from=hn-e"])), Some(Some("hn-e".into())));
+        assert_eq!(start_words(&w(&["--from", "Not A Tag"])), Some(Some("Not A Tag".into())), "a wrong tag still starts it");
+        assert_eq!(start_words(&w(&["--from"])), Some(Some(String::new())), "no tag still starts it");
+        for not_a_start in [&["telemetry"][..], &["--help"], &["--from", "hn", "wallet"], &["wallet", "--from", "hn"], &["--frm", "hn"], &["start"]] {
+            assert_eq!(start_words(&w(not_a_start)), None, "{not_a_start:?}");
+        }
+    }
 
     /// While the root key is in the OS keystore, an agent's token leaves it only on the owner's yes, asked apart for each
     /// agent, the node's first key included: a no leaves nothing behind, a yes is kept as that agent's grant and isn't

@@ -48,9 +48,14 @@ and Codex says so. The Codex app started from the Dock doesn't read your shell p
 ```
 
 - It adds the server to `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`) as `[mcp_servers.unbrowse]`, from
-  [`mcp-server.toml`](mcp-server.toml). The file is only appended to. If it already names an `unbrowse` server, it is
-  left alone. With Python 3.11 or later, the result is checked to parse before it's written.
+  [`mcp-server.toml`](mcp-server.toml). An older Unbrowse's `[mcp_servers.unbrowse]` (the 12.x `npx unbrowse mcp` or
+  `dist/cli.js mcp`, or an `unbrowse.ai` address) is replaced and the file as it was is kept beside it as
+  `config.toml.before-unbrowse-<time>`; every other setting stays as it was. This node's own server, and one no
+  Unbrowse install wrote, are left alone. With Python 3.11 or later, the result is checked before it's written: it must
+  parse, and only the `unbrowse` server may differ.
 - It copies the skills into `~/.agents/skills`, where Codex reads a user's skills.
+  A folder already there under a skill's name that isn't this copy is moved to `~/.agents/unbrowse-kept/`, outside
+  the skills folder so Codex doesn't load it, never deleted.
 - It can be run again.
 
 Use one route, not both: the plugin and `install.sh` each bring the skills, so Codex would list them twice.

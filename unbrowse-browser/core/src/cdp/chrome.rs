@@ -89,6 +89,7 @@ impl PreparedNssHome {
 
 impl ChromeProcess {
     pub fn kill(&mut self) {
+        super::launched::closed(self.child.id());
         let _ = self.child.kill();
         // On Unix, kill the entire process group to ensure Chrome helper
         // processes (GPU, renderer, utility, crashpad) are also terminated.
@@ -830,6 +831,7 @@ fn run_certutil(args: &[&str], action: &str) -> Result<(), String> {
 }
 
 fn terminate_launched_chrome(child: &mut Child) {
+    super::launched::closed(child.id());
     let _ = child.kill();
     #[cfg(unix)]
     unsafe {
@@ -1211,9 +1213,10 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
                     // if the daemon's stderr pipe is broken (parent dropped it).
                     let _ = writeln!(
                         std::io::stderr(),
-                        "[chrome] Launch attempt {}/{} failed, retrying in 500ms...",
+                        "[chrome] Launch attempt {}/{} failed, retrying in 500ms: {}",
                         attempt,
-                        max_attempts
+                        max_attempts,
+                        last_err
                     );
                     std::thread::sleep(Duration::from_millis(500));
                 }
@@ -1291,8 +1294,9 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     if profile_held(&user_data_dir) {
         cleanup_temp_dir(&temp_user_data_dir);
         return Err(format!(
-            "the profile at {} is already open in a running browser: close that browser, or connect to it",
-            user_data_dir.display()
+            "the profile at {} is already open in a running browser{}: close that browser, or connect to it",
+            user_data_dir.display(),
+            lock_holder(&user_data_dir).map(|h| format!(" ({h})")).unwrap_or_default()
         ));
     }
 
@@ -1407,6 +1411,8 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
         cleanup_temp_dir(&temp_user_data_dir);
         format!("Failed to launch Chrome at {:?}: {}", chrome_path, e)
     })?;
+    // Noted at once, before it answers: a launch whose process stops while the browser starts leaves it too.
+    super::launched::opened(child.id(), &user_data_dir);
 
     // A runtime-dir Chrome may be reattached by a later daemon; record which
     // process it is so that daemon can tell it from whatever else answers on
@@ -1430,6 +1436,8 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     if let Err(e) = wait_for_pipe(&mut child, &relay, deadline) {
         terminate_launched_chrome(&mut child);
+        // A profile another browser holds is said as its folder and who holds it, read before the folder goes.
+        let e = said_of_lock(&user_data_dir, e);
         cleanup_temp_dir(&temp_user_data_dir);
         return Err(e);
     }
@@ -1513,6 +1521,88 @@ fn remember_devtools(user_data_dir: &Path, ws_url: &str) {
     if let Ok(mut f) = open.open(&file) {
         let _ = f.write_all(format!("{port}\n/{path}\n").as_bytes());
     }
+}
+
+/// Who Chrome's lock on a profile names, as the lock's link says it (`<host>-<pid>`): the process on this machine and
+/// what it is now, or the other machine. `None` when the profile has no lock.
+#[cfg(unix)]
+fn lock_holder(user_data_dir: &Path) -> Option<String> {
+    let link = std::fs::read_link(user_data_dir.join("SingletonLock")).ok()?;
+    let link = link.to_string_lossy().into_owned();
+    let (host, pid) = link.rsplit_once('-')?;
+    let pid: u32 = pid.parse().ok()?;
+    Some(holder_said(host, pid, &this_host(), process_name(pid)))
+}
+
+#[cfg(not(unix))]
+fn lock_holder(_user_data_dir: &Path) -> Option<String> {
+    None
+}
+
+/// This machine's name, as Chrome writes it into a profile's lock.
+#[cfg(unix)]
+fn this_host() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|h| h.trim().to_string())
+        .or_else(|_| {
+            std::process::Command::new("uname").arg("-n").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// The program process `pid` runs, while it runs. `None` once it has gone, or where the system won't say.
+#[cfg(unix)]
+fn process_name(pid: u32) -> Option<String> {
+    // Linux says it in /proc; where there is none (macOS), `ps` does. No answer from either: the process has gone.
+    let program = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(cmdline) => String::from_utf8_lossy(cmdline.split(|b| *b == 0).next().filter(|p| !p.is_empty())?).into_owned(),
+        Err(_) => {
+            let out = Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).stderr(Stdio::null()).output().ok()?;
+            let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !out.status.success() || said.is_empty() {
+                return None;
+            }
+            said
+        }
+    };
+    Some(Path::new(&program).file_name().map_or(program.clone(), |n| n.to_string_lossy().into_owned()))
+}
+
+/// The holder of a lock made by process `pid` on `host`, said from this machine, `here`, where that process now runs
+/// `name` (none once it has gone).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn holder_said(host: &str, pid: u32, here: &str, name: Option<String>) -> String {
+    if !here.is_empty() && host != here {
+        return format!("locked by process {pid} on another machine, {host}; this one is {here}");
+    }
+    match name {
+        Some(name) => format!("locked by process {pid}, {name}"),
+        None => format!("locked by process {pid}, which has stopped"),
+    }
+}
+
+/// A launch Chrome refused because its profile is locked, said as which folder and which process: Chrome's own words
+/// name a lock file deep in its log, or a process number with no word of what it is. Another error goes as it came.
+fn said_of_lock(user_data_dir: &Path, error: String) -> String {
+    let lower = error.to_lowercase();
+    if !(lower.contains("singletonlock") || lower.contains("processsingleton") || lower.contains("profile appears to be in use")) {
+        return error;
+    }
+    let holder = lock_holder(user_data_dir);
+    let next = match holder.as_deref() {
+        Some(h) if h.contains("another machine") => format!(
+            "if no browser runs there on this profile, remove {} and try again",
+            user_data_dir.join("SingletonLock").display()
+        ),
+        Some(h) if h.ends_with("has stopped") => "the lock is what a browser that stopped left: try again".to_string(),
+        Some(_) => "another browser started on this profile, at the same moment or before: close it, or wait for it to finish, and try again".to_string(),
+        None => "the lock is gone now: try again".to_string(),
+    };
+    format!(
+        "the browser profile at {} is {}: {next}\n{error}",
+        user_data_dir.display(),
+        holder.unwrap_or_else(|| "locked by another browser".to_string()),
+    )
 }
 
 fn chrome_launch_error(message: &str, stderr_lines: &[String]) -> String {
@@ -1990,13 +2080,6 @@ const PROFILE_COPY_EXCLUDE_DIRS: &[&str] = &[
     "component_crx_cache",
 ];
 
-/// Copies a Chrome profile subdirectory and `Local State` to a temp directory
-/// with a two-level structure suitable for `--user-data-dir`. Returns the temp
-/// directory path on success.
-///
-/// The copy is best-effort: individual file failures (e.g., `SingletonLock`)
-/// are skipped with a warning. If the source profile directory is missing or
-/// the temp dir cannot be created, returns an error after cleaning up.
 /// How a copy of the owner's Chrome profile is named, before the pid of the process that made it. The copy holds their
 /// sign-ins, and only `Drop` removes it, so a process that crashes leaves it behind; the pid says when nobody is left to.
 const COPY_PREFIX: &str = "agent-browser-profile-p";
@@ -2018,6 +2101,16 @@ fn sweep_left_copies(dir: &Path) {
     }
 }
 
+/// Copies a Chrome profile subdirectory and `Local State` to a temp directory
+/// with a two-level structure suitable for `--user-data-dir`. Returns the temp
+/// directory path on success.
+///
+/// The copy is best-effort: individual file failures (e.g., `SingletonLock`)
+/// are skipped with a warning. If the source profile directory is missing or
+/// the temp dir cannot be created, returns an error after cleaning up.
+/// A copied `Preferences` with `profile.exit_type` of `Crashed` is set to `Normal`, best effort (upstream #2189): the
+/// owner's Chrome is usually still running, so its profile reads as crashed, and every launch of the copy offered
+/// "Restore pages?".
 pub fn copy_chrome_profile(
     user_data_dir: &Path,
     profile_directory: &str,
@@ -2056,8 +2149,33 @@ pub fn copy_chrome_profile(
         let _ = std::fs::remove_dir_all(&temp_dir);
         return Err(format!("Failed to copy profile: {}", e));
     }
+    mark_cleanly_closed(&dst_profile);
 
     Ok(temp_dir)
+}
+
+/// Sets a copied profile's `profile.exit_type` from `Crashed` to `Normal`, so Chrome opens the copy without offering to
+/// restore the source's last session. A missing, unreadable or malformed `Preferences` is left as copied, and so is one
+/// that says anything else.
+fn mark_cleanly_closed(profile: &Path) {
+    let preferences_path = profile.join("Preferences");
+    let normalized = (|| {
+        let bytes = std::fs::read(&preferences_path).ok()?;
+        let mut preferences: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let exit_type = preferences.pointer_mut("/profile/exit_type")?;
+        if exit_type.as_str() != Some("Crashed") {
+            return None;
+        }
+        *exit_type = serde_json::Value::String("Normal".to_string());
+        serde_json::to_vec(&preferences).ok()
+    })();
+    if let Some(bytes) = normalized {
+        let candidate = profile.join(format!(".Preferences-{}.tmp", uuid::Uuid::new_v4()));
+        if std::fs::write(&candidate, bytes).is_ok() {
+            let _ = std::fs::rename(&candidate, &preferences_path);
+        }
+        let _ = std::fs::remove_file(&candidate);
+    }
 }
 
 /// Recursively copies a directory, skipping entries in [`PROFILE_COPY_EXCLUDE_DIRS`].
@@ -2672,6 +2790,30 @@ mod reattach_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// UNB-145: a launch refused for a locked profile says which folder, and which process holds it, from the lock's
+    /// link: a process on this machine by its program, one that stopped, or another machine.
+    #[cfg(unix)]
+    #[test]
+    fn a_locked_profile_names_its_folder_and_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = this_host();
+        let chrome = "Chrome exited before providing DevTools URL\nChrome stderr:\n  [1:1:ERROR:chrome/browser/process_singleton_posix.cc:349] Failed to create /p/SingletonLock: File exists (17)";
+        let lock = dir.path().join("SingletonLock");
+        std::os::unix::fs::symlink(format!("{here}-{}", std::process::id()), &lock).unwrap();
+        let said = said_of_lock(dir.path(), chrome.to_string());
+        let me = process_name(std::process::id()).unwrap();
+        assert!(said.starts_with(&format!("the browser profile at {} is locked by process {}, {me}:", dir.path().display(), std::process::id())), "{said}");
+        assert!(said.contains("another browser started on this profile") && said.ends_with(chrome), "{said}");
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(format!("{here}-999999999"), &lock).unwrap();
+        assert!(said_of_lock(dir.path(), chrome.into()).contains("locked by process 999999999, which has stopped: the lock is what a browser that stopped left"));
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink("otherbox-4242", &lock).unwrap();
+        let said = said_of_lock(dir.path(), "The profile appears to be in use by another Chromium process (4242) on another computer (otherbox).".into());
+        assert!(said.contains("locked by process 4242 on another machine, otherbox") && said.contains(&format!("remove {}", lock.display())), "{said}");
+        assert_eq!(said_of_lock(dir.path(), "Missing X server or $DISPLAY".into()), "Missing X server or $DISPLAY", "another failure goes as it came");
+    }
     /// A new profile starts with the prompts off, an old one has them turned off with everything else it held left alone,
     /// and preferences that don't read are left to Chrome.
     #[test]
@@ -3703,6 +3845,50 @@ exec sleep 60"#,
             "fake-leveldb"
         );
         assert!(!temp.join("Default/Cache").exists());
+    }
+
+    /// Upstream #2189: a copy says its profile closed cleanly, and the source is never touched.
+    #[test]
+    fn test_copy_chrome_profile_normalizes_crashed_exit_type() {
+        let compact = r#"{"a":1,"profile":{"exit_type":"Crashed","name":"x"}}"#;
+        let spaced = "{ \"profile\": { \"exit_type\" : \"Crashed\" } }";
+        for (name, prefs, normalized) in [
+            ("compact", Some(compact), true),
+            ("spaced", Some(spaced), true),
+            ("normal", Some(r#"{"profile":{"exit_type":"Normal"}}"#), false),
+            ("missing-field", Some(r#"{"profile":{}}"#), false),
+            ("malformed", Some(r#"{"profile":{"exit_type":"Crashed""#), false),
+            ("missing-file", None, false),
+        ] {
+            let src = TempDir::new(&format!("copy-exit-{name}"));
+            create_fake_local_state(&src, &[("Default", "Person 1")]);
+            create_fake_profile(&src, "Default");
+            if let Some(p) = prefs {
+                std::fs::write(src.join("Default/Preferences"), p).unwrap();
+            }
+            let temp = TempDir(copy_chrome_profile(&src, "Default").unwrap());
+            let copied = std::fs::read(temp.join("Default/Preferences")).ok();
+            match prefs {
+                None => assert!(copied.is_none(), "{name}"),
+                Some(p) if normalized => {
+                    let mut want: serde_json::Value = serde_json::from_str(p).unwrap();
+                    want["profile"]["exit_type"] = "Normal".into();
+                    let got: serde_json::Value = serde_json::from_slice(&copied.unwrap()).unwrap();
+                    assert_eq!(got, want, "{name}");
+                }
+                Some(p) => assert_eq!(copied.unwrap(), p.as_bytes(), "{name}"),
+            }
+            if let Some(p) = prefs {
+                let source = std::fs::read(src.join("Default/Preferences")).unwrap();
+                assert_eq!(source, p.as_bytes(), "{name}");
+            }
+            let leftovers: Vec<_> = std::fs::read_dir(temp.join("Default"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".Preferences-"))
+                .collect();
+            assert!(leftovers.is_empty(), "{name}: no temp file is left behind");
+        }
     }
 
     #[test]

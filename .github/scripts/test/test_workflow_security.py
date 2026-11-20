@@ -86,10 +86,13 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertNotRegex(text, r"(?m)^\s*pull_request(?:_[a-z_]+)?:", str(workflow))
             self.assertNotRegex(text, r"(?i)pull_request\.head|refs/pull/|github\.event\.pull_request\.head")
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
-        # Nightly and by hand on staging: no push starts it, and no pull request.
+        # A push to staging or main (trusted code someone with write access put there), nightly, and by hand: never a
+        # pull request, and no other branch's push.
         self.assertIn("schedule:", qa)
-        self.assertNotRegex(qa, r"(?m)^  push:")
-        self.assertNotIn("pull_request:", qa)
+        self.assertRegex(qa, r"(?m)^  push:\n    branches: \[staging, main\]\n")
+        self.assertNotIn("pull_request", qa.split("\njobs:")[0].split("\non:")[1])
+        self.assertNotRegex(qa, r"(?m)^\s*pull_request(?:_target)?:")
+        self.assertIn("cancel-in-progress: true", qa)
         # It posts on no pull request, so no job of it holds a permission to: its report goes in the run's summary.
         self.assertNotIn("pull-requests: write", qa)
         self.assertNotIn("gh pr comment", qa)
@@ -157,6 +160,19 @@ class WorkflowSecurityTest(unittest.TestCase):
                 installs = [s for s in before if "npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli" in s]
                 self.assertTrue(installs, f"{workflow}: the locked CLI is installed before the picker runs")
                 self.assertTrue(all("secrets." not in s for s in installs), f"{workflow}: the CLI is installed with no secret")
+
+    def test_every_locked_cli_install_links_the_native_binary_and_runs_it(self):
+        # With lifecycle scripts off, the CLI's bin is a stub that answers every ask with "claude native binary not
+        # installed": three nights of QA and every agent job failed on it, read as refused tokens (UNB-235). The CLI's
+        # own install.cjs, from the locked package, links the binary in; `--version` proves it runs before any secret.
+        install = "npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli"
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            for step in workflow.read_text().split("      - ")[1:]:
+                if install not in step:
+                    continue
+                self.assertIn("node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs", step, str(workflow))
+                self.assertIn(".github/tools/claude-cli/node_modules/.bin/claude --version", step, str(workflow))
+                self.assertNotIn("secrets.", step, str(workflow))
 
     def test_sdk_polish_dependency_scripts_cannot_read_write_credentials(self):
         workflow = (ROOT / ".github/workflows/sdk-polish.yml").read_text()
@@ -263,6 +279,24 @@ class WorkflowSecurityTest(unittest.TestCase):
         bank = (ROOT / ".github/workflows/bank.yml").read_text()
         self.assertNotIn("pull_request:", bank)
         self.assertIn("if: github.ref == 'refs/heads/staging'", bank)
+
+    def test_a_job_that_installs_a_pinned_tool_checks_out_its_lockfile(self):
+        # `npm ci --prefix <dir>` with <dir> left out of a sparse checkout finds no lockfile and stops the job, which in
+        # the release's npm job stopped the first real publish (UNB-158, run 44144861312).
+        for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
+                steps = [s for s in job.get("steps", []) if isinstance(s, dict)]
+                sparse = [str((s.get("with") or {}).get("sparse-checkout", "")) for s in steps
+                          if str(s.get("uses", "")).startswith("actions/checkout@") and not (s.get("with") or {}).get("path")]
+                if not sparse or not all(sparse):
+                    continue
+                listed = {line.strip().rstrip("/") for text in sparse for line in text.splitlines() if line.strip()}
+                for step in steps:
+                    for prefix in re.findall(r"npm ci\b[^\n]*?--prefix\s+(\S+)", str(step.get("run", ""))):
+                        self.assertTrue(
+                            any(prefix == p or prefix.startswith(p + "/") for p in listed),
+                            f"{path.name}:{name} runs npm ci --prefix {prefix} but its sparse checkout leaves it out",
+                        )
 
 
 if __name__ == "__main__":

@@ -615,6 +615,60 @@ function sign(ctx) {{
     )))
 }
 
+/// A program that unpacks a reply as the page's own code does: the slice's script runs (its IIFE defines the page's
+/// own decoder and exposes a search function), then that function is called with `fetch` stubbed to hand back the
+/// reply and a capture in place of the callback it feeds the decoded answer to. What the callback receives is the
+/// answer, read back as JSON text. The page's private decoder need not be named: it is reached through the function
+/// the script exposes, exactly as the page reaches it. None when the slice carries no script. The primitives a
+/// bundler hands out as module exports are aliased, as a sender's are.
+pub fn assemble_decoder(scripts: &[(&str, &str)]) -> Option<String> {
+    if scripts.is_empty() {
+        return None;
+    }
+    // Each script the page loaded, run whole in load order: a bundle's IIFE exposes the search function and keeps its
+    // own decoder in its closure, exactly as the page runs it. A fragment does not re-run on its own; the whole script
+    // does.
+    let defs: String = scripts.iter().map(|(_, body)| format!("{body}\n")).collect();
+    if defs.trim().is_empty() {
+        return None;
+    }
+    Some(alias_primitives(&format!(
+        r#"var __unbrowse_before = (typeof window !== 'undefined') ? Object.keys(window).slice() : [];
+{defs}
+function sign(ctx) {{
+  var __unbrowse_reply = String((ctx && ctx.body) || '');
+  var __unbrowse_resolved = function (v) {{ return {{ then: function (f) {{ var r = f(v); return (r && typeof r.then === 'function') ? r : __unbrowse_resolved(r); }}, catch: function () {{ return this; }}, finally: function (f) {{ try {{ f(); }} catch (e) {{}} return this; }} }}; }};
+  var __unbrowse_resp = {{ ok: true, status: 200, headers: {{ get: function () {{ return null; }} }}, text: function () {{ return __unbrowse_resolved(__unbrowse_reply); }}, json: function () {{ return __unbrowse_resolved(JSON.parse(__unbrowse_reply)); }}, arrayBuffer: function () {{ return __unbrowse_resolved(__unbrowse_reply); }} }};
+  var __unbrowse_fetch = function () {{ return __unbrowse_resolved(__unbrowse_resp); }};
+  fetch = __unbrowse_fetch;
+  if (typeof globalThis !== 'undefined') globalThis.fetch = __unbrowse_fetch;
+  var __unbrowse_got;
+  var __unbrowse_have = false;
+  var __unbrowse_capture = function (v) {{ if (!__unbrowse_have) {{ __unbrowse_got = v; __unbrowse_have = true; }} }};
+  // The functions the script newly set on `window` (its search entry, keeping its own decoder in scope), each called
+  // with the capture in each argument slot: the page hands the decoded answer to the callback it was given.
+  var __unbrowse_fns = [];
+  if (typeof window !== 'undefined') {{
+    var __unbrowse_now = Object.keys(window);
+    for (var __j = 0; __j < __unbrowse_now.length; __j++) {{
+      var __k = __unbrowse_now[__j];
+      if (__unbrowse_before.indexOf(__k) < 0 && typeof window[__k] === 'function') __unbrowse_fns.push(window[__k]);
+    }}
+  }}
+  for (var __f = 0; __f < __unbrowse_fns.length && !__unbrowse_have; __f++) {{
+    for (var __slot = 0; __slot < 4 && !__unbrowse_have; __slot++) {{
+      var __args = [];
+      for (var __a = 0; __a < 4; __a++) __args[__a] = (__a === __slot) ? __unbrowse_capture : 'x';
+      try {{ __unbrowse_fns[__f].apply(null, __args); }} catch (e) {{}}
+    }}
+  }}
+  if (!__unbrowse_have || __unbrowse_got === undefined || __unbrowse_got === null) throw new Error('the page unpacked nothing');
+  return (typeof __unbrowse_got === 'string') ? __unbrowse_got : JSON.stringify(__unbrowse_got);
+}}
+"#,
+    )))
+}
+
 /// A bundler hands the hash primitives out as module exports — `(0, n.md5)(body)`, `o.sha256(x)` — where the program's
 /// runtime has them by name. The call is the same function; the module graph is not what the producer needs. Rewrite
 /// the call and let the verifier decide: a name that was not the primitive fails to reproduce the walk's value.
@@ -958,5 +1012,242 @@ export const sign = (req, ctx) => { req.headers["x-sig"] = md5(req.body + ctx.sa
         if crate::sandbox::available() {
             assert_eq!(found, vec!["k-7f3a".to_string()], "the script's literals are still read");
         }
+    }
+}
+
+/// The helper that lists the tables a script ships (`tables`).
+const TABLES_HELPER: &str = include_str!("slice_tables.js");
+
+/// The most records a table a script ships is read with. A table a page turns a word into a code by (its cities, its
+/// languages, its categories) is short next to this; anything longer is bulk data, not a lookup.
+pub const TABLE_ROWS: usize = 5000;
+
+/// The tables one script ships, read with the engine's own parser (the vendored acorn, through the node runtime, as
+/// [`literals`] reads its strings): each array of two records or more whose fields are all fixed values, and each map
+/// of fixed values, as records of `key` and `value`. The site's data, shipped to everyone: a page may turn the caller's
+/// word into the site's code by one of them with no call made. Nothing of the script runs. Empty when no runtime is on
+/// the machine, the script does not parse, or the ask this thread works for has stopped.
+///
+/// A script's tables are a property of its body alone, so each body is parsed once ([`shipped_tables`]): every
+/// question asked of it after the first (each candidate value of each call a learn weighs, a second learn of the same
+/// page) is answered from that one reading and starts no child process.
+pub fn tables(body: &str) -> Vec<Vec<serde_json::Value>> {
+    shipped_tables(body).as_ref().clone()
+}
+
+type Tables = std::sync::Arc<Vec<Vec<serde_json::Value>>>;
+
+/// How many distinct script bodies' tables are kept. A walk's page runs a few hundred scripts at most; past this the
+/// readings are let go and read again when asked.
+const TABLES_KEPT: usize = 2048;
+
+thread_local! {
+    /// How many times this thread started the tables parser ([`tables_children`]).
+    static TABLE_CHILDREN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has started a child process to read a script's tables: one per script body read for the
+/// first time, none for a body already read or once the ask has stopped.
+pub fn tables_children() -> usize {
+    TABLE_CHILDREN.with(|n| n.get())
+}
+
+/// The tables `body` ships, read once per body (by its SHA-256) and shared by every caller after that. A reading that
+/// did not finish (no runtime, the ask stopped) is not kept, so a later ask reads the body again.
+fn shipped_tables(body: &str) -> Tables {
+    static READ: std::sync::Mutex<Option<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<Option<Tables>>>>>> = std::sync::Mutex::new(None);
+    if crate::mint::asked_to_stop() {
+        return Tables::default();
+    }
+    let key = crate::blobs::sha256_hex(body.as_bytes());
+    let cell = {
+        let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+        let read = read.get_or_insert_with(std::collections::HashMap::new);
+        if read.len() >= TABLES_KEPT && !read.contains_key(&key) {
+            read.clear();
+        }
+        read.entry(key).or_default().clone()
+    };
+    // One reading of a body at a time: a second caller asking for the same body waits for the first's answer.
+    let mut held = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = held.as_ref() {
+        return t.clone();
+    }
+    match read_tables(body) {
+        Some(t) => {
+            let t: Tables = std::sync::Arc::new(t);
+            *held = Some(t.clone());
+            t
+        }
+        None => Tables::default(),
+    }
+}
+
+/// Parses `body` for its tables in a child of the node runtime. None where no runtime is on the machine or the ask
+/// stopped before the child answered (it is killed then: a stopped ask holds no process); Some (maybe empty) where the
+/// parser ran to its end, a script that does not parse included.
+fn read_tables(body: &str) -> Option<Vec<Vec<serde_json::Value>>> {
+    let runtime = crate::sandbox::runtime()?;
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("unbrowse-tables-{}-{n}", std::process::id()));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Some(Vec::new());
+    }
+    let out = (|| -> Result<Vec<Vec<serde_json::Value>>, bool> {
+        std::fs::write(dir.join("acorn.js"), ACORN).map_err(|_| false)?;
+        std::fs::write(dir.join("slice_tables.js"), TABLES_HELPER).map_err(|_| false)?;
+        std::fs::write(dir.join("spec.json"), serde_json::json!({ "body": body, "rows": TABLE_ROWS }).to_string()).map_err(|_| false)?;
+        let said = std::fs::File::create(dir.join("out.json")).map_err(|_| false)?;
+        TABLE_CHILDREN.with(|c| c.set(c.get() + 1));
+        let mut child = std::process::Command::new(&runtime)
+            .arg(dir.join("slice_tables.js"))
+            .arg(dir.join("spec.json"))
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(said))
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|_| false)?;
+        // Waited on with the ask's stop flag in view: an ask that gave up ends the parse rather than wait it out.
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|_| false)? {
+                break status;
+            }
+            if crate::mint::asked_to_stop() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        if !status.success() {
+            return Ok(Vec::new());
+        }
+        let said: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("out.json")).map_err(|_| false)?).map_err(|_| false)?;
+        Ok(said.get("tables").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|t| t.as_array().cloned()).collect()).unwrap_or_default())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    match out {
+        Ok(t) => Some(t),
+        Err(stopped) => (!stopped).then(Vec::new),
+    }
+}
+
+/// The code of each script a walk's pages ran: each script it fetched, and each inline script of its documents.
+fn scripts_of(trace: &crate::trace::Trace) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in &trace.exchanges {
+        let Some(body) = e.response_body.as_deref() else { continue };
+        if e.is_static_code() {
+            out.push(body.to_string());
+        } else if e.is_main_document() {
+            for piece in body.split("<script").skip(1) {
+                let Some(open) = piece.find('>') else { continue };
+                // A script with a source of its own, or that holds data (`application/json`), is no inline code.
+                if piece[..open].contains("src=") || piece[..open].contains("json") {
+                    continue;
+                }
+                if let Some(end) = piece[open + 1..].find("</script>") {
+                    out.push(piece[open + 1..open + 1 + end].to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the call `e` of `trace` sends the code that a table the walk's own scripts ship gives the asked `value`:
+/// a record of the table says the value in one field (case aside) and, in another, what one place of the call sends
+/// whole. What a call's pick counts as sending the value: the page turned the caller's word into the site's code with
+/// no call made. Only scripts that hold both the value and a value the call sends are parsed.
+pub fn sent_by_a_shipped_table(trace: &crate::trace::Trace, e: &crate::trace::Exchange, value: &str) -> bool {
+    let value = value.trim();
+    if value.chars().count() < 2 {
+        return false;
+    }
+    let sent: Vec<String> = crate::slots::slots(e).into_iter().map(|s| s.value).filter(|v| v.chars().count() >= 2 && v != value).collect();
+    if sent.is_empty() {
+        return false;
+    }
+    let lower = value.to_lowercase();
+    scripts_of(trace).into_iter().filter(|code| code.to_lowercase().contains(&lower) && sent.iter().any(|v| code.contains(v.as_str()))).any(|code| {
+        shipped_tables(&code).iter().flatten().any(|row| {
+            let leaves = crate::slots::json_leaves(row);
+            leaves.iter().any(|(at, f)| f.to_lowercase() == lower && leaves.iter().any(|(other, g)| other != at && sent.contains(g)))
+        })
+    })
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+
+    /// A table the script ships is read as the script holds it, by parsing it: an array of fixed records, and a map
+    /// read as records of `key` and `value`. A list that holds anything worked out (a call, a variable) is no table.
+    #[test]
+    fn the_tables_a_script_ships_are_read_by_parsing_it() {
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        let script = "const PLACES = [{ name: 'Lisbon', code: 'LIS', n: 1 }, { name: 'Oslo', code: 'OSL', n: 2 }];\n\
+                      var units = { metre: 'm', litre: 'l' };\n\
+                      var live = [{ name: here(), code: 'X' }, { name: 'b', code: 'Y' }];\n\
+                      function go(q) { var p = PLACES.find(function (r) { return r.name === q; }); fetch('/s?c=' + p.code); }";
+        let tables = tables(script);
+        assert_eq!(tables[0][1], serde_json::json!({ "name": "Oslo", "code": "OSL", "n": 2 }), "{tables:?}");
+        assert!(tables.contains(&vec![serde_json::json!({ "key": "metre", "value": "m" }), serde_json::json!({ "key": "litre", "value": "l" })]));
+        assert!(!tables.iter().flatten().any(|r| r.get("code") == Some(&serde_json::json!("X"))), "a record with a value worked out is in no table");
+        assert!(super::tables("this is { not a script").is_empty());
+    }
+
+    /// A made-up walk whose one script ships a table of fifty places, and a call that sends one place's code. Asked of
+    /// each of the fifty names (the candidate values a learn weighs), the reader parses the script once: one child
+    /// process, however many questions. A body never read before (`fresh`) keeps other tests' readings out of the count.
+    fn a_walk_shipping_fifty_places(fresh: &str) -> (crate::trace::Trace, crate::trace::Exchange, Vec<String>) {
+        let places: Vec<String> = (1..=50).map(|i| format!("{{ name: 'Place{i:02}', code: 'P{i:02}' }}")).collect();
+        let script = format!("// {fresh}\nconst PLACES = [{}];\nfunction go(q) {{ var p = PLACES.find(function (r) {{ return r.name === q; }}); fetch('/s?c=' + p.code); }}", places.join(", "));
+        let ex = |url: &str, kind: &str, mime: &str, body: &str| crate::trace::Exchange {
+            method: "GET".into(), url: url.parse().unwrap(), request_headers: vec![], request_body: None, status: 200,
+            response_headers: vec![], response_body: Some(body.into()), response_mime: mime.into(), resource_type: Some(kind.into()), main_frame: Some(true),
+        };
+        let call = ex("https://trip.example/s?c=P07", "Fetch", "application/json", r#"{"stays":[]}"#);
+        let trace = crate::trace::Trace { exchanges: vec![ex("https://trip.example/s/places.js", "Script", "application/javascript", &script), call.clone()], inputs: vec![] };
+        (trace, call, (1..=50).map(|i| format!("Place{i:02}")).collect())
+    }
+
+    fn fresh() -> String {
+        format!("{:?} {:?}", std::thread::current().id(), std::time::SystemTime::now())
+    }
+
+    #[test]
+    fn a_scripts_tables_are_read_once_however_many_values_are_asked_of_them() {
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        let (trace, call, values) = a_walk_shipping_fifty_places(&fresh());
+        let before = tables_children();
+        let sent: Vec<&String> = values.iter().filter(|v| sent_by_a_shipped_table(&trace, &call, v)).collect();
+        assert_eq!(sent, vec!["Place07"], "the table turns the one name into the code the call sends");
+        assert_eq!(tables_children() - before, 1, "one child read the script's tables for all fifty values");
+        // Any other caller of the reader is answered from the same reading.
+        assert_eq!(tables(trace.exchanges[0].response_body.as_deref().unwrap())[0].len(), 50);
+        assert_eq!(tables_children() - before, 1);
+    }
+
+    /// An ask that gave up starts no child to read a script's tables, and its empty reading is not kept: the next ask
+    /// reads the table as before.
+    #[test]
+    fn a_stopped_ask_starts_no_child_to_read_tables() {
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        let (trace, call, values) = a_walk_shipping_fifty_places(&fresh());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let before = tables_children();
+        let sent = crate::mint::stops_with(stop, || values.iter().filter(|v| sent_by_a_shipped_table(&trace, &call, v)).count());
+        assert_eq!((sent, tables_children() - before), (0, 0), "a stopped ask reads no table and starts no child");
+        assert!(sent_by_a_shipped_table(&trace, &call, "Place07"), "the stopped ask's nothing was not kept as the reading");
+        assert_eq!(tables_children() - before, 1);
     }
 }

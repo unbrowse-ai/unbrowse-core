@@ -21,6 +21,16 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 SAMPLES=${SAMPLES:-10000}
+# Which of the five sections below to run (CI runs them side by side, one job each): all five by default.
+SECTIONS=${SECTIONS:-1 2 3 4 5}
+want() { case " $SECTIONS " in *" $1 "*) return 0 ;; esac; return 1; }
+for s in $SECTIONS; do case $s in 1|2|3|4|5) ;; *) echo "SECTIONS names no section $s"; exit 2 ;; esac; done
+# Section 2's rows split over SHARD=k/n jobs (row r runs in shard ((r - 1) % n) + 1): its 60 runs were one job's 20
+# minutes, the longest in CI (UNB-235). Every row still runs in exactly one shard; the default is all of them.
+SHARD=${SHARD:-1/1}
+shard_k=${SHARD%/*} shard_n=${SHARD#*/}
+case "$shard_k/$shard_n" in *[!0-9/]* | /* | */) echo "SHARD is k/n, got $SHARD"; exit 2 ;; esac
+[ "$shard_k" -ge 1 ] && [ "$shard_k" -le "$shard_n" ] || { echo "SHARD is k/n with 1 <= k <= n, got $SHARD"; exit 2; }
 STEPS=${STEPS:-25}
 bad=0
 
@@ -55,18 +65,36 @@ run() { # main invariant seed samples steps expect(ok|violation)
 
 MODULES="coins_current coins_graduation coins_route_key coins_dev_buy coins_fraud_proofs coins_bounty_dev_buy"
 
+tests() { # main match count
+  local t0 out passing mark=""
+  t0=$(date +%s)
+  local tmp; tmp=$(mktemp)
+  NO_COLOR=1 quint test --main="$1" --match "$2" coins.qnt >"$tmp" 2>&1
+  passing=$(sed $'s/\x1b\\[[0-9;]*m//g' "$tmp" | grep -oE '^ *[0-9]+ passing' | grep -oE '[0-9]+')
+  rm -f "$tmp"
+  [ "${passing:-0}" = "$3" ] || { mark="  UNEXPECTED"; bad=1; }
+  printf '%-20s %-56s %-16s %4ss%s\n' "$1" "quint test ($3 scenarios)" "${passing:-0} passing" "$(( $(date +%s) - t0 ))" "$mark"
+}
+
+if want 1; then
 echo "== 1. the invariants every switch holds: expect ok ($SAMPLES samples, $STEPS steps)"
 # coins_small_net is the same design in a network of ten other entries and wallets (the medians read the network).
 # coins_before is the release candidate before the second round of 10 Nov (the 9 Nov split, opt-in, fixed delays), and
 # coins_weighted the current design with the identity weight still on.
 for m in $MODULES coins_small_net coins_before coins_weighted coins_all_buy; do run "$m" all_invariants 0x1 "$SAMPLES" "$STEPS" ok; done
 
+fi
+
+if want 2; then
 echo "== 2. each invariant that isn't in all_invariants, under each switch"
 # Columns: invariant, then the expected result under current, graduation, route_key, dev_buy, fraud_proofs,
 # bounty_dev_buy (o = ok, v = violation). A violation is found well inside the sample, so those run at a fixed
 # up to five seeds of 10,000 x 30 (see find). splitting_stake_never_raises_rank isn't sampled: its path is long, and
 # section 4's scenario shows it. The two broken-route rows are accepted since 10 Nov (no payout factor, no clock).
+row=0
 while read -r inv e1 e2 e3 e4 e5 e6; do
+  row=$((row + 1))
+  [ $(( (row - 1) % shard_n + 1 )) -eq "$shard_k" ] || continue
   i=0
   for m in $MODULES; do
     i=$((i + 1))
@@ -89,6 +117,9 @@ no_exit_ahead_of_a_known_break                          v v v v v v
 no_attacker_nets_unb_from_honest_non_traders            v v v v v v
 EOF
 
+fi
+
+if want 3; then
 echo "== 3. reachability witnesses: expect violation"
 # The witnesses the README reports, run whether or not a grep finds them: one deleted or renamed from coins.qnt makes
 # quint print no verdict, an UNEXPECTED error line, instead of being skipped silently.
@@ -132,25 +163,21 @@ run coins_current witness_never_a_slash 0x7 "$SAMPLES" 30 ok
 run coins_stake_slash witness_never_a_slash 0x5 10000 30 violation
 run coins_stake_slash_on_reports witness_never_a_report_slash 0x5 10000 30 violation
 
+fi
+
+if want 4; then
 echo "== 4. scenario tests"
 TESTS='^(broken_route_rank_falls_once_holders_sell|a_broken_route_keeps_rank_inside_the_window|one_big_holder_scores_as_two_with_the_same_capital|a_stayer_keeps_a_broken_route_ranked|a_pump_lifts_rank_through_the_market_cap_and_outlasts_its_capital|a_paid_record_doesnt_drag_a_rival_down|a_dust_stake_earns_only_its_share|the_lister_keeps_what_unstaked_and_unchecked_coins_would_earn|a_fresh_near_copy_ranks_nothing|a_near_copy_outranks_only_once_it_is_backed_more|splitting_across_two_paid_identities_never_raises_rank|an_opted_in_lister_cant_profit_from_launching_ahead|a_lister_gains_by_opting_out|an_open_bounty_holds_the_launch|a_quiet_working_route_keeps_its_rank|wash_calls_never_lower_a_rival_in_a_large_network|a_washer_out_paying_half_a_small_network_lowers_a_rival|dust_records_dont_move_the_median|a_bounty_pays_locked_launch_coins_the_lower_of_cost_and_market|washing_a_bounty_released_by_use_loses_money|a_weightless_stake_raises_rank)$'
 # The 21 scenarios of the first round are stated for the design before the second (coins_before); the `n_` scenarios
 # for the current one.
-tests() { # main match count
-  local t0 out passing mark=""
-  t0=$(date +%s)
-  local tmp; tmp=$(mktemp)
-  NO_COLOR=1 quint test --main="$1" --match "$2" coins.qnt >"$tmp" 2>&1
-  passing=$(sed $'s/\x1b\\[[0-9;]*m//g' "$tmp" | grep -oE '^ *[0-9]+ passing' | grep -oE '[0-9]+')
-  rm -f "$tmp"
-  [ "${passing:-0}" = "$3" ] || { mark="  UNEXPECTED"; bad=1; }
-  printf '%-20s %-56s %-16s %4ss%s\n' "$1" "quint test ($3 scenarios)" "${passing:-0} passing" "$(( $(date +%s) - t0 ))" "$mark"
-}
 for m in coins_before coins_before_small; do tests "$m" "$TESTS" 21; done
 for m in coins_current coins_small_net coins_weighted coins_bounty_dev_buy coins_all_buy coins_dev_buy; do tests "$m" '^n_' 22; done
 # A by-use share kept inside a pump and filled once the price is back (audit round 3 H-2, 11 Nov 2026).
 tests coins_current '^k_' 1
 
+fi
+
+if want 5; then
 echo "== 5. bond, slashing and griefing (11 Nov 2026)"
 # A = coins_current (no bond, no slashing), B = coins_lister_bond, C = coins_stake_slash, B' = coins_bond_on_reports,
 # C' = coins_stake_slash_on_reports. B and C slash on a proof of equivocation; B' and C' also on failure reports.
@@ -179,5 +206,7 @@ EOF2
 for m in coins_current coins_lister_bond coins_stake_slash coins_bond_on_reports coins_stake_slash_on_reports; do
   tests "$m" '^g_' 12
 done
+
+fi
 
 exit $bad

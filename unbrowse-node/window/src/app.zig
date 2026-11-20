@@ -17,7 +17,7 @@ const Res = types.Res;
 pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
 pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes", "Money", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
 
-pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, rotate_login, forget_session, open_link, card_limit, pricing, code_key, restore_key, import_logins, import_session };
+pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, rotate_login, forget_session, open_link, card_limit, add_card, remove_card, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw };
 
 pub const Text = live.Text;
@@ -79,6 +79,9 @@ pub const App = struct {
     setup: ?[]u8 = null,
     /// A setup string that arrived while another dialog was open: shown as soon as that one closes.
     setup_waiting: bool = false,
+    /// A remote key's token and the line that adds it to Claude Code, shown once after it is made; wiped on hide.
+    remote_token: ?[]u8 = null,
+    remote_claude: ?[]u8 = null,
     /// A revealed password and whose it is ("site|account"); wiped on hide.
     revealed: ?[]u8 = null,
     revealed_key: Text = .{},
@@ -93,8 +96,21 @@ pub const App = struct {
     /// My routes: what the owner searches them for, and the page of what it finds shown, from 0.
     routes_query: ui.TextBuffer = .{},
     routes_page: usize = 0,
+    /// The page Activity, the needs on Overview, the leaderboard, the route entries and the browser tabs show, from 0
+    /// (`look.pageRowsBy`).
+    activity_page: usize = 0,
+    needs_page: usize = 0,
+    contributors_page: usize = 0,
+    entries_page: usize = 0,
+    browsers_page: usize = 0,
     /// Command-F was pressed: the search takes the keys when it is next drawn.
     routes_find: bool = false,
+    /// Vault: what the owner searches the logins for, and the page shown of the logins it finds and of the sessions.
+    logins_query: ui.TextBuffer = .{},
+    logins_page: usize = 0,
+    sessions_page: usize = 0,
+    /// Vault: the page shown of the cards.
+    cards_page: usize = 0,
     /// When something was copied (ms): Uni hops and is happy for a moment, as the landing's Uni cheers a copy.
     cheer_ms: f64 = -1e9,
     /// When Agent access was opened (ms): its example requests type themselves from then.
@@ -166,10 +182,10 @@ pub const App = struct {
             .routes => &.{ .routes, .routes_on_chain, .agents_list, .wallet, .share_status },
             .activity => &.{.activity},
             .access => &.{ .agents_list, .money },
-            .wallet => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .coin_holdings, .owner_nodes },
-            .vault => &.{ .sessions, .vault_list, .card_limits },
+            .wallet => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .coin_holdings, .owner_nodes, .listings_to_sign },
+            .vault => &.{ .sessions, .vault_list, .vault_cards, .card_limits },
             .board => &.{ .board, .entries, .wallet },
-            .settings => &.{ .browsers, .update_status, .link_status },
+            .settings => &.{ .browsers, .update_status, .link_status, .remote_status },
         };
     }
 
@@ -206,7 +222,7 @@ pub const App = struct {
 
     /// Whether `site`'s ask is a route call's payment: there is no page to watch, only the ask to answer.
     pub fn pageless(a: *App, site: []const u8) bool {
-        for (a.asks()) |k| if (std.mem.eql(u8, k.site, site)) if (k.pay) |p| if (p.route != null) return true;
+        for (a.asks()) |k| if (std.mem.eql(u8, k.site, site)) if (k.pay) |p| if (p.route.len > 0) return true;
         return false;
     }
 
@@ -262,6 +278,15 @@ pub const App = struct {
         a.hands_offer.len = 0;
     }
 
+    /// The login an agent asked for (`vault:ask:`): the vault's own dialog, with its site and account filled in and the
+    /// password the owner's to type. The node answers the agent once the vault holds it.
+    pub fn askedLogin(a: *App, site: []const u8, account: []const u8) void {
+        a.open(.add_login);
+        a.login_kind = 1;
+        a.fields[0].set(site);
+        a.fields[1].set(account);
+    }
+
     /// The browser's newest picture, fetched while the Live screen is open.
     pub fn fetchPicture(a: *App) void {
         if (a.screen != .live) return;
@@ -283,6 +308,12 @@ pub const App = struct {
         for (&a.fields) |*f| f.clear();
     }
 
+    /// Forgets a remote key's token once the owner has copied it or moved on: it is shown once.
+    pub fn wipeRemoteKey(a: *App) void {
+        a.wipe(&a.remote_token);
+        a.wipe(&a.remote_claude);
+    }
+
     pub fn wipeLink(a: *App) void {
         a.wipe(&a.link);
     }
@@ -298,7 +329,11 @@ pub const App = struct {
     pub fn close(a: *App) void {
         a.dialog_open = false;
         a.forgetSecrets();
-        // Fields may have held a password or a secret input.
+        a.wipeFields();
+    }
+
+    /// Wipes the dialog's fields: they may have held a password, a card or a secret input.
+    pub fn wipeFields(a: *App) void {
         for (&a.fields) |*f| {
             std.crypto.secureZero(u8, f.buf[0..f.len]);
             f.clear();
@@ -347,6 +382,7 @@ pub const App = struct {
 
     pub fn forgetSecrets(a: *App) void {
         if (!a.setup_waiting) a.wipe(&a.setup);
+        a.wipeRemoteKey();
         a.hideReveal();
         a.hidePhrase();
     }
@@ -480,6 +516,15 @@ pub const App = struct {
                 // setup is shown.
                 a.setup_waiting = true;
                 a.showWaitingSetup();
+            },
+            .remote_key => {
+                const k = std.json.parseFromSliceLeaky(types.NewRemoteKey, d.arena, d.text, types.parse_options) catch return;
+                a.wipeRemoteKey();
+                a.remote_token = a.gpa.dupe(u8, k.token) catch null;
+                a.remote_claude = a.gpa.dupe(u8, k.claude) catch null;
+                std.crypto.secureZero(u8, @constCast(k.token));
+                std.crypto.secureZero(u8, @constCast(k.claude));
+                a.store.fetch(.remote_status);
             },
             .vault_reveal => {
                 const v = std.json.parseFromSliceLeaky([]const u8, d.arena, d.text, types.parse_options) catch return;

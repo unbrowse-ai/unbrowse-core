@@ -215,7 +215,43 @@ pub async fn fill(
     clear_by_keys(client, session_id, &effective_session_id, &object_id).await?;
     type_text_into_active_context(client, session_id, value, None).await?;
 
+    // A field the page emptied again (it took none of what was typed: a digits-only field given letters, a framework
+    // that put its own value back) was not filled: saying so beats a success the next step finds false (B05). The
+    // page may reshape what it takes (a mask adds spaces), so only an empty field fails, and only its length is read.
+    if !value.is_empty() && field_is_empty(client, &effective_session_id, &object_id).await? {
+        return Err(format!(
+            "the field is empty after the fill: the page took none of {} typed characters (it may accept only some characters, or want them typed one by one with `type`)",
+            value.chars().count()
+        ));
+    }
+
     Ok(None)
+}
+
+/// Whether the element `object_id` names holds no text now: an input's or a textarea's value, an editable element's
+/// text. Nothing of what it holds comes back, only whether it is empty. An element of no such kind is not empty.
+async fn field_is_empty(client: &CdpClient, session: &str, object_id: &str) -> Result<bool, String> {
+    let read = client
+        .send_command_typed::<_, Value>(
+            "Runtime.callFunctionOn",
+            &CallFunctionOnParams {
+                function_declaration: r#"function() {
+                    if (this.isContentEditable) return (this.textContent || '').length === 0;
+                    let p = Object.getPrototypeOf(this), d;
+                    while (p && !(d = Object.getOwnPropertyDescriptor(p, 'value'))) p = Object.getPrototypeOf(p);
+                    if (!d || !d.get) return false;
+                    return String(d.get.call(this) ?? '').length === 0;
+                }"#
+                .to_string(),
+                object_id: Some(object_id.to_string()),
+                arguments: None,
+                return_by_value: Some(true),
+                await_promise: Some(false),
+            },
+            Some(session),
+        )
+        .await?;
+    Ok(read["result"]["value"].as_bool().unwrap_or(false))
 }
 
 /// Writes `value` into the element `object_id` names, through its own value setter, then tells the page with the
