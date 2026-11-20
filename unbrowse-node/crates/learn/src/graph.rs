@@ -548,6 +548,8 @@ pub enum DoorKind {
     Radware,
     DataDome,
     PerimeterX,
+    /// Vercel's Security Checkpoint: a 429 with a JS challenge that issues `_vcrcs` once a browser runs it.
+    Vercel,
     /// The site's own scripts check the caller, with a value this engine produces (`Class::Script`): no vendor's
     /// wall. A 403 from one of these is diagnosed by the replay's value provenance, not by a door's cookie.
     OwnSigning,
@@ -563,6 +565,7 @@ impl DoorKind {
             DoorKind::Radware => Some("reese84"),
             DoorKind::DataDome => Some("datadome"),
             DoorKind::PerimeterX => Some("_px3"),
+            DoorKind::Vercel => Some("_vcrcs"),
             DoorKind::OwnSigning | DoorKind::Unknown => None,
         }
     }
@@ -693,7 +696,7 @@ impl Door {
     }
 
     fn names_a_wall_cookie(name: &str) -> bool {
-        matches!(name, "cf_clearance" | "_abck" | "bm_sz" | "reese84" | "datadome" | "_px3" | "_px2")
+        matches!(name, "cf_clearance" | "_abck" | "bm_sz" | "reese84" | "datadome" | "_px3" | "_px2" | "_vcrcs")
     }
 
     /// The class of wall `ex` shows: its headers, its cookies, or the page it served. None when nothing marks a vendor.
@@ -718,6 +721,8 @@ impl Door {
             DoorKind::DataDome
         } else if named("_px3") || named("_px2") || says("px-captcha") {
             DoorKind::PerimeterX
+        } else if named("_vcrcs") || says("vercel security checkpoint") {
+            DoorKind::Vercel
         } else {
             return None;
         })
@@ -2267,6 +2272,29 @@ mod tests {
         let answered = Door::answered(&answer(403, vec![("set-cookie", "reese84=t; Max-Age=60")], "")).expect("a wall");
         assert_eq!(answered.kind, DoorKind::Radware);
         assert_eq!(answered.ttl, Some(60));
+    }
+
+    /// Vercel's Security Checkpoint is a door: a 429 whose page says "Vercel Security Checkpoint" and whose line issues
+    /// `_vcrcs`, a device-bound credential a browser earns by running the challenge. Without it the replay's 429 is
+    /// read as the site's own rule and no door-pass runs.
+    #[test]
+    fn a_vercel_security_checkpoint_is_a_door() {
+        let ex = Exchange {
+            method: "GET".into(),
+            url: url::Url::parse("https://shop.example/").unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 429,
+            response_headers: vec![("set-cookie".into(), "_vcrcs=abc; Path=/; Max-Age=1800".into())],
+            response_body: Some("<html><title>Vercel Security Checkpoint</title>We're verifying your browser</html>".into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let door = Door::answered(&ex).expect("the Vercel checkpoint is a wall");
+        assert_eq!(door.kind, DoorKind::Vercel);
+        assert_eq!(door.credential.as_deref(), Some("_vcrcs"));
+        assert_eq!(door.earn, Earn::BrowserOrOwner, "a device-bound credential is a browser's");
     }
 
     /// A call is the page's own only when no step after it reads its answer: one a later step takes a value from is
