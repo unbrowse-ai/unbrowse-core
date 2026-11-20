@@ -69,7 +69,7 @@ jobs:
         id: vendor
         with:
           path: unbrowse-node/vendor
-          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch') }}
       - if: steps.vendor.outputs.cache-hit != 'true'
         run: sh scripts/apply-tls-patch.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -98,6 +98,18 @@ jobs:
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-node.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-node.lcov"
           grep -E '^test result:' "$RUNNER_TEMP/cov/rust-node.log" | awk '{p+=$4; f+=$6; i+=$8} END {print "node tests under coverage: " p " passed, " f " failed, " i " ignored"}' | tee "$RUNNER_TEMP/cov/rust-node.tests"
+      # The behaviour suite alone (.github/behaviour.json): the tests that ask the node as an agent does and assert the
+      # reply. Whole-suite coverage counts a line any test ran; this counts the lines a behaviour test ran, which is what
+      # #574 lacked (every line it changed was covered, and the second value of four live sites regressed). The whole
+      # suite's reports are written above, so its profiles are cleared and the same build runs the suite again alone.
+      - name: Behaviour suite, measured alone
+        run: |
+          cargo llvm-cov clean --workspace --profraw-only
+          set -- $(python3 -I -c 'import json; print(" ".join(json.load(open("../.github/behaviour.json"))["tests"]))')
+          cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-fail-fast --no-report -- --exact "$@" \
+            > "$RUNNER_TEMP/cov/behaviour.log" 2>&1 || echo "::warning::a behaviour test failed under coverage: see behaviour.log"
+          cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/behaviour.lcov"
+          grep -E '^test result:' "$RUNNER_TEMP/cov/behaviour.log" | tee "$RUNNER_TEMP/cov/behaviour.tests"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cov-rust-node
@@ -449,6 +461,51 @@ jobs:
         with:
           name: coverage-ratchet
           path: ${{ runner.temp }}/ratchet/
+          retention-days: 14
+
+  behaviour:
+    # Behaviour coverage (.github/scripts/behaviour_coverage.py): of the lines this pull request adds or changes on the
+    # node's serving path (.github/behaviour.json), the share the behaviour suite ran, which must reach the config's
+    # floor; every listed behaviour test must pass; and a run where none of the path ran is UNMEASURED, which refuses.
+    # It reads the node job's reports and holds no secret.
+    needs: rust-node
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: read
+    name: Coverage, behaviour
+    runs-on: [self-hosted, steam-machine]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: cov-rust-node
+          path: ${{ runner.temp }}/cov
+      - name: The serving path, as the behaviour suite ran it
+        run: |
+          c="$RUNNER_TEMP/cov"
+          mkdir -p "$RUNNER_TEMP/behaviour"
+          set --
+          # On a pull request the checkout is its merge into the base: the first parent is the base as it would land.
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            git diff --unified=0 --no-color --find-renames --src-prefix=a/ --dst-prefix=b/ HEAD^1 HEAD > "$RUNNER_TEMP/pr.diff"
+            set -- --diff "$RUNNER_TEMP/pr.diff"
+          fi
+          status=0
+          python3 -I .github/scripts/behaviour_coverage.py --config .github/behaviour.json --root "$GITHUB_WORKSPACE" \
+            --lcov "$c/behaviour.lcov" --log "$c/behaviour.log" "$@" \
+            --out "$RUNNER_TEMP/behaviour/behaviour.json" --md "$RUNNER_TEMP/behaviour/behaviour.md" || status=$?
+          { echo "### Behaviour coverage"; echo; cat "$RUNNER_TEMP/behaviour/behaviour.md"; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" != 0 ]; then echo "::error::behaviour coverage refused: see the REFUSE lines above"; fi
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage-behaviour
+          path: ${{ runner.temp }}/behaviour/
           retention-days: 14
 
   comment:

@@ -10,8 +10,9 @@
 #                         reads, kept as the artifact `gate-bank-full-<tree>`
 #   by hand               either, on any branch
 #
-# No pull request starts it: a workflow that holds a model's credential takes no pull_request trigger
-# (.github/scripts/test/test_workflow_security.py). promotion-gate.yml checks the gate itself on every pull request.
+# No pull request starts it. A ready pull request into staging from a branch of this repository runs the same slice
+# in pr-agent-checks.yml (UNB-248), the one pull request workflow allowed a model's credential, under its own rules in
+# .github/scripts/test/test_workflow_security.py. promotion-gate.yml checks the gate itself on every pull request.
 #
 # The model's credential sits only on the two steps that run the model, and they run nothing of this repository's but
 # the node's own MCP program, which the client starts: the locked Claude CLI is run on argument files a step without
@@ -81,7 +82,7 @@ jobs:
         id: vendor
         with:
           path: unbrowse-node/vendor
-          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch') }}
       - if: steps.vendor.outputs.cache-hit != 'true'
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
