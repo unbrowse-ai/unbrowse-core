@@ -178,6 +178,21 @@ pub struct Step {
     /// site's menu, its settings). That shape still says a later page is this page, but the script is never the answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reads_page: bool,
+    /// What the walk read for a value this step takes from an earlier reply, by the place the value fills: the value
+    /// a call sends where a fresh answer does not hold the place (`Step::fallback`). A page's own load is what a
+    /// browser would have had too, so a value of that load the site leaves out of a later answer (an experiment's
+    /// code, a visitor's id, a piece of the state a page renders) is not the call failing. Only a value the walk
+    /// really read, never one made up, and only one that holds no word the page was asked: a caller's word is never
+    /// sent as the walk's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<(Loc, String)>,
+}
+
+impl Step {
+    /// What the walk read for the value this step sends at `loc`, where a fresh answer does not hold its place.
+    pub fn fallback(&self, loc: &Loc) -> Option<&str> {
+        self.fallbacks.iter().find(|(at, _)| at == loc).map(|(_, value)| value.as_str())
+    }
 }
 
 /// A caller's value sitting inside a longer value of a request: where, whose, and as what text.
@@ -916,6 +931,7 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
                     slots(ex).iter().filter(|s| !bound(&s.loc)).flat_map(|s| held_in(s, &a.inputs)).collect()
                 },
                 fields,
+                fallbacks: Vec::new(),
             }
         })
         .collect();

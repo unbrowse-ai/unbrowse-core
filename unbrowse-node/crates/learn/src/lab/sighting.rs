@@ -30,7 +30,8 @@ pub fn jar_of(walk: &Walk, at: usize) -> std::collections::HashMap<String, Strin
 }
 
 impl Walk<'_> {
-    fn words(&self) -> Vec<&str> {
+    /// What the page was asked, the words only: a caller's word, never the site's own.
+    pub(crate) fn words(&self) -> Vec<&str> {
         self.asked.iter().map(|(_, v)| v.as_str()).collect()
     }
 }
