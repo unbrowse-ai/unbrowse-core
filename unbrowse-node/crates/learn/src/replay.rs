@@ -949,9 +949,11 @@ fn run(
                     // The page's own code made nothing for this step, and nothing else makes its values: a plain read
                     // goes as the route builds it, and the site's answer says whether it needed them (`api::goal`'s
                     // own reader holds it, and a call that fails is the browser's as any failed call is). Never a
-                    // step that can change the site — not a write, and not the POSTs a site uses only to ask: what the
-                    // page's code signs may be what lets that request through at all.
-                    let a_plain_read = matches!(step.method.to_ascii_uppercase().as_str(), "GET" | "HEAD") && !crate::ledger::writes(step);
+                    // step that can change the site. The write rule (`ledger::writes`) is this engine's one reader of
+                    // that question, so it is the one asked here too: a request it names a read — the page sent it as
+                    // it loaded, it answered with data and set no cookie, or its path is a query's — is sent as the
+                    // route builds it whatever its method, and a POST that only asked is no reason to open a browser.
+                    let a_plain_read = !crate::ledger::writes(step);
                     if !a_plain_read {
                         return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
                     }
@@ -1800,6 +1802,68 @@ mod wrapped_answer_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A request the write rule names a read goes as the route builds it whatever its method (`ledger::writes` is the
+    /// one reader of that question, and a method is not): a POST the page sent as it loaded, that answered with data
+    /// and set no cookie, asks and changes nothing, so the page's code making no call for it is no reason to open a
+    /// browser — the site's answer says whether it needed the page's signature (trip.com's flight list answers a
+    /// caller's cities without the page's tokens). A POST that may change the site still never goes without them.
+    #[test]
+    fn a_post_the_write_rule_names_a_read_goes_as_the_route_builds_it() {
+        struct Nothing { seen: RefCell<Vec<String>>, told: RefCell<Vec<String>> }
+        impl Fetch for Nothing {
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.seen.borrow_mut().push(format!("{} {}", req.method, req.url.path()));
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(), request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(r#"{"tiles":[{"title":"resume"}]}"#.into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: None,
+                })
+            }
+
+            fn sign_request(&mut self, _req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                None
+            }
+
+            fn fell_back(&mut self, why: String) {
+                self.told.borrow_mut().push(why);
+            }
+        }
+        // The page sent this POST as it loaded, it answered 200 with data and set no cookie: the write rule names it a
+        // read. The page's own code makes nothing for it this run.
+        let asking: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/_ajax/tiles",
+                "needs_browser": true, "page_signed": true, "on_load": true, "sets_cookie": false,
+                "page_producers": [{ "loc": { "in": "header", "key": "x-canva-analytics" }, "producer": { "script": "https://shop.example/app.js", "at": 12 } }],
+                "fields": []
+            }]
+        }))
+        .unwrap();
+        let mut sent = Nothing { seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        let ran = replay(&asking, &HashMap::new(), &mut sent).expect("a request the write rule names a read goes as the route builds it");
+        assert_eq!(ran.target.status, 200);
+        assert_eq!(&*sent.seen.borrow(), &["POST /_ajax/tiles"], "the POST was sent as the route builds it");
+        let told = sent.told.borrow().clone();
+        assert_eq!(told.len(), 1, "the call says what it did: {told:?}");
+        assert!(told[0].contains("sent as the route builds it"), "{told:?}");
+        // The same request, with the answer setting a cookie: a step that may hold something the site changed, so the
+        // page's own code is what sends it, as before.
+        let mut setting: Graph = asking.clone();
+        setting.steps[0].sets_cookie = true;
+        let mut write = Nothing { seen: RefCell::new(vec![]), told: RefCell::new(vec![]) };
+        assert!(
+            matches!(replay(&setting, &HashMap::new(), &mut write), Err(ReplayError::NeedsBrowser { step: 1, .. })),
+            "a write is never sent without the values the page's code makes"
+        );
+        assert!(write.seen.borrow().is_empty(), "nothing was sent: {:?}", write.seen.borrow());
+    }
+
     /// A value at a path segment fills that segment: a `..` or `.` never walks the request to another path of the site,
     /// and a slash or a percent sign in it is the segment's text.
     #[test]
@@ -2849,8 +2913,10 @@ mod signing_tests {
         assert_eq!(sent[0].headers.iter().find(|(k, _)| k == "x-sig").map(|(_, v)| v.as_str()), Some("sig-of-POST"));
     }
 
-    /// A transport with no signing bridge says so, and the step goes to the browser exactly as a computed value always
-    /// did: nothing about a route learned on a signed call changes for a runner that cannot run its producer.
+    /// A transport with no signing bridge says so, and a step that may change the site goes to the browser exactly as a
+    /// computed value always did: nothing about a route learned on a signed call changes for a runner that cannot run
+    /// its producer. (A step the write rule names a read goes as the route builds it instead: the site's answer says
+    /// whether it needed the page's values — see `a_post_the_write_rule_names_a_read_goes_as_the_route_builds_it`.)
     #[test]
     fn a_script_signed_step_with_no_bridge_still_goes_to_the_browser() {
         struct Plain;
@@ -2864,7 +2930,9 @@ mod signing_tests {
                 panic!("a script-signed step must not be sent unsigned")
             }
         }
-        let err = replay(&signed(), &HashMap::new(), &mut Plain).unwrap_err();
+        let mut writing = signed();
+        writing.steps[0].url = "https://shop.example/api/cart/items".into();
+        let err = replay(&writing, &HashMap::new(), &mut Plain).unwrap_err();
         assert!(matches!(err, ReplayError::NeedsBrowser { step: 1, .. }), "{err:?}");
     }
 
