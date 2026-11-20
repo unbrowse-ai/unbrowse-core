@@ -4538,6 +4538,7 @@ fn a_page_that_is_its_own_data_answers_with_itself() {
 /// to the browser on doubt.
 #[test]
 fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_call() {
+    let prim = |tool: &str| PRIMITIVES.iter().find(|p| p.tool == tool).unwrap();
     // An item looked up by its number: the answer says the number once, so only the first sighting's answer tells a
     // right answer for the next number from a call deaf to it (`confirm::by_its_call`, a value that names a thing).
     let item = |id: &str, name: &str, price: u32| -> &'static str {
