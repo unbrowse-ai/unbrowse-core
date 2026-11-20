@@ -56,7 +56,13 @@ class EveryMergeIsMeasuredAgain(unittest.TestCase):
     def test_the_coverage_of_staging_is_kept_by_its_tree_whatever_part_failed(self):
         cov = workflow("coverage.yml")
         report = cov[cov.index("\n  report:") : cov.index("\n  ratchet:")]
-        self.assertIn("if: ${{ !cancelled() }}", report, "the report runs after a part's job fails")
+        # The pool's same-repository guard may open the `if` (UNB-166); the report still runs after a part's job fails.
+        self.assertRegex(
+            report,
+            r"\n    if: \$\{\{ (?:\(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name"
+            r" == github\.repository\) && \()?!cancelled\(\)\)? \}\}",
+            "the report runs after a part's job fails",
+        )
         self.assertIn("name: coverage-summary-${{ steps.tree.outputs.tree }}", report)
         self.assertIn("retention-days: 90", report)
 
