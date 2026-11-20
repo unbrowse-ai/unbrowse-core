@@ -1,5 +1,5 @@
 import { queryOptions, useSuspenseQuery } from "@tanstack/react-query";
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute } from "@tanstack/react-router";
 import { createServerFn } from "@tanstack/react-start";
 import { createColumnHelper, flexRender, getCoreRowModel, getSortedRowModel, type SortingState, useReactTable } from "@tanstack/react-table";
 import { env } from "cloudflare:workers";
@@ -206,9 +206,9 @@ function Dashboard() {
         <h1>Unbrowse tests</h1>
         <nav aria-label="Branch">
           {BRANCHES.map((b) => (
-            <Link key={b} to="/" search={b === "staging" ? {} : { branch: b }} aria-current={b === branch ? "page" : undefined}>
+            <a key={b} href={b === "staging" ? "/" : `/?branch=${b}`} aria-current={b === branch ? "page" : undefined}>
               {b}
-            </Link>
+            </a>
           ))}
         </nav>
       </header>
