@@ -1012,6 +1012,53 @@ fn uuid_stable_parts(key: &str) -> Option<(String, String)> {
     None
 }
 
+/// Whether any segment of a pointer is a volatile key (a per-load UUID or a `name(...)` argument): a container the
+/// page may name differently, or leave out, on another fetch.
+fn pointer_volatile(pointer: &str) -> bool {
+    pointer.split('/').skip(1).any(|seg| {
+        let key = seg.replace("~1", "/").replace("~0", "~");
+        uuid_stable_parts(&key).is_some()
+            || (key.split_once('(').is_some_and(|(name, _)| !name.is_empty()) && key.ends_with(')'))
+    })
+}
+
+/// The one scalar leaf named `name` across the page's JSON documents, if exactly one carries it: a value whose
+/// container is volatile is still named by its own field. Two leaves of the same name say nothing about which is the
+/// value's, so an ambiguous name is not read.
+fn unique_leaf_named<'v>(docs: &'v [Value], name: &str) -> Option<&'v Value> {
+    fn walk<'v>(v: &'v Value, name: &str, found: &mut Option<&'v Value>, count: &mut usize) {
+        match v {
+            Value::Object(m) => {
+                for (k, val) in m {
+                    if k == name && !matches!(val, Value::Object(_) | Value::Array(_) | Value::Null) {
+                        *count += 1;
+                        if *count == 1 {
+                            *found = Some(val);
+                        }
+                    }
+                    walk(val, name, found, count);
+                }
+            }
+            Value::Array(a) => {
+                for val in a {
+                    walk(val, name, found, count);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = None;
+    let mut count = 0;
+    for d in docs {
+        walk(d, name, &mut found, &mut count);
+    }
+    if count == 1 {
+        found
+    } else {
+        None
+    }
+}
+
 /// Reads the value at `at` from a response: how replay takes a derived value from a fresh
 /// response.
 pub fn extract(ex: &crate::trace::Exchange, at: &At) -> Option<String> {
@@ -1022,7 +1069,16 @@ pub fn extract(ex: &crate::trace::Exchange, at: &At) -> Option<String> {
             // A page can carry several JSON documents (its own state, a layout's, an ad's), and which one holds the
             // value can change with what was asked: the value is the first document's that has it.
             let docs = ex.json_documents();
-            let found = docs.iter().find_map(|json| at_pointer(json, pointer))?;
+            let found = docs.iter().find_map(|json| at_pointer(json, pointer)).or_else(|| {
+                // A volatile container (a per-load UUID, a `name(...)` argument) may be absent this fetch — a search
+                // that renders no sponsored listings carries no SponsoredListingData. The leaf's own name, unique
+                // across the page's documents, is the value's stable place; an ambiguous name is not read.
+                let leaf = pointer.rsplit('/').next().map(|s| s.replace("~1", "/").replace("~0", "~")).unwrap_or_default();
+                if leaf.is_empty() || !pointer_volatile(pointer) {
+                    return None;
+                }
+                unique_leaf_named(&docs, &leaf)
+            })?;
             match found {
                 Value::String(s) => Some(s.clone()),
                 Value::Null | Value::Object(_) | Value::Array(_) => None,
@@ -1127,6 +1183,17 @@ mod tests {
             "data:ffffffff-1111-2222-3333-444444444444_4": {"pageViewId": "b"}
         });
         assert_eq!(at_pointer(&ambiguous, ptr), None, "two keys with the same stable parts say nothing about which holds the value");
+    }
+
+    /// A volatile container absent on this fetch (a search rendering no sponsored listings) falls back to the leaf's
+    /// own name, unique across the page's documents; an ambiguous name is not read.
+    #[test]
+    fn a_volatile_container_absent_this_fetch_falls_back_to_the_unique_leaf_name() {
+        let ptr = At::Json { pointer: "/data:0fe9406b-c393-43ec-91db-d1dfc1dd86e0_4/pageViewId".into() };
+        let ex = exchange("GET", "https://www.example.com/search", &[], None, r#"{"pageViewId":"pv-fresh","other":{"x":1}}"#);
+        assert_eq!(extract(&ex, &ptr).as_deref(), Some("pv-fresh"));
+        let amb = exchange("GET", "https://www.example.com/search", &[], None, r#"{"a":{"pageViewId":"p1"},"b":{"pageViewId":"p2"}}"#);
+        assert_eq!(extract(&amb, &ptr), None, "two leaves of the same name say nothing about which is the value's");
     }
 
     /// A value an answer of the walk delivered that a later request sent back, in any position, is the session's: a
