@@ -5288,7 +5288,7 @@ fn a_browser_step_on_a_node_with_no_browser_says_what_it_lacks_and_asks_nobody()
     assert_eq!(answer_of(&Failed::from(seen)).0, StatusCode::UNPROCESSABLE_ENTITY);
     let (n, a2) = (node.clone(), a.clone());
     let looked = rt
-        .block_on(async move { super::browse::do_challenge(&n, &a2, "look".into(), "shop.example".into(), "s".into(), String::new(), None, None, None, None, None, None, None, false).await })
+        .block_on(async move { super::browse::do_challenge(&n, &a2, "look".into(), "shop.example".into(), "s".into(), String::new(), None, None, None, None, None, None, None, false, Vec::new()).await })
         .expect_err("no browser");
     assert_eq!(answer_of(&Failed::from(looked)).0, StatusCode::UNPROCESSABLE_ENTITY);
     let asked = |args: &[&str]| {

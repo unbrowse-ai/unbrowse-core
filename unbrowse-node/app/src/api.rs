@@ -479,7 +479,8 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "text": { "type": "string" },
                 "key": { "type": "string", "enum": ["Enter", "Tab", "Escape", "Backspace"] },
                 "ms": { "type": "integer" },
-                "quick": { "type": "boolean", "description": "A hand step (click/drag/type/press) lands with no picture or page read after it: for beating a short challenge timer when the caller already holds the grid. Read the page with a look afterwards." }
+                "quick": { "type": "boolean", "description": "A hand step (click/drag/type/press) lands with no picture or page read after it: for beating a short challenge timer when the caller already holds the grid. Read the page with a look afterwards." },
+                "steps": { "type": "array", "items": { "type": "object" }, "description": "A batch of hand steps ({action,x,y,...}) landed over ONE browser attachment with no picture between: a captcha grid's clicks + Confirm inside a short timer. Overrides action." }
             },
             "required": ["action"]
         }),
@@ -494,6 +495,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 args.get("text").and_then(Value::as_str).map(String::from), args.get("key").and_then(Value::as_str).map(String::from),
                 args.get("ms").and_then(Value::as_u64),
                 args.get("quick").and_then(Value::as_bool).unwrap_or(false),
+                args.get("steps").and_then(Value::as_array).cloned().unwrap_or_default(),
             ).await
         }),
     },
