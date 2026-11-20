@@ -949,20 +949,114 @@ pub fn at_pointer<'v>(v: &'v Value, pointer: &str) -> Option<&'v Value> {
         at = match at {
             Value::Object(m) => match m.get(&key) {
                 Some(next) => next,
-                None => {
-                    let field = key.split_once('(').filter(|(name, _)| !name.is_empty() && key.ends_with(')')).map(|(name, _)| format!("{name}("))?;
-                    let mut asked = m.iter().filter(|(k, _)| k.starts_with(&field) && k.ends_with(')'));
-                    match (asked.next(), asked.next()) {
-                        (Some((_, next)), None) => next,
-                        _ => return None,
-                    }
-                }
+                None => volatile_key_match(m, &key)?,
             },
             Value::Array(a) => a.get(key.parse::<usize>().ok()?)?,
             _ => return None,
         };
     }
     Some(at)
+}
+
+/// A key the page names with a part that changes every fetch, matched by the parts that stay: a `name(...)` argument,
+/// or a per-load identifier (a UUID) embedded in the key. The match must be unique — two keys with the same stable
+/// parts say nothing about which one the value sits in. No site is named; the shape of the key is the rule.
+fn volatile_key_match<'v>(m: &'v serde_json::Map<String, Value>, key: &str) -> Option<&'v Value> {
+    if let Some(field) = key.split_once('(').filter(|(name, _)| !name.is_empty() && key.ends_with(')')).map(|(name, _)| format!("{name}(")) {
+        let mut asked = m.iter().filter(|(k, _)| k.starts_with(&field) && k.ends_with(')'));
+        if let (Some((_, next)), None) = (asked.next(), asked.next()) {
+            return Some(next);
+        }
+    }
+    if let Some((prefix, suffix)) = uuid_stable_parts(key) {
+        let mut asked = m.iter().filter(|(k, _)| {
+            k.starts_with(&prefix) && k.ends_with(&suffix)
+                && k.len() > prefix.len() + suffix.len()
+                && is_uuid(&k[prefix.len()..k.len() - suffix.len()])
+        });
+        if let (Some((_, next)), None) = (asked.next(), asked.next()) {
+            return Some(next);
+        }
+    }
+    None
+}
+
+/// Whether `s` is a UUID (8-4-4-4-12 hex), the per-load identifier a page generates anew each fetch.
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, c) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if *c != b'-' {
+                return false;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// The stable prefix and suffix around the first UUID embedded in a key, if it carries one.
+fn uuid_stable_parts(key: &str) -> Option<(String, String)> {
+    if key.len() < 36 {
+        return None;
+    }
+    for start in 0..=key.len() - 36 {
+        if key.is_char_boundary(start) && key.is_char_boundary(start + 36) && is_uuid(&key[start..start + 36]) {
+            return Some((key[..start].to_string(), key[start + 36..].to_string()));
+        }
+    }
+    None
+}
+
+/// Whether any segment of a pointer is a volatile key (a per-load UUID or a `name(...)` argument): a container the
+/// page may name differently, or leave out, on another fetch.
+fn pointer_volatile(pointer: &str) -> bool {
+    pointer.split('/').skip(1).any(|seg| {
+        let key = seg.replace("~1", "/").replace("~0", "~");
+        uuid_stable_parts(&key).is_some()
+            || (key.split_once('(').is_some_and(|(name, _)| !name.is_empty()) && key.ends_with(')'))
+    })
+}
+
+/// The one scalar leaf named `name` across the page's JSON documents, if exactly one carries it: a value whose
+/// container is volatile is still named by its own field. Two leaves of the same name say nothing about which is the
+/// value's, so an ambiguous name is not read.
+fn unique_leaf_named<'v>(docs: &'v [Value], name: &str) -> Option<&'v Value> {
+    fn walk<'v>(v: &'v Value, name: &str, found: &mut Option<&'v Value>, count: &mut usize) {
+        match v {
+            Value::Object(m) => {
+                for (k, val) in m {
+                    if k == name && !matches!(val, Value::Object(_) | Value::Array(_) | Value::Null) {
+                        *count += 1;
+                        if *count == 1 {
+                            *found = Some(val);
+                        }
+                    }
+                    walk(val, name, found, count);
+                }
+            }
+            Value::Array(a) => {
+                for val in a {
+                    walk(val, name, found, count);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = None;
+    let mut count = 0;
+    for d in docs {
+        walk(d, name, &mut found, &mut count);
+    }
+    if count == 1 {
+        found
+    } else {
+        None
+    }
 }
 
 /// Reads the value at `at` from a response: how replay takes a derived value from a fresh
@@ -975,7 +1069,16 @@ pub fn extract(ex: &crate::trace::Exchange, at: &At) -> Option<String> {
             // A page can carry several JSON documents (its own state, a layout's, an ad's), and which one holds the
             // value can change with what was asked: the value is the first document's that has it.
             let docs = ex.json_documents();
-            let found = docs.iter().find_map(|json| at_pointer(json, pointer))?;
+            let found = docs.iter().find_map(|json| at_pointer(json, pointer)).or_else(|| {
+                // A volatile container (a per-load UUID, a `name(...)` argument) may be absent this fetch — a search
+                // that renders no sponsored listings carries no SponsoredListingData. The leaf's own name, unique
+                // across the page's documents, is the value's stable place; an ambiguous name is not read.
+                let leaf = pointer.rsplit('/').next().map(|s| s.replace("~1", "/").replace("~0", "~")).unwrap_or_default();
+                if leaf.is_empty() || !pointer_volatile(pointer) {
+                    return None;
+                }
+                unique_leaf_named(&docs, &leaf)
+            })?;
             match found {
                 Value::String(s) => Some(s.clone()),
                 Value::Null | Value::Object(_) | Value::Array(_) => None,
@@ -1064,6 +1167,33 @@ mod tests {
             resource_type: Some("XHR".into()),
             main_frame: Some(true),
         }
+    }
+
+    /// A pointer whose key embeds a per-load UUID matches a fresh page's key by its stable parts: the page generates
+    /// the identifier anew each fetch, so the literal key the walk recorded is never the replay's.
+    #[test]
+    fn a_pointer_key_embedding_a_per_load_uuid_matches_by_its_stable_parts() {
+        let ptr = "/data:0fe9406b-c393-43ec-91db-d1dfc1dd86e0_4/pageViewId";
+        let walked = serde_json::json!({"data:0fe9406b-c393-43ec-91db-d1dfc1dd86e0_4": {"pageViewId": "pv-walked"}});
+        assert_eq!(at_pointer(&walked, ptr).and_then(|v| v.as_str()), Some("pv-walked"));
+        let fresh = serde_json::json!({"data:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee_4": {"pageViewId": "pv-fresh"}});
+        assert_eq!(at_pointer(&fresh, ptr).and_then(|v| v.as_str()), Some("pv-fresh"), "the fresh page's UUID key matches by prefix and suffix");
+        let ambiguous = serde_json::json!({
+            "data:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee_4": {"pageViewId": "a"},
+            "data:ffffffff-1111-2222-3333-444444444444_4": {"pageViewId": "b"}
+        });
+        assert_eq!(at_pointer(&ambiguous, ptr), None, "two keys with the same stable parts say nothing about which holds the value");
+    }
+
+    /// A volatile container absent on this fetch (a search rendering no sponsored listings) falls back to the leaf's
+    /// own name, unique across the page's documents; an ambiguous name is not read.
+    #[test]
+    fn a_volatile_container_absent_this_fetch_falls_back_to_the_unique_leaf_name() {
+        let ptr = At::Json { pointer: "/data:0fe9406b-c393-43ec-91db-d1dfc1dd86e0_4/pageViewId".into() };
+        let ex = exchange("GET", "https://www.example.com/search", &[], None, r#"{"pageViewId":"pv-fresh","other":{"x":1}}"#);
+        assert_eq!(extract(&ex, &ptr).as_deref(), Some("pv-fresh"));
+        let amb = exchange("GET", "https://www.example.com/search", &[], None, r#"{"a":{"pageViewId":"p1"},"b":{"pageViewId":"p2"}}"#);
+        assert_eq!(extract(&amb, &ptr), None, "two leaves of the same name say nothing about which is the value's");
     }
 
     /// A value an answer of the walk delivered that a later request sent back, in any position, is the session's: a
