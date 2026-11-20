@@ -78,17 +78,11 @@ pub fn batch(who: &str, site: &str, session: &str, steps: Vec<Act>) -> Result<Va
         let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title };
         let mut done = Vec::new();
         for a in &steps {
-            let r = match a {
-                Act::Click(x, y) => { page.click_fast(*x, *y); Ok(()) }
-                _ => take(&mut page, a),
-            };
-            match r {
+            match take(&mut page, a) {
                 Ok(()) => { note(&site, session, a.said()); done.push(a.said()); }
                 Err(e) => { note(&site, session, format!("{} failed: {e}", a.said())); done.push(format!("{} failed: {e}", a.said())); }
             }
         }
-        // Let the dispatched events land before the call returns; the page's answer is read by a look afterwards.
-        page.settle(400);
         Ok(json!({ "site": site, "said": done, "asks": Value::Null, "quick": true, "batched": steps.len() }))
     })
 }
@@ -407,19 +401,6 @@ impl CdpPage {
     fn shown(&self, site: &str) -> Option<crate::browse::Shown> {
         let said = self.send("Runtime.evaluate", json!({ "expression": crate::browse::shown_js(site), "returnByValue": true })).ok()?;
         crate::browse::Shown::of(&said.pointer("/result/value")?.to_string())
-    }
-
-    /// A click dispatched without awaiting each DevTools reply and without a settle: for a batch racing a short
-    /// challenge timer, where the round-trip per event is the cost that outruns it. The events go over the same line in
-    /// order; the page's own answer is read afterwards by a `look`.
-    fn click_fast(&mut self, x: f64, y: f64) {
-        let client = self.client.clone();
-        let session = self.session.clone();
-        self.rt.spawn(async move {
-            let _ = client.send_command("Input.dispatchMouseEvent", Some(json!({ "type": "mouseMoved", "x": x, "y": y })), Some(&session)).await;
-            let _ = client.send_command("Input.dispatchMouseEvent", Some(json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 })), Some(&session)).await;
-            let _ = client.send_command("Input.dispatchMouseEvent", Some(json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 })), Some(&session)).await;
-        });
     }
 }
 
