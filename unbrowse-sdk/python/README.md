@@ -121,6 +121,10 @@ win over it. When routes on two sites do the goal, `do` raises `conflict`: pass 
 A read route that fails, even after the node walks its page again, is learned afresh from `url`, and `route_failed`
 names the route that broke. A write that fails is answered as it failed, never tried another way.
 
+A `called` or `learned` answer may carry `notes`: what the node says about how it got the answer, such as why a warm
+call fell back to a dearer way. A route may carry `verdict` (`agreed`, `differed`, `failed` or `cannot-tell`), `why`
+and `was`, the result of the node's last recheck of it.
+
 `search(query)` and `call(route_id, inputs)` are there when you already hold a route id. `search` returns this
 node's routes first; when it has none, routes other nodes serve on the network, marked `remote=True` with a `fee`
 in USDC.
