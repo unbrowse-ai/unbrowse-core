@@ -22,6 +22,10 @@
 //! and would turn up everywhere, so it is left alone, and so is a short value of plain words, a site's setting
 //! ([`a_setting`]: `theme=dark`, `LANGUAGE=en-us`); any other shorter than [`ANYWHERE`] is matched only as a whole word,
 //! so a short id doesn't take a piece out of a longer word.
+//!
+//! The mask is kept in layers ([`layered`]): a finder for every form of every value is its whole cost, so a value is
+//! built when the node comes to hold it, beside what was built before, and an answer is read by each layer in turn.
+//! What is masked is what is held when the answer is made, whichever layers hold it.
 
 use std::sync::Mutex;
 
@@ -67,90 +71,245 @@ fn a_dotted_name(v: &str) -> bool {
     labels.len() >= 2 && labels.iter().all(|l| !l.is_empty() && l.split('-').all(part))
 }
 
-/// The session values the node holds now, ready to mask an answer with.
+/// The most layers the mask is kept in ([`layered`]): each is read once for every text of an answer.
+const LAYERS_MOST: usize = 12;
+/// A build of at least twice this many values is split, each part built on a thread of its own ([`Layer::several`]).
+const LAYER_APART: usize = 256;
+/// The most parts one build is split into.
+const PARTS_MOST: usize = 4;
+
+/// The forms of some values, ready to find in text, with the value each form is of.
+struct Finder {
+    ac: AhoCorasick,
+    /// For each form, in the finder's order, which of the layer's values it is a form of.
+    of: Vec<u32>,
+}
+
+impl Finder {
+    /// A finder of `forms`, each with the value it is of; none for no forms. Every match is reported
+    /// (`MatchKind::Standard`), so a form of a value no longer held is passed over and a shorter form of one still held,
+    /// at the same place, is still found ([`Held::stands`]).
+    fn of(forms: Vec<(String, u32)>) -> Result<Option<Finder>, String> {
+        if forms.is_empty() {
+            return Ok(None);
+        }
+        let ac = AhoCorasick::builder()
+            .match_kind(MatchKind::Standard)
+            .build(forms.iter().map(|(f, _)| f.as_str()))
+            .map_err(|e| format!("the node couldn't build the mask for the sessions it holds ({e}), so it can't keep them out of this answer"))?;
+        Ok(Some(Finder { ac, of: forms.into_iter().map(|(_, of)| of).collect() }))
+    }
+}
+
+/// One part of the mask: the finders of some of the values the node held when it was built. Building a finder for
+/// every form of every value is the mask's whole cost (a value is read in up to `trace::WRITTEN_FORMS_MOST` forms), so
+/// it is paid once per value: a layer is kept while most of what it was built for is still held, and what the node
+/// comes to hold later is built beside it ([`layered`]).
+struct Layer {
+    /// The values it was built for, in order: those it leaves alone (a flag, a setting, a short one) too, so each
+    /// value is read once.
+    values: Vec<String>,
+    /// The forms masked wherever they stand.
+    anywhere: Option<Finder>,
+    /// The forms masked only where they stand whole.
+    whole: Option<Finder>,
+}
+
+impl Layer {
+    /// The values, each in every form a page may say it, short ones and flags left out. An error when a finder can't
+    /// be built: a mask that isn't there can't be used as one, so the answer isn't given.
+    fn of(mut values: Vec<String>) -> Result<Layer, String> {
+        values.sort_unstable();
+        values.dedup();
+        let (mut anywhere, mut whole): (Vec<(String, u32)>, Vec<(String, u32)>) = (Vec::new(), Vec::new());
+        for (i, v) in values.iter().enumerate() {
+            if v.trim().is_empty() || unbrowse_learn::slots::bound_by_key(v) || v.chars().count() < SHORTEST || a_setting(v) || a_dotted_name(v) {
+                continue;
+            }
+            let long = v.chars().count() >= ANYWHERE;
+            // The forms alone (`trace::written_forms`): a reader of one value (`trace::Written`) builds two finders of
+            // its own for them, which nothing here reads.
+            for (f, within) in unbrowse_learn::trace::written_forms(v) {
+                if f.chars().count() >= SHORTEST {
+                    let to = if long || within { &mut anywhere } else { &mut whole };
+                    to.push((f, i as u32));
+                }
+            }
+        }
+        Ok(Layer { anywhere: Finder::of(anywhere)?, whole: Finder::of(whole)?, values })
+    }
+
+    /// Layers that hold `values` between them: one, or, for a build long enough to be worth it (a node's first
+    /// answer, with everything it holds to read), up to [`PARTS_MOST`] of about the same size, built side by side.
+    fn several(values: Vec<String>) -> Result<Vec<std::sync::Arc<Layer>>, String> {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let parts = Layer::parts(values.len(), threads);
+        Layer::apart(values, parts)
+    }
+
+    /// How many parts a build of `values` values is split into on a machine of `threads` threads: one under twice
+    /// [`LAYER_APART`], then one per [`LAYER_APART`], never more than the threads or [`PARTS_MOST`].
+    fn parts(values: usize, threads: usize) -> usize {
+        (values / LAYER_APART).clamp(1, threads.clamp(1, PARTS_MOST))
+    }
+
+    /// `values` as `parts` layers, each built on a thread of its own.
+    fn apart(values: Vec<String>, parts: usize) -> Result<Vec<std::sync::Arc<Layer>>, String> {
+        if parts <= 1 {
+            return Ok(vec![std::sync::Arc::new(Layer::of(values)?)]);
+        }
+        // Dealt out in turn: the values are in order, and a run of long ones (a page's stored state) would otherwise
+        // fall to one part.
+        let mut dealt: Vec<Vec<String>> = vec![Vec::new(); parts];
+        for (i, v) in values.into_iter().enumerate() {
+            dealt[i % parts].push(v);
+        }
+        std::thread::scope(|s| {
+            let built: Vec<_> = dealt.into_iter().map(|part| s.spawn(move || Layer::of(part))).collect();
+            built
+                .into_iter()
+                .map(|b| b.join().unwrap_or_else(|_| Err("the node couldn't build the mask for the sessions it holds, so it can't keep them out of this answer".to_string())).map(std::sync::Arc::new))
+                .collect()
+        })
+    }
+
+    /// Whether it was built for `value`.
+    fn has(&self, value: &str) -> bool {
+        self.values.binary_search_by(|v| v.as_str().cmp(value)).is_ok()
+    }
+}
+
+/// The layers that mask `values` (in order, each once), made from the layers `kept` from the last answer: what the
+/// node holds changes a little at a time (a walk's new cookies, a jar written again), and a finder for all of it,
+/// built again on every change, held each learn's reply for as long as the build took (UNB-263: 50 s of a 70 s first
+/// answer, on a node holding 3,400 values). So only what changed is built:
+/// - a layer most of whose values are still held is kept as it is (a value of it no longer held is passed over when
+///   an answer is read, [`Held::stands`]);
+/// - a layer under half held is given up, and what it still holds is built again with what is new;
+/// - what no layer has is built as a new layer, which first takes in every layer no more than twice its size, and
+///   the smallest while there are more than [`LAYERS_MOST`]: layers stay few and of sizes apart, so a value is built
+///   again only a few times however long the node runs.
+fn layered(kept: &[std::sync::Arc<Layer>], values: &[String]) -> Result<Vec<std::sync::Arc<Layer>>, String> {
+    let held = |v: &&String| values.binary_search(v).is_ok();
+    let mut again: Vec<String> = Vec::new();
+    // Each layer with how many of its values are still held, the fullest first.
+    let mut layers: Vec<(usize, std::sync::Arc<Layer>)> = Vec::new();
+    for layer in kept {
+        let still = layer.values.iter().filter(held).count();
+        if still > 0 && still * 2 >= layer.values.len() {
+            layers.push((still, layer.clone()));
+        } else {
+            again.extend(layer.values.iter().filter(held).cloned());
+        }
+    }
+    again.extend(values.iter().filter(|v| !layers.iter().any(|(_, l)| l.has(v))).cloned());
+    again.sort_unstable();
+    again.dedup();
+    if again.is_empty() {
+        return Ok(layers.into_iter().map(|(_, l)| l).collect());
+    }
+    layers.sort_by_key(|(still, _)| std::cmp::Reverse(*still));
+    while let Some((still, _)) = layers.last() {
+        if *still > again.len() * 2 && layers.len() < LAYERS_MOST {
+            break;
+        }
+        let (_, layer) = layers.pop().expect("there is a last one");
+        again.extend(layer.values.iter().filter(held).cloned());
+        again.sort_unstable();
+        again.dedup();
+    }
+    let mut out: Vec<std::sync::Arc<Layer>> = layers.into_iter().map(|(_, l)| l).collect();
+    out.extend(Layer::several(again)?);
+    Ok(out)
+}
+
+/// The session values the node holds now, ready to mask an answer with: the layers that hold them between them, and
+/// for each, which of its values are still held (none said: all of them).
 pub(crate) struct Held {
-    anywhere: Option<AhoCorasick>,
-    whole: Option<AhoCorasick>,
+    layers: Vec<(std::sync::Arc<Layer>, Option<Vec<bool>>)>,
 }
 
 impl Held {
     /// The values, each in every form a page may say it, short ones and flags left out. An error when the finder can't
-    /// be built: a mask that isn't there can't be used as one, so the answer isn't given.
+    /// be built: a mask that isn't there can't be used as one, so the answer isn't given. One finder of all of them:
+    /// what a test holds a layered mask against.
+    #[cfg(test)]
     pub(crate) fn of(values: impl IntoIterator<Item = String>) -> Result<Held, String> {
-        let (mut anywhere, mut whole): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-        for v in values {
-            if unbrowse_learn::slots::bound_by_key(&v) || v.chars().count() < SHORTEST || a_setting(&v) || a_dotted_name(&v) {
-                continue;
-            }
-            let long = v.chars().count() >= ANYWHERE;
-            for (f, within) in unbrowse_learn::trace::Written::of(&v).forms() {
-                let to = if long || *within { &mut anywhere } else { &mut whole };
-                if f.chars().count() >= SHORTEST {
-                    to.push(f.clone());
-                }
-            }
+        Ok(Held { layers: vec![(std::sync::Arc::new(Layer::of(values.into_iter().collect())?), None)] })
+    }
+
+    /// `layers` as the mask of `values` (in order): a value a layer was built for and the node no longer holds is not
+    /// masked by it.
+    fn over(layers: Vec<std::sync::Arc<Layer>>, values: &[String]) -> Held {
+        let layers = layers
+            .into_iter()
+            .map(|layer| {
+                let still: Vec<bool> = layer.values.iter().map(|v| values.binary_search(v).is_ok()).collect();
+                let all = still.iter().all(|s| *s);
+                (layer, (!all).then_some(still))
+            })
+            .collect();
+        Held { layers }
+    }
+
+    /// Where a value still held stands in `text`, by one finder of each layer (`pick`), where `counts` lets it: the
+    /// longest at each place, then left to right without overlap, as one finder of every form would read it.
+    fn stands<'a>(&'a self, text: &str, pick: impl Fn(&'a Layer) -> Option<&'a Finder>, counts: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize)> {
+        let mut hits: Vec<(usize, usize)> = Vec::new();
+        for (layer, still) in &self.layers {
+            // Nothing is listed for a text that holds none: an answer of a page's state is tens of thousands of texts.
+            let Some(finder) = pick(layer).filter(|f| f.ac.is_match(text)) else { continue };
+            hits.extend(
+                finder
+                    .ac
+                    .find_overlapping_iter(text)
+                    .filter(|m| still.as_ref().is_none_or(|still| still[finder.of[m.pattern().as_usize()] as usize]))
+                    .map(|m| (m.start(), m.end()))
+                    .filter(|(s, e)| counts(*s, *e)),
+            );
         }
-        for list in [&mut anywhere, &mut whole] {
-            list.sort_unstable();
-            list.dedup();
-        }
-        let build = |p: &[String], kind: MatchKind| -> Result<Option<AhoCorasick>, String> {
-            if p.is_empty() {
-                return Ok(None);
+        hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        let mut last = 0;
+        hits.retain(|(s, e)| {
+            let stands = *s >= last;
+            if stands {
+                last = *e;
             }
-            AhoCorasick::builder()
-                .match_kind(kind)
-                .build(p)
-                .map(Some)
-                .map_err(|e| format!("the node couldn't build the mask for the sessions it holds ({e}), so it can't keep them out of this answer"))
-        };
-        Ok(Held { anywhere: build(&anywhere, MatchKind::LeftmostLongest)?, whole: build(&whole, MatchKind::Standard)? })
+            stands
+        });
+        hits
+    }
+
+    /// `text` with each of `hits` (in order, apart) said as [`SAID`].
+    fn said(text: &str, hits: &[(usize, usize)]) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for (s, e) in hits {
+            out.push_str(&text[last..*s]);
+            out.push_str(SAID);
+            last = *e;
+        }
+        out.push_str(&text[last..]);
+        out
     }
 
     /// `text` with every session value said as [`SAID`].
     pub(crate) fn text(&self, text: &str) -> String {
-        // Said as SAID where a value stands, with nothing built for a text that holds none: an answer of a page's state is
-        // tens of thousands of texts, and a list of the replacement as long as the finder's forms (thousands) was
-        // made for each of them.
-        let mut out = match &self.anywhere {
-            Some(ac) if ac.is_match(text) => {
-                let mut out = String::with_capacity(text.len());
-                ac.replace_all_with(text, &mut out, |_, _, dst| {
-                    dst.push_str(SAID);
-                    true
-                });
-                out
-            }
-            _ => text.to_string(),
-        };
-        if let Some(ac) = &self.whole {
-            let t = out.clone();
-            let alnum_at = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-            let mut hits: Vec<(usize, usize)> = ac
-                .find_overlapping_iter(&t)
-                .map(|m| (m.start(), m.end()))
-                .filter(|(s, e)| !alnum_at(t[..*s].chars().next_back()) && !alnum_at(t[*e..].chars().next()))
-                .collect();
-            // The longest at each place, then left to right without overlap.
-            hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-            out = String::with_capacity(t.len());
-            let mut last = 0;
-            for (s, e) in hits {
-                if s < last {
-                    continue;
-                }
-                out.push_str(&t[last..s]);
-                out.push_str(SAID);
-                last = e;
-            }
-            out.push_str(&t[last..]);
+        // A long value, or a form that sits inside longer text by nature, wherever it stands; then, in what that
+        // left, a short one where it stands whole. The text is copied only where something is found.
+        let anywhere = self.stands(text, |l| l.anywhere.as_ref(), |_, _| true);
+        let out = if anywhere.is_empty() { std::borrow::Cow::Borrowed(text) } else { std::borrow::Cow::Owned(Held::said(text, &anywhere)) };
+        let alnum_at = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let whole = self.stands(&out, |l| l.whole.as_ref(), |s, e| !alnum_at(out[..s].chars().next_back()) && !alnum_at(out[e..].chars().next()));
+        if whole.is_empty() {
+            return out.into_owned();
         }
-        out
+        Held::said(&out, &whole)
     }
 
     /// `v` with every string in it, keys too, said through [`Held::text`].
     pub(crate) fn value(&self, v: Value) -> Value {
-        if self.anywhere.is_none() && self.whole.is_none() {
+        if self.layers.iter().all(|(l, _)| l.anywhere.is_none() && l.whole.is_none()) {
             return v;
         }
         match v {
@@ -169,29 +328,18 @@ pub(crate) fn read() -> Result<std::sync::Arc<Held>, String> {
     values.extend(route_values());
     values.extend(NOTED.locked().iter().cloned());
     values.extend(crate::browse::session_cookies()?);
-    // The same values as last time are masked by the same finder: building one for every form of every value, to the
-    // reader's depth, is the cost, and it is paid when what the node holds changes.
     values.sort_unstable();
     values.dedup();
-    let key = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        values.hash(&mut h);
-        h.finish()
-    };
-    let mut last = LAST.locked();
-    if let Some((k, held)) = last.as_ref() {
-        if *k == key {
-            return Ok(held.clone());
-        }
-    }
-    let held = std::sync::Arc::new(Held::of(values)?);
-    *last = Some((key, held.clone()));
-    Ok(held)
+    // The layers of the last answer mask what they were built for; only what the node has come to hold since is
+    // built ([`layered`]). One answer builds at a time: the next finds the layers this one made.
+    let mut kept = KEPT.locked();
+    let layers = layered(&kept, &values)?;
+    *kept = layers.clone();
+    Ok(std::sync::Arc::new(Held::over(layers, &values)))
 }
 
-/// The finder [`read`] built last, by the values it was built for.
-static LAST: Mutex<Option<(u64, std::sync::Arc<Held>)>> = Mutex::new(None);
+/// The layers [`read`] masked the last answer with.
+static KEPT: Mutex<Vec<std::sync::Arc<Layer>>> = Mutex::new(Vec::new());
 
 /// Every value of every jar the node keeps: `<name>.json` (name to value), `<name>.json.only` (name to a value and
 /// how long it lasts) and `<name>.json.storage` (the page's storage). The jar's other files say where and how a cookie
@@ -344,5 +492,187 @@ mod tests {
         assert_eq!(held.text("true en"), "true en", "a flag and a two-letter value stay");
         let v = held.value(serde_json::json!({ "Zq9xSessionToken77": ["k9ZpQ", 1, { "a": "x Zq9xSessionToken77" }] }));
         assert_eq!(v, serde_json::json!({ "{session}": ["{session}", 1, { "a": "x {session}" }] }));
+    }
+
+    /// Session values as a site hands them out: tokens no rule leaves alone, each its own.
+    fn tokens(from: usize, to: usize) -> Vec<String> {
+        let mut all: Vec<String> = (from..to).map(|i| format!("tk{i:04}Zq9x{:08x}Vw", (i as u32).wrapping_mul(2_654_435_761))).collect();
+        all.sort_unstable();
+        all
+    }
+
+    fn sorted(mut values: Vec<String>) -> Vec<String> {
+        values.sort_unstable();
+        values.dedup();
+        values
+    }
+
+    /// UNB-263: a learn's reply was held for as long as a finder of everything the node holds took to build (50 s of
+    /// a 70 s answer), since any change to what it holds (a walk's cookies) built all of it again. What the node
+    /// comes to hold is built beside what it had: the layers of the last answer are the same ones, and the new layer
+    /// was built for the new values alone.
+    #[test]
+    fn only_what_the_node_came_to_hold_is_built() {
+        let before = tokens(0, 40);
+        let kept = layered(&[], &before).unwrap();
+        let after = sorted(before.iter().cloned().chain(tokens(40, 43)).collect());
+        let layers = layered(&kept, &after).unwrap();
+        for old in &kept {
+            assert!(layers.iter().any(|l| std::sync::Arc::ptr_eq(l, old)), "a layer of what was held is kept, not built again");
+        }
+        let new: Vec<&std::sync::Arc<Layer>> = layers.iter().filter(|l| !kept.iter().any(|k| std::sync::Arc::ptr_eq(k, l))).collect();
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].values, tokens(40, 43), "built for the three new values alone");
+        // Nothing new: nothing built.
+        let again = layered(&layers, &after).unwrap();
+        assert!(again.len() == layers.len() && again.iter().zip(&layers).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)));
+        // And the mask reads as one finder of all of it would.
+        let (held, whole) = (Held::over(layers, &after), Held::of(after.clone()).unwrap());
+        for v in [&after[0], &after[41], &after[42]] {
+            let said = format!("a {v} b, c{v}d");
+            assert_eq!(held.text(&said), "a {session} b, c{session}d");
+            assert_eq!(held.text(&said), whole.text(&said));
+        }
+    }
+
+    /// A layer is kept while most of what it was built for is still held, and a value of it the node no longer holds
+    /// is no longer masked: the answer reads as a mask of what is held now would read it, a shorter value at the same
+    /// place included.
+    #[test]
+    fn a_value_no_longer_held_is_passed_over_in_a_kept_layer() {
+        let (long, inside, other) = ("Zq9xSessionToken77Extra".to_string(), "SessionToken77".to_string(), "k9ZpQ".to_string());
+        let all = sorted(vec![long.clone(), inside.clone(), other.clone()]);
+        let kept = layered(&[], &all).unwrap();
+        let now = sorted(vec![inside.clone(), other.clone()]);
+        let layers = layered(&kept, &now).unwrap();
+        assert!(layers.len() == 1 && std::sync::Arc::ptr_eq(&layers[0], &kept[0]), "two of its three values are held: kept");
+        let (held, fresh) = (Held::over(layers, &now), Held::of(now.clone()).unwrap());
+        for said in [format!("x {long} y"), format!("sid {other}, {other}x"), format!("{inside}{long}")] {
+            assert_eq!(held.text(&said), fresh.text(&said), "{said}");
+        }
+        assert_eq!(held.text(&format!("x {long} y")), "x Zq9x{session}Extra y", "the longer value is gone, the one inside it is still held");
+        // Under half held: the layer is given up and what is still held built again; none held: nothing is masked.
+        let one = vec![other.clone()];
+        let layers = layered(&kept, &one).unwrap();
+        assert!(layers.len() == 1 && layers[0].values == one, "built again from the one value still held");
+        let none = Held::over(layered(&kept, &[]).unwrap(), &[]);
+        assert_eq!(none.text(&format!("x {long} {other} y")), format!("x {long} {other} y"));
+    }
+
+    /// However what the node holds changes (values come, values go, a few at a time or most at once), the layered
+    /// mask reads every text as one finder built for exactly what is held now reads it.
+    #[test]
+    fn the_layered_mask_reads_as_one_finder_of_what_is_held() {
+        let pool = tokens(0, 24);
+        let short = ["k9ZpQ", "x7Qa2", "plno0t", "en-us", "true"].map(String::from);
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = move |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        let mut kept: Vec<std::sync::Arc<Layer>> = Vec::new();
+        let mut held_now: Vec<String> = Vec::new();
+        use base64::Engine;
+        for round in 0..16 {
+            // Most rounds a few values come and one goes; now and then most of them go at once.
+            if round % 7 == 6 {
+                held_now.truncate(held_now.len() / 4);
+            } else if !held_now.is_empty() && round % 3 == 2 {
+                held_now.remove(next(held_now.len()));
+            }
+            for _ in 0..1 + next(4) {
+                held_now.push(pool[next(pool.len())].clone());
+            }
+            held_now.push(short[next(short.len())].clone());
+            let values = sorted(held_now.clone());
+            kept = layered(&kept, &values).unwrap();
+            assert!(kept.len() <= LAYERS_MOST);
+            let (layered, fresh) = (Held::over(kept.clone(), &values), Held::of(values.clone()).unwrap());
+            for i in 0..12 {
+                let (a, b, s) = (&pool[next(pool.len())], &pool[next(pool.len())], &short[next(short.len())]);
+                let said = match i % 4 {
+                    0 => format!("sid={a}; t={b}%3D {s}"),
+                    1 => format!("{a}{b} {s}x {s}, {s}"),
+                    2 => format!("blob {} end {s}", base64::engine::general_purpose::STANDARD.encode(a)),
+                    _ => format!(r#"{{"k":"{a}","{s}":"{b}{s}"}}"#),
+                };
+                assert_eq!(layered.text(&said), fresh.text(&said), "round {round}: {said}");
+            }
+        }
+    }
+
+    /// A node that goes on learning builds each value a few times, not once per learn: the layers stay few and of
+    /// sizes apart. Two hundred rounds of five new values build under fifteen times what is held; a finder of
+    /// everything on every change built a hundred times it.
+    #[test]
+    fn a_node_that_goes_on_learning_builds_each_value_a_few_times() {
+        // The layers' own bookkeeping, with no finders built: values of one character are left alone by every layer.
+        let value = |i: usize| char::from_u32(0x4e00 + i as u32).unwrap().to_string();
+        let mut values: Vec<String> = Vec::new();
+        let mut kept: Vec<std::sync::Arc<Layer>> = Vec::new();
+        let mut built = 0;
+        for round in 0..200 {
+            values.extend((round * 5..round * 5 + 5).map(value));
+            values.sort_unstable();
+            let layers = layered(&kept, &values).unwrap();
+            built += layers.iter().filter(|l| !kept.iter().any(|k| std::sync::Arc::ptr_eq(k, l))).map(|l| l.values.len()).sum::<usize>();
+            assert!(layers.len() <= LAYERS_MOST, "round {round}: {} layers", layers.len());
+            let mut has: Vec<String> = layers.iter().flat_map(|l| l.values.iter().cloned()).collect();
+            has.sort_unstable();
+            assert_eq!(has, values, "every value in one layer, once");
+            kept = layers;
+        }
+        assert_eq!(values.len(), 1000);
+        assert!(built <= 15 * values.len(), "{built} values built for {} held", values.len());
+    }
+
+    /// A long build is split into parts built side by side, each value in one part; a short one is not split.
+    #[test]
+    fn a_long_build_is_split_and_built_side_by_side() {
+        assert_eq!(Layer::parts(40, 12), 1);
+        assert_eq!(Layer::parts(2 * LAYER_APART - 1, 12), 1);
+        assert_eq!(Layer::parts(2 * LAYER_APART, 12), 2);
+        assert_eq!(Layer::parts(100 * LAYER_APART, 12), PARTS_MOST);
+        assert_eq!(Layer::parts(100 * LAYER_APART, 2), 2);
+        assert_eq!(Layer::parts(100 * LAYER_APART, 0), 1);
+        let values = tokens(0, 20);
+        let layers = Layer::apart(values.clone(), 3).unwrap();
+        assert_eq!(layers.iter().map(|l| l.values.len()).collect::<Vec<_>>(), [7, 7, 6]);
+        let held = Held::over(layers, &values);
+        for v in &values {
+            assert_eq!(held.text(&format!("a {v} b")), "a {session} b");
+        }
+    }
+
+    /// The cost UNB-263 is about, measured: a mask of everything a long-running node holds, then the same node after
+    /// one more walk's values. Run in release: `cargo test --release -p unbrowse-node-app the_cost_of_a_walks_new_values -- --ignored --nocapture`.
+    /// `one_finder_ms` is what every change to what the node holds cost before; `after_a_walk_of_40_ms` is what it costs now.
+    #[test]
+    #[ignore = "a measurement of minutes of CPU; run by hand in release"]
+    fn the_cost_of_a_walks_new_values() {
+        // UNBROWSE_MASK_VALUES_FILE names a JSON list of values to hold (a node's own, to measure what it pays); else
+        // UNBROWSE_MASK_VALUES tokens.
+        let from_file = std::env::var("UNBROWSE_MASK_VALUES_FILE").ok().map(|f| sorted(serde_json::from_slice::<Vec<String>>(&std::fs::read(f).unwrap()).unwrap()));
+        let held = from_file.unwrap_or_else(|| tokens(0, std::env::var("UNBROWSE_MASK_VALUES").ok().and_then(|n| n.parse().ok()).unwrap_or(3400)));
+        let n = held.len();
+        let forms: usize = held.iter().map(|v| unbrowse_learn::trace::written_forms(v).len()).sum::<usize>() / n.max(1);
+        let t = std::time::Instant::now();
+        let one = Layer::of(held.clone()).unwrap();
+        let whole = t.elapsed();
+        drop(one);
+        let t = std::time::Instant::now();
+        let kept = layered(&[], &held).unwrap();
+        let first = t.elapsed();
+        let more = sorted(held.iter().cloned().chain(tokens(900_000, 900_040)).collect());
+        let t = std::time::Instant::now();
+        let layers = layered(&kept, &more).unwrap();
+        let walk = t.elapsed();
+        let mask = Held::over(layers.clone(), &more);
+        let text: Vec<String> = (0..20_000).map(|i| format!("item {i} of the page's state, with nothing held in it")).collect();
+        let t = std::time::Instant::now();
+        let found = text.iter().filter(|s| mask.text(s) != **s).count();
+        let read = t.elapsed();
+        println!("MASK_COST values={n} forms_per_value={forms} one_finder_ms={} first_answer_ms={} layers={} after_a_walk_of_40_ms={} layers_after={} read_20000_texts_ms={} found={found}",
+            whole.as_millis(), first.as_millis(), kept.len(), walk.as_millis(), layers.len(), read.as_millis());
     }
 }
