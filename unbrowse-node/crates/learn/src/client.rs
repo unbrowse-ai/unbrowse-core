@@ -2197,6 +2197,16 @@ impl Fetch for Runner {
                     .map(|(k, v)| if k.eq_ignore_ascii_case("user-agent") || k.to_ascii_lowercase().starts_with("sec-ch-ua") { format!("{k}={v}") } else { k.clone() })
                     .collect();
                 eprintln!("   [debug] the refused request sent {shape:?}");
+                // What the wall answered by: the vendor's own mark (a DataDome or Cloudflare header) and the page it
+                // served, so a refusal is told apart from the site's own rule without naming a site here.
+                let wall: Vec<String> = plain
+                    .response_headers
+                    .iter()
+                    .filter(|(k, _)| matches!(k.to_ascii_lowercase().as_str(), "server" | "x-datadome" | "cf-ray" | "cf-mitigated" | "x-cache" | "x-datadome-cid"))
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                let body_head: String = plain.response_body.as_deref().unwrap_or_default().chars().take(200).collect();
+                eprintln!("   [debug] the 403 answered {wall:?} body={body_head:?}");
             }
         }
         if plain.status != 403 || self.refused_on_the_walk.contains(&req.exchange) {
