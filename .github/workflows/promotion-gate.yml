@@ -26,6 +26,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # UNB-224 local-runner trial: the steam-machine runner is the bare actions-runner image, so it gets what this
+      # job took from Blacksmith's image. Skipped on Blacksmith.
+      - name: Tools the steam-machine runner lacks
+        if: runner.name == 'steam-machine'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml > /dev/null
       - run: python3 -m unittest discover -s test-banks/gate -p 'test_*.py' -v
       - run: python3 -m unittest discover -s .github/scripts/test -p 'test_promotion_gate.py' -v
       - name: The gate refuses staging as measured on 17 November 2026
