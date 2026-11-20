@@ -184,6 +184,14 @@
       "pinned": false,
       "seen": "WON 2026-11-20 (wave2): diabetes symptoms-causes page SSR. Route f90ead4ebdc3ef30 BROWSERLESS browser:false ok:true (835ms + warm, 364KB content). Eighteenth browserless win.",
       "date": "2026-11-20"
+    },
+    {
+      "site": "axios.com",
+      "gate": "challenge_or_denial (HTTP pass)",
+      "status": "won",
+      "pinned": false,
+      "seen": "WON 2026-11-21 (wave2): headlines SSR/API. Route 64bdaac78e85fae8 BROWSERLESS browser:false ok:true (467ms + warm, real headlines 'GTA VI hijacks America','Senate passes permitting bill'). Nineteenth browserless win.",
+      "date": "2026-11-21"
     }
   ]
 }
