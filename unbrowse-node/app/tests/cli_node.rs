@@ -363,9 +363,9 @@ fn run(home: &Path, args: &[&str]) -> Ran {
 }
 
 /// Every word a shell can give the node as a command.
-const COMMAND_WORDS: [&str; 30] = [
+const COMMAND_WORDS: [&str; 31] = [
     "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty",
-    "domain", "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
+    "domain", "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "learn-walk", "--help",
 ];
 
 /// C02 (the node's part): `unbrowse-node --help`, `-h` and `help` say how to run the node and name every command the node
@@ -419,6 +419,7 @@ fn a_command_given_the_wrong_words_prints_its_usage_and_exits_2() {
         (&["agent", "cap"], "usage: unbrowse-node agent cap <index> <dollars a day>"),
         (&["agent", "new"], "usage: unbrowse-node agent new <name> [cap_usdc, 5 by default] [days]"),
         (&["agent-user"], "usage: unbrowse-node agent-user install"),
+        (&["learn-walk"], "usage: unbrowse-node learn-walk <capture.jsonl> <url> <goal>"),
         (&["session"], "usage: unbrowse-node session list | import <host>"),
         (&["passkey"], "usage: unbrowse-node passkey on | off | never <site>"),
         (&["passphrase", "foo"], "usage: unbrowse-node passphrase"),
