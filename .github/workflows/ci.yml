@@ -575,12 +575,21 @@ jobs:
       # 40c12c79. The build is kept for exactly the files forge reads and this forge, so a run whose contracts, tests,
       # scripts and libraries are unchanged compiles nothing ("No files changed, compilation skipped") and runs every
       # test on the same bytes a fresh build makes. No partial match is restored: any change builds from nothing.
+      # The key is git's own blob hashes of those files. hashFiles read every one of them from the work tree (1,142 in
+      # lib alone) and passed GitHub's 120-second limit on a loaded local runner; the same content gives the same key.
+      - name: Key of the files forge reads
+        id: forge-key
+        working-directory: .
+        run: |
+          key=$(git ls-tree -r HEAD unbrowse-settlement/foundry.toml unbrowse-settlement/src unbrowse-settlement/test \
+            unbrowse-settlement/script unbrowse-settlement/lib | sha256sum | cut -c1-64)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             unbrowse-settlement/out
             unbrowse-settlement/cache
-          key: forge-${{ runner.os }}-${{ env.FOUNDRY_VERSION }}-${{ hashFiles('unbrowse-settlement/foundry.toml', 'unbrowse-settlement/src/**', 'unbrowse-settlement/test/**', 'unbrowse-settlement/script/**', 'unbrowse-settlement/lib/**') }}
+          key: forge-${{ runner.os }}-${{ env.FOUNDRY_VERSION }}-${{ steps.forge-key.outputs.key }}
       - run: forge test
       # What the node holds a live network to (`chain/conform.rs`) is what these sources compile to.
       - run: forge build && python3 script/runtime-manifest.py --check
