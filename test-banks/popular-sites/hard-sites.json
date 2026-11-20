@@ -160,6 +160,14 @@
       "pinned": false,
       "seen": "WON 2026-11-20 (wave2): headed walk passes; headlines via samizdat-graphql.nytimes.com API. Route 16e7ba197232f6c5 (2 steps) BROWSERLESS browser:false ok:true (679/751ms, two calls, made.jsonl). Fifteenth browserless win.",
       "date": "2026-11-20"
+    },
+    {
+      "site": "forbes.com",
+      "gate": "challenge_or_denial (HTTP pass)",
+      "status": "won",
+      "pinned": false,
+      "seen": "WON 2026-11-20 (wave2): headlines via recommendation.forbes.com API. Route f422e06a1bff7674 BROWSERLESS browser:false ok:true (95/42ms, two calls, made.jsonl). Sixteenth browserless win.",
+      "date": "2026-11-20"
     }
   ]
 }
