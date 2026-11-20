@@ -677,6 +677,31 @@ def chrome_count(ps_text, roots):
     return sum(1 for line in ps_text.splitlines() if "user-data-dir" in line and any(r in line for r in roots))
 
 
+def close_the_browser_gate(gate, files):
+    """After a site's first ask, under scratch-node.sh's NO_BROWSER=gate (the benchmark's learn-once configuration,
+    UNB-260): the gate file makes both guards refuse every launch from now on, and every browser still holding one of
+    this run's profiles is stopped, so no page kept open by the learn can answer a later call. Returns how many it
+    stopped."""
+    Path(gate).touch()
+    roots = [str(r) for r in (files.home, files.run_dir() / "tmp" if files.home else None) if r]
+    if not roots:
+        return 0
+    try:
+        listed = subprocess.run(["ps", "-ww", "-Ao", "pid=,args="], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    stopped = 0
+    for line in listed.splitlines():
+        pid, _, rest = line.strip().partition(" ")
+        if pid.isdigit() and "user-data-dir" in rest and any(r in rest for r in roots):
+            try:
+                os.kill(int(pid), 9)
+                stopped += 1
+            except OSError:
+                pass
+    return stopped
+
+
 def bound_input(route, *values):
     """The input that carries the query: the one whose default is a value this site was asked for."""
     wanted = {normal(v) for v in values} | {normal(v).replace(" ", "+") for v in values} | {normal(urllib.parse.quote(v)) for v in values}
@@ -1304,7 +1329,7 @@ def door_stops(step, read):
     return bool(door) and not (step == "no_results" and door[0] == "requires_account")
 
 
-def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=GAP_SECS, browser_program=None, one_ask=False):
+def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=GAP_SECS, browser_program=None, one_ask=False, gate=None):
     """The plan's steps for one site. It stops at a write, at a rate limit and at the call budget.
 
     Every ask is timed: a warm call (a call to the route the first ask stored) is the whole point of learning one, so
@@ -1316,6 +1341,8 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
     aliases = {k: list(v) for k, v in (case.get("aliases") or {}).items()}
     prefix = "after_judge_" if after_judge else ""
     checks, kept, calls, errors = [], {}, [0], {}
+    if gate:  # the browser is open for this site's first ask, and closes behind it
+        Path(gate).unlink(missing_ok=True)
     retried = False
 
     def do(step, value):
@@ -1336,6 +1363,8 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
         route = reply.get("route") if isinstance(reply.get("route"), dict) else None
         check = record_step(step, value, status, reply, route, kept)
         check["ms"] = took
+        if gate and step == "first":
+            check["browsers_stopped"] = close_the_browser_gate(gate, files)
         errors[step] = str((reply.get("result") or {}).get("error") or reply.get("error") or reply.get("why") or "")
         # The node asked for a window and the run's guard refused it: the site refused the walk twice, and what a
         # window would have done is unknown. The error it comes back with (Chrome exited) is the guard's, not the node's.
@@ -1766,7 +1795,7 @@ def command_run(args):
             save(args.out, doc)
             print(f"\n== {name} skipped: {domain} showed a wall in this run")
             continue
-        site = run_site(node, cases[name], doc["nonsense"], files, args.samples, args.after_judge, args.gap, browser_program(args), args.one_ask)
+        site = run_site(node, cases[name], doc["nonsense"], files, args.samples, args.after_judge, args.gap, browser_program(args), args.one_ask, args.browser_gate)
         site["registrable"] = domain
         doc["sites"].append(site)
         save(args.out, doc)
@@ -2151,6 +2180,7 @@ def main(argv=None):
     run.add_argument("--model-log", help="the stand-in decision model's log (decision_shim.py), read for what it was shown and what it picked")
     run.add_argument("--browser-program", default="auto", help="what warm calls are timed against: auto (the built agent-browser), a path, or none")
     run.add_argument("--one-ask", action="store_true", help="a door a walk or a call met ends the site: with scratch-node.sh's ONE_ASK=1")
+    run.add_argument("--browser-gate", help="with scratch-node.sh's NO_BROWSER=gate: the file that, once a site's first ask is done, refuses the browser for the rest of the site (the benchmark, UNB-260)")
     run.add_argument("--gap", type=float, default=GAP_SECS)
     run.add_argument("--site-gap", type=float, default=SITE_GAP_SECS)
     run.set_defaults(func=command_run)

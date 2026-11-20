@@ -146,9 +146,18 @@ class DecideTests(unittest.TestCase):
         self.assertIsNone(benchmark.probe_class("browserless", "needs a browser", why, {}, {})[0])
 
     def test_a_held_browser_and_no_right_answer_is_a_need_for_one(self):
+        self.assertEqual(benchmark.probe_class("learn-once", "wrong", "", {}, {"held": 1})[0], "needs_browser",
+                         "learned once, then the node reached for a browser again")
         self.assertEqual(benchmark.probe_class("browserless", "wrong", "", {}, {"held": 2})[0], "needs_browser")
-        self.assertEqual(benchmark.probe_class("browserless", "walled", "", {}, {"held": 2})[0], "walled")
-        self.assertEqual(benchmark.probe_class("fallback", "wrong", "", {}, {"held": 0})[0], "wrong")
+        self.assertEqual(benchmark.probe_class("browserless", "walled", "", {}, {"held": 2})[0], "needs_browser",
+                         "a walk whose browser never started is no wall of the site's")
+        self.assertEqual(benchmark.probe_class("browserless", "walled", "", {}, {"held": 0})[0], "walled")
+        self.assertEqual(benchmark.probe_class("fallback", "walled", "", {}, {"held": 0})[0], "walled")
+        answered = {"checks": [{"step": "first", "result_ok": True}]}
+        self.assertEqual(benchmark.probe_class("fallback", "wrong", "", answered, {"held": 0})[0], "wrong")
+        cls, why = benchmark.probe_class("http", "wrong", "", {"checks": [{"step": "first", "result_ok": False, "status": 0}]}, None)
+        self.assertIsNone(cls, "errors and timeouts alone are no wrong data")
+        self.assertIn("no step came back", why)
 
     def test_the_verdict_is_read_from_the_judges_stream(self):
         self.assertEqual(benchmark.read_verdict([verdict_stream(True)])["right_data"], True)
@@ -192,7 +201,7 @@ class EndToEndTests(unittest.TestCase):
         out = self.tmp / "latest.json"
         self.assertEqual(benchmark.main(["collect", "--dir", str(judging), "--out", str(out), "--run-id", "1", "--commit", "abc"]), 0)
         results = json.loads(out.read_text())
-        self.assertEqual(len(results["attempts"]), 234)
+        self.assertEqual(len(results["attempts"]), 312)
         http = results["summary"]["http"]["all"]
         self.assertEqual(http["n"], 78)
         self.assertEqual(http["counts"]["right"], 37)

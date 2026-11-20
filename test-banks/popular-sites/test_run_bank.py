@@ -2089,6 +2089,31 @@ class ScratchScriptGuardTests(unittest.TestCase):
         self.assertNotIn("REFUSED_", guard)
         self.assertNotIn("chrome_headless_launch", guard)
 
+    def test_under_the_browser_gate_the_browser_runs_until_the_gate_file_is_made(self):
+        folder, run = self.start(NO_BROWSER="gate")
+        subprocess.run([str(run / "guard-chrome"), "--headless", "--user-data-dir=/x/learn"])
+        self.assertIn("CHROME_RAN --headless", self.ran(folder), "the first ask may walk")
+        (run / "no-browser").touch()
+        self.assertEqual(subprocess.run([str(run / "guard-chrome"), "--headless"]).returncode, 1)
+        self.assertEqual(subprocess.run([str(run / "guard-browser"), "--session", "call_r1", "open", "https://shop.test/"], capture_output=True).returncode, 1)
+        self.assertEqual(self.ran(folder).count("RAN"), 1, "nothing ran once the gate was made")
+        self.assertEqual((run / "guard.log").read_text().count("NO_BROWSER_HELD"), 2)
+
+    def test_closing_the_gate_stops_the_browsers_the_first_ask_left(self):
+        folder = Path(tempfile.mkdtemp(prefix="bkgate"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        home = folder / "home" / "node"
+        home.mkdir(parents=True)
+        left = subprocess.Popen(["sh", "-c", "sleep 60; true", "chrome", f"--user-data-dir={home}/profiles/learn_a1"])
+        mine = subprocess.Popen(["sh", "-c", "sleep 60; true", "chrome", "--user-data-dir=/elsewhere/profile"])
+        self.addCleanup(mine.kill)
+        time.sleep(0.3)
+        stopped = run_bank.close_the_browser_gate(folder / "no-browser", run_bank.Files(node_home=home))
+        self.assertEqual(stopped, 1)
+        self.assertIsNotNone(left.wait(timeout=5), "the run's browser is gone")
+        self.assertIsNone(mine.poll(), "a browser of no profile of this run is left alone")
+        self.assertTrue((folder / "no-browser").exists())
+
     def test_no_browser_and_a_window_cannot_both_hold(self):
         done = subprocess.run(["sh", str(HERE / "scratch-node.sh"), tempfile.mkdtemp(prefix="bkn")], capture_output=True, text=True, timeout=30,
                               env={"PATH": os.environ["PATH"], "PORT": "17898", "NODE": "/x/debug/unbrowse-node", "NO_BROWSER": "1", "ALLOW_HEADED": "1"})

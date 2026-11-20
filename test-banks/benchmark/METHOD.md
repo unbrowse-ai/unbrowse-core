@@ -33,12 +33,13 @@ and the control sites because they were already in a nightly test. Neither is a 
 no rate here is a rate for "the web". A change to the cohort is a new file with a new `frozen` date, never an edit in
 place, so results from two cohorts are never mixed.
 
-## The three configurations
+## The four configurations
 
 | Id | What runs | The browser |
 |---|---|---|
-| `browserless` | Unbrowse: a fresh scratch node (`scratch-node.sh`) built from the commit under test | **Forbidden.** `NO_BROWSER=1`: the guards in front of Chrome and the browser program refuse every launch and log it (`NO_BROWSER_HELD`). An attempt where a browser ran anyway does not count (null). |
-| `fallback` | the same node, as the nightly bank runs it | **Allowed as a fallback**: headless only, no window, no person's hands. The node starts it when a site needs one. |
+| `fallback` | Unbrowse: a fresh scratch node (`scratch-node.sh`) built from the commit under test, as the nightly bank runs it | **Allowed as a fallback**: headless only, no window, no person's hands. The node starts it when a site needs one. |
+| `learn-once` | the same node | **For the first ask only.** `NO_BROWSER=gate` and `run_bank.py --browser-gate`: once a site's first ask has answered, the guards refuse every launch and every browser the first ask left is stopped, so the other four asks are answered with no browser or not at all. This is the claim "learn a site once, then call it without a browser", enforced rather than self-reported. |
+| `browserless` | the same node | **Forbidden from the start.** `NO_BROWSER=1`: the guards in front of Chrome and the browser program refuse every launch and log it (`NO_BROWSER_HELD`). The node must learn the site with no browser at all. An attempt where a browser ran anyway does not count (null). |
 | `http` | no node: one plain GET of the same address (`http_baseline.py`) | None. A desktop Chrome user agent and accept headers, no cookies, no script run, no retry past a refusal. It reads the title, the visible text and the JSON the page carries in its own script tags. It answers "is the right answer in the raw page?" |
 
 Each configuration runs on the same kind of machine (a Blacksmith macOS runner, `blacksmith-6vcpu-macos-latest`), in
@@ -76,9 +77,9 @@ An attempt's class stands **only when the two agree** on whether the data is rig
 |---|---|
 | `right` | Both readers say the right data came back for every step. |
 | `wrong` | An answer came back, and both say it is not the right data. |
-| `needs_browser` | The answer needed a browser this configuration does not allow (refused by the guard), or a person's hands. Both say it is not right. |
+| `needs_browser` | The answer needed a browser this configuration does not allow, or a person's hands. In the browser-forbidden configuration, every attempt where the node tried to start a browser (the guard refused it) and no right answer came back is this class, whatever the node's words say next: a walk whose browser never started can read as "the site kept challenging the browser", which is no evidence of the site's wall. Whether the site walls a browser too is what the fallback configuration measures. Both readers say it is not right. |
 | `walled` | The site answered with a bot check, a challenge, a refusal or a sign-in page. Both say it is not right. |
-| `null` | Unresolved: the readers disagree, the judge could not tell or gave no verdict, the probe could not tell (a timeout, a site that hit the per-site cap of 1200 s), the job never uploaded, or a browser ran in the browser-forbidden configuration. Every null says why in `null_why`. |
+| `null` | Unresolved: the readers disagree, the judge could not tell or gave no verdict, the probe could not tell (a timeout, a site that hit the per-site cap of 1200 s), no step came back with an answer at all (only errors or timeouts: no data to call wrong), the job never uploaded, or a browser ran in the browser-forbidden configuration. Every null says why in `null_why`. |
 
 **A null is never counted as a failure**, and never as a success. The headline right rate divides by every attempt,
 nulls included (so a null lowers it, the same as any answer that is not right); the results also give the right rate
@@ -96,8 +97,8 @@ of resolved attempts, and the count of nulls beside both.
 ## Repeats
 
 Every configuration runs every site **twice**, each run on its own fresh machine and node. Both runs are kept, as
-separate attempts; nothing is retried to replace an attempt, and no attempt is dropped. With 39 sites, 3
-configurations and 2 runs, a complete run has 234 attempts. The four node jobs that read the same sites start at
+separate attempts; nothing is retried to replace an attempt, and no attempt is dropped. With 39 sites, 4
+configurations and 2 runs, a complete run has 312 attempts. The four node jobs that read the same sites start at
 different sites (`--rotate`), so no site is asked by all of them at the same moment.
 
 ## How to run it
@@ -108,14 +109,14 @@ In CI (the source of the published results):
 gh workflow run bank.yml --ref <branch> -f benchmark=true
 ```
 
-This runs 40 node jobs (2 configurations x 2 runs x 10 shards of the cohort), 2 plain-HTTP jobs and one judge job,
+This runs 60 node jobs (3 node configurations x 2 runs x 10 shards of the cohort), 2 plain-HTTP jobs and one judge job,
 which writes `latest.json`, the charts and the results README to the run's `benchmark-results` artifact. Copy those
 into `results/` (and `latest.json` into `results/runs/<run id>.json`) in a pull request.
 
 On a machine of your own, one site:
 
 ```sh
-sh test-banks/popular-sites/scratch-node.sh /tmp/b                 # NO_BROWSER=1 for the browser-forbidden configuration
+sh test-banks/popular-sites/scratch-node.sh /tmp/b   # NO_BROWSER=1: browser forbidden; NO_BROWSER=gate plus --browser-gate /tmp/b/no-browser below: learn-once
 python3 test-banks/popular-sites/run_bank.py run --node http://127.0.0.1:17810 --token-file /tmp/b/token \
   --cases test-banks/benchmark/cohort.json --sites etsy.com --seed my-seed --out reads.json --samples /tmp/samples \
   --browser-program none --node-home /tmp/b/home/node --node-log /tmp/b/node.log --guard-log /tmp/b/guard.log
@@ -125,7 +126,7 @@ python3 test-banks/benchmark/http_baseline.py --cases test-banks/benchmark/cohor
 Checks a reviewer can run without reading the code:
 
 ```sh
-python3 test-banks/benchmark/benchmark.py check --results test-banks/benchmark/results/latest.json   # RESULTS_OK attempts=234
+python3 test-banks/benchmark/benchmark.py check --results test-banks/benchmark/results/latest.json   # RESULTS_OK attempts=312
 python3 test-banks/benchmark/benchmark.py check-charts --dir test-banks/benchmark/results            # CHARTS_OK
 python3 test-banks/benchmark/benchmark.py check-docs                                                 # DOCS_OK
 python3 -m unittest discover -s test-banks/benchmark -p 'test_*.py'
@@ -163,7 +164,8 @@ why and the evidence it read, the times, and how many browsers started or were r
 - **The browser-allowed configuration is headless and has no person.** A site whose wall only a window or a person can
   pass is not passed here, though an owner's own node could ask them.
 - **Browser-forbidden means from the first ask.** That configuration learns each site with no browser at all. A route
-  learned once with a browser and called without one afterwards (the browserless wins of UNB-241) counts as right in
-  the `fallback` configuration; whether its warm calls used the browser is in each attempt's `browser.warm_in_browser`.
+  learned once with a browser and called without one afterwards (the browserless wins of UNB-241) is what `learn-once`
+  measures. In `fallback`, whether the calls after the first used a browser is the node's own `browser` flag per call
+  (`browser.warm_in_browser`, and the summary's `right_no_browser_after_first`); in `learn-once` the guard enforces it.
 - **Cost is not measured.** Neither money nor machine time per answer is reported, beyond the times above.
 - **A per-site cap.** A site that takes longer than 1200 s in one run is null for that run.
