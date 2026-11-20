@@ -24,8 +24,8 @@ use crate::graph::Wrap;
 use crate::lab::sighting::{axes, pairs, Axes, Walk};
 use crate::provenance::{a_plain_word, extract, find_origin_on, MIN_TRACEABLE};
 use crate::replay::Request;
-use crate::signing::{fit_by_search_with, Sighting};
-use crate::slots::{bound_by_key, slots, Loc, Slot};
+use crate::signing::Sighting;
+use crate::slots::{bound_by_key, Loc, Slot};
 use crate::trace::Exchange;
 
 /// What a place of a call turned out to be.
@@ -71,6 +71,10 @@ pub struct Hole {
     pub tied: Option<Expr>,
     /// What differed between the sightings this was seen on.
     pub axes: Axes,
+    /// Where more than one reading of the caller's value rebuilds every sighting and they part on another value (a
+    /// day of twelve or less read as a day or as a month): every reading, and the value a next walk is to be asked so
+    /// the site says which ([`crate::lab::forms::Left`]). The hole's first way is the first of them until then.
+    pub left: Option<crate::lab::forms::Left>,
 }
 
 /// How a caller's value may be written where it sits, plainest first.
@@ -99,6 +103,15 @@ fn written(value: &str, hows: &[How]) -> String {
 fn written_as(expr: Expr, hows: &[How]) -> Expr {
     hows.iter().fold(expr, |of, how| Expr::Written { of: Box::new(of), how: *how })
 }
+
+/// The fewest zeros a searched-for count's digest must open with on every sighting to be read as a search: three
+/// hexadecimal digits each, which chance gives one candidate in 4096 a sighting, and two sightings in some sixteen
+/// million.
+const MIN_ZEROS: u32 = 3;
+
+/// The most cookies a cut function's reading of `document.cookie` is shrunk over, one left out at a time: a jar past
+/// this is fed whole.
+const MOST_COOKIE_READS: usize = 16;
 
 /// How far a clock's reading in a request may be from the date its reply carries: the page's clock and the
 /// server's differ by a little, and a page reads its clock a while before it sends.
@@ -133,6 +146,20 @@ pub struct Lab<'a> {
     /// cut from these and run ([`Lab::program`]). None when the walk kept no recording.
     sender: Option<crate::signing::Producer>,
     scripts: Vec<(String, String)>,
+    /// What each walk's page kept in its storage, by walk, where the walk's recording says ([`Lab::storing`], [`Lab::stored`]). A walk
+    /// with none known holds nothing a stored value could be read from.
+    storage: Vec<Option<crate::sandbox::Storage>>,
+    /// The tables the script that sent the target call ships (`slice::tables`): the site's data, which a page may turn
+    /// the caller's word into its code by with no call made ([`Lab::listed`]). Offered to that one call only.
+    tables: Vec<Vec<serde_json::Value>>,
+    /// The proposer, where one is configured (`lab::propose`): asked only where the search leaves a choice open.
+    proposer: Option<crate::lab::propose::Proposer>,
+    /// The places a cut function was found for and refused, with why: the reads it makes that the node holds no source
+    /// for ([`Lab::refusals`]).
+    refused: RefCell<Vec<(Loc, String)>>,
+    /// The names of the values the walk kept as secrets (a password, a message the site never said back): the
+    /// caller's to give like any other, but their walked value is never kept on the body nor shown to the proposer.
+    secrets: Vec<String>,
 }
 
 /// One sighting as a world: what a way is worked out against to see whether it makes what that sighting sent.
@@ -155,6 +182,9 @@ impl route::World for Sighted<'_, '_> {
     }
     fn cookie_for(&self, name: &str, _host: Option<&str>) -> Option<String> {
         self.cookie(name)
+    }
+    fn stored(&self, area: route::expr::Area, key: &str) -> Option<String> {
+        self.lab.stored_on(self.walk, area, key)
     }
     fn read(&self, step: &str, at: &route::At) -> Option<String> {
         let source = self.lab.sightings(crate::body::exchange_of(step)?)[self.walk].filter(|&i| i < self.at)?;
@@ -279,7 +309,26 @@ fn way(expr: Expr) -> Way {
 
 impl<'a> Lab<'a> {
     pub fn new(walks: &'a [Walk<'a>]) -> Self {
-        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None, sender: None, scripts: Vec::new() }
+        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None, sender: None, scripts: Vec::new(), tables: Vec::new(), proposer: None, storage: Vec::new(), refused: RefCell::new(Vec::new()), secrets: Vec::new() }
+    }
+
+    /// The lab with what each walk's page kept in its storage when it made the call, by walk (None: that walk's
+    /// recording held none).
+    pub fn stored(mut self, stores: Vec<Option<crate::sandbox::Storage>>) -> Self {
+        self.storage = stores;
+        self
+    }
+
+    /// What walk `walk`'s page kept in its storage when it made the call. The one seam a cut function's storage reads
+    /// go through, the same the learners' own storage source (`Expr::Stored`, [`Lab::stored_on`]) reads.
+    fn storage_when_made(&self, walk: usize) -> Option<&crate::sandbox::Storage> {
+        self.storage.get(walk).and_then(Option::as_ref)
+    }
+
+    /// The places a function of the sending script was cut for and refused, each with the reads it made that no source
+    /// the node holds answers (or why else it was refused), in the order found.
+    pub fn refusals(&self) -> Vec<(Loc, String)> {
+        self.refused.borrow().clone()
     }
 
     /// The lab reading the recording of the walk for the call at `at`: `literals` are the sender script's string
@@ -293,6 +342,55 @@ impl<'a> Lab<'a> {
         self.target_at = Some(at);
         self.sender = sender;
         self.scripts = scripts;
+        self
+    }
+
+    /// The lab knowing what walk `walk`'s page kept in its storage (its recording's snapshot of the page's origin):
+    /// a value a call sends that the page held there whole is the storage's ([`Lab::of_the_storage`]).
+    pub fn storing(mut self, walk: usize, storage: crate::sandbox::Storage) -> Self {
+        if self.storage.len() <= walk {
+            self.storage.resize(walk + 1, None);
+        }
+        self.storage[walk] = Some(storage);
+        self
+    }
+
+    /// What walk `walk`'s page kept under `key` in `area`, where the lab knows.
+    fn stored_on(&self, walk: usize, area: route::expr::Area, key: &str) -> Option<String> {
+        let storage = self.storage_when_made(walk)?;
+        let kept = match area {
+            route::expr::Area::Local => &storage.local,
+            route::expr::Area::Session => &storage.session,
+        };
+        kept.get(key).cloned()
+    }
+
+    /// The lab with a proposer to ask where the search leaves a choice open (`lab::propose`).
+    pub fn with_proposer(mut self, proposer: Option<crate::lab::propose::Proposer>) -> Self {
+        self.proposer = proposer;
+        self
+    }
+
+    /// The proposer the lab asks, where it has one.
+    pub fn proposer(&self) -> Option<&crate::lab::propose::Proposer> {
+        self.proposer.as_ref()
+    }
+
+    /// The lab offered the tables the sending script of the call [`Lab::reading`] names ships (`slice::tables`).
+    /// The lab with the names of the values the walk kept as secrets ([`Lab::is_secret`]).
+    pub fn with_secrets(mut self, names: Vec<String>) -> Self {
+        self.secrets = names;
+        self
+    }
+
+    /// Whether the walk asked the value it names as a secret: the caller's slot, whose walked value no body keeps and
+    /// no proposer is shown.
+    pub fn is_secret(&self, name: &str) -> bool {
+        self.secrets.iter().any(|s| s == name)
+    }
+
+    pub fn with_tables(mut self, tables: Vec<Vec<serde_json::Value>>) -> Self {
+        self.tables = tables;
         self
     }
 
@@ -415,6 +513,11 @@ impl<'a> Lab<'a> {
         })
     }
 
+    /// [`Lab::rebuilds`] for one sighting.
+    fn rebuilds_one(&self, expr: &Expr, s: &Seen<'a>, sent: &str, loc: &Loc) -> bool {
+        self.rebuilds(expr, std::slice::from_ref(s), &[sent], loc)
+    }
+
     /// What each walk's page was asked under the name the first walk asked at `j`: None when some walk was not
     /// asked it.
     fn asked_at(&self, seen: &[Seen<'a>], j: usize) -> Option<(&'a str, Vec<&'a str>)> {
@@ -478,6 +581,18 @@ impl<'a> Lab<'a> {
             for hows in &forms {
                 let form = written(theirs[0], hows);
                 if form.chars().count() < 2 {
+                    continue;
+                }
+                // The caller's value goes where it stands as a word of its own, on every sighting: one that turns up
+                // only inside a longer word (a key name such as `search_params`) does not make the literal the
+                // caller's, however it was written.
+                if !values.iter().enumerate().all(|(k, v)| theirs.get(k).is_some_and(|t| route::expr::stands_as_a_word(v, &written(t, hows)))) {
+                    continue;
+                }
+                // A writing is read from every sighting, not the first alone: two writings of the first value can be
+                // the same text (a word with no space, plain or with a plus for each space), and only a later
+                // sighting's value tells them apart. A writing some sighting does not hold is not how it was written.
+                if !values.iter().enumerate().skip(1).all(|(k, v)| theirs.get(k).is_some_and(|t| v.contains(written(t, hows).as_str()))) {
                     continue;
                 }
                 let struck = route::expr::swapped(&text, &form, &mark(used.len()));
@@ -552,12 +667,128 @@ impl<'a> Lab<'a> {
             .collect()
     }
 
+    /// The value is what the page was asked, as a date, a time or a number written in the site's own form, whole or
+    /// inside a longer text that is otherwise the same on every sighting ([`crate::lab::forms::candidates`]): both forms read from
+    /// the first sighting, the asked value's and the sent one's.
+    fn formatted(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str], moved: bool) -> Vec<Expr> {
+        self.askable(seen, loc, moved).into_iter().flat_map(|(_, name, theirs)| crate::lab::forms::candidates(name, theirs[0], values[0], moved)).collect()
+    }
+
+    /// The value is a field of the record, in a table the sending script ships, that another of its fields says the
+    /// caller's word in (the caller says a city, the request sends its code): each table of the script, each record
+    /// holding the value sent, each other field of it equal to what the page was asked written some way.
+    /// In a fixed order (the script's tables in its order, a record's fields in theirs), so a body is the same bytes
+    /// written twice. Which field fits is held to every sighting by [`Lab::rebuilds`]; a word one walk cannot tell the
+    /// fields apart by is the first that fits.
+    fn listed(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str], moved: bool) -> Vec<Expr> {
+        if self.tables.is_empty() || self.target_at != Some(seen[0].at) {
+            return Vec::new();
+        }
+        let asked = self.askable(seen, loc, moved);
+        let mut out = Vec::new();
+        for rows in &self.tables {
+            for row in rows {
+                let leaves = crate::slots::json_leaves(row);
+                for (take, _) in leaves.iter().filter(|(_, v)| v == values[0]) {
+                    for (at, field) in leaves.iter().filter(|(at, f)| at != take && !f.is_empty()) {
+                        for (_, name, theirs) in &asked {
+                            for hows in writings() {
+                                let written = written(theirs[0], &hows);
+                                let is = || Box::new(written_as(Self::slot(name, theirs[0]), &hows));
+                                // The walks show a field equal to the word as written, so that is the condition: a field that
+                                // holds it inside a longer text is more than they show.
+                                if *field != written {
+                                    continue;
+                                }
+                                let fits = route::Fits::Equals { at: at.clone(), is: is() };
+                                let e = Expr::Lookup { rows: rows.clone(), fits, take: take.clone() };
+                                if !out.contains(&e) {
+                                    out.push(e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Where `kept` looks the caller's word up in a table the script ships, every other field of the table that also
+    /// rebuilds every sighting, and the first word the table lists on which they send different things: which field
+    /// the site holds the word to, the walks cannot say there ([`crate::lab::forms::Left`]).
+    fn listed_left(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str], kept: &Expr, moved: bool) -> Option<crate::lab::forms::Left> {
+        if !kept.all().iter().any(|e| matches!(e, Expr::Lookup { .. })) {
+            return None;
+        }
+        let name = kept.slots().first()?.to_string();
+        let words: Vec<String> = self.tables.iter().flatten().flat_map(crate::slots::json_leaves).map(|(_, v)| v).filter(|v| v.chars().any(char::is_alphabetic)).collect();
+        // Readings that send the same for every word the table lists are one reading written twice (a field held
+        // `equals` and `holds`, a word written as it is and in small letters): the first of each is kept.
+        let mut standing: Vec<Expr> = Vec::new();
+        let mut does: Vec<Vec<Option<String>>> = Vec::new();
+        for e in self.listed(seen, loc, values, moved).into_iter().filter(|e| self.rebuilds(e, seen, values, loc)) {
+            let sends: Vec<Option<String>> = words.iter().map(|w| crate::lab::forms::sends(&e, &name, w)).collect();
+            if !does.contains(&sends) {
+                does.push(sends);
+                standing.push(e);
+            }
+        }
+        if standing.len() < 2 {
+            return None;
+        }
+        let separates = words.into_iter().find(|w| {
+            let said: Vec<Option<String>> = standing.iter().map(|e| crate::lab::forms::sends(e, &name, w)).collect();
+            said.iter().any(|s| *s != said[0])
+        })?;
+        Some(crate::lab::forms::Left { readings: standing, separates: (name, separates), by_proposer: false })
+    }
+
+    /// Where `kept` formats the caller's value, every other reading that also rebuilds every sighting, and whether
+    /// they part on another value ([`crate::lab::forms::left_standing`]).
+    fn formats_left(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str], kept: &Expr, moved: bool) -> Option<crate::lab::forms::Left> {
+        if !kept.all().iter().any(|e| matches!(e, Expr::Format { .. })) {
+            return None;
+        }
+        let standing: Vec<Expr> = self.formatted(seen, loc, values, moved).into_iter().filter(|e| self.rebuilds(e, seen, values, loc)).collect();
+        let walked = kept.slots().first().and_then(|name| self.walks[seen[0].walk].asked.iter().find(|(n, _)| n == name)).map(|(_, v)| v.clone())?;
+        crate::lab::forms::left_standing(&standing, &walked)
+    }
+
     /// The value is a cookie the request carries.
     fn of_the_session(&self, seen: &[Seen<'a>], values: &[&str]) -> Vec<Expr> {
         if values[0].len() < MIN_TRACEABLE || a_plain_word(values[0]) {
             return Vec::new();
         }
         seen[0].exchange.cookies().into_iter().filter(|(_, v)| v == values[0]).map(|(name, _)| Expr::Cookie { name, here: false }).collect()
+    }
+
+    /// The value is one the first walk's page kept whole in its storage, under a key: the storage's, as a cookie is
+    /// the jar's, read from what the session holds when the call is made. Where the page got it (an answer it read,
+    /// a value it made) is the page's business: what the request sends is what the storage holds. The local store
+    /// first, then the session's, each key in its order, so a body is the same bytes written twice. Whether each walk
+    /// held it there is for [`Lab::rebuilds`] to say; a walk whose storage is not known holds nothing.
+    fn of_the_storage(&self, seen: &[Seen<'a>], values: &[&str]) -> Vec<Expr> {
+        if values[0].len() < MIN_TRACEABLE || a_plain_word(values[0]) {
+            return Vec::new();
+        }
+        let Some(storage) = self.storage.get(seen[0].walk).and_then(Option::as_ref) else { return Vec::new() };
+        let sorted = |kept: &HashMap<String, String>| {
+            let mut keys: Vec<String> = kept.iter().filter(|(_, v)| v.as_str() == values[0]).map(|(k, _)| k.clone()).collect();
+            keys.sort();
+            keys
+        };
+        let local = sorted(&storage.local).into_iter().map(|key| Expr::Stored { area: route::expr::Area::Local, key });
+        let session = sorted(&storage.session).into_iter().map(|key| Expr::Stored { area: route::expr::Area::Session, key });
+        local.chain(session).collect()
+    }
+
+    /// Whether `expr`, a value of the page's storage, makes what each sighting sent whose walk's storage the lab
+    /// knows, the first's among them. For a value every sighting sent alike: a walk whose storage is not known sent
+    /// the same, and says nothing against it.
+    fn rebuilds_where_stored(&self, expr: &Expr, seen: &[Seen<'a>], values: &[&str], loc: &Loc) -> bool {
+        let known = |s: &Seen<'a>| self.storage.get(s.walk).is_some_and(Option::is_some);
+        known(&seen[0]) && seen.iter().zip(values).filter(|(s, _)| known(s)).all(|(s, sent)| self.rebuilds_one(expr, s, sent, loc))
     }
 
     /// The name the jar keeps a header under, where the header at `loc`, sent as `value` by the first walk's call, is
@@ -602,7 +833,8 @@ impl<'a> Lab<'a> {
         // The constants of the script that sent this one call, when the lab read the recording and this is that
         // call: a value the site ships to everyone is a part its signature may be hashed over.
         let constants: &[String] = if self.target_at == Some(seen[0].at) { &self.literals } else { &[] };
-        fit_by_search_with(&sightings, own, constants).map(|recipe| crate::body::recipe_expr(&recipe))
+        let browsers = crate::slots::BrowsersOwn::of(self.walks[seen[0].walk].trace);
+        crate::signing::fit_by_search_by(&sightings, own, constants, &|name, value| browsers.wrote(name, value)).map(|recipe| crate::body::recipe_expr(&recipe))
     }
 
     /// The value is a header the page's own sending function set, which no standard operation and no digest search
@@ -659,25 +891,250 @@ impl<'a> Lab<'a> {
         let scripts: Vec<(&str, &str)> = self.scripts.iter().map(|(u, b)| (u.as_str(), b.as_str())).collect();
         let slice = crate::slice::of(&scripts, producer);
         let params = slice.call.as_ref().map(|c| c.params.len()).unwrap_or(3).clamp(1, 4);
-        let env = crate::generated::Environment::default();
+        let mut unsourced: Vec<String> = Vec::new();
         for word in &words {
             for arg in 0..params {
                 let Some(program) = crate::slice::assemble_sender(&slice, header, word, arg) else { continue };
-                if crate::generated::verify(&program, &samples, &env) == crate::generated::Verdict::Passed {
-                    let evidence = crate::generated::Evidence {
-                        header: header.clone(),
-                        sightings: samples.len(),
-                        producer: Some(producer.clone()),
-                        proposed_by: "the sending script".into(),
-                        evidence_hash: crate::generated::evidence_hash(header, &samples),
-                        exact: true,
-                        scripts: Vec::new(),
-                    };
-                    return Some(Expr::Program { source: program, evidence: serde_json::to_value(evidence).ok() });
+                // What the function reads of the page's world, run once in the world the first walk's page had: its
+                // storage, its cookies, the browser it said it was. Each read is strung to a source the node holds at
+                // call time ([`Lab::feeds`]); one with none is named.
+                let reads = crate::generated::reads_of(&program, &samples[0], &self.world_of(&seen[0], &samples[0]));
+                let (feeds, missing) = self.feeds(seen, &reads);
+                for m in missing {
+                    if !unsourced.contains(&m) {
+                        unsourced.push(m);
+                    }
+                }
+                let Some(mut feeds) = feeds else { continue };
+                let passes = |feeds: &[route::Feed]| {
+                    let (samples, envs) = self.fed_samples(seen, &samples, feeds);
+                    crate::generated::verify_each(&program, &samples, &envs) == crate::generated::Verdict::Passed
+                };
+                if !passes(&feeds) {
+                    continue;
+                }
+                // A cookie the page's jar listed that the value does not move with is no read of its: each is left out
+                // in turn, and stays out while the program still rebuilds every sighting.
+                let mut i = 0;
+                while i < feeds.len() {
+                    if matches!(feeds[i].read, route::Reach::Cookie(_)) && feeds.iter().filter(|f| matches!(f.read, route::Reach::Cookie(_))).count() <= MOST_COOKIE_READS {
+                        let mut fewer = feeds.clone();
+                        fewer.remove(i);
+                        if passes(&fewer) {
+                            feeds = fewer;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                let evidence = crate::generated::Evidence {
+                    header: header.clone(),
+                    sightings: samples.len(),
+                    producer: Some(producer.clone()),
+                    proposed_by: "the sending script".into(),
+                    evidence_hash: crate::generated::evidence_hash(header, &samples),
+                    exact: true,
+                    scripts: Vec::new(),
+                };
+                let evidence = serde_json::to_value(evidence).ok();
+                return Some(if feeds.is_empty() { Expr::Program { source: program, evidence } } else { Expr::ProgramReading { source: program, reads: feeds, evidence } });
+            }
+        }
+        let why = if unsourced.is_empty() {
+            "the function cut from the sending script does not rebuild what every sighting sent".to_string()
+        } else {
+            format!("the function cut from the sending script reads {}, which no source the node holds answers", unsourced.join(", "))
+        };
+        let mut refused = self.refused.borrow_mut();
+        if !refused.iter().any(|(at, _)| at == loc) {
+            refused.push((loc.clone(), why));
+        }
+        None
+    }
+
+    /// The value is a count the page searched for (a proof of work): on every sighting, the digest of another part of
+    /// the same request (the challenge it was handed) joined with the count opens with more zeros than chance gives.
+    /// Said as a search ([`Expr::Solve`]) for that condition: which digest, which part, the join, and the fewest zeros
+    /// any sighting's digest opened with, all read from the sightings. The site checks the condition, not which count
+    /// the page found, so the node's own count is one it accepts; the site's answer is the judge. A count is decimal
+    /// digits; a part is a value of the query or a header of the same request (a challenge handed back in the
+    /// request), never a cookie's or the browser's own. Two sightings at least, and [`MIN_ZEROS`] zeros on each.
+    fn solved(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str]) -> Option<Expr> {
+        if seen.len() < 2 || !values.iter().all(|v| !v.is_empty() && v.len() <= 12 && v.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
+        }
+        let built: Vec<route::Built> = seen.iter().map(|s| sent_but(s.exchange, loc)).collect();
+        let mut parts: Vec<route::Sent> = built[0].url.query_pairs().map(|(k, _)| route::Sent::Query(k.into_owned())).collect();
+        parts.extend(built[0].headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("cookie") && !crate::slots::is_browser_header(k)).map(|(k, _)| route::Sent::Header(k.to_ascii_lowercase())));
+        parts.dedup();
+        let algos = [route::Algo::Sha256, route::Algo::Sha1, route::Algo::Md5];
+        for part in &parts {
+            let Some(challenges) = built.iter().map(|b| b.part(part).filter(|c| !c.is_empty())).collect::<Option<Vec<String>>>() else { continue };
+            for algo in algos {
+                for sep in ["", ":", "|", "-", ".", "+", "/"] {
+                    for challenge_first in [true, false] {
+                        let joined = |challenge: &str, count: &str| if challenge_first { format!("{challenge}{sep}{count}") } else { format!("{count}{sep}{challenge}") };
+                        let zeros = challenges.iter().zip(values).map(|(c, v)| route::expr::leading_zeros(&algo.hash(&joined(c, v)))).min()?;
+                        if zeros < MIN_ZEROS {
+                            continue;
+                        }
+                        let zeros = zeros.min(route::expr::MOST_ZEROS);
+                        let sent = Expr::Sent { part: part.clone() };
+                        let (before, after) = if challenge_first {
+                            (if sep.is_empty() { sent } else { Expr::Join { parts: vec![sent, Expr::text(sep)], with: String::new() } }, Expr::text(""))
+                        } else {
+                            (Expr::text(""), if sep.is_empty() { sent } else { Expr::Join { parts: vec![Expr::text(sep), sent], with: String::new() } })
+                        };
+                        return Some(Expr::Solve { algo, before: Box::new(before), after: Box::new(after), zeros });
+                    }
                 }
             }
         }
         None
+    }
+
+    /// The world one sighting's page had, as the sandbox puts it in front of a program: the walk's storage, the
+    /// cookies its request carried, and the browser its request said it was (its name and languages). What a cut
+    /// function is first run in, to see what it reads.
+    fn world_of(&self, s: &Seen<'a>, sample: &crate::generated::Sample) -> crate::generated::Environment {
+        let mut env = crate::generated::Environment { storage: self.storage_when_made(s.walk).cloned().unwrap_or_default(), ..Default::default() };
+        let mut fp = serde_json::Map::new();
+        for (name, key) in [("user-agent", "ua"), ("accept-language", "lang")] {
+            if let Some((_, v)) = sample.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                let v = if key == "lang" { v.split(',').next().unwrap_or_default().split(';').next().unwrap_or_default().trim().to_string() } else { v.clone() };
+                fp.insert(key.into(), serde_json::Value::String(v));
+            }
+        }
+        env.fingerprint = serde_json::Value::Object(fp);
+        env
+    }
+
+    /// Each read a cut function made (the sandbox's names for them, [`generated::reads_of`]), strung to a source the
+    /// node holds at call time: a stored key to the page's storage, `document.cookie` to each cookie of the jar the
+    /// sighting's request carried, the browser's name and languages to what the same request says of them. A read of
+    /// the clock needs none (the program runs at the time its request says). Every other read, and a stored key no
+    /// walk's recording held, has no source and is handed back by name; the feeds are then None when the function
+    /// cannot run without it.
+    fn feeds(&self, seen: &[Seen<'a>], reads: &[String]) -> (Option<Vec<route::Feed>>, Vec<String>) {
+        use route::{Feed, Reach};
+        let mut feeds: Vec<Feed> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        let header_of = |name: &str| seen.iter().all(|s| s.exchange.request_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)));
+        let sent_header = |name: &str| Expr::Sent { part: route::Sent::Header(name.into()) };
+        for read in reads {
+            if read == "the clock" {
+                continue;
+            }
+            let stored = read.strip_prefix("localStorage ").map(|k| (route::expr::Area::Local, k)).or_else(|| read.strip_prefix("sessionStorage ").map(|k| (route::expr::Area::Session, k)));
+            if let Some((area, key)) = stored {
+                if !seen.iter().all(|s| self.storage_when_made(s.walk).is_some()) {
+                    missing.push(format!("{read} (the walk kept no storage)"));
+                    continue;
+                }
+                let reach = if area == route::expr::Area::Local { Reach::Local(key.into()) } else { Reach::Session(key.into()) };
+                feeds.push(Feed { read: reach, from: Expr::Stored { area, key: key.into() } });
+            } else if read == "document.cookie" {
+                for (name, _) in seen[0].exchange.cookies() {
+                    if !feeds.iter().any(|f| f.read == Reach::Cookie(name.clone())) {
+                        feeds.push(Feed { read: Reach::Cookie(name.clone()), from: Expr::Cookie { name, here: false } });
+                    }
+                }
+            } else if read == "navigator.userAgent" && header_of("user-agent") {
+                feeds.push(Feed { read: Reach::Navigator("userAgent".into()), from: sent_header("user-agent") });
+            } else if (read == "navigator.language" || read == "navigator.languages") && header_of("accept-language") {
+                let name = read.trim_start_matches("navigator.");
+                let from = if name == "language" { Expr::Piece { of: Box::new(Expr::Piece { of: Box::new(sent_header("accept-language")), split: ",".into(), index: 0 }), split: ";".into(), index: 0 } } else { sent_header("accept-language") };
+                feeds.push(Feed { read: Reach::Navigator(name.into()), from });
+            } else if read.starts_with("navigator.") {
+                // The sandbox answers the rest of the browser as a browser most often is; a value that moved with it
+                // does not rebuild, and the read is then named.
+                missing.push(read.clone());
+            } else {
+                missing.push(read.clone());
+            }
+        }
+        // A stored key no recording held stops the function; a read the sandbox answers by itself does not, until
+        // the program fails to rebuild without it.
+        let stops = missing.iter().any(|m| m.contains("the walk kept no storage"));
+        ((!stops).then_some(feeds), missing)
+    }
+
+    /// The samples and environments a fed program is held to, a sighting each: what each feed came to on that walk
+    /// (its storage, its request's cookies and headers), put where the page's code reads it ([`generated::fed`]). The
+    /// cookies a fed program sees are those its feeds hand it, and no others, as at call time.
+    fn fed_samples(&self, seen: &[Seen<'a>], samples: &[crate::generated::Sample], feeds: &[route::Feed]) -> (Vec<crate::generated::Sample>, Vec<crate::generated::Environment>) {
+        seen.iter()
+            .zip(samples)
+            .map(|(s, sample)| {
+                let fed: Vec<(route::Reach, Option<String>)> = feeds.iter().map(|f| (f.read.clone(), self.fed_on(s, &f.from))).collect();
+                let (env, cookies) = crate::generated::fed(&crate::generated::Environment::default(), &[], &fed);
+                (crate::generated::Sample { cookies, ..sample.clone() }, env)
+            })
+            .unzip()
+    }
+
+    /// What a feed's source came to on one sighting: the walk's stored key, its request's cookie or header.
+    fn fed_on(&self, s: &Seen<'a>, from: &Expr) -> Option<String> {
+        match from {
+            Expr::Stored { area, key } => {
+                let store = self.storage_when_made(s.walk)?;
+                (if *area == route::expr::Area::Local { &store.local } else { &store.session }).get(key).cloned()
+            }
+            Expr::Cookie { name, .. } => s.exchange.cookies().into_iter().find(|(k, _)| k == name).map(|(_, v)| v),
+            Expr::Sent { part: route::Sent::Header(name) } => s.exchange.request_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()),
+            Expr::Piece { of, split, index } => self.fed_on(s, of)?.split(split.as_str()).nth(*index).map(String::from),
+            _ => None,
+        }
+    }
+
+
+    /// The site's own decoder for the target reply, when the standard readers cannot read it: cut from the script that
+    /// read the reply (the recording's sender of the answer call, whose `.then` holds the unpacker) and run over the
+    /// reply at call time (`route::Decode`, `generated::decode`). None when the reply reads by itself (JSON, a stream,
+    /// base64 of JSON, a page) -- that is a rung-0/1 answer, not a rung-2 decode -- or when no cut function turns every
+    /// walk's reply into JSON that says that walk's word back. Held to every walk's reply (`generated::verify_decoder`),
+    /// two at least. The sending script's SHA is handed back, to note on the answer step's test.
+    pub fn decoder(&self, at: usize) -> Option<(route::Decode, Option<String>)> {
+        let producer = self.sender.as_ref().filter(|_| self.target_at == Some(at))?;
+        let seen = self.seen(at);
+        if seen.len() < 2 {
+            return None;
+        }
+        // Each walk's raw reply and the words that walk was asked: a reply that reads by itself, or is a page, is no
+        // decode.
+        let mut replies: Vec<(String, Vec<String>)> = Vec::new();
+        for s in &seen {
+            let body = s.exchange.response_body.as_deref().filter(|b| !b.trim().is_empty())?;
+            if crate::page::is_markup(&s.exchange.response_mime, body) {
+                return None;
+            }
+            let words: Vec<String> = self.walks[s.walk].asked.iter().map(|(_, v)| v.clone()).collect();
+            replies.push((body.to_string(), words));
+        }
+        let already = |reply: &str| crate::trace::body_json(reply).is_some() || crate::trace::encoded_json(reply).is_some();
+        if replies.iter().any(|(r, _)| already(r)) {
+            return None;
+        }
+        let env = crate::generated::Environment::default();
+        // The one script that sent (and so read) the call is run, and the function it exposes is fed the reply, the
+        // decoded answer read off the callback it hands it to (`slice::assemble_decoder`): the page's private decoder
+        // need not be named. Only that script, not the page's whole bundle — a browser-internal script among the rest
+        // would throw and take the decoder with it.
+        let sender = self.scripts.iter().find(|(u, _)| *u == producer.script)?;
+        let program = crate::slice::assemble_decoder(&[(sender.0.as_str(), sender.1.as_str())])?;
+        if !crate::generated::verify_decoder(&program, &replies, &already, &env) {
+            return None;
+        }
+        let evidence = crate::generated::Evidence {
+            header: String::new(),
+            sightings: replies.len(),
+            producer: Some(producer.clone()),
+            proposed_by: "the reply's own script".into(),
+            evidence_hash: String::new(),
+            exact: true,
+            scripts: Vec::new(),
+        };
+        Some((route::Decode { source: program, evidence: serde_json::to_value(evidence).ok() }, self.sender_sha_for(at).map(String::from)))
     }
 
     /// Each walk's sighting of the call the first walk made at `at`, with what it sent: the first walk's first.
@@ -688,7 +1145,7 @@ impl<'a> Lab<'a> {
             .filter_map(|(walk, at)| {
                 let at = (*at)?;
                 let exchange = self.walks[walk].trace.exchanges.get(at)?;
-                Some(Seen { walk, at, exchange, slots: slots(exchange) })
+                Some(Seen { walk, at, exchange, slots: crate::slots::slots_with_wire(exchange) })
             })
             .collect()
     }
@@ -703,9 +1160,11 @@ impl<'a> Lab<'a> {
             Axes { word: all.word && made.iter().any(|w| w.asked != made[0].asked), session: all.session && made.iter().any(|w| w.session != made[0].session) }
         };
         let mut out = Vec::new();
+        // Which headers the first walk's browser wrote by itself, read from that walk (`slots::BrowsersOwn`).
+        let own = crate::slots::BrowsersOwn::of(self.walks[first.walk].trace);
         for slot in &first.slots {
             let sent: Vec<Option<String>> = (0..self.walks.len()).map(|walk| seen.iter().find(|s| s.walk == walk).and_then(|s| s.slots.iter().find(|t| t.loc == slot.loc)).map(|t| t.value.clone())).collect();
-            let hole = |kind: Kind, ways: Vec<Way>, tied: Option<Expr>| Hole { at: slot.loc.clone(), sent: sent.clone(), kind, ways, tied, axes: seen_on };
+            let hole = |kind: Kind, ways: Vec<Way>, tied: Option<Expr>| Hole { at: slot.loc.clone(), sent: sent.clone(), kind, ways, tied, axes: seen_on, left: None };
             // A cookie is the session's, whatever it holds.
             if let Loc::Cookie(name) = &slot.loc {
                 out.push(hole(Kind::Session, vec![way(Expr::Cookie { name: name.clone(), here: false })], None));
@@ -713,7 +1172,7 @@ impl<'a> Lab<'a> {
             }
             // A sighting that made the call without this place says the place is not always sent, and nothing more.
             let values: Option<Vec<&str>> = seen.iter().map(|s| s.slots.iter().find(|t| t.loc == slot.loc).map(|t| t.value.as_str())).collect();
-            let browsers = matches!(&slot.loc, Loc::Header(name) if crate::slots::is_browser_header(name));
+            let browsers = matches!(&slot.loc, Loc::Header(name) if own.wrote(name, &slot.value));
             let Some(values) = values else {
                 // A header the browser writes by itself is sent or not as the browser's own state has it.
                 out.push(if browsers { hole(Kind::Browsers, vec![way(Expr::text(slot.value.as_str()))], None) } else { hole(Kind::Open, Vec::new(), None) });
@@ -729,13 +1188,32 @@ impl<'a> Lab<'a> {
                     .or_else(|| kept(self.holding(&seen, &slot.loc, &values, moved).into_iter().collect()))
                     .or_else(|| kept(self.holding_inside(&seen, &slot.loc, &values, moved).into_iter().collect()))
                     .or_else(|| kept(self.piece(&seen, &slot.loc, &values, moved)))
+                    .or_else(|| kept(self.formatted(&seen, &slot.loc, &values, moved)))
+                    .or_else(|| kept(self.listed(&seen, &slot.loc, &values, moved)))
             };
             if let Some(expr) = of_the_caller(!same) {
-                out.push(hole(Kind::Callers, vec![way(expr)], None));
+                // A table the site ships is its data, kept on the route as a digest's constant is: rung 1.
+                let rung = u8::from(expr.all().iter().any(|e| matches!(e, Expr::Lookup { .. })));
+                let mut made = hole(Kind::Callers, vec![Way { rung, expr: expr.clone() }], None);
+                made.left = self.formats_left(&seen, &slot.loc, &values, &expr, !same).or_else(|| self.listed_left(&seen, &slot.loc, &values, &expr, !same));
+                // Where readings are left standing, the proposer (if any) is shown them and names one; it is one the
+                // search held to every sighting, and the site's tests judge it after.
+                let shows_a_secret = expr.slots().iter().any(|n| self.is_secret(n));
+                if let (Some(left), Some(proposer), false) = (made.left.as_mut(), self.proposer.as_ref(), shows_a_secret) {
+                    if let Some(i) = crate::lab::propose::which_reading(proposer, &slot.loc.to_string(), &made.sent, &left.readings, &left.separates) {
+                        left.readings.swap(0, i);
+                        left.by_proposer = true;
+                        made.ways = vec![Way { rung, expr: left.readings[0].clone() }];
+                    }
+                }
+                out.push(made);
             } else if same && seen.len() > 1 {
                 // The same on walks that differed, and nothing they were asked: not what moved between them.
                 if let Some(cookie) = kept(self.of_the_session(&seen, &values)) {
                     out.push(hole(Kind::Session, vec![way(cookie)], None));
+                } else if let Some(stored) = self.of_the_storage(&seen, &values).into_iter().find(|e| self.rebuilds_where_stored(e, &seen, &values, &slot.loc)) {
+                    // What the page kept in its storage, sent alike by walks of one session: the storage's.
+                    out.push(hole(Kind::Session, vec![way(stored)], None));
                 } else if let Some(name) = self.a_session_header(&seen, &slot.loc, values[0]) {
                     // A header the session keeps, as the classifier reads one: the jar holds it, and the route names it.
                     out.push(hole(Kind::Session, vec![way(Expr::Cookie { name, here: false })], None));
@@ -743,19 +1221,40 @@ impl<'a> Lab<'a> {
                     let tied = if matches!(slot.loc, Loc::Header(_)) { None } else { self.read(&seen, &values).filter(|e| self.rebuilds(e, &seen[..1], &values[..1], &slot.loc)) };
                     out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], tied));
                 }
+            } else if browsers {
+                // A header the browser wrote by itself is the browser's, sent as it sent it: never read from an earlier
+                // reply, the clock or the session, whatever one of those happens to hold the same text (a referer that
+                // names a frame an earlier reply linked to).
+                out.push(hole(Kind::Browsers, vec![way(Expr::text(values[0]))], None));
             } else if let Some(expr) = kept(self.of_the_session(&seen, &values)) {
+                out.push(hole(Kind::Session, vec![way(expr)], None));
+            } else if let Some(expr) = kept(self.of_the_storage(&seen, &values)) {
+                // What each walk's page kept in its storage, moved with it: the storage's.
                 out.push(hole(Kind::Session, vec![way(expr)], None));
             } else if let Some(expr) = kept(self.read(&seen, &values).into_iter().collect()) {
                 out.push(hole(Kind::Read, vec![way(expr)], None));
             } else if let Some(expr) = kept(self.clock(&seen, &values).into_iter().collect()) {
                 out.push(hole(Kind::Clock, vec![way(expr)], None));
-            } else if browsers {
-                out.push(hole(Kind::Browsers, vec![way(Expr::text(values[0]))], None));
             } else if seen.len() == 1 {
-                // One sighting: sent as walked, and nothing yet says what it is.
-                out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], None));
+                // One sighting, and nothing it shows makes the value: sent as walked, and open, since one walk cannot
+                // tell the site's own text from the session's or a value made anew for each call. A header the
+                // session keeps, as the classifier reads one from one walk, is the jar's.
+                // A piece of the path is the address's own: the call is known by it. So is the request's content type,
+                // as the classifier reads it: it says how the body is written, not a value the page makes (left open,
+                // every page whose scripts name the header, a jQuery or a fetch wrapper, read as making it, and the
+                // route went to the browser). A multipart boundary is made anew for each call, and stays open.
+                let content_type = matches!(&slot.loc, Loc::Header(h) if h.eq_ignore_ascii_case("content-type")) && !values[0].to_ascii_lowercase().contains("boundary=");
+                match self.a_session_header(&seen, &slot.loc, values[0]).filter(|_| !content_type) {
+                    Some(name) => out.push(hole(Kind::Session, vec![way(Expr::Cookie { name, here: false })], None)),
+                    None if matches!(slot.loc, Loc::Path(_)) || content_type => out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], None)),
+                    None => out.push(hole(Kind::Open, vec![way(Expr::text(values[0]))], None)),
+                }
             } else if let Some(expr) = kept(self.digest(&seen, &slot.loc, &values).into_iter().collect()) {
                 // An expression of standard operations over the request: rung 1 (`learn.rung`).
+                out.push(hole(Kind::Digest, vec![Way { rung: 1, expr }], None));
+            } else if let Some(expr) = self.solved(&seen, &slot.loc, &values) {
+                // A count the page searched for, the condition it met read from every sighting: a standard search
+                // over a digest, rung 1 (`learn.rung`).
                 out.push(hole(Kind::Digest, vec![Way { rung: 1, expr }], None));
             } else if let Some(expr) = kept(self.pick(&seen, &slot.loc, &values)) {
                 out.push(hole(Kind::Pick, vec![way(expr)], None));
@@ -782,6 +1281,39 @@ pub(crate) mod tests {
     use super::*;
     use crate::lab::sighting::tests::{call, trace, walk};
     use crate::trace::Trace;
+
+    /// A value's writing is read from every sighting: the first walk's word has no space, so written plainly or with
+    /// a plus for each space it is the same text, and only the second walk's (`kettle one`, sent `kettle+one` in the
+    /// page's own address the referer carries) tells the writings apart. Read from the first alone, the referer was
+    /// left as the walk's text, and a call for another word sent the walked word in it.
+    #[test]
+    fn a_values_writing_is_read_from_every_sighting_not_the_first_alone() {
+        let walked = |word: &str| {
+            let referer = format!("https://shop.example/p/search?q={}", word.replace(' ', "+"));
+            trace(vec![call("GET", &format!("https://shop.example/api/search?q={}", word.replace(' ', "%20")), &[("referer", &referer)], None, &format!(r#"{{"results":[{{"title":"{word} one"}}]}}"#))])
+        };
+        let (a, b) = (walked("kettle"), walked("kettle one"));
+        let walks = [walk(&a, &[("q", "kettle")]), walk(&b, &[("q", "kettle one")])];
+        let lab = Lab::new(&walks);
+        let holes = lab.holes(0);
+        let referer = at(&holes, &Loc::Header("referer".into()));
+        assert_eq!(referer.kind, Kind::Callers, "{:?}", referer.ways);
+        let step = crate::lab::compile::step(&lab, 0).expect("a step");
+        struct Q;
+        impl route::World for Q {
+            fn slot(&self, n: &str) -> Option<String> { (n == "q").then(|| "red lamp".to_string()) }
+            fn cookie(&self, _: &str) -> Option<String> { None }
+            fn read(&self, _: &str, _: &route::At) -> Option<String> { None }
+            fn answered(&self, _: &str) -> bool { false }
+            fn fresh(&mut self, id: &str, _: route::Clock) -> String { id.into() }
+            fn now_ms(&self) -> u64 { 0 }
+            fn digits(&mut self, n: usize) -> String { "0".repeat(n) }
+            fn file(&self, _: &str, _: route::FileFact) -> Result<String, String> { Err(String::new()) }
+            fn same_site(&self, _: &str, _: &str) -> bool { true }
+        }
+        let built = route::fill::request(&step, &mut Q).expect("it builds");
+        assert_eq!(built.headers.iter().find(|(k, _)| k == "referer").map(|(_, v)| v.as_str()), Some("https://shop.example/p/search?q=red+lamp"));
+    }
 
     fn at<'h>(holes: &'h [Hole], loc: &Loc) -> &'h Hole {
         holes.iter().find(|h| h.at == *loc).unwrap_or_else(|| panic!("no hole at {loc}"))
@@ -835,6 +1367,7 @@ pub(crate) mod tests {
         let (first, second) = (walked("desk lamp", "desk+lamp", "desk-lamp", "DESK LAMP", "desk%20lamp"), walked("red sofa", "red+sofa", "red-sofa", "RED SOFA", "red%20sofa"));
         let walks = [walk(&first, &[("q", "desk lamp")]), walk(&second, &[("q", "red sofa")])];
         let holes = Lab::new(&walks).holes(0);
+        assert_eq!(Lab::new(&walks).sightings(0), [Some(0), Some(0)], "the word written dashed in the path is the word: one call on both walks");
         let slot = || Expr::Slot { name: "q".into(), or: Some("desk lamp".into()), optional: false };
         let written = |how| Expr::Written { of: Box::new(slot()), how };
         assert_eq!(the_way(at(&holes, &query("q"))), &slot(), "a query's value is read as it means, and written as a query writes it");
@@ -863,6 +1396,29 @@ pub(crate) mod tests {
             the_way(at(&holes, &query("s"))),
             &Expr::Wrapped { of: Box::new(Expr::Join { parts: vec![Expr::text(r#"{"query":""#), slot(), Expr::text(r#"","rows":24}"#)], with: String::new() }), how: route::Wrap::Base64 }
         );
+    }
+
+    /// A caller's value that turns up in a longer literal only inside a longer word (here the page's address word
+    /// `search`, inside the key `search_params` of a cursor the page carried) does not make that literal the caller's:
+    /// the literal is not split around it, and the place is not the caller's. Where the value stands as a word of its
+    /// own in the same literal, it is still written into its place.
+    #[test]
+    fn a_callers_value_inside_a_longer_word_does_not_make_the_literal_the_callers() {
+        let cursor = Wrap::Base64.close(r#"{"search_params":{"page":2},"offset":48,"session_id":"0f3c9a7e-11aa-4b2c-9d41-5e6f7a8b9c0d"}"#);
+        let first = trace(vec![call("POST", "https://shop.example/api/search", &[], Some(&format!(r#"{{"query":"desk lamp","session":"{cursor}"}}"#)), "{}")]);
+        let walks = [walk(&first, &[("part0", "search"), ("q", "desk lamp")])];
+        let holes = Lab::new(&walks).holes(0);
+        let session = at(&holes, &Loc::Json("/session".into()));
+        assert_ne!(session.kind, Kind::Callers, "a key name holding the word is not the caller's place: {:?}", session.ways);
+        let names_a_slot = |e: &Expr| serde_json::to_string(e).unwrap().contains("\"slot\"");
+        assert!(!session.ways.iter().any(|w| names_a_slot(&w.expr)), "{:?}", session.ways);
+        assert_eq!(the_way(at(&holes, &Loc::Json("/query".into()))), &Expr::Slot { name: "q".into(), or: Some("desk lamp".into()), optional: false });
+        // The same word standing as a word of its own in a literal is still the caller's, spliced into its place.
+        let named = Wrap::Base64.close(r#"{"mode":"search","offset":48}"#);
+        let second = trace(vec![call("POST", "https://shop.example/api/search", &[], Some(&format!(r#"{{"query":"desk lamp","session":"{named}"}}"#)), "{}")]);
+        let walks = [walk(&second, &[("part0", "search"), ("q", "desk lamp")])];
+        let holes = Lab::new(&walks).holes(0);
+        assert!(at(&holes, &Loc::Json("/session".into())).ways.iter().any(|w| names_a_slot(&w.expr)), "a word of its own is still spliced in");
     }
 
     /// A tie is real when it holds on every walk: each walk's own reply, at the same place, holds what that walk
@@ -915,6 +1471,22 @@ pub(crate) mod tests {
         assert_eq!((token.kind, the_way(token)), (Kind::Session, &Expr::Cookie { name: "authorization".into(), here: false }));
         assert_eq!(at(&holes, &Loc::Header("x-client".into())).kind, Kind::Fixed);
         assert_eq!(at(&holes, &Loc::Header("x-nonce".into())).kind, Kind::Fixed, "an earlier answer handed it over");
+    }
+
+    /// One walk cannot say where a header came from, so it is open; a request's content type is not, since it says how
+    /// the body is written (ieeexplore.ieee.org: open, jQuery's own `"Content-Type"` read as its producer, and every
+    /// call went to the browser). A multipart boundary is made for each call, and is not fixed.
+    #[test]
+    fn a_content_type_seen_once_is_fixed_and_a_multipart_boundary_is_not() {
+        let json = trace(vec![call("POST", "https://shop.example/rest/search", &[("content-type", "application/json"), ("x-app-width", "1280")], Some(r#"{"q":"lamp"}"#), "{}")]);
+        let walks = [walk(&json, &[("q", "lamp")])];
+        let holes = Lab::new(&walks).holes(0);
+        let kind = at(&holes, &Loc::Header("content-type".into()));
+        assert_eq!((kind.kind, the_way(kind)), (Kind::Fixed, &Expr::text("application/json")));
+        assert_ne!(at(&holes, &Loc::Header("x-app-width".into())).kind, Kind::Fixed, "no other header one walk shows is fixed by it");
+        let form = trace(vec![call("POST", "https://shop.example/rest/upload", &[("content-type", "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxk")], Some("------WebKitFormBoundary7MA4YWxk--"), "{}")]);
+        let walks = [walk(&form, &[])];
+        assert_ne!(at(&Lab::new(&walks).holes(0), &Loc::Header("content-type".into())).kind, Kind::Fixed, "a boundary is no fixed text");
     }
 
     #[test]
@@ -1182,7 +1754,26 @@ pub(crate) mod tests {
 
     /// The FNV-shaped mixer `/s/signed-own.js` ships, in Rust, so a fixture's header is the one the script makes.
     /// `charCodeAt` reads UTF-16 units, as `encode_utf16` does.
-    fn mix(s: &str) -> String {
+    /// A header the browser wrote by itself is the browser's, even where an earlier reply holds the same text: one
+    /// walk's call to a token service names, as its referer, a player frame an earlier reply linked to. Read from
+    /// that reply, the route would load the frame's page as a step; it is sent as the browser sent it.
+    #[test]
+    fn a_header_the_browser_wrote_is_never_read_from_an_earlier_reply() {
+        let frame = "https://player.example/embed/x1a2b3.html";
+        let mut page = call("GET", "https://shop.example/search/volcano", &[("referer", "https://shop.example/")], None, "<html></html>");
+        page.resource_type = Some("Document".into());
+        let t = trace(vec![
+            page,
+            call("GET", "https://shop.example/api/config", &[], None, &format!(r#"{{"player":"{frame}"}}"#)),
+            call("POST", "https://auth.example/token", &[("referer", frame)], Some("grant=client"), r#"{"token":"t"}"#),
+        ]);
+        let walks = [walk(&t, &[("q", "volcano")])];
+        let holes = Lab::new(&walks).holes(2);
+        let referer = at(&holes, &Loc::Header("referer".into()));
+        assert_eq!((referer.kind, the_way(referer)), (Kind::Browsers, &Expr::text(frame)));
+    }
+
+    pub(crate) fn mix(s: &str) -> String {
         let mut h: u32 = 0x811c_9dc5;
         for c in s.encode_utf16() {
             h ^= u32::from(c);
@@ -1254,6 +1845,170 @@ pub(crate) mod tests {
         assert_eq!((sig.kind, sig.ways.len()), (Kind::Open, 0), "a program that reads what the call does not carry is refused");
     }
 
+    /// The frame a fixture's sending script calls `fetch` from, as the recording names it.
+    fn the_fetch_frame(script: &str) -> crate::signing::Producer {
+        let line = script.lines().position(|l| l.contains("fetch(")).expect("the fetch line") as u32;
+        let col = script.lines().nth(line as usize).unwrap().find("fetch(").unwrap() as u32;
+        crate::signing::Producer { script: "https://sign.example/s/app.js".into(), at: crate::slice::offset_at(script, line, col).expect("the frame sits in its script"), frame: true }
+    }
+
+    fn the_fetch_frame_in(url: &str, script: &str) -> crate::signing::Producer {
+        let line = script.lines().position(|l| l.contains("fetch(")).expect("the fetch line") as u32;
+        let col = script.lines().nth(line as usize).unwrap().find("fetch(").unwrap() as u32;
+        crate::signing::Producer { script: url.into(), at: crate::slice::offset_at(script, line, col).expect("the frame sits in its script"), frame: true }
+    }
+
+    fn stored(local: &[(&str, &str)]) -> crate::sandbox::Storage {
+        crate::sandbox::Storage { local: local.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), session: Default::default() }
+    }
+
+    /// A function that reads the page's world — a cookie of the jar and a seed the page keeps in its storage, neither
+    /// of which the call carries as itself — is cut and kept with each read a hole of its own: the cookie from the
+    /// jar, the seed from the page's storage. Held to each walk with that walk's own seed, and rebuilt for a word and a
+    /// seed neither walk had, as a call feeds it. The site is a fixture here; the engine names none.
+    #[test]
+    fn a_function_that_reads_the_pages_cookie_and_storage_is_cut_with_each_read_a_hole() {
+        if crate::sandbox::runtime().is_none() {
+            eprintln!("no signing runtime on this machine: the test is skipped");
+            return;
+        }
+        const SCRIPT: &str = "(function () {\n  function mix(s) { var h = 0x811c9dc5; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; h ^= h >>> 13; } return ('0000000' + (h >>> 0).toString(16)).slice(-8); }\n  function vid() { var m = document.cookie.match(/(?:^|; )vid=([^;]*)/); return m ? m[1] : ''; }\n  window.searchSigned = function (q, done) {\n    var ts = String(Date.now());\n    var seed = localStorage.getItem('seed') || '';\n    fetch('/api/search?q=' + encodeURIComponent(q), { headers: { 'x-ts': ts, 'x-sig': mix(ts + '|' + q + '|' + seed + '|' + vid()) } }).then(function (r) { return r.json(); }).then(done);\n  };\n})();\n";
+        let walked = |q: &str, ts: &str, seed: &str| {
+            let sig = mix(&format!("{ts}|{q}|{seed}|v_42"));
+            trace(vec![call("GET", &format!("https://sign.example/api/search?q={q}"), &[("x-ts", ts), ("x-sig", &sig), ("cookie", "theme=dark; vid=v_42")], None, r#"{"results":[]}"#)])
+        };
+        let (first, second) = (walked("lamp", "1794398399120", "sd-one"), walked("desk", "1794398401877", "sd-two"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let scripts = vec![("https://sign.example/s/app.js".to_string(), SCRIPT.to_string())];
+        let lab = Lab::new(&walks).reading(0, Vec::new(), None, Some(the_fetch_frame(SCRIPT)), scripts).stored(vec![Some(stored(&[("seed", "sd-one")])), Some(stored(&[("seed", "sd-two")]))]);
+        let holes = lab.holes(0);
+        let sig = at(&holes, &Loc::Header("x-sig".into()));
+        assert_eq!((sig.kind, sig.ways.first().map(|w| w.rung)), (Kind::Function, Some(2)), "refused: {:?}", lab.refusals());
+        let Expr::ProgramReading { source, reads, .. } = the_way(sig) else { panic!("the cut header is not a program with reads: {:?}", the_way(sig)) };
+        let reached: Vec<&route::Reach> = reads.iter().map(|f| &f.read).collect();
+        assert_eq!(reached, [&route::Reach::Local("seed".into()), &route::Reach::Cookie("vid".into())], "the seed and the one cookie it reads, not the jar's other cookie");
+        assert_eq!(reads[0].from, Expr::Stored { area: route::expr::Area::Local, key: "seed".into() });
+        assert_eq!(reads[1].from, Expr::Cookie { name: "vid".into(), here: false });
+        // A call for another word, with the seed and the cookie the node holds now.
+        let ts = "1794398500000";
+        let req = crate::replay::Request { method: "GET".into(), url: url::Url::parse("https://sign.example/api/search?q=teapot").unwrap(), exchange: 0, headers: vec![("x-ts".into(), ts.into())], body: None };
+        let fed = [(route::Reach::Local("seed".into()), Some("sd-three".to_string())), (route::Reach::Cookie("vid".into()), Some("v_43".to_string()))];
+        let made = crate::generated::compute_reading(source, &req, &[], &crate::generated::Environment::default(), &fed).expect("the program runs for a new word");
+        assert_eq!(made, mix(&format!("{ts}|teapot|sd-three|v_43")));
+    }
+
+    /// A function that reads what no source the node holds answers (the page's own markup, here) is refused, and the
+    /// refusal names the read.
+    #[test]
+    fn a_function_that_reads_what_the_node_holds_no_source_for_is_refused_naming_the_read() {
+        if crate::sandbox::runtime().is_none() {
+            eprintln!("no signing runtime on this machine: the test is skipped");
+            return;
+        }
+        const SCRIPT: &str = "(function () {\n  function mix(s) { var h = 0x811c9dc5; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; h ^= h >>> 13; } return ('0000000' + (h >>> 0).toString(16)).slice(-8); }\n  window.searchSigned = function (q, done) {\n    var ts = String(Date.now());\n    var m = document.querySelector('meta[name=k]');\n    fetch('/api/search?q=' + encodeURIComponent(q), { headers: { 'x-ts': ts, 'x-sig': mix(ts + '|' + q + '|' + (m ? m.content : 'none')) } }).then(function (r) { return r.json(); }).then(done);\n  };\n})();\n";
+        let walked = |q: &str, ts: &str| {
+            let sig = mix(&format!("{ts}|{q}|k-in-the-markup"));
+            trace(vec![call("GET", &format!("https://sign.example/api/search?q={q}"), &[("x-ts", ts), ("x-sig", &sig)], None, r#"{"results":[]}"#)])
+        };
+        let (first, second) = (walked("lamp", "1794398399120"), walked("desk", "1794398401877"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let scripts = vec![("https://sign.example/s/app.js".to_string(), SCRIPT.to_string())];
+        let lab = Lab::new(&walks).reading(0, Vec::new(), None, Some(the_fetch_frame(SCRIPT)), scripts);
+        let holes = lab.holes(0);
+        let sig = at(&holes, &Loc::Header("x-sig".into()));
+        assert_eq!((sig.kind, sig.ways.len()), (Kind::Open, 0));
+        let refusals = lab.refusals();
+        let (_, why) = refusals.iter().find(|(at, _)| *at == Loc::Header("x-sig".into())).expect("the refusal is said");
+        assert!(why.contains("document.querySelector meta[name=k]"), "it names the read: {why}");
+    }
+
+    /// The least count whose SHA-256 after `challenge` and a colon opens with `zeros` zeros, as a page's solver finds it.
+    fn work(challenge: &str, zeros: u32) -> String {
+        route::expr::solve(route::Algo::Sha256, &format!("{challenge}:"), "", zeros).expect("a count within the bound").to_string()
+    }
+
+    /// A count the page searched for, so that the digest of the challenge it was handed and the count opens with
+    /// zeros, is read as that search: the digest, the part of the request that is the challenge, the join and the
+    /// zeros, from the sightings alone. The node's own search then finds a count the condition accepts for a challenge
+    /// neither walk was handed.
+    #[test]
+    fn a_count_the_page_searched_for_is_read_as_the_search_and_the_condition_it_met() {
+        let walked = |q: &str, c: &str| trace(vec![call("GET", &format!("https://work.example/api/search?q={q}&c={c}&n={}", work(c, 3)), &[], None, r#"{"results":[]}"#)]);
+        let (first, second) = (walked("lamp", "ch-81f2"), walked("desk", "ch-07aa"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let holes = Lab::new(&walks).holes(0);
+        let n = at(&holes, &query("n"));
+        assert_eq!((n.kind, n.ways[0].rung), (Kind::Digest, 1));
+        let Expr::Solve { algo, before, after, zeros } = the_way(n) else { panic!("the count is not a search: {:?}", the_way(n)) };
+        assert_eq!((*algo, *zeros), (route::Algo::Sha256, 3));
+        assert_eq!(**before, Expr::Join { parts: vec![Expr::Sent { part: route::Sent::Query("c".into()) }, Expr::text(":")], with: String::new() });
+        assert_eq!(**after, Expr::text(""));
+        let found = route::expr::solve(*algo, "ch-new1:", "", *zeros).expect("the node finds a count");
+        assert!(route::Algo::Sha256.hash(&format!("ch-new1:{found}")).starts_with("000"));
+    }
+
+    /// A number that moves with nothing, whose digest with the request's other parts opens with no more zeros than
+    /// chance gives, is no search: it stays open.
+    #[test]
+    fn a_number_no_digest_of_the_request_meets_a_condition_for_is_no_search() {
+        let walked = |q: &str, c: &str, n: &str| trace(vec![call("GET", &format!("https://work.example/api/search?q={q}&c={c}&n={n}"), &[], None, r#"{"results":[]}"#)]);
+        let (first, second) = (walked("lamp", "ch-81f2", "48213"), walked("desk", "ch-07aa", "90377"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let holes = Lab::new(&walks).holes(0);
+        assert_eq!(at(&holes, &query("n")).kind, Kind::Open);
+    }
+
+    /// The ciphered reply, as `/s/cipher.js` writes it: the JSON XORed with the key the page's own `unpack` knows,
+    /// then base64. `charCodeAt` reads UTF-16 units, as the page does.
+    fn cipher(text: &str) -> String {
+        use base64::Engine;
+        let xored: Vec<u8> = text.bytes().map(|b| b ^ 0x5a).collect();
+        base64::engine::general_purpose::STANDARD.encode(xored)
+    }
+
+    /// An answer no standard reader reads, that the site's own function unpacks: the decoder is cut from the script
+    /// that read the reply, run over every walk's reply, and kept because it turns each into JSON that says that
+    /// walk's word back. Run over a reply for a word neither walk had, it unpacks it the same. The engine names no site.
+    #[test]
+    fn an_answer_only_the_sites_own_function_unpacks_is_cut_and_run() {
+        if crate::sandbox::runtime().is_none() {
+            eprintln!("no signing runtime on this machine: the decoder test is skipped");
+            return;
+        }
+        const SCRIPT: &str = "(function () {\n  function unpack(t) { var raw = atob(t), out = ''; for (var i = 0; i < raw.length; i++) out += String.fromCharCode(raw.charCodeAt(i) ^ 0x5a); return JSON.parse(out); }\n  window.searchCipher = function (q, done) {\n    fetch('/api/cipher-answer/search?q=' + encodeURIComponent(q)).then(function (r) { return r.text(); }).then(function (t) { done(unpack(t)); });\n  };\n})();\n";
+        let walked = |q: &str| {
+            let reply = cipher(&format!("{{\"query\":\"{q}\",\"results\":[{{\"title\":\"{q} one\"}},{{\"title\":\"{q} two\"}}]}}"));
+            trace(vec![call("GET", &format!("https://cy.example/api/cipher-answer/search?q={q}"), &[], None, &reply)])
+        };
+        let (first, second) = (walked("lamp"), walked("desk"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let scripts = vec![("https://cy.example/s/cipher.js".to_string(), SCRIPT.to_string())];
+        let lab = Lab::new(&walks).reading(0, Vec::new(), None, Some(the_fetch_frame_in("https://cy.example/s/cipher.js", SCRIPT)), scripts);
+        let (decode, sha) = lab.decoder(0).expect("the decoder is cut and verified");
+        assert_eq!(sha, None, "no recording sha was handed in this test");
+        // Run over a reply for a word neither walk had.
+        let reply = cipher("{\"query\":\"teapot\",\"results\":[{\"title\":\"teapot one\"}]}");
+        let env = crate::generated::Environment::default();
+        let out = crate::generated::decode(&decode.source, &reply, &env).expect("the decoder runs");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("it answers JSON");
+        assert_eq!(v["results"][0]["title"], "teapot one");
+    }
+
+    /// A reply that reads as JSON by itself is no decode: the standard readers have it, and the decoder is not reached.
+    #[test]
+    fn a_reply_that_reads_as_json_is_no_decode() {
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        const SCRIPT: &str = "(function () {\n  function unpack(t) { return JSON.parse(t); }\n  window.searchCipher = function (q, done) {\n    fetch('/api/plain/search?q=' + encodeURIComponent(q)).then(function (r) { return r.text(); }).then(function (t) { done(unpack(t)); });\n  };\n})();\n";
+        let walked = |q: &str| trace(vec![call("GET", &format!("https://cy.example/api/plain/search?q={q}"), &[], None, &format!("{{\"query\":\"{q}\",\"results\":[{{\"title\":\"{q} one\"}}]}}"))]);
+        let (first, second) = (walked("lamp"), walked("desk"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let scripts = vec![("https://cy.example/s/cipher.js".to_string(), SCRIPT.to_string())];
+        let lab = Lab::new(&walks).reading(0, Vec::new(), None, Some(the_fetch_frame_in("https://cy.example/s/cipher.js", SCRIPT)), scripts);
+        assert!(lab.decoder(0).is_none(), "a reply that is already JSON needs no decoder");
+    }
+
     /// A walk that never made the call says nothing of it: its places are read from the walks that did.
     #[test]
     fn a_walk_that_never_made_the_call_is_no_sighting_of_it() {
@@ -1264,5 +2019,188 @@ pub(crate) mod tests {
         assert_eq!(at(&holes, &query("q")).sent, [Some("lamp".to_string()), None]);
         assert_eq!(at(&holes, &query("q")).kind, Kind::Callers, "one sighting reads as one walk does");
         assert_eq!(at(&holes, &query("q")).axes, Axes::default());
+    }
+
+    /// The caller's date, sent in the site's own written form: two walks for two dates, each sent as the day, the
+    /// month and the year with slashes, are one format of the slot, and a call for a third date sends it so.
+    #[test]
+    fn the_callers_date_in_the_sites_format_is_read_from_two_walks() {
+        let walked = |d: &str| trace(vec![call("GET", &format!("https://shop.example/api/slots?d={d}&n=2"), &[], None, "{}")]);
+        let (first, second) = (walked("14%2F03%2F2026"), walked("05%2F11%2F2026"));
+        let walks = [walk(&first, &[("date", "2026-03-14")]), walk(&second, &[("date", "2026-11-05")])];
+        let holes = Lab::new(&walks).holes(0);
+        let d = at(&holes, &query("d"));
+        assert_eq!(d.kind, Kind::Callers);
+        assert!(matches!(the_way(d), Expr::Format { .. }), "{:?}", the_way(d));
+        assert_eq!(crate::lab::forms::sends(the_way(d), "date", "2027-01-31").as_deref(), Some("31/01/2027"));
+        assert_eq!(d.left, None, "a day above twelve and a day below ten leave one reading");
+    }
+
+    /// One walk on the fourth of March: the day and the month could each be the other, and the hole says so, with
+    /// the value a next walk is to be asked. A second walk on that value leaves one reading.
+    #[test]
+    fn a_date_one_walk_cannot_read_says_which_value_would_separate_its_readings() {
+        let walked = |d: &str| trace(vec![call("GET", &format!("https://shop.example/api/slots?d={d}&n=2"), &[], None, "{}")]);
+        let first = walked("04%2F03%2F2026");
+        let alone = [walk(&first, &[("date", "2026-03-04")])];
+        let holes = Lab::new(&alone).holes(0);
+        let d = at(&holes, &query("d"));
+        assert_eq!(d.kind, Kind::Callers);
+        let left = d.left.as_ref().expect("two readings left standing");
+        assert_eq!(left.readings.len(), 2);
+        assert_eq!(left.separates, ("date".to_string(), "2026-03-25".to_string()));
+        let second = walked("25%2F03%2F2026");
+        let walks = [walk(&first, &[("date", "2026-03-04")]), walk(&second, &[("date", "2026-03-25")])];
+        let holes = Lab::new(&walks).holes(0);
+        let d = at(&holes, &query("d"));
+        assert_eq!(d.left, None, "the site said which");
+        assert_eq!(crate::lab::forms::sends(the_way(d), "date", "2026-12-01").as_deref(), Some("01/12/2026"));
+    }
+
+    /// The caller says a city and the search sends its code, which no call looked up: the page's script ships the
+    /// table. Two walks for two cities each send the code of the record their city is in, and the hole is a lookup of
+    /// that table, which sends a third city's code; a word the table does not list stops the call.
+    #[test]
+    fn the_callers_word_turned_into_the_sites_code_by_a_table_its_script_ships_is_a_lookup() {
+        let walked = |code: &str| trace(vec![call("GET", &format!("https://shop.example/api/search?city={code}&n=2"), &[], None, "{}")]);
+        let (first, second) = (walked("LIS"), walked("OSL"));
+        let walks = [walk(&first, &[("q", "Lisbon")]), walk(&second, &[("q", "Oslo")])];
+        let table = vec![serde_json::json!({ "name": "Lisbon", "code": "LIS" }), serde_json::json!({ "name": "Oslo", "code": "OSL" }), serde_json::json!({ "name": "Porto", "code": "OPO" })];
+        let holes = Lab::new(&walks).reading(0, Vec::new(), Some("5c1d".into()), None, Vec::new()).with_tables(vec![table]).holes(0);
+        let city = at(&holes, &query("city"));
+        assert_eq!(city.kind, Kind::Callers);
+        assert_eq!(city.ways[0].rung, 1, "the site's data kept on the route, as a digest's constant");
+        assert!(matches!(the_way(city), Expr::Lookup { take, .. } if take == "/code"), "{:?}", the_way(city));
+        assert_eq!(crate::lab::forms::sends(the_way(city), "q", "Porto").as_deref(), Some("OPO"));
+        assert_eq!(crate::lab::forms::sends(the_way(city), "q", "Atlantis"), None);
+        // Without the table the code is nothing the walks show.
+        let holes = Lab::new(&walks).holes(0);
+        assert_eq!(at(&holes, &query("city")).kind, Kind::Open);
+    }
+
+    /// A search posted as a protobuf message with no schema: each field of the message is a place, the word's the
+    /// caller's, the count fixed, and the step is written as the message's fields, which a call for another word
+    /// writes back as that word's message, byte for byte.
+    #[test]
+    fn a_binary_bodys_fields_are_places_like_any_other() {
+        let message = |word: &str| {
+            let mut b = vec![0x0a, word.len() as u8];
+            b.extend(word.as_bytes());
+            b.extend([0x10, 0x14]);
+            String::from_utf8(b).unwrap()
+        };
+        let walked = |word: &str| trace(vec![call("POST", "https://shop.example/api/search", &[("content-type", "application/x-protobuf")], Some(&message(word)), "{}")]);
+        let (first, second) = (walked("lamp"), walked("desk"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let lab = Lab::new(&walks);
+        let holes = lab.holes(0);
+        let word = at(&holes, &Loc::Json("/0/text".into()));
+        assert_eq!(word.kind, Kind::Callers);
+        assert_eq!(at(&holes, &Loc::Json("/1/int".into())).kind, Kind::Fixed);
+        let step = crate::lab::compile::step(&lab, 0).expect("a step");
+        assert!(matches!(step.body, Some(route::Form::Wire { codec: route::wire::Codec::Protobuf, .. })), "{:?}", step.body);
+        struct Q;
+        impl route::World for Q {
+            fn slot(&self, n: &str) -> Option<String> { (n == "q").then(|| "teapot".to_string()) }
+            fn cookie(&self, _: &str) -> Option<String> { None }
+            fn read(&self, _: &str, _: &route::At) -> Option<String> { None }
+            fn answered(&self, _: &str) -> bool { false }
+            fn fresh(&mut self, id: &str, _: route::Clock) -> String { id.into() }
+            fn now_ms(&self) -> u64 { 0 }
+            fn digits(&mut self, n: usize) -> String { "0".repeat(n) }
+            fn file(&self, _: &str, _: route::FileFact) -> Result<String, String> { Err(String::new()) }
+            fn same_site(&self, _: &str, _: &str) -> bool { true }
+        }
+        let built = route::fill::request(&step, &mut Q).expect("it builds");
+        assert_eq!(built.body, Some(message("teapot")));
+    }
+
+    /// A message no text carries (a field of 150 bytes, a count of 300: both written with bytes past 127) is the
+    /// walk's bytes, and a call for another word sends the same bytes with that word in its place, byte for byte, as
+    /// the transport sends them.
+    #[test]
+    fn a_binary_body_that_is_no_text_is_sent_as_its_bytes() {
+        let filler = "x".repeat(150);
+        let message = |word: &str| {
+            let mut b = vec![0x0a, word.len() as u8];
+            b.extend(word.as_bytes());
+            b.extend([0x10, 0xac, 0x02]); // field 2: 300
+            b.extend([0x1a, 0x96, 0x01]); // field 3: 150 bytes
+            b.extend(filler.as_bytes());
+            b
+        };
+        assert!(std::str::from_utf8(&message("lamp")).is_err(), "the message is no text");
+        let walked = |word: &str| trace(vec![call("POST", "https://shop.example/api/search", &[("content-type", "application/x-protobuf")], Some(&route::wire::carried(&message(word))), "{}")]);
+        let (first, second) = (walked("lamp"), walked("desk"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let lab = Lab::new(&walks);
+        let holes = lab.holes(0);
+        assert_eq!(at(&holes, &Loc::Json("/0/text".into())).kind, Kind::Callers);
+        assert_eq!(at(&holes, &Loc::Json("/1/int".into())).sent[0].as_deref(), Some("300"));
+        let step = crate::lab::compile::step(&lab, 0).expect("a step");
+        struct Q;
+        impl route::World for Q {
+            fn slot(&self, n: &str) -> Option<String> { (n == "q").then(|| "teapot".to_string()) }
+            fn cookie(&self, _: &str) -> Option<String> { None }
+            fn read(&self, _: &str, _: &route::At) -> Option<String> { None }
+            fn answered(&self, _: &str) -> bool { false }
+            fn fresh(&mut self, id: &str, _: route::Clock) -> String { id.into() }
+            fn now_ms(&self) -> u64 { 0 }
+            fn digits(&mut self, n: usize) -> String { "0".repeat(n) }
+            fn file(&self, _: &str, _: route::FileFact) -> Result<String, String> { Err(String::new()) }
+            fn same_site(&self, _: &str, _: &str) -> bool { true }
+        }
+        let built = route::fill::request(&step, &mut Q).expect("it builds");
+        assert_eq!(built.body.as_deref().map(route::wire::bytes_of), Some(message("teapot")));
+        // The route file holds the message as its fields, and reads back as written.
+        let said = serde_json::to_string(&step.body).unwrap();
+        assert_eq!(serde_json::from_str::<Option<route::Form>>(&said).unwrap(), step.body);
+    }
+
+    /// Two fields of the site's table say both walks' words (a name and an alias), and they part on a word the table
+    /// lists: the hole says so. With no proposer the first field stands, as the search found it; a proposer shown only
+    /// the two readings names the other, which is one the search already held to every sighting.
+    #[test]
+    fn which_table_field_a_word_is_held_to_is_the_proposers_where_the_walks_cannot_say() {
+        let walked = |code: &str| trace(vec![call("GET", &format!("https://shop.example/api/search?city={code}"), &[], None, "{}")]);
+        let (first, second) = (walked("LIS"), walked("OSL"));
+        let walks = [walk(&first, &[("q", "Lisbon")]), walk(&second, &[("q", "Oslo")])];
+        let table = vec![
+            serde_json::json!({ "name": "Lisbon", "alias": "Lisbon", "code": "LIS" }),
+            serde_json::json!({ "name": "Oslo", "alias": "Oslo", "code": "OSL" }),
+            serde_json::json!({ "name": "Porto", "alias": "Oporto", "code": "OPO" }),
+        ];
+        let lab = || Lab::new(&walks).reading(0, Vec::new(), None, None, Vec::new()).with_tables(vec![table.clone()]);
+        let holes = lab().holes(0);
+        let city = at(&holes, &query("city"));
+        let left = city.left.as_ref().expect("two fields left standing");
+        assert_eq!((left.readings.len(), left.separates.1.as_str(), left.by_proposer), (2, "Porto", false));
+        assert_eq!(crate::lab::forms::sends(the_way(city), "q", "Porto").as_deref(), Some("OPO"), "with no proposer, the first field the search found");
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = asked.clone();
+        let proposer: crate::lab::propose::Proposer = std::rc::Rc::new(move |ask: &serde_json::Value| {
+            *seen.borrow_mut() = Some(ask.clone());
+            Some(serde_json::json!({ "reading": 1 }))
+        });
+        let holes = lab().with_proposer(Some(proposer)).holes(0);
+        let city = at(&holes, &query("city"));
+        assert!(city.left.as_ref().is_some_and(|l| l.by_proposer));
+        assert_eq!(crate::lab::forms::sends(the_way(city), "q", "Oporto").as_deref(), Some("OPO"), "the alias, as the proposer named it");
+        let shown = asked.borrow().clone().expect("the proposer was asked");
+        assert_eq!(shown["readings"].as_array().map(Vec::len), Some(2), "shown only what is open: {shown}");
+        assert_eq!(shown["separates"]["value"], "Porto");
+    }
+
+    /// A slot the ways say only is free text is a place where the proposer says so and every walk's value is a name;
+    /// with no proposer it stays text.
+    #[test]
+    fn a_free_text_slot_is_a_place_where_the_proposer_says_so() {
+        let walked = |q: &str| trace(vec![call("GET", &format!("https://shop.example/api/search?q={q}"), &[], None, r#"{"results":[{"title":"x"},{"title":"y"}]}"#)]);
+        let (first, second) = (walked("Lisbon"), walked("Oslo"));
+        let walks = [walk(&first, &[("q", "Lisbon")]), walk(&second, &[("q", "Oslo")])];
+        let kind = |lab: Lab| crate::lab::compile::route(&lab, 0, "shop.example").and_then(|b| b.meaning.kinds.get("q").copied());
+        assert_eq!(kind(Lab::new(&walks)), Some(route::meaning::Kind::Text));
+        let place: crate::lab::propose::Proposer = std::rc::Rc::new(|_| Some(serde_json::json!({ "kind": "place" })));
+        assert_eq!(kind(Lab::new(&walks).with_proposer(Some(place))), Some(route::meaning::Kind::Place));
     }
 }

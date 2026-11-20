@@ -114,7 +114,25 @@ fn nonsense(walked: &str) -> String {
 fn nonsense_inputs(body: &route::Route, walked: &HashMap<String, String>) -> HashMap<String, String> {
     let secret = |name: &str| body.slots.iter().any(|s| s.name == name && s.secret);
     let uploads: Vec<&str> = body.steps.iter().filter_map(|s| if let Some(route::Form::Upload { slot, .. }) = &s.body { Some(slot.as_str()) } else { None }).collect();
-    walked.iter().map(|(name, value)| (name.clone(), if secret(name) || uploads.contains(&name.as_str()) { value.clone() } else { nonsense(value) })).collect()
+    // A slot whose kind says what a value of it is (a date) is asked a nonsense value of that kind (`meaning`), which
+    // the route can send; any other, a nonsense word.
+    walked
+        .iter()
+        .map(|(name, value)| {
+            let made = if secret(name) || uploads.contains(&name.as_str()) { value.clone() } else { crate::lab::meaning::nonsense_of_its_kind(body, name, value).unwrap_or_else(|| nonsense(value)) };
+            (name.clone(), made)
+        })
+        .collect()
+}
+
+/// The slot the second value moves, the second value and the walk's, where the body knows its answer's records and
+/// which field of them says that slot back (`Meaning::records`).
+fn by_records(body: &route::Route, walked: &HashMap<String, String>, second: &HashMap<String, String>) -> Option<(String, String, String)> {
+    let records = body.meaning.records.as_ref()?;
+    records.fields.iter().filter_map(|f| f.says.clone()).find_map(|slot| {
+        let (first, theirs) = (walked.get(&slot)?, second.get(&slot)?);
+        (first != theirs).then(|| (slot.clone(), theirs.clone(), first.clone()))
+    })
 }
 
 /// A body's answer step as the judges of an answer read it ([`crate::answer::Judged`]), for `found_nothing`.
@@ -167,6 +185,29 @@ pub fn verify(body: &route::Route, walked: &HashMap<String, String>, second: Opt
     let second_out = match (walked_ok, second) {
         (false, _) => Outcome::CouldNotAsk("the walk's own value did not answer, so nothing is told from a second".into()),
         (true, None) => Outcome::CouldNotAsk("no second value to try".into()),
+        // Where the body knows its answer's records and which field says the asked value back, the second value is
+        // judged by its records: they say it back, and none says the first (`meaning::records_saying`).
+        (true, Some(second)) if by_records(body, walked, second).is_some() => match call(body, second, jar, now, site) {
+            Ok(c) => {
+                let (slot, theirs, first) = by_records(body, walked, second).expect("matched just above");
+                let answer = crate::lab::answer::answer_of(&c.answer).unwrap_or(Value::Null);
+                let forms = |v: &str| crate::lab::meaning::said_as(body, &slot, v).into_iter().map(|f| f.to_lowercase()).collect::<Vec<_>>();
+                let (n, saying) = crate::lab::meaning::records_saying(body, &answer, &slot, &forms(&theirs)).unwrap_or_default();
+                let (_, saying_first) = crate::lab::meaning::records_saying_but(body, &answer, &slot, &forms(&first), &forms(&theirs)).unwrap_or_default();
+                if n == 0 {
+                    Outcome::CouldNotAsk("the second value's answer holds no records".into())
+                } else if saying_first * 2 > n {
+                    Outcome::FillsForAny("the second value's records say the first value back".into())
+                } else if saying * 2 > n {
+                    Outcome::Held("the second value's records say it back, and not the first".into())
+                } else {
+                    Outcome::CouldNotAsk("the second value's records say neither value back".into())
+                }
+            }
+            Err(Stopped::Unheard { .. }) => Outcome::CouldNotAsk("the recording holds no answer for the second value".into()),
+            Err(Stopped::NotAnAnswer(why)) => Outcome::CouldNotAsk(format!("the site did not answer the second value: {why}")),
+            Err(other) => Outcome::CouldNotAsk(format!("the second value could not be asked: {other:?}")),
+        },
         (true, Some(second)) if walked_lines.len() < TOO_LITTLE_TO_TELL => {
             let _ = second;
             Outcome::CouldNotAsk("the walk's answer says too little to tell two values apart".into())
@@ -196,6 +237,11 @@ pub fn verify(body: &route::Route, walked: &HashMap<String, String>, second: Opt
     } else {
         let inputs = nonsense_inputs(body, walked);
         match call(body, &inputs, jar, now, site) {
+            // A listed word the site's own table does not list has no code to send: the page finds nothing for it,
+            // by the site's own data, and nothing is sent.
+            Err(Stopped::Stuck { .. }) if crate::lab::meaning::listed_nothing(body, &inputs).is_some() => {
+                Outcome::Held("the site's own table lists nothing for a nonsense word, and nothing is sent".into())
+            }
             Ok(c) => {
                 let words: Vec<&str> = inputs.values().map(String::as_str).collect();
                 let theirs = lines(&c.answer, &words);
@@ -280,6 +326,7 @@ pub fn against_its_tests(body: &route::Route, sighting: usize, walk: &crate::lab
 mod tests {
     use super::*;
     use crate::lab::site::{Said, Site};
+    use route::Expr;
     use crate::trace::Exchange;
 
     /// A one-step search body: GET `/api/search?q={q}`, its answer the reply, `q` the one slot.
@@ -287,7 +334,7 @@ mod tests {
         use route::{Answer, Expr, Hole, Slot, Step, Way};
         let hole = Hole { at: route::Place::Query("q".into()), ways: vec![Way { rung: 0, expr: Expr::Slot { name: "q".into(), or: Some("lamp".into()), optional: false } }], over: false, open: false };
         let step = Step { id: "x0".into(), method: "GET".into(), url: "https://shop.example/api/search".into(), holes: vec![hole], body: None, expect: 200, script: None, page: false, writes: false, on_load: false, sets_cookie: false, lifetime: None, shape: None };
-        route::Route { v: route::VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![Slot { name: "q".into(), secret: false, example: Some("lamp".into()), choices: Vec::new() }], answer: Answer { step: "x0".into(), page: false }, steps: vec![step] }
+        route::Route { v: route::VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: vec![Slot { name: "q".into(), secret: false, example: Some("lamp".into()), choices: Vec::new() }], answer: Answer { step: "x0".into(), page: false, decode: None }, steps: vec![step] }
     }
 
     fn asked(word: &str) -> HashMap<String, String> {
@@ -309,6 +356,51 @@ mod tests {
 
     fn outcome(v: &Verdict, test: Test) -> &Outcome {
         &v.checks.iter().find(|(t, _)| *t == test).expect("every test is checked").1
+    }
+
+    /// A date slot (`Kind::Date`, read and sent as the site writes it) whose answer is three short records: judged by its
+    /// records, not its size, the second date answers as itself, and a nonsense date of the slot's form is asked and
+    /// run rather than refused as no date.
+    #[test]
+    fn a_date_slot_is_asked_dates_and_its_answer_judged_by_its_records() {
+        use route::meaning::{Field, Kind, Meaning, Records};
+        let mut body = search_body();
+        body.steps[0].holes[0].ways[0].expr = Expr::Format {
+            of: Box::new(Expr::Slot { name: "q".into(), or: Some("2026-03-04".into()), optional: false }),
+            read: route::Pattern::Time { form: "{yyyy}-{mm}-{dd}".into() },
+            write: route::Pattern::Time { form: "{dd}/{mm}/{yyyy}".into() },
+        };
+        body.meaning = Meaning { kinds: [("q".to_string(), Kind::Date)].into(), records: Some(Records { list: "/results".into(), fields: vec![Field { name: "title".into(), at: "/title".into(), says: Some("q".into()) }] }) };
+        // The site answers the date it was sent, day first, as the ISO date it names: three records saying it.
+        let records = |d: &str| {
+            let iso = d.split('/').rev().collect::<Vec<_>>().join("-");
+            reply(200, "application/json", &format!(r#"{{"results":[{{"title":"{iso} one"}},{{"title":"{iso} two"}},{{"title":"{iso} three"}}]}}"#))
+        };
+        let shop = |w: &str| records(w);
+        let walked = asked("2026-03-04");
+        let v = verify(&body, &walked, Some(&asked("2026-03-25")), &HashMap::new(), 1, &mut Shop(shop));
+        assert!(outcome(&v, Test::WalksOwnValue).held(), "{:?}", outcome(&v, Test::WalksOwnValue));
+        assert!(outcome(&v, Test::SecondValue).held(), "{:?}", outcome(&v, Test::SecondValue));
+        assert!(!matches!(outcome(&v, Test::NonsenseValue), Outcome::CouldNotAsk(_)), "the nonsense date is asked: {:?}", outcome(&v, Test::NonsenseValue));
+        assert_eq!(nonsense_inputs(&body, &walked)["q"], "1926-03-04");
+        // A site that answers the walk's date whatever it is sent fills in.
+        let v = verify(&body, &walked, Some(&asked("2026-03-25")), &HashMap::new(), 1, &mut Shop(|_: &str| records("04/03/2026")));
+        assert!(matches!(outcome(&v, Test::SecondValue), Outcome::FillsForAny(_)), "{:?}", outcome(&v, Test::SecondValue));
+    }
+
+    /// A listed slot looked up in the site's table: a nonsense word is none the table lists, the page sends nothing for
+    /// it, and the test holds by the site's own data without asking.
+    #[test]
+    fn a_listed_slots_nonsense_word_finds_nothing_in_the_sites_own_table() {
+        use route::meaning::{Kind, Meaning};
+        let mut body = search_body();
+        let rows = vec![serde_json::json!({ "name": "Lisbon", "code": "LIS" }), serde_json::json!({ "name": "Oslo", "code": "OSL" })];
+        body.steps[0].holes[0].ways[0].expr = Expr::Lookup { rows, fits: route::Fits::Equals { at: "/name".into(), is: Box::new(Expr::Slot { name: "q".into(), or: None, optional: false }) }, take: "/code".into() };
+        body.slots[0].choices = vec!["Lisbon".into(), "Oslo".into()];
+        body.meaning = Meaning { kinds: [("q".to_string(), Kind::Listed)].into(), records: None };
+        let shop = |code: &str| reply(200, "application/json", &format!(r#"{{"results":[{{"title":"{code} a"}},{{"title":"{code} b"}},{{"title":"{code} c"}},{{"title":"{code} d"}},{{"title":"{code} e"}}]}}"#));
+        let v = verify(&body, &asked("Lisbon"), None, &HashMap::new(), 1, &mut Shop(shop));
+        assert!(matches!(outcome(&v, Test::NonsenseValue), Outcome::Held(why) if why.contains("table")), "{:?}", outcome(&v, Test::NonsenseValue));
     }
 
     /// A site that hears: each word its own results, a nonsense word a 404 page saying it found nothing. Every read
@@ -448,5 +540,128 @@ mod tests {
         assert_eq!(nonsense("desk lamp"), nonsense("desk lamp"), "the same value every run");
         assert!(!nonsense("lamp").chars().any(|c| "aeiou".contains(c)), "no vowels: not a word on any site");
         assert_eq!(nonsense("12345"), "999999", "a value with no letters keeps its own shape");
+    }
+
+    /// Five records of the walk's own answer: enough lines to tell two answers apart.
+    fn lamps() -> Exchange {
+        reply(200, "application/json", r#"{"items":[{"name":"desk reading light 60w"},{"name":"brass bedside glow"},{"name":"floor standing arc"},{"name":"clip on task bright"},{"name":"vintage edison bulb set"},{"name":"dimmable ring halo"}]}"#)
+    }
+
+    /// A site that answers the walk's own word with `lamps`, and every other word as `other` says (unheard, refused, or
+    /// a reply).
+    struct Others<F: FnMut(&str) -> Said>(F);
+    impl<F: FnMut(&str) -> Said> Site for Others<F> {
+        fn ask(&mut self, _step: &route::Step, built: &route::Built) -> Said {
+            let word = built.url.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()).unwrap_or_default();
+            if word == "lamp" {
+                Said::Reply { at: None, reply: lamps() }
+            } else {
+                (self.0)(&word)
+            }
+        }
+    }
+
+    /// A verdict is said a line per test, each with its name, how it came out in a few words, and why: a body that
+    /// writes says three could-not-ask lines and the write test held.
+    #[test]
+    fn a_verdict_says_a_line_per_test_with_how_it_came_out_and_why() {
+        let mut body = search_body();
+        body.steps[0].method = "POST".into();
+        body.steps[0].writes = true;
+        let v = verify(&body, &asked("lamp"), None, &HashMap::new(), 1, &mut Shop(|_: &str| lamps()));
+        let said = v.lines();
+        assert_eq!(said.len(), 4);
+        let why = "the body writes, and a write is learned from its walk, never sent to check";
+        assert_eq!(said[0], format!("the walk's own value answers as the walk did: could not ask ({why})"));
+        assert_eq!(said[1], format!("a second value answers as itself: could not ask ({why})"));
+        assert_eq!(said[2], format!("a nonsense value finds nothing: could not ask ({why})"));
+        assert_eq!(said[3], "no write is sent twice: held (the body writes and was not sent)");
+        let words: Vec<&str> = [Outcome::Held(String::new()), Outcome::FillsForAny(String::new()), Outcome::CouldNotAsk(String::new()), Outcome::Failed(String::new())].iter().map(Outcome::word).collect();
+        assert_eq!(words, ["held", "the site fills in for any word", "could not ask", "failed"]);
+    }
+
+    /// A walk whose own answer says too little (fewer than five lines) cannot tell a second value from itself: the second
+    /// test says so and the site is not asked the second value.
+    #[test]
+    fn a_walks_answer_that_says_too_little_cannot_tell_a_second_value_apart() {
+        let mut asked_words: Vec<String> = Vec::new();
+        let mut site = Shop(|word: &str| {
+            asked_words.push(word.to_string());
+            reply(200, "application/json", r#"{"items":[{"name":"desk reading light"},{"name":"brass bedside glow"}]}"#)
+        });
+        let v = verify(&search_body(), &asked("lamp"), Some(&asked("sofa")), &HashMap::new(), 1, &mut site);
+        assert!(matches!(outcome(&v, Test::SecondValue), Outcome::CouldNotAsk(w) if w.contains("says too little to tell two values apart")), "{:?}", outcome(&v, Test::SecondValue));
+        assert!(!asked_words.contains(&"sofa".to_string()), "the second value is never asked: {asked_words:?}");
+    }
+
+    /// A second value the site refuses to answer is said as it came: a reply that is no answer says the site did not
+    /// answer it, and a question that could not be put says so, in both the plain test and the records test.
+    #[test]
+    fn a_second_value_the_site_does_not_answer_is_said_as_it_came() {
+        use route::meaning::{Field, Meaning, Records};
+        let plain = search_body();
+        let mut by_records = search_body();
+        by_records.meaning = Meaning { kinds: Default::default(), records: Some(Records { list: "/items".into(), fields: vec![Field { name: "name".into(), at: "/name".into(), says: Some("q".into()) }] }) };
+        for (what, body) in [("plain", &plain), ("records", &by_records)] {
+            let v = verify(body, &asked("lamp"), Some(&asked("sofa")), &HashMap::new(), 1, &mut Others(|_: &str| Said::Reply { at: None, reply: reply(500, "application/json", r#"{"error":"down"}"#) }));
+            assert!(outcome(&v, Test::WalksOwnValue).held(), "{what}");
+            assert!(matches!(outcome(&v, Test::SecondValue), Outcome::CouldNotAsk(w) if w.contains("the site did not answer the second value") && w.contains("500")), "{what}: {:?}", outcome(&v, Test::SecondValue));
+            let v = verify(body, &asked("lamp"), Some(&asked("sofa")), &HashMap::new(), 1, &mut Others(|_: &str| Said::Refused("no network".into())));
+            assert!(matches!(outcome(&v, Test::SecondValue), Outcome::CouldNotAsk(w) if w.contains("the second value could not be asked") && w.contains("no network")), "{what}: {:?}", outcome(&v, Test::SecondValue));
+            let v = verify(body, &asked("lamp"), Some(&asked("sofa")), &HashMap::new(), 1, &mut Others(|_: &str| Said::Unheard { nearest: None, differs: Vec::new() }));
+            assert!(matches!(outcome(&v, Test::SecondValue), Outcome::CouldNotAsk(w) if w.contains("holds no answer for the second value")), "{what}: {:?}", outcome(&v, Test::SecondValue));
+        }
+    }
+
+    /// A nonsense value the site gives no answer to (a reply that is no answer) held: the site found nothing. One that
+    /// could not be asked (the site refuses the question) is not held, and says what it was.
+    #[test]
+    fn a_nonsense_value_the_site_gives_no_answer_to_is_held_and_one_it_refuses_is_not() {
+        let v = verify(&search_body(), &asked("lamp"), None, &HashMap::new(), 1, &mut Others(|_: &str| Said::Reply { at: None, reply: reply(500, "application/json", r#"{"error":"down"}"#) }));
+        assert!(matches!(outcome(&v, Test::NonsenseValue), Outcome::Held(w) if w.contains("gave no answer")), "{:?}", outcome(&v, Test::NonsenseValue));
+        let v = verify(&search_body(), &asked("lamp"), None, &HashMap::new(), 1, &mut Others(|_: &str| Said::Refused("no network".into())));
+        assert!(matches!(outcome(&v, Test::NonsenseValue), Outcome::CouldNotAsk(w) if w.contains("a nonsense value could not be asked") && w.contains("no network")), "{:?}", outcome(&v, Test::NonsenseValue));
+    }
+
+    /// The walk's own value not asked at all (the recording holds no answer, or the site refuses the question) is no
+    /// failure of the route: it could not be asked, and says which. Only a reply that is no answer is a failure.
+    #[test]
+    fn the_walks_own_value_that_could_not_be_asked_is_no_failure_of_the_route() {
+        let v = verify(&search_body(), &asked("lamp"), None, &HashMap::new(), 1, &mut Others(|_: &str| Said::Unheard { nearest: None, differs: Vec::new() }));
+        assert!(v.checks.iter().all(|(_, o)| !matches!(o, Outcome::Failed(_))), "{:?}", v.lines());
+        struct Silent(Said);
+        impl Site for Silent {
+            fn ask(&mut self, _step: &route::Step, _built: &route::Built) -> Said {
+                std::mem::replace(&mut self.0, Said::Refused("asked twice".into()))
+            }
+        }
+        let v = verify(&search_body(), &asked("lamp"), None, &HashMap::new(), 1, &mut Silent(Said::Unheard { nearest: Some(0), differs: vec!["query q".into()] }));
+        assert!(matches!(outcome(&v, Test::WalksOwnValue), Outcome::CouldNotAsk(w) if w == "the recording holds no answer for step x0"), "{:?}", outcome(&v, Test::WalksOwnValue));
+        assert!(matches!(outcome(&v, Test::NonsenseValue), Outcome::CouldNotAsk(_)));
+        let v = verify(&search_body(), &asked("lamp"), None, &HashMap::new(), 1, &mut Silent(Said::Refused("no network".into())));
+        assert!(matches!(outcome(&v, Test::WalksOwnValue), Outcome::CouldNotAsk(w) if w.contains("Refused") && w.contains("no network")), "{:?}", outcome(&v, Test::WalksOwnValue));
+    }
+
+    /// A body held to its own tests again says each place it now sends otherwise than its test saw: a place whose value
+    /// has another shape than the test kept, and a place the test saw that the body, as it stands, does not send.
+    #[test]
+    fn a_place_the_body_sends_otherwise_than_its_test_saw_is_said() {
+        use crate::lab::sighting::tests::{call, trace, walk};
+        let walked = |word: &str| trace(vec![call("GET", &format!("https://shop.example/api/search?q={word}&size=20"), &[], None, &format!(r#"{{"items":[{{"name":"{word} one"}},{{"name":"{word} two"}}]}}"#))]);
+        let (first, second) = (walked("lamp"), walked("sofa"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let mut body = crate::lab::compile::route(&crate::lab::synth::Lab::new(&walks), 0, "shop.example").expect("a body");
+        let held = against_its_tests(&body, 0, &walks[0], &HashMap::new(), 1);
+        assert!(held.differ.is_empty() && held.held > 0, "{:?} ({} held)", held.differ, held.held);
+        // The body has since come to ask for a filter the walk never set: optional, so a call that gives none sends none.
+        body.steps[0].holes.push(route::Hole { at: route::Place::Query("opt".into()), ways: vec![route::Way { rung: 0, expr: Expr::Slot { name: "opt".into(), or: None, optional: true } }], over: false, open: false });
+        let seen = &mut body.tests[0].sightings[0].seen;
+        let q = seen.iter_mut().find(|s| s.at == route::Place::Query("q".into())).expect("the walk's word is a place");
+        q.shape = route::Shape { len: 9, of: route::Chars::Digits };
+        seen.push(route::Seen { at: route::Place::Query("opt".into()), from: route::Source::Caller, shape: route::Shape { len: 3, of: route::Chars::Letters } });
+        let run = against_its_tests(&body, 0, &walks[0], &HashMap::new(), 1);
+        assert_eq!(run.differ.len(), 2, "{:?}", run.differ);
+        assert!(run.differ.iter().any(|d| d.starts_with("step x0, query q:") && d.contains("where the test saw")), "{:?}", run.differ);
+        assert!(run.differ.iter().any(|d| d.starts_with("step x0, query opt: not sent, where the test saw")), "{:?}", run.differ);
     }
 }

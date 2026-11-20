@@ -188,6 +188,12 @@ jobs:
           git checkout -b "$branch"
           git add -A
           git commit -q -m "sdk: polish for the agent API change in ${SHA:0:12}"
-          git push origin "refs/heads/$branch:refs/heads/$branch"
-          gh pr create --repo "$GITHUB_REPOSITORY" --base staging --head "$branch" --draft \
-            --title "sdk: polish for the agent API change in ${SHA:0:12}" --body-file "$RUNNER_TEMP/pr.md"
+          # The branch is this workflow's own, one per agent API change: a run again (a retry, a rerun) replaces it
+          # rather than failing on the copy an earlier attempt pushed, and opens the pull request only if none is open.
+          git push --force origin "refs/heads/$branch:refs/heads/$branch"
+          if [ -n "$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            echo "A pull request for $branch is open already: its branch is updated."
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base staging --head "$branch" --draft \
+              --title "sdk: polish for the agent API change in ${SHA:0:12}" --body-file "$RUNNER_TEMP/pr.md"
+          fi

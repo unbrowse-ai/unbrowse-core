@@ -105,7 +105,7 @@ fn header<'a>(built: &'a Built, name: &str) -> Option<&'a str> {
 #[test]
 fn a_body_read_back_is_the_body_written() {
     let route = Route {
-        v: VERSION, tests: Vec::new(), plan: None,
+        v: VERSION, tests: Vec::new(), plan: None, meaning: Default::default(),
         site: "shop.example".into(),
         slots: vec![unbrowse_route::Slot { name: "q".into(), secret: false, example: Some("lamp".into()), choices: vec![] }],
         steps: vec![
@@ -142,7 +142,7 @@ fn a_body_read_back_is_the_body_written() {
                 )
             },
         ],
-        answer: Answer { step: "search".into(), page: false },
+        answer: Answer { step: "search".into(), page: false, decode: None },
     };
     assert_eq!(route.refused(), None);
     let written = serde_json::to_string(&route).unwrap();
@@ -174,7 +174,7 @@ fn a_body_with_an_expression_this_node_does_not_know_does_not_read() {
 #[test]
 fn a_read_of_a_step_that_does_not_come_before_is_refused() {
     let read = |from: &str| hole(Place::Query("t".into()), Expr::Read { step: from.into(), at: At::Json { pointer: "/t".into() } });
-    let route = |first: Step, second: Step| Route { v: VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![], steps: vec![first, second], answer: Answer { step: "search".into(), page: false } };
+    let route = |first: Step, second: Step| Route { v: VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: vec![], steps: vec![first, second], answer: Answer { step: "search".into(), page: false, decode: None } };
     let token = Step { id: "token".into(), ..step("GET", "https://shop.example/t", vec![]) };
     assert_eq!(route(token.clone(), step("GET", "https://shop.example/s", vec![read("token")])).refused(), None);
     assert!(route(step("GET", "https://shop.example/s", vec![read("token")]), token).refused().is_some_and(|why| why.contains("does not come before")));
@@ -356,9 +356,12 @@ fn a_signature_over_the_request_is_written_after_the_request_is_built() {
     let in_the_address = built(&step("get", "https://air.example/flights", holes(Place::Query("sign".into()))), &mut world());
     assert_eq!(in_the_address.url.as_str(), format!("https://air.example/flights?q=tokyo&sign={}", Algo::Md5.hash(made_over)));
 
-    // The jar does not hold what it is made over: no signature is guessed, and the step goes a rung down.
-    let no_cookie = stuck(&step("get", "https://air.example/flights", holes(Place::Header("x-sign".into()))), &mut Hand::default().slot("q", "tokyo"));
-    assert!(matches!(no_cookie.why, Why::NotSent(_)), "{no_cookie}");
+    // The jar does not hold a cookie it is made over yet: it is signed over nothing in that cookie's place, as a page's
+    // own code signs before its gateway hands it the token (#705). The site that issues the cookie answers that call with
+    // it, and the call is signed again with what it handed over (`replay::resigned`).
+    let no_cookie = built(&step("get", "https://air.example/flights", holes(Place::Header("x-sign".into()))), &mut Hand { now: 1_794_198_118_858, ..Hand::default() }.slot("q", "tokyo"));
+    assert_eq!(header(&no_cookie, "x-sign"), Some(Algo::Md5.hash("/flights?q=tokyo;GET;-1794198118858-777;;").as_str()));
+    assert_eq!(header(&no_cookie, "cookie"), None, "the blank cookie is what the digest reads, never what is sent");
 }
 
 /// What a digest is made over never reaches the request as itself: only the digest does. A reading of the clock
@@ -464,7 +467,7 @@ fn a_program_runs_only_where_the_world_runs_one() {
     let s = step("GET", "https://shop.example/search", vec![Hole { at: Place::Header("x-sig".into()), ways: vec![Way { rung: 2, expr: Expr::Program { source: "function sign(ctx) {}".into(), evidence: None } }], over: false, open: false }]);
     let no_runner = stuck(&s, &mut Hand::default());
     assert_eq!((no_runner.at, no_runner.why), (Some(Place::Header("x-sig".into())), Why::Needs(2)));
-    let route = Route { v: VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![], steps: vec![s], answer: Answer { step: "search".into(), page: false } };
+    let route = Route { v: VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: vec![], steps: vec![s], answer: Answer { step: "search".into(), page: false, decode: None } };
     assert!(route.holds_code(), "a body that holds a program is never shared");
 }
 
@@ -509,7 +512,7 @@ fn a_pick_reads_back_and_an_unknown_condition_does_not_read() {
 fn searched(secret: bool) -> Route {
     let s = step("GET", "https://shop.example/search", vec![Hole { at: Place::Query("q".into()), ways: vec![Way { rung: 0, expr: Expr::Slot { name: "q".into(), or: None, optional: false } }], over: false, open: false }]);
     let slot = unbrowse_route::Slot { name: "q".into(), secret, example: None, choices: Vec::new() };
-    Route { v: VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![slot], steps: vec![s], answer: Answer { step: "search".into(), page: false } }
+    Route { v: VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: vec![slot], steps: vec![s], answer: Answer { step: "search".into(), page: false, decode: None } }
 }
 
 fn plan(page: &str) -> unbrowse_route::Plan {

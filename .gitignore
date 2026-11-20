@@ -41,3 +41,8 @@ unbrowse-sdk/typescript/manifest.sig
 
 # Machine notes kept beside a working copy; never published (UNB-158)
 LOCAL-USE.md
+
+# release train (telemetry worker)
+.deploy/.*
+.wrangler.preview.*
+unbrowse-telemetry/.wrangler/

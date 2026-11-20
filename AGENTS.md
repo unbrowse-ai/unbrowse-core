@@ -214,8 +214,20 @@ weird deterministic code".
   counting words is the bank's reader by another name: it misreads right answers and cannot follow up.
 - **Judge by reading.** Open the data: the names, the prices, the picture. "ok: true" and a byte count are not a
   verdict. Say what you read.
+- **Read the route against the engine before naming a cause.** After a learn, run `UB_DIR=<scratch node>
+  scripts/xray/xray.sh`: the live x-ray of that node (README beside it). Each hole is strung to where its value comes
+  from, with the findings on it; a click on a hole or a finding lists the engine's functions that write its kind and
+  branch on it, read from your checkout as it stands, and `WHY`'s line for it. The pick panel shows each walk's
+  candidates and why each was dropped, including a learn that kept no route. Read those functions before saying why a
+  site failed. Without a browser: `xray.sh state` (the same state as JSON) or `xray.sh --text`. In a handback, paste
+  `xray.sh diff <home before> <home after>`, not prose; it exits 1 on a new break. A fresh learn's x-ray must not show
+  the finding. Its pages and snapshots name sites and stay outside the repository.
 - **A helper sends one call.** A small script that sends one tool call, or prints one route or one stretch of the
   node's log, is fine. One that decides what to ask next, or whether an answer is right, is not.
+- **The release task gate is the one exception, and only for the release.** It is not a way to investigate a site; see
+  "Tests, requirements and the merge scorecard" below for how it keeps this section's rules (the agent calls and
+  judges; a changed verdict is re-read by hand, one site at a time). Amended 17 November 2026 (UNB-208), merged by
+  Lewis in PR #606.
 - **Comparing two builds** is the same thing twice: the same site, by hand, on each build, one after the other. A
   difference is checked again by hand before it is called a regression: a site's door moves between two asks.
 - **A wait is for one thing.** Waiting for one learn's background check is fine. Parking a turn on a run over many
@@ -228,6 +240,95 @@ weird deterministic code".
   that read the result, and then the same build on a site that did not expose the gap. Driving by hand finds a gap
   and judges a result; it never closes one.
 
+## Push, then watch the run
+
+Lewis, 19 November 2026 (UNB-235, "full"): CI runs the node end to end on every push, an agent and a model-free MCP
+check included, so push early and read what it found. This replaces the 18 November rules "No pull request before the
+change has run in the real application, on your machine" and "CI is a gate, never the first run".
+
+- **Push, then watch the run, in the same session.** CI is where the change first meets a built node, a real browser
+  and an agent; the session that pushed reads the result and fixes it before it stops. A pushed branch nobody watched
+  is not finished.
+
+  ```sh
+  git push -u origin <branch>
+  gh run list --branch <branch> --limit 10              # the runs this push started, with their ids
+  gh run watch <run-id> --exit-status                   # wait; exits non-zero if the run failed
+  gh run view <run-id> --log-failed                     # the failed steps' log, and only those
+  gh run view <run-id> --json jobs --jq '.jobs[] | select(.conclusion=="failure") | .name'
+  gh run download <run-id> -D /tmp/run-<run-id>         # artifacts: qa-mcp-check (step report and a picture per
+                                                        # step), qa-screenshots, qa-report, coverage files
+  gh workflow run qa.yml --ref <branch>                 # Agent QA on a branch, by hand (pushes to staging and
+                                                        # main run it on their own)
+  ```
+
+  Read the failed job's log and its artifacts, say what broke and why, fix it, push again and watch the new run. A
+  failure that is not this change's (red on staging too) is named with the staging run that shows it.
+- **Use it as a person would before you call it done.** The QA run drives the built node through its MCP tools and
+  window and pictures each step; read the pictures for the path your change touches. On your own machine, when you
+  can, build the node and drive it as an agent does too (the section above says how). "It compiles", a clean clippy
+  and passing unit tests are necessary and say nothing about use.
+- **Baseline, then treatment.** State the claim so it can fail: what, measured how, by how much ("a `fill` replies in
+  under 500 ms; it took 3 s"). Run the same steps on the build before the change and on the build with it, and compare
+  the raw output: timings, replies, the node's log.
+- **The pull request carries the evidence:** the commands run, the before and after, and one verdict: verified, not
+  verified or inconclusive. A negative result is said plainly, not softened.
+- **If CI can't run it** (a missing secret, a refused credential, a runner that will not start), say what blocks it,
+  with the run's own words, and stop there. Free the blocker or ask.
+- A docs-only change needs no run; its pull request says it is docs-only.
+
+## Tests, requirements and the merge scorecard
+
+Lewis, 17 November 2026: "full test and task coverage on staging; don't cut to public without it hitting 98%" (UNB-208),
+and "prep our codebase agents md to encourage this sort of behaviour in the future". He named deconflicted merges as
+what broke staging that day.
+
+- **A behaviour Lewis asks for is a row and a test, in the same PR.** Add one row to the requirements ledger
+  (`docs/REQUIREMENTS.md`: his words, the date, the source, and the test that holds it) and the test that fails when
+  the behaviour is gone. A change with no row, or a row with no test, is not finished. A row Lewis later replaces is
+  marked SUPERSEDED, never deleted.
+- **Red first.** stif, 17 November 2026. A test for a known bug runs on staging and fails there before the fix goes in;
+  the red output is pasted in the PR. A coverage test for code that already works is shown failing once, by breaking
+  the code on purpose, and the PR says what was broken. A test that passes whatever the code does does not count, and
+  neither does one that asserts nothing or exists only to touch lines.
+- **Experiments are short and behind a flag.** Branch from staging, put the change behind a flag, and merge or delete
+  it within a week. No long-lived experiment branches: a branch that drifts for weeks is a deconflicted merge waiting
+  to happen.
+- **One area per PR, one agent per area.** Never several agents editing the same files at once. If two changes need
+  the same files, the second waits for the first to merge and then branches from staging.
+- **The merge scorecard.** No PR to staging merges if any of these is worse than staging: line coverage; the task
+  gate; node memory on a fixed learn; first-learn time. Paste the scorecard in the PR: each number on staging and on
+  the branch, with the commit and the date. A number that was not measured is written UNMEASURED and counts as worse.
+  Line coverage is checked for you: `Coverage, ratchet` (coverage.yml, `promotion_gate.py ratchet`) refuses a PR when
+  a gated part falls 0.05 points or more below the lowest of staging's last five runs, when the lines it adds or
+  changes in a gated part are under 90% covered, or when a part was not measured. It names the part, files and lines.
+- **A deconflicted merge re-runs the whole scorecard.** Lewis, 17 November 2026, named deconflicted merges as what
+  broke staging. After any conflict resolution (a merge or rebase that needed hands), run every item of the scorecard
+  again on the result before merging. The scorecard from before the conflict is void.
+- **Staging is promoted to public only at 90% line coverage and with no task lost.** UNB-208; Lewis, 17 November
+  2026 21:47 SGT: the task gate is no regression, not a percentage. Lewis, 19 November 2026: the code bar is 90%
+  ("change it to 90%"; it was 98%, which no part met, so nothing could ship). Line coverage is at or above 90% in each
+  of the Rust workspaces and both SDKs. The task gate refuses when a task right on the last promoted
+  build is wrong now, when any answer is confidently wrong (that number is 0), or when fewer tasks pass than at the
+  last promotion (the floor, which only rises). A task the site blocked is set aside and counted apart, never as a
+  pass. Every exclusion from the coverage count (generated code, code built only on another OS) is listed in one file,
+  `docs/COVERAGE-EXCLUSIONS.md`, with a reason, and Lewis approves that file. Never exclude silently to reach the
+  number. `.github/scripts/promotion_gate.py` is the check; release.yml runs it before a tag publishes.
+
+**The task gate and the 13 November rule.** The gate is a fixed bank of real tasks run through the MCP, scored against
+each task's own check. It runs before a promotion and on a PR's scorecard. It keeps "Testing against sites" intact:
+
+- **The agent is the caller and the judge.** A model is the client: it calls the node's tools as an agent would and
+  reads each answer against the task's check. No script counts words or scores an answer. A script may start the
+  agent on each task and write down its verdict; it never decides what is right.
+- **A site that blocks the task is set aside, never passed.** A wall or an outage is counted separately. A task that
+  needs clicks counts only if the agent finishes it. A confident wrong answer is its own number and is 0.
+- **A changed verdict is read by hand before it is a regression.** If a task's verdict differs between two builds,
+  take that site alone, on each build, one after the other, and read the data, as "Testing against sites" says. Until
+  then it is "changed", not "regressed" and not "fixed".
+- **The gate is not how a site is investigated.** To find out why a site fails, drive it one call at a time. A bank run
+  started to see what falls out is still not allowed.
+
 ## Branching rules (mandatory)
 
 - Never push directly to main, staging, or release/*. Always open a PR.
@@ -238,6 +339,41 @@ weird deterministic code".
 - Only a release/* branch may be PR'd into main. Do not open PRs into main unless explicitly asked to ship a release.
 
 CONTRIBUTING.md ("Branches and releases") says how each branch releases.
+
+## Self-merging PRs
+
+Lewis, 18 November 2026: port poteto's workflow (pstack's Autopilot-full) so agents merge their own PRs, with the rules
+held by `/contract`, not by prose. The gate is `~/.claude/skills/self-merge` (`pr-gate`, on PATH); setting it up on a
+repo is the `autopilot` skill. This repo's additions to the gate's policy are in `.github/self-merge.json`. It was
+proven first on `lekt9/client-b-ops` (#22, #23, #24 merged through it).
+
+- **Agents never run a merge, approve a PR, or edit branch rules here.** Standing `/contract` guards in every
+  checkout's `.claude/contracts.jsonl` (worktrees inherit their main checkout's) refuse `gh pr merge`, the merge API,
+  `gh pr review --approve` and writes to branch protection or rulesets. `pr-gate merge` is the only way in. Lewis
+  can still merge by hand in his own terminal.
+- **A PR merges itself only when all eight cells hold at its head:** in scope (open, ready, into `staging` or a
+  `release/*` with a `fix:` title, not labelled `no-self-merge`); merge-ready (no conflicts, no unresolved review
+  threads, no review still requested); fresh (nothing landed on `staging` since it branched touches its files or which
+  checks run); CI green on the head; a PASS from a fresh agent that did not write it and ran the change, for this
+  exact patch (`git patch-id`; a swarm of three for new behaviour over 300 lines of code); the body's Verification
+  and Scorecard sections; no gate loosened without Lewis's countersign; and no new code comments where the policy
+  bans them.
+- **What needs Lewis's countersign:** workflows and anything under `.github/`, AGENTS.md and CLAUDE.md, lint and
+  coverage configs, settlement, chain and contract code, the vault, the root key's keystore, logins, the macOS
+  keychain, passkeys, cards and payment holds, `.deploy/`, the requirements ledger and the coverage exclusions, and any
+  added line that switches a check off (`#[ignore`, `.skip(`, `continue-on-error: true`, `#[allow(`, …). He runs the
+  countersign in his own shell (`!` prefix in Claude Code); an agent never does.
+- **The author runs:** `gh pr create` (ready, never draft), then `pr-gate contract`. The supervisor
+  (`pr-gate tick`, under `/loop 1h`) verifies it with a fresh agent, reruns a red check once, reports what waits on
+  Lewis, and names READY PRs; the agent judges each cell (`~/.claude/skills/contract/scripts/contract iterate`,
+  then `… _mark`) and runs `pr-gate merge`.
+- **Goals.** `.github/self-merge.json` names numbers this repo holds itself to (first reply, warm call, memory,
+  browserless share, reply size, agent steps), measured by `scripts/goals/measure.py` on a scratch node built from
+  the tree. `pr-gate goal measure` records them; each goal is a `/contract` loop that stays open until trunk meets
+  its target, and a regression reopens it. A change for a goal lands only if its own baseline and treatment show
+  the number moving the right way. Changing a target is a policy change, so Lewis countersigns it.
+- **A PR that asks for a person's decision waits for it.** Requesting steefpls' review (see below) holds the PR at
+  merge-ready until he answers.
 
 ## Review: when to ping steefpls
 
@@ -271,3 +407,6 @@ The papers repo's `AGENTS.md` says the same.
 - Trusting what a peer says about itself, or a listing because a peer sent it.
 - Testing sites in a batch, or with a script that scores answers, instead of driving one site at a time and
   reading what it answers.
+- A test written after the fix that never failed, or one that passes whatever the code does.
+- Merging a conflict resolution on the strength of a scorecard taken before it.
+- Excluding code from the coverage count to reach the bar, or calling a task the site blocked a pass.

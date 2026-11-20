@@ -174,10 +174,11 @@ UNBROWSE_TELEMETRY=0             # in the environment: off, whatever the file sa
 |---|---|
 | `event` | `node_start` (the node started), `tool_call` (an agent called a tool), `route_failed` (a route the node keeps ran and failed) or `fetch_failed` (a paid fetch of another node's route failed) |
 | `version`, `os` | the node's version, and `macos`, `linux` or `windows` |
-| `install_id` | a random id drawn once for this install, tied to nothing else: not your identity, account, machine or name |
+| `install_id` | a random id drawn once for this install. By itself it names no person, account, machine or name. If you link a wallet, the node's signed events to the site carry it too, joining this install's usage counts to that wallet. |
 | `tool` | which agent tool or API route: `unbrowse_do`, `unbrowse_call`, `/v1/routes/{id}/call`, … (never which route) |
 | `outcome`, `error_class` | `ok`, `failed` (the site's call failed) or `error` (the node refused it), and a coarse class: `not_found`, `forbidden`, `site`, …; for a failed route or fetch, the kind of failure from a fixed list (`http`, `door`, `shape_mismatch`, `no_body`, …) |
 | `duration_ms` | how long the call took |
+| `from` | on `node_start` only: the source tag the node was first started with, `unbrowse start --from <tag>` or `UNBROWSE_FROM`, such as `hn-e` (lowercase letters, digits and dashes); kept once in `~/.unbrowse/from.json` |
 
 **Never sent:** URLs, sites or host names, page content, requests or answers, route ids, goals or inputs, cookies,
 passwords, passkeys, vault entries, keys, wallet addresses, user or machine names, or your IP address. Every field and
@@ -185,12 +186,23 @@ value is checked against a fixed list before it is queued, and again by the work
 other field or anything that looks like an address. The worker keeps each event and the hour it arrived; it never
 reads or keeps the caller's IP address.
 
-**Your linked wallet.** Unbrowse uses no API keys, and needs no account: the node has its own wallet. If you link a
-wallet of yours to the node (with email or Google, or your own), the node also sends the site three events while telemetry is on: `node_started`, `owner_linked` and
-`owner_unlinked`. Each is signed by the node's key and names the node's address and your account's address, so a
-count belongs to a node that really sent it and the account that owns it (`unbrowse-node/app/src/link.rs`,
-`link::tell`). They never name a site, route or input. A node you haven't linked sends none, and `telemetry off`
-stops them too. The usage counts above stay as they are: no account, only the random install id.
+**Your linked wallet.** If you link an optional wallet (with email or Google on unbrowse.ai, or your own; the node has
+its own), the node sends unbrowse.ai three signed events while telemetry is on: `node_started`, `owner_linked` and
+`owner_unlinked` (`unbrowse-node/app/src/link.rs`, `link::tell`). Each carries the node's address, your wallet,
+`install_id`, and, for unbrowse.ai sign-ins, your browser's visitor id (`ub_vid`, kept in `~/.unbrowse/owner.json`) to
+trace the path from first visit to first good call and fix drop-offs. `ub_vid` needs Allow in the EU, EEA, UK and
+Switzerland, has one-click Opt out elsewhere, and skips Global Privacy Control browsers. Visits join only through the
+site's own sign-in. Events never name a site, route or input, and `telemetry.unbrowse.ai` gets no wallet, site or
+visitor id. Unlinked nodes send none, outside wallet links send no `ub_vid`, turning telemetry off stops them, and
+opting out on unbrowse.ai/privacy deletes the joined data.
+
+**Source tag.** Starting with `unbrowse start --from <tag>` or `UNBROWSE_FROM=<tag>` (such as `hn-e`) sends `from` on
+`node_start` while usage telemetry is on so Unbrowse can count which places send people who get a first working call.
+Everyone who copies an install line shares its visible tag, so it says where an install came from and never who made
+it. Valid tags are 1 to 40 lowercase letters, digits and dashes starting with a letter or digit, while anything else
+is ignored with a one-line warning and the node still starts. The node saves the first tag in `~/.unbrowse/from.json`
+and never replaces it. Start without `--from` or `UNBROWSE_FROM` for no tag, or delete `~/.unbrowse/from.json` to
+remove it.
 
 Telemetry never slows the node: an event is queued without waiting, a full queue drops it, and a batch the worker
 doesn't take within a few seconds is dropped, never retried. With the worker down, everything works the same.
@@ -207,8 +219,8 @@ page host and last failed call, as the node says them (an agent's own words neve
 whose issue was closed opens a new one. The node also reports a few problems it notices itself: a crash, an internal error, a route that still failed
 after its page was walked again.
 
-Reports are off until you turn them on (`unbrowse-node reports on`), since each becomes a public issue. Once on, they
-follow telemetry: off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever telemetry is.
+Reports are on by default in a release, as telemetry is, and turn off with one command (`unbrowse-node reports off`).
+They follow telemetry: off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever telemetry is.
 
 **An agent's report waits for you.** An agent writes its own words into a report, and a page it read can steer what it
 writes, so nothing an agent reports leaves until you have read it, scrubbed, in your window and sent it
@@ -217,7 +229,7 @@ or `report_discard`). The agent is told its report waits (`waiting_for_owner`). 
 words from a site, and are sent as before.
 
 ```bash
-unbrowse-node reports on         # opt in; `reports off` turns them off again
+unbrowse-node reports on         # back on after `reports off`
 unbrowse-node reports off        # kept in ~/.unbrowse/reports.json, and a running node stops at once; `unbrowse-node reports` shows the state
 UNBROWSE_REPORTS=0               # in the environment: off, whatever the file says
 ```

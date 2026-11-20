@@ -4,7 +4,7 @@
 #
 #   staging       every commit on staging CI passes: X.Y.0-staging.N on npm's `staging` tag, and nothing else
 #   pre-production every commit on a release/X.Y branch CI passes: X.Y.P-rc.N on npm's `next` tag and on canary, which
-#                 it holds until something newer comes and never hands to stable
+#                 it holds until something newer comes and never hands to stable (before stable's first release, `next` alone)
 #   production    a vX.Y.Z tag pushed on main: X.Y.Z on npm's `latest`, a GitHub release, and canary, which updates.yml
 #                 gives to stable once it has soaked
 #
@@ -23,6 +23,20 @@ on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
+    inputs:
+      # A rehearsal: every job up to the publish runs, with the keys, and nothing leaves (no npm, no GitHub release, no
+      # tag). Npm lacking a package is a warning, not a stop. Used when the workflow moves to a new repository or
+      # environment, to prove the keys sign there before anything ships.
+      dry_run:
+        description: Build and sign, publish nothing
+        type: boolean
+        default: false
+      # Moves npm's next tag up to a release already shipped, and does nothing else: no build, no key, no publish
+      # (unbrowse-core#629). The version must be npm's latest.
+      next_to:
+        description: Only move npm's next tag up to this shipped version (e.g. 13.0.0)
+        type: string
+        default: ""
 
 # One release at a time, each reading the tags the last one made.
 concurrency:
@@ -35,11 +49,13 @@ jobs:
   version:
     permissions:
       contents: read
+      # The promotion gate reads the coverage and task-bank artifacts CI kept for the tree it ships.
+      actions: read
     name: Version
     # A CI run that passed for a push to staging or a release branch (not one for a pull request from a branch of that
     # name, nor a push from a fork), a release tag pushed, or a run by hand; release-version.sh refuses any other ref.
     if: >-
-      github.event_name == 'workflow_dispatch' || github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' && inputs.next_to == '' || github.event_name == 'push' ||
       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -75,7 +91,34 @@ jobs:
         if: steps.next.outputs.version != ''
         env:
           VERSION: ${{ steps.next.outputs.version }}
-        run: node .github/scripts/npm-preflight.mjs "$VERSION"
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+            node .github/scripts/npm-preflight.mjs "$VERSION" || echo "::warning::a dry run: npm can't take $VERSION yet (above), so it is built and signed and not published"
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          else
+            node .github/scripts/npm-preflight.mjs "$VERSION"
+          fi
+      # Public only with the bar met (UNB-208, AGENTS.md "Tests, requirements and the merge scorecard"): 90% line
+      # coverage in every gated part, and the whole task bank on this tree with no task lost from the last promotion,
+      # no confident wrong answer and no fewer passes than the floor. A tag stops here when it isn't met, each rule
+      # named. A dry run reads the gate and goes on; staging and release branches don't reach public, so they skip it.
+      - name: The promotion gate
+        if: steps.next.outputs.version != '' && (steps.next.outputs.channel == 'production' || inputs.dry_run == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ steps.next.outputs.channel }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          status=0
+          sh .github/scripts/promotion-gate.sh "$(git rev-parse 'HEAD^{tree}')" "$RUNNER_TEMP/promotion" || status=$?
+          cat "$RUNNER_TEMP/promotion/verdict.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          if [ "$status" != 0 ]; then
+            if [ "$CHANNEL" = production ] && [ "$DRY_RUN" != true ]; then
+              echo "::error::the promotion gate refuses this release (above)"; exit 1
+            fi
+            echo "::warning::the promotion gate would refuse this ref (a dry run, or not a public release)"
+          fi
 
   # The programs for each machine, built on it: the node, `unb`, the browser and the window. A Mac's are Unbrowse.app;
   # Linux's and Windows' the four programs in one folder.
@@ -253,12 +296,21 @@ jobs:
       - name: Load Developer ID and package
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          CHANNEL: ${{ needs.version.outputs.channel }}
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
+          # A production release is never signed ad hoc: an ad hoc build is quarantined on every machine that downloads it,
+          # and its programs' code identity changes every build, which the Keychain rule for the node's key checks
+          # (unbrowse-core#630).
+          if [ -z "$MACOS_CERTIFICATE" ] && [ "$CHANNEL" = production ]; then
+            echo "::error::MACOS_CERTIFICATE isn't set in the release environment, and a production release isn't signed ad hoc. Add the Developer ID Application certificate (.p12, base64) as MACOS_CERTIFICATE and its password as MACOS_CERTIFICATE_PASSWORD, with APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD to notarize, then rerun"
+            exit 1
+          fi
+          [ -n "$MACOS_CERTIFICATE" ] || echo "::warning::MACOS_CERTIFICATE isn't set: this $CHANNEL build is signed ad hoc"
           if [ -n "$MACOS_CERTIFICATE" ]; then
             keychain=$RUNNER_TEMP/signing.keychain-db
             pass=$(openssl rand -hex 16)
@@ -481,6 +533,8 @@ jobs:
     outputs:
       targets_changed: ${{ steps.sign.outputs.targets_changed }}
       cosign_required: ${{ steps.sign.outputs.cosign_required }}
+      # false only for a release candidate before stable's first release: it publishes no update metadata.
+      published: ${{ steps.sign.outputs.published }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -534,7 +588,8 @@ jobs:
           UNBROWSE_TIMESTAMP_KEY: ${{ secrets.UNBROWSE_TIMESTAMP_KEY }}
         run: |
           node .github/scripts/updates.mjs release "$VERSION" dist --out "$RUNNER_TEMP/updates" --github-output "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: steps.sign.outputs.published == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: updates-dir
           path: ${{ runner.temp }}/updates/**
@@ -590,8 +645,8 @@ jobs:
     needs: [version, sign-updates, cosign-updates, sdks]
     outputs:
       updates: ${{ steps.updates.outputs.updates }}
-    if: always() && needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging' && needs.sdks.result == 'success' && needs.sign-updates.result == 'success' && (needs.cosign-updates.result == 'success' || needs.cosign-updates.result == 'skipped')
-    runs-on: ubuntu-24.04
+    if: always() && needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging' && needs.sdks.result == 'success' && needs.sign-updates.result == 'success' && needs.sign-updates.outputs.published == 'true' && (needs.cosign-updates.result == 'success' || needs.cosign-updates.result == 'skipped')
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -632,7 +687,7 @@ jobs:
   release:
     name: Release
     needs: [version, programs, platforms, sdks, pack-updates, sign-artifacts, npm]
-    if: ${{ !cancelled() && !failure() && needs.version.outputs.channel == 'production' }}
+    if: ${{ !cancelled() && !failure() && needs.version.outputs.channel == 'production' && inputs.dry_run != true }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
@@ -750,8 +805,8 @@ jobs:
   # no update metadata to publish.
   npm:
     name: Publish to npm
-    needs: [version, sdks, platforms, pack-updates, sign-artifacts]
-    if: ${{ !cancelled() && !failure() && needs.version.outputs.version != '' }}
+    needs: [version, sdks, platforms, sign-updates, pack-updates, sign-artifacts]
+    if: ${{ !cancelled() && !failure() && needs.version.outputs.version != '' && inputs.dry_run != true }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -761,6 +816,8 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       CHANNEL: ${{ needs.version.outputs.channel }}
       NPM_TAG: ${{ needs.version.outputs.npm_tag }}
+      # A staging build, or a release candidate before stable's first release, publishes no @unbrowse/updates.
+      WITH_UPDATES: ${{ needs.version.outputs.channel != 'staging' && needs.sign-updates.outputs.published == 'true' }}
     steps:
       # The publishing script only.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -769,6 +826,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/scripts
+            .github/tools/npm
             unbrowse-node/app/src/update.rs
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -784,7 +842,7 @@ jobs:
         with:
           name: release-artifacts
           path: release-artifacts
-      - if: needs.version.outputs.channel != 'staging'
+      - if: env.WITH_UPDATES == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: updates
@@ -802,7 +860,8 @@ jobs:
           python3 -I .github/scripts/artifact-hashes.py verify dist --expected "$HASHES"
           node .github/scripts/verify-artifact-manifest.mjs dist "$VERSION" "$HASHES" unbrowse-node/app/src/update.rs release-artifacts/release-artifacts.json
           python3 -I .github/scripts/artifact-hashes.py verify-files dist --expected "$FILES"
-          [ "$CHANNEL" = staging ] || python3 -I .github/scripts/artifact-hashes.py verify-files updates --expected "$UPDATES"
+          if [ "$CHANNEL" = production ] && [ "$WITH_UPDATES" != true ]; then echo "::error::a production release always publishes update metadata"; exit 1; fi
+          [ "$WITH_UPDATES" != true ] || python3 -I .github/scripts/artifact-hashes.py verify-files updates --expected "$UPDATES"
       # No registry-url: with one, setup-node writes an .npmrc whose token is a placeholder, and when npm's OIDC exchange
       # fails npm publishes with that placeholder and npm answers 404, which hides why. Without it npm says it couldn't
       # authenticate.
@@ -813,5 +872,44 @@ jobs:
         run: |
           export PATH="$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin:$PATH"
           set -- ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz"
-          [ "$CHANNEL" = staging ] || set -- "$@" ./updates/*.tgz
+          [ "$WITH_UPDATES" != true ] || set -- "$@" ./updates/*.tgz
           sh .github/scripts/npm-publish.sh "$VERSION" release.yml "$@"
+
+  # npm install unbrowse@next must never get a candidate the shipped release has passed: after a production release, or
+  # by hand (`next_to`), unbrowse's next tag and its platform packages' move up to the release when they are behind
+  # (unbrowse-core#629). npm authenticates dist-tags by trusted publishing, this workflow's own identity in the release
+  # environment: no token, and no secret in this job. Each package's trusted publisher needs "Allow npm dist-tag" on.
+  # By hand (`next_to`) it skips the version job, so the ref is named here: only a run on main moves the tag, as only a
+  # release merged into main ships.
+  npm-next:
+    name: Move npm's next tag up to the release
+    needs: [version, npm]
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.next_to != '' ||
+      needs.npm.result == 'success' && needs.version.outputs.channel == 'production' && inputs.dry_run != true) }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/tools/npm
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.2
+      # npm 12.2.0 or later takes dist-tags by trusted publishing; the lockfile pins 12.2.2.
+      - name: Install lockfile-pinned npm without lifecycle scripts
+        run: npm ci --ignore-scripts --prefix .github/tools/npm
+      - name: Move next up to the release
+        env:
+          VERSION: ${{ inputs.next_to || needs.version.outputs.version }}
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin:$PATH"
+          latest=$(npm view unbrowse dist-tags.latest)
+          if [ "$VERSION" != "$latest" ]; then echo "::error::$VERSION isn't npm's latest ($latest): next only moves up to a shipped release"; exit 1; fi
+          sh .github/scripts/npm-next-follows.sh "$VERSION" unbrowse

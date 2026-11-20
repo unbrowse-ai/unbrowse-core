@@ -475,9 +475,6 @@ pub struct BrowserManager {
     /// Origins visited during this session, used by save_state to collect cross-origin localStorage.
     visited_origins: HashSet<String>,
     next_tab_id: u32,
-    /// True when the CDP WebSocket is already scoped to a page target and
-    /// browser-level Target.* commands are not available.
-    direct_page: bool,
     /// Strict session-to-tab binding (`--pin-tab`). When enabled, the session
     /// never silently adopts another tab: if the bound tab goes away, page
     /// commands fail with a `tab_gone` error until the agent re-binds via
@@ -653,8 +650,7 @@ impl BrowserManager {
                 ignore_https_errors,
                 visited_origins: HashSet::new(),
                 next_tab_id: 1,
-                direct_page: false,
-                pin_tab: false,
+                    pin_tab: false,
                 bound_target_id: None,
                 bound_target_gone: None,
                 session_user_agent: None,
@@ -727,13 +723,7 @@ impl BrowserManager {
     }
 
     pub async fn connect_cdp(url: &str) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, None).await
-    }
-
-    /// Connect to a provider CDP proxy where the WebSocket IS the page session.
-    /// Skips browser-level Target.* commands that most proxies don't support.
-    pub async fn connect_cdp_direct(url: &str) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, true, None).await
+        Self::connect_cdp_inner(url).await
     }
 
 
@@ -760,7 +750,6 @@ impl BrowserManager {
             ignore_https_errors,
             visited_origins: HashSet::new(),
             next_tab_id: 1,
-            direct_page: false,
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
@@ -777,20 +766,9 @@ impl BrowserManager {
         Ok(manager)
     }
 
-    pub async fn connect_cdp_with_headers(
-        url: &str,
-        headers: Option<Vec<(String, String)>>,
-    ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, headers).await
-    }
-
-    async fn connect_cdp_inner(
-        url: &str,
-        direct_page: bool,
-        headers: Option<Vec<(String, String)>>,
-    ) -> Result<Self, String> {
+    async fn connect_cdp_inner(url: &str) -> Result<Self, String> {
         let ws_url = resolve_cdp_url(url).await?;
-        let client = Arc::new(CdpClient::connect_with_headers(&ws_url, headers).await?);
+        let client = Arc::new(CdpClient::connect_with_headers(&ws_url, None).await?);
         let mut manager = Self {
             client,
             browser_process: None,
@@ -802,7 +780,6 @@ impl BrowserManager {
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
             next_tab_id: 1,
-            direct_page,
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
@@ -810,22 +787,7 @@ impl BrowserManager {
             headless: true,
         };
 
-        let initialization = if direct_page {
-            let tab_id = manager.assign_tab_id();
-            manager.pages.push(PageInfo {
-                tab_id,
-                label: None,
-                target_id: "provider-page".to_string(),
-                session_id: String::new(),
-                url: String::new(),
-                title: String::new(),
-                target_type: "page".to_string(),
-            });
-            manager.active_page_index = 0;
-            manager.enable_domains_direct().await
-        } else {
-            manager.discover_and_attach_targets().await
-        };
+        let initialization = manager.discover_and_attach_targets().await;
         if let Err(error) = initialization {
             let _ = manager
                 .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
@@ -1188,30 +1150,6 @@ impl BrowserManager {
         Ok(())
     }
 
-    /// Enable domains on a direct page connection (no session_id needed).
-    async fn enable_domains_direct(&self) -> Result<(), String> {
-        self.client
-            .send_command_no_params("Page.enable", None)
-            .await?;
-        if crate::flags::console_capture_enabled() {
-            self.client
-                .send_command_no_params("Runtime.enable", None)
-                .await?;
-        }
-        let _ = self
-            .client
-            .send_command_no_params("Runtime.runIfWaitingForDebugger", None)
-            .await;
-        self.client
-            .send_command_no_params("Network.enable", None)
-            .await?;
-        let _ = self
-            .client
-            .send_command_no_params("WebMCP.enable", None)
-            .await;
-        Ok(())
-    }
-
     pub fn active_session_id(&self) -> Result<&str, String> {
         self.check_bound()?;
         self.pages
@@ -1561,10 +1499,6 @@ impl BrowserManager {
         Ok(())
     }
 
-    pub fn has_pages(&self) -> bool {
-        !self.pages.is_empty()
-    }
-
     pub fn default_timeout_ms(&self) -> u64 {
         self.default_timeout_ms
     }
@@ -1636,13 +1570,32 @@ impl BrowserManager {
             .map(|page| page.session_id.as_str())
     }
 
+    /// A manager over an already connected client, for tests that serve CDP from a mock socket. It counts as attached
+    /// (`is_cdp_connection`), since no process of its own was launched.
+    #[cfg(test)]
+    pub(crate) fn for_test(client: CdpClient, ws_url: String) -> Self {
+        Self {
+            client: Arc::new(client),
+            browser_process: None,
+            ws_url,
+            pages: Vec::new(),
+            active_page_index: 0,
+            default_timeout_ms: 25_000,
+            download_path: None,
+            ignore_https_errors: false,
+            visited_origins: HashSet::new(),
+            next_tab_id: 1,
+            pin_tab: false,
+            bound_target_id: None,
+            bound_target_gone: None,
+            session_user_agent: None,
+            headless: true,
+        }
+    }
+
     /// Returns true if this manager was connected via CDP (as opposed to local launch).
     pub fn is_cdp_connection(&self) -> bool {
         self.browser_process.is_none()
-    }
-
-    pub fn is_direct_page_connection(&self) -> bool {
-        self.direct_page
     }
 
     /// Ensures the browser has at least one page. If `pages` is empty, creates a new
@@ -1702,18 +1655,6 @@ impl BrowserManager {
     // -----------------------------------------------------------------------
     // Tab management
     // -----------------------------------------------------------------------
-
-    /// Checks if `active_page_index` is still valid and adjusts it if not
-    /// (e.g., after a tab was closed).
-    pub fn update_active_page_if_needed(&mut self) {
-        if self.pages.is_empty() {
-            self.active_page_index = 0;
-            return;
-        }
-        if self.active_page_index >= self.pages.len() {
-            self.active_page_index = self.pages.len() - 1;
-        }
-    }
 
     fn update_active_page_after_removal(&mut self, removed_index: usize) {
         self.active_page_index = active_page_index_after_removal(
@@ -1797,11 +1738,6 @@ impl BrowserManager {
     /// Returns true iff a tab already carries the given label.
     pub fn has_label(&self, label: &str) -> bool {
         self.pages.iter().any(|p| p.label.as_deref() == Some(label))
-    }
-
-    /// Unbrowse fork: the active tab's label, if it has one.
-    pub fn active_label(&self) -> Option<&str> {
-        self.pages.get(self.active_page_index).and_then(|p| p.label.as_deref())
     }
 
     /// Unbrowse fork: names the active tab `label` when nobody has it yet: an unlabelled tab showing
@@ -2300,18 +2236,6 @@ impl BrowserManager {
             .to_string())
     }
 
-    pub async fn remove_script_to_evaluate(&self, identifier: &str) -> Result<(), String> {
-        let session_id = self.active_session_id()?;
-        self.client
-            .send_command(
-                "Page.removeScriptToEvaluateOnNewDocument",
-                Some(json!({ "identifier": identifier })),
-                Some(session_id),
-            )
-            .await?;
-        Ok(())
-    }
-
     pub async fn tab_switch_by_id(
         &mut self,
         tab_id: u32,
@@ -2635,7 +2559,6 @@ async fn initialize_lightpanda_manager(
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
             next_tab_id: 1,
-            direct_page: false,
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
@@ -2745,7 +2668,6 @@ async fn initialize_obscura_manager(
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
             next_tab_id: 1,
-            direct_page: false,
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
@@ -3554,7 +3476,6 @@ mod tests {
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
             next_tab_id: 100,
-            direct_page: false,
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
@@ -3615,7 +3536,6 @@ mod tests {
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
             next_tab_id: 1,
-            direct_page: false,
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
@@ -3709,20 +3629,16 @@ mod tests {
         (url, server)
     }
 
-    async fn assert_failed_external_initialization(
-        fail_method: &'static str,
-        direct: bool,
-        existing: bool,
-    ) {
+    async fn assert_failed_external_initialization(fail_method: &'static str, existing: bool) {
         let (url, server) = initialization_server(fail_method, existing, 2, false).await;
-        let error = BrowserManager::connect_cdp_inner(&url, direct, None)
+        let error = BrowserManager::connect_cdp_inner(&url)
             .await
             .err()
             .expect("initialization should fail");
         assert!(error.contains("injected initialization failure"), "{error}");
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
-            BrowserManager::connect_cdp_inner(&url, direct, None),
+            BrowserManager::connect_cdp_inner(&url),
         )
         .await
         .expect("retry should succeed after cleanup")
@@ -3734,10 +3650,10 @@ mod tests {
     }
 
     macro_rules! failed_initialization_test {
-        ($name:ident, $method:literal, $direct:literal, $existing:literal) => {
+        ($name:ident, $method:literal, $existing:literal) => {
             #[tokio::test]
             async fn $name() {
-                assert_failed_external_initialization($method, $direct, $existing).await;
+                assert_failed_external_initialization($method, $existing).await;
             }
         };
     }
@@ -3745,79 +3661,51 @@ mod tests {
     failed_initialization_test!(
         test_failed_discover_disconnects,
         "Target.setDiscoverTargets",
-        false,
         false
     );
     failed_initialization_test!(
         test_failed_get_targets_disconnects,
         "Target.getTargets",
-        false,
         false
     );
     failed_initialization_test!(
         test_failed_create_target_disconnects,
         "Target.createTarget",
-        false,
         false
     );
     failed_initialization_test!(
         test_failed_attach_disconnects,
         "Target.attachToTarget",
-        false,
-        false
-    );
-    failed_initialization_test!(
-        test_failed_direct_page_disconnects,
-        "Page.enable",
-        true,
         false
     );
     failed_initialization_test!(
         test_failed_new_page_page_disconnects,
         "Page.enable",
-        false,
         false
     );
     failed_initialization_test!(
         test_failed_existing_page_page_disconnects,
         "Page.enable",
-        false,
         true
-    );
-    failed_initialization_test!(
-        test_failed_direct_runtime_disconnects,
-        "Runtime.enable",
-        true,
-        false
     );
     failed_initialization_test!(
         test_failed_new_page_runtime_disconnects,
         "Runtime.enable",
-        false,
         false
     );
     failed_initialization_test!(
         test_failed_existing_page_runtime_disconnects,
         "Runtime.enable",
-        false,
         true
-    );
-    failed_initialization_test!(
-        test_failed_direct_network_disconnects,
-        "Network.enable",
-        true,
-        false
     );
     failed_initialization_test!(
         test_failed_new_page_network_disconnects,
         "Network.enable",
-        false,
         false
     );
     failed_initialization_test!(
         test_failed_existing_page_network_disconnects,
         "Network.enable",
-        false,
         true
     );
 
@@ -3832,12 +3720,12 @@ mod tests {
         }
         let (url, server) = initialization_server("Network.enable", false, 2, false).await;
         assert!(
-            BrowserManager::connect_cdp_inner(&url, false, None).await.is_err(),
+            BrowserManager::connect_cdp_inner(&url).await.is_err(),
             "the first connection fails at Network.enable"
         );
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
-            BrowserManager::connect_cdp_inner(&url, false, None),
+            BrowserManager::connect_cdp_inner(&url),
         )
         .await
         .expect("the retry connects in time")
@@ -4233,6 +4121,8 @@ mod tests {
     #[tokio::test]
     async fn a_shared_browser_stays_until_the_last_daemon_leaves() {
         use std::os::unix::fs::PermissionsExt;
+        // It points the runtime browser elsewhere for the whole process: no other test may launch it meanwhile.
+        let _runtime_browser = crate::test_utils::RUNTIME_BROWSER.lock().await;
         let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_RUNTIME_DIR"]);
         let runtime = tempfile::tempdir().unwrap();
         guard.set("AGENT_BROWSER_RUNTIME_DIR", runtime.path().to_str().unwrap());

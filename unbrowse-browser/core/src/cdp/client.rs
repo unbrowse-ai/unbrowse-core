@@ -20,6 +20,13 @@ use tokio_tungstenite::Connector;
 use super::types::{CdpCommand, CdpError, CdpEvent, CdpMessage};
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<CdpMessage>>>>;
+/// Unbrowse fork: the session each waiting call was sent to, so a renderer that crashes can end the calls waiting on
+/// it at once instead of leaving each to its timeout.
+type WaitingOn = Arc<std::sync::Mutex<HashMap<u64, String>>>;
+
+/// The prefix of the error a call gets when its tab's renderer crashed while it waited (the CLI reads it as the code
+/// `tab_crashed`).
+pub const TAB_CRASHED_WHILE_WAITING: &str = "tab_crashed: the renderer of this tab crashed while the command waited";
 type WsTx = Arc<
     Mutex<
         futures_util::stream::SplitSink<
@@ -269,6 +276,7 @@ pub struct CdpClient {
     cancel_tx: watch::Sender<bool>,
     next_id: AtomicU64,
     pending: PendingMap,
+    waiting_on: WaitingOn,
     event_tx: broadcast::Sender<CdpEvent>,
     raw_tx: broadcast::Sender<RawCdpMessage>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
@@ -284,6 +292,7 @@ pub struct CdpClient {
 /// it via `done`.
 struct PendingGuard {
     pending: PendingMap,
+    waiting_on: WaitingOn,
     id: u64,
     done: bool,
 }
@@ -293,6 +302,7 @@ impl Drop for PendingGuard {
         if self.done {
             return;
         }
+        self.waiting_on.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
         let pending = self.pending.clone();
         let id = self.id;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -364,6 +374,7 @@ impl CdpClient {
         let ws_tx = Arc::new(Mutex::new(ws_tx));
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let waiting_on: WaitingOn = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let (event_tx, _) = broadcast::channel(4096);
         let (raw_tx, _) = broadcast::channel(4096);
         let closed = Arc::new(AtomicBool::new(false));
@@ -372,6 +383,7 @@ impl CdpClient {
         let method_taps: MethodTaps = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let pending_clone = pending.clone();
+        let waiting_clone = waiting_on.clone();
         let event_tx_clone = event_tx.clone();
         let raw_tx_clone = raw_tx.clone();
         let closed_reader = closed.clone();
@@ -465,11 +477,46 @@ impl CdpClient {
 
                 if let Some(id) = parsed.id {
                     // Response to a command
+                    waiting_clone.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                     let mut pending = pending_clone.lock().await;
                     if let Some(tx) = pending.remove(&id) {
                         let _ = tx.send(parsed);
                     }
                 } else if let Some(ref method) = parsed.method {
+                    // Unbrowse fork: a crashed renderer answers nothing more, so every call still waiting on its
+                    // session ends now, with the crash, instead of at its timeout.
+                    if method == "Inspector.targetCrashed" {
+                        if let Some(sid) = parsed.session_id.as_deref() {
+                            let ids: Vec<u64> = {
+                                let mut waiting = waiting_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                let ids: Vec<u64> =
+                                    waiting.iter().filter(|(_, s)| s.as_str() == sid).map(|(id, _)| *id).collect();
+                                for id in &ids {
+                                    waiting.remove(id);
+                                }
+                                ids
+                            };
+                            if !ids.is_empty() {
+                                let mut pending = pending_clone.lock().await;
+                                for id in ids {
+                                    if let Some(tx) = pending.remove(&id) {
+                                        let _ = tx.send(CdpMessage {
+                                            id: Some(id),
+                                            result: None,
+                                            error: Some(CdpError {
+                                                code: None,
+                                                message: TAB_CRASHED_WHILE_WAITING.to_string(),
+                                                data: None,
+                                            }),
+                                            method: None,
+                                            params: None,
+                                            session_id: Some(sid.to_string()),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Event
                     let event = CdpEvent {
                         method: method.clone(),
@@ -547,6 +594,7 @@ impl CdpClient {
             cancel_tx,
             next_id: AtomicU64::new(1),
             pending,
+            waiting_on,
             event_tx,
             raw_tx,
             reader_handle: Mutex::new(Some(reader_handle)),
@@ -639,6 +687,7 @@ impl CdpClient {
         // Cleans up the pending entry if this future is cancelled mid-await (#1528).
         let mut guard = PendingGuard {
             pending: self.pending.clone(),
+            waiting_on: self.waiting_on.clone(),
             id,
             done: false,
         };
@@ -649,9 +698,11 @@ impl CdpClient {
             let mut pending = self.pending.lock().await;
             pending.insert(id, tx);
             drop(pending);
+            if let Some(sid) = cmd.session_id.as_deref() {
+                self.waiting_on.lock().unwrap_or_else(|e| e.into_inner()).insert(id, sid.to_string());
+            }
             if let Err(error) = ws_tx.send(Message::Text(json)).await {
                 self.pending.lock().await.remove(&id);
-                guard.done = true;
                 return Err(format!("Failed to send CDP command: {}", error));
             }
         }
@@ -668,11 +719,16 @@ impl CdpClient {
             Err(_) => {
                 guard.done = true;
                 self.pending.lock().await.remove(&id);
+                self.waiting_on.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                 return Err(format!("CDP command timed out: {}", method));
             }
         };
+        self.waiting_on.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 
         if let Some(error) = response.error {
+            if error.message.starts_with(TAB_CRASHED_WHILE_WAITING) {
+                return Err(error.message);
+            }
             return Err(format!("CDP error ({}): {}", method, error));
         }
 
@@ -1048,6 +1104,85 @@ mod tests {
             .unwrap();
         assert_eq!(second["value"], "ok");
 
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    /// A call waiting on a tab whose renderer crashes ends at once with the crash; a call waiting on another tab is
+    /// untouched and still gets its answer; nothing is left waiting on the crashed tab.
+    #[tokio::test]
+    async fn a_call_waiting_on_a_tab_that_crashes_ends_with_the_crash_and_only_that_tab() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // A crash on a tab nothing waits on, and one that names no tab: neither ends anything.
+            for crash in [
+                json!({"method": "Inspector.targetCrashed", "params": {}, "sessionId": "idle"}),
+                json!({"method": "Inspector.targetCrashed", "params": {}}),
+            ] {
+                ws.send(Message::Text(crash.to_string())).await.unwrap();
+            }
+            let mut ids = std::collections::HashMap::new();
+            for _ in 0..2 {
+                let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let msg: Value = serde_json::from_str(&text).unwrap();
+                ids.insert(msg["sessionId"].as_str().unwrap().to_string(), msg["id"].as_u64().unwrap());
+            }
+            ws.send(Message::Text(
+                json!({"method": "Inspector.targetCrashed", "params": {}, "sessionId": "crashing"}).to_string(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(json!({"id": ids["alive"], "result": {"value": 1}}).to_string()))
+                .await
+                .unwrap();
+            let _ = ws.next().await;
+        });
+        let client = CdpClient::connect(&url).await.unwrap();
+        let started = std::time::Instant::now();
+        let (crashed, alive) = tokio::join!(
+            client.send_command_no_params("Runtime.evaluate", Some("crashing")),
+            client.send_command_no_params("Runtime.evaluate", Some("alive")),
+        );
+        let error = crashed.unwrap_err();
+        assert!(error.starts_with(TAB_CRASHED_WHILE_WAITING), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        assert_eq!(alive.unwrap()["value"], 1);
+        assert!(client.waiting_on.lock().unwrap().is_empty(), "nothing waits after both ended");
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    /// A call that times out, and one whose caller stops waiting, leave nothing in the waiting-on map.
+    #[tokio::test]
+    async fn a_call_that_ends_without_an_answer_leaves_nothing_waiting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Two calls it never answers, then it holds the line until the client closes it.
+            for _ in 0..2 {
+                let _ = ws.next().await;
+            }
+            let _ = ws.next().await;
+        });
+        let client = CdpClient::connect(&url).await.unwrap();
+        let timed_out = client
+            .send_command_within("Runtime.evaluate", None, Some("quiet"), Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(timed_out.starts_with("CDP command timed out"), "{timed_out}");
+        assert!(client.waiting_on.lock().unwrap().is_empty(), "a timed-out call leaves nothing waiting");
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(100),
+            client.send_command_no_params("Runtime.evaluate", Some("quiet")),
+        )
+        .await;
+        assert!(dropped.is_err(), "the caller stopped waiting");
+        assert!(client.waiting_on.lock().unwrap().is_empty(), "a dropped call leaves nothing waiting");
         client.close().await;
         server.await.unwrap();
     }

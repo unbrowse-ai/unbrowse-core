@@ -1118,6 +1118,16 @@ class CorrectAnswerTests(unittest.TestCase):
         got = self.judged("bangkok", {"results": [listing(n, f"4.{n}") for n in range(9)]}, {"results": [listing(n + 50, f"3.{n}") for n in range(9)]})
         self.assertEqual(got, ("ok_but_wrong", "records_known_only_by_ids"))
 
+    def test_places_in_nested_arrays_are_read_by_what_they_say(self):
+        # Google Maps' `/search?tbm=map` answers in arrays of arrays, the ask said back first (UNB-165, 16 Nov 2026).
+        place = lambda fid, name, kind, area: [None, [fid, name, [None, None, 25.03, 121.56], None, [kind]], area, None]
+        shops = [["bookstore taipei", [[None, "UOz6", ["bookstore taipei", 0]]]], [place("0x1:0x2", "Eslite Spectrum Taipei Station Store", "Book store", "Taipei City, Taiwan 100"), place("0x3:0x4", "TSUTAYA BOOKSTORE Xinyi Store", "Book store", "Taipei City, Taiwan 110")]]
+        trails = [["hiking trail", [[None, "Vez6", ["hiking trail", 0]]]], [place("0x5:0x6", "Clementi Nature Trail", "Hiking area", "Singapore 596470"), place("0x7:0x8", "MacRitchie Nature Trail", "Hiking area", "Singapore 298735")]]
+        read = read_answer(shops)
+        self.assertIn("Eslite Spectrum Taipei Station Store", read["lines"])
+        self.assertEqual(self.judged("bookstore taipei", shops, trails), ("pass", None))
+        self.assertEqual(self.judged("hiking trail", trails, shops), ("pass", None))
+
     def test_ids_that_mention_the_query_are_still_no_stays(self):
         listing = lambda n: {"id": f"bangkok{n}"}
         self.assertEqual(self.judged("bangkok", {"results": [listing(n) for n in range(9)]}, {"results": [{"id": f"x{n}"} for n in range(9)]})[1], "records_known_only_by_ids")
@@ -1947,8 +1957,11 @@ class ScratchScriptRefusalTests(unittest.TestCase):
 
 
 FAKE_NODE = r"""#!/bin/sh
-# A stand-in for a debug node: says a key to `agent new`, writes the environment it was started with, answers health.
-if [ "$1" = agent ]; then echo "unb_fake_token_for_tests"; exit 0; fi
+# A stand-in for a debug node: names the agent's number to `agent new` as the node does, says a key to `agent token <n>`,
+# writes the environment it was started with, answers health.
+if [ "$1 $2" = "agent new" ]; then echo 'export UNBROWSE_AGENT_TOKEN="$(/x/debug/unbrowse-node agent token 1)"'; exit 0; fi
+if [ "$1 $2 $3" = "agent token 1" ]; then echo "unb_fake_token_for_tests"; exit 0; fi
+if [ "$1" = agent ]; then exit 1; fi
 env > "$UNBROWSE_HOME/node.env"
 exec /usr/bin/python3 -c '
 import http.server, json, os
@@ -2024,6 +2037,17 @@ class ScratchScriptGuardTests(unittest.TestCase):
         subprocess.run([str(run / "guard-chrome"), "--headless", "--user-data-dir=/x/profiles/1b4e28ba-2fa1-11d2-883f-0016d3cca427"])
         self.assertIn("PROGRAM_RAN --session browse_shop_test open", self.ran(folder))
         self.assertIn("CHROME_RAN --headless", self.ran(folder))
+
+    def test_the_script_leaves_no_copy_of_itself_behind_the_node(self):
+        # The node it started runs on; the script that started it does not. A copy left waiting per node started was the
+        # `scratch-node.sh` shells a day of restarts left behind.
+        _, run = self.start()
+        self.node_env(run)
+        left = subprocess.run(["ps", "-A", "-o", "command="], capture_output=True, text=True).stdout
+        self.assertEqual([l for l in left.splitlines() if "scratch-node.sh" in l and str(run) in l], [])
+        node = (run / "node.pid").read_text().strip()
+        parent = subprocess.run(["ps", "-o", "command=", "-p", subprocess.run(["ps", "-o", "ppid=", "-p", node], capture_output=True, text=True).stdout.strip()], capture_output=True, text=True).stdout
+        self.assertNotIn("scratch-node.sh", parent, "the node's parent is no copy of the script")
 
     def test_a_node_nobody_named_a_model_for_gets_no_clef_key(self):
         _, run = self.start()

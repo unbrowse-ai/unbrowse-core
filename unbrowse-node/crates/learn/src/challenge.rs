@@ -108,18 +108,10 @@ pub fn page_or_body<'a>(html: &'a str, body: &'a str, cut: bool) -> &'a str {
 /// path says what it is (`verify::challenge_response`), or a container carrying the widget's public key
 /// (`data-sitekey`, the attribute every widget mounts on, whatever its frame does). A property of the page, not a
 /// vendor's name.
-pub fn asks_a_person(html: &str, at: &url::Url) -> bool {
-    if crate::page::a_door(200, html, at) {
-        return true;
-    }
-    let doc = scraper::Html::parse_document(html);
-    if scraper::Selector::parse("[data-sitekey]").is_ok_and(|s| doc.select(&s).next().is_some()) {
-        return true;
-    }
-    // Another site's frame is a check's widget on a page that is nothing else. A page that links around its own
-    // site is a page of the site, and the frames other sites fill on it are its adverts: read as widgets, every
-    // page that carries an advert asked for a person, and a walk that had got through was given up.
-    let links_around = scraper::Selector::parse("a[href]").is_ok_and(|a| {
+/// Whether a page links to five or more other pages of its own site: a page of the site, not one that stands in
+/// front of it.
+fn links_around(doc: &scraper::Html, at: &url::Url) -> bool {
+    scraper::Selector::parse("a[href]").is_ok_and(|a| {
         doc.select(&a)
             .filter_map(|l| l.value().attr("href"))
             .filter(|h| !h.starts_with('#'))
@@ -129,7 +121,38 @@ pub fn asks_a_person(html: &str, at: &url::Url) -> bool {
             .collect::<std::collections::BTreeSet<_>>()
             .len()
             >= 5
-    });
+    })
+}
+
+/// Whether a page is a page of its site that carries a check's widget among its own content (a sign-up form with a
+/// person check before its submit): it shows a widget (`shows_a_widget`), is no door (`page::a_door`), and asks for
+/// something a person types or links around its own site. Such a page is the page asked for, with a check on it; a
+/// page that is only the check stands in front of the page.
+pub fn a_page_with_a_check(html: &str, at: &url::Url) -> bool {
+    if crate::page::a_door(200, html, at) || !shows_a_widget(html, at) {
+        return false;
+    }
+    let doc = scraper::Html::parse_document(html);
+    let asks = scraper::Selector::parse("input:not([type=hidden]):not([type=checkbox]):not([type=radio]), textarea, select").is_ok_and(|s| doc.select(&s).next().is_some());
+    asks || links_around(&doc, at)
+}
+
+pub fn asks_a_person(html: &str, at: &url::Url) -> bool {
+    crate::page::a_door(200, html, at) || shows_a_widget(html, at)
+}
+
+/// Whether a page shows a check's widget (the second half of `asks_a_person`): a container carrying the widget's
+/// public key, the site's own frame at an address whose path says what it is, or another site's frame on a page that
+/// is nothing else. A door that only waits on its own code shows none: it moves on by itself.
+pub fn shows_a_widget(html: &str, at: &url::Url) -> bool {
+    let doc = scraper::Html::parse_document(html);
+    if scraper::Selector::parse("[data-sitekey]").is_ok_and(|s| doc.select(&s).next().is_some()) {
+        return true;
+    }
+    // Another site's frame is a check's widget on a page that is nothing else. A page that links around its own
+    // site is a page of the site, and the frames other sites fill on it are its adverts: read as widgets, every
+    // page that carries an advert asked for a person, and a walk that had got through was given up.
+    let links_around = links_around(&doc, at);
     let Ok(sel) = scraper::Selector::parse("iframe[src], frame[src]") else { return false };
     doc.select(&sel)
         .filter_map(|f| f.value().attr("src"))
@@ -169,6 +192,41 @@ mod tests {
 
     /// A page that is only a script and a check asks for a person; so does one that frames another site; a page with a
     /// form and links does not.
+    /// Each step reads as the browse command it amounts to, which the rules an agent's commands cross are written
+    /// for, and says what it did in a line: waiting and saying done only look at the page, as a picture does.
+    #[test]
+    fn each_step_is_the_command_it_amounts_to_and_says_what_it_did() {
+        let long = "x".repeat(80);
+        let steps = [
+            (Act::Click(12.4, 33.6), "click", "clicked (12,34)".to_string()),
+            (Act::Drag((1.0, 2.0), (310.2, 2.0)), "drag", "dragged (1,2) to (310,2)".to_string()),
+            (Act::Type(long.clone()), "type", format!("typed {:?}", &long[..60])),
+            (Act::Press("Enter".into()), "press", "pressed Enter".to_string()),
+            (Act::Wait(500), "screenshot", "waited 500ms".to_string()),
+            (Act::Done, "screenshot", "done".to_string()),
+        ];
+        for (act, command, said) in steps {
+            assert_eq!((act.command(), act.said()), (command, said), "{act:?}");
+        }
+    }
+
+    /// A page of the site with a check's widget among its own content (a sign-up form with a person check before its
+    /// submit) is the page asked for, with a check on it: it asks for something typed, or links around its own site.
+    /// A widget alone, or a form with no widget, is not such a page.
+    #[test]
+    fn a_form_with_a_check_on_it_is_the_page_asked_for() {
+        let at = url::Url::parse("https://site.example/signup").unwrap();
+        let widget = "<div class=\"cf-turnstile\" data-sitekey=\"1x000\"></div>";
+        let form = format!("<html><body><h1>Create your account</h1><form><input type=email name=email><input type=password name=pw>{widget}<button>Sign up</button></form></body></html>");
+        assert!(a_page_with_a_check(&form, &at));
+        let links: String = (0..8).map(|n| format!("<a href=\"/topic/{n}\">Topic {n}</a>")).collect();
+        assert!(a_page_with_a_check(&format!("<html><body><nav>{links}</nav><p>Vote below</p>{widget}</body></html>"), &at), "a page that links around its site");
+        assert!(!a_page_with_a_check(&format!("<html><body>{widget}</body></html>"), &at), "the widget alone stands in front of the page");
+        assert!(!a_page_with_a_check("<html><body><form><input type=email name=email><button>Go</button></form></body></html>", &at), "no widget, no check");
+        let hidden = format!("<html><body><form><input type=hidden name=t value=1><input type=checkbox name=c>{widget}</form></body></html>");
+        assert!(!a_page_with_a_check(&hidden, &at), "a hidden field or a box is nothing a person types");
+    }
+
     #[test]
     fn a_page_that_asks_for_a_person_is_read_from_the_page() {
         let at = url::Url::parse("https://site.example/").unwrap();

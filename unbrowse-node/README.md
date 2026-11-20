@@ -101,11 +101,11 @@ unbrowse-node passkey import bitwarden.json                 # passkeys alone (un
   reads the app's Play Store listing for the sites it links to, and takes the one whose Digital Asset Links file
   (`/.well-known/assetlinks.json`) names the app, and its signing certificate where the export kept it, as sharing its
   logins (`get_login_creds`). Only those public pages are fetched, with no login in the request. An app no site claims
-  that way, or that two sites claim, is left out and counted. Where a password goes: the system's keystore when the
-  root key is there (the Keychain, Credential Manager, the Secret Service); on a node that keeps its root key in a
-  file (a Linux machine with no desktop session, or a dev build) it is sealed under that key in
-  `~/.unbrowse/vault.sealed.json` (XChaCha20-Poly1305, bound to its login), so a headless node imports and signs in
-  too. On a Mac over SSH the login Keychain is locked: `security unlock-keychain` first.
+  that way, or that two sites claim, is left out and counted. Where a password goes: sealed under the root key
+  (XChaCha20-Poly1305, bound to its login), in `~/.unbrowse/vault.sealed.keychain.json` when the root key is in the
+  system's keystore and in `~/.unbrowse/vault.sealed.json` when it is in a file (a Linux machine with no desktop
+  session, or a dev build). The keystore holds only the root key, read once a run, so the vault unlocks once and no
+  call asks again (`vault.unlock-once`); a headless node imports and signs in too. On a Mac over SSH the login Keychain is locked: `security unlock-keychain` first.
 - **Cookies.** One host at a time, on your word. Without `--from`, the node reads the browser chosen in Settings: it
   copies that browser's cookie store into a throwaway profile, opens it headless and asks it for its cookies, so the
   browser decrypts them and the node never reads the store itself. With `--from`, it reads a file: a cookie
@@ -158,7 +158,7 @@ picture cannot settle — a password, a one-time code — is the owner's, below.
 
 - Only the owner's window drives the page: the commands are `/owner/hands*`, behind the owner's token. An agent can
   only ask.
-- The owner's first click or key takes the page: agents' commands on that site wait until it's given back.
+- The owner's first click or key takes the page: agents still read it (snapshot, screenshot, its address, title and text), and every command that would change it waits until it's given back.
 - What the owner types into a password or one-time-code field (or a frame from another site that the page can't
   see into) leaves the walk record before the form can send it, and anything the browser returns to an agent says
   `[typed by the owner]` instead. No agent script runs on that page while it may hold it. Nothing typed is logged.
@@ -172,8 +172,8 @@ picture cannot settle — a password, a one-time code — is the owner's, below.
 
 - **Passwords and one-time codes.** Agents name a login as `vault:<site>:<account>` and its two-step code as
   `vault:code:<site>:<account>`; the node types the password or makes the code itself, only into a field whose page
-  and frame are on that login's site. Walk records and routes keep the reference. A stored password is in the
-  system's keystore, or sealed in `vault.sealed.json` on a node whose root key is in a file. See
+  and frame are on that login's site. Walk records and routes keep the reference. A stored password is sealed
+  under the root key (`vault.sealed.keychain.json`, or `vault.sealed.json` on a node whose root key is in a file). See
   [`SECURITY.md`](../SECURITY.md#how-the-node-keeps-secrets).
 - **Cards.** Agents fill a card's fields as `vault:card:<label>:<field>`; the node types them itself, into a page
   that came over https and a field whose frame is on that page's site. Every checkout page asks the owner first, in the window,
@@ -320,7 +320,7 @@ code is `app/src/telemetry.rs`; the worker that takes the events is [`unbrowse-t
 
 A failed call is never reported on the chain. A route call or paid fetch that ran and failed is counted here instead
 (`route_failed`, or `fetch_failed` for a paid fetch of another identity's entry), by its kind of failure alone. With
-bug reports on (`unbrowse-node reports on`), a failed call of a route made from another contributor's body is also
+bug reports on (the default; `unbrowse-node reports off` stops them), a failed call of a route made from another contributor's body is also
 filed by the node as an issue on unbrowse-ai/unbrowse: its kind of failure, step and status and the route's shape,
 never what the site said, at most once a day for one problem.
 
