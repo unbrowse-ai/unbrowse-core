@@ -2291,6 +2291,7 @@ mod tests {
             on_load: false,
             foreign: false,
             held: Vec::new(),
+            fallbacks: Vec::new(),
             reads_page: false,
         };
         let graph = unbrowse_learn::Graph { steps: vec![step], ..Default::default() };
@@ -2332,6 +2333,7 @@ mod tests {
             on_load: false,
             foreign: false,
             held: Vec::new(),
+            fallbacks: Vec::new(),
             reads_page: false,
         };
         assert!(only_its_site(&[step("https://www.shop.example/api")], "shop.example").is_ok());
