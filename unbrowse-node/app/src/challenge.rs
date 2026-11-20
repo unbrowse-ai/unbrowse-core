@@ -57,6 +57,36 @@ pub fn act_quick(who: &str, site: &str, session: &str, act: Act) -> Result<Value
     show(who, site, session, "", Some(act), true)
 }
 
+/// Several hand steps over ONE browser attachment, no picture or page read between them: a captcha grid's clicks and
+/// its Confirm land in a single fast call, inside a short WAF timer that a round-trip per click would outrun. The
+/// reply says what was done; a `look` afterwards reads the page.
+pub fn batch(who: &str, site: &str, session: &str, steps: Vec<Act>) -> Result<Value, String> {
+    let site = if !site.trim().is_empty() {
+        unbrowse_learn::identity::site_of(site.trim())
+    } else {
+        crate::browse::last_site(session).ok_or("no page is open: give url, or open one with unbrowse_browse")?
+    };
+    crate::browse::in_the_sites_turn(&site.clone(), format!("a challenge batch for {who}"), || {
+        for a in &steps {
+            crate::browse::page_policy(&site, session, &vec![a.command().to_string()])?;
+        }
+        let tab = crate::browse::tab_of(session);
+        let cdp = crate::browse::cdp_of(&site).ok_or_else(|| format!("{site}'s browser isn't open: it opens when an agent browses the site"))?;
+        let target = crate::browse::target_of(&site, &tab).ok_or("the session's tab isn't open in that browser")?;
+        let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+        let opened = rt.block_on(open(&cdp, &target))?;
+        let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title };
+        let mut done = Vec::new();
+        for a in &steps {
+            match take(&mut page, a) {
+                Ok(()) => { note(&site, session, a.said()); done.push(a.said()); }
+                Err(e) => { note(&site, session, format!("{} failed: {e}", a.said())); done.push(format!("{} failed: {e}", a.said())); }
+            }
+        }
+        Ok(json!({ "site": site, "said": done, "asks": Value::Null, "quick": true, "batched": steps.len() }))
+    })
+}
+
 fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>, quick: bool) -> Result<Value, String> {
     let site = if !url.trim().is_empty() {
         // The page to meet is opened in the session's own tab, as the agent would have opened it.
