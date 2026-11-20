@@ -2124,17 +2124,12 @@ impl Graph {
     /// from `n` is one the page signs that way, `n`'s answer is not needed at all.
     pub fn feeds_later(&self, n: usize) -> bool {
         let Some(ex) = self.steps.get(n).map(|s| s.exchange) else { return false };
-        let signed_by_page = |s: &Step| {
-            self.page.is_some() && s.is_page_signed()
-        };
+        // A value read from this step's answer (`Class::Derived`) needs the answer wherever it sits — a header or a
+        // body pointer as much as a path — even when the later step is the page's own signed call. The signing bridge
+        // re-makes the page's *computed* values, but a value read from the site's response comes from a call the route
+        // must make; skip its source and the later call has nothing to read.
         self.steps.iter().skip(n + 1).any(|s| {
-            let reads = |f: &Field| matches!(&f.class, Class::Derived { origin } if origin.exchange == ex);
-            let reads_address = |f: &Field| reads(f) && matches!(f.loc, Loc::Path(_));
-            if signed_by_page(s) {
-                s.fields.iter().any(reads_address)
-            } else {
-                s.fields.iter().any(reads)
-            }
+            s.fields.iter().any(|f| matches!(&f.class, Class::Derived { origin } if origin.exchange == ex))
         })
     }
 
@@ -2292,6 +2287,37 @@ mod tests {
         assert!(graph.feeds_later(0), "b reads its answer");
         assert!(!graph.feeds_later(1), "nothing after b reads it");
         assert!(!graph.feeds_later(2), "the target feeds nothing");
+    }
+
+    /// A value a later step reads from an earlier answer needs that answer wherever the value sits — a header as much
+    /// as a path — even when the later step is the page's own signed call. The signing bridge re-makes the page's
+    /// *computed* values, but a value read from the site's response (a tenant id, a business unit) comes from a call
+    /// the route must make: skip its source and the signed call has nothing to read.
+    #[test]
+    fn a_page_signed_step_that_reads_a_header_from_an_earlier_answer_still_needs_its_source() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "page": "https://shop.example/search?q={q}",
+            "steps": [
+                { "exchange": 4, "method": "GET", "status": 200, "url": "https://shop.example/api/bootstrap", "needs_browser": false, "fields": [] },
+                { "exchange": 5, "method": "GET", "status": 200, "url": "https://shop.example/api/search", "needs_browser": false, "page_signed": true,
+                  "fields": [{ "loc": { "in": "header", "key": "x-o-bu" }, "class": "derived",
+                               "origin": { "exchange": 4, "url": "https://shop.example/api/bootstrap", "at": { "from": "json", "pointer": "/bu" } } }] }
+            ],
+            "provisional": false
+        }))
+        .unwrap();
+        assert!(graph.feeds_later(0), "the signed search reads bootstrap's answer into a header; its source is not optional");
+        // A page-signed step that reads nothing from the source still leaves it the page's own.
+        let alone: Graph = serde_json::from_value(serde_json::json!({
+            "page": "https://shop.example/search?q={q}",
+            "steps": [
+                { "exchange": 4, "method": "GET", "status": 200, "url": "https://shop.example/api/bootstrap", "needs_browser": false, "fields": [] },
+                { "exchange": 5, "method": "GET", "status": 200, "url": "https://shop.example/api/search", "needs_browser": false, "page_signed": true, "fields": [] }
+            ],
+            "provisional": false
+        }))
+        .unwrap();
+        assert!(!alone.feeds_later(0), "nothing reads bootstrap's answer");
     }
 
     /// A date and a time the call sends are pieces of the date-time the page was asked for: a call for another day
