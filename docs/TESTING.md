@@ -285,6 +285,10 @@ pays anyone (no faucet, no sponsor, spec §76) and that it takes no route on unb
   (`scratch-node.sh`) and holds each site to the checks it passed (`run_bank.py compare`), then Claude works through
   `.github/qa/writes.md`. It never gates a pull request: live sites change on their own, and no pull
   request runs it.
+- The public benchmark, by hand: `gh workflow run bank.yml --ref <branch> -f benchmark=true` runs the frozen cohort
+  (`test-banks/benchmark/cohort.json`: the 30 hard sites and 9 ordinary ones) with the browser forbidden, with it as a
+  fallback, and as a plain HTTP fetch, twice each, and a model with no tools judges every attempt. Method and limits:
+  [`test-banks/benchmark/METHOD.md`](../test-banks/benchmark/METHOD.md); results: `test-banks/benchmark/results/`.
 - `unbrowse-browser`: `npm run test:launcher` (4 passed). Its `evals/`, `benchmarks/` and nested `.github/workflows/`
   come from upstream; GitHub doesn't run that folder.
 - `.github/qa/checklist.md`: eight checks an agent runs against a built node through its MCP tools, in `qa.yml`
