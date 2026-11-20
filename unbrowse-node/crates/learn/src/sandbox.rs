@@ -1173,7 +1173,12 @@ const elementOf = (el) => {
   // element has a parent that can take it, as a browser's document does. The inserted script is the page's own; the
   // harness's loader runs it when it is a harness node, and a third-party tag's no-op keeps the boot going.
   out.parentNode = out.parentNode || { insertBefore: (n) => n, appendChild: (n) => n, removeChild: (n) => n, replaceChild: (n) => n, childNodes: [], removeChildNode: noop };
-  return Object.assign(out, dom(), out);
+  const merged = Object.assign(out, dom(), out);
+  // `dom()` holds ownerDocument as a non-enumerable getter, so the copy above drops it; a framework's `createRoot`
+  // reads `node.ownerDocument` on the mount node it looked up by id, and the read of undefined stops the render.
+  // Re-hold it here as a getter (not evaluated now: the document is still being built when the first tags are parsed).
+  Object.defineProperty(merged, 'ownerDocument', { configurable: true, get: () => (typeof g !== 'undefined' ? g.document : null) });
+  return merged;
 };
 // A selector read on a live node the page created (its id and attributes are its own, set after it was made), the
 // same shapes `matches` reads on a parsed tag.
@@ -1240,7 +1245,8 @@ const textNode = (t) => ({ nodeType: 3, textContent: text(t), data: text(t) });
 // built from the page's markup keeps its own children rather than a copy of this getter's.
 const withText = (o) => {
   // The document a node belongs to: a framework that builds nodes from a node (`ownerDocument.createElement`) finds
-  // the page's document, as in a browser, instead of null.
+  // the page's document, as in a browser, instead of null. Non-enumerable: `elementOf` copies `dom()` with
+  // `Object.assign`, which would evaluate an enumerable getter while the document itself is still being built.
   Object.defineProperty(o, 'ownerDocument', { configurable: true, get: () => (typeof g !== 'undefined' ? g.document : null) });
   Object.defineProperty(o, 'firstChild', {
     configurable: true,
@@ -4026,6 +4032,26 @@ mod tests {
         let signed = sign_with(Some("node"), 400, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "<html><body><div id='main'></div></body></html>", &serde_json::Value::Null, None).expect("the page's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-mount")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("found"), "a mount node the page creates and appends must be findable by id");
+    }
+
+    /// A parsed element belongs to the document: a framework's `createRoot` reads `node.ownerDocument` (to listen for
+    /// selectionchange on it), and a mount node read by id from the carried markup must answer the document, not
+    /// undefined — the read of a property on undefined is what stopped the app from rendering its first call.
+    #[test]
+    fn a_parsed_element_belongs_to_the_document_a_framework_reads() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            var m = document.getElementById('main');
+            var od = m && m.ownerDocument;
+            fetch('/api/search', { method: 'POST', headers: { 'x-od': od ? 'present' : 'undefined' }, body: '{}' });
+        "#.into())];
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 400, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "<html><body><div id='main'></div></body></html>", &serde_json::Value::Null, None).expect("the page's signed call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-od")).map(|(_, v)| v.as_str());
+        assert_eq!(got, Some("present"), "a parsed element's ownerDocument is the document, as a framework's createRoot reads it");
     }
 
 
