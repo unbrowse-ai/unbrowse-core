@@ -13,7 +13,6 @@
   "api::tests::a_node_without_its_browser_says_so",
   "api::tests::a_read_goal_that_finds_a_judged_write_leaves_the_verdict",
   "api::tests::a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there",
-  "api::tests::the_tool_list_stays_small_and_keeps_every_argument",
   "api::tests::a_route_that_needs_a_value_the_ask_lacks_gives_way_to_the_page",
   "api::tests::a_route_just_learned_answers_to_the_same_checks_as_a_stored_one",
   "api::tests::a_read_that_errors_goes_on_wherever_it_stood_in_the_order",
