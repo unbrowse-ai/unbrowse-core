@@ -39,7 +39,8 @@
 # a run that takes a wall as a fail. NO_BROWSER=1 starts no browser at all, for the benchmark's browser-forbidden
 # configuration (test-banks/benchmark, UNB-260): both guards refuse every launch and every command but `close`, each
 # refusal logged as NO_BROWSER_HELD (not REFUSED_: no window was asked for), so whatever the node answers it answered
-# with no browser process. CLEF_OPT_IN=1 lets a node without MODEL_BASE look for the owner's Clef key in the
+# with no browser process. NO_BROWSER=gate refuses them only while <folder>/no-browser exists: run_bank.py --browser-gate
+# makes it after a site's first ask and stops the browsers that ask left (the learn-once configuration). CLEF_OPT_IN=1 lets a node without MODEL_BASE look for the owner's Clef key in the
 # Keychain; without it the node gets a placeholder key and a model address where nothing listens, and the rule decides.
 set -eu
 
@@ -68,7 +69,11 @@ esac
 if [ "$headed" = 1 ] && [ "${ONE_ASK:-}" = 1 ]; then
   refuse "ALLOW_HEADED=1 and ONE_ASK=1 can't both hold: a window is one more way past a wall"
 fi
-if [ "$headed" = 1 ] && [ "${NO_BROWSER:-}" = 1 ]; then
+case "${NO_BROWSER:-}" in
+  '' | 1 | gate) ;;
+  *) refuse "NO_BROWSER is 1 or gate, not ${NO_BROWSER}" ;;
+esac
+if [ "$headed" = 1 ] && [ -n "${NO_BROWSER:-}" ]; then
   refuse "ALLOW_HEADED=1 and NO_BROWSER=1 can't both hold: a window is a browser"
 fi
 if curl -sf -m 3 -o /dev/null "http://127.0.0.1:$port/v1/health"; then
@@ -149,10 +154,10 @@ JSON
 # The browser program: refuses a headed window, and a click in a walk's own session, which is only the mint's challenge path.
 cat > "$dir/guard-browser" <<GUARD
 #!/bin/sh
-if [ "${NO_BROWSER:-}" = 1 ]; then
+if [ "${NO_BROWSER:-}" = 1 ] || { [ "${NO_BROWSER:-}" = gate ] && [ -f "$dir/no-browser" ]; }; then
   case " \$* " in
     *" close "*) exit 0 ;;
-    *) echo "NO_BROWSER_HELD program \$*" >> "$log"; echo "the run's guard starts no browser (NO_BROWSER=1)" >&2; exit 1 ;;
+    *) echo "NO_BROWSER_HELD program \$*" >> "$log"; echo "the run's guard starts no browser (NO_BROWSER=${NO_BROWSER:-})" >&2; exit 1 ;;
   esac
 fi
 [ "$headed" = 1 ] || for a in "\$@"; do
@@ -211,7 +216,7 @@ fi
 # Chrome itself: runs only headless. A window a walk asked for is logged, and what it would have done stays unknown.
 cat > "$dir/guard-chrome" <<GUARD
 #!/bin/sh
-if [ "${NO_BROWSER:-}" = 1 ]; then
+if [ "${NO_BROWSER:-}" = 1 ] || { [ "${NO_BROWSER:-}" = gate ] && [ -f "$dir/no-browser" ]; }; then
   echo "NO_BROWSER_HELD chrome" >> "$log"
   exit 1
 fi

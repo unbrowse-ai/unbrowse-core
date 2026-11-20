@@ -318,7 +318,8 @@ jobs:
   # -f benchmark=true`. The frozen cohort (30 hard sites, 9 ordinary ones) in three configurations, each run twice on a
   # fresh machine, every attempt kept: Unbrowse with every browser launch refused (NO_BROWSER=1), Unbrowse with a
   # headless browser allowed as a fallback, and a plain HTTP fetch of the same addresses. The probe is run_bank.py's
-  # five asks (no model chooses a step); a model with no tools judges each attempt in the job after.
+  # five asks (no model chooses a step); a model with no tools judges each attempt in the job after. A fourth, learn-once,
+  # lets the browser learn a site on its first ask and refuses it for the rest (NO_BROWSER=gate, --browser-gate).
   bench:
     if: github.event_name == 'workflow_dispatch' && inputs.benchmark
     name: Benchmark ${{ matrix.config }} run ${{ matrix.repeat }} shard ${{ matrix.shard }}
@@ -329,7 +330,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        config: [browserless, fallback]
+        config: [fallback, learn-once, browserless]
         repeat: [1, 2]
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
@@ -370,7 +371,7 @@ jobs:
           cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
       - name: Start a scratch node
         env:
-          NO_BROWSER: ${{ matrix.config == 'browserless' && '1' || '' }}
+          NO_BROWSER: ${{ matrix.config == 'browserless' && '1' || matrix.config == 'learn-once' && 'gate' || '' }}
         run: |
           dir="$RUNNER_TEMP/b"
           echo "SCRATCH=$dir" >> "$GITHUB_ENV"
@@ -392,7 +393,10 @@ jobs:
           out="$RUNNER_TEMP/bench"
           mkdir -p "$out/samples"
           guard="$SCRATCH/guard.log"
-          [ "$CONFIG" = fallback ] && rotate=$((REPEAT + 1)) || rotate=$((REPEAT - 1))
+          case "$CONFIG" in fallback) c=0 ;; learn-once) c=1 ;; *) c=2 ;; esac
+          rotate=$((c * 2 + REPEAT - 1))
+          gate=""
+          [ "$CONFIG" = learn-once ] && gate="$SCRATCH/no-browser"
           sites=$(python3 test-banks/benchmark/benchmark.py shard --shard "$SHARD" --of 10 --rotate "$rotate")
           echo "Shard $SHARD: $sites"
           IFS=,
@@ -403,7 +407,7 @@ jobs:
             perl -e 'alarm shift; exec @ARGV' "$SITE_SECS" python3 test-banks/popular-sites/run_bank.py run --node http://127.0.0.1:17810 \
               --token-file "$SCRATCH/token" --cases test-banks/benchmark/cohort.json --sites "$site" --seed "$SEED" \
               --out "$out/reads-bench.json" --samples "$out/samples" --browser-program none --node-home "$SCRATCH/home/node" \
-              --node-log "$SCRATCH/node.log" --guard-log "$guard" || echo "::warning::$site stopped short"
+              --node-log "$SCRATCH/node.log" --guard-log "$guard" ${gate:+--browser-gate} ${gate:+"$gate"} || echo "::warning::$site stopped short"
             l1=$(grep -c chrome_headless_launch "$guard" || true); h1=$(grep -c NO_BROWSER_HELD "$guard" || true)
             jq -nc --arg site "$site" --argjson seconds "$(( $(date +%s) - start ))" --argjson cap "$SITE_SECS" \
               --argjson launches "$(( l1 - l0 ))" --argjson held "$(( h1 - h0 ))" \
