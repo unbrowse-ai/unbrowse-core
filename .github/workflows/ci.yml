@@ -1,3 +1,5 @@
+# UNB-224 local-runner trial (PR 732 only, not for staging): every Linux x64 job runs on the steam-machine runner;
+# macOS and Windows stay on Blacksmith.
 # Every part of the repository, built and tested on Blacksmith runners. The node and its window are tested on macOS,
 # and built on Linux and Windows too, where they are released as well; everything else runs on Linux.
 name: CI
@@ -26,7 +28,7 @@ jobs:
       contents: read
       pull-requests: read
     name: What this change reaches
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     outputs:
       settlement: ${{ steps.scope.outputs.settlement }}
       engine: ${{ steps.scope.outputs.engine }}
@@ -39,6 +41,11 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts/ci-scope.py
           sparse-checkout-cone-mode: false
+      # UNB-224 local-runner trial: the steam-machine runner is the bare actions-runner image, so it gets what this
+      # job took from Blacksmith's image. Skipped on Blacksmith.
+      - name: Tools the steam-machine runner lacks
+        if: runner.name == 'steam-machine'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh > /dev/null
       - id: scope
         env:
           GH_TOKEN: ${{ github.token }}
@@ -66,7 +73,7 @@ jobs:
       contents: read
     # papers/ is a byte copy of unbrowse-papers' built files; this fails on a hand edit or a file it doesn't map.
     name: Papers are copies
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,6 +85,14 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts/updates.mjs
           sparse-checkout-cone-mode: false
+      # UNB-224 local-runner trial: the steam-machine runner is the bare actions-runner image, so it gets what this
+      # job took from Blacksmith's image. Skipped on Blacksmith.
+      - name: Tools the steam-machine runner lacks
+        if: runner.name == 'steam-machine'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml > /dev/null
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.4
       - run: python3 -I .github/scripts/check-pinned-actions.py --verify-upstream
       - name: Check update root transition metadata
         run: node .github/scripts/updates.mjs root-check --main-updates "$GITHUB_WORKSPACE/trusted-main/.github/scripts/updates.mjs"
@@ -97,7 +112,7 @@ jobs:
     permissions:
       contents: read
     name: SDK (TypeScript)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     defaults:
       run:
         working-directory: unbrowse-sdk/typescript
@@ -127,7 +142,7 @@ jobs:
     # they name resolve, each declares the tools agent-api.json lists, and the skill's copies match skills/unbrowse.
     # Then the Hermes plugin's tests, against the Python SDK in this checkout. Python's standard library only.
     name: Agent plugins
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -151,7 +166,7 @@ jobs:
     # repository, and every function of the engine it names is still in the source. Standard library only; no site
     # is asked.
     name: Route x-ray
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -164,7 +179,7 @@ jobs:
     # The verification skill's CLI (skills/verify-unbrowse): it refuses the owner's port, never kills a process it
     # didn't start, and keeps the evidence through cleanup. Standard library only; no node is built or started.
     name: Verify skill CLI
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -178,7 +193,7 @@ jobs:
     # a web window, canned answers in the window, a hosted or paid service on the call path) and what the release
     # gates must keep doing. Standard library only; nothing is built, started or fetched.
     name: Requirements held by the source
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -189,7 +204,7 @@ jobs:
     permissions:
       contents: read
     name: SDK (Python ${{ matrix.python }})
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     strategy:
       matrix:
         python: ["3.9.25", "3.13.18"]
@@ -221,7 +236,7 @@ jobs:
     permissions:
       contents: read
     name: Browser dashboard
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     defaults:
       run:
         working-directory: unbrowse-browser/packages/dashboard
@@ -241,7 +256,7 @@ jobs:
     name: Browser engine (${{ matrix.part }})
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true') }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     # Two halves side by side (UNB-235): the engine with its walks and the CLI's own tests (8.5 minutes on staging
     # 549788a0), and the CLI's tests in a real browser (9 minutes). One job ran both, 18 minutes. Both halves keep the
     # one job's cache: rust-cache keys a job by its id, and a matrix shares the id.
@@ -257,11 +272,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # UNB-224 local-runner trial: the steam-machine runner is the bare actions-runner image, so it gets what this
+      # job took from Blacksmith's image. Each workspace's target/ lives in the runner's
+      # persistent cache, so rust-cache is skipped there. Skipped on Blacksmith.
+      - name: Tools and cargo cache on the steam-machine runner
+        if: runner.name == 'steam-machine'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null
+          for w in unbrowse-browser/core unbrowse-browser/cli; do
+            d="$STEAM_MACHINE_CARGO_TARGET_DIR/$(echo "$w" | tr / -)"
+            mkdir -p "$d" && ln -sfn "$d" "$w/target"
+          done
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
       # Saved by the half that builds both workspaces' tests, so the cache never holds only half of them.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.name != 'steam-machine'
         with:
           save-if: ${{ matrix.part == 'engine' }}
           workspaces: |
@@ -391,7 +418,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: Linux, runner: blacksmith-4vcpu-ubuntu-2204 }
+          - { os: Linux, runner: [self-hosted, steam-machine] }
           - { os: Windows, runner: blacksmith-4vcpu-windows-2025 }
     runs-on: ${{ matrix.runner }}
     env:
@@ -403,6 +430,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # UNB-224 local-runner trial: the steam-machine runner is the bare actions-runner image, so it gets what this
+      # job took from Blacksmith's image. Each workspace's target/ lives in the runner's
+      # persistent cache, so rust-cache is skipped there. Skipped on Blacksmith.
+      - name: Tools and cargo cache on the steam-machine runner
+        if: runner.name == 'steam-machine'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null
+          for w in unbrowse-node unbrowse-browser/cli; do
+            d="$STEAM_MACHINE_CARGO_TARGET_DIR/$(echo "$w" | tr / -)"
+            mkdir -p "$d" && ln -sfn "$d" "$w/target"
+          done
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
@@ -415,6 +453,7 @@ jobs:
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.name != 'steam-machine'
         with:
           workspaces: |
             unbrowse-node -> target
@@ -470,7 +509,7 @@ jobs:
     permissions:
       contents: read
     name: Telemetry worker
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     defaults:
       run:
         working-directory: unbrowse-telemetry
@@ -487,7 +526,7 @@ jobs:
     permissions:
       contents: read
     name: RPC gateway
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     defaults:
       run:
         working-directory: unbrowse-rpc
@@ -508,7 +547,7 @@ jobs:
     name: Settlement contracts
     needs: scope
     if: ${{ !cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     env:
       FOUNDRY_VERSION: v1.8.5
     defaults:
@@ -552,7 +591,7 @@ jobs:
     name: Route-coin spec, part ${{ matrix.part }}${{ matrix.shard != '1/1' && format(' ({0})', matrix.shard) || '' }}
     needs: scope
     if: ${{ !cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     permissions:
       contents: read
     strategy:
@@ -588,7 +627,7 @@ jobs:
     name: Route-coin spec
     needs: coins-spec
     if: ${{ !cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     permissions: {}
     steps:
       - env:

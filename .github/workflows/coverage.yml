@@ -1,3 +1,5 @@
+# UNB-224 local-runner trial (PR 732 only, not for staging): the Linux x64 jobs but window (docker) run on the
+# steam-machine runner.
 # Line coverage of every part the promotion gate reads (UNB-208): the Rust workspaces and both SDKs, and the contracts
 # reported apart. On a pull request it posts the numbers (one comment, kept up to date), and its ratchet job blocks the
 # merge when a gated part falls below staging or the lines the pull request adds or changes are under 98% covered
@@ -33,7 +35,7 @@ jobs:
     permissions:
       contents: read
     name: Coverage, node
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     timeout-minutes: 75
     env:
       AGENT_BROWSER_NO_SANDBOX: "1"
@@ -44,6 +46,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # UNB-224 local-runner trial: the steam-machine runner is the bare actions-runner image, so it gets what this
+      # job took from Blacksmith's image. Each workspace's target/ lives in the runner's
+      # persistent cache, so rust-cache is skipped there. Skipped on Blacksmith.
+      - name: Tools and cargo cache on the steam-machine runner
+        if: runner.name == 'steam-machine'
+        working-directory: ${{ github.workspace }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null
+          for w in unbrowse-node unbrowse-browser/cli; do
+            d="$STEAM_MACHINE_CARGO_TARGET_DIR/$(echo "$w" | tr / -)"
+            mkdir -p "$d" && ln -sfn "$d" "$w/target"
+          done
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
@@ -59,6 +73,7 @@ jobs:
       - if: steps.vendor.outputs.cache-hit != 'true'
         run: sh scripts/apply-tls-patch.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.name != 'steam-machine'
         with:
           prefix-key: coverage
           workspaces: |
@@ -93,7 +108,7 @@ jobs:
     permissions:
       contents: read
     name: Coverage, browser (${{ matrix.part }})
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     timeout-minutes: 60
     # The engine (6 minutes on staging 549788a0) and the CLI (15) side by side: one job ran both, 21.5 minutes, the
     # longest check of a push (UNB-235). Each writes its own files, and the report reads both by the cov-* pattern.
@@ -107,6 +122,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # UNB-224 local-runner trial: the steam-machine runner is the bare actions-runner image, so it gets what this
+      # job took from Blacksmith's image. Each workspace's target/ lives in the runner's
+      # persistent cache, so rust-cache is skipped there. Skipped on Blacksmith.
+      - name: Tools and cargo cache on the steam-machine runner
+        if: runner.name == 'steam-machine'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null
+          for w in unbrowse-browser/core unbrowse-browser/cli; do
+            d="$STEAM_MACHINE_CARGO_TARGET_DIR/$(echo "$w" | tr / -)"
+            mkdir -p "$d" && ln -sfn "$d" "$w/target"
+          done
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
@@ -114,6 +140,7 @@ jobs:
       # One cache for both halves (a matrix shares the job's id), saved by the longer CLI half; the engine half restores
       # the dependencies it shares.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.name != 'steam-machine'
         with:
           prefix-key: coverage
           save-if: ${{ matrix.part == 'cli' }}
@@ -164,7 +191,7 @@ jobs:
     permissions:
       contents: read
     name: Coverage, TypeScript SDK
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     timeout-minutes: 20
     defaults:
       run:
@@ -197,7 +224,7 @@ jobs:
     permissions:
       contents: read
     name: Coverage, Python SDK
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     timeout-minutes: 20
     defaults:
       run:
@@ -230,7 +257,7 @@ jobs:
     permissions:
       contents: read
     name: Coverage, settlement (reported apart)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     timeout-minutes: 45
     continue-on-error: true
     env:
@@ -304,7 +331,7 @@ jobs:
     permissions:
       contents: read
     name: Coverage, per part
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -367,12 +394,17 @@ jobs:
       contents: read
       actions: read
     name: Coverage, ratchet
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 50
+      # UNB-224 local-runner trial: the steam-machine runner is the bare actions-runner image, so it gets what this
+      # job took from Blacksmith's image. Skipped on Blacksmith.
+      - name: Tools the steam-machine runner lacks
+        if: runner.name == 'steam-machine'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh > /dev/null
       # A report that is missing leaves its part UNMEASURED, which the ratchet refuses: so a failed download is not a
       # failed step here.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -428,9 +460,14 @@ jobs:
     permissions:
       pull-requests: write
     name: Coverage, on the pull request
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     continue-on-error: true
     steps:
+      # UNB-224 local-runner trial: the steam-machine runner is the bare actions-runner image, so it gets what this
+      # job took from Blacksmith's image. Skipped on Blacksmith.
+      - name: Tools the steam-machine runner lacks
+        if: runner.name == 'steam-machine'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh > /dev/null
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: coverage-*
