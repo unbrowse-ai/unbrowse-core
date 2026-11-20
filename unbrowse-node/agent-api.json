@@ -5633,8 +5633,10 @@
         "action",
         "key",
         "ms",
+        "quick",
         "session",
         "site",
+        "steps",
         "text",
         "to_x",
         "to_y",
@@ -5700,6 +5702,17 @@
           },
           "ms": {
             "type": "integer"
+          },
+          "quick": {
+            "type": "boolean",
+            "description": "A hand step (click/drag/type/press) lands with no picture or page read after it: for beating a short challenge timer when the caller already holds the grid. Read the page with a look afterwards."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "A batch of hand steps ({action,x,y,...}) landed over ONE browser attachment with no picture between: a captcha grid's clicks + Confirm inside a short timer. Overrides action."
           }
         },
         "required": [
