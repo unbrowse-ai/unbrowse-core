@@ -2220,10 +2220,11 @@ fn a_voucher_never_covers_a_line_written_under_another_settlement() {
 }
 
 /// What stays in a chain's folder over a deployment is what belongs to the chain, whatever new file a deployment's
-/// state comes to be kept in.
+/// state comes to be kept in. A dev build's root key lives in the devnet's folder (`root.key`): it is the node's
+/// identity, never a deployment's state (audit 1118 N3).
 #[test]
 fn only_the_chains_own_files_outlast_a_deployment() {
-    for f in ["deployer.key", "mark.key", "deployment.json", "network.json", "state.json", "sending.json", "before-0xab-1", "node.lock", "sending.lock"] {
+    for f in ["root.key", "deployer.key", "mark.key", "deployment.json", "network.json", "state.json", "sending.json", "before-0xab-1", "node.lock", "sending.lock"] {
         assert!(outlasts_a_deployment(f), "{f}");
     }
     for f in ["owed.json", "served.json", "refused-payers.json", "watching.json", "handed.json", "receipts", "bounty-auto-0xab.json", "anything-new.json"] {
@@ -3803,6 +3804,22 @@ async fn an_oversized_log_answer_is_never_read() {
     let many = (200, serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": vec![log; gas::MAX_LOGS_PER_WINDOW + 1]}).to_string());
     let (url, _) = scripted_rpc(vec![many]).await;
     assert!(gas::window_logs(&url, &filter, 0, 15).await.unwrap_err().starts_with(gas::LOGS_OVER_CAP));
+}
+
+/// UNB-170: a log read turned away for the RPC's rate, as a public RPC does a fresh node reading its first windows
+/// (-32005 in the answer, or HTTP 429), waits and asks again, and the logs are read: it doesn't fail the join.
+#[tokio::test]
+async fn a_log_read_waits_out_a_rate_limit() {
+    use crate::rpc::tests::scripted_rpc;
+    let limited = (200, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"request rate exceeded"}}"#.to_string());
+    let too_many = (429, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"Too Many Requests"}}"#.to_string());
+    let log = serde_json::json!({"address": Address::repeat_byte(1), "topics": [], "data": "0x", "blockNumber": "0x1", "blockHash": FixedBytes::<32>::ZERO, "transactionHash": FixedBytes::<32>::ZERO, "transactionIndex": "0x0", "logIndex": "0x0", "removed": false});
+    let one = (200, serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": [log]}).to_string());
+    let filter = alloy::rpc::types::Filter::new().address(Address::repeat_byte(1));
+    let (url, asked) = scripted_rpc(vec![limited, too_many, one]).await;
+    let logs = gas::window_logs(&url, &filter, 0, 9_999).await.expect("the read waits out the limit");
+    assert_eq!(logs.len(), 1);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3, "asked again after each refusal");
 }
 
 /// A JSON-RPC endpoint on this machine that answers `eth_chainId` as `chain_id`, for as long as the test runs.

@@ -52,6 +52,20 @@ pub enum At {
     Text { before: String, after: String, #[serde(default)] nth: usize },
 }
 
+impl At {
+    /// Whether the value read here is a cookie the site set: one cookie of a `Set-Cookie` line, or a `Set-Cookie`
+    /// (or `Set-Cookie2`) header read whole, which [`extract`] gives as the raw line, the cookie's value in it. Both
+    /// are the session, and go on only in the cookie header of a route this node didn't learn
+    /// (`replay::misplaced_session`, the app's `recipe::check_foreign`).
+    pub fn sets_a_cookie(&self) -> bool {
+        match self {
+            At::SetCookie { .. } => true,
+            At::Header { name } => name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("set-cookie2"),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     /// Index of the exchange whose response holds the value.
@@ -62,6 +76,29 @@ pub struct Origin {
     /// Text around the found value in the request, as in `Bearer {value}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wrap: Option<(String, String)>,
+}
+
+/// The HTTP authentication schemes a value may be wrapped in on its own (RFC 9110 §11.4, `auth-scheme 1*SP token68`;
+/// the IANA registry's and the common unregistered `Token`, `Bot`, `JWT`): a word that says how the credential reads,
+/// never part of it.
+const AUTH_SCHEMES: &[&str] = &["Basic", "Bearer", "Bot", "Digest", "DPoP", "JWT", "Negotiate", "OAuth", "Token"];
+
+impl Origin {
+    /// Whether the text this origin puts around the value it reads can't choose the credential the request carries:
+    /// none, or an authentication scheme alone and one space before it (`Bearer {value}`) with nothing after. The wrap
+    /// is the route's own text, not the site's: in a body someone else wrote, `Bearer <their token> ` before the site's
+    /// value, or `; sid=<theirs>` after it, sets the credential whole and leaves the site's value a stray word
+    /// (`replay::chosen_credential`, the app's `recipe::check_foreign`).
+    pub fn wraps_only_a_scheme(&self) -> bool {
+        self.wrap.as_ref().is_none_or(|(before, after)| only_a_scheme(before, after))
+    }
+}
+
+/// Whether text `before` and `after` a value can't choose the credential it makes: none, or an authentication scheme
+/// alone and one space (`Bearer {value}`) with nothing after ([`Origin::wraps_only_a_scheme`]; a template's fixed text
+/// around the caller's cookie or a clock reading, in the app's `recipe::check_foreign`).
+pub fn only_a_scheme(before: &str, after: &str) -> bool {
+    after.is_empty() && (before.is_empty() || before.strip_suffix(' ').is_some_and(|s| AUTH_SCHEMES.iter().any(|a| a.eq_ignore_ascii_case(s))))
 }
 
 /// How much of one answer's body [`session_values`] reads for a value a later request sent back: the first 4 MiB. A
@@ -547,7 +584,7 @@ fn response_index(trace: &Trace, i: usize) -> Option<Rc<HashMap<String, At>>> {
 }
 
 fn find_in_text(trace: &Trace, i: usize, value: &str) -> Option<At> {
-    if echoes(trace, i) {
+    if echoes(trace, i) || says_back(&trace.exchanges[i], value) {
         return None;
     }
     let body = trace.exchanges[i].response_body.as_deref()?;
@@ -854,6 +891,14 @@ fn response_values(trace: &Trace, i: usize) -> Rc<Vec<(String, At)>> {
     v
 }
 
+/// Whether `value` is one this exchange's own request sent in its address (a query value or a path piece, as written or
+/// in another case): its answer saying it back is no source of it.
+fn says_back(ex: &crate::trace::Exchange, value: &str) -> bool {
+    !value.is_empty()
+        && (ex.url.query_pairs().any(|(_, v)| v.eq_ignore_ascii_case(value))
+            || ex.url.path_segments().into_iter().flatten().any(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().eq_ignore_ascii_case(value)))
+}
+
 fn read_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
     READS.with(|n| n.set(n.get() + 1));
     let ex = &trace.exchanges[i];
@@ -869,7 +914,13 @@ fn read_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
         }
     }
     if let Some(json) = ex.json_body().filter(|_| !echoes(trace, i)) {
+        // A leaf that only says back what this same request sent in its address (a gateway answering
+        // `"api": "<the operation the request named>"`) is no source of it: a later call that sends it takes it from
+        // wherever this request did, and an answer that is refused (or says something else) leaves it standing.
         for (pointer, v) in json_leaves(&json) {
+            if says_back(ex, &v) {
+                continue;
+            }
             out.push((v, At::Json { pointer }));
         }
     }
@@ -1280,6 +1331,20 @@ mod tests {
 
     fn trace(exchanges: Vec<Exchange>) -> Trace {
         Trace { exchanges, inputs: vec![] }
+    }
+
+    /// A gateway answers each operation by naming it back (`"api": "<the operation the request named>"`). The next call
+    /// to the gateway sends that name in its own address, but the answer that said it back is no source of it: a later
+    /// call takes it from where the request did, so an answer that is refused leaves it standing. What the answer
+    /// itself gave (a token the request never sent) is still found there.
+    #[test]
+    fn an_answer_that_says_back_what_its_request_sent_is_no_source_of_it() {
+        let mut gateway = ex(r#"{"api":"mtop.shop.Recommend.list","v":"1.0","ret":["SUCCESS"],"data":{"next":"cursor_7f3a9c21e4"}}"#, &[]);
+        gateway.url = "https://api.shop.example/h5/mtop.shop.recommend.list/1.0/?api=mtop.shop.Recommend.list&v=1.0".parse().unwrap();
+        let t = trace(vec![gateway, ex("{}", &[])]);
+        assert_eq!(find_origin(&t, 1, "mtop.shop.recommend.list"), None, "the path's own word, said back");
+        assert_eq!(find_origin(&t, 1, "mtop.shop.Recommend.list"), None, "the query's own value, said back");
+        assert_eq!(find_origin(&t, 1, "cursor_7f3a9c21e4").map(|o| o.at), Some(At::Json { pointer: "/data/next".into() }), "what it gave");
     }
 
     /// A page says a value in its text, and a POST it sent first says it back as JSON, as every answer of the site does.

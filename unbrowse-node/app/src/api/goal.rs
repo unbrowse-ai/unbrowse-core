@@ -182,6 +182,11 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                             let mut out = json!({ "how": "called", "route": route_json(&standing), "result": own_records(reply, &subject, &body.fields) });
                             out["result"]["answered_by"] = json!("the route's call");
                             out["route"]["verdict"] = json!("agreed");
+                            // What the call fell back on reaching this answer says is beside it, as a call's own reply
+                            // says it: a step sent as the route builds it answered cheaper than the route says.
+                            if let Some(notes) = r.get("notes") {
+                                out["notes"] = notes.clone();
+                            }
                             return Ok(out);
                         }
                         Err(why) => why,
@@ -1436,12 +1441,14 @@ pub(super) fn holds_goal(data: &Value, goal: &str) -> bool {
     unbrowse_learn::goal::holding(data, &fields, &[]).has_shapes()
 }
 
-/// The routes that may answer `goal`: all of them, unless `goal` only reads, in which case the writes are dropped (#25).
+/// The routes that may answer `goal`. A route made from another contributor's body that writes answers only a goal
+/// that asks for a change in its own words (`asks_a_change`): the one rule the network's call path holds the same goal
+/// to (`ForGoal::reads_only`), so a goal that names no change ("the posts on my page") runs no stranger's write here
+/// either (audit 1118 M8). A route this node learned that writes is dropped when the goal only reads (#25).
 pub(super) fn reads_only<'a>(found: Vec<&'a store::Route>, goal: &str) -> Vec<&'a store::Route> {
-    if unbrowse_learn::goal::only_reads(goal) {
-        return found.into_iter().filter(|r| !r.write).collect();
-    }
-    found
+    let change = unbrowse_learn::goal::asks_a_change(goal);
+    let only_reads = unbrowse_learn::goal::only_reads(goal);
+    found.into_iter().filter(|r| !r.write || if r.fetched.is_some() { change } else { !only_reads }).collect()
 }
 
 /// What to call `route` with: the url's query values for the inputs they name (`?q=rust` gives `q`; a fragment written

@@ -1,22 +1,35 @@
-# QA by an agent: a node built from staging runs on a Mac, nightly and by hand, and Claude uses it the way every agent
-# does, through its MCP tools, working through .github/qa/checklist.md (learn and call a route, browse a page that
-# needs hands, sign in from the vault without seeing the password, the refusals). The report goes in the run's summary
-# and its `qa-report` artifact, on no pull request; a check that fails fails the job.
+# QA of the built node, used the way people and agents use it (UNB-235). On every push to staging and main, on the
+# pushed commit, nightly on staging, and by hand. Four jobs, side by side where they can be:
 #
-# Needs a Claude credential as a repository secret: ANTHROPIC_API_KEY (an API key) or CLAUDE_CODE_OAUTH_TOKEN (a
-# subscription, from `claude setup-token`). `/install-github-app` in Claude Code adds either. Without one the job says
-# so and passes.
+#   MCP check        no model. A node built from the commit, its MCP surface checked as a contract (the tool list,
+#                    each tool's schema, refusals that name what is missing, replies against the node's published
+#                    schemas) and walked as a person's journey (.github/qa/mcp-journey.json), a picture of every step;
+#                    the shipped skills checked against the tools the node lists; the window opened on that node and
+#                    pictured. Fails on any failed step.
+#   Claude QA        Claude uses that node through its MCP tools, working through .github/qa/checklist.md, with a
+#                    screenshot per check; and first, with other web tools on hand, whether an agent reaches for the
+#                    node at all (.github/qa/tool-choice.json, several trials a task, a pass rate).
+#   Skill triggers   whether each skill in skills/ is chosen when it should be and kept clear of near misses
+#                    (.github/qa/skill-evals.json, several trials a query).
+#   QA report        the agent's report, one picture per check, and what every model run cost, into the run's summary.
 #
-# The agent reads pages anyone can write, so its job holds nothing it could hand on: a read-only token, kept off the
-# disk, no OIDC, no cache another job reads, no shell or file reads outside the work tree, and a report scrubbed of
-# anything shaped like a key before it leaves. The summary is written by a job of its own that holds no permission and
-# runs nothing the agent wrote: it only copies the scrubbed report into the run's summary.
+# Every run's report, pictures and costs go in the run's summary and its artifacts; a failed step fails its job. The
+# agent jobs need a Claude credential as a repository secret: ANTHROPIC_API_KEY, or CLAUDE_CODE_OAUTH_TOKEN /
+# CLAUDE_CODE_OAUTH_TOKEN_2 (a subscription, from `claude setup-token`). Without one they say so and pass; the MCP
+# check needs none and always runs.
+#
+# The agents read pages anyone can write, so a job holding a credential holds nothing it could hand on: a read-only
+# token, kept off the disk, no OIDC, no shell or file reads outside the work tree, a cache it only saves straight after
+# its build, and a report scrubbed of anything shaped like a key before it leaves. After the agent has run, its job runs
+# only shell, jq and perl: the scripts that read what it left run in the report job, from a fresh checkout.
 name: QA
 
-# Nightly and by hand, never on each push: the agent's part spends the Claude subscription's weekly allowance. Not on
-# a pull request either, labelled or not: a job that holds the model's credential runs no code a pull request brought
-# (test_workflow_security.py).
+# A push to staging or main runs it on the commit pushed, which only someone who may push there put there: never a pull
+# request, labelled or not, and never a fork's code. A job that holds the model's credential runs no code a pull request
+# brought (test_workflow_security.py). A newer push to the same branch cancels the older run.
 on:
+  push:
+    branches: [staging, main]
   schedule:
     - cron: '47 20 * * *'
   workflow_dispatch:
@@ -28,12 +41,155 @@ concurrency:
 permissions: {}
 
 jobs:
-  qa:
-    name: Claude QA
-    if: >-
-      github.ref == 'refs/heads/staging'
+  check:
+    name: MCP check (no model)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging'
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      # The build's folders, by commit: a push restores the newest build of its lockfile and builds only what changed,
+      # then saves straight after the build, before the node reads the web.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: build-cache
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            unbrowse-node/target
+            unbrowse-browser/cli/target
+          key: qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-
+            qa-${{ runner.os }}-rust-1.99.1-
+      - name: Build the node and its browser
+        run: |
+          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
+      - name: Save the build's folders before anything else runs
+        if: github.event_name == 'push' && steps.build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            unbrowse-node/target
+            unbrowse-browser/cli/target
+          key: qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-${{ github.sha }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+      - name: Build the window
+        working-directory: unbrowse-node/window
+        run: zig build
+      # The checks' own tests first: a checker that can't fail proves nothing (fake server, fake browser, no node).
+      - name: Test the checks
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet jsonschema==4.23.0
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s .github/qa -p 'test_*.py'
+      - name: Start the node
+        run: sh .github/qa/start-node.sh unbrowse-node/target/debug/unbrowse-node "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unbrowse"
+      - name: MCP contract and journey
+        id: mcp
+        continue-on-error: true
+        run: |
+          UNBROWSE_AGENT_TOKEN="$(cat "$UNBROWSE_HOME/token")" "$RUNNER_TEMP/venv/bin/python" .github/qa/mcp_check.py \
+            --unb "$UNB" --out "$RUNNER_TEMP/check" --chrome "$QA_CHROME"
+      - name: Skills against the node's tools
+        id: skills
+        continue-on-error: true
+        run: python3 .github/qa/skill_check.py --tools "$RUNNER_TEMP/check/tools.json" --out "$RUNNER_TEMP/check"
+      # The owner's side: the window, opened on this node as the owner opens it, and pictured. It reads the node's
+      # home from ~/.unbrowse, so it runs with a home whose .unbrowse is this node's.
+      - name: The window, on this node
+        id: window
+        continue-on-error: true
+        run: |
+          owner="$RUNNER_TEMP/owner"
+          mkdir -p "$owner" "$RUNNER_TEMP/check/shots"
+          ln -sfn "$UNBROWSE_HOME" "$owner/.unbrowse"
+          HOME="$owner" nohup unbrowse-node/window/zig-out/bin/unbrowse-window > "$RUNNER_TEMP/check/window.log" 2>&1 &
+          pid=$!
+          sleep 20
+          shot="$RUNNER_TEMP/check/shots/window.png"
+          screencapture -x "$shot" || echo "screencapture failed"
+          alive=no; kill -0 "$pid" 2>/dev/null && alive=yes
+          kill "$pid" 2>/dev/null || true
+          size=$(wc -c < "$shot" 2>/dev/null || echo 0)
+          {
+            echo "#### The window"
+            echo
+            echo "| Step | Result | Note |"
+            echo "| --- | --- | --- |"
+            if [ "$alive" = yes ]; then echo "| opens on the node, still running after 20 s | pass | |"; else echo "| opens on the node, still running after 20 s | **fail** | it exited: see window.log |"; fi
+            if [ "$size" -gt 10000 ]; then echo "| pictured | pass | window.png, $size bytes |"; else echo "| pictured | **fail** | no picture: screencapture made $size bytes |"; fi
+          } > "$RUNNER_TEMP/check/window.md"
+          cat "$RUNNER_TEMP/check/window.md"
+          [ "$alive" = yes ] && [ "$size" -gt 10000 ]
+      - name: Collect the node's log
+        if: always()
+        run: cp "$UNBROWSE_HOME/node.log" "$RUNNER_TEMP/check/node.log" 2>/dev/null || true
+      - id: upload
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-mcp-check
+          path: ${{ runner.temp }}/check/
+          if-no-files-found: warn
+      - name: Summary
+        if: always()
+        env:
+          SHOTS_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          {
+            echo "## MCP check (no model)"
+            echo
+            echo "Every step's picture is in the artifact [qa-mcp-check]($SHOTS_URL) (shots/, named by step)."
+            echo
+            cat "$RUNNER_TEMP/check/mcp-check.md" 2>/dev/null || echo "**MCP check: didn't finish.** See its step's log."
+            echo
+            cat "$RUNNER_TEMP/check/skill-check.md" 2>/dev/null || echo "**Skill check: didn't finish.** See its step's log."
+            echo
+            cat "$RUNNER_TEMP/check/window.md" 2>/dev/null || echo "**The window: didn't finish.** See its step's log."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Verdict
+        if: always()
+        env:
+          MCP: ${{ steps.mcp.outcome }}
+          SKILLS: ${{ steps.skills.outcome }}
+          WINDOW: ${{ steps.window.outcome }}
+        run: |
+          echo "MCP check: $MCP, skills: $SKILLS, window: $WINDOW"
+          [ "$MCP" = success ] && [ "$SKILLS" = success ] && [ "$WINDOW" = success ]
+      - if: always()
+        run: kill "$(cat "$UNBROWSE_HOME/node.pid")" 2>/dev/null || true
+
+  qa:
+    name: Claude QA
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging'
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 60
     permissions:
       contents: read
     outputs:
@@ -64,7 +220,12 @@ jobs:
       # The Claude CLI the credential is asked with: the locked one, its lifecycle scripts off, in a step with no secret.
       - name: Install the pinned Claude CLI
         if: steps.auth.outputs.ok == 'true'
-        run: npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+        run: |
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+          # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
+          # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
+          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
+          .github/tools/claude-cli/node_modules/.bin/claude --version
       - name: Pick the Claude credential that answers
         id: credential
         if: steps.auth.outputs.ok == 'true'
@@ -89,8 +250,8 @@ jobs:
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
       # The build's folders are restored here and saved straight after the build, before anything that reads the web
-      # or an agent with Write runs: a cache this job saves holds only what the build made. A key is saved once, for a
-      # lockfile, by the first run that misses it, and no other workflow restores it.
+      # or an agent with Write runs: a cache this job saves holds only what the build made. Keyed by commit, as the MCP
+      # check's: whichever of the two builds a push first saves it, and no other workflow restores it.
       - if: steps.auth.outputs.ok == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: build-cache
@@ -101,8 +262,10 @@ jobs:
             ~/.cargo/git/db
             unbrowse-node/target
             unbrowse-browser/cli/target
-          key: qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}
-          restore-keys: qa-${{ runner.os }}-rust-1.99.1-
+          key: qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-
+            qa-${{ runner.os }}-rust-1.99.1-
       - name: Build the node and its browser
         if: steps.auth.outputs.ok == 'true'
         run: |
@@ -110,7 +273,7 @@ jobs:
           cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
 
       - name: Save the build's folders before anything else runs
-        if: steps.auth.outputs.ok == 'true' && steps.build-cache.outputs.cache-hit != 'true'
+        if: steps.auth.outputs.ok == 'true' && github.event_name == 'push' && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -119,67 +282,22 @@ jobs:
             ~/.cargo/git/db
             unbrowse-node/target
             unbrowse-browser/cli/target
-          key: qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}
+          key: qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-${{ github.sha }}
 
-      # A node of its own, as an agent's machine would have: an agent key, a login in the vault for the sign-in check,
-      # and a browser (the node downloads Chrome for Testing when the runner has none).
       - name: Start the node
         if: steps.auth.outputs.ok == 'true'
-        run: |
-          node=unbrowse-node/target/debug/unbrowse-node
-          export UNBROWSE_HOME="$RUNNER_TEMP/unbrowse"
-          echo "UNBROWSE_HOME=$UNBROWSE_HOME" >> "$GITHUB_ENV"
-          mkdir -p "$UNBROWSE_HOME"
-
-          if printf 'SuperSecretPassword!\n' | "$node" vault add the-internet.herokuapp.com tomsmith --stored; then
-            echo "VAULT_READY=yes" >> "$GITHUB_ENV"
-          else
-            echo "VAULT_READY=no" >> "$GITHUB_ENV"
-          fi
-          # The setup names the key by its number, never its token: read the token by that number.
-          index=$("$node" agent new qa 2>/dev/null | grep -o -- '--agent [0-9]*' | head -n 1 | cut -d' ' -f2)
-          token=$([ -n "$index" ] && "$node" agent token "$index")
-          [ -n "$token" ] || { echo "::error::couldn't make an agent key"; exit 1; }
-          echo "::add-mask::$token"
-
-          # Telemetry and bug reports on, sent to an address nothing answers: this node is off the network, so check 12's
-          # report must stay on it with reports on, and no QA run ever files a real issue.
-          UNBROWSE_TELEMETRY=1 UNBROWSE_TELEMETRY_URL=http://127.0.0.1:9/v1/events \
-          UNBROWSE_REPORTS=1 UNBROWSE_REPORTS_URL=http://127.0.0.1:9/v1/reports \
-            nohup "$node" > "$RUNNER_TEMP/node.log" 2>&1 &
-          # `unb` signs each request with the token, as every client does: the node takes no bearer token.
-          unb="$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb"
-          echo "UNB=$unb" >> "$GITHUB_ENV"
-          for _ in $(seq 60); do
-            UNBROWSE_AGENT_TOKEN="$token" "$unb" whoami > /dev/null 2>&1 && break
-            sleep 2
-          done
-          UNBROWSE_AGENT_TOKEN="$token" "$unb" whoami > /dev/null || { cat "$RUNNER_TEMP/node.log"; exit 1; }
-
-          for _ in $(seq 120); do
-            using=$("$node" browser status --json | jq -r '.chromium // empty')
-            [ -n "$using" ] && break
-            sleep 5
-          done
-          [ -n "$using" ] || { echo "::error::the node has no browser"; cat "$RUNNER_TEMP/node.log"; exit 1; }
-          echo "Browsing in $using"
-
-          # The node's MCP server as a shipped setup gives it: `unb mcp`, which signs each message.
-          jq -n --arg unb "$unb" --arg token "$token" \
-            '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: "http://127.0.0.1:7788", UNBROWSE_AGENT_TOKEN: $token}}}}' \
-            > "$RUNNER_TEMP/mcp.json"
+        run: mkdir -p qa-shots && sh .github/qa/start-node.sh unbrowse-node/target/debug/unbrowse-node "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unbrowse"
 
       # Whether an agent reaches for the node when nothing tells it to: the QA below turns every other web tool off, so it
       # can't show this. Before QA, so its verdict is out of the agent's reach. It has no shell and no file tools, and a
       # failure here doesn't stop QA: the verdict step at the end reads it. On a scratch node of its own: what its sessions
-      # learn (a signed-in session teaches a sign-in route) would otherwise answer the checklist's first asks.
+      # learn (a signed-in session teaches a sign-in route) would otherwise answer the checklist's first asks. Each task
+      # runs several times (tool-choice.json `trials`): one session's choice is a sample, not a rate.
       - name: Tool choice setup
         id: choice-setup
         if: steps.auth.outputs.ok == 'true'
         continue-on-error: true
         run: |
-          (cd .github/qa && python3 -m unittest test_tool_choice)
-          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
           scratch="$RUNNER_TEMP/tc"
           PORT=17820 sh test-banks/popular-sites/scratch-node.sh "$scratch"
           echo "::add-mask::$(cat "$scratch/token")"
@@ -188,9 +306,11 @@ jobs:
           jq -n --arg unb "$UNB" --arg token "$(cat "$scratch/token")" \
             '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: "http://127.0.0.1:17820", UNBROWSE_AGENT_TOKEN: $token}}}}' \
             > "$scratch/mcp.json"
+          python3 .github/qa/tool_choice.py --plan-only --mcp-config "$scratch/mcp.json" --out "$RUNNER_TEMP/tool-choice"
 
       # Only the pinned CLI process receives a model credential. PR scripts, setup and scoring run in separate steps
       # without secrets; CLI dependencies are locked in .github/tools/claude-cli and lifecycle scripts are disabled.
+      # Three sessions at a time, each capped in turns and dollars.
       - name: Run tool choice sessions
         if: steps.auth.outputs.ok == 'true'
         continue-on-error: true
@@ -200,16 +320,17 @@ jobs:
         run: |
           cli="$GITHUB_WORKSPACE/.github/tools/claude-cli/node_modules/.bin/claude"
           out="$RUNNER_TEMP/tool-choice"
-          mkdir -p "$out"
-          while IFS= read -r task; do
-            id=$(jq -r .id <<< "$task")
-            prompt=$(jq -r .prompt <<< "$task")
+          while IFS= read -r line; do
+            record=$(jq -r .record <<< "$line")
+            prompt=$(jq -r .prompt <<< "$line")
             "$cli" -p "$prompt" --output-format stream-json --verbose --strict-mcp-config \
               --mcp-config "$RUNNER_TEMP/tc/mcp.json" --setting-sources project \
               --tools WebFetch,WebSearch --allowedTools mcp__unbrowse,WebFetch,WebSearch \
               --max-turns 12 --max-budget-usd 0.75 --no-session-persistence \
-              > "$out/$id.jsonl" 2>/dev/null || true
-          done < <(jq -c '.tasks[]' .github/qa/tool-choice.json)
+              > "$out/$record" 2>/dev/null < /dev/null &
+            while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 1; done
+          done < "$out/plan.jsonl"
+          wait
 
       - name: Score tool choice
         id: choice
@@ -218,13 +339,13 @@ jobs:
         run: |
           python3 .github/qa/tool_choice.py --score-only --mcp-config "$RUNNER_TEMP/tc/mcp.json" --out "$RUNNER_TEMP/tool-choice"
           echo "pass=$(jq -r .pass "$RUNNER_TEMP/tool-choice/tool-choice.json")" >> "$GITHUB_OUTPUT"
-          cat "$RUNNER_TEMP/tool-choice/tool-choice.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Stop tool choice node
         if: always()
         run: kill "$(cat "$RUNNER_TEMP/tc/node.pid")" 2>/dev/null || true
 
       - name: QA
+        id: claude
         if: steps.auth.outputs.ok == 'true'
         uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed # v1.0.271
         with:
@@ -232,39 +353,64 @@ jobs:
           claude_code_oauth_token: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
           prompt: |
-            Read .github/qa/checklist.md and do what it says. VAULT_READY: ${{ env.VAULT_READY }}.
+            Read .github/qa/checklist.md and do what it says. VAULT_READY: ${{ env.VAULT_READY }}. SHOTS: ${{ github.workspace }}/qa-shots
           # The node's tools, Read for the checklist and Write for the report. No shell, no web of its own, and nothing
-          # read from the runner's temp folder, where the node's keys and the MCP config are.
+          # read or written in the runner's temp folder, where the node's keys and the MCP config are. Capped in turns,
+          # and the job in minutes.
           claude_args: >-
-            --mcp-config ${{ runner.temp }}/mcp.json
+            --mcp-config ${{ runner.temp }}/unbrowse/mcp.json
             --allowedTools "mcp__unbrowse__unbrowse_do,mcp__unbrowse__unbrowse_browse,mcp__unbrowse__unbrowse_search,mcp__unbrowse__unbrowse_call,mcp__unbrowse__unbrowse_judge,mcp__unbrowse__unbrowse_report,Read,Write"
-            --disallowedTools "Bash,WebFetch,WebSearch,Edit,NotebookEdit,Glob,Grep,Read(/${{ runner.temp }}/**)"
-            --max-turns 80
+            --disallowedTools "Bash,WebFetch,WebSearch,Edit,NotebookEdit,Glob,Grep,Read(/${{ runner.temp }}/**),Write(/${{ runner.temp }}/**)"
+            --max-turns 90
 
       # Nothing shaped like a key leaves in the report: the node's owner token by value, and agent keys, GitHub tokens
-      # and Anthropic keys by their shape.
+      # and Anthropic keys by their shape. From here on this job runs only shell, jq and perl: the agent could write
+      # to the work tree, so nothing in it is run.
       - name: Scrub the report
         if: always() && steps.auth.outputs.ok == 'true'
+        env:
+          EXECUTION: ${{ steps.claude.outputs.execution_file }}
         run: |
+          mkdir -p "$RUNNER_TEMP/qa-out/shots"
           [ -f qa-report.md ] || echo "Claude QA wrote no report: see the QA step's log." > qa-report.md
+          cp qa-report.md "$RUNNER_TEMP/qa-out/qa-report.md"
+          cp qa-verdict.json "$RUNNER_TEMP/qa-out/qa-verdict.json" 2>/dev/null || echo '{"pass": false, "checks": []}' > "$RUNNER_TEMP/qa-out/qa-verdict.json"
+          # What the run cost, from the action's own record: its result event alone, never the conversation. When the
+          # run ended in an error, its first words say why (a spent or expired token says so here).
+          if [ -n "$EXECUTION" ] && [ -f "$EXECUTION" ]; then
+            jq -c '[.[] | select(.type == "result")] | last | {type, subtype, is_error, total_cost_usd, num_turns, duration_ms, usage,
+              result: (if .is_error then ((.result // "") | tostring | .[0:300]) else null end)}' "$EXECUTION" > "$RUNNER_TEMP/qa-out/qa-cost.json" || true
+          fi
+          cp "$RUNNER_TEMP"/tool-choice/*.md "$RUNNER_TEMP"/tool-choice/*.json "$RUNNER_TEMP/qa-out/" 2>/dev/null || true
           OWNER_TOKEN=$(cat "$UNBROWSE_HOME/owner.token" 2>/dev/null || true) perl -pi -e '
             s/\Q$ENV{OWNER_TOKEN}\E/[redacted]/g if length $ENV{OWNER_TOKEN};
             s/\bunb_[A-Za-z0-9_.-]+/[redacted]/g;
             s/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/[redacted]/g;
             s/\bsk-ant-[A-Za-z0-9_-]+/[redacted]/g;
-          ' qa-report.md
-      - name: Tool choice in the report
+          ' "$RUNNER_TEMP"/qa-out/*.md "$RUNNER_TEMP"/qa-out/*.json
+      # The agent's screenshots, by the paths its verdict names: only a PNG, only from the shots folder, the node's
+      # home or the temp folders, and only under the check's number.
+      - name: Take the agent's screenshots
         if: always() && steps.auth.outputs.ok == 'true'
         run: |
-          { echo; cat "$RUNNER_TEMP/tool-choice/tool-choice.md" 2>/dev/null || echo "**Tool choice: didn't finish.** See the step's log."; } >> qa-report.md
+          jq -r '.checks[]? | select(.shot != null) | "\(.n) \(.shot)"' "$RUNNER_TEMP/qa-out/qa-verdict.json" 2>/dev/null |
+          while read -r n shot; do
+            case "$n" in '' | *[!0-9]*) continue ;; esac
+            case "$shot" in *..*) continue ;; esac
+            case "$shot" in "$GITHUB_WORKSPACE"/qa-shots/* | "$UNBROWSE_HOME"/* | /tmp/* | /private/tmp/* | /var/folders/* | /private/var/folders/*) ;; *) continue ;; esac
+            [ -f "$shot" ] && [ ! -L "$shot" ] || continue
+            [ "$(head -c 4 "$shot" | od -An -c | tr -d ' \n')" = '211PNG' ] || continue
+            cp "$shot" "$RUNNER_TEMP/qa-out/shots/check-$(printf '%02d' "$n").png"
+          done
+          ls "$RUNNER_TEMP/qa-out/shots"
       - if: always() && steps.auth.outputs.ok == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qa-report
-          path: qa-report.md
+          path: ${{ runner.temp }}/qa-out/
       - name: Verdict
         if: always() && steps.auth.outputs.ok == 'true'
-        run: jq -e '.pass == true' qa-verdict.json > /dev/null || { echo "::error::Claude QA found a failing check"; exit 1; }
+        run: jq -e '.pass == true' "$RUNNER_TEMP/qa-out/qa-verdict.json" > /dev/null || { echo "::error::Claude QA found a failing check, or wrote no verdict"; exit 1; }
       - name: Tool choice verdict
         if: always() && steps.auth.outputs.ok == 'true'
         env:
@@ -275,26 +421,159 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qa-node-log
-          path: ${{ runner.temp }}/node.log
+          path: ${{ runner.temp }}/unbrowse/node.log
           if-no-files-found: ignore
 
-  # The run's summary, from a job that holds no permission, checks nothing out and runs nothing the agent wrote: it only
-  # copies the scrubbed report there. A nightly or hand-started run has no pull request to post to, so none is asked for.
+  skills:
+    name: Skill triggers
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - id: auth
+        env:
+          API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if [ -n "$API_KEY$OAUTH_TOKEN" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Skill triggers didn't run: no Claude credential is set"
+          fi
+      - if: steps.auth.outputs.ok == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: steps.auth.outputs.ok == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - name: Install the pinned Claude CLI
+        if: steps.auth.outputs.ok == 'true'
+        run: |
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+          # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
+          # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
+          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
+          .github/tools/claude-cli/node_modules/.bin/claude --version
+      - name: Pick the Claude credential that answers
+        id: credential
+        if: steps.auth.outputs.ok == 'true'
+        env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
+      # A project holding the repository's skills, as an agent that installed them has them, and the sessions to run.
+      - name: Prepare the sessions
+        if: steps.auth.outputs.ok == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/skill-project/.claude/skills"
+          cp -R skills/*/ "$RUNNER_TEMP/skill-project/.claude/skills/"
+          python3 .github/qa/skill_trigger.py --plan "$RUNNER_TEMP/skill-runs/plan.jsonl"
+      # Only the pinned CLI receives the credential: the Skill tool beside the web tools, a few turns and cents each.
+      - name: Run skill trigger sessions
+        if: steps.auth.outputs.ok == 'true'
+        continue-on-error: true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          cli="$GITHUB_WORKSPACE/.github/tools/claude-cli/node_modules/.bin/claude"
+          out="$RUNNER_TEMP/skill-runs"
+          cd "$RUNNER_TEMP/skill-project"
+          while IFS= read -r line; do
+            record=$(jq -r .record <<< "$line")
+            prompt=$(jq -r .prompt <<< "$line")
+            "$cli" -p "$prompt" --output-format stream-json --verbose --setting-sources project \
+              --tools Skill,WebFetch,WebSearch --allowedTools Skill \
+              --max-turns 3 --max-budget-usd 0.25 --no-session-persistence \
+              > "$out/$record" 2>/dev/null < /dev/null &
+            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 1; done
+          done < "$out/plan.jsonl"
+          wait
+      - name: Score
+        id: score
+        if: steps.auth.outputs.ok == 'true'
+        continue-on-error: true
+        run: |
+          python3 .github/qa/skill_trigger.py --score "$RUNNER_TEMP/skill-runs"
+          echo "pass=$(jq -r .pass "$RUNNER_TEMP/skill-runs/skill-trigger.json")" >> "$GITHUB_OUTPUT"
+      - name: Summary
+        if: always() && steps.auth.outputs.ok == 'true'
+        run: |
+          { echo "## Skill triggers"; echo; cat "$RUNNER_TEMP/skill-runs/skill-trigger.md" 2>/dev/null || echo "**Skill triggers: didn't finish.** See the steps' logs."; } >> "$GITHUB_STEP_SUMMARY"
+      - if: always() && steps.auth.outputs.ok == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-skill-triggers
+          path: |
+            ${{ runner.temp }}/skill-runs/skill-trigger.*
+          if-no-files-found: ignore
+      - name: Verdict
+        if: always() && steps.auth.outputs.ok == 'true'
+        env:
+          PASSED: ${{ steps.score.outputs.pass }}
+        run: '[ "$PASSED" = true ] || { echo "::error::A shipped skill was not chosen when it should be, or was chosen for a near miss: see the summary"; exit 1; }'
+
+  # The run's summary, from a job that holds no secret and only reads: a fresh checkout of the pushed commit's scripts
+  # reads what the agent left (its report, verdict, screenshots and cost) as data, pictures every check (the agent's own
+  # screenshot, else the check's page straight in Chrome, else its result drawn), and writes the summary. A nightly or
+  # hand-started run has no pull request to post to, so none is asked for.
   report:
     name: QA report
     needs: qa
     if: always() && needs.qa.outputs.ran == 'true'
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions: {}
+    permissions:
+      contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/qa
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           name: qa-report
           path: ${{ runner.temp }}/qa
-      - name: Report
+      - name: Pictures and costs
+        env:
+          QA_CHROME_NO_SANDBOX: "1"
         run: |
-          report="$RUNNER_TEMP/qa/qa-report.md"
-          mkdir -p "$RUNNER_TEMP/qa"
-          [ -f "$report" ] || echo "Claude QA wrote no report: see the QA job's log." > "$report"
-          { echo "## Claude QA"; echo; cat "$report"; } >> "$GITHUB_STEP_SUMMARY"
+          qa="$RUNNER_TEMP/qa"
+          mkdir -p "$qa/shots"
+          chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)
+          python3 -I .github/qa/collect_shots.py --verdict "$qa/qa-verdict.json" --shots "$qa/shots" --chrome "$chrome" || true
+          python3 -I .github/qa/costs.py --label "Claude QA (claude-code-action)" "$qa/qa-cost.json" > "$qa/cost.md" || true
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-screenshots
+          path: ${{ runner.temp }}/qa/shots/
+          if-no-files-found: warn
+      - name: Report
+        env:
+          SHOTS_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          qa="$RUNNER_TEMP/qa"
+          [ -f "$qa/qa-report.md" ] || echo "Claude QA wrote no report: see the QA job's log." > "$qa/qa-report.md"
+          {
+            echo "## Claude QA"
+            echo
+            cat "$qa/qa-report.md"
+            echo
+            echo "Pictures: [qa-screenshots]($SHOTS_URL), one per check."
+            echo
+            cat "$qa/shots/shots.md" 2>/dev/null || true
+            echo
+            jq -r 'select(.is_error == true) | "**The agent run ended in an error:** " + (.result // "no words")' "$qa/qa-cost.json" 2>/dev/null || true
+            echo
+            cat "$qa/cost.md" 2>/dev/null || true
+            echo
+            cat "$qa/tool-choice.md" 2>/dev/null || echo "**Tool choice: didn't finish.** See the QA job's log."
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -e '.pass == true' "$qa/shots/shots.json" > /dev/null || { echo "::error::A check has no picture: see the summary"; exit 1; }

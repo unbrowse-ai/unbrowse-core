@@ -19,12 +19,12 @@ the network in the path, and relays only for members. A Privy token is checked a
 app (`auth.privy.io/api/v1/apps/<app id>/jwks.json`): no Privy secret is needed.
 
 **Gas.** A member node's gas is Unbrowse's: the first time it reads a network here holding less than 0.05 USDC, the
-gateway sends it 0.10 from the gas wallet (`GAS_KEY`), once a node a network, within 20 USDC a network a day
+gateway sends it 0.10 from the gas wallet (`GAS_KEY`) as a plain 21,000-gas transfer, once a node a network, within 20 USDC a network a day, the gas fee counted in it
 (`src/drip.js`). The send runs beside the node's call, one at a time in the `Members` Durable Object, recorded before it
 goes out.
 
 It relays only the methods a node calls (`METHODS`), `eth_getLogs` over at most 10,000 blocks, and each node at most 600
-calls a minute (the `PER_NODE` rate limit). It logs nothing: invocation logs would hold the passes in the URLs.
+calls a minute, a batch costing one a call (the `PER_NODE` rate limit). It logs nothing: invocation logs would hold the passes in the URLs.
 
 ## Running it
 

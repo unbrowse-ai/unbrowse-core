@@ -1079,6 +1079,26 @@ fn a_read_goal_never_picks_a_write_route() {
     assert_eq!(reads_only(vec![&read, &write], "post the posts").len(), 2);
 }
 
+/// Audit 1118 M8 (16 Nov H9): a stranger's write route runs only for a goal that asks for a change, by the rule the
+/// call path holds the same goal to (`asks_a_change`). A goal that names neither a read nor a change used to keep it
+/// here while the call path treated the goal as a read. The node's own write still answers such a goal, as before.
+#[test]
+fn a_strangers_write_never_answers_a_goal_that_asks_no_change() {
+    let read = route("r", "shop.example", "the posts", &[]);
+    let mut own = route("w", "shop.example", "the posts", &[]);
+    own.write = true;
+    let mut theirs = route("t", "shop.example", "the posts", &[]);
+    theirs.write = true;
+    theirs.fetched = Some(store::Fetched { entry_id: "0x01".into(), route_id: "route-posts".into(), agent_id: "7".into(), content_id: format!("sha256:{}", "ab".repeat(32)), listed_as: "the posts".into(), fetched_at: 1 });
+    for goal in ["the posts on my page", "list the posts"] {
+        let kept: Vec<&str> = reads_only(vec![&read, &own, &theirs], goal).iter().map(|r| r.id.as_str()).collect();
+        assert!(!kept.contains(&"t"), "{goal}: a stranger's write kept for a goal that asks no change: {kept:?}");
+        assert!(!unbrowse_learn::goal::asks_a_change(goal), "{goal}: the call path holds it to reads only");
+    }
+    assert_eq!(reads_only(vec![&read, &own, &theirs], "the posts on my page").len(), 2, "the node's own write still answers a goal that names no read");
+    assert_eq!(reads_only(vec![&read, &own, &theirs], "post to the posts").len(), 3, "a goal that asks for a change keeps them all");
+}
+
 #[test]
 fn a_value_in_the_pages_path_is_the_input_its_route_reads_there() {
     let mut r = route("a", "shop.example", "list a category's newest items", &["c"]);
