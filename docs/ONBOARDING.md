@@ -123,7 +123,10 @@ draw on its deposit; `unbrowse-node nodes`, run before unlinking, lists them.
   input. A node with no link sends none. [PRIVACY.md](../PRIVACY.md) says the same.
 
 **Where to link one.** The window: Money, Advanced, "Link a wallet".
-A shell: `unbrowse-node sign-in`.
+A shell: `unbrowse-node sign-in`. No window is needed for any of these: on a machine with no browser it prints the
+page's address to open on any device, and `unbrowse-node sign-in --key-file <path>` signs with a wallet key the owner
+keeps in a file of their own (`chmod 600`), here, with nothing else to open. The flow is one module the shell and any
+other front end share (`unbrowse-node/app/src/login.rs`).
 
 **Advanced: the account underneath, and bringing your own.** The account is a wallet Privy keeps for you, and the
 message it signs is a plain EIP-191 one, so any wallet signs it on any chain. To use a wallet of your own instead,

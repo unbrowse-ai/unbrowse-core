@@ -281,9 +281,10 @@ Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 
 | Command | What it does and prints |
 |---|---|
-| `sign-in` | **Running node.** Links a wallet of the owner's to the node, which is optional: the node joins the network with its own wallet (spec §86), and a linked wallet receives withdrawals and can pay for several nodes. Opens the website's sign-in (email or Google through Privy), waits up to 15 minutes for it, then says what linking does and shows which routes the node will share (the first listing waits for that) |
+| `sign-in` | **Running node.** Links a wallet of the owner's to the node, which is optional: the node joins the network with its own wallet (spec §86), and a linked wallet receives withdrawals and can pay for several nodes. Opens the website's sign-in (email or Google through Privy), or, where no browser opens, prints its address to open on any device, waits up to 15 minutes for it, then says what linking does and shows which routes the node will share (the first listing waits for that) |
 | `sign-in --wallet <address>` | **Running node.** Starts linking a wallet of the owner's own: prints the message that wallet signs (EIP-191, `personal_sign`, on any chain) and the nonce the node drew for it |
 | `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` | **Running node.** Links the wallet with what it signed, then the same as `sign-in` |
+| `sign-in --key-file <path>` | **Running node.** Signs in with the wallet key in that file (one line of hex, `0x` optional; the file must be the owner's alone, `chmod 600`): the message is signed in this process and only the signature reaches the node, so no browser or other device is needed. The key signs nothing but this node's own sign-in message. The node still asks the owner's yes for the wallet: its dialog, or with no screen the owner passphrase on `unbrowse-node confirm`. Then the same as `sign-in` |
 
 ### telemetry
 
