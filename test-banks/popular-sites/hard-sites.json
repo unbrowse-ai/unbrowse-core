@@ -248,6 +248,14 @@
       "pinned": false,
       "seen": "WON 2026-11-21 (wave2, isolated node): corporate services/news SSR. Route 76d4951245850f63 BROWSERLESS browser:false ok:true (197/184ms). Twenty-sixth browserless win.",
       "date": "2026-11-21"
+    },
+    {
+      "site": "glassdoor.com",
+      "gate": "challenge_or_denial (HTTP pass)",
+      "status": "won",
+      "pinned": false,
+      "seen": "WON 2026-11-21 (wave2, isolated node): jobs search (glassdoor.sg). Route 464281a8b02956b4 BROWSERLESS browser:false ok:true (1021/1143ms). Twenty-seventh browserless win.",
+      "date": "2026-11-21"
     }
   ]
 }
