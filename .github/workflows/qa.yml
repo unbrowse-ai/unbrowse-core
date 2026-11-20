@@ -595,3 +595,16 @@ jobs:
             cat "$qa/tool-choice.md" 2>/dev/null || echo "**Tool choice: didn't finish.** See the QA job's log."
           } >> "$GITHUB_STEP_SUMMARY"
           jq -e '.pass == true' "$qa/shots/shots.json" > /dev/null || { echo "::error::A check has no picture: see the summary"; exit 1; }
+
+  # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red.
+  dashboard:
+    needs: [check, qa, skills, report]
+    if: always()
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/dashboard-post.yml
+    with:
+      conclusion: ${{ (contains(needs.*.result, 'failure') && 'failure') || (contains(needs.*.result, 'cancelled') && 'cancelled') || 'success' }}
+    secrets:
+      DASHBOARD_INGEST_KEY: ${{ secrets.DASHBOARD_INGEST_KEY }}
