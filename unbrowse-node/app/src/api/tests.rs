@@ -4563,7 +4563,7 @@ fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_
     let r = r.unwrap_or_else(|f| panic!("served warm, no browser: {f:?}"));
     assert_eq!((r["how"].as_str(), r["route"]["verdict"].as_str()), (Some("called"), Some("agreed")), "{r}");
     assert!(r["result"]["data"].to_string().contains("oak writing desk") && !r["result"]["data"].to_string().contains("brass"), "{r}");
-    crate::apischema::check(&(prim("unbrowse_do").returns)(), &r, &crate::apischema::types()).unwrap_or_else(|e| panic!("the warm call's reply {r}: {e}"));
+    crate::apischema::check(&(PRIMITIVES.iter().find(|p| p.tool == "unbrowse_do").unwrap().returns)(), &r, &crate::apischema::types()).unwrap_or_else(|e| panic!("the warm call's reply {r}: {e}"));
     assert_eq!(r["result"]["browser"], json!(false), "the route's own call answered, no browser: {r}");
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -4589,6 +4589,31 @@ fn a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands() {
     assert!(r["result"]["data"].to_string().contains("teapot item number 2"), "{r}");
     let stood = store::load_route(&route.id).expect("the route stands");
     assert!(!stood.provisional && stood.heard.said_back.as_deref() == Some("teapot") && stood.heard.records_at.as_deref() == Some("results"), "{:?}", stood.heard);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A second value on a learned search route is answered by that route's own call, the same route, and no page is
+/// walked, where the answer is a page read whole: its results sit among the links of the site's frame, a hundred
+/// links both values' pages hold. Before, fewer than half the links naming the new value put the call in doubt, the
+/// browser walked the page again and a new route took the old one's place (UNB-244: four sites of the nightly bank
+/// re-learned on every second value; `browser: "never"` here fails any walk).
+#[test]
+fn a_second_value_on_a_page_route_is_called_not_walked_again() {
+    let page = |w: &str| -> &'static str {
+        let mut links: Vec<Value> = (0..100).map(|n| json!({ "text": format!("Site section {n}"), "url": format!("https://shop.example/section/{n}") })).collect();
+        links.extend((0..8).map(|n| json!({ "text": format!("{w} place {n}, region {n}"), "url": format!("https://shop.example/place?key={w}-{n}") })));
+        Box::leak(json!({ "title": "Find your place | Shop", "text": format!("Results for {w}\n{w} place 0, region 0\nSite section 1"), "links": links }).to_string().into_boxed_str())
+    };
+    let (home, rt, node, a, port) = node_and_site("second-value-page-route", vec![(200, page("london")), (200, page("tokyo"))]);
+    let url = format!("http://127.0.0.1:{port}/en/search-locations?query=london");
+    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the places", "You") else { panic!("a JSON url is its own route") };
+    crate::learn::sighted::called(&route, &HashMap::new(), Some(&serde_json::from_str(page("london")).unwrap()), true, 40, 0);
+    let next = format!("http://127.0.0.1:{port}/en/search-locations?query=tokyo");
+    let ask = DoBody { goal: "search the places".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, ask)).await.expect("answered") }).unwrap_or_else(|f| panic!("called, never walked: {f:?}"));
+    assert_eq!((r["how"].as_str(), r["route"]["id"].as_str(), r["route"]["verdict"].as_str()), (Some("called"), Some(route.id.as_str()), Some("agreed")), "{r}");
+    assert!(r["result"]["data"].to_string().contains("tokyo place 3"), "{r}");
+    assert_eq!(store::load_route(&route.id).and_then(|s| s.heard.said_back), Some("tokyo".to_string()), "the call is the route's second sighting");
     let _ = std::fs::remove_dir_all(&home);
 }
 
