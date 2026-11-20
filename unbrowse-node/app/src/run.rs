@@ -1569,8 +1569,12 @@ pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Valu
 /// An answer the browser got for `route`'s ask with `values` (a confirming browse's, `learn::confirm`), as a call of
 /// the route hands its answer back: the fields shown are the route's, else the ones its answer's own shape names for
 /// what was asked (`fields::defaults_on`), and an answer over `REPLY_BUDGET` is cut, saying so. Nothing is asked of
-/// the site; what the ask cost is written by `served_by_the_browser`.
-pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], v: serde_json::Value) -> serde_json::Value {
+/// the site; what the ask cost is written by `served_by_the_browser`. The reply is a whole `CallResult`, as
+/// agent-api.json publishes it: `ms` is the ask's time to this answer, nothing was paid, and `browser` says whether
+/// the browser answered (a walk or a confirming browse) or the route's own call did. It once said that in an
+/// `answered_by` the schema never published, and left out `ms`, `paid_usdc`, `paid_unb`, `possible_commit` and
+/// `retry`: every learned `unbrowse_do` broke its schema (QA's MCP check, UNB-235).
+pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], v: serde_json::Value, ms: u64, browser: bool) -> serde_json::Value {
     let all = unbrowse_learn::fields::paths(&v);
     let held = !route.fields.is_empty()
         && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len()
@@ -1587,7 +1591,7 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
     let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
     let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
     let truncated = cut.map(|cut| Truncated::of(&route.id, cut, None));
-    serde_json::json!({ "ok": true, "data": v, "error": null, "truncated": truncated, "fields": shown, "answered_by": "the browser's walk for this value" })
+    serde_json::json!({ "ok": true, "ms": ms, "data": v, "error": null, "paid_usdc": null, "paid_unb": null, "possible_commit": false, "retry": null, "truncated": truncated, "fields": shown, "browser": browser })
 }
 
 /// `answer` as a reply of `route` shows it, its fields already read: its `defaults` and the fields the caller asked

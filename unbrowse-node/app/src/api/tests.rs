@@ -4551,14 +4551,20 @@ fn after_a_first_reply_from_the_walk_the_next_value_is_served_by_the_routes_own_
     let inputs = goal::inputs_for(&route, &url, HashMap::new());
     let subject = crate::learn::subject_of(&url, "details of this item");
     let ask = Asked { url: &url, goal: "details of this item", subject: &subject, reworded: false, sibling: false, given: &inputs };
-    let first = goal::take_the_walks_answer(&route, &inputs, &[], &serde_json::from_str(item("7731", "brass desk lamp", 40)).unwrap(), &ask).expect("the walk's answer answers");
+    let first = goal::take_the_walks_answer(&route, &inputs, &[], &serde_json::from_str(item("7731", "brass desk lamp", 40)).unwrap(), &ask, 1234).expect("the walk's answer answers");
     assert!(first["data"].to_string().contains("brass desk lamp"), "{first}");
+    // The walk's reply is a whole CallResult, as agent-api.json publishes it: every learned unbrowse_do broke its schema
+    // when it said `answered_by` and left out ms, paid_usdc, paid_unb, possible_commit and retry (QA run 44691479204).
+    crate::apischema::check(&crate::apischema::r("CallResult"), &first, &crate::apischema::types()).unwrap_or_else(|e| panic!("the walk's reply {first}: {e}"));
+    assert_eq!((first["ms"].clone(), first["browser"].clone()), (json!(1234), json!(true)), "{first}");
     let next = format!("http://127.0.0.1:{port}/api/item?id=8842");
     let again = DoBody { goal: "details of this item".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true , budget_usdc: None};
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, again)).await.expect("answered") });
     let r = r.unwrap_or_else(|f| panic!("served warm, no browser: {f:?}"));
     assert_eq!((r["how"].as_str(), r["route"]["verdict"].as_str()), (Some("called"), Some("agreed")), "{r}");
     assert!(r["result"]["data"].to_string().contains("oak writing desk") && !r["result"]["data"].to_string().contains("brass"), "{r}");
+    crate::apischema::check(&(prim("unbrowse_do").returns)(), &r, &crate::apischema::types()).unwrap_or_else(|e| panic!("the warm call's reply {r}: {e}"));
+    assert_eq!(r["result"]["browser"], json!(false), "the route's own call answered, no browser: {r}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
