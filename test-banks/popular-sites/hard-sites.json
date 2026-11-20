@@ -176,6 +176,14 @@
       "pinned": false,
       "seen": "WON 2026-11-20 (wave2): job listings via www.indeed.com search. Route 506b534902047704 BROWSERLESS browser:false ok:true (1011ms, made.jsonl). Seventeenth browserless win.",
       "date": "2026-11-20"
+    },
+    {
+      "site": "mayoclinic.org",
+      "gate": "challenge_or_denial (HTTP pass)",
+      "status": "won",
+      "pinned": false,
+      "seen": "WON 2026-11-20 (wave2): diabetes symptoms-causes page SSR. Route f90ead4ebdc3ef30 BROWSERLESS browser:false ok:true (835ms + warm, 364KB content). Eighteenth browserless win.",
+      "date": "2026-11-20"
     }
   ]
 }
