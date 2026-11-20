@@ -1,5 +1,5 @@
 //! The node run from a shell as a process of its own: `unbrowse-node` with no words, in a home of its own
-//! (`UNBROWSE_HOME`) on a free port, with no browser, no chain and no network. Each test starts the real program, waits
+//! (`UNBROWSE_HOME`) on a free port, with no browser, no screen, no chain and no network. Each test starts the real program, waits
 //! for it to answer on its port, asks what an owner would ask of it, and stops it: a stop is a SIGTERM, as a service stop sends, and
 //! the child is killed if a test fails before it.
 //!
@@ -52,7 +52,10 @@ fn command(home: &Path, port: u16, args: &[&str]) -> Command {
         .env("UNBROWSE_REPORTS", "0")
         .env("UNBROWSE_REGISTRY", "http://127.0.0.1:1")
         .env("UNBROWSE_BROWSER", home.join("no-browser"))
-        .env("UNBROWSE_PASSKEYS", "0");
+        .env("UNBROWSE_PASSKEYS", "0")
+        // No screen: the node asks the owner on a terminal, as on a server, never in a dialog on the test machine's.
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY");
     cmd
 }
 
@@ -1087,6 +1090,147 @@ fn connect_beside_a_running_node_proves_the_agent_live_and_says_when_claude_is_m
     let r = unb(&home, node.port, None, &["connect", "--undo"], "");
     assert_eq!(r.code, Some(1), "{}", r.out);
     assert!(r.err.contains(&format!("There is no backup in {} to undo.", home.join("migration").display())), "{}", r.err);
+    node.stop();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A program run on a terminal of its own (`script` gives it one), so what it reads from `/dev/tty` (the owner
+/// passphrase, a code to type back) is typed by the test, as an owner on a server would type it over SSH.
+struct OnTerminal {
+    child: Child,
+    typed: std::process::ChildStdin,
+    shown: Arc<Mutex<String>>,
+}
+
+impl OnTerminal {
+    fn start(home: &Path, port: u16, args: &[&str]) -> OnTerminal {
+        let line = std::iter::once(NODE).chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
+        let cmd = command(home, port, &[]);
+        let mut child = Command::new("script")
+            .args(["-q", "-e", "-c", &line, "/dev/null"])
+            .envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned()))))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("script (util-linux) runs");
+        let shown = Arc::new(Mutex::new(String::new()));
+        let (into, mut pipe) = (shown.clone(), child.stdout.take().unwrap());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                into.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+        OnTerminal { typed: child.stdin.take().unwrap(), child, shown }
+    }
+
+    /// Waits until the terminal shows `text`, and gives everything it showed.
+    fn wait_for(&self, text: &str) -> String {
+        let until = Instant::now() + Duration::from_secs(90);
+        loop {
+            let now = self.shown.lock().unwrap().clone();
+            if now.contains(text) {
+                return now;
+            }
+            assert!(Instant::now() < until, "the terminal never showed {text:?}: {now}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn type_line(&mut self, line: &str) {
+        self.typed.write_all(format!("{line}\r").as_bytes()).unwrap();
+        self.typed.flush().unwrap();
+    }
+
+    fn ended(mut self) -> (Option<i32>, String) {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                std::thread::sleep(Duration::from_millis(100));
+                return (status.code(), self.shown.lock().unwrap().clone());
+            }
+            assert!(Instant::now() < until, "it never ended: {}", self.shown.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for OnTerminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A file holding `key` (a wallet key, or anything) with `mode`.
+fn key_file(home: &Path, key: &str, mode: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = home.join("owner-wallet.key");
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, format!("0x{key}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    path
+}
+
+/// The headless sign-in, end to end on the real program with no window and no screen: a node started from a shell, the
+/// owner's wallet key in a file of their own, and the owner's yes typed on a terminal. It fails, linking nothing, on a
+/// key file others can read, on one that holds no key, and while no owner passphrase is set to say yes with; once one
+/// is, `sign-in --key-file` links the wallet when the owner allows it with `confirm`, and the node says it is linked.
+#[test]
+fn the_owner_signs_in_with_no_window_from_a_wallet_key_and_a_yes_typed_on_a_terminal() {
+    const KEY: &str = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+    const PASSPHRASE: &str = "the owner's own words, typed";
+    let home = home("headless-sign-in");
+    let node = Running::start(&home, &[], &[]);
+    let unlinked = |r: Ran| assert!(r.out.contains("linked wallet: none"), "{}{}", r.out, r.err);
+
+    let r = ask(&node, &["sign-in", "--key-file", key_file(&home, KEY, 0o644).to_str().unwrap()]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("chmod 600") && !r.err.contains(KEY), "{}", r.err);
+    let r = ask(&node, &["sign-in", "--key-file", key_file(&home, "not a key", 0o600).to_str().unwrap()]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("isn't a wallet key"), "{}", r.err);
+    let file = key_file(&home, KEY, 0o600);
+    let r = ask(&node, &["sign-in", "--key-file", file.to_str().unwrap()]);
+    assert_eq!(r.code, Some(1), "{}", r.out);
+    assert!(r.err.contains("no owner passphrase is set"), "no screen and no passphrase is a no: {}", r.err);
+    assert!(!r.out.contains(KEY) && !r.err.contains(KEY), "the key is never said");
+    unlinked(ask(&node, &["wallet"]));
+
+    // The owner sets their passphrase on the terminal: the code it shows, typed back, then the passphrase twice.
+    let mut set = OnTerminal::start(&home, node.port, &["passphrase"]);
+    let shown = set.wait_for("to allow it");
+    let code = shown.rsplit("Type ").next().and_then(|t| t.split_whitespace().next()).unwrap().to_string();
+    set.type_line(&code);
+    set.wait_for("A new owner passphrase");
+    set.type_line(PASSPHRASE);
+    set.wait_for("The same again");
+    set.type_line(PASSPHRASE);
+    let (code, shown) = set.ended();
+    assert_eq!(code, Some(0), "{shown}");
+
+    // The sign-in waits on the owner's yes; the owner gives it on the terminal.
+    let signing = command(&home, node.port, &["sign-in", "--key-file", file.to_str().unwrap()]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut yes = OnTerminal::start(&home, node.port, &["confirm"]);
+    let shown = yes.wait_for("Type the owner passphrase to allow it");
+    assert!(shown.contains("link this wallet to this node"), "the owner is shown what they allow: {shown}");
+    yes.type_line(PASSPHRASE);
+    let (code, shown) = yes.ended();
+    assert_eq!(code, Some(0), "{shown}");
+    let signed = signing.wait_with_output().unwrap();
+    let (out, err) = (String::from_utf8_lossy(&signed.stdout).into_owned(), String::from_utf8_lossy(&signed.stderr).into_owned());
+    assert_eq!(signed.status.code(), Some(0), "{out}{err}");
+    let wallet = out.lines().find_map(|l| l.strip_prefix("linked ")?.strip_suffix(" to this node")).unwrap_or_else(|| panic!("{out}"));
+    assert!(wallet.starts_with("0x") && wallet.len() == 42, "{out}");
+    assert!(!out.contains(KEY) && !err.contains(KEY), "the key is never said");
+    let r = ask(&node, &["wallet"]);
+    assert!(r.out.contains(wallet), "the node says the wallet is linked: {}", r.out);
     node.stop();
     let _ = std::fs::remove_dir_all(&home);
 }
