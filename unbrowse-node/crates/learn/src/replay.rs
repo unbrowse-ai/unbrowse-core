@@ -1042,6 +1042,13 @@ fn run(
         // than at the next for a value that was never going to be there.
         let body = ex.response_body.as_deref().unwrap_or_default();
         if n < graph.steps.len() && !from_markup && body.trim_start().starts_with('<') && crate::page::a_door(ex.status, body, &req.url) {
+            // But a step nothing after it reads is the page's own, and the site's check in its place is not what the
+            // call came for: the route goes on without it, as a browser that never loaded that page would, and as it
+            // already does for a step that answered an unexpected status. Its answer is never the call's request.
+            if !graph.feeds_later(n - 1) {
+                eprintln!("   [replay] step {} {} answered {} with the site's check for a person: skipped, nothing reads it", n + 1, req.url.path(), ex.status);
+                continue;
+            }
             if let Some(door) = graph.door.clone().or_else(|| crate::graph::Door::answered(&ex)) {
                 let wall = crate::refusal::read(&crate::refusal::Answer { status: ex.status, body: ex.response_body.as_deref().unwrap_or_default(), url: &ex.url, asked: Some(&req.url) });
                 return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door, wall });
@@ -1387,7 +1394,7 @@ fn realize(
                         // state it renders) is not the call failing, as a browser's page holds what its own load gave
                         // it. The value is the walk's, never one made up, and holds no word the page was asked.
                         _ if step.fallback(&f.loc).is_some() => {
-                            eprintln!("   [replay] step {} {:?}: the answer does not hold it, so it is sent as the walk read it", n + 1, &f.loc);
+                            eprintln!("   [replay] step {} {:?}: the answer does not hold it, so it is sent as the walk read it", n + 1, f.loc);
                             step.fallback(&f.loc).expect("just asked").to_string()
                         }
                         _ => {
@@ -2612,6 +2619,52 @@ mod signing_tests {
         // A header the page set is one header, its value: the route's own is replaced, not left in front of it.
         let types: Vec<&str> = sent[0].headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).collect();
         assert_eq!(types, vec!["text/event-stream"], "{:?}", sent[0].headers);
+    }
+
+    /// A step nothing after it reads that comes back as the site's check for a person (a challenge page, served 2xx) is
+    /// the page's own: the route goes on without it, as a browser that never loaded that page would, and a later step
+    /// that holds what the walk read for a value (`Step::fallback`) still sends that value. Measured on a site whose
+    /// page is challenged plain and whose own search call answers: the page was the whole refusal.
+    #[test]
+    fn a_challenged_step_nothing_reads_is_skipped_and_the_call_goes_on() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/templates?query=lamp", "needs_browser": false, "fields": [] },
+                { "exchange": 1, "method": "POST", "status": 200, "url": "https://shop.example/_ajax/masonry", "needs_browser": false,
+                  "fallbacks": [[{ "in": "header", "key": "x-app" }, "seo_landing_page"]],
+                  "fields": [{ "loc": { "in": "header", "key": "x-app" }, "class": "derived",
+                               "origin": { "exchange": 0, "url": "https://shop.example/templates", "at": { "from": "text", "before": "<meta name=\"app-name\" content=\"", "after": "\"", "nth": 0 } } }] }
+            ]
+        }))
+        .unwrap();
+        struct Challenged { seen: RefCell<Vec<(String, String)>> }
+        impl Fetch for Challenged {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let app = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-app")).map(|(_, v)| v.clone()).unwrap_or_default();
+                self.seen.borrow_mut().push((req.url.path().to_string(), app));
+                let (mime, body) = if req.url.path() == "/templates" {
+                    ("text/html", "<html><head><title>Client Challenge</title><script src=\"/_fs-ch/errors.js\"></script></head><body></body></html>")
+                } else {
+                    ("application/json", r#"{"results":[{"title":"Lamp resume"}]}"#)
+                };
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), mime.into())],
+                    response_body: Some(body.into()), response_mime: mime.into(), resource_type: None, main_frame: None,
+                })
+            }
+        }
+        let mut fetch = Challenged { seen: RefCell::new(vec![]) };
+        let run = replay(&graph, &HashMap::new(), &mut fetch).expect("the call answers without the page");
+        assert_eq!(&*fetch.seen.borrow(), &[("/templates".to_string(), String::new()), ("/_ajax/masonry".to_string(), "seo_landing_page".to_string())], "the target is sent with what the walk read");
+        assert_eq!(run.steps.len(), 1, "the challenged page is not one of the call's steps");
+        assert!(run.target.response_body.unwrap_or_default().contains("Lamp resume"));
     }
 
     /// A one-time bootstrap the page skips on a warm session is not a browser step when the jar already holds what

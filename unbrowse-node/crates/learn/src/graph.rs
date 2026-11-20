@@ -2138,15 +2138,28 @@ impl Graph {
     /// A later step the page signs takes its whole request from the page, so it needs nothing from an earlier answer
     /// except a value in its address — that is how its call is found among the page's. When every later step that reads
     /// from `n` is one the page signs that way, `n`'s answer is not needed at all.
+    ///
+    /// A value the graph keeps what the walk read for (`Step::fallback`) is sent as the walk read it when a fresh
+    /// answer leaves it out, so a later step that holds one does not need `n`'s answer for it: the walk already said
+    /// what to send.
+    ///
+    /// A step the page signs takes its whole request from the page only where the page makes it. Where the page's code
+    /// makes no call and the step is a plain read (a GET or a HEAD, nothing written), the replay sends it as the route
+    /// builds it, and then every value the route puts in it — its query and its headers as much as its address — is one
+    /// the route has to source: a step the page makes whole is the one that takes nothing but an address value.
     pub fn feeds_later(&self, n: usize) -> bool {
         let Some(ex) = self.steps.get(n).map(|s| s.exchange) else { return false };
         let signed_by_page = |s: &Step| {
             self.page.is_some() && s.is_page_signed()
         };
+        let sent_as_built = |s: &Step| {
+            let method = s.method.to_ascii_uppercase();
+            (method == "GET" || method == "HEAD") && !crate::ledger::writes(s)
+        };
         self.steps.iter().skip(n + 1).any(|s| {
-            let reads = |f: &Field| matches!(&f.class, Class::Derived { origin } if origin.exchange == ex);
+            let reads = |f: &Field| matches!(&f.class, Class::Derived { origin } if origin.exchange == ex) && s.fallback(&f.loc).is_none();
             let reads_address = |f: &Field| reads(f) && matches!(f.loc, Loc::Path(_));
-            if signed_by_page(s) {
+            if signed_by_page(s) && !sent_as_built(s) {
                 s.fields.iter().any(reads_address)
             } else {
                 s.fields.iter().any(reads)
@@ -2308,6 +2321,49 @@ mod tests {
         assert!(graph.feeds_later(0), "b reads its answer");
         assert!(!graph.feeds_later(1), "nothing after b reads it");
         assert!(!graph.feeds_later(2), "the target feeds nothing");
+    }
+
+    /// A step the page signs takes its whole request from the page only where the page makes it. A plain read (a GET,
+    /// nothing written) the page's code makes no call for is sent as the route builds it, so every value the route
+    /// puts in it — its query and its headers as much as its address — is one it has to source. A POST is the page's
+    /// whole, and only an address value keeps the earlier answer. Measured on a site whose search call is signed by
+    /// the page and sent plain: skipping the page left `source_url` out and the site answered "Invalid Resource
+    /// Request".
+    #[test]
+    fn a_page_signed_step_sent_as_built_needs_the_values_its_route_puts_in_it() {
+        let mut graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "page": "https://shop.example/search",
+            "steps": [
+                { "exchange": 4, "method": "GET", "status": 200, "url": "https://shop.example/search?q=lamp", "needs_browser": false, "fields": [] },
+                { "exchange": 5, "method": "GET", "status": 200, "url": "https://shop.example/api/find?src={src}", "page_signed": true, "needs_browser": true,
+                  "fields": [{ "loc": { "in": "query", "key": "src" }, "class": "derived",
+                               "origin": { "exchange": 4, "url": "https://shop.example/search?q=lamp", "at": { "from": "text", "before": "pinterest:/", "after": "\"", "nth": 0 } } }] }
+            ]
+        }))
+        .unwrap();
+        assert!(graph.feeds_later(0), "a page-signed GET sent as built needs what its route puts in it");
+        graph.steps[1].method = "POST".into();
+        assert!(!graph.feeds_later(0), "a page-signed POST takes its whole request from the page");
+    }
+
+    /// A later step that holds what the walk read for a value (`Step::fallback`) sends that value when a fresh answer
+    /// leaves the place out: it does not need the earlier answer, and the step that gave it is the page's own.
+    #[test]
+    fn a_value_the_walk_read_does_not_make_an_earlier_answer_needed() {
+        let mut graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [
+                { "exchange": 4, "method": "GET", "status": 200, "url": "https://shop.example/search?q=lamp", "needs_browser": false, "fields": [] },
+                { "exchange": 5, "method": "POST", "status": 200, "url": "https://shop.example/api/b", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "header", "key": "x-app" }, "class": "derived",
+                               "origin": { "exchange": 4, "url": "https://shop.example/search?q=lamp", "at": { "from": "text", "before": "<meta name=\"app-name\" content=\"", "after": "\"", "nth": 0 } } }] }
+            ],
+            "provisional": false
+        }))
+        .unwrap();
+        assert!(graph.feeds_later(0), "b reads the page's answer");
+        graph.steps[1].fallbacks = vec![(Loc::Header("x-app".into()), "seo_landing_page".into())];
+        assert!(!graph.feeds_later(0), "b holds what the walk read, so the page's answer is not needed");
     }
 
     /// A date and a time the call sends are pieces of the date-time the page was asked for: a call for another day
