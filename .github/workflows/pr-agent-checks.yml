@@ -49,7 +49,7 @@ jobs:
   security:
     name: Workflow security test
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
     permissions:
       contents: read
@@ -62,7 +62,7 @@ jobs:
   build:
     name: Build the node once
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: [self-hosted, macos, arm64]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -129,7 +129,7 @@ jobs:
     name: MCP check (no model)
     needs: build
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: [self-hosted, macos, arm64]
     timeout-minutes: 30
     permissions:
       contents: read
@@ -238,7 +238,7 @@ jobs:
     needs: [security, build]
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     environment: pr-agent-checks
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: [self-hosted, macos, arm64]
     timeout-minutes: 60
     permissions:
       contents: read
@@ -406,7 +406,7 @@ jobs:
     needs: security
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     environment: pr-agent-checks
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 25
     permissions:
       contents: read
@@ -492,7 +492,7 @@ jobs:
     needs: [security, build]
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     environment: pr-agent-checks
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: [self-hosted, macos, arm64]
     timeout-minutes: 60
     permissions:
       contents: read
@@ -615,7 +615,7 @@ jobs:
     name: QA report
     needs: qa
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (always() && needs.qa.outputs.ran == 'true')
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 15
     permissions:
       contents: read
@@ -674,7 +674,9 @@ jobs:
     name: PR agent checks
     needs: [security, build, check, qa, skills, slice, report]
     if: always()
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    # It runs for a fork's pull request too (to be red), so a fork's verdict goes to a GitHub-hosted machine, never a
+    # local pool slot (UNB-166).
+    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted", "linux", "x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions: {}
     steps:

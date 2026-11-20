@@ -40,6 +40,56 @@ def _evaluate(expr, draft, same_repo):
     return eval(expr, {"__builtins__": {}})  # noqa: S307: only and/or/not/True/False/==/!= and brackets reach here
 
 
+# UNB-166: jobs run on Lewis's own machines (the local runner pool: [self-hosted, linux, x64] podman slots on the Steam
+# Machine, [self-hosted, macos, arm64] on his Macs). A pool job's `if` opens with this, so a fork's pull request never
+# reaches one; on a push or a dispatch it is true.
+SAME_REPO_GUARD = "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
+# A job that must run for a fork's pull request too (pr-agent-checks' verdict) picks its machine with this instead.
+FORK_TO_HOSTED = "${{ github.event.pull_request.head.repo.full_name == github.repository && fromJSON('[\"self-hosted\", \"linux\", \"x64\"]') || 'ubuntu-24.04' }}"
+# Environments holding the keys that sign what users install, or publish it.
+SHIP_ENVIRONMENTS = {"release", "targets-cosign"}
+
+
+def _runners(job):
+    """Every runs-on a job can take: its own, or each matrix row's `runner` when runs-on reads matrix.runner."""
+    runs_on = job.get("runs-on")
+    if isinstance(runs_on, str) and "matrix.runner" in runs_on:
+        rows = ((job.get("strategy") or {}).get("matrix") or {}).get("include") or []
+        return [row.get("runner") for row in rows]
+    return [runs_on]
+
+
+def _on_the_pool(runner):
+    return "self-hosted" in (runner if isinstance(runner, list) else [str(runner)]) or "self-hosted" in str(runner)
+
+
+def _opens_with(cond, guard):
+    """`cond` is `guard`, or `guard && (one bracketed term)`: nothing can be or-ed past the guard."""
+    cond = cond.strip()
+    if cond.startswith("${{") and cond.endswith("}}"):
+        cond = cond[3:-2].strip()
+    if not cond.startswith(guard):
+        return False
+    rest = cond[len(guard):]
+    if not rest:
+        return True
+    if not (rest.startswith(" && (") and rest.endswith(")")):
+        return False
+    depth = 0
+    for i, ch in enumerate(rest[4:]):
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        if depth == 0 and i != len(rest) - 5:
+            return False
+    return True
+
+
+def _runs_for_a_fork(cond):
+    """A job's `if` on a fork's ready pull request, every other operand at its most permissive."""
+    cond = cond.replace("github.event_name != 'pull_request'", "false").replace("github.event_name == 'pull_request'", "true")
+    cond = re.sub(r"\b(?:startsWith|endsWith|contains)\([^()]*\)", "true", cond)
+    return _evaluate(cond, False, False)
+
+
 class WorkflowSecurityTest(unittest.TestCase):
     def test_no_job_with_id_token_or_a_secret_executes_a_file_from_an_artifact(self):
         workflows = [
@@ -470,6 +520,59 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertNotIn("::warning::", str(auth["run"]), f"job {name}")
             for step in jobs[name]["steps"][1:]:
                 self.assertNotIn("steps.auth.outputs.ok", str(step.get("if", "")), f"job {name}: a step skipped for want of a credential")
+
+    def test_no_fork_pull_request_reaches_a_local_pool_slot(self):
+        # UNB-166. The repository is private, forking is off and fork pull requests run no workflow (repo settings,
+        # 21 Nov 2026); this is the layer the workflows themselves hold.
+        wf = ROOT / ".github/workflows"
+        checked = 0
+        for path in sorted(wf.glob("*.y*ml")):
+            doc = yaml.safe_load(path.read_text())
+            triggers = _triggers(doc)
+            self.assertNotIn("pull_request_target", triggers, path.name)
+            if "pull_request" not in triggers:
+                continue
+            for name, job in (doc.get("jobs") or {}).items():
+                runners = _runners(job)
+                if not any(_on_the_pool(r) for r in runners):
+                    continue
+                checked += 1
+                where = f"{path.name}:{name}"
+                if job.get("runs-on") == FORK_TO_HOSTED:
+                    continue
+                self.assertNotIn("${{", str(job.get("runs-on")).replace("${{ matrix.runner }}", ""), f"{where}: a runs-on expression this test can't read")
+                cond = str(job.get("if", ""))
+                self.assertTrue(_opens_with(cond, SAME_REPO_GUARD) or _opens_with(cond, PR_GUARD), f"{where}: its `if` opens with the same-repository guard")
+                self.assertFalse(_runs_for_a_fork(cond), f"{where} runs for a fork's pull request")
+        self.assertGreater(checked, 30, "the pull-request workflows' pool jobs were found")
+
+    def test_the_fork_guard_check_can_fail(self):
+        # Positive controls for the test above.
+        self.assertFalse(_opens_with("${{ !cancelled() }}", SAME_REPO_GUARD))
+        self.assertFalse(_opens_with(SAME_REPO_GUARD + " || always()", SAME_REPO_GUARD))
+        self.assertFalse(_opens_with(SAME_REPO_GUARD + " && (always()) || always()", SAME_REPO_GUARD))
+        self.assertTrue(_opens_with("${{ " + SAME_REPO_GUARD + " && (!cancelled() && needs.scope.outputs.engine == 'true') }}", SAME_REPO_GUARD))
+        self.assertTrue(_runs_for_a_fork("${{ always() }}"))
+        self.assertTrue(_runs_for_a_fork("startsWith(github.base_ref, 'release/')"))
+        self.assertFalse(_runs_for_a_fork(SAME_REPO_GUARD))
+        self.assertTrue(_runs_for_a_fork("github.event_name == 'pull_request'"))
+        self.assertTrue(_on_the_pool(["self-hosted", "linux", "x64"]))
+        self.assertFalse(_on_the_pool("ubuntu-24.04"))
+
+    def test_nothing_built_signed_or_published_for_users_runs_on_the_local_pool(self):
+        # UNB-166: the pool runs pull-request code and shares a cargo cache across jobs, so a release build, a signing
+        # key or a publish never runs there; those jobs take a fresh GitHub-hosted machine.
+        wf = ROOT / ".github/workflows"
+        for path in sorted(wf.glob("*.y*ml")):
+            doc = yaml.safe_load(path.read_text())
+            for name, job in (doc.get("jobs") or {}).items():
+                env = job.get("environment")
+                env = env.get("name") if isinstance(env, dict) else env
+                if path.name in ("release.yml", "updates.yml") or env in SHIP_ENVIRONMENTS:
+                    for runner in _runners(job):
+                        if runner is None and "uses" in job:
+                            continue
+                        self.assertFalse(_on_the_pool(runner), f"{path.name}:{name} runs on {runner}")
 
     def test_the_guard_evaluator_can_fail(self):
         # Positive controls: an `if` that lets a fork or a draft through is caught.
