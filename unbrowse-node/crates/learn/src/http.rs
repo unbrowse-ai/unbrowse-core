@@ -127,6 +127,10 @@ impl ChromeFetch {
         }
         if let Some(mut tls) = emulation.tls_options.take() {
             tls.enable_ech_grease = true;
+            // Chrome sends a GREASE signature algorithm ahead of its real ones (peetprint's sigalgs field reads
+            // `GREASE-2308-2309-2310-…`); the explicit sigalgs list below carries none, so peetprint differed from the
+            // browser's by that one GREASE token even with JA4 equal. RFC 8701 GREASE puts it back (measured 2026-11-20).
+            tls.grease_enabled = Some(true);
             // Chrome sends both ALPS codepoints while the new one rolls out;
             // the profile defaults to one, which leaves it an extension short.
             tls.alps_use_new_codepoint = std::env::var("UNBROWSE_ALPS_OLD").is_err();
