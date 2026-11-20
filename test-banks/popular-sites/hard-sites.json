@@ -216,6 +216,14 @@
       "pinned": false,
       "seen": "WON 2026-11-21 (wave2, isolated node): markets headlines. Route b3bc847ea5a1693d BROWSERLESS browser:false ok:true (386ms + warm). Twenty-second browserless win.",
       "date": "2026-11-21"
+    },
+    {
+      "site": "accuweather.com",
+      "gate": "challenge_or_denial (HTTP pass)",
+      "status": "won",
+      "pinned": false,
+      "seen": "WON 2026-11-21 (wave2, isolated node): Singapore weather forecast. Route d2d1ef2608aee808 BROWSERLESS browser:false ok:true (571ms + warm). Twenty-third browserless win.",
+      "date": "2026-11-21"
     }
   ]
 }
