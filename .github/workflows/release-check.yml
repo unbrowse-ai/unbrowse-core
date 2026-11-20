@@ -17,7 +17,7 @@ jobs:
     permissions:
       contents: read
     name: Release scripts
-    runs-on: [self-hosted, steam-machine]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,16 +29,11 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts/updates.mjs
           sparse-checkout-cone-mode: false
-      # UNB-224 local-runner trial: the steam-machine runner is the bare actions-runner image, so it gets what this
-      # job took from Blacksmith's image. Skipped on Blacksmith.
-      - name: Tools the steam-machine runner lacks
-        if: runner.name == 'steam-machine'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml > /dev/null
+      - name: Check update root transition metadata
+        run: node .github/scripts/updates.mjs root-check --main-updates "$GITHUB_WORKSPACE/trusted-main/.github/scripts/updates.mjs"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22.23.4
-      - name: Check update root transition metadata
-        run: node .github/scripts/updates.mjs root-check --main-updates "$GITHUB_WORKSPACE/trusted-main/.github/scripts/updates.mjs"
       - name: Test the update metadata script
         run: node --test .github/scripts/test/*.test.mjs
       # The release workflow has no trigger a pull request can fire. Every job that reads a signing key runs in the
