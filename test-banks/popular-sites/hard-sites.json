@@ -224,6 +224,14 @@
       "pinned": false,
       "seen": "WON 2026-11-21 (wave2, isolated node): Singapore weather forecast. Route d2d1ef2608aee808 BROWSERLESS browser:false ok:true (571ms + warm). Twenty-third browserless win.",
       "date": "2026-11-21"
+    },
+    {
+      "site": "oracle.com",
+      "gate": "challenge_or_denial (HTTP pass)",
+      "status": "won",
+      "pinned": false,
+      "seen": "WON 2026-11-21 (wave2, isolated node): homepage products SSR. Route 5d0cf4c94468b4e8 BROWSERLESS browser:false ok:true (1588ms + warm). Twenty-fourth browserless win.",
+      "date": "2026-11-21"
     }
   ]
 }
