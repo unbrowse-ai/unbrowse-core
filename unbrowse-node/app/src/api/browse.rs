@@ -928,6 +928,7 @@ pub(super) async fn do_challenge(
     text: Option<String>,
     key: Option<String>,
     ms: Option<u64>,
+    quick: bool,
 ) -> Result<Value, Fail> {
     ready(node, crate::browsers::Need::Hands, crate::browsers::Use::Auto).await?;
     let session = browse_session(a, &session);
@@ -942,6 +943,7 @@ pub(super) async fn do_challenge(
     let (sess, what) = (session.clone(), action.clone());
     let out = tokio::task::spawn_blocking(move || match act {
         None => crate::challenge::look(&who, &site, &sess, &url),
+        Some(act) if quick => crate::challenge::act_quick(&who, &site, &sess, act),
         Some(act) => crate::challenge::act(&who, &site, &sess, act),
     })
     .await

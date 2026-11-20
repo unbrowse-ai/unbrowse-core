@@ -5609,6 +5609,7 @@
         "action",
         "key",
         "ms",
+        "quick",
         "session",
         "site",
         "text",
@@ -5676,6 +5677,10 @@
           },
           "ms": {
             "type": "integer"
+          },
+          "quick": {
+            "type": "boolean",
+            "description": "A hand step (click/drag/type/press) lands with no picture or page read after it: for beating a short challenge timer when the caller already holds the grid. Read the page with a look afterwards."
           }
         },
         "required": [
