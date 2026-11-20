@@ -168,6 +168,14 @@
       "pinned": false,
       "seen": "WON 2026-11-20 (wave2): headlines via recommendation.forbes.com API. Route f422e06a1bff7674 BROWSERLESS browser:false ok:true (95/42ms, two calls, made.jsonl). Sixteenth browserless win.",
       "date": "2026-11-20"
+    },
+    {
+      "site": "indeed.com",
+      "gate": "challenge_or_denial (HTTP pass)",
+      "status": "won",
+      "pinned": false,
+      "seen": "WON 2026-11-20 (wave2): job listings via www.indeed.com search. Route 506b534902047704 BROWSERLESS browser:false ok:true (1011ms, made.jsonl). Seventeenth browserless win.",
+      "date": "2026-11-20"
     }
   ]
 }
