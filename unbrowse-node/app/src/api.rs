@@ -478,7 +478,8 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "to_y": { "type": "number" },
                 "text": { "type": "string" },
                 "key": { "type": "string", "enum": ["Enter", "Tab", "Escape", "Backspace"] },
-                "ms": { "type": "integer" }
+                "ms": { "type": "integer" },
+                "quick": { "type": "boolean", "description": "A hand step (click/drag/type/press) lands with no picture or page read after it: for beating a short challenge timer when the caller already holds the grid. Read the page with a look afterwards." }
             },
             "required": ["action"]
         }),
@@ -492,6 +493,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 args.get("to_x").and_then(Value::as_f64), args.get("to_y").and_then(Value::as_f64),
                 args.get("text").and_then(Value::as_str).map(String::from), args.get("key").and_then(Value::as_str).map(String::from),
                 args.get("ms").and_then(Value::as_u64),
+                args.get("quick").and_then(Value::as_bool).unwrap_or(false),
             ).await
         }),
     },
