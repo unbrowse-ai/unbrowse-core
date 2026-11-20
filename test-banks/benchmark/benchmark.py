@@ -130,10 +130,12 @@ def probe_class(config, label, why, record, timing):
     if label == "right":
         return "right", None
     # Browser refused (from the start, or after the first ask): a node that reached for one and got no right answer
-    # needed it. What it says next is no
+    # needed it. In learn-once the first ask had the browser, so a wall it met there is the site's. What it says next is no
     # wall of the site's: a walk whose browser never started reads as a challenge in the node's words. Whether the site
     # walls a browser too is the fallback configuration's to measure.
-    if config in GUARDED and held and label != "unknown":
+    first = next((c for c in (record or {}).get("checks") or [] if c.get("step") == "first"), {})
+    walled_while_allowed = config == "learn-once" and first.get("outcome") in ("blocked", "requires_account")
+    if config in GUARDED and held and label != "unknown" and not walled_while_allowed:
         return "needs_browser", f"the guard refused {held} browser start(s) and no right answer came back"
     if label == "walled":
         return "walled", None
@@ -275,7 +277,9 @@ def cmd_judges(args):
             # The CLI's arguments only: the step that runs them names the CLI itself (as run_gate.py's judges do).
             write_args(folder / "judge" / f"{a['key']}.args", judge_argv(args.claude, judge_prompt(cases[a["site"]], a["nonsense"], a["steps"]), args.model)[1:])
             n += 1
-    meta = {"cohort": str(args.cohort), "cohort_sha256": hashlib.sha256(Path(args.cohort).read_bytes()).hexdigest(),
+    root = HERE.parent.parent.resolve()
+    cohort_path = Path(args.cohort).resolve()
+    meta = {"cohort": str(cohort_path.relative_to(root)) if cohort_path.is_relative_to(root) else str(args.cohort), "cohort_sha256": hashlib.sha256(Path(args.cohort).read_bytes()).hexdigest(),
             "shards": args.of, "judge_model": args.model,
             "judge_prompt_sha256": hashlib.sha256((HERE / "judge.md").read_bytes()).hexdigest(),
             "cohort_frozen": doc.get("frozen")}
@@ -421,7 +425,7 @@ def esc(text):
 
 def outcome_chart(results, theme):
     t = THEMES[theme]
-    width, left, right_pad, bar_h, gap = 960, 250, 70, 26, 14
+    width, left, right_pad, bar_h, gap = 960, 330, 70, 26, 14
     plot = width - left - right_pad
     run = results["run"]
     rows = []
@@ -476,7 +480,7 @@ def timing_chart(results, theme):
     """Median seconds to the first right answer on a site never seen, and for a repeat call, per configuration (hard and
     control together: only right attempts are timed). A configuration with no right answer shows none, not a zero."""
     t = THEMES[theme]
-    width, left, right_pad, row_h = 960, 250, 120, 34
+    width, left, right_pad, row_h = 960, 330, 120, 34
     plot = width - left - right_pad
     rows = []
     for c in CONFIGS:
@@ -551,6 +555,8 @@ def readme(results):
         f"- Cohort: `{results['cohort']['path']}`, frozen {results['cohort']['frozen']}, sha256 `{results['cohort']['sha256'][:16]}…`: "
         f"{results['cohort']['hard']} hard sites, {results['cohort']['control']} ordinary (control) sites",
         f"- Judge: `{results['judge']['model']}` with `{results['judge']['prompt']}`; probe: run_bank.py's five asks",
+        f"- Classes: `{(results.get('classifier') or {}).get('path', 'benchmark.py')}` (sha256 `{str((results.get('classifier') or {}).get('sha256', 'UNMEASURED'))[:16]}…`) "
+        "applied to the run's artifacts and the judges' verdicts; rerun it on them and the classes come out the same",
         f"- {results['repeats']} runs per site and configuration; {len(results['attempts'])} attempts, all kept",
         "",
         "![Did the right data come back?](outcomes-light.svg#gh-light-mode-only)",

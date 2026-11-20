@@ -148,6 +148,10 @@ class DecideTests(unittest.TestCase):
     def test_a_held_browser_and_no_right_answer_is_a_need_for_one(self):
         self.assertEqual(benchmark.probe_class("learn-once", "wrong", "", {}, {"held": 1})[0], "needs_browser",
                          "learned once, then the node reached for a browser again")
+        walled_first = {"checks": [{"step": "first", "outcome": "blocked"}]}
+        self.assertEqual(benchmark.probe_class("learn-once", "walled", "", walled_first, {"held": 3})[0], "walled",
+                         "the first ask had the browser: a wall there is the site's")
+        self.assertEqual(benchmark.probe_class("browserless", "walled", "", walled_first, {"held": 3})[0], "needs_browser")
         self.assertEqual(benchmark.probe_class("browserless", "wrong", "", {}, {"held": 2})[0], "needs_browser")
         self.assertEqual(benchmark.probe_class("browserless", "walled", "", {}, {"held": 2})[0], "needs_browser",
                          "a walk whose browser never started is no wall of the site's")
