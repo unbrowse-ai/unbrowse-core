@@ -203,3 +203,16 @@ jobs:
             ${{ env.GATE }}/verdict.md
           if-no-files-found: ignore
           retention-days: 90
+
+  # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red.
+  dashboard:
+    needs: bank
+    if: always()
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/dashboard-post.yml
+    with:
+      conclusion: ${{ (contains(needs.*.result, 'failure') && 'failure') || (contains(needs.*.result, 'cancelled') && 'cancelled') || 'success' }}
+    secrets:
+      DASHBOARD_INGEST_KEY: ${{ secrets.DASHBOARD_INGEST_KEY }}
