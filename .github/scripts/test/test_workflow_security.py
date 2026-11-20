@@ -398,6 +398,14 @@ class WorkflowSecurityTest(unittest.TestCase):
                     self.assertNotIn("ref", step.get("with") or {}, f"job {name} checks out a ref other than the merge commit")
                 self.assertFalse(str(step.get("uses", "")).startswith(("actions/cache/save@", "actions/cache@")), f"job {name} saves a cache")
         self.assertEqual(with_secret, {"qa", "skills", "slice"}, "the model's jobs, and no other, hold the credential")
+        # This test runs on the pull request's own workflows before any job holding the credential may start.
+        security = jobs["security"]
+        self.assertNotIn("secrets", str(security))
+        self.assertNotIn("environment", security)
+        self.assertIn("python3 -I .github/scripts/test/test_workflow_security.py", str(security["steps"]))
+        for name in with_secret:
+            needs = jobs[name].get("needs", [])
+            self.assertIn("security", [needs] if isinstance(needs, str) else needs, f"job {name} starts before the security test passed")
         self.assertNotIn("secrets", str(jobs["build"]))
         self.assertNotIn("environment", jobs["build"])
         # The pull request's head is read for one thing only: which repository it came from.

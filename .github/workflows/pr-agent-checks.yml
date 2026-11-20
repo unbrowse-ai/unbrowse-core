@@ -2,6 +2,7 @@
 # 2026: "we should do it this way yes". The same checks qa.yml and gate-bank.yml run on a push to staging, run here on
 # the pull request's merge commit, once it is ready for review and again on each push while it stays ready:
 #
+#   Workflow security test  test_workflow_security.py on this pull request, before any job that holds the credential
 #   Build the node once   a node, its CLI, its browser and the window, built from the pull request's merge commit with
 #                         no secret and no write permission, packed into one archive whose SHA-256 every job below
 #                         checks before it unpacks it. Built once; every job below runs that build.
@@ -43,6 +44,21 @@ concurrency:
 permissions: {}
 
 jobs:
+  # The credential's rules, checked on this pull request's own workflows before any job that holds it starts: a pull
+  # request that breaks them never reaches the credential here (its change to the test is in the diff for review).
+  security:
+    name: Workflow security test
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I .github/scripts/test/test_workflow_security.py
+
   build:
     name: Build the node once
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
@@ -219,7 +235,7 @@ jobs:
   # nothing, so a missing one fails here where qa.yml warns.
   qa:
     name: Claude QA
-    needs: build
+    needs: [security, build]
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     environment: pr-agent-checks
     runs-on: blacksmith-6vcpu-macos-latest
@@ -387,6 +403,7 @@ jobs:
 
   skills:
     name: Skill triggers
+    needs: security
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     environment: pr-agent-checks
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -472,7 +489,7 @@ jobs:
   # own: a red slice is read site by site, with the same task on staging, before it is called this change's.
   slice:
     name: Gate bank (slice)
-    needs: build
+    needs: [security, build]
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     environment: pr-agent-checks
     runs-on: blacksmith-6vcpu-macos-latest
@@ -655,7 +672,7 @@ jobs:
   # ready pull request from a branch of this repository. It holds no secret and no permission.
   verdict:
     name: PR agent checks
-    needs: [build, check, qa, skills, slice, report]
+    needs: [security, build, check, qa, skills, slice, report]
     if: always()
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
@@ -670,4 +687,4 @@ jobs:
           if [ "$DRAFT" != false ]; then echo "::error::A draft: the agent checks run when it is marked ready for review"; exit 1; fi
           if [ "$SAME_REPO" != true ]; then echo "::error::From a fork: the agent checks run only on a branch of this repository; push its commits to one"; exit 1; fi
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$RESULTS" | jq -e 'length == 6 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
+          echo "$RESULTS" | jq -e 'length == 7 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
