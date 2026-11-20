@@ -44,7 +44,7 @@ jobs:
   bank:
     if: github.event_name != 'schedule' || github.ref == 'refs/heads/staging'
     name: Gate bank (${{ (inputs.scope == 'slice' || github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) && 'slice' || 'full' }})
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: [self-hosted, macos, arm64]
     timeout-minutes: 300
     permissions:
       contents: read

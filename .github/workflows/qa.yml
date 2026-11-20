@@ -51,7 +51,7 @@ jobs:
   check:
     name: MCP check (no model)
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging'
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: [self-hosted, macos, arm64]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -197,7 +197,7 @@ jobs:
   qa:
     name: Claude QA
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'workflow_dispatch' || inputs.model)
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: [self-hosted, macos, arm64]
     timeout-minutes: 60
     permissions:
       contents: read
@@ -445,7 +445,7 @@ jobs:
   skills:
     name: Skill triggers
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'workflow_dispatch' || inputs.model)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 25
     permissions:
       contents: read
@@ -545,7 +545,7 @@ jobs:
     name: QA report
     needs: qa
     if: always() && needs.qa.outputs.ran == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64]
     permissions:
       contents: read
     steps:
