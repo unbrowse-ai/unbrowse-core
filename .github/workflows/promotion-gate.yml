@@ -21,7 +21,7 @@ jobs:
     permissions:
       contents: read
     name: Promotion gate, harness
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,11 +43,16 @@ jobs:
       contents: read
       actions: read
     name: Promotion gate, release
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, steam-machine]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # UNB-224 local-runner trial: the steam-machine runner is the bare actions-runner image, so it gets what this
+      # job took from Blacksmith's image. Skipped on Blacksmith.
+      - name: Tools the steam-machine runner lacks
+        if: runner.name == 'steam-machine'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh > /dev/null
       # The tree of the release branch, which is what the squash-merge into main ships and the tag releases.
       - env:
           GH_TOKEN: ${{ github.token }}
