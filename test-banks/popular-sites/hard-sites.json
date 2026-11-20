@@ -132,9 +132,9 @@
     {
       "site": "usecarly.com",
       "gate": "Vercel Security Checkpoint",
-      "status": "open",
+      "status": "won",
       "pinned": false,
-      "seen": "2026-11-20 RE-TEST: Vercel checkpoint now PASSES in headed walk (page+carlychat embed+posthog load). Learns route 1ac65e8c8839bd3a (GET /) but browserless replay 429 'Vercel Security Checkpoint' - jar _vcrcs not a valid clearance. DoorKind (graph.rs:545) has NO Vercel variant so no door-pass runs. Needs a Vercel door capability (device-bound JS challenge earn) - general engine fix, not user action.",
+      "seen": "WON 2026-11-20 via Vercel door fix (commit 8e6ab387, general engine, no user action): route 1ac65e8c8839bd3a (GET /) answers BROWSERLESS browser:false ok:true (58ms/52ms, two calls) with real content 'AI Personal Assistant / Email Carly to create AI agents that handle scheduling, email, CRM / What can Carly handle? Sort my emails, Pick up phone calls'. The 429 Vercel Security Checkpoint is now a recognized door (DoorKind::Vercel, _vcrcs device-bound); the door-pass earns the clearance and the replay passes. Thirteenth browserless win.",
       "date": "2026-11-20"
     },
     {
