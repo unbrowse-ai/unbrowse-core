@@ -21,16 +21,17 @@ jobs:
     permissions:
       contents: read
     name: Promotion gate, harness
-    runs-on: [self-hosted, steam-machine]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # UNB-224 local-runner trial: the steam-machine runner is the bare actions-runner image, so it gets what this
-      # job took from Blacksmith's image. Skipped on Blacksmith.
-      - name: Tools the steam-machine runner lacks
-        if: runner.name == 'steam-machine'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml > /dev/null
+      # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
+      # Skipped on hosted runners.
+      - name: Tools the local runner may lack
+        if: runner.environment == 'self-hosted'
+        run: dpkg -s python3-yaml > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml > /dev/null; }
       - run: python3 -m unittest discover -s test-banks/gate -p 'test_*.py' -v
       - run: python3 -m unittest discover -s .github/scripts/test -p 'test_promotion_gate.py' -v
       - run: python3 -I .github/scripts/test/test_behaviour_coverage.py -v
@@ -44,21 +45,21 @@ jobs:
           [ "$status" = 1 ] || { echo "::error::the gate did not refuse the 17 November baseline (exit $status)"; exit 1; }
 
   release:
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'pull_request' && github.base_ref == 'main') }}
     permissions:
       contents: read
       actions: read
     name: Promotion gate, release
-    runs-on: [self-hosted, steam-machine]
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # UNB-224 local-runner trial: the steam-machine runner is the bare actions-runner image, so it gets what this
-      # job took from Blacksmith's image. Skipped on Blacksmith.
-      - name: Tools the steam-machine runner lacks
-        if: runner.name == 'steam-machine'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh > /dev/null
+      # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
+      # Skipped on hosted runners.
+      - name: Tools the local runner may lack
+        if: runner.environment == 'self-hosted'
+        run: dpkg -s gh > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq gh > /dev/null; }
       # The tree of the release branch, which is what the squash-merge into main ships and the tag releases.
       - env:
           GH_TOKEN: ${{ github.token }}

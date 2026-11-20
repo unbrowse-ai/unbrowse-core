@@ -34,7 +34,7 @@ jobs:
     # write nothing. The writes job, which holds the model credential, stays on staging.
     if: github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch'
     name: Hard sites ${{ matrix.shard }}
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: [self-hosted, macos, arm64]
     timeout-minutes: 100
     permissions:
       contents: read
@@ -147,7 +147,7 @@ jobs:
     if: always() && (github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch')
     needs: hard-sites
     name: Hard sites, report
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
     permissions:
       contents: read
@@ -180,7 +180,7 @@ jobs:
   writes:
     if: github.ref == 'refs/heads/staging' && github.event_name != 'push'
     name: Writes
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: [self-hosted, macos, arm64]
     timeout-minutes: 90
     permissions:
       contents: read
