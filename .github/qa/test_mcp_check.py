@@ -115,7 +115,10 @@ class SchemasTest(unittest.TestCase):
     API = {"primitives": [{"tool": "t_read", "returns": {"$ref": "#/types/Read"}}], "types": {"Read": {"anyOf": [
         {"type": "object", "properties": {"thing": {"type": "string"}}, "required": ["thing"], "additionalProperties": False},
         {"type": "object", "properties": {"how": {"enum": ["browse"]}}, "required": ["how"], "additionalProperties": False},
-    ]}}}  # fmt: skip
+    ]}, "Do": {"anyOf": [
+        {"type": "object", "properties": {"how": {"enum": ["learned"]}, "result": {"$ref": "#/types/Result"}}, "required": ["how", "result"], "additionalProperties": False},
+        {"type": "object", "properties": {"how": {"enum": ["network"]}, "entry": {"type": "string"}, "result": {}}, "required": ["how", "entry", "result"], "additionalProperties": False},
+    ]}, "Result": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "additionalProperties": False}}}  # fmt: skip
 
     def schemas(self, drift=None):
         try:
@@ -132,6 +135,23 @@ class SchemasTest(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("'extra' was unexpected", problems[0])
         self.assertLess(len(problems[0]), 400)
+
+    def test_a_tagged_reply_is_judged_by_the_branch_its_tag_names(self):
+        schemas = self.schemas()
+        schemas.returns["t_do"] = {"$ref": "#/types/Do"}
+        problems = schemas.problems("t_do", {"how": "learned", "result": {"ok": True, "page": "p"}})
+        self.assertEqual(len(problems), 1)
+        self.assertIn("at /result", problems[0])
+        self.assertIn("'page' was unexpected", problems[0])
+        self.assertNotIn("entry", problems[0])
+
+    def test_a_known_drift_hides_no_other_way_the_reply_leaves_its_schema(self):
+        schemas = self.schemas({"t_do": ["at /result: Additional properties are not allowed ('page' was unexpected)"]})
+        schemas.returns["t_do"] = {"$ref": "#/types/Do"}
+        self.assertEqual(schemas.problems("t_do", {"how": "learned", "result": {"ok": True, "page": "p"}}), [])
+        problems = schemas.problems("t_do", {"how": "learned", "result": {"ok": "yes", "page": "p"}})
+        self.assertEqual(len(problems), 1)
+        self.assertIn("at /result/ok", problems[0])
 
     def test_known_drift_is_said_not_failed_and_a_fixed_one_is_reported(self):
         drift = {"t_read": ["'extra' was unexpected", "'gone' was unexpected"]}
