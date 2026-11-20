@@ -36,6 +36,8 @@ def label(record, skipped=None):
     if record is None:
         if skipped and skipped.get("why") == "a_wall_on_this_domain":
             return "walled", "a sibling on its domain met a wall in this run"
+        if skipped and skipped.get("why") == "capped":
+            return "unknown", f"stopped at the per-site time cap ({skipped['seconds']} s) before its checks were written"
         return "unknown", "no record: its job stopped before it"
     checks = record.get("checks") or []
     outcome = run_bank.judge_site(checks, retried=bool(record.get("retried_timeout")))
@@ -54,6 +56,11 @@ def label(record, skipped=None):
         return "needs a browser", said
     if stopped == "timeout":
         return "unknown", "timed out: " + said
+    # A check scored on a reply that said the node was still working (how: working) scored no answer: run_bank.py collects
+    # it by its ask, and when even that ran out, no answer came back to read. Only a site with nothing else wrong is unknown.
+    failed = [c for c in checks if not str(c.get("outcome", "not_tested")).startswith("pass") and c.get("outcome", "not_tested") != "not_tested"]
+    if failed and all(c.get("how") == "working" for c in failed):
+        return "unknown", "the node was still working and no answer came back: " + said
     if outcome in ("ok_but_wrong", "false_failure", "fail"):
         return "wrong", said
     return "unknown", said or outcome
@@ -74,6 +81,8 @@ def gather(reads_dir):
             if line.strip():
                 t = json.loads(line)
                 seconds[t["site"]] = t["seconds"]
+                if t.get("capped") and t["site"] not in records:
+                    skipped.setdefault(t["site"], {"site": t["site"], "why": "capped", "seconds": t["seconds"]})
     return records, skipped, seconds
 
 

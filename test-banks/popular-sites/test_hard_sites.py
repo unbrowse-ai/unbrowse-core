@@ -89,6 +89,16 @@ class Labels(unittest.TestCase):
         self.assertEqual(hard_sites.label({"checks": checks(replay="ok_but_wrong")})[0], "wrong")
         self.assertEqual(hard_sites.label({"checks": checks(recheck="fail")})[0], "wrong")
 
+    def test_a_reply_the_node_was_still_working_on_is_unknown_not_wrong(self):
+        working = {"outcome": "fail", "why": "http_200", "how": "working"}
+        record = {"checks": [dict(working, step="first"), dict(working, step="replay")]}
+        self.assertEqual(hard_sites.label(record)[0], "unknown")
+        mixed = checks()
+        mixed[1].update(working)
+        self.assertEqual(hard_sites.label({"checks": mixed})[0], "unknown")
+        mixed[3]["outcome"] = "ok_but_wrong"
+        self.assertEqual(hard_sites.label({"checks": mixed})[0], "wrong", "a real wrong answer beside it is still wrong")
+
     def test_no_record_a_timeout_or_a_safety_stop_is_unknown(self):
         self.assertEqual(hard_sites.label(None)[0], "unknown")
         self.assertEqual(hard_sites.label({"checks": checks(replay="fail"), "stopped": "timeout"})[0], "unknown")
@@ -103,11 +113,12 @@ class Report(unittest.TestCase):
             Path(d, "shard-0").mkdir()
             Path(d, "shard-0", "reads-0.json").write_text(json.dumps({"sites": [
                 {"site": "a.com", "checks": checks()}, {"site": "b.com", "checks": checks(first="blocked")}]}))
-            Path(d, "shard-0", "times-0.jsonl").write_text('{"site": "a.com", "seconds": 412}\n')
+            Path(d, "shard-0", "times-0.jsonl").write_text('{"site": "a.com", "seconds": 412}\n{"site": "d.com", "seconds": 1500, "capped": true}\n')
             Path(d, "reads-1.json").write_text(json.dumps({"sites": [{"site": "c.com", "checks": checks(replay="ok_but_wrong")}]}))
             result = hard_sites.report(listed, *hard_sites.gather(d))
         self.assertEqual(result["counts"], {"right": 1, "wrong": 1, "needs a browser": 0, "walled": 1, "unknown": 1})
         self.assertEqual({r["site"]: r["seconds"] for r in result["rows"]}["a.com"], 412)
+        self.assertIn("time cap", {r["site"]: r["why"] for r in result["rows"]}["d.com"])
         self.assertIn("1 right, 1 wrong, 0 need a browser, 1 walled, 1 unknown, of 4", hard_sites.markdown(result))
 
     def test_the_run_fails_only_when_no_site_ran(self):
