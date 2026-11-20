@@ -501,7 +501,7 @@ def timing_chart(results, theme):
                 w = max(ms * scale, 3)
                 color = t["right"] if which == "first" else t["repeat"]
                 body.append(f'<rect x="{left}" y="{y + 26}" width="{w:.1f}" height="16" rx="3" fill="{color}"><title>{esc(f"{name}: median {ms / 1000:.1f} s, n={n}")}</title></rect>')
-                body.append(f'<text x="{left + w + 8:.1f}" y="{y + 38}" font-size="12" fill="{t["ink"]}">{ms / 1000:.1f} s (n={n})</text>')
+                body.append(f'<text x="{left + w + 8:.1f}" y="{y + 38}" font-size="12" fill="{t["ink"]}">{secs(ms)} (n={n})</text>')
             y += 26
         y += row_h
     height = y + 40
@@ -539,7 +539,7 @@ def pct(x):
 
 
 def secs(ms):
-    return "—" if ms is None else f"{ms / 1000:.1f} s"
+    return "—" if ms is None else f"{ms} ms" if ms < 1000 else f"{ms / 1000:.1f} s"
 
 
 def readme(results):
