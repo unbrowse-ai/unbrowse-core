@@ -28,6 +28,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     if store::load_settings().paused {
         return Err(Failed::new(StatusCode::SERVICE_UNAVAILABLE, crate::outcome::PAUSED, Said::new(Outcome::Paused, "settings.paused")));
     }
+    // The ask's time to its reply, as a reply the browser answered says it (`run::as_a_reply`).
+    let ask_began = std::time::Instant::now();
     let goal = body.goal.trim().to_string();
     if goal.is_empty() {
         return Err(Failed::new(StatusCode::BAD_REQUEST, "say what you want in goal, e.g. 'search Hacker News stories'", Said::new(Outcome::BadRequest, "args")));
@@ -155,7 +157,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let doubt = match called {
                 Ok((r, kept)) if r["ok"].as_bool() == Some(true) => {
                     let whole = kept.unwrap_or_else(|| r["truncated"]["whole"].as_str().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_else(|| r["data"].clone()));
-                    let reply = crate::run::as_a_reply(&route, &inputs, &body.fields, whole.clone());
+                    let reply = crate::run::as_a_reply(&route, &inputs, &body.fields, whole.clone(), began.elapsed().as_millis() as u64, r["browser"].as_bool() == Some(true));
                     let held = unanswered(&reply, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &inputs }).map(|w| w.as_str().unwrap_or("its answer is not this page's").to_string());
                     match held.map_or_else(|| learn::confirm::by_its_call(&route, &inputs, &whole), Err) {
                         Ok((place, said)) => {
@@ -173,7 +175,6 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                             // The reply already made of the whole answer is this one: what the route is said to be
                             // now (confirmed, its records' place) is nothing a reply is shaped by.
                             let mut out = json!({ "how": "called", "route": route_json(&standing), "result": own_records(reply, &subject, &body.fields) });
-                            out["result"]["answered_by"] = json!("the route's call");
                             out["route"]["verdict"] = json!("agreed");
                             // What the call fell back on reaching this answer says is beside it, as a call's own reply
                             // says it: a step sent as the route builds it answered cheaper than the route says.
@@ -245,7 +246,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let answered = match confirmation.answer {
                 Some(data) => {
                     crate::run::served_by_the_browser(&standing, true, began.elapsed().as_millis() as u64, None);
-                    Ok(crate::run::as_a_reply(&standing, &inputs_for(&standing, &url, body.inputs.clone()), &body.fields, data))
+                    Ok(crate::run::as_a_reply(&standing, &inputs_for(&standing, &url, body.inputs.clone()), &body.fields, data, began.elapsed().as_millis() as u64, true))
                 }
                 None => do_call_fields(node, a, standing.id.clone(), inputs_for(&standing, &url, body.inputs.clone()), body.fields.clone()).await,
             };
@@ -474,7 +475,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     .as_deref()
                     .filter(|_| takes_the_walks_answer(&route))
                     .and_then(|w| learn::walks_answer(&node.walks, w, &route, &inputs))
-                    .and_then(|whole| take_the_walks_answer(&route, &inputs, &body.fields, &whole, &ask));
+                    .and_then(|whole| take_the_walks_answer(&route, &inputs, &body.fields, &whole, &ask, ask_began.elapsed().as_millis() as u64));
                 if let Some(r) = from_the_walk {
                     first_call_behind(node, a, &route, &inputs, &body.fields, &url, &subject);
                     break Ok((route, BY_THE_WALK, r));
@@ -1827,8 +1828,8 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
 /// The reply a learn's first answer makes when the walk answered (`learn::walks_answer`, `whole` as the site sent it):
 /// shaped as a call's (`run::as_a_reply`), with `records` counted on the whole answer where the route's records were
 /// seen (`run::records_where_seen`), as a call's reply carries it, so `unanswered` reads it alike.
-pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &Value) -> Value {
-    let mut r = crate::run::as_a_reply(route, inputs, fields, whole.clone());
+pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &Value, ms: u64) -> Value {
+    let mut r = crate::run::as_a_reply(route, inputs, fields, whole.clone(), ms, true);
     if let Some(records) = crate::run::records_where_seen(route, whole) {
         r["records"] = json!(records);
     }
@@ -1839,8 +1840,8 @@ pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>
 /// answer would (`unanswered`): the reply (`walk_served`), and the route's first answer written whole as a call's
 /// sighting is (`sighted::called`, as `run.rs` writes one): the answer a later value's own call is held against (calls
 /// first, `confirm::by_its_call`). None, and nothing written, where it doesn't answer.
-pub(super) fn take_the_walks_answer(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &Value, ask: &Asked) -> Option<Value> {
-    let r = walk_served(route, inputs, fields, whole);
+pub(super) fn take_the_walks_answer(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &Value, ask: &Asked, ms: u64) -> Option<Value> {
+    let r = walk_served(route, inputs, fields, whole, ms);
     if unanswered(&r, route, ask).is_some() {
         return None;
     }
