@@ -2074,6 +2074,27 @@ class ScratchScriptGuardTests(unittest.TestCase):
         self.assertEqual(subprocess.run([str(run / "guard-browser"), "--session", "learn_a1", "close"]).returncode, 0)
         self.assertIn("PROGRAM_RAN --session learn_a1 close", self.ran(folder), "a browser may always be closed")
 
+    def test_under_no_browser_neither_chrome_nor_the_program_ever_starts(self):
+        # The benchmark's browser-forbidden configuration (UNB-260): every launch is refused and logged, and the log word
+        # is not REFUSED_, which run_bank reads as a window the site wanted.
+        folder, run = self.start(NO_BROWSER="1")
+        for args in (["--headless=new", "--user-data-dir=/x/learn"], ["--headless"]):
+            self.assertEqual(subprocess.run([str(run / "guard-chrome"), *args]).returncode, 1, args)
+        for args in (["--session", "learn_a1", "open", "https://shop.test/"], ["--session", "call_r1", "open", "https://shop.test/"]):
+            self.assertEqual(subprocess.run([str(run / "guard-browser"), *args], capture_output=True).returncode, 1, args)
+        self.assertEqual(subprocess.run([str(run / "guard-browser"), "--session", "learn_a1", "close"]).returncode, 0)
+        self.assertEqual(self.ran(folder), "", "no browser ran, not even to close one")
+        guard = (run / "guard.log").read_text()
+        self.assertEqual(guard.count("NO_BROWSER_HELD"), 4, guard)
+        self.assertNotIn("REFUSED_", guard)
+        self.assertNotIn("chrome_headless_launch", guard)
+
+    def test_no_browser_and_a_window_cannot_both_hold(self):
+        done = subprocess.run(["sh", str(HERE / "scratch-node.sh"), tempfile.mkdtemp(prefix="bkn")], capture_output=True, text=True, timeout=30,
+                              env={"PATH": os.environ["PATH"], "PORT": "17898", "NODE": "/x/debug/unbrowse-node", "NO_BROWSER": "1", "ALLOW_HEADED": "1"})
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("NO_BROWSER=1", done.stderr)
+
     def test_without_one_ask_the_program_and_chrome_run_as_before(self):
         folder, run = self.start()
         subprocess.run([str(run / "guard-browser"), "--session", "browse_shop_test", "open", "https://shop.test/"])
