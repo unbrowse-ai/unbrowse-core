@@ -133,7 +133,6 @@ fn shown(_who: &str, site: &str, session: &str, act: Option<Act>, quick: bool) -
     let opened = rt.block_on(open(&cdp, &target))?;
     let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title };
     let done = matches!(act, Some(Act::Done));
-    let hand = act.as_ref().is_some_and(|a| !matches!(a, Act::Wait(_) | Act::Done));
     // A page holding a secret has no picture taken: the page policy above refused it, and the node's own read of what
     // the page paints is asked again before the step and before the picture (a step may show it: the page's own "show
     // password"), a second guard (`browse::may_picture`). The steps themselves are hands, never the agent's code, so
@@ -147,8 +146,13 @@ fn shown(_who: &str, site: &str, session: &str, act: Option<Act>, quick: bool) -
             Err(e) => note(&site, session, format!("{} failed: {e}", act.said())),
         }
     }
-    if quick && hand {
-        return Ok(json!({ "site": site, "said": said(&site, session), "asks": Value::Null, "quick": true }));
+    if quick {
+        // Render-time capture: the picture straight from the compositor, with no page read or settle that would wait
+        // out the challenge's own code (a grid generates for ~20s; a state read blocks on it and misses the timer).
+        // The caller polls this fast shot and uses a normal look when it needs the page's words.
+        let shot = page.shot()?;
+        let image = save_shot(session, &shot.png)?;
+        return Ok(json!({ "site": site, "said": said(&site, session), "asks": Value::Null, "quick": true, "image": image, "w": shot.w, "h": shot.h, "mime": "image/png" }));
     }
     if done {
         page.settle(600);
