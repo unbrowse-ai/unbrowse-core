@@ -63,12 +63,12 @@ abstract contract DeployCoins is Script {
     bytes32 internal constant ERC1967_ADMIN = 0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
     bytes32 internal constant ERC1967_BEACON = 0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50;
 
-    /// @notice What the coin contracts are built on: the addresses `DeployLean` deployed or predicted for them.
     /// @notice Arc's Permit2, Uniswap's canonical deployment, and the chain IDs it is pinned on (`arc.rs`).
     address public constant ARC_PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
     uint256 public constant ARC_MAINNET_CHAIN_ID = 5042;
     uint256 public constant ARC_TESTNET_CHAIN_ID = 5042002;
 
+    /// @notice What the coin contracts are built on: the addresses `DeployLean` deployed or predicted for them.
     struct Inputs {
         address unb;
         address usdc;

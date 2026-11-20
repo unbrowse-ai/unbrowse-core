@@ -63,7 +63,7 @@ Where the money goes from a node's side is in [docs/MONEY.md](../docs/MONEY.md);
 | `USDC` | [`src/lean/USDC.sol`](src/lean/USDC.sol) | a devnet USDC with an owner-only faucet, its decimals set at deploy, and EIP-3009 `receiveWithAuthorization` | `DeployLean`; the node unless the network names a USDC |
 | `RouteCoins` | [`src/coins/RouteCoins.sol`](src/coins/RouteCoins.sol) | the factory and every coin's curve | the deployer (nonce n+1) |
 | `RouteCoin` | [`src/coins/RouteCoin.sol`](src/coins/RouteCoin.sol) | one entry's coin: OpenZeppelin `ERC20`, cloned per entry | the implementation by `RouteCoins`' constructor; each coin as a clone by `launch` |
-| `CoinStakes` | [`src/coins/CoinStakes.sol`](src/coins/CoinStakes.sol) | staked coins in lots, checks, the latest-passed flag, and what stake is paid | the deployer (nonce n+2) |
+| `CoinStakes` | [`src/coins/CoinStakes.sol`](src/coins/CoinStakes.sol) | staked coins in lots, checks, and what stake is paid | the deployer (nonce n+2) |
 | `CoinFetch` | [`src/coins/CoinFetch.sol`](src/coins/CoinFetch.sol) | what a claimed line's route share does: pays earlier stake, then buys the coin for the payer | the deployer (nonce n+3) |
 | `CoinBounties` | [`src/coins/CoinBounties.sol`](src/coins/CoinBounties.sol) | bounties as limit orders, released by the poster's confirmation or by use | the deployer (nonce n+4) |
 | `CoinMath` | [`src/coins/CoinMath.sol`](src/coins/CoinMath.sol) | a library: the curve's arithmetic, Clank's quotes fed the deployment's numbers | inlined into `RouteCoins` and `CoinBounties` |
@@ -158,8 +158,7 @@ as its own transaction.
 | `_claimed[payer][agent][epoch]` | the total claimed under one voucher stream |
 | `_up`, `_below` | the controller sets: a union-find over every claimed (payer, key) pair, joined by size |
 | `spentLine[key]` | each line claimed, keyed by `keccak256(payer, agent, epoch, leaf)`, so two payers' identical lines never collide |
-| `_entries[entryId]` | `contributor`, `live`, `used` (the content's credit window is open: `Listings.creditPaid` answered so, and Settlement stops asking), `domainHash` |
-| `feeOf[contributor]` | the contributor's fee, one price for every entry it contributes |
+| `_entries[entryId]` | `contributor`, `live`, `used` (the content's credit window is open: `Listings.creditPaid` answered so, and Settlement stops asking), `domainHash`, and its price: `price` from epoch `priceFrom`, `prior` from `priorFrom`, `oldest` before that (`priceAt`) |
 | `escrow[domainHash]` | each domain's escrow in USDC |
 | `_rootBlock[root]` | the block a listing root was first posted in |
 | `burnBuffer`, `nextBurnEpoch` | burn shares waiting for a batch; the first epoch the next batch may run in |
@@ -174,6 +173,7 @@ as its own transaction.
 | Function | Who may call | What it does |
 |---|---|---|
 | `deposit(amount)` | anyone | pulls `amount` USDC from the sender into its own deposit (approve first) |
+| `depositWithPermit(owner, amount, nonce, deadline, sig)` | anyone | `deposit` for `owner`, pulled through Permit2 (`arc.permit2`) under `owner`'s signature bound to its account and the amount; credited only once exactly `amount` arrived (audit K2-1). One Permit2 nonce space per owner is shared by every `...WithPermit` function; anyone may submit the signature, up to its deadline (audit K2-4, K2-5) |
 | `depositWithAuthorization(from, to, amount, validBefore, salt, sig)` | anyone | pulls `amount` from `from` under an EIP-3009 `receiveWithAuthorization` that `from` signed with Settlement as payee (Arc's USDC has it), with no approval first, and credits `to`. The authorisation's nonce is `keccak256(abi.encode(to, salt))`, so the account credited is part of what `from` signed; USDC refuses a nonce used twice |
 | `requestWithdraw(amount)` | the payer | marks `amount` of its spendable deposit to leave (`InsufficientSpendable`); adds to anything pending and restarts the wait at `epoch() + 2` |
 | `withdraw()` | the payer | pays what is pending once the wait is over (`TooEarly`, `NothingPending`); if claims drew the balance below it, only what is left |
@@ -193,18 +193,19 @@ as its own transaction.
 | `revokedAt(payer, agent)` | view | the first refused voucher epoch, stored as the revoking epoch + 1; zero if never revoked |
 | `claimedOf(payer, agent, epoch)` | view | the total claimed under one voucher stream |
 
-**Entries, fees and listing roots**
+**Entries, prices and listing roots**
 
 | Function | Who may call | What it does |
 |---|---|---|
-| `setFee(fee)` | anyone | sets the sender's fee in USDC for every entry it contributes: the published price clients charge at. Vouchers carry their own amounts; a line counts only if it pays at least the fee read when it is claimed (R4.33) |
 | `delistEntry(entryId)` | the entry's contributor | takes the entry out of the live set (`NotContributor`, `EntryNotLive`). Lines already signed stay claimable |
 | `relistEntry(entryId)` | the entry's contributor | puts its delisted entry back in the live set (R2.16); reverts `EntryNotLive` when the entry is already live |
-| `creditEntry(entryId, contributor, domainHash)` | `Listings` only | credits an entry to the contributor of the earliest listing shown for its content, for the site that listing names. A new contributor takes it live; the contributor already holding it keeps it as it was, live or delisted |
+| `creditEntry(entryId, contributor, domainHash, price)` | `Listings` only | credits an entry to the contributor of the earliest listing shown for its content, for the site that listing names, at the price its signed terms list. A first credit prices every epoch; a move to another contributor prices it from the next epoch, and this epoch and the last at the lower of the two (audit K1 F1). A new contributor takes it live; the contributor already holding it keeps it as it was, live or delisted |
+| `repriceEntry(entryId, price, lower)` | `Listings` only | the entry's price from the next epoch; this epoch and the last keep theirs (`lower` false, `Listings.relist`) or take the lower of theirs and `price` (`lower`, a newer version shown) (`UnknownEntry`) |
 | `postRoot(root)` | anyone | records the block a listing root was first posted in (R2.17); posting it again keeps the first block (`ZeroRoot` for zero). No bond and no fee |
-| `entry(entryId)` | view | contributor, domain hash, the contributor's fee, live. The coin contracts read this (`ICoinSettlement.entry`) |
+| `entry(entryId)` | view | contributor, domain hash, the price for a voucher of this epoch, live. The coin contracts read this (`ICoinSettlement.entry`) |
+| `priceAt(entryId, epoch)` | view | the price a voucher of `epoch` is held to: a passed line counts only when it pays at least this, and at least one unit (R4.33). A voucher's epoch is its payer's word, so a raise listed for N+1 binds a payer acting against it from N+2 (audit K1 F2) |
 | `rootBlock(root)` | view | the first block, or zero |
-| `feeOf(contributor)`, `escrow(domainHash)`, `spentLine(key)` | view | the public mappings above |
+| `escrow(domainHash)`, `spentLine(key)` | view | the public mappings above |
 
 There is no `listEntry`: an entry is listed only by the claim or `show` that first shows its signed listing (R2.15,
 R2.18), so a wallet lists with no transaction of its own.
@@ -274,7 +275,7 @@ with a limit of at least `BATCH_GAS`.
 | `Deposited(payer, amount)` | `deposit`, and `depositWithAuthorization` (for `to`) |
 | `WithdrawRequested(payer, amount, availableAt)`, `Withdrawn(payer, amount)` | `requestWithdraw`, `withdraw` |
 | `AgentAuthorized(payer, agent, capPerEpoch, expiry)`, `AgentRevoked(payer, agent)` | the agent key calls |
-| `FeeSet(contributor, fee)` | `setFee` |
+| `EntryPriced(entryId, price, from)` | `creditEntry` and `repriceEntry`: the price from epoch `from` |
 | `EntryDelisted(entryId, contributor, releaseAt)` | `delistEntry`; `releaseAt` is always zero |
 | `EntryRelisted(entryId, contributor)` | `relistEntry` |
 | `RootPosted(root, poster, blockNumber)` | a root's first post |
@@ -308,15 +309,15 @@ the voucher's or the one after (`OutsideClaimWindow`). The first time a key's vo
 
 **2. The line** (`_claim`). It must prove into `receiptsRoot` (`BadProof`), must not have been claimed under this
 stream (`LineSpent`), and its entry must be credited (`UnknownEntry`). The line is then spent. It **counts** (R4.33)
-when it passed, paid more than nothing, paid at least its contributor's fee as read now, and was paid by a payer not of
+when it passed, paid more than nothing, paid at least the entry's price for the voucher's epoch (`priceAt`), and was paid by a payer not of
 its contributor's party (`controllerOf(payer) != controllerOf(contributor)`). A line the contributor's own party paid
 moves money between one party's pockets (R6.38): it is paid and split like any line, but counts for nothing. It checks
-nobody, leaves every latest-passed flag as it was, adds no bounty use and nothing towards the credit window (`SelfPaidUse.t.sol`).
+nobody, adds no bounty use and nothing towards the credit window (`SelfPaidUse.t.sol`).
 
 **3. A failed line** (`decide.failed-fetch-always-free`, section 5). A passed line is always paid. A failed line is
 spent and pays nobody, whatever share of its payer's lines fail: nothing leaves the deposit or the key's cap, no site,
-burn or route share is owed, and no `Claimed` is emitted. It is still noted in step 6, which clears the payer's
-latest-passed flag.
+burn or route share is owed, and no `Claimed` is emitted. It is still noted in step 6, which records nothing for
+it: the chain keeps no failure record.
 
 **4. The payment.** The stream's total must stay within `voucher.cumulative` (`OverCumulative`) and the key's cap for
 that epoch (`OverCap`). The whole deposit backs signed vouchers, pending withdrawals included (`InsufficientDeposit`);
@@ -420,9 +421,10 @@ posted at the lowest block, ties broken by the leaf's index.
 
 | Function | Who may call | What it does |
 |---|---|---|
-| `show(shown)` | anyone | shows listings; each content is credited to its listing when it is the earliest shown so far and the credit isn't final. A listing no earlier than the credited one changes nothing and isn't checked |
-| `correctCredit(shown)` | anyone | moves a content's credit to an earlier listing of it, within `CREDIT_FINAL_EPOCHS` of its window opening (`NotEarlier`, `NotCredited`). Later claims pay the new contributor; claims made stay paid |
-| `showAndClaim(shown, terms, vs, agentSigs, lines, proofs)` | anyone | `show`, then `LeanSettlement.claimBatch`, in one transaction. `terms` must have one entry per listing shown (`LengthMismatch`) and is not read |
+| `show(shown, terms)` | anyone | shows listings; each content is credited to its listing when it is the earliest shown so far and the credit isn't final, at the price its terms list. `terms` has one entry per listing (`LengthMismatch`), the canonical bytes its signed `terms` hash commits to (`BadTerms` otherwise). A listing no earlier than the credited one changes nothing and isn't checked, unless it is a newer version of the credited contributor's own, which prices the entry anew |
+| `correctCredit(shown, terms)` | anyone | moves a content's credit to an earlier listing of it, within `CREDIT_FINAL_EPOCHS` of its window opening (`NotEarlier`, `NotCredited`). Later claims pay the new contributor, at the listing's price from the next epoch; claims made stay paid |
+| `showAndClaim(shown, terms, vs, agentSigs, lines, proofs)` | anyone | `show`, then `LeanSettlement.claimBatch`, in one transaction. `terms` as in `show`: one entry per listing shown (`LengthMismatch`), each the listing's own signed terms, so junk terms revert the whole call (`BadTerms`) |
+| `relist(shown, terms)` | anyone | prices a credited entry anew from a newer listing of it by its contributor, from the next epoch; this epoch and the last keep theirs (`NotCredited`, `NotNewer`, `NotPosted`, `BadProof`, `NotContributor`, `NotThisEntry`, `BadTerms`) |
 | `creditPaid(entryId, amount)` | Settlement only (`NotCredited`) | adds a counting line's `amount` to the content's `paidUse` while its window is shut, and opens the window once that reaches `CREDIT_OPEN_USDC` whole USDC; returns whether the window is open, which Settlement keeps as the entry's `used` |
 | `pin(wallet, digest, sig)` | anyone | records that `sig` over `digest` is `wallet`'s now (`BadSignature` otherwise), so a smart account's listing stays its own after it rotates its key |
 | `placeOf(entryId)` | view | contributor, root block and leaf of the credited listing |
@@ -430,6 +432,7 @@ posted at the lowest block, ties broken by the leaf's index.
 | `walletOf(agentId)` | view | the wallet that speaks for an identity: its registry owner now, or the address itself on a chain with no registry (`BadIdentity`) |
 | `signedFor(wallet, digest, sig)`, `pinKey(wallet, digest, sig)` | view, pure | whether a signature is the wallet's own (an EOA's with low `s`, or ERC-1271 for a wallet with code; never a key it granted, issue #184), and the key a pin is kept under |
 | `listedPrice(entryId, listing, sig, terms)` | view | the price an entry's own signed listing lists, read from its terms in full (`NotThisEntry`, `BadTerms`, `BadSignature`). Nothing on chain calls it |
+| `versionOf(entryId)` | view | the version of its contributor's listing the entry's price was last read from |
 | `priceOf(terms)` | pure | the price canonical terms list, in USDC's smallest unit (`BadTerms` when they list none) |
 | `paidUse(entryId)`, `pinned(key)` | view | |
 
@@ -438,9 +441,9 @@ site's canonical form keys the entry's escrow. A credited listing of a wallet wi
 
 **The credit window** (R2.18). A content's credit goes final `CREDIT_FINAL_EPOCHS` after its window opens; until then
 an earlier listing of it takes the credit back (`correctCredit`). The window opens when a contest first moves the credit,
-or once counting lines (section 3: passed, at least the contributor's fee, paid by a payer not of the contributor's
+or once counting lines (section 3: passed, at least the entry's price for the voucher's epoch, paid by a payer not of the contributor's
 party) have paid `CREDIT_OPEN_USDC`, 5 whole USDC, for the content, however they were claimed. A `show` opens nothing,
-since it costs nothing. The sum is the protocol's, not the contributor's fee: a copier that set its own fee to one unit
+since it costs nothing. The sum is the protocol's, not the entry's price: a copier that listed its own price at one unit
 and paid it from a second wallet would otherwise start its own clock for almost nothing (Argus M21,
 `test_aCopiersOwnFeeFloorNeverStartsItsCreditClock`). A copier can still pay the 5 USDC itself through a wallet the
 chain can't link. Under 65 / 30 / 5 the route's 65% comes back to the copier's side (to its coin's stakers, or to it
@@ -449,7 +452,7 @@ burn, about 0.25 USDC, if it also holds the site's wallet. The original's node t
 contest. Whether that price is enough is open for the owner (section 14).
 
 Events: `Credited(entryId, contributor, root, rootBlock, leaf, previous)`, the chain's registry of entries;
-`Pinned(wallet, digest)`.
+`Pinned(wallet, digest)`; `Relisted(entryId, contributor, version, price)`.
 
 `ListingTerms` is an internal library compiled into `Listings`, moved unchanged from the retired fraud court:
 `signedFor` (OpenZeppelin `SignatureChecker`), `pinKey` (`keccak256(abi.encode(wallet, digest, keccak256(sig)))`) and
@@ -534,10 +537,10 @@ most 253 bytes), and ENS's own `verifyRRSet`, `anchors()`, and `owner()`, which 
 |---|---|---|
 | `claimEscrow(domain, proof)` | anyone | proves the domain's wallet (above) |
 | `releaseEscrow(domain)` | anyone | pays the proven wallet the whole escrow once the wait has passed (`DomainUnproven`, `TooEarly`, `ZeroAmount`) |
-| `setSitePolicy(domain, floor, executePrice, delisted, hosts)` | the proven wallet only (`NotTheOwner`), from its proof on | stores a floor on the detail fee for the domain's routes, an execute price, a delisting, and up to `HOSTS_MAX` hosts its routes call (R2.27 (b)): each an exact host in lowercase ASCII, optionally with a path prefix that starts with `/`, never `*` (`BadHost`). Clients honour it (R4.17) |
+| `setSitePolicy(domain, floor, delisted, hosts)` | the proven wallet only (`NotTheOwner`), from its proof on | stores a floor on the price of the domain's routes, a delisting, and up to `HOSTS_MAX` hosts its routes call (R2.27 (b)): each an exact host in lowercase ASCII, optionally with a path prefix that starts with `/`, never `*` (`BadHost`). Clients honour it (R4.17) |
 | `payee(domainHash)` | view | the wallet Settlement pays the site share to: the proven wallet once its wait has passed, else zero |
 | `siteOf(domain)` | view | the wallet, the epoch its escrow is released from, and the proof's inception; zeros for a domain not proven |
-| `policyOf(domain)` | view | the floor, execute price, delisting and hosts |
+| `policyOf(domain)` | view | the floor, delisting and hosts |
 | `epoch()` | view | `block.number / epochBlocks` |
 
 The other public getters are the immutables and `HOSTS_MAX`.
@@ -546,7 +549,7 @@ The other public getters are the immutables and `HOSTS_MAX`.
 |---|---|
 | `DomainProven(domainHash, domain, wallet, releaseAt)` | `claimEscrow` naming a wallet the domain didn't have |
 | `EscrowClaimed(domainHash, owner, amount)` | `releaseEscrow` |
-| `SitePolicySet(domainHash, floor, executePrice, delisted, hosts)` | `setSitePolicy` |
+| `SitePolicySet(domainHash, floor, delisted, hosts)` | `setSitePolicy` |
 
 Errors: `DomainUnproven`, `TooEarly`, `ZeroAmount`, `ZeroAddress`, `StaleProof`, `NotTheOwner`, `BadHost`.
 
@@ -666,6 +669,7 @@ curve it never sells out. There is no expiry and no refund (`coin.no-expiry`).
 | Function | Who | What |
 |---|---|---|
 | `launch(entryId, unbIn, minCoins, deadline, to)` | the live entry's credited contributor | `coin.launch`: deploys the coin at `predict(entryId)`, mints the supply to the curve, and makes the first buy, free of the snipe tax |
+| `launchWithPermit(owner, entryId, unbIn, minCoins, deadline, nonce, sig)`, `buyWithPermit(owner, coin, unbIn, minCoins, deadline, nonce, sig)` | anyone, with `owner`'s Permit2 signature | `launch` (by the entry's contributor) and `buy` paid through Permit2 (`arc.permit2`), bound to what they buy; the coins go to `owner`. One Permit2 nonce space per owner is shared by every `...WithPermit` function; anyone may submit the signature, up to its deadline (audit K2-4, K2-5) |
 | `buy(coin, unbIn, minCoins, deadline, to)`, `sell(coin, coinsIn, minUnbOut, deadline, to)` | anyone, with its own tokens | curve trades with a deadline and a minimum (CL-03), paying the trade fee and, on a buy within the snipe window, the snipe tax (burned) |
 | `withdrawFees()` | anyone, for itself | the trade fees accrued to it |
 | `predict`, `coinOf`, `entryOf`, `stateOf`, `curveOf`, `quoteBuy`, `quoteUnbForCoins`, `quoteSell`, `snipeTaxBps`, `priceOf`, `observe`, `lastTradeAt`, `settledPriceOf`, `feesOf` | view | where a coin is, its state and reserves, quotes, `rank.score`'s time-weighted price record, and the settled price (the end of the block two before this one, `CoinMarks`) the fetch's drift bound reads |
@@ -692,22 +696,22 @@ owner.
 | Function | Who | What |
 |---|---|---|
 | `stake(coin, amount, delay)` | anyone, its own coins | stakes into its lot of exit `delay` (at most `MAX_LOTS` 8 lots a coin) |
+| `stakeWithPermit(owner, coin, amount, delay, nonce, deadline, sig)` | anyone, with `owner`'s Permit2 signature | `stake` for `owner` through Permit2 (`arc.permit2`), bound to the coin, amount and delay; staked only once exactly `amount` arrived (audit K2-1). One Permit2 nonce space per owner is shared by every `...WithPermit` function; anyone may submit the signature, up to its deadline |
 | `stakeFor(coin, wallet, amount)` | `CoinFetch`, `CoinBounties` | stakes coins it holds for `wallet` in its fetch-delay lot; with eight other lots, sends them unstaked |
 | `setFetchDelay(delay)` | anyone, for itself | the delay a fetch's or a bounty's stake for it uses (`coin.fetch-stakes`) |
 | `requestUnstake(coin, delay, amount)`, `withdraw(coin, delay)` | anyone, its own lot | newest coins first, earning nothing from then; back after the lot's own delay |
 | `noteLine(entryId, payer, server, epoch, passed, counting)` | Settlement only | `rank.counted-stake` and `coin.check` (section 3) |
-| `reportFailed(entryId)` | anyone | clears its own latest-passed flag, nothing else |
 | `payHolders(coin, routeShare)` | anyone, its own USDC | `coin.fetch-pays`: takes `⌊routeShare · e / SUPPLY⌋`, `e` the staked, checked coins earning now, into the coin's running sum |
 | `claim(coin)` | anyone, for itself | `coin.claims`: pays the USDC its stake was paid, at once |
-| `lotsOf`, `checked`, `latestPassed`, `totalStaked`, `earningOf`, `owedOf`, `fetchDelayOf` | view | what a client ranks with |
+| `lotsOf`, `checked`, `totalStaked`, `earningOf`, `owedOf`, `fetchDelayOf` | view | what a client ranks with |
 
-Events: `Staked`, `UnstakeRequested`, `Withdrawn`, `FetchDelaySet`, `Checked`, `LineNoted`, `HoldersPaid`, `Claimed`.
+Events: `Staked`, `UnstakeRequested`, `Withdrawn`, `FetchDelaySet`, `Checked`, `HoldersPaid`, `Claimed`. There is no failure record on chain (`decide.failures-reported-off-chain`): a failure moves rank by the payer's own unstake (`coin.unstake-on-fail`).
 `constructor(coins, usdc, settlement, fetch, defaultDelay)`: addresses not zero, USDC has code, `defaultDelay` in
 (0, 2^32 − 1] s (`BadDelay`), `RouteCoins` names this Settlement, `fetch` is neither `RouteCoins` nor its bounties
 (`NotWired`). Deployed with `DEFAULT_DELAY` 86,400 s (`route_coin.unstake_delay`). Immutables `COINS`, `USDC`,
 `SETTLEMENT`, `FETCH`, `BOUNTIES`, `SUPPLY`, `DEFAULT_DELAY`; constants `MAX_LOTS` 8 and `MAX_DELAY` 2^32 − 1 s.
 
-`noteLine` sets a payer's latest-passed flag only from a counting line and clears it on a failed one; it checks the
+`noteLine` records nothing for a failed line; it checks the
 payer, and the server when it is the entry's credited contributor, only on a counting passed line served by another
 party than the payer's (`controllerOf`). Since Settlement counts no line a contributor's own party paid (section 3), no
 wallet is ever checked by a line of its own party.
@@ -740,6 +744,7 @@ and `FETCH_GAS` 1,500,000, numbers `params.toml` does not have. Immutables `SETT
 | Function | Who | What |
 |---|---|---|
 | `post(site, amount, limitPrice, deadline)` | anyone, its own UNB | `coin.bounty-launch`, `coin.bounty-limit`: a limit per coin, fees and tax included; zero for market |
+| `postWithPermit(owner, site, amount, limitPrice, deadline, nonce, permitDeadline, sig)` | anyone, with `owner`'s Permit2 signature | `post` for `owner` through Permit2 (`arc.permit2`), bound to the site, amount, limit and deadline; posted when it runs, so a late submission shortens the window. One Permit2 nonce space per owner is shared by every `...WithPermit` function; anyone may submit the signature, up to its deadline |
 | `confirm(id, entryId, deadline, maxCost)` | the poster, before the bounty's deadline | `coin.bounty-confirm`: once its own counting line on the live entry was claimed since posting, buys on the curve of the entry's coin at once within the limit (an entry with no coin reverts `NoCoin`: a bounty never launches a coin; a coin in its snipe window reverts `Unsteady`); `LISTER_SHARE_BPS` of the coins staked for the contributor, the rest for the poster. Above `maxCost`, its average price per coin, it reverts `CostAboveMax` (red L-2); the node fixes its `maxCost` when the owner allows the confirmation (red L-4) |
 | `onCountingLine(entryId, payer, usdc)` | Settlement only | `coin.bounty-by-use`: counts the USDC per entry and site while a bounty for the site is open, unless the payer is the contributor's own party |
 | `settle(id)` | anyone, after the deadline | fixes the release by use: at most `USE_CAP_BPS` of the USDC the site's counting lines paid, in UNB at the lower of the pool's steady quote and its mean, never more than the bounty. A pool pushed against UNB buyers, or with no mean yet, defers it (`Unsteady`) A pool that can't answer a quote within `QUOTE_GAS` (2,000,000) holds nothing: the cap is then valued at the pool's mean (audit round 4) |
@@ -1082,10 +1087,8 @@ Nothing in the set draws at random any more, so Arc's `prevrandao` (zero) is rea
 - Proof of personhood (R1.33), which the spec uses only for shared reputation.
 - What happens to escrow never claimed (R4.16, `escrow.unclaimed`, open). A site that never signs its zone with DNSSEC
   never claims its escrow, so its shares wait there for good.
-- Execute prices: there are none (`execute.none`), but `Domains.setSitePolicy` still stores an `executePrice`, which
-  nothing pays.
-- A line signed before its contributor raised its fee is judged by the fee at the claim, so it may not count
-  (docs/MONEY.md §7); raise fees with notice.
+- A raise listed for epoch N+1 binds a payer acting against it only from N+2, since a voucher's epoch is its payer's word
+  (audit K1 F2, `LeanSettlement.priceAt`).
 - From the 2026-11-02 audit, still open: a listing's `site` is its contributor's word on chain (D-5). Nodes don't run a
   fetched body whose call goes to another site than its listing names, so no honest payer's line pays it, but a payer
   that skips the node can. Inside `CREDIT_FINAL_EPOCHS` an earlier root still takes a content's credit (R2.18), so a

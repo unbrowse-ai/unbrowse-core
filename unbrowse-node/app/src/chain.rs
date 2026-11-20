@@ -690,10 +690,6 @@ pub(crate) fn agent_signer(keys: &(dyn KeyStore + Sync), index: u32) -> Result<P
     PrivateKeySigner::from_slice(&*root.agent(index).secret()).map_err(|e| e.to_string())
 }
 
-/// The RPC every provider uses: the live network's, or the devnet's on loopback.
-/// What a node on a live network with no deployment recorded says, wherever a chain write or read is refused: this
-/// build runs only on the route-coin contracts (`decide.old-testnet-dropped`: the deployment from before them is no
-/// longer read), so until they are deployed there it sends nothing there, and runs its identity and nothing else.
 /// The deployment `file` records for `net`, or why there is none to run on: a file that names none is a network this
 /// build's contracts aren't deployed on yet (`not_deployed`). One it names is then held to this build's code on the
 /// chain itself (`usable`, `conform::check`) before anything is sent.
@@ -701,6 +697,9 @@ fn recorded(net: &arc::Network, file: &NetworkFile) -> Result<Deployment, Missin
     file.deployment.clone().ok_or_else(|| Missing::Absent(not_deployed(net.name)))
 }
 
+/// What a node on a live network with no deployment recorded says, wherever a chain write or read is refused: this
+/// build runs only on the route-coin contracts (`decide.old-testnet-dropped`: the deployment from before them is no
+/// longer read), so until they are deployed there it sends nothing there, and runs its identity and nothing else.
 pub fn not_deployed(network: &str) -> String {
     format!(
         "{network} has no route-coin contracts yet: this build runs only on them (the deployment from before route coins is no longer used), so the node sends no transaction on {network} until they are deployed and recorded in its network file (`unbrowse-node chain deploy`)"
