@@ -230,6 +230,7 @@ export type DoResult =
       outcome_from?: string;
       next?: Next;
       ask?: string;
+      notes?: string[];
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
       network_offers?: NetworkOffers;
@@ -625,6 +626,9 @@ export type Route =
       inputs: RouteInput[];
       link?: string;
       also_sends?: RouteStep[];
+      verdict?: "agreed" | "differed" | "failed" | "cannot-tell";
+      why?: string | null;
+      was?: string;
     }
   | {
       id: string;

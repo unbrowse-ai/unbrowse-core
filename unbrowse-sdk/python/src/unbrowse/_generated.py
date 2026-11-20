@@ -463,6 +463,7 @@ class DoResultCalled(_DoResultCalledRequired, total=False):
     outcome_from: str
     next: Next
     ask: str
+    notes: List[str]
     route_failed: RouteFailure
     network_skipped: NetworkSkipped
     network_offers: NetworkOffers
@@ -1268,6 +1269,9 @@ class _Route1Required(TypedDict):
 class Route1(_Route1Required, total=False):
     link: str
     also_sends: List[RouteStep]
+    verdict: Literal["agreed", "differed", "failed", "cannot-tell"]
+    why: Optional[str]
+    was: str
 
 
 class _Route2Required(TypedDict):
