@@ -101,11 +101,13 @@ jobs:
           echo "::add-mask::$(cat "$dir/token")"
 
       # One site a call, so each site's time is its own; a site whose call stops short is left out of the reads file,
-      # and the report counts it unknown.
+      # and the report counts it unknown. A site gets SITE_SECS at most (perl's alarm: macOS has no timeout), so one
+      # slow site cannot run its shard past the step's limit (carousell.sg alone ran 2206 s in run 44719860463).
       - name: Reads
         timeout-minutes: 85
         env:
           SHARD: ${{ matrix.shard }}
+          SITE_SECS: 1500
         run: |
           out="$RUNNER_TEMP/hard"
           mkdir -p "$out"
@@ -115,10 +117,11 @@ jobs:
           IFS=,
           for site in $sites; do
             start=$(date +%s)
-            python3 run_bank.py run --node http://127.0.0.1:17810 --token-file "$SCRATCH/token" --cases staging-hard-sites.json \
+            perl -e 'alarm shift; exec @ARGV' "$SITE_SECS" python3 run_bank.py run --node http://127.0.0.1:17810 --token-file "$SCRATCH/token" --cases staging-hard-sites.json \
               --sites "$site" --seed "$(date -u +%F)" --out "$out/reads-$SHARD.json" --node-home "$SCRATCH/home/node" \
               --node-log "$SCRATCH/node.log" --guard-log "$SCRATCH/guard.log" || echo "::warning::$site stopped short"
-            jq -nc --arg site "$site" --argjson seconds "$(( $(date +%s) - start ))" '{site: $site, seconds: $seconds}' >> "$out/times-$SHARD.jsonl"
+            jq -nc --arg site "$site" --argjson seconds "$(( $(date +%s) - start ))" --argjson cap "$SITE_SECS" \
+              '{site: $site, seconds: $seconds, capped: ($seconds >= $cap)}' >> "$out/times-$SHARD.jsonl"
           done
 
       # Coverage without a browser (docs/HARNESS.md): of the calls this shard made, how many answered with no browser
