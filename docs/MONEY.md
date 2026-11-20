@@ -705,8 +705,8 @@ Found while measuring.
   2026). The node claims no failed line, and the contracts keep no failure record (`CoinStakes.reportFailed` and the
   latest-passed flag were removed on 14 Nov 2026, `decide.papers-issues-14nov`). It reports a failed fetch to the
   telemetry worker and, when the owner has reports on, as a public issue through the report relay. A failure moves
-  rank by the payer's own unstake instead (`coin.unstake-on-fail`): when the owner's own paid call on an entry fails,
-  its node asks back every coin it holds staked in that entry's coin (`chain::coins::unstake_on_fail`). They stop
+  rank by the payer's own unstake instead (`coin.unstake-on-fail`): when the owner's own paid call on an entry runs and
+  fails (not a body refused before it ran, nor a call that may have committed), its node asks back every coin it holds staked in that entry's coin (`chain::coins::unstake_on_fail`). They stop
   counting at once and come back to the wallet after their delay (`withdraw_ready`, in the claim pass), unsold. Stake
   of holders who never called the route keeps counting until they sell or unstake; each node still demotes a route that
   failed it in its own picks.

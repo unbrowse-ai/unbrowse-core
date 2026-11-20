@@ -369,19 +369,6 @@ pub(super) struct Use {
 pub(super) async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<(chain::Receipt, Option<String>), Fail> {
     let held = u.held.take().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "the use's line was written already".into()))?;
     let line = held.network_line(u.entry, u.server, passed).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
-    if !passed {
-        // `coin.unstake-on-fail`: the owner's own stake in an entry whose call failed is asked back, off the reply's path.
-        let (n, entry) = (node.clone(), u.entry);
-        tokio::spawn(async move {
-            let asked = match n.key() {
-                Ok(k) => chain::coins::unstake_on_fail(&n.chain, k, entry).await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = asked {
-                eprintln!("unstake after a failed call on entry {entry:#x}: {e}");
-            }
-        });
-    }
     let mut note = None;
     // To the node that served the body, which keeps and claims it (R3.22); the contributor's own when none is named.
     let to = u.server.unwrap_or(u.contributor);
@@ -675,6 +662,12 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     // (`decide.failures-reported-off-chain`), each channel as its own switch allows.
     if !r.ok && !r.possible_commit {
         crate::report::failed_use(&route, paying.is_some(), r.ms, r.variant.as_deref());
+        // The chain records no failure, so the owner's own unstake is what takes its stake out of the route's rank
+        // (`coin.unstake-on-fail`, `rank.counted-stake`): only for a paid use that ran and failed, never for a body
+        // refused before it ran (`refuse_unrun`) or a call that may have committed.
+        if let Some(u) = &paying {
+            unstake_after_failure(node, u.entry);
+        }
     }
     let mut paid = None;
     let mut note = None;
@@ -775,6 +768,27 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     }
     Ok(out)
 }
+
+/// `coin.unstake-on-fail`: after a paid use of `entry` ran and failed, the owner's own stake in the entry's coin is
+/// asked back (`chain::coins::unstake_on_fail`), off the reply's path: the call's answer never waits on it.
+fn unstake_after_failure(node: &Arc<Node>, entry: alloy::primitives::FixedBytes<32>) {
+    #[cfg(test)]
+    UNSTAKE_ASKED.lock().unwrap_or_else(|p| p.into_inner()).push(entry);
+    let n = node.clone();
+    tokio::spawn(async move {
+        let asked = match n.key() {
+            Ok(k) => chain::coins::unstake_on_fail(&n.chain, k, entry).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = asked {
+            eprintln!("unstake after a failed call on entry {entry:#x}: {e}");
+        }
+    });
+}
+
+/// The entries this process asked the owner's stake back from after a failed use, for the tests.
+#[cfg(test)]
+pub(crate) static UNSTAKE_ASKED: std::sync::Mutex<Vec<alloy::primitives::FixedBytes<32>>> = std::sync::Mutex::new(Vec::new());
 
 /// What the caller should know of how its values went out. A value with a space in a piece of the address reaches the
 /// site as `%20`, and a site that writes such pieces its own way (`gluten-free`) finds nothing, with nothing to say why.
@@ -1015,6 +1029,7 @@ mod tests {
         let r = rt.block_on(run_route(&node, &agent, fetched, HashMap::new(), Some(paying), Vec::new())).expect("the call ran");
         assert!(use_failed(&r), "{r}");
         assert_eq!(counted("failed-use-paid"), [("fetch_failed", "step_status", false)]);
+        assert!(UNSTAKE_ASKED.lock().unwrap().contains(&Default::default()), "a paid use that ran and failed asks the owner's stake back");
 
         let fine = route("failed-use-fine", "/fine");
         let r = rt.block_on(run_route(&node, &agent, fine, HashMap::new(), None, Vec::new())).expect("the call ran");
@@ -1072,6 +1087,7 @@ mod tests {
         assert!(share::cached(&format!("{entry:#x}")).is_none(), "the body isn't kept");
         assert!(!node.share.demoted(entry), "not a failure of the entry");
         assert!(crate::report::FAILED_USES.locked().iter().all(|(r, ..)| r != "unrun-write"), "not counted or reported as a failed use");
+        assert!(!UNSTAKE_ASKED.lock().unwrap().contains(&entry), "the owner's stake in the entry is left alone: the route never ran");
         // The next read goal meeting the entry is refused before anything is fetched or paid; a change isn't.
         let (status, again) = rt.block_on(call_entry(&node, &agent, &format!("{entry:#x}"), HashMap::new(), "", ForGoal { reads_only: true, budget: None }, Vec::new())).expect_err("refused");
         assert_eq!(status, StatusCode::CONFLICT);
