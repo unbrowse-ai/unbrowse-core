@@ -66,7 +66,7 @@ case "$os" in
     say "artifact: $(basename "$deb")"
     # A desktop's own parts a fresh Ubuntu desktop already has: a display, a session bus and an unlocked keyring.
     sudo apt-get update -qq >/dev/null
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb dbus-x11 gnome-keyring imagemagick >/dev/null 2>&1
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb dbus-x11 gnome-keyring imagemagick xdotool >/dev/null 2>&1
     if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$deb" >"$out/apt.log" 2>&1 &&
       test -x /usr/bin/unbrowse-window && test -x /usr/bin/unbrowse-node && test -x /usr/bin/unb &&
       exec_line=$(sed -n 's/^Exec=//p' /usr/share/applications/unbrowse.desktop) && test -n "$exec_line"; then
