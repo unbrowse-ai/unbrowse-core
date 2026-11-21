@@ -532,6 +532,65 @@ mod tests {
         assert!(!rest_runs(None, 1000));
     }
 
+    /// A kept sign-in's own request, as the vault's checks read it: a route of this node's own, on the sign-in's
+    /// site, whose secret input is bound to the login by its vault name and holds no value of it.
+    fn native() -> serde_json::Value {
+        serde_json::json!({ "provisional": false, "steps": [{
+            "exchange": 0, "method": "POST", "status": 302, "url": "https://shop.example/session", "needs_browser": false,
+            "fields": [
+                { "loc": { "in": "form", "key": "email" }, "class": "input", "name": "email", "secret": false, "default": "me@mail.example" },
+                { "loc": { "in": "form", "key": "password" }, "class": "input", "name": "password", "secret": true, "default": "vault:shop.example:me" },
+            ] }] })
+    }
+
+    #[test]
+    fn a_kept_sign_in_is_read_by_the_vault_as_a_route_of_the_nodes_own() {
+        store::scratch_home("setup-native-route");
+        let graph: unbrowse_learn::graph::Graph = serde_json::from_value(native()).unwrap();
+        let route = as_a_route(&graph, "shop.example", "https://shop.example/login").unwrap();
+        assert_eq!(route.site, "shop.example");
+        assert_eq!(crate::share::egress(&route), unbrowse_learn::egress::Egress::Own, "a login goes only into a route this node learned");
+        let password = route.inputs.iter().find(|i| i.name == "password").expect("the secret input");
+        assert!(password.secret && password.default.as_deref() == Some("vault:shop.example:me"));
+        assert!(route.inputs.iter().any(|i| i.name == "email" && !i.secret));
+    }
+
+    /// A sign-in request the site didn't take is let go, and its steps in the browser stay: what is left once the
+    /// rest ends is the sign-in as the owner made it.
+    #[test]
+    fn a_sign_in_request_the_site_refused_is_let_go_and_its_steps_kept() {
+        store::scratch_home("setup-native-forget");
+        let mut kept = sign_in();
+        kept.native = Some(native());
+        store::write_json(&path("forget.example"), &unbrowse_files::SETUPS, &vec![kept]).unwrap();
+        assert!(signing_in_plainly("forget.example".into(), "forget.example".into(), "agent".into(), None, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))).is_some());
+        forget_native("forget.example");
+        let after = load("forget.example");
+        assert!(after.len() == 1 && after[0].native.is_none() && after[0].steps.len() == 3, "{after:?}");
+        assert!(signing_in_plainly("forget.example".into(), "forget.example".into(), "agent".into(), None, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))).is_none(), "nothing is left to send with no browser");
+    }
+
+    /// The login a call already sent by the sign-in's own request, and the site didn't take, is that call's one try:
+    /// the browser's sign-in hands back nothing and types nothing behind it. A sign-in with no request kept, a node
+    /// that can't open the vault, or a site at rest sends nothing, and says it wasn't sent.
+    #[test]
+    fn a_login_the_call_already_sent_is_never_typed_again_in_it() {
+        store::scratch_home("setup-native-spent");
+        let mut kept = sign_in();
+        kept.native = Some(native());
+        store::write_json(&path("spent.example"), &unbrowse_files::SETUPS, &vec![kept.clone()]).unwrap();
+        let (tried, spent) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+        let mut by_the_browser = signing_in("spent.example".into(), "spent.example".into(), "agent".into(), None, tried.clone(), spent).expect("a sign-in is kept");
+        assert!(by_the_browser().is_none() && !tried.load(Ordering::Relaxed), "nothing was typed");
+        // Nothing here can open the vault: nothing is sent, and no login is spent.
+        assert!(matches!(natively(&kept, "spent.example", "spent.example", "agent", None), Native::NotSent));
+        let (tried, spent) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let mut plainly = signing_in_plainly("spent.example".into(), "spent.example".into(), "agent".into(), None, tried.clone(), spent.clone()).unwrap();
+        assert!(plainly().is_none() && !tried.load(Ordering::Relaxed) && !spent.load(Ordering::Relaxed));
+        assert!(!resting("spent.example", Kind::SignIn), "a sign-in that sent nothing rests nothing");
+        assert!(matches!(natively(&sign_in(), "spent.example", "spent.example", "agent", None), Native::NotSent), "no request kept: the steps alone");
+    }
+
     /// A site that goes on asking the same question opens a browser for no more than one call an hour, and resting a
     /// choice doesn't stop a sign-in.
     #[test]

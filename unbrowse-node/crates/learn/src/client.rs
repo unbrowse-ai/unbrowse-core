@@ -3471,6 +3471,16 @@ mod tests {
         assert!(RouteClient::new(g).with_sign_in(Some(Box::new(|| None))).sign_in.is_some());
     }
 
+    /// The sign-in's own request, sent with no browser, spends the owner's login as the browser's sign-in does: a
+    /// route that came from another node never takes it.
+    #[test]
+    fn someone_elses_route_never_signs_in_by_the_sign_ins_own_request() {
+        let g = Graph { steps: Vec::new(), provisional: false, page_origin: None, ..Graph::default() };
+        let client = RouteClient::new(g.clone()).with_egress(crate::egress::Egress::Foreign).with_plain_sign_in(Some(Box::new(|| None)));
+        assert!(client.plain_sign_in.is_none());
+        assert!(RouteClient::new(g).with_plain_sign_in(Some(Box::new(|| None))).plain_sign_in.is_some());
+    }
+
     /// Only an answer that says the session is gone asks for a sign-in: a site that moved, or a bad value, isn't one.
     #[test]
     fn a_sign_in_is_for_a_session_gone() {
