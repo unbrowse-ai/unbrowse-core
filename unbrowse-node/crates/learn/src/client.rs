@@ -45,6 +45,9 @@ pub struct RouteClient {
     jar_domains: HashMap<String, String>,
     /// The scope file as this client last read it, for the same measure at a save as [`RouteClient::loaded`].
     loaded_scope: Option<HashMap<String, String>>,
+    /// Cookies read from the site's other hosts' jars (`take_in_the_sites_other_jars`), by the value read: sent as
+    /// this jar's, never written into its file unless a call changed them.
+    borrowed: HashMap<String, String>,
     /// Each cookie's path, expiry and place in the jar's order: what a browser uses to order the cookies it sends,
     /// kept beside the jar in its own file (`meta_path`).
     cookie_meta: HashMap<String, CookieMeta>,
@@ -145,7 +148,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, plain_sign_in: None, clearers: Vec::new(), body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), unheld: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, learn_again: false, drifted: None, heal_held: false, #[cfg(test)] wire: None }
+        Self { cdp: None, frames: None, sign_in: None, plain_sign_in: None, clearers: Vec::new(), body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, borrowed: HashMap::new(), cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), unheld: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, learn_again: false, drifted: None, heal_held: false, #[cfg(test)] wire: None }
     }
 
     /// A call that, where the site drifted (`a_drift`), does not heal the route in place: no browser re-walks the
@@ -648,6 +651,85 @@ impl RouteClient {
             // And what its own code saw when it fingerprinted the browser.
             self.fingerprint = unbrowse_files::JAR.read_at(&fingerprint_path(dir, &host)).ok().flatten().unwrap_or(serde_json::Value::Null);
         }
+        if let (Some(dir), Some(host)) = (self.store.clone(), self.host()) {
+            self.take_in_the_sites_other_jars(&dir, &host);
+        }
+    }
+
+    /// Reads into this jar the cookies the site's other hosts hold that reach `host` too: a cookie set for the domain
+    /// (`Domain=.site.example`) is the browser's for every host under it, whichever host's answer set it. A sign-in on
+    /// `auth.site.example` sets the session the calls on `www.site.example` send. Each jar is a host's own, so without
+    /// this a route on one host never had what a call on another earned. Only a cookie whose recorded reach takes in
+    /// `host` (`mint::sent_to`), on the same site, and only where this jar holds none of the name: its own stands. Read
+    /// apart from what this jar's own file held (`borrowed`), so it is no change of this run's, and the file is not
+    /// written for it.
+    fn take_in_the_sites_other_jars(&mut self, dir: &std::path::Path, host: &str) {
+        for other in other_jars_of_the_site(dir, host) {
+            let jar: HashMap<String, String> = unbrowse_files::JAR.read_at(&dir.join(format!("{other}.json"))).ok().flatten().unwrap_or_default();
+            let scope: HashMap<String, String> = unbrowse_files::JAR.read_at(&scope_path(dir, &other)).ok().flatten().unwrap_or_default();
+            let meta: HashMap<String, CookieMeta> = unbrowse_files::JAR.read_at(&meta_path(dir, &other)).ok().flatten().unwrap_or_default();
+            for (name, value) in jar {
+                let Some(domain) = scope.get(&name).filter(|d| reaches_another_host(d, &other, host)) else { continue };
+                if self.jar.contains_key(&name) {
+                    continue;
+                }
+                self.jar.insert(name.clone(), value.clone());
+                self.jar_domains.insert(name.clone(), domain.clone());
+                self.borrowed.insert(name.clone(), value);
+                if let Some(m) = meta.get(&name) {
+                    self.cookie_meta.insert(name, m.clone());
+                }
+            }
+        }
+    }
+
+    /// Writes into the site's other jars what this run changed of a cookie set for the domain: a value it was given
+    /// anew, or a cookie the site took away. Only jars that are there, of hosts on the same site its recorded reach
+    /// takes in; a host with no jar yet reads it when it is first called (`take_in_the_sites_other_jars`). A cookie of
+    /// one host's own is never written anywhere but its own jar.
+    fn give_the_sites_other_jars(&self, dir: &std::path::Path, host: &str, was: &HashMap<String, String>, was_scope: &HashMap<String, String>) {
+        let given: Vec<(&String, &String, &String)> = self
+            .jar
+            .iter()
+            .filter(|(k, v)| was.get(*k) != Some(*v))
+            .filter_map(|(k, v)| Some((k, v, self.jar_domains.get(k).filter(|d| d.starts_with('.'))?)))
+            .collect();
+        let taken: Vec<(&String, &String)> = was.keys().filter(|k| !self.jar.contains_key(*k)).filter_map(|k| Some((k, was_scope.get(k).filter(|d| d.starts_with('.'))?))).collect();
+        if given.is_empty() && taken.is_empty() {
+            return;
+        }
+        for other in other_jars_of_the_site(dir, host) {
+            let path = dir.join(format!("{other}.json"));
+            if unbrowse_files::JAR.writable(&path).is_err() {
+                continue;
+            }
+            let Ok(Some(mut jar)) = unbrowse_files::JAR.read_at::<HashMap<String, String>>(&path) else { continue };
+            let mut scope: HashMap<String, String> = unbrowse_files::JAR.read_at(&scope_path(dir, &other)).ok().flatten().unwrap_or_default();
+            let mut changed = false;
+            for (name, value, domain) in given.iter().filter(|(_, _, d)| crate::mint::sent_to(d, &other)) {
+                // A cookie of the name the other host holds for itself alone is its own: never written over.
+                if jar.contains_key(*name) && scope.get(*name).is_none_or(|d| !d.eq_ignore_ascii_case(domain)) {
+                    continue;
+                }
+                jar.insert((*name).clone(), (*value).clone());
+                scope.insert((*name).clone(), (*domain).clone());
+                changed = true;
+            }
+            for (name, domain) in taken.iter().filter(|(_, d)| crate::mint::sent_to(d, &other)) {
+                if scope.get(*name).is_some_and(|d| d.eq_ignore_ascii_case(domain)) && jar.remove(*name).is_some() {
+                    scope.remove(*name);
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Ok(json) = unbrowse_files::JAR.to_vec_pretty(&jar) {
+                    let _ = unbrowse_files::private::write(&path, &json);
+                }
+                if let Ok(json) = unbrowse_files::JAR.to_vec_pretty(&scope) {
+                    let _ = unbrowse_files::private::write(&scope_path(dir, &other), &json);
+                }
+            }
+        }
     }
 
     /// Writes what this run changed onto the jar as it stands now ([`jar_after`]): calls and sign-outs run beside each
@@ -665,7 +747,21 @@ impl RouteClient {
             return;
         }
         let Ok(on_disk) = unbrowse_files::JAR.read_at(&path) else { return };
-        let Some(jar) = jar_after(on_disk, self.loaded.as_ref(), &self.jar) else {
+        // What the call began with, the cookies borrowed from the site's other hosts with it: what it changed of
+        // either is measured against this.
+        let mut was = self.loaded.clone().unwrap_or_default();
+        let mut was_scope = self.loaded_scope.clone().unwrap_or_default();
+        for (k, v) in &self.borrowed {
+            was.entry(k.clone()).or_insert_with(|| v.clone());
+            if let Some(d) = self.jar_domains.get(k) {
+                was_scope.entry(k.clone()).or_insert_with(|| d.clone());
+            }
+        }
+        // A borrowed cookie the call left as it was stays the other host's: it isn't written into this jar.
+        let unborrowed = |k: &String, v: &String| self.borrowed.get(k) != Some(v) || self.loaded.as_ref().is_some_and(|l| l.contains_key(k));
+        let own: HashMap<String, String> = self.jar.iter().filter(|(k, v)| unborrowed(k, v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let own_domains: HashMap<String, String> = self.jar_domains.iter().filter(|(k, _)| own.contains_key(*k) || !self.borrowed.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let Some(jar) = jar_after(on_disk, self.loaded.as_ref(), &own) else {
             eprintln!("   [call] the session for {host} was dropped during the call; it stays dropped");
             self.jar.clear();
             self.loaded = None;
@@ -677,12 +773,14 @@ impl RouteClient {
             let _ = unbrowse_files::private::write(&path, &json);
             let _ = unbrowse_files::private::narrow(&dir);
         }
+        // What this run gave or took of a cookie set for the domain reaches the site's other hosts as it reaches a browser.
+        self.give_the_sites_other_jars(&dir, &host, &was, &was_scope);
         self.jar = jar.clone();
         self.loaded = Some(jar);
         let scope_file = scope_path(&dir, &host);
         let on_scope: Option<HashMap<String, String>> = unbrowse_files::JAR.read_at(&scope_file).ok().flatten();
         let had_file = on_scope.is_some();
-        if let Some(scope) = jar_after(on_scope, self.loaded_scope.as_ref(), &self.jar_domains) {
+        if let Some(scope) = jar_after(on_scope, self.loaded_scope.as_ref(), &own_domains) {
             // No scope file and nothing to put in it is no file to make; anything else is written the way the jar is
             // (the folder was narrowed with it).
             if (had_file || !scope.is_empty()) && unbrowse_files::JAR.writable(&scope_file).is_ok() {
@@ -690,14 +788,21 @@ impl RouteClient {
                     let _ = unbrowse_files::private::write(&scope_file, &json);
                 }
             }
+            // No file was made for an empty scope, so none is loaded: a later save that has reach to keep makes the
+            // file, where a loaded one that went would read as the session's reach dropped.
+            let made = had_file || !scope.is_empty();
             self.jar_domains = scope.clone();
-            self.loaded_scope = Some(scope);
+            self.loaded_scope = made.then_some(scope);
         } else {
             // The scope file went while this ran, as a sign-out takes both: its reach stays gone too.
             self.jar_domains.clear();
             self.loaded_scope = None;
         }
         self.save_meta(&dir, &host);
+        self.borrowed.clear();
+        // The jar in hand is this host's file now: what the site's other hosts hold for this one too is read in again,
+        // so a call that goes on after a save (a retry after a sign-in) still sends it.
+        self.take_in_the_sites_other_jars(&dir, &host);
     }
 
     /// Writes the fingerprint sample beside the jar after a heal: the page the bridge boots sees the browser the walk
@@ -1161,6 +1266,11 @@ impl RouteClient {
         if first.as_ref().err().is_some_and(session_gone) {
             if let Some(jar) = self.plain_sign_in.as_mut().and_then(|sign_in| sign_in()) {
                 self.jar.extend(jar);
+                // The sign-in's own host may be another of the site's (`auth.` beside `www.`): what it earned there for
+                // the domain is in that host's jar.
+                if let (Some(dir), Some(host)) = (self.store.clone(), self.host()) {
+                    self.take_in_the_sites_other_jars(&dir, &host);
+                }
                 let (again, ledger) = self.run(inputs);
                 if again.is_ok() || ledger.retry(self.writes) != Retry::AsIs {
                     return (again, ledger);
@@ -2581,6 +2691,24 @@ pub fn meta_path(dir: &std::path::Path, jar_name: &str) -> PathBuf {
 /// The name a route's session jar is kept under: its target's host, and never its port. A cookie knows no port (a
 /// browser sends a host's cookies to every port of it), and a walk keeps the session it earned under the host it
 /// walked: a route on a named port reads that same jar, or its calls would never find what its own walk was given.
+/// The hosts of `host`'s site that the session store keeps a jar for, `host` itself left out.
+fn other_jars_of_the_site(dir: &std::path::Path, host: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(String::from))
+        .filter(|h| !h.eq_ignore_ascii_case(host) && !h.contains(".json") && crate::identity::same_site(h, host))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Whether a cookie `other`'s jar keeps with the recorded reach `domain` is sent to `host` too: set for a domain (the
+/// recorded reach begins with a dot), and one both hosts are under, as a browser sends it.
+fn reaches_another_host(domain: &str, other: &str, host: &str) -> bool {
+    domain.starts_with('.') && crate::mint::sent_to(domain, other) && crate::mint::sent_to(domain, host)
+}
+
 pub fn jar_name(graph: &Graph) -> Option<String> {
     graph.steps.last().map(|s| {
         let authority = s.url.split('/').nth(2).unwrap_or("site");
@@ -4730,6 +4858,58 @@ mod tests {
         let second = RouteClient::new(g).with_session_store(&dir);
         assert_eq!(second.jar_domains.get("cf_clearance").map(String::as_str), Some(".shop.example"), "the reach loaded beside the jar");
         assert!(!second.jar_domains.contains_key("ghost"), "a reach for a cookie the jar doesn't hold is dropped at load");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each host has a jar of its own, and a cookie set for the domain is the browser's for every host under it: a
+    /// sign-in on `auth.` sets the session the calls on `www.` send (the owner's Ticketmaster routes: `KP_UIDz-ssn` set
+    /// on `auth.ticketmaster.com` for `.ticketmaster.com`, the search on `www.`). So a route on one host reads what
+    /// another host's jar holds for the domain, without its own file taking a copy; what a call gives anew or takes
+    /// away of such a cookie reaches the other jars it covers; and a host's own cookie, or one of another site, never
+    /// moves.
+    #[test]
+    fn a_cookie_given_on_one_host_reaches_a_taker_on_another_host_its_domain_covers() {
+        let dir = std::env::temp_dir().join(format!("route-client-hosts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        let from = jar_name(&g).unwrap();
+        let on = |host: &str| {
+            let mut g = g.clone();
+            g.steps.iter_mut().for_each(|s| s.url = s.url.replacen(&from, host, 1));
+            g
+        };
+        let file = |host: &str| -> HashMap<String, String> { unbrowse_files::JAR.read_at(&dir.join(format!("{host}.json"))).ok().flatten().unwrap_or_default() };
+        // The sign-in, on `auth.`: the session for the domain, and a cookie of its own.
+        let mut auth = RouteClient::new(on("auth.shop.example")).with_session_store(&dir);
+        assert_eq!(auth.host().as_deref(), Some("auth.shop.example"));
+        auth.jar.insert("sid".into(), "signed-in".into());
+        auth.jar_domains.insert("sid".into(), ".shop.example".into());
+        auth.jar.insert("auth_step".into(), "auth-only".into());
+        auth.save_jar();
+        // Another site's jar, holding a cookie of the same name for its own domain.
+        std::fs::write(dir.join("shop.other.json"), r#"{"v":1,"items":{"sid":"theirs"}}"#).unwrap();
+
+        let mut www = RouteClient::new(on("www.shop.example")).with_session_store(&dir);
+        assert_eq!(www.jar.get("sid").map(String::as_str), Some("signed-in"), "the session the domain's sign-in set");
+        assert!(!www.jar.contains_key("auth_step"), "a cookie of auth.'s own stays there");
+        www.jar.insert("pref".into(), "dark".into());
+        www.save_jar();
+        assert!(!file("www.shop.example").contains_key("sid"), "read from auth.'s jar, not copied into www.'s file");
+        assert_eq!(www.jar.get("sid").map(String::as_str), Some("signed-in"), "and still in hand after the save");
+        assert!(!file("auth.shop.example").contains_key("pref"), "a host-only cookie never moves");
+
+        // The site renews the session in an answer to www.: auth.'s jar holds the new one too.
+        www.jar.insert("sid".into(), "renewed".into());
+        www.save_jar();
+        assert_eq!(file("auth.shop.example").get("sid").map(String::as_str), Some("renewed"));
+        assert_eq!(file("shop.other.json".trim_end_matches(".json")).get("sid").map(String::as_str), Some("theirs"), "another site's jar is never touched");
+        // And takes it away: gone from every jar it reached.
+        www.jar.remove("sid");
+        www.save_jar();
+        assert!(!file("auth.shop.example").contains_key("sid"), "auth: {:?}", file("auth.shop.example"));
+        assert!(!file("www.shop.example").contains_key("sid"), "www: {:?}", file("www.shop.example"));
+        assert!(!RouteClient::new(on("api.shop.example")).with_session_store(&dir).jar.contains_key("sid"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
