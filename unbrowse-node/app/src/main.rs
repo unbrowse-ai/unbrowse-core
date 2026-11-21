@@ -2380,12 +2380,25 @@ const AGENT_USER_USAGE: &str = "usage: unbrowse-node agent-user install [--agent
        unbrowse-node agent-user status                                             check, as that user, that none of the owner's secrets can be read
        unbrowse-node agent-user remove [--yes]                                     remove the user and its home";
 
-/// `unbrowse-node agent-user …`: agents as an OS user of their own (`agent_user`).
-const LEARN_WALK_USAGE: &str = "usage: unbrowse-node learn-walk <capture.jsonl> <url> <goal>";
+const LEARN_WALK_USAGE: &str = "usage: UNBROWSE_LAB=1 unbrowse-node learn-walk <capture.jsonl> <url> <goal>";
 
-/// `unbrowse-node learn-walk <capture.jsonl> <url> <goal>`: learn the goal's route from a walk kept on disk, with no
-/// browser and no site asked (`learn::learn_kept_walk`), and keep it in this home's routes. Prints the route's id.
-/// A fresh home learns it with an empty jar, so whatever answers the route afterwards answers from the route alone.
+/// The lab's own words, for measuring the engine, not for owners: run only with `UNBROWSE_LAB=1`, and left out of
+/// `NODE_COMMAND_WORDS`, `--help` and the SDKs' command tables. Without it the word is a command the node doesn't have.
+/// `None` when the words aren't a lab command (or the lab is off); `Some(code)` when one ran.
+fn lab_cli(args: &[String]) -> Option<i32> {
+    if !std::env::var("UNBROWSE_LAB").is_ok_and(|v| v.trim() == "1") {
+        return None;
+    }
+    match args.get(1).map(String::as_str) {
+        Some("learn-walk") => Some(learn_walk_cli(&args[2..])),
+        _ => None,
+    }
+}
+
+/// `UNBROWSE_LAB=1 unbrowse-node learn-walk <capture.jsonl> <url> <goal>`: learn the goal's route from a walk kept on
+/// disk, with no browser and no site asked (`learn::learn_kept_walk`), and keep it in this home's routes. Prints the
+/// route's id. A fresh home learns it with an empty jar, so whatever answers the route afterwards answers from the
+/// route alone. The bank loop's measure (UNB-246, UNB-256); not an owner's command.
 fn learn_walk_cli(args: &[String]) -> i32 {
     let [capture, url, goal] = args else {
         eprintln!("{LEARN_WALK_USAGE}");
@@ -2403,6 +2416,7 @@ fn learn_walk_cli(args: &[String]) -> i32 {
     }
 }
 
+/// `unbrowse-node agent-user …`: agents as an OS user of their own (`agent_user`).
 fn agent_user_cli(args: &[String]) -> i32 {
     let flag = |f: &str| args.iter().any(|a| a == f);
     let done = match args.first().map(String::as_str) {
@@ -4074,9 +4088,9 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 31] = [
+const NODE_COMMAND_WORDS: [&str; 30] = [
     "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty", "domain",
-    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "learn-walk", "--help",
+    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
 /// Whether the words after the program's name start the node, and the source tag they give: `Some(None)` for no
@@ -4214,8 +4228,8 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("confirm") {
         std::process::exit(confirm_cli(&args[2..]));
     }
-    if args.get(1).map(String::as_str) == Some("learn-walk") {
-        std::process::exit(learn_walk_cli(&args[2..]));
+    if let Some(code) = lab_cli(&args) {
+        std::process::exit(code);
     }
     if args.get(1).map(String::as_str) == Some("agent-user") {
         std::process::exit(agent_user_cli(&args[2..]));
