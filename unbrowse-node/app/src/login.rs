@@ -336,7 +336,9 @@ mod tests {
             }),
         };
         let said = RefCell::new(Vec::new());
-        let done = sign_in(&node, Way::Website, &quick(), &mut |s| said.borrow_mut().push(s)).unwrap();
+        // The page is signed on the third look, so the wait for it is long: a busy machine's sleeps never end it first.
+        let waits = Waits { page: Duration::from_secs(60), ..quick() };
+        let done = sign_in(&node, Way::Website, &waits, &mut |s| said.borrow_mut().push(s)).unwrap();
         assert_eq!(done, Done::Linked { owner: "0xnew".into() });
         assert_eq!(*said.borrow(), [Step::Page { url: "https://unbrowse.ai/link?n=1".into(), opened: false }, Step::Waiting]);
     }
