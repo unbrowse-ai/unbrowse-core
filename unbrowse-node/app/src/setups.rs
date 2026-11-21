@@ -229,12 +229,151 @@ pub fn earn(s: &Setup, host: &str, site: &str, who: &str, node: Option<&crate::N
 
 /// What a call hands the route client: signs the site in again, when the node knows how. `tried` says the call went
 /// through it, for the caller to read the call's own answer as whether it took (`judged_by_the_call`).
-pub fn signing_in(site: String, host: String, who: String, node: Option<Arc<crate::Node>>, tried: Arc<AtomicBool>) -> Option<Box<dyn FnMut() -> Option<HashMap<String, String>> + Send>> {
+pub fn signing_in(site: String, host: String, who: String, node: Option<Arc<crate::Node>>, tried: Arc<AtomicBool>, spent: Arc<AtomicBool>) -> Option<Box<dyn FnMut() -> Option<HashMap<String, String>> + Send>> {
     let s = load(&site).into_iter().find(|s| s.kind == Kind::SignIn)?;
     Some(Box::new(move || {
+        // The login this call sent by the sign-in's own request and the site didn't take (`signing_in_plainly`) is the
+        // call's one try: the browser never types it again behind that.
+        if spent.load(Ordering::Relaxed) {
+            return None;
+        }
         tried.store(true, Ordering::Relaxed);
         earn(&s, &host, &site, &who, node.as_deref())
     }))
+}
+
+/// What a call hands the route client to sign the site in again with no browser, when the node holds the sign-in's
+/// own request (`Setup::native`): `natively`. `tried` says the call went through it; `spent` says the login was sent
+/// and the sign-in didn't end as the walk's did, so nothing types it again in this call.
+pub fn signing_in_plainly(site: String, host: String, who: String, node: Option<Arc<crate::Node>>, tried: Arc<AtomicBool>, spent: Arc<AtomicBool>) -> Option<Box<dyn FnMut() -> Option<HashMap<String, String>> + Send>> {
+    let s = load(&site).into_iter().find(|s| s.kind == Kind::SignIn && s.native.is_some())?;
+    Some(Box::new(move || match natively(&s, &host, &site, &who, node.as_deref()) {
+        Native::Earned(jar) => {
+            tried.store(true, Ordering::Relaxed);
+            Some(jar)
+        }
+        Native::Sent => {
+            tried.store(true, Ordering::Relaxed);
+            spent.store(true, Ordering::Relaxed);
+            None
+        }
+        Native::NotSent => None,
+    }))
+}
+
+/// What sending a kept sign-in's own requests came to.
+enum Native {
+    /// The site answered them as it did on the walk: the session it set is in the jar, handed back.
+    Earned(HashMap<String, String>),
+    /// The login was sent, or may have been, and the sign-in did not end as the walk's did.
+    Sent,
+    /// Nothing that carries the login left the node: none is kept, the vault wouldn't fill it, or it rests.
+    NotSent,
+}
+
+/// Signs `site` in again by the requests its sign-in made on the walk (`Setup::native`), sent over the node's own
+/// transport with no browser: the sign-in page read again for what it hands a visitor now, then the request that
+/// carries the login, the vault's value where the walk's record wrote its name. The login passes the same checks a
+/// call's does (`vault::fill_inputs`: a route this node learned, a secret input, the login's own site, an encrypted
+/// connection), and the client holds it to that site whatever it sends (`with_held_inputs`). The site's rest starts
+/// before the login leaves, as it does before the browser types it, and ends only when a call then passes
+/// (`judged_by_the_call`); it is lifted here only where nothing was sent.
+fn natively(s: &Setup, host: &str, site: &str, who: &str, node: Option<&crate::Node>) -> Native {
+    let Some(graph) = s.native.clone().and_then(|g| serde_json::from_value::<unbrowse_learn::graph::Graph>(g).ok()) else { return Native::NotSent };
+    let Some(node) = node else { return Native::NotSent };
+    if s.kind != Kind::SignIn || resting(site, s.kind) || store::load_settings().paused {
+        return Native::NotSent;
+    }
+    let filled = (|| -> Result<crate::vault::Filled, String> {
+        let keys = node.key()?;
+        let route = as_a_route(&graph, host, &s.page)?;
+        crate::browse::know_vault(site, keys)?;
+        crate::vault::fill_inputs(&crate::vault_keep(Ok(keys))?, keys, &route, &HashMap::new(), false, false)
+    })();
+    let filled = match filled {
+        Ok(filled) if !filled.held.is_empty() => filled,
+        Ok(_) => return Native::NotSent,
+        Err(why) => {
+            eprintln!("   [setup] {site}: its sign-in is not sent with no browser: {why}");
+            return Native::NotSent;
+        }
+    };
+    let writes = unbrowse_learn::ledger::route_writes(&graph);
+    let mut client = unbrowse_learn::client::RouteClient::new(graph)
+        .with_chrome_transport()
+        .with_egress(unbrowse_learn::egress::Egress::Own)
+        .with_excluded(store::load_settings().excluded)
+        .with_session_store(store::jars_dir())
+        .with_held_inputs(filled.held.clone(), host);
+    let (answer, ledger) = typed_at_rest(site, s.kind, || client.call_with_ledger(&filled.values));
+    let sent = ledger.retry(writes) != unbrowse_learn::Retry::AsIs;
+    let came_to = match (&answer, sent) {
+        (Ok(_), _) => Native::Earned(store::read_json(&store::jar_path(host), &unbrowse_files::JAR)),
+        (Err(_), true) => {
+            // A request the site didn't take as it took the walk's is not the site's sign-in as it is now: it is not
+            // kept, and the steps in the browser are what is left once the rest ends.
+            forget_native(site);
+            Native::Sent
+        }
+        (Err(_), false) => {
+            // Nothing that changes the site left the node: no login was tried, so nothing rests for it.
+            took(site);
+            Native::NotSent
+        }
+    };
+    // What the site said is never written here: an answer to a sign-in may say the login back.
+    eprintln!("   [setup] {site}: its sign-in, sent with no browser: {}", match came_to {
+        Native::Earned(_) => "the site answered as it did on the walk",
+        Native::Sent => "sent, and it did not end as the walk's did: not typed again in this call",
+        Native::NotSent => "nothing was sent",
+    });
+    if !matches!(came_to, Native::NotSent) {
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: who.to_string(),
+            site: site.to_string(),
+            what: "Signed in again by the sign-in's own request, with no browser".into(),
+            kind: "setup".into(),
+            result: if matches!(came_to, Native::Earned(_)) { "done" } else { "failed" }.into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: None,
+        });
+    }
+    came_to
+}
+
+/// Lets go of `site`'s sign-in request (`Setup::native`), keeping its steps.
+fn forget_native(site: &str) {
+    let mut kept = load(site);
+    if kept.iter().any(|s| s.native.is_some()) {
+        kept.iter_mut().for_each(|s| s.native = None);
+        if let Err(e) = store::write_json(&path(site), &unbrowse_files::SETUPS, &kept) {
+            eprintln!("   [setup] {site}: {e}");
+        }
+    }
+}
+
+/// A kept sign-in's graph as a route of this node's own, for the vault's checks: its inputs are the graph's, a login
+/// bound to each secret one by its vault name, and its site the sign-in's. Never stored, listed or called by an agent.
+fn as_a_route(graph: &unbrowse_learn::graph::Graph, host: &str, page: &str) -> Result<store::Route, String> {
+    use unbrowse_learn::graph::Class;
+    let mut inputs: Vec<serde_json::Value> = Vec::new();
+    for class in graph.steps.iter().flat_map(|s| &s.fields).map(|f| &f.class) {
+        if let Class::Input { name, secret, default, .. } = class {
+            if !inputs.iter().any(|i| i["name"] == name.as_str()) {
+                inputs.push(serde_json::json!({ "name": name, "secret": secret, "default": default }));
+            }
+        }
+    }
+    let last = graph.steps.last().ok_or("the sign-in holds no request")?;
+    serde_json::from_value(serde_json::json!({
+        "id": "sign-in", "site": host, "what": "Sign in", "method": last.method, "path": "/", "root": page, "inputs": inputs,
+        "steps": graph.steps.len(), "browser_assisted": false, "walk_without_fragment": true, "read_by": store::ReadBy::current(), "write": true,
+        "provisional": graph.provisional, "learned_at": 0, "graph": graph,
+    }))
+    .map_err(|e| e.to_string())
 }
 
 /// A call that went through a sign-in or a choice has ended: `passed` is the only word on whether the session came back.
@@ -269,6 +408,7 @@ mod tests {
             page: "https://shop.example/login".into(),
             asks: None,
             earns: Vec::new(),
+            native: None,
             steps: vec![
                 Step::Fill { at: "#email".into(), value: "me@mail.example".into() },
                 Step::Fill { at: "#password".into(), value: "vault:shop.example:me".into() },
@@ -392,12 +532,71 @@ mod tests {
         assert!(!rest_runs(None, 1000));
     }
 
+    /// A kept sign-in's own request, as the vault's checks read it: a route of this node's own, on the sign-in's
+    /// site, whose secret input is bound to the login by its vault name and holds no value of it.
+    fn native() -> serde_json::Value {
+        serde_json::json!({ "provisional": false, "steps": [{
+            "exchange": 0, "method": "POST", "status": 302, "url": "https://shop.example/session", "needs_browser": false,
+            "fields": [
+                { "loc": { "in": "form", "key": "email" }, "class": "input", "name": "email", "secret": false, "default": "me@mail.example" },
+                { "loc": { "in": "form", "key": "password" }, "class": "input", "name": "password", "secret": true, "default": "vault:shop.example:me" },
+            ] }] })
+    }
+
+    #[test]
+    fn a_kept_sign_in_is_read_by_the_vault_as_a_route_of_the_nodes_own() {
+        store::scratch_home("setup-native-route");
+        let graph: unbrowse_learn::graph::Graph = serde_json::from_value(native()).unwrap();
+        let route = as_a_route(&graph, "shop.example", "https://shop.example/login").unwrap();
+        assert_eq!(route.site, "shop.example");
+        assert_eq!(crate::share::egress(&route), unbrowse_learn::egress::Egress::Own, "a login goes only into a route this node learned");
+        let password = route.inputs.iter().find(|i| i.name == "password").expect("the secret input");
+        assert!(password.secret && password.default.as_deref() == Some("vault:shop.example:me"));
+        assert!(route.inputs.iter().any(|i| i.name == "email" && !i.secret));
+    }
+
+    /// A sign-in request the site didn't take is let go, and its steps in the browser stay: what is left once the
+    /// rest ends is the sign-in as the owner made it.
+    #[test]
+    fn a_sign_in_request_the_site_refused_is_let_go_and_its_steps_kept() {
+        store::scratch_home("setup-native-forget");
+        let mut kept = sign_in();
+        kept.native = Some(native());
+        store::write_json(&path("forget.example"), &unbrowse_files::SETUPS, &vec![kept]).unwrap();
+        assert!(signing_in_plainly("forget.example".into(), "forget.example".into(), "agent".into(), None, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))).is_some());
+        forget_native("forget.example");
+        let after = load("forget.example");
+        assert!(after.len() == 1 && after[0].native.is_none() && after[0].steps.len() == 3, "{after:?}");
+        assert!(signing_in_plainly("forget.example".into(), "forget.example".into(), "agent".into(), None, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))).is_none(), "nothing is left to send with no browser");
+    }
+
+    /// The login a call already sent by the sign-in's own request, and the site didn't take, is that call's one try:
+    /// the browser's sign-in hands back nothing and types nothing behind it. A sign-in with no request kept, a node
+    /// that can't open the vault, or a site at rest sends nothing, and says it wasn't sent.
+    #[test]
+    fn a_login_the_call_already_sent_is_never_typed_again_in_it() {
+        store::scratch_home("setup-native-spent");
+        let mut kept = sign_in();
+        kept.native = Some(native());
+        store::write_json(&path("spent.example"), &unbrowse_files::SETUPS, &vec![kept.clone()]).unwrap();
+        let (tried, spent) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+        let mut by_the_browser = signing_in("spent.example".into(), "spent.example".into(), "agent".into(), None, tried.clone(), spent).expect("a sign-in is kept");
+        assert!(by_the_browser().is_none() && !tried.load(Ordering::Relaxed), "nothing was typed");
+        // Nothing here can open the vault: nothing is sent, and no login is spent.
+        assert!(matches!(natively(&kept, "spent.example", "spent.example", "agent", None), Native::NotSent));
+        let (tried, spent) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let mut plainly = signing_in_plainly("spent.example".into(), "spent.example".into(), "agent".into(), None, tried.clone(), spent.clone()).unwrap();
+        assert!(plainly().is_none() && !tried.load(Ordering::Relaxed) && !spent.load(Ordering::Relaxed));
+        assert!(!resting("spent.example", Kind::SignIn), "a sign-in that sent nothing rests nothing");
+        assert!(matches!(natively(&sign_in(), "spent.example", "spent.example", "agent", None), Native::NotSent), "no request kept: the steps alone");
+    }
+
     /// A site that goes on asking the same question opens a browser for no more than one call an hour, and resting a
     /// choice doesn't stop a sign-in.
     #[test]
     fn a_choice_that_didnt_take_rests_apart_from_the_sign_in() {
         store::scratch_home("setup-choice");
-        let choice = Setup { kind: Kind::Choice, page: "https://shop.example/store".into(), asks: None, earns: Vec::new(), steps: Vec::new() };
+        let choice = Setup { kind: Kind::Choice, page: "https://shop.example/store".into(), asks: None, earns: Vec::new(), steps: Vec::new(), native: None };
         rest("choice.example", Kind::Choice);
         assert!(run(&choice, "choice.example", "agent", None).unwrap_err().contains("isn't trying again"));
         assert!(!resting("choice.example", Kind::SignIn));
