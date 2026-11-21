@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# installer-remote-onboarding.sh <macos|windows> <folder for screenshots and logs>
+# installer-remote-onboarding.sh <macos|windows|linux> <folder for screenshots and logs>
 #
 # After installer-device-test.sh, on the same machine and with the window on its Connect screen: the remote MCP
 # address the way a person sets it up, by clicks alone. Open "Use it from another computer", turn the address on, read
@@ -45,7 +45,22 @@ EOF
     # The node's dialog is a MessageBox (class #32770) titled Unbrowse: its OK button, clicked (BM_CLICK).
     allow() { ps "$user32 \$d=[W.U]::FindWindow('#32770','Unbrowse'); if (\$d -eq [IntPtr]::Zero) { exit 1 }; \$ok=[W.U]::FindWindowEx(\$d,[IntPtr]::Zero,'Button','OK'); [W.U]::SendMessage(\$ok,0x00F5,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null"; }
     ;;
-  *) echo "usage: $0 <macos|windows> <out>"; exit 2 ;;
+  linux)
+    # The device test's Xvfb screen (:9, 1400x900) and its window at the top left.
+    link=(405 299) toggle=(380 422)
+    home=$HOME
+    export DISPLAY=:9
+    click() { xdotool mousemove "$1" "$2" click 1; }
+    shot() { import -window root "$out/linux-remote-$1.png" || true; }
+    # The node's dialog is zenity's question: Allow is its right-hand button, clicked where it is drawn (Enter would
+    # answer Cancel, the default).
+    allow() {
+      local w; w=$(xdotool search --onlyvisible --class zenity | head -1); [ -n "$w" ] || return 1
+      eval "$(xdotool getwindowgeometry --shell "$w")"
+      xdotool mousemove $((X + WIDTH * 3 / 4)) $((Y + HEIGHT - 28)) click 1
+    }
+    ;;
+  *) echo "usage: $0 <macos|windows|linux> <out>"; exit 2 ;;
 esac
 
 click "${link[@]}"; sleep 3; shot 1-open
