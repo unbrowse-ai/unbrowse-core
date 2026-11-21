@@ -115,7 +115,7 @@ So to ship a release:
 4. Watch it (`gh run watch`), then check the release page and `npm view unbrowse version`.
 
 **The promotion gate (UNB-208).** A tag publishes only when the tree it ships has 98% line coverage or more in each of
-`unbrowse-node`, `unbrowse-browser/core`, `unbrowse-browser/cli` and both SDKs, and its whole task bank lost no task the
+`unbrowse-node`, `unbrowse-node/crates/browser`, `unbrowse-browser/cli` and both SDKs, and its whole task bank lost no task the
 last promoted build had right, holds no confident wrong answer, and passes at least as many tasks as that build did
 (`test-banks/gate/promoted.json`, the floor). release.yml's `version` job runs it before anything is built
 (`.github/scripts/promotion-gate.sh`), reading the artifacts CI kept for that tree when the release branch was pushed:

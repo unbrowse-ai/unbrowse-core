@@ -27,7 +27,7 @@ builds, so wall times run high.
 |---|---|---|---|---|
 | The node | `unbrowse-node/` | `cargo test --workspace --locked` | 655 passed, 39 ignored on 31 October (after roadmap item 9 and the merge of #112) | `node` job, macOS |
 | The node's ignored tests | `unbrowse-node/` | one per process (§3) | the ones run passed | no |
-| The browser engine | `unbrowse-browser/core`, `unbrowse-browser/cli` | `cargo test --locked` | not run here | `engine` job |
+| The browser engine | `unbrowse-node/crates/browser`, `unbrowse-browser/cli` | `cargo test --locked` | not run here | `engine` job |
 | The contracts | `unbrowse-settlement/` | `forge test` | 312 passed in 10 suites; 14 min 15 s | `settlement` job |
 | Gas | `unbrowse-settlement/script/gas/` | three scripts (§4) | all exit 0 | no |
 | TypeScript SDK | `unbrowse-sdk/typescript/` | `npm ci && npm test` | 48 passed | `sdk-typescript` |
@@ -72,7 +72,7 @@ cd unbrowse-browser/cli && cargo build --locked && ./target/debug/agent-browser 
 
 Building one crate after a `--workspace` build recompiles the app, because the two resolve features differently.
 
-**The browser engine** is two separate projects with no workspace: `unbrowse-browser/core` (`agent-browser-core`) and
+**The browser engine** is two separate projects with no workspace: `unbrowse-node/crates/browser` (`agent-browser-core`) and
 `unbrowse-browser/cli` (`agent-browser`). Each is `cargo test --locked` in its own directory. CI runs four of the CLI's
 tests on their own with `--test-threads=1` (§9). The CLI's 146 end-to-end tests are ignored; they share Chrome, so run
 them one at a time: `cargo test e2e -- --ignored --test-threads=1` (`cli/src/native/e2e_tests.rs`). The engine's own
@@ -371,7 +371,7 @@ podman compose -f antithesis/config/docker-compose.yaml build     # the same wit
 ```
 
 The build context is the repository root, filtered by the root `.dockerignore` to `antithesis/`, `unbrowse-node`,
-`unbrowse-browser/core` and `unbrowse-sdk/python`. The node stage applies `scripts/apply-tls-patch.sh`, builds
+`unbrowse-node/crates/browser` and `unbrowse-sdk/python`. The node stage applies `scripts/apply-tls-patch.sh`, builds
 `cargo build --release --locked -p unbrowse-node-app --bin unbrowse-node --features antithesis-coverage` with
 sanitizer-coverage flags, and checks the binary carries the instrumentation's symbols. Build args all have defaults:
 `RUST_IMAGE` and `PYTHON_IMAGE` pinned by digest, `FOUNDRY_VERSION=v1.8.5` and its checksum. It makes four images:
