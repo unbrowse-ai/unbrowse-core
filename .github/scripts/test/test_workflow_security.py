@@ -52,6 +52,10 @@ FORK_TO_HOSTED = "${{ github.event.pull_request.head.repo.full_name == github.re
 MAC_RUNNER = "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}"
 # Environments holding the keys that sign what users install, or publish it.
 SHIP_ENVIRONMENTS = {"release", "targets-cosign"}
+# Workflows whose builds users install (installers.yml: the draft release's installers; installers-device-test.yml:
+# installs them on fresh machines before the draft), held to the release rules: a
+# fresh GitHub-hosted machine for every job, never the pool, and no shared cache.
+SHIPS_TO_USERS = ("release.yml", "updates.yml", "installers.yml", "installers-device-test.yml")
 
 
 def _runners(job):
@@ -337,6 +341,7 @@ class WorkflowSecurityTest(unittest.TestCase):
     def test_release_builds_do_not_restore_shared_caches(self):
         release_workflows = [
             ROOT / ".github/workflows/release.yml",
+            ROOT / ".github/workflows/installers.yml",
             ROOT / "unbrowse-browser/.github/workflows/release.yml",
         ]
         for path in release_workflows:
@@ -556,7 +561,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         # ends (20 to 21 Nov 2026). Each one reads MAC_RUNNER instead, which falls back to a hosted Mac.
         found = 0
         for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
-            if path.name in ("release.yml", "updates.yml"):
+            if path.name in SHIPS_TO_USERS:
                 continue
             for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
                 for runner in _runners(job):
@@ -590,7 +595,7 @@ class WorkflowSecurityTest(unittest.TestCase):
             for name, job in (doc.get("jobs") or {}).items():
                 env = job.get("environment")
                 env = env.get("name") if isinstance(env, dict) else env
-                if path.name in ("release.yml", "updates.yml") or env in SHIP_ENVIRONMENTS:
+                if path.name in SHIPS_TO_USERS or env in SHIP_ENVIRONMENTS:
                     for runner in _runners(job):
                         if runner is None and "uses" in job:
                             continue
