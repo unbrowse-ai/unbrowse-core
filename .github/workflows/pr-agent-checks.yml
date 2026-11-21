@@ -174,31 +174,30 @@ jobs:
       - name: The window, on this node
         id: window
         continue-on-error: true
-        # 1 on a person's own Mac (any runner not hosted): the picture is of the window alone, never their screen.
+        # The window draws itself (qa_tools.py --picture: nanoui's offscreen snapshot) on this node: no screen is read
+        # and nothing comes in front of anyone, so a person's own Mac needs no screen permission. A home whose
+        # .unbrowse is this node's points it here.
         env:
-          QA_OWNERS_SCREEN: ${{ (runner.environment == 'github-hosted' || startsWith(runner.name, 'blacksmith-')) && '0' || '1' }}
+          QA_WINDOW: ${{ github.workspace }}/unbrowse-node/window/zig-out/bin/unbrowse-window
+          QA_WORK: ${{ runner.temp }}/window
+          QA_SHOTS: ${{ runner.temp }}/window
+          QA_WINDOW_WAIT: "8"
         run: |
-          owner="$RUNNER_TEMP/owner"
-          mkdir -p "$owner" "$RUNNER_TEMP/check/shots"
-          ln -sfn "$UNBROWSE_HOME" "$owner/.unbrowse"
-          HOME="$owner" nohup unbrowse-node/window/zig-out/bin/unbrowse-window > "$RUNNER_TEMP/check/window.log" 2>&1 &
-          pid=$!
-          sleep 20
-          shot="$RUNNER_TEMP/check/shots/window.png"
-          python3 -I .github/qa/qa_tools.py --picture "$pid" "$shot" || echo "no picture of the window"
-          alive=no; kill -0 "$pid" 2>/dev/null && alive=yes
-          kill "$pid" 2>/dev/null || true
-          size=$(wc -c < "$shot" 2>/dev/null || echo 0)
+          shots="$RUNNER_TEMP/check/shots"
+          mkdir -p "$shots"
+          drew=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window.png" > "$RUNNER_TEMP/check/window.log" 2>&1 && drew=pass
+          clicked=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window-vault.png" "click:Vault;live:2" >> "$RUNNER_TEMP/check/window.log" 2>&1 && clicked=pass
+          size=$(wc -c < "$shots/window.png" 2>/dev/null || echo 0)
           {
             echo "#### The window"
             echo
             echo "| Step | Result | Note |"
             echo "| --- | --- | --- |"
-            if [ "$alive" = yes ]; then echo "| opens on the node, still running after 20 s | pass | |"; else echo "| opens on the node, still running after 20 s | **fail** | it exited: see window.log |"; fi
-            if [ "$size" -gt 10000 ]; then echo "| pictured | pass | window.png, $size bytes |"; else echo "| pictured | **fail** | no picture: screencapture made $size bytes |"; fi
+            echo "| opens on this node and draws | $drew | window.png, $size bytes |"
+            echo "| a click on Vault in the sidebar shows the Vault screen | $clicked | window-vault.png |"
           } > "$RUNNER_TEMP/check/window.md"
-          cat "$RUNNER_TEMP/check/window.md"
-          [ "$alive" = yes ] && [ "$size" -gt 10000 ]
+          cat "$RUNNER_TEMP/check/window.md" "$RUNNER_TEMP/check/window.log"
+          [ "$drew" = pass ] && [ "$clicked" = pass ]
       - name: Collect the node's log
         if: always()
         run: cp "$UNBROWSE_HOME/node.log" "$RUNNER_TEMP/check/node.log" 2>/dev/null || true
@@ -309,8 +308,6 @@ jobs:
       # The owner's surfaces for the agent: the terminal and the window (qa_tools.py), copied to the temp folder first,
       # where the agent can't Write, so nothing the agent writes in the work tree is ever run (as in qa.yml).
       - name: The terminal and the window, for the agent
-        env:
-          QA_OWNERS_SCREEN: ${{ (runner.environment == 'github-hosted' || startsWith(runner.name, 'blacksmith-')) && '0' || '1' }}
         run: |
           kit="$RUNNER_TEMP/qa-kit"
           mkdir -p "$kit/bin" qa-work
@@ -320,10 +317,9 @@ jobs:
           cp -R .github/qa/fixtures "$kit/fixtures"
           jq --arg py "$(command -v python3)" --arg kit "$kit" --arg ws "$GITHUB_WORKSPACE" --arg home "$UNBROWSE_HOME" \
             --arg chrome "$QA_CHROME" --arg npm "$RUNNER_TEMP/npm/global/package/dist/cli.js" --arg display "${DISPLAY:-}" \
-            --arg owners "$QA_OWNERS_SCREEN" \
             '.mcpServers.qa = {command: $py, args: ["-I", ($kit + "/qa_tools.py")], env: ((.mcpServers.unbrowse.env) + {
               QA_PROGRAMS: ($kit + "/bin"), QA_WINDOW: ($kit + "/bin/unbrowse-window"), QA_NPM_CLI: $npm, QA_SHOTS: ($ws + "/qa-shots"),
-              QA_WORK: ($ws + "/qa-work"), QA_FIXTURES: ($kit + "/fixtures"), QA_CHROME: $chrome, UNBROWSE_HOME: $home, QA_OWNERS_SCREEN: $owners,
+              QA_WORK: ($ws + "/qa-work"), QA_FIXTURES: ($kit + "/fixtures"), QA_CHROME: $chrome, UNBROWSE_HOME: $home,
               PATH: env.PATH} + (if $display == "" then {} else {DISPLAY: $display} end))}' \
             "$RUNNER_TEMP/unbrowse/mcp.json" > "$RUNNER_TEMP/unbrowse/qa-mcp.json"
           echo "QA_FIXTURES=$kit/fixtures" >> "$GITHUB_ENV"
