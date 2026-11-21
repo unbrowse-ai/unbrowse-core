@@ -1,4 +1,4 @@
-//! Connect your agents: the agent apps the node found on this Mac, each ticked, and one button that writes the node's
+//! Connect your agents: the agent apps the node found on this computer, each ticked, and one button that writes the node's
 //! `unbrowse` entry into every ticked one. It stands in front of the normal screens once, after the terms, while no
 //! agent is connected, and its list is the Agent access screen's too (`list`, `buttons`).
 //! The node does the writing (`agent_connect`) and keeps the originals aside (`agent_connect_undo`); this screen only
@@ -28,7 +28,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         const words = ui.div(c).column().wFull().gap(6);
         defer words.end();
         look.title(c, "Connect your agents");
-        look.body(c, "Your agents use Unbrowse through the node on this Mac. Connecting adds it to each one you leave ticked, and Undo puts every file back as it was.");
+        look.body(c, "Your agents use Unbrowse through the node on this computer. Connecting adds it to each one you leave ticked, and Undo puts every file back as it was.");
     }
     {
         const sheet = ui.div(c).column().wFull().minW(0).bg(c.theme.surface).border(x.frame).rounded(16).shadowMd().clip();
@@ -181,10 +181,10 @@ fn undoneWords(a: *App, c: *ui.Context) []const u8 {
     return line.items;
 }
 
-/// One row for each client found on this Mac, and a line saying so when there is none.
+/// One row for each client found on this computer, and a line saying so when there is none.
 pub fn list(a: *App, c: *ui.Context) void {
     const cs = a.clients() orelse {
-        look.empty(c, "Looking for agents on this Mac…");
+        look.empty(c, "Looking for agents on this computer…");
         return;
     };
     var shown: usize = 0;
@@ -194,7 +194,7 @@ pub fn list(a: *App, c: *ui.Context) void {
         shown += 1;
         row(a, c, cl, i);
     }
-    if (shown == 0) look.empty(c, "No agent found on this Mac yet.");
+    if (shown == 0) look.empty(c, "No agent found on this computer yet.");
 }
 
 fn row(a: *App, c: *ui.Context, cl: types.AgentClient, i: usize) void {

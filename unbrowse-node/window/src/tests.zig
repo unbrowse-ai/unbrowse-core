@@ -2534,7 +2534,7 @@ test "the connect screen lists the clients found, each ticked, and sends the tic
     try std.testing.expect(t.hasText("Claude Desktop"));
     try std.testing.expect(t.hasText("Cursor"));
     try std.testing.expect(t.hasText("An unbrowse entry that is not ours is there."));
-    // Codex wasn't found on this Mac: no row for it.
+    // Codex wasn't found on this computer: no row for it.
     try std.testing.expect(!t.hasText("Codex"));
     try std.testing.expect(!t.hasText("Online"));
     // Each is ticked until the owner unticks it.
@@ -2615,7 +2615,7 @@ test "with no agent found the connect screen says so in a line and offers Skip" 
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
     defer t.deinit();
     t.settle(1);
-    try std.testing.expect(t.hasText("No agent found on this Mac yet."));
+    try std.testing.expect(t.hasText("No agent found on this computer yet."));
     try std.testing.expect(!t.hasText("Connect"));
     try t.clickText("Skip");
     t.settle(1);
@@ -2721,7 +2721,7 @@ test "the connect screen shows the remote address in four steps: turn on, copy, 
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
     defer t.deinit();
     t.settle(1);
-    // Closed until the owner opens it: the agents on this Mac come first.
+    // Closed until the owner opens it: the agents on this computer come first.
     try std.testing.expect(t.hasText("Connect your agents"));
     try std.testing.expect(!t.hasText("Turn on your address"));
     try t.clickText("Use it from another computer  ›");
@@ -2763,7 +2763,7 @@ test "the connect screen shows the remote address in four steps: turn on, copy, 
     t.settle(1);
     try std.testing.expect(!t.containsText("It works."));
     try std.testing.expect(t.hasText("unbrowse.ai can't reach this node yet. It connects a few seconds after the address is turned on, so check again in a moment."));
-    // The agents on this Mac are still one button away.
+    // The agents on this computer are still one button away.
     try std.testing.expect(t.hasText("Connect"));
 }
 

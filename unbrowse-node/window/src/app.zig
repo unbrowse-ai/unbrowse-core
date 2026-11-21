@@ -634,7 +634,7 @@ pub const App = struct {
 
     // ---- connecting agents ----
 
-    /// Asks the node which agent apps it finds on this Mac. It is not a resource of the store: an older node has no such
+    /// Asks the node which agent apps it finds on this computer. It is not a resource of the store: an older node has no such
     /// command, and its refusal is not an error to show.
     pub fn fetchClients(a: *App) void {
         a.store.actWith(.agent_clients, "agent_clients", "agent_clients", struct {}{});

@@ -28,7 +28,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     const b = look.pad(c);
     defer b.end();
     look.body(c, "The node listens on this machine only. An agent searches for a route, has the node learn one when none fits, and calls it; a listed route's fee goes on the agent's voucher only if the call passes.");
-    // The agent apps on this Mac: the same list as the Connect screen, one button to add the node to each.
+    // The agent apps on this computer: the same list as the Connect screen, one button to add the node to each.
     {
         const sheet = ui.div(c).column().wFull().minW(0).border(look.x(c).hair).rounded(8).clip();
         defer sheet.end();
