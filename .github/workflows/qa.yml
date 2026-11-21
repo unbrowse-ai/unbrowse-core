@@ -619,7 +619,10 @@ jobs:
   bank:
     name: Gate bank
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.model)
+    # actions: read is for gate-bank.yml's dashboard job, which is skipped when QA calls it, but a called workflow's
+    # jobs may ask no more than the caller gives.
     permissions:
+      actions: read
       contents: read
     uses: ./.github/workflows/gate-bank.yml
     with:

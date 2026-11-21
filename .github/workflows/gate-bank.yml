@@ -4,7 +4,8 @@
 #
 #   push to staging/main  the slice (test-banks/gate/slice.json): six tasks right on staging on 17 Nov 2026. Red on a
 #                         confident wrong answer, or on a slice task right on the reference that is not right now
-#                         ("changed" until a person re-reads that site by hand)
+#                         ("changed" until a person re-reads that site by hand). QA (qa.yml) calls it on those pushes,
+#                         so its verdict sits in the same report as every journey (UNB-235)
 #   nightly, on staging   the whole bank: a number to read, and the floor's early warning
 #   push to release/**    the whole bank on the candidate: the run the promotion gate (release.yml, promotion-gate.yml)
 #                         reads, kept as the artifact `gate-bank-full-<tree>`
@@ -22,8 +23,24 @@
 name: Gate bank
 
 on:
+  # staging and main: QA calls the slice (workflow_call below), so a push runs it once, in QA's report.
   push:
-    branches: [staging, main, "release/**"]
+    branches: ["release/**"]
+  workflow_call:
+    inputs:
+      scope:
+        description: slice or full
+        type: string
+        default: slice
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN_2:
+        required: false
+      DASHBOARD_INGEST_KEY:
+        required: false
   schedule:
     - cron: '47 18 * * *'
   workflow_dispatch:
@@ -35,7 +52,7 @@ on:
         default: slice
 
 concurrency:
-  group: gate-bank-${{ github.ref }}
+  group: gate-bank-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 permissions: {}
@@ -204,10 +221,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
-  # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red.
+  # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red. Called from QA, QA
+  # posts its own run's numbers, so this one is skipped there.
   dashboard:
     needs: bank
-    if: always()
+    if: always() && github.workflow == 'Gate bank'
     permissions:
       actions: read
       contents: read
