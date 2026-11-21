@@ -345,7 +345,8 @@ jobs:
   # A push or the nightly run has no inputs, and GitHub's == reads a missing input as false, so the model switch is read
   # on a dispatch only (`inputs.model != false` skipped these jobs on every push: run 44710075088, test_qa_workflow.py).
   # Sharded (UNB-235): each row is a job on its own machine with its own node, given the checks in CHECKS; a check that
-  # leans on another is in its row (test_merge_shards.py). Tool choice runs in the window's row, the lightest.
+  # leans on another is in its row (test_merge_shards.py). Tool choice runs in row 1, whose checks take the least time (43 s of
+  # session against the window row's 295 s, dispatch 44947487340).
   qa:
     name: Claude QA (${{ matrix.shard }})
     needs: [place, build]
@@ -356,13 +357,13 @@ jobs:
         include:
           - shard: 1
             checks: "1,2,3,8,9,12,13,17"
+            choice: true
           - shard: 2
             checks: "4,5,6,7,10,11,18"
           - shard: 3
             checks: "14,15,16,19,20,21,22,23,24"
           - shard: 4
             checks: "25,26,27"
-            choice: true
     runs-on: ${{ fromJSON(needs.place.outputs[format('qa{0}', matrix.shard)]) }}
     timeout-minutes: 40
     permissions:
