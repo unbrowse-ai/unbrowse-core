@@ -462,7 +462,7 @@ def report(result):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--unb", required=True)
-    parser.add_argument("--node", default="http://127.0.0.1:7788")
+    parser.add_argument("--node", default=os.environ.get("UNBROWSE_NODE") or "http://127.0.0.1:7788")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--chrome", default="")
     parser.add_argument("--api", default=str(HERE.parents[1] / "unbrowse-node/agent-api.json"))

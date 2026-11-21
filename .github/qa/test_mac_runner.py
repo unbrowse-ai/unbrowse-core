@@ -1,0 +1,87 @@
+"""The QA jobs run on someone's own Mac as well as on a hosted one (UNB-235).
+
+On lewis-macbook-pro (run 44870008228) the hosted image's gifts were missing and the owner's things were in the way:
+the runner service has no npm on its PATH ("npm: command not found" in Gate bank's CLI install), and the owner's own
+node holds 127.0.0.1:7788 ("port 7788: Address already in use" when MCP check and Claude QA started theirs). So in
+every job that runs on the Mac runner, nothing calls npm, npx or node before setup-node, and no job and no QA script
+talks to 7788.
+"""
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ["qa.yml", "pr-agent-checks.yml", "gate-bank.yml"]
+NODE_CALL = re.compile(r"(^|[\s;&|(])(npm|npx|node)\s")
+
+
+def jobs(text):
+    """{job id: [step text, ...]} for the jobs block, each step its lines joined."""
+    found, job, step = {}, None, None
+    body = text.split("\njobs:\n", 1)[1]
+    for line in body.splitlines():
+        if re.match(r"^  [A-Za-z_][\w-]*:\s*$", line):
+            job, step = line.strip()[:-1], None
+            found[job] = {"runs_on": "", "steps": []}
+        elif job is None:
+            continue
+        elif line.startswith("    runs-on:"):
+            found[job]["runs_on"] = line
+        elif re.match(r"^      - ", line):
+            step = [line]
+            found[job]["steps"].append(step)
+        elif step is not None and line.startswith("        "):
+            step.append(line)
+    return {name: {"runs_on": j["runs_on"], "steps": ["\n".join(s) for s in j["steps"]]} for name, j in found.items()}
+
+
+def code(step):
+    """A step's lines with comments and its name dropped."""
+    return "\n".join(line for line in step.splitlines() if not re.match(r"^\s*(- )?(#|name:)", line))
+
+
+def node_before_setup(steps):
+    """Steps that call npm, npx or node before the job's first setup-node."""
+    early = []
+    for step in steps:
+        if "actions/setup-node@" in step:
+            return early
+        if NODE_CALL.search(code(step)):
+            early.append(step.splitlines()[0].strip())
+    return early
+
+
+class MacRunner(unittest.TestCase):
+    def test_no_npm_before_setup_node_on_the_mac(self):
+        for name in WORKFLOWS:
+            for job, j in jobs((ROOT / ".github/workflows" / name).read_text()).items():
+                if "MAC_RUNNER" not in j["runs_on"]:
+                    continue
+                with self.subTest(workflow=name, job=job):
+                    self.assertEqual(node_before_setup(j["steps"]), [])
+
+    def test_no_qa_job_or_script_talks_to_the_owners_port(self):
+        for path in [ROOT / ".github/workflows" / n for n in WORKFLOWS] + [ROOT / ".github/qa/start-node.sh"]:
+            with self.subTest(path=path.name):
+                lines = [line for line in path.read_text().splitlines() if not line.strip().startswith("#")]
+                self.assertEqual([line.strip() for line in lines if "127.0.0.1:7788" in line], [])
+
+    def test_a_cli_install_before_setup_node_is_caught(self):
+        workflow = (
+            "on: push\njobs:\n"
+            "  bank:\n"
+            "    runs-on: ${{ fromJSON(vars.MAC_RUNNER) }}\n"
+            "    steps:\n"
+            "      - name: Install the pinned Claude CLI\n"
+            "        run: |\n"
+            "          npm ci --prefix .github/tools/claude-cli\n"
+            "      - uses: actions/setup-node@x\n"
+        )
+        self.assertEqual(node_before_setup(jobs(workflow)["bank"]["steps"]), ["- name: Install the pinned Claude CLI"])
+
+    def test_a_node_pid_is_not_a_node_call(self):
+        self.assertIsNone(NODE_CALL.search('kill "$(cat "$UNBROWSE_HOME/node.pid")" ; sh start-node.sh unbrowse-node x'))
+
+
+if __name__ == "__main__":
+    unittest.main()
