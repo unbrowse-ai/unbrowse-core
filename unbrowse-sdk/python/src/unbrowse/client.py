@@ -310,14 +310,18 @@ class UnbrowseNode:
         text: Optional[str] = None,
         key: Optional[str] = None,
         ms: Optional[int] = None,
+        quick: Optional[bool] = None,
+        steps: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """A page that asks for a person, met with your own eyes: ``look`` shows it as a picture (``image``, at ``w`` x
         ``h`` CSS pixels) with its text and ``asks`` (whether it still asks), and ``click``, ``drag``, ``type``,
         ``press``, ``wait`` or ``done`` take one step. Every reply is the page again, so you see what your step did;
-        ``asks`` is the page's own answer."""
+        ``asks`` is the page's own answer. For a short challenge timer, ``quick=True`` lands a hand step with no
+        picture after it, and ``steps`` lands a batch of hand steps (``{action, x, y, ...}``) over one browser
+        attachment (it overrides ``action``); ``look`` afterwards."""
         return self._primitive(
             "unbrowse_challenge",
-            {"action": action, "url": url, "site": site, "session": session, "x": x, "y": y, "to_x": to_x, "to_y": to_y, "text": text, "key": key, "ms": ms},
+            {"action": action, "url": url, "site": site, "session": session, "x": x, "y": y, "to_x": to_x, "to_y": to_y, "text": text, "key": key, "ms": ms, "quick": quick, "steps": steps},
         )
 
     def inspect(self, route_id: str) -> Dict[str, Any]:
