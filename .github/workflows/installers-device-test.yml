@@ -60,8 +60,7 @@ jobs:
       - name: Install, open, check
         run: bash .github/scripts/installer-device-test.sh "${{ matrix.os }}" "$RUNNER_TEMP/installers" "$RUNNER_TEMP/device"
       # The remote MCP address by clicks alone, against the live unbrowse.ai gateway: reported, never gating.
-      - if: matrix.os != 'linux'
-        name: Remote MCP address, set up in the window
+      - name: Remote MCP address, set up in the window
         continue-on-error: true
         run: bash .github/scripts/installer-remote-onboarding.sh "${{ matrix.os }}" "$RUNNER_TEMP/device"
       - if: always()
