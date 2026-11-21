@@ -3532,6 +3532,11 @@ fn save_learned(route: Route, who: &str) -> Result<Route, String> {
     if let Some(host) = store::excluded_host(&route, &store::load_settings().excluded) {
         return Err(format!("{host} is excluded from mapping in Settings: a route that reaches it isn't kept"));
     }
+    // The site's sign-in is the vault's, sent by the node itself when a call finds its session gone (`setups`): never a
+    // route an agent can list, or call with a login.
+    if crate::setups::is_the_sign_in(&route) {
+        return Err(format!("{} is this site's sign-in: the vault keeps it, and the node signs in with it itself when a call needs it, so it isn't kept as a route", route.what));
+    }
     let (route, kept) = store::keep_learned(route)?;
     // The same call already held as a listed route or the owner's own stands as it is: say so, not that it was learned.
     if !kept {

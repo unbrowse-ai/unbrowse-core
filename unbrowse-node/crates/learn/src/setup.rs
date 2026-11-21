@@ -80,6 +80,23 @@ pub struct Setup {
     /// can make.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<serde_json::Value>,
+    /// The vault login (`vault:<site>:<account>`) the sign-in's own request is sealed under, once the node has put it
+    /// in the vault: the request is kept there and nowhere else, and this says only where. A node writes a sign-in's
+    /// `native` into the vault and keeps this in its place, never the request itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<String>,
+}
+
+impl Setup {
+    /// The vault login the sign-in's own request (`native`) signs in with: the reference its secret input carries,
+    /// the name the walk's record wrote where the password went.
+    pub fn native_login(&self) -> Option<String> {
+        let graph: crate::graph::Graph = serde_json::from_value(self.native.clone()?).ok()?;
+        graph.steps.iter().flat_map(|s| &s.fields).find_map(|f| match &f.class {
+            crate::graph::Class::Input { secret: true, default: Some(d), .. } if is_vault(d) => Some(d.clone()),
+            _ => None,
+        })
+    }
 }
 
 impl Setup {
@@ -156,7 +173,7 @@ fn sign_in(session: &Session, site: &str) -> Option<Setup> {
             }
         }
     }
-    Some(Setup { kind: Kind::SignIn, page, asks: None, earns: Vec::new(), steps: steps_of(&actions[opened + 1..=sent])?, native: native_sign_in(session, site, time) })
+    Some(Setup { kind: Kind::SignIn, page, asks: None, earns: Vec::new(), steps: steps_of(&actions[opened + 1..=sent])?, native: native_sign_in(session, site, time), sealed: None })
 }
 
 /// The sign-in's own requests as a graph, read from the walk: the first request after the login was typed (`typed`)
@@ -227,7 +244,7 @@ fn choices(session: &Session, site: &str) -> Vec<Setup> {
             continue;
         }
         let Some(steps) = steps_of(&done) else { continue };
-        let setup = Setup { kind: Kind::Choice, page: trace.exchanges[asked].url.to_string(), asks: Some(asks), earns, steps, native: None };
+        let setup = Setup { kind: Kind::Choice, page: trace.exchanges[asked].url.to_string(), asks: Some(asks), earns, steps, native: None, sealed: None };
         out.retain(|s| !s.same_as(&setup));
         out.push(setup);
     }
@@ -258,7 +275,7 @@ fn choices(session: &Session, site: &str) -> Vec<Setup> {
             continue;
         }
         let Some(steps) = steps_of(&done) else { continue };
-        let setup = Setup { kind: Kind::Choice, page: trace.exchanges[on].url.to_string(), asks: None, earns, steps, native: None };
+        let setup = Setup { kind: Kind::Choice, page: trace.exchanges[on].url.to_string(), asks: None, earns, steps, native: None, sealed: None };
         out.retain(|s| !s.same_as(&setup));
         out.push(setup);
     }
@@ -604,7 +621,7 @@ mod tests {
 
     #[test]
     fn a_newer_setup_replaces_what_it_does_the_same_as() {
-        let setup = |page: &str, asks: Option<&str>, kind| Setup { kind, page: page.into(), asks: asks.map(String::from), earns: Vec::new(), native: None, steps: Vec::new() };
+        let setup = |page: &str, asks: Option<&str>, kind| Setup { kind, page: page.into(), asks: asks.map(String::from), earns: Vec::new(), native: None, sealed: None, steps: Vec::new() };
         let kept = vec![setup("/a", None, Kind::SignIn), setup("/b", Some("Ask"), Kind::Choice)];
         let merged = merge(kept, vec![setup("/c", None, Kind::SignIn)]);
         assert_eq!(merged.iter().map(|s| s.page.as_str()).collect::<Vec<_>>(), ["/b", "/c"]);

@@ -76,6 +76,10 @@ enum Slot {
     Password,
     Code,
     Card,
+    /// A site's sign-in as the node sends it with no browser (`setups::natively`): the requests the walk that signed in
+    /// with this login made, the account they name and the page's own words with them. Bound to its login, opened only
+    /// by the node's own call path, never listed, shown or shared.
+    SignIn,
 }
 
 impl Slot {
@@ -84,6 +88,7 @@ impl Slot {
             Slot::Password => "password",
             Slot::Code => "code",
             Slot::Card => "card",
+            Slot::SignIn => "sign-in",
         }
     }
 }
@@ -248,7 +253,33 @@ pub fn remove(keep: &Keep, site: &str, account: &str) -> Result<(), String> {
     store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
     keep.delete(Slot::Password, site, account);
     keep.delete(Slot::Code, site, account);
+    keep.delete(Slot::SignIn, site, account);
     Ok(())
+}
+
+/// Keeps `request`, the sign-in the walk made with the login `r` names (its requests as a graph, written as JSON),
+/// sealed beside the login's password and bound to it: the vault is the one place it is kept. A sign-in names the
+/// account and carries what the site's page handed the walk with it, so it is the owner's as the password is, and like
+/// the password it is opened only where the node sends it itself (`setups::natively`): no agent tool lists, reads or
+/// shares it. Only a login the vault holds keeps one, and removing the login removes it.
+pub fn keep_sign_in(keep: &Keep, r: &Ref, request: &str) -> Result<(), String> {
+    if r.new || r.code || !list().iter().any(|l| l.site == r.site && l.account == r.account) {
+        return Err(format!("{} isn't a login the vault holds, so it keeps no sign-in for it", r.name()));
+    }
+    keep.put(Slot::SignIn, &r.site, &r.account, request)
+}
+
+/// The sign-in kept for the login `r` names ([`keep_sign_in`]), `None` when there is none.
+pub fn sign_in(keep: &Keep, r: &Ref) -> Result<Option<Zeroizing<String>>, String> {
+    if !list().iter().any(|l| l.site == r.site && l.account == r.account) {
+        return Ok(None);
+    }
+    keep.find(Slot::SignIn, &r.site, &r.account)
+}
+
+/// Lets go of the sign-in kept for the login `r` names; the login stays.
+pub fn forget_sign_in(keep: &Keep, r: &Ref) {
+    keep.delete(Slot::SignIn, &r.site, &r.account);
 }
 
 /// Keeps the one-time code key for a login: the `otpauth://` address or the secret the site showed when two-step
