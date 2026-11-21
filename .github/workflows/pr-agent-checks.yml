@@ -62,7 +62,7 @@ jobs:
   build:
     name: Build the node once
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, macos, arm64]
+    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -129,7 +129,7 @@ jobs:
     name: MCP check (no model)
     needs: build
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, macos, arm64]
+    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -238,7 +238,7 @@ jobs:
     needs: [security, build]
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     environment: pr-agent-checks
-    runs-on: [self-hosted, macos, arm64]
+    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
     timeout-minutes: 75
     permissions:
       contents: read
@@ -527,7 +527,7 @@ jobs:
     needs: [security, build]
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     environment: pr-agent-checks
-    runs-on: [self-hosted, macos, arm64]
+    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
     timeout-minutes: 60
     permissions:
       contents: read

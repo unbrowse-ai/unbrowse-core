@@ -46,6 +46,10 @@ def _evaluate(expr, draft, same_repo):
 SAME_REPO_GUARD = "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
 # A job that must run for a fork's pull request too (pr-agent-checks' verdict) picks its machine with this instead.
 FORK_TO_HOSTED = "${{ github.event.pull_request.head.repo.full_name == github.repository && fromJSON('[\"self-hosted\", \"linux\", \"x64\"]') || 'ubuntu-24.04' }}"
+# A macOS job runs where the repository variable MAC_RUNNER says (the pool's Mac slots, once one exists), else on a
+# Blacksmith Mac. The variable can send it to the pool, so it is held to every pool rule: the fork guard below, and
+# nothing built for users (release.yml and updates.yml never read it).
+MAC_RUNNER = "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}"
 # Environments holding the keys that sign what users install, or publish it.
 SHIP_ENVIRONMENTS = {"release", "targets-cosign"}
 
@@ -60,7 +64,7 @@ def _runners(job):
 
 
 def _on_the_pool(runner):
-    return "self-hosted" in (runner if isinstance(runner, list) else [str(runner)]) or "self-hosted" in str(runner)
+    return runner == MAC_RUNNER or "self-hosted" in (runner if isinstance(runner, list) else [str(runner)]) or "self-hosted" in str(runner)
 
 
 def _opens_with(cond, guard):
@@ -540,11 +544,27 @@ class WorkflowSecurityTest(unittest.TestCase):
                 where = f"{path.name}:{name}"
                 if job.get("runs-on") == FORK_TO_HOSTED:
                     continue
-                self.assertNotIn("${{", str(job.get("runs-on")).replace("${{ matrix.runner }}", ""), f"{where}: a runs-on expression this test can't read")
+                if job.get("runs-on") != MAC_RUNNER:
+                    self.assertNotIn("${{", str(job.get("runs-on")).replace("${{ matrix.runner }}", ""), f"{where}: a runs-on expression this test can't read")
                 cond = str(job.get("if", ""))
                 self.assertTrue(_opens_with(cond, SAME_REPO_GUARD) or _opens_with(cond, PR_GUARD), f"{where}: its `if` opens with the same-repository guard")
                 self.assertFalse(_runs_for_a_fork(cond), f"{where} runs for a fork's pull request")
         self.assertGreater(checked, 30, "the pull-request workflows' pool jobs were found")
+
+    def test_every_macos_job_reads_the_mac_runner_variable(self):
+        # A macOS job named for the pool's Mac slots waits for ever when no Mac is in the pool, and the run never
+        # ends (20 to 21 Nov 2026). Each one reads MAC_RUNNER instead, which falls back to a hosted Mac.
+        found = 0
+        for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            if path.name in ("release.yml", "updates.yml"):
+                continue
+            for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
+                for runner in _runners(job):
+                    if runner == MAC_RUNNER:
+                        found += 1
+                    else:
+                        self.assertNotRegex(str(runner).lower(), r"macos", f"{path.name}:{name} names a Mac runner itself")
+        self.assertGreaterEqual(found, 11, "the macOS jobs were found")
 
     def test_the_fork_guard_check_can_fail(self):
         # Positive controls for the test above.
@@ -558,6 +578,8 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertTrue(_runs_for_a_fork("github.event_name == 'pull_request'"))
         self.assertTrue(_on_the_pool(["self-hosted", "linux", "x64"]))
         self.assertFalse(_on_the_pool("ubuntu-24.04"))
+        self.assertTrue(_on_the_pool(MAC_RUNNER))
+        self.assertFalse(_on_the_pool("blacksmith-6vcpu-macos-latest"))
 
     def test_nothing_built_signed_or_published_for_users_runs_on_the_local_pool(self):
         # UNB-166: the pool runs pull-request code and shares a cargo cache across jobs, so a release build, a signing
