@@ -55,10 +55,39 @@ concurrency:
 permissions: {}
 
 jobs:
+  # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
+  # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
+  # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
+  place:
+    name: Where the agent jobs run
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      qa: ${{ steps.place.outputs.qa }}
+      check: ${{ steps.place.outputs.check }}
+      skills: ${{ steps.place.outputs.skills }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/place_jobs.py
+          sparse-checkout-cone-mode: false
+      - id: place
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
+          MAC_POOL: ${{ vars.MAC_RUNNER }}
+          LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
+        run: python3 -I .github/scripts/place_jobs.py qa=mac check=mac skills=linux
+
   check:
+    needs: place
     name: MCP check (no model)
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging'
-    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
+    runs-on: ${{ fromJSON(needs.place.outputs.check) }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -208,9 +237,10 @@ jobs:
   # A push or the nightly run has no inputs, and GitHub's == reads a missing input as false, so the model switch is read
   # on a dispatch only (`inputs.model != false` skipped these jobs on every push: run 44710075088, test_qa_workflow.py).
   qa:
+    needs: place
     name: Claude QA
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'workflow_dispatch' || inputs.model)
-    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
+    runs-on: ${{ fromJSON(needs.place.outputs.qa) }}
     timeout-minutes: 75
     permissions:
       contents: read
@@ -510,9 +540,10 @@ jobs:
           if-no-files-found: ignore
 
   skills:
+    needs: place
     name: Skill triggers
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'workflow_dispatch' || inputs.model)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ${{ fromJSON(needs.place.outputs.skills) }}
     timeout-minutes: 25
     permissions:
       contents: read
@@ -608,7 +639,7 @@ jobs:
   # model, no build, no secret.
   coverage:
     name: Journey coverage
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
@@ -643,6 +674,7 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       CLAUDE_CODE_OAUTH_TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+      RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
 
   # The run's summary, from a job that holds no secret and only reads: a fresh checkout of the pushed commit's scripts
   # reads what the agent left (its report, verdict, screenshots and cost) as data, pictures every check (the agent's own
@@ -652,7 +684,7 @@ jobs:
     name: QA report
     needs: [check, qa, skills, coverage, bank]
     if: always() && needs.qa.outputs.ran == 'true'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: read
     steps:
