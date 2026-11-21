@@ -79,8 +79,9 @@ Secrets the release reads: `UNBROWSE_RELEASE_KEY` (the Ed25519 key that signs th
 and every role of the built-in update root; its public half is `RELEASE_KEY` in `update.rs`), `UNBROWSE_TARGETS_KEY`
 and `UNBROWSE_TIMESTAMP_KEY` (the update metadata's targets and timestamp keys once root 2 names them; until then
 unset, and the release key signs both, §2), and for a notarised Mac app `MACOS_CERTIFICATE`, `MACOS_CERTIFICATE_PASSWORD`,
-`APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD`. Only `UNBROWSE_RELEASE_KEY` (and `qa.yml`'s
-`CLAUDE_CODE_OAUTH_TOKEN`) exist now, so the Mac app is signed ad hoc and not notarised.
+`APPLE_TEAM_ID`, and an App Store Connect team key to notarise with: `APPLE_API_KEY` (the `.p8`, as text or base64),
+`APPLE_API_KEY_ID` and `APPLE_API_ISSUER`. `APPLE_ID` with an app-specific `APPLE_APP_PASSWORD` still works in its
+place. On the owner's Mac, `NOTARY_PROFILE` names a profile `xcrun notarytool store-credentials` keeps in the keychain.
 
 ---
 
