@@ -1,0 +1,251 @@
+# Keeps every ready pull request into staging merged with staging, so a pull request is always ready to merge and its
+# checks always ran against today's staging (.github/scripts/pr_sync.py says the rules).
+#
+#   sync         on each push to staging, hourly and by hand: merge staging into each ready same-repository pull
+#                request. A clean merge is pushed; a branch that already holds staging is left alone. Never a rebase.
+#   deconflict   one per pull request whose conflicts are all text both sides changed: an agent resolves the hunks
+#                with Read, Edit, Grep and Glob only (no shell, no web, no GitHub token, no project settings or hooks),
+#                pr_sync.py verify refuses a marker left in, a file with no conflict changed or a file added, and only
+#                then is the merge pushed. AGENTS.md: a deconflicted merge re-runs the whole scorecard, so the pull
+#                request is labelled `deconflicted` and told its scorecard is void.
+#   a person     a file one side deleted, a binary file, or an agent that could not resolve: `needs-deconflict` and a
+#                comment naming the files. The agent isn't asked again until the label is cleared; it goes by itself
+#                once the branch syncs.
+#
+# Pushes need PR_SYNC_TOKEN, a fine-grained token with Contents: write on this repository: a push made with the job's
+# own token starts no workflow, so the pull request's checks would never run on the merge. Without it this only reports.
+# A pull request opts out with the `no-sync` label.
+#
+# It takes no pull_request trigger: a model credential is in reach (.github/scripts/test/test_workflow_security.py).
+name: PR sync
+
+on:
+  push:
+    branches: [staging]
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+# One sync at a time: a newer push to staging waits for the one before it, then merges the newer staging.
+concurrency:
+  group: pr-sync
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  sync:
+    name: Merge staging into each pull request
+    if: github.ref == 'refs/heads/staging'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    outputs:
+      agent: ${{ steps.plan.outputs.agent }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge staging in
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_TOKEN: ${{ secrets.PR_SYNC_TOKEN }}
+        run: |
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          remote=()
+          if [ -n "$PUSH_TOKEN" ]; then
+            remote=(--remote "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git")
+          else
+            echo "::warning::PR sync only reports: add PR_SYNC_TOKEN (Contents: write) so its merges are pushed and their checks run"
+          fi
+          status=0
+          python3 -I .github/scripts/pr_sync.py plan --repo "$GITHUB_REPOSITORY" --base staging "${remote[@]}" --out "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/summary.md" || status=$?
+          git config --local --unset-all http.https://github.com/.extraheader
+          { echo "## PR sync against \`${GITHUB_SHA::12}\`"; echo; cat "$RUNNER_TEMP/summary.md"; } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$PUSH_TOKEN" ]; then echo 'agent=[]' >> "$GITHUB_OUTPUT"; fi
+          exit "$status"
+      - name: Tell the pull requests a person resolves
+        if: always() && steps.plan.outputs.people != '' && steps.plan.outputs.people != '[]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PEOPLE: ${{ steps.plan.outputs.people }}
+        run: |
+          gh label create needs-deconflict --repo "$GITHUB_REPOSITORY" --color B60205 --description "Staging conflicts with this branch in a way only a person resolves" 2>/dev/null || true
+          echo "$PEOPLE" | jq -c '.[]' | while read -r p; do
+            n=$(jq -r .number <<<"$p")
+            {
+              echo "Staging (\`${GITHUB_SHA::12}\`) no longer merges into this branch, and the conflict is a person's call:"
+              echo
+              jq -r '.why' <<<"$p"
+              echo
+              echo "Merge staging in and push; the \`needs-deconflict\` label goes by itself on the next sync. AGENTS.md: after a deconflicted merge, run the whole scorecard again."
+              echo
+              echo "---"
+              echo "_PR sync (pr-sync.yml)_"
+            } > "$RUNNER_TEMP/comment.md"
+            gh pr edit "$n" --repo "$GITHUB_REPOSITORY" --add-label needs-deconflict
+            gh pr comment "$n" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+          done
+      - name: Clear the label from pull requests that sync again
+        if: always() && steps.plan.outputs.cleared != '' && steps.plan.outputs.cleared != '[]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLEARED: ${{ steps.plan.outputs.cleared }}
+        run: |
+          for n in $(echo "$CLEARED" | jq -r '.[]'); do
+            gh pr edit "$n" --repo "$GITHUB_REPOSITORY" --remove-label needs-deconflict || true
+          done
+
+  # On a hosted machine, never one of the local runners: the agent reads a pull request's files, and a person's runner
+  # may hold user settings it would load.
+  deconflict:
+    name: Resolve conflicts on
+    needs: sync
+    if: needs.sync.outputs.agent != '' && needs.sync.outputs.agent != '[]'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        pr: ${{ fromJSON(needs.sync.outputs.agent) }}
+    steps:
+      # The scripts and the CLI's lockfile come from staging (the workspace), apart from the work tree the agent edits (work/).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: work
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Start the merge, its conflicts left in
+        id: start
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ matrix.pr.ref }}
+          HEAD_SHA: ${{ matrix.pr.head }}
+          BASE_SHA: ${{ matrix.pr.base_sha }}
+        run: |
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            fetch --quiet origin "+refs/heads/${REF}:refs/pr-sync/branch"
+          [ "$(git rev-parse refs/pr-sync/branch)" = "$HEAD_SHA" ] || { echo "::notice::${REF} moved since the sync read it; the next sync takes it"; echo "moved=true" >> "$GITHUB_OUTPUT"; exit 0; }
+          files=$(python3 -I ../.github/scripts/pr_sync.py start --ref "$REF" --head "$HEAD_SHA" --base-sha "$BASE_SHA")
+          echo "files=$files" >> "$GITHUB_OUTPUT"
+          echo "Conflicted: $files"
+      - id: auth
+        if: steps.start.outputs.moved != 'true'
+        env:
+          API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if [ -n "$API_KEY$OAUTH_TOKEN" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No agent to resolve conflicts: add ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN as a repository secret"
+          fi
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.auth.outputs.ok == 'true'
+        with:
+          node-version: 26
+      # The locked CLI, its lifecycle scripts off, in a step with no secret.
+      - name: Install the pinned Claude CLI
+        if: steps.auth.outputs.ok == 'true'
+        run: |
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
+          .github/tools/claude-cli/node_modules/.bin/claude --version
+      - name: Pick the Claude credential that answers
+        id: credential
+        if: steps.auth.outputs.ok == 'true'
+        env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
+      # Edit tools on the conflicted work tree only: no shell, no web, no GitHub token, the user's settings alone (a
+      # hosted machine has none), so no hook or permission the branch carries is loaded. Capped in turns and dollars.
+      - name: Resolve
+        id: claude
+        if: steps.auth.outputs.ok == 'true'
+        working-directory: work
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FILES: ${{ steps.start.outputs.files }}
+          REF: ${{ matrix.pr.ref }}
+        run: |
+          prompt="This work tree is the branch ${REF} with staging merged in. The merge stopped on conflicts in exactly these files: ${FILES}. Resolve every conflict hunk (the <<<<<<<, ======= and >>>>>>> markers) in those files and edit no other file. Keep what each side meant: staging's change and the branch's change, both, wherever they can stand together; where they cannot, keep staging's behaviour and carry the branch's intent onto it. Read the surrounding code, the branch's other files and CLAUDE.md and AGENTS.md to judge; never invent new behaviour, never delete a test to settle a hunk. When done, answer in GitHub markdown: one line per hunk, file:line, what each side did and what you kept. If a hunk cannot be resolved with confidence, leave its markers in and say why."
+          ../.github/tools/claude-cli/node_modules/.bin/claude -p "$prompt" --output-format json --strict-mcp-config \
+            --setting-sources user --tools Read,Edit,Grep,Glob --allowedTools Read,Edit,Grep,Glob \
+            --max-turns 80 --max-budget-usd 5 --no-session-persistence \
+            > "$RUNNER_TEMP/result.json" < /dev/null
+          jq -e '.is_error == false' "$RUNNER_TEMP/result.json" > /dev/null
+      - name: Verify the resolution
+        id: verify
+        if: steps.auth.outputs.ok == 'true'
+        working-directory: work
+        env:
+          FILES: ${{ steps.start.outputs.files }}
+        run: |
+          if python3 -I ../.github/scripts/pr_sync.py verify --files "$FILES" > "$RUNNER_TEMP/problems.txt"; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            cat "$RUNNER_TEMP/problems.txt"
+          fi
+      - name: Push the resolved merge
+        id: push
+        if: steps.verify.outputs.ok == 'true'
+        working-directory: work
+        env:
+          PUSH_TOKEN: ${{ secrets.PR_SYNC_TOKEN }}
+          FILES: ${{ steps.start.outputs.files }}
+          REF: ${{ matrix.pr.ref }}
+        run: |
+          sha=$(python3 -I ../.github/scripts/pr_sync.py finish --ref "$REF" --files "$FILES" \
+            --remote "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Tell the pull request
+        if: always() && steps.start.outputs.moved != 'true' && steps.start.outputs.files != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ matrix.pr.number }}
+          FILES: ${{ steps.start.outputs.files }}
+          SHA: ${{ steps.push.outputs.sha }}
+        run: |
+          {
+            if [ -n "$SHA" ]; then
+              echo "Staging (\`${GITHUB_SHA::12}\`) conflicted with this branch in \`${FILES//,/\`, \`}\`. The PR sync agent resolved it and pushed \`${SHA::12}\`:"
+              echo
+              jq -r '.result // empty' "$RUNNER_TEMP/result.json" 2>/dev/null
+              echo
+              echo "**The scorecard from before this merge is void** (AGENTS.md: a deconflicted merge re-runs the whole scorecard). Read the resolution, run the scorecard again on \`${SHA::12}\`, and paste it before merging."
+            else
+              echo "Staging (\`${GITHUB_SHA::12}\`) conflicts with this branch in \`${FILES//,/\`, \`}\`, and the PR sync agent could not resolve it, so nothing was pushed."
+              echo
+              if [ -s "$RUNNER_TEMP/problems.txt" ]; then echo "Its resolution was refused:"; echo; sed 's/^/- /' "$RUNNER_TEMP/problems.txt"; echo; fi
+              jq -r '.result // empty' "$RUNNER_TEMP/result.json" 2>/dev/null
+              echo
+              echo "Merge staging in by hand and push; the \`needs-deconflict\` label goes by itself on the next sync."
+            fi
+            echo
+            echo "---"
+            echo "_PR sync (pr-sync.yml)_"
+          } > "$RUNNER_TEMP/comment.md"
+          if [ -n "$SHA" ]; then label=deconflicted; color=FBCA04; why="Staging was merged in by the PR sync agent: rerun the scorecard"
+          else label=needs-deconflict; color=B60205; why="Staging conflicts with this branch in a way only a person resolves"; fi
+          gh label create "$label" --repo "$GITHUB_REPOSITORY" --color "$color" --description "$why" 2>/dev/null || true
+          gh pr edit "$N" --repo "$GITHUB_REPOSITORY" --add-label "$label"
+          gh pr comment "$N" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"

@@ -615,6 +615,7 @@ triggers, the gate bank and its slice, Bank, Claude review, SDK polish) may run 
 | `promotion-gate.yml` (Promotion gate) | pull requests, pushes to `staging` and `release/**` | the gate's own tests and its refusal of staging as measured on 17 Nov 2026; on a pull request into `main`, the gate's verdict on the release branch's tree |
 | `qa.yml` | nightly on staging, by hand | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
 | `claude-review.yml` | pushes to `staging`, by hand | placed (below); comments on the merged pull request |
+| `pr-sync.yml` (PR sync) | pushes to `staging`, hourly, by hand | merges staging into every ready same-repository pull request into staging (`no-sync` opts out), never a rebase; a clean merge is pushed, a text conflict goes to an agent with edit tools only and is pushed once `pr_sync.py verify` holds (labelled `deconflicted`: rerun the scorecard), anything else is labelled `needs-deconflict`; pushes need `PR_SYNC_TOKEN` (Contents: write), without it it only reports |
 | `pr-closed.yml` | a pull request closes or merges | cancels that pull request's runs still waiting or running |
 
 **Agent jobs on Lewis's runners (UNB-166).** From 20 to 21 Nov 2026 every job ran on the local pool (four slots on
