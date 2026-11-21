@@ -182,6 +182,12 @@ jobs:
         run: |
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
+          # A debug node looks for its browser where it was built (browse.rs binary()); this build may come from another
+          # runner (Blacksmith's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
+          # checks come back "blocked: browser_missing" and its verdict still passes (staging QA 44917313753).
+          browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
+          test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
+          echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
       # The checks' own tests first: a checker that can't fail proves nothing (fake server, fake browser, no node).
       - name: Test the checks
         run: |
@@ -330,6 +336,12 @@ jobs:
         run: |
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
+          # A debug node looks for its browser where it was built (browse.rs binary()); this build may come from another
+          # runner (Blacksmith's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
+          # checks come back "blocked: browser_missing" and its verdict still passes (staging QA 44917313753).
+          browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
+          test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
+          echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
       # The npm package as npm ships it (pack-sdks.sh's steps, with no release manifest), as qa.yml packs it.
       - name: Pack the npm package
         run: |
@@ -645,6 +657,12 @@ jobs:
         run: |
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
+          # A debug node looks for its browser where it was built (browse.rs binary()); this build may come from another
+          # runner (Blacksmith's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
+          # checks come back "blocked: browser_missing" and its verdict still passes (staging QA 44917313753).
+          browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
+          test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
+          echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
       # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
       - name: Stop what an earlier job left running
         run: sh .github/qa/stop-left-nodes.sh
