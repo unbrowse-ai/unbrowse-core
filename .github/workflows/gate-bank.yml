@@ -73,6 +73,11 @@ jobs:
         with:
           persist-credentials: false
       - run: echo "GATE=$RUNNER_TEMP/gate" >> "$GITHUB_ENV"
+      # Node before the CLI's npm ci: a self-hosted Mac's runner service has no npm on its PATH ("npm: command not
+      # found", run 44870008228 on lewis-macbook-pro); a hosted image ships one.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
       # The Claude CLI the bank runs: the locked one, its lifecycle scripts off, in a step with no secret.
       - name: Install the pinned Claude CLI
         run: |
@@ -89,9 +94,6 @@ jobs:
           TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
           TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 26
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1

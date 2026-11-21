@@ -800,14 +800,19 @@ async fn unsaid_session(r: Result<Value, Fail>) -> Result<Value, Fail> {
     // reads the owner's real jars or asks the owner's running browsers.
     #[cfg(test)]
     let home = crate::store::home();
+    // What a walk was handed and the answer says is first asked of its page again, plainly
+    // (`session_held::ask_again`): what the site says to a request with no session is the page's own, and is not masked.
     let read = move || {
         #[cfg(test)]
         crate::store::use_home(&home);
-        crate::session_held::read()
+        if let Ok(v) = &r {
+            crate::session_held::ask_again(v);
+        }
+        (crate::session_held::read(), r)
     };
-    let held = match tokio::task::spawn_blocking(read).await {
-        Ok(Ok(held)) => held,
-        Ok(Err(why)) => return Err((StatusCode::SERVICE_UNAVAILABLE, why)),
+    let (held, r) = match tokio::task::spawn_blocking(read).await {
+        Ok((Ok(held), r)) => (held, r),
+        Ok((Err(why), _)) => return Err((StatusCode::SERVICE_UNAVAILABLE, why)),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     };
     match r {
