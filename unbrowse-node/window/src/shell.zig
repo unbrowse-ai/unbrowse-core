@@ -23,6 +23,7 @@ const board = @import("screens/board.zig");
 const live_screen = @import("screens/live.zig");
 const hands_screen = @import("screens/hands.zig");
 const first_run = @import("screens/first_run.zig");
+const sign_in = @import("screens/sign_in.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
     look.apply(c);
@@ -34,6 +35,11 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     if (a.termsDue()) {
         first_run.view(a, c);
+        a.toaster.view(c);
+        return;
+    }
+    if (a.signInDue()) {
+        sign_in.view(a, c);
         a.toaster.view(c);
         return;
     }

@@ -140,6 +140,12 @@ pub const App = struct {
     terms_tab: usize = 0,
     terms_asked: bool = false,
     keep_off: ?bool = null,
+    /// First-run sign-in (screens/sign_in.zig): due once a node that had never answered the terms is opened, until the
+    /// owner signs in or skips it; whether it has read the node's sign-in yet; the sign-in page when the node couldn't
+    /// open the browser itself.
+    sign_in_due: bool = false,
+    sign_in_asked: bool = false,
+    sign_in_page: ?[]u8 = null,
 
     pub fn init(a: *App, gpa: std.mem.Allocator, io: ?std.Io, net: ?*@import("api.zig").Net) void {
         a.* = .{
@@ -161,6 +167,7 @@ pub const App = struct {
         a.clearRun();
         a.wipe(&a.imported);
         a.wipe(&a.link);
+        a.wipe(&a.sign_in_page);
         a.eye.deinit();
         a.picture.deinit();
         a.hands_pic.deinit();
@@ -419,6 +426,7 @@ pub const App = struct {
         // Asks made while the window was away.
         a.store.fetch(.hands);
         a.terms_asked = false;
+        a.sign_in_asked = false;
     }
 
     fn onEvent(ctx: *anyopaque, name: []const u8, data: []const u8, scratch: std.mem.Allocator) void {
@@ -531,6 +539,11 @@ pub const App = struct {
                 a.wipe(&a.revealed);
                 a.revealed = a.gpa.dupe(u8, v) catch null;
                 std.crypto.secureZero(u8, @constCast(v));
+            },
+            .link_start => {
+                const r = std.json.parseFromSliceLeaky(types.LinkStart, d.arena, d.text, types.parse_options) catch return;
+                a.wipe(&a.sign_in_page);
+                if (!r.opened and r.url.len > 0) a.sign_in_page = a.gpa.dupe(u8, r.url) catch null;
             },
             .open_link => {
                 if (!mine) return;
@@ -651,7 +664,39 @@ pub const App = struct {
     }
 
     pub fn acceptTerms(a: *App) void {
+        // A node answering the terms for the first time is a new one: its owner is asked to sign in next.
+        if (a.store.get(.settings)) |s| if (s.terms_accepted == null) {
+            a.sign_in_due = true;
+        };
         a.store.actWith(.settings, "accept_terms", "accept_terms", .{ .keep_off = a.keepOff() });
+    }
+
+    /// Whether the first-run sign-in stands in front of the screens: due, the terms answered, and no wallet linked yet.
+    /// A wallet linked, here or by the node's own `sign-in`, ends it and says so.
+    pub fn signInDue(a: *App) bool {
+        if (!a.sign_in_due or a.termsDue()) return false;
+        const l = a.store.get(.link_status) orelse return true;
+        const owner = l.owner orelse return true;
+        a.sign_in_due = false;
+        a.wipe(&a.sign_in_page);
+        a.toaster.push(.{ .status = .success, .title = "Signed in", .message = owner, .duration = 6 });
+        return false;
+    }
+
+    /// Opens the sign-in page in the owner's browser; the node waits on it (`link_start`), and opens it anew if asked
+    /// again.
+    pub fn startSignIn(a: *App) void {
+        a.err.len = 0;
+        a.store.act(.link_start, "link_start", "link_start", "{}");
+    }
+
+    /// Past the first-run sign-in with nothing linked: the window as it is for any node with no wallet of the owner's.
+    pub fn skipSignIn(a: *App) void {
+        a.sign_in_due = false;
+        a.wipe(&a.sign_in_page);
+        a.err.len = 0;
+        a.screen = .node;
+        a.refresh();
     }
 
     /// Saves one setting (`Store.patchSettings`).

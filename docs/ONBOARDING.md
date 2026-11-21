@@ -25,7 +25,9 @@ an ordinary Arc wallet (§1). It joins the network with that wallet; nobody sign
    owner in the node's own dialog (`decide.dev-buy-default-on`).
 
 The window opens first on the terms, with the choice to keep the node off the network; the node joins only once the
-owner presses Open my node (`window/src/screens/first_run.zig`).
+owner presses Open my node (`window/src/screens/first_run.zig`). On a new node (terms never answered before) it asks
+next for a sign-in, which opens the sign-in page in the browser and lets the owner through once the wallet is linked;
+"Skip for now", at the foot, goes straight to the window with no wallet linked (`window/src/screens/sign_in.zig`).
 
 - [1. Install and start](#1-install-and-start)
 - [2. Linking a wallet, optional](#2-linking-a-wallet-optional)
@@ -122,7 +124,8 @@ draw on its deposit; `unbrowse-node nodes`, run before unlinking, lists them.
   in place of an API key. These events name the node's address and your account's address, never a site, route or
   input. A node with no link sends none. [PRIVACY.md](../PRIVACY.md) says the same.
 
-**Where to link one.** The window: Money, Advanced, "Link a wallet".
+**Where to link one.** The window: the sign-in a new node asks for after its terms, or later Money, Advanced, "Link a
+wallet".
 A shell: `unbrowse-node sign-in`. No window is needed for any of these: on a machine with no browser it prints the
 page's address to open on any device, and `unbrowse-node sign-in --key-file <path>` signs with a wallet key the owner
 keeps in a file of their own (`chmod 600`), here, with nothing else to open. The flow is one module the shell and any
