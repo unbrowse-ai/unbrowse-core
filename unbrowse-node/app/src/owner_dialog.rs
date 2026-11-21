@@ -778,6 +778,26 @@ fn system_folder() -> std::path::PathBuf {
     }
 }
 
+/// Why this process can't show the owner a dialog now, or `None` when it can: whether the node's yes will be asked on
+/// a screen or with the owner passphrase on a terminal (`ask`), said before asking (`onboard`). A test has no screen.
+pub fn why_no_dialog() -> Option<String> {
+    #[cfg(test)]
+    {
+        Some("a test has no screen".into())
+    }
+    #[cfg(not(test))]
+    {
+        if let Err(why) = screen() {
+            return Some(why);
+        }
+        let system = system_folder();
+        match places(std::env::consts::OS, &system).into_iter().any(|(_, path)| trusted(&path)) {
+            true => None,
+            false => Some("no dialog program is installed in the system's own folders".into()),
+        }
+    }
+}
+
 /// Whether this process's session can show a dialog, or why not.
 #[cfg(not(test))]
 fn screen() -> Result<(), String> {

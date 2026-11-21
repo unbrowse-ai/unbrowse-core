@@ -35,6 +35,7 @@ mod learn;
 mod listing;
 mod link;
 mod login;
+mod onboard;
 mod money;
 mod network;
 mod owner_authn;
@@ -4037,9 +4038,9 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 30] = [
+const NODE_COMMAND_WORDS: [&str; 31] = [
     "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty", "domain",
-    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
+    "passkey", "session", "wallet", "share", "sign-in", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
 /// Whether the words after the program's name start the node, and the source tag they give: `Some(None)` for no
@@ -4158,6 +4159,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("sign-in") {
         std::process::exit(sign_in_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("onboard") {
+        std::process::exit(onboard::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("telemetry") {
         std::process::exit(telemetry::cli(&args[2..]));

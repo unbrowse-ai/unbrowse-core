@@ -1234,3 +1234,123 @@ fn the_owner_signs_in_with_no_window_from_a_wallet_key_and_a_yes_typed_on_a_term
     node.stop();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+impl OnTerminal {
+    /// Waits until the terminal has shown `text` `times` times, for a prompt asked again.
+    fn wait_for_times(&self, text: &str, times: usize) -> String {
+        let until = Instant::now() + Duration::from_secs(90);
+        loop {
+            let now = self.shown.lock().unwrap().clone();
+            if now.matches(text).count() >= times {
+                return now;
+            }
+            assert!(Instant::now() < until, "the terminal never showed {text:?} {times} times: {now}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// A node `onboard` started in the background, stopped when the test ends however it ends.
+struct Started(Option<u32>);
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+            let until = Instant::now() + Duration::from_secs(30);
+            while Path::new(&format!("/proc/{pid}")).exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// The CLI onboarding, end to end on the real program from a clean home, with no node running, no window and no
+/// screen: `unbrowse-node onboard` starts the node, sets the owner passphrase (the code it shows typed back), takes the
+/// terms only once `accept` is typed (a word it doesn't know asked again, `show` printing them), asks how to sign in
+/// (a choice that isn't one asked again, a key file others can read refused and asked again), and links the wallet once
+/// the owner's yes is typed on the same terminal (a wrong passphrase asked again). `onboard status` says not signed in
+/// before and signed in after; the key is never said.
+#[test]
+fn a_new_owner_onboards_from_a_clean_home_on_one_terminal_with_no_window() {
+    use std::os::unix::fs::PermissionsExt;
+    const KEY: &str = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+    const PASSPHRASE: &str = "the owner's own words, typed";
+    let home = home("onboard");
+    let port = free_port();
+    let status = |home: &Path| {
+        let o = command(home, port, &["onboard", "status"]).stdin(Stdio::null()).output().unwrap();
+        Ran { code: o.status.code(), out: String::from_utf8_lossy(&o.stdout).into_owned(), err: String::from_utf8_lossy(&o.stderr).into_owned() }
+    };
+    let before = status(&home);
+    assert_eq!(before.code, Some(1), "{}{}", before.out, before.err);
+    assert!(before.out.contains("node: not running") && before.out.contains("signed in: no") && before.out.contains("not acknowledged"), "{}", before.out);
+
+    let mut on = OnTerminal::start(&home, port, &["onboard"]);
+    let shown = on.wait_for("Signing in needs one");
+    let node = Started(shown.split("(pid ").nth(1).and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next()).and_then(|p| p.parse().ok()));
+    assert!(node.0.is_some() && shown.contains("1/4 node: started"), "{shown}");
+    assert!(answers(port), "the node it started answers on its port");
+    let shown = on.wait_for("to allow it, or press Enter");
+    assert!(shown.contains("Signing in needs one"), "with no screen the passphrase is asked for, said why: {shown}");
+    let code = shown.rsplit("Type ").next().and_then(|t| t.split_whitespace().next()).unwrap().to_string();
+    on.type_line(&code);
+    on.wait_for("A new owner passphrase");
+    on.type_line(PASSPHRASE);
+    on.wait_for("The same again");
+    on.type_line(PASSPHRASE);
+
+    on.wait_for("Type `accept`");
+    on.type_line("maybe");
+    on.wait_for("isn't one of accept, show or Enter");
+    on.wait_for_times("Type `accept`", 2);
+    on.type_line("show");
+    on.wait_for("Unbrowse AI Pte. Ltd.");
+    on.wait_for_times("Type `accept`", 3);
+    on.type_line("accept");
+    on.wait_for("3/4 terms 2026-11-01: acknowledged; the node joins the peer network");
+
+    on.wait_for("Type 1, 2 or 3");
+    on.type_line("4");
+    on.wait_for("that isn't 1, 2 or 3");
+    on.wait_for_times("Type 1, 2 or 3", 2);
+    on.type_line("2");
+    on.wait_for("The key file's path");
+    // Made now, with the node up: a node starting tightens what is in its home.
+    let loose = home.join("loose.key");
+    std::fs::write(&loose, format!("0x{KEY}\n")).unwrap();
+    std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let file = key_file(&home, KEY, 0o600);
+    on.type_line(loose.to_str().unwrap());
+    on.wait_for("chmod 600");
+    on.wait_for_times("The key file's path", 2);
+    on.type_line(file.to_str().unwrap());
+
+    let shown = on.wait_for("Type the owner passphrase to allow it");
+    assert!(shown.contains("link this wallet to this node"), "the owner is shown what they allow: {shown}");
+    on.type_line("not it");
+    on.wait_for("more tries");
+    on.wait_for_times("Type the owner passphrase to allow it", 2);
+    on.type_line(PASSPHRASE);
+    let (code, shown) = on.ended();
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("done: this node is signed in"), "{shown}");
+    let wallet = shown.lines().find_map(|l| l.trim().strip_prefix("4/4 signed in as ")).unwrap_or_else(|| panic!("{shown}")).to_string();
+    assert!(wallet.starts_with("0x") && wallet.len() == 42, "{shown}");
+    assert!(!shown.contains(KEY), "the key is never said");
+
+    let after = status(&home);
+    assert_eq!(after.code, Some(0), "{}{}", after.out, after.err);
+    assert!(after.out.contains(&format!("signed in: yes, as {wallet}")) && after.out.contains("owner passphrase: set") && after.out.contains("terms 2026-11-01: acknowledged"), "{}", after.out);
+
+    // Run again, everything done already: nothing is asked, and it ends signed in.
+    let on = OnTerminal::start(&home, port, &["onboard"]);
+    let (code, shown) = on.ended();
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains("Type "), "nothing is asked: {shown}");
+    for done in ["1/4 node: running", "2/4 owner passphrase: set already", "3/4 terms 2026-11-01: acknowledged already", format!("4/4 signed in already as {wallet}").as_str()] {
+        assert!(shown.contains(done), "{done}: {shown}");
+    }
+    drop(node);
+    let _ = std::fs::remove_dir_all(&home);
+}
