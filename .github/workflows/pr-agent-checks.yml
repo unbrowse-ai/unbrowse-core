@@ -442,6 +442,11 @@ jobs:
           EXECUTION: ${{ steps.claude.outputs.execution_file }}
         run: |
           mkdir -p "$RUNNER_TEMP/qa-out/shots"
+          # The checklist says the repository root; a run that wrote its report into WORK instead (PR #792's run
+          # passed all 27 checks and put both files in qa-work/) is still read, never a link the agent planted.
+          for f in qa-report.md qa-verdict.json; do
+            if [ ! -e "$f" ] && [ -f "qa-work/$f" ] && [ ! -L "qa-work/$f" ]; then cp "qa-work/$f" "$f"; fi
+          done
           wrote=yes
           [ -f qa-report.md ] || { wrote=no; echo "Claude QA wrote no report: its last words are in qa-cost.json's result." > qa-report.md; }
           cp qa-report.md "$RUNNER_TEMP/qa-out/qa-report.md"
