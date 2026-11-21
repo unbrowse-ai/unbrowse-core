@@ -51,6 +51,8 @@ pub const Net = struct {
     /// When nothing first answered since the node was last reached (seconds;
     /// 0 while it answers).
     down_since: std.atomic.Value(i64) = .init(0),
+    /// The window runs from a place that doesn't last (a disk image): it starts no node from there.
+    hold_node: bool = false,
 
     pub fn init(n: *Net, gpa: std.mem.Allocator, io: std.Io, home: []const u8, exe_dir: []const u8) !void {
         n.* = .{
@@ -240,6 +242,7 @@ pub const Net = struct {
     /// node the window found running, and only once nothing has answered for
     /// a few seconds (`mayStart`).
     pub fn startNode(n: *Net) void {
+        if (n.hold_node) return;
         const now = std.Io.Clock.real.now(n.io).toSeconds();
         _ = n.down_since.cmpxchgStrong(0, now, .acq_rel, .acquire);
         if (!mayStart(n.found.load(.acquire), now - n.down_since.load(.acquire))) return;

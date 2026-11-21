@@ -1065,6 +1065,22 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: null;
   };
+  agent_clients: {
+    args: Record<string, never>;
+    result: {
+      clients: { id: string; name: string; found: boolean; connected: boolean; path: string; note?: string }[];
+    };
+  };
+  agent_connect: {
+    args: { clients: ("claude_code" | "claude_desktop" | "cursor" | "codex")[] };
+    result: {
+      results: { id: string; name: string; ok: boolean; restart_needed: boolean; error: string | null }[];
+    };
+  };
+  agent_connect_undo: {
+    args: Record<string, never>;
+    result: { restored: { id: string; name: string; path: string }[] };
+  };
   agent_create: {
     args: {
       name: string;
@@ -1630,6 +1646,25 @@ export abstract class OwnerCommands {
   /** Moves the devnet's clock one epoch forward. */
   advanceDay(): Promise<null> {
     return this.command<OwnerResult<"advance_day">>("advance_day");
+  }
+
+  /** The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex): whether each is found and connected to this node, and its config file. */
+  agentClients(): Promise<{
+    clients: { id: string; name: string; found: boolean; connected: boolean; path: string; note?: string }[];
+  }> {
+    return this.command<OwnerResult<"agent_clients">>("agent_clients");
+  }
+
+  /** Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it. */
+  connectAgents(clients: ("claude_code" | "claude_desktop" | "cursor" | "codex")[]): Promise<{
+    results: { id: string; name: string; ok: boolean; restart_needed: boolean; error: string | null }[];
+  }> {
+    return this.command<OwnerResult<"agent_connect">>("agent_connect", { clients });
+  }
+
+  /** Puts back every MCP client config the last agent_connect changed, and answers the files it restored. */
+  undoConnectAgents(): Promise<{ restored: { id: string; name: string; path: string }[] }> {
+    return this.command<OwnerResult<"agent_connect_undo">>("agent_connect_undo");
   }
 
   /** Makes an agent key with its cap an epoch in USDC and its lifetime in days, authorises it on the chain, and answers its setup once. */
