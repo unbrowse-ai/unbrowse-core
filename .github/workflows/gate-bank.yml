@@ -134,6 +134,9 @@ jobs:
             unbrowse-browser/cli/target
           key: gate-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}
 
+      # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
+      - name: Stop what an earlier job left running
+        run: sh .github/qa/stop-left-nodes.sh
       # One fresh scratch node per round of twelve tasks, all started now, each stopped when its round ends: on 17 Nov
       # 2026 one debug node grew from 57 MB to 3.6 GB in 13 minutes of bank tasks (programme 887958, BASELINE.md §4),
       # and a node that big times tasks out.
