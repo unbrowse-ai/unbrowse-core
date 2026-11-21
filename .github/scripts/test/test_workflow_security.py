@@ -52,9 +52,10 @@ FORK_TO_HOSTED = "${{ github.event.pull_request.head.repo.full_name == github.re
 MAC_RUNNER = "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}"
 # Environments holding the keys that sign what users install, or publish it.
 SHIP_ENVIRONMENTS = {"release", "targets-cosign"}
-# Workflows whose builds users install (installers.yml: the draft release's installers), held to the release rules: a
+# Workflows whose builds users install (installers.yml: the draft release's installers; installers-device-test.yml:
+# installs them on fresh machines before the draft), held to the release rules: a
 # fresh GitHub-hosted machine for every job, never the pool, and no shared cache.
-SHIPS_TO_USERS = ("release.yml", "updates.yml", "installers.yml")
+SHIPS_TO_USERS = ("release.yml", "updates.yml", "installers.yml", "installers-device-test.yml")
 
 
 def _runners(job):
@@ -333,6 +334,19 @@ class WorkflowSecurityTest(unittest.TestCase):
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
         self.assertNotIn("github.event.pull_request.author_association", qa)
         self.assertIn("github.ref == 'refs/heads/staging'", qa)
+
+    def test_shipped_window_builds_target_a_baseline_processor(self):
+        # Zig builds for the build machine's own processor unless told otherwise: the Windows window from one runner died
+        # with an illegal instruction (0xc000001d) on 3 of 9 fresh runners (21 Nov 2026). Every build users install says
+        # -Dcpu=baseline.
+        found = 0
+        for name in SHIPS_TO_USERS:
+            path = ROOT / ".github/workflows" / name
+            for line in path.read_text().splitlines():
+                if re.search(r"\bzig build\b", line) and "test" not in line:
+                    found += 1
+                    self.assertIn("-Dcpu=baseline", line, f"{name}: {line.strip()}")
+        self.assertGreaterEqual(found, 4, "the shipped window builds were found")
 
     def test_release_builds_do_not_restore_shared_caches(self):
         release_workflows = [
