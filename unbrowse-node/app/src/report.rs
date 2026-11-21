@@ -1621,16 +1621,44 @@ pub static FAILED_USES: Mutex<Vec<(String, &'static str, &'static str, bool)>> =
 /// and, for a route made from another identity's body (`reports_failed_use`), reported as the node's own: its variant
 /// and status and the route's shape, never what the site said. Each goes only as its own switch allows, and one
 /// problem is reported at most once a day (`by_node`). Nothing is said of the entry, its contributor or the payment.
-pub fn failed_use(route: &store::Route, paid: bool, ms: u64, variant: Option<&str>) {
+/// A paid use (`paid`, the entry it paid for) also has the owner's stake in the entry's coin asked back
+/// (`unstake_after_failure`).
+pub fn failed_use(node: &Arc<Node>, route: &store::Route, paid: Option<alloy::primitives::FixedBytes<32>>, ms: u64, variant: Option<&str>) {
     let class = telemetry::failure_class(variant);
-    telemetry::failed_use(paid, Some(Duration::from_millis(ms)), class);
+    telemetry::failed_use(paid.is_some(), Some(Duration::from_millis(ms)), class);
     let report = reports_failed_use(route.fetched.is_some(), variant);
     #[cfg(test)]
-    FAILED_USES.locked().push((route.id.clone(), telemetry::failed_use_event(paid), class, report));
+    FAILED_USES.locked().push((route.id.clone(), telemetry::failed_use_event(paid.is_some()), class, report));
     if let (true, Some(v)) = (report, variant) {
         by_node("failed", "a route made from another contributor's body ran and failed", None, Some(route), v);
     }
+    if let Some(entry) = paid {
+        unstake_after_failure(node, entry);
+    }
 }
+
+/// `coin.unstake-on-fail`: the chain records no failure, so the owner's own unstake is what takes its stake out of the
+/// route's rank (`rank.counted-stake`): after a paid use of `entry` ran and failed, the owner's stake in the entry's coin
+/// is asked back (`chain::coins::unstake_on_fail`), in the background: the call's answer never waits on it. Only a use
+/// that ran: a body refused before it ran (`api::call::refuse_unrun`) or a call that may have committed never comes here.
+fn unstake_after_failure(node: &Arc<Node>, entry: alloy::primitives::FixedBytes<32>) {
+    #[cfg(test)]
+    UNSTAKE_ASKED.locked().push(entry);
+    let n = node.clone();
+    tokio::spawn(async move {
+        let asked = match n.key() {
+            Ok(k) => crate::chain::coins::unstake_on_fail(&n.chain, k, entry).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = asked {
+            eprintln!("unstake after a failed call on entry {entry:#x}: {e}");
+        }
+    });
+}
+
+/// The entries this process asked the owner's stake back from after a failed use, for the tests.
+#[cfg(test)]
+pub static UNSTAKE_ASKED: Mutex<Vec<alloy::primitives::FixedBytes<32>>> = Mutex::new(Vec::new());
 
 /// A primitive the node answered with its own error (500), other than a panic, which the panic hook reports. The
 /// report says the status, never the message, which can carry what a site said.

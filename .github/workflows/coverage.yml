@@ -39,6 +39,7 @@ jobs:
     timeout-minutes: 75
     env:
       AGENT_BROWSER_NO_SANDBOX: "1"
+      FOUNDRY_VERSION: v1.8.5
     defaults:
       run:
         working-directory: unbrowse-node
@@ -79,6 +80,11 @@ jobs:
             unbrowse-node -> target
             unbrowse-browser/cli -> target
       - run: cargo install cargo-llvm-cov --locked --version "$CARGO_LLVM_COV"
+      # The chain's own tests run on a local Anvil (below). The node starts it from ~/.foundry/bin (chain::anvil_bin).
+      - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+      - run: mkdir -p "$HOME/.foundry/bin" && ln -sf "$(command -v anvil)" "$HOME/.foundry/bin/anvil" && "$HOME/.foundry/bin/anvil" --version
       # The learner's end-to-end tests drive the real browser (ci.yml's node job does the same).
       - name: Build the browser
         working-directory: unbrowse-browser/cli
@@ -94,6 +100,15 @@ jobs:
           cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-fail-fast --no-report -- --ignored --test-threads=1 \
             primitives::tests::every_person_row_asks_the_owner_and_never_runs_headless >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::a primitive-matrix row failed under coverage: see the log artifact"
           cargo llvm-cov --locked -p unbrowse-node-app --bin unbrowse-node --no-fail-fast --no-report -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::the live view test failed under coverage"
+          # The node's chain code (payments, claims, listings, route coins) is tested on a local Anvil, so plain `cargo test`
+          # skips those tests (`#[ignore = "needs Anvil"]`) and no other job runs them: without this every line only they
+          # reach reads as untested (#556: 189 of its changed lines). Each starts its own Anvil, one at a time. Left out:
+          # the tests that need Arc's public RPC, and the two-node body test, which walks a real site.
+          cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-fail-fast --no-report -- --ignored --test-threads=1 \
+            chain:: rpc:: erc8004:: health:: share:: peers::tests::node_on_network_after_first_publish_fails \
+            --skip the_shipped_networks_run_this_builds_code --skip a_mainnet_deploy_builds_settlement_on_unbs_v4_pool \
+            --skip a_node_starts_on_arc_testnet --skip a_new_devnet_forks_arc_testnet --skip a_route_body_travels_between_nodes \
+            >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::a chain test on Anvil failed under coverage: see the log artifact"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-node.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-node.lcov"
           grep -E '^test result:' "$RUNNER_TEMP/cov/rust-node.log" | awk '{p+=$4; f+=$6; i+=$8} END {print "node tests under coverage: " p " passed, " f " failed, " i " ignored"}' | tee "$RUNNER_TEMP/cov/rust-node.tests"
@@ -105,7 +120,9 @@ jobs:
         run: |
           cargo llvm-cov clean --workspace --profraw-only
           set -- $(python3 -I -c 'import json; print(" ".join(json.load(open("../.github/behaviour.json"))["tests"]))')
-          cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-fail-fast --no-report -- --exact "$@" \
+          # --include-ignored: the network path's test runs two nodes on a local Anvil (installed above), which plain
+          # `cargo test` skips; the suite's other tests run as they always did.
+          cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-fail-fast --no-report -- --include-ignored --exact "$@" \
             > "$RUNNER_TEMP/cov/behaviour.log" 2>&1 || echo "::warning::a behaviour test failed under coverage: see behaviour.log"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/behaviour.lcov"
           grep -E '^test result:' "$RUNNER_TEMP/cov/behaviour.log" | tee "$RUNNER_TEMP/cov/behaviour.tests"

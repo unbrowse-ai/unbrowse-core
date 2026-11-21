@@ -2742,6 +2742,89 @@ mod tests {
         .unwrap()
     }
 
+    /// The network path as an agent meets it (the behaviour suite's, `.github/behaviour.json`): a lists two routes of
+    /// a shop, and b's agent asks for one of them with unbrowse_do, naming the shop's page. b pays a's fee, fetches the
+    /// body, runs it and answers, saying the entry's listing as it was listed; the other listing of the site, whose
+    /// words aren't the goal's, is never called. `cargo test -p unbrowse-node-app a_goal_another_node_lists -- --ignored`
+    /// (needs Anvil and the public DNS for localtest.me)
+    #[test]
+    #[ignore = "needs Anvil"]
+    fn a_goal_another_node_lists_is_paid_for_run_here_and_says_its_listing() {
+        let _one = crate::testchain::one_at_a_time_blocking();
+        let scratch = std::env::temp_dir().join(format!("unbrowse-network-goal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let _env = crate::testchain::Env::set(&[
+            ("UNBROWSE_NETWORK_DIR", scratch.join("network").display().to_string()),
+            ("UNBROWSE_DEVNET_PORT", free_port().to_string()),
+            ("UNBROWSE_DEVNET_FORK", "none".into()),
+        ]);
+        unbrowse_learn::egress::allow_private(true);
+        let shop = shop();
+        let door = free_port();
+        let a = Peer::new(&scratch, "a", door);
+        a.on(|n| async move { n.chain.start().await.expect("chain") });
+        let b = Peer::new(&scratch, "b", 1);
+        share_devnet(&a.home, &b.home);
+        b.on(|n| async move { n.chain.start().await.expect("the same chain") });
+        b.settings(|s| s.max_fetch_usdc = 0.5);
+
+        a.settings(|s| s.share_routes = store::ShareMode::All);
+        let mut search = search_route(shop.port);
+        search.stats.passed_at(store::now());
+        let mut count = search.clone();
+        (count.id, count.what, count.path) = ("route-count".into(), "Count items".into(), "/api/count".into());
+        count.graph.steps[0].url = format!("http://shop.localtest.me:{}/api/count?q={{q}}", shop.port);
+        let cids: Vec<String> = [&search, &count].iter().map(|r| recipe::content_id(&recipe::canonical(&recipe::of_route(r).unwrap()))).collect();
+        for cid in &cids {
+            run_as_own_in_tests(cid);
+        }
+        a.on(move |n| async move {
+            let keys = n.keys.as_ref();
+            chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
+            chain::set_test_fee(0.5);
+            crate::testchain::sign_in_as(&n, &chain::owner_signer(keys).unwrap());
+            crate::autolist::previewed();
+            for r in [search, count] {
+                store::save_route(&store::Route { local: Some(false), ..r }).unwrap();
+            }
+            let mut listed = crate::autolist::tick(&n).await;
+            listed.sort();
+            assert_eq!(listed, ["route-count", "route-items"], "a lists both routes by itself");
+            let at = n.clone();
+            tokio::spawn(async move { crate::api::serve(at, door, "owner".into()).await });
+        });
+        let agent = b.caller();
+        a.join(door);
+        b.join(1);
+        let found = b.on(|n| async move {
+            for _ in 0..90 {
+                if let Some((ls, _)) = peers::find_signed(&n, "search items on localtest.me").await {
+                    if ls.len() == 2 {
+                        return ls.len();
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            0
+        });
+        assert_eq!(found, 2, "b reads both of a's signed listings");
+
+        let done = b.does(&agent, shop.port).expect("b's goal");
+        println!("b: {done}");
+        assert_eq!(done["how"], "network", "{done}");
+        assert_eq!(done["entry"]["id"], format!("{:#x}", chain::content_entry_id(&cids[0])), "the listing whose words are the goal's");
+        assert_eq!(done["entry"]["listed_as"], serde_json::json!({ "site": "shop.localtest.me", "what": "Search items" }));
+        let r = &done["result"];
+        assert_eq!((r["ok"].clone(), r["paid_unb"].clone()), (serde_json::json!(true), serde_json::json!(0.5)), "{r}");
+        assert_eq!(r["data"]["items"][0]["name"], "desk lamp");
+        assert_eq!((r["network"]["listed_as"].clone(), r["network"]["cached"].clone()), (serde_json::json!("Search items"), serde_json::json!(false)), "{r}");
+        let seen = shop.seen.locked().clone();
+        assert!(seen.len() == 1 && seen[0].0.starts_with("GET /api/items?q=desk"), "only the search ran: {seen:?}");
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
     /// Serves a copy of the body changed by one word: what a provider that can't be trusted might send.
     struct Tampered(Vec<u8>);
 

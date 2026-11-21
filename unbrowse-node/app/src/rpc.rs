@@ -1884,10 +1884,13 @@ pub(crate) mod tests {
         let cut = testchain::Cut::to(anvil.port);
         let _env = testchain::Env::set(&[("UNBROWSE_CHAIN", crate::arc::ARC_TESTNET.name.into()), ("UNBROWSE_RPC", cut.url())]);
         let n = testchain::node("boot");
-        // The network's file names a Settlement where there is none yet.
+        // The network's file names a Settlement, and route-coin contracts, where there are none yet. (A file naming no
+        // coin contracts is from before route coins, and is refused without asking the chain: `network::usable`.)
         let net = &crate::arc::ARC_TESTNET;
         let mut file = chain::network_file(net).unwrap();
-        file.deployment = Some(chain::Deployment { settlement: alloy::primitives::Address::repeat_byte(0x5e), chain_id: net.chain_id, ..Default::default() });
+        let at = alloy::primitives::Address::repeat_byte;
+        let coins = chain::Coins { route_coins: at(0xc1), route_coin_implementation: at(0xc2), coin_stakes: at(0xc3), coin_fetch: at(0xc4), coin_bounties: at(0xc5), ..Default::default() };
+        file.deployment = Some(chain::Deployment { settlement: at(0x5e), chain_id: net.chain_id, coins, ..Default::default() });
         store::write_json(&chain::home_network_file(net), &unbrowse_files::NETWORK, &file).unwrap();
 
         cut.set(false);
