@@ -34,8 +34,9 @@ case "$os" in
   windows)
     setup=$(ls "$in"/Unbrowse-*-windows-x64-setup.exe | head -1)
     say "artifact: $(basename "$setup")"
-    # /S is the setup's own silent mode: the same sections as clicking through it, without its pages.
-    if "$setup" /S && dir="$LOCALAPPDATA/Programs/Unbrowse" && test -f "$dir/unbrowse-window.exe" && test -f "$dir/unbrowse-node.exe" &&
+    # /S is the setup's own silent mode: the same sections as clicking through it, without its pages. Git Bash would
+    # turn /S into a path (S:/), and the setup would open its pages and wait for a click that never comes.
+    if MSYS2_ARG_CONV_EXCL='*' timeout 300 "$setup" /S && dir="$LOCALAPPDATA/Programs/Unbrowse" && test -f "$dir/unbrowse-window.exe" && test -f "$dir/unbrowse-node.exe" &&
       test -f "$dir/unb.exe" && test -f "$APPDATA/Microsoft/Windows/Start Menu/Programs/Unbrowse.lnk" &&
       reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Unbrowse' >/dev/null 2>&1; then
       say INSTALL_OK
