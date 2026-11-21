@@ -1067,12 +1067,18 @@ fn is_document(e: &Exchange) -> bool {
 }
 
 /// The pages the goal reads a value from: an identifier it sends that no API response before it carries, only a
-/// page's data on the goal's own site (an item's internal id, embedded in the item's page). Such a page is the
-/// route's to fetch; every other page stays the browser's.
+/// page's data on the goal's own site (an item's internal id, embedded in the item's page), or one a page's redirect
+/// hands over in the address it sends the browser to (a sign-in service's one-time flow id). The goal's own site, not
+/// its host: a sign-in's page on `auth.` hands over what the call to `services.` sends. Such a page is the route's to
+/// fetch; every other page stays the browser's.
 fn pages_read(t: &Trace, goal: usize) -> BTreeSet<usize> {
     let target = &t.exchanges[goal];
     let host = target.url.host_str();
-    let pages: Vec<usize> = (0..goal).filter(|&i| is_document(&t.exchanges[i]) && t.exchanges[i].url.host_str() == host).collect();
+    let on_site = |e: &Exchange| match (e.url.host_str(), host) {
+        (Some(h), Some(g)) => crate::identity::same_site(h, g),
+        _ => false,
+    };
+    let pages: Vec<usize> = (0..goal).filter(|&i| is_document(&t.exchanges[i]) && on_site(&t.exchanges[i])).collect();
     if pages.is_empty() {
         return BTreeSet::new();
     }
@@ -1089,7 +1095,7 @@ fn pages_read(t: &Trace, goal: usize) -> BTreeSet<usize> {
         .filter(|s| find_origin_on(&apis, apis.exchanges.len(), &s.value, host).is_none())
         .filter_map(|s| {
             each.iter()
-                .find(|(_, one)| find_origin_on(one, 1, &s.value, host).is_some_and(|o| matches!(o.at, At::Json { .. } | At::Text { .. })))
+                .find(|(_, one)| find_origin_on(one, 1, &s.value, host).is_some_and(|o| matches!(o.at, At::Json { .. } | At::Text { .. } | At::HeaderQuery { .. })))
                 .map(|(i, _)| *i)
         })
         .collect()
@@ -2196,6 +2202,7 @@ impl Graph {
                         let at = match &origin.at {
                             At::Json { pointer } => format!("JSON {pointer}"),
                             At::Header { name } => format!("header {name}"),
+                            At::HeaderQuery { name, key } => format!("{key} of the address header {name} hands over"),
                             At::SetCookie { name } => format!("Set-Cookie {name}"),
                             At::Text { before, .. } => format!("text after `{}`", before.trim()),
                         };
