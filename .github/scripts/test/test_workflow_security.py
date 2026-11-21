@@ -362,8 +362,10 @@ class WorkflowSecurityTest(unittest.TestCase):
         # An agent given Write, or a node reading the web, can change the work tree. A cache saved at the job's end (as
         # rust-cache and actions/cache do in their post step) would carry that into the next run, which builds and runs
         # it beside the model secrets. So such a job restores and saves explicitly, and saves right after its build.
+        # Since the node is built once per run (UNB-166), the agent jobs unpack that build and save no cache at all; a
+        # job that builds for itself again is held to the save-right-after-the-build rule.
         workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]
-        checked = 0
+        agents = 0
         for path in workflows:
             for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
                 steps = [s for s in job.get("steps", []) if isinstance(s, dict)]
@@ -371,6 +373,7 @@ class WorkflowSecurityTest(unittest.TestCase):
                 if not any(str(s.get("uses", "")).startswith("anthropics/claude-code-action@") or ".github/tools/claude-cli/node_modules/.bin/claude\" -p" in str(s.get("run", "")) or "\"$cli\" -p" in str(s.get("run", "")) for s in steps):
                     continue
                 where = f"{path.name}: job {name}"
+                agents += 1
                 for step in steps:
                     uses = str(step.get("uses", ""))
                     self.assertFalse(uses.startswith("Swatinem/rust-cache@"), f"{where} saves its build folders after the agent ran")
@@ -378,10 +381,9 @@ class WorkflowSecurityTest(unittest.TestCase):
                 for i, step in enumerate(steps):
                     if not str(step.get("uses", "")).startswith("actions/cache/save@"):
                         continue
-                    checked += 1
                     self.assertGreater(i, 0, where)
                     self.assertIn("cargo build", str(steps[i - 1].get("run", "")), f"{where} saves a cache other than right after its build")
-        self.assertGreaterEqual(checked, 2, "bank and QA save their build caches")
+        self.assertGreaterEqual(agents, 5, "the agent jobs were found: bank's writes, QA's and the pull request's QA and skill triggers")
 
     def test_bank_does_not_run_secret_bearing_agent_on_pull_request_code(self):
         bank = (ROOT / ".github/workflows/bank.yml").read_text()
