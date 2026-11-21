@@ -122,6 +122,113 @@ test "an owner already off the network stays off when asked about new terms" {
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":true}", a.store.lastLog());
 }
 
+const settings_new = "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":null,\"peer_network\":true}";
+const unlinked = "{\"owner\":null,\"waiting\":false,\"error\":null}";
+
+/// A new node, its terms answered on the first-run screen: what stands in front of the window next.
+fn answeredNew(a: *App, t: *ui.Tester, height: f32) !void {
+    load(a);
+    a.store.put(.settings, settings_new);
+    a.store.put(.terms_text, terms_text);
+    a.store.put(.link_status, unlinked);
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = height });
+    t.settle(1);
+    try t.clickText("Open my node");
+    try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
+    a.store.put(.settings, canned[1][1]);
+    t.settle(1);
+}
+
+test "a new node's owner is asked to sign in once the terms are answered, and signing in lets them through" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    var t: ui.Tester = undefined;
+    try answeredNew(a, &t, 780);
+    defer t.deinit();
+    try std.testing.expect(!t.hasText("Before your node joins the network"));
+    try std.testing.expect(t.hasText("Sign in"));
+    try std.testing.expect(t.hasText("Skip for now"));
+    // Nothing behind it yet: no sidebar, no node card.
+    try std.testing.expect(!t.hasText("Online"));
+    try std.testing.expect(!t.hasText("My routes"));
+    snap(&t, "test-sign-in");
+    // Seeing it sends nothing; Sign in opens the page through the node, as Money's Link a wallet does.
+    try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
+    try t.clickText("Continue in your browser");
+    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
+    // The node couldn't open the browser: the page is there to copy, while the node waits on it.
+    var arena = scratch();
+    defer arena.deinit();
+    a.done(.{ .tag = .link_start, .label = "link_start", .ok = true, .text = "{\"url\":\"https://unbrowse.ai/link?nonce=n1\",\"opened\":false}", .arena = arena.allocator() });
+    a.store.put(.link_status, "{\"owner\":null,\"waiting\":true,\"error\":null}");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Waiting for you to finish in your browser…"));
+    try std.testing.expect(t.hasText("https://unbrowse.ai/link?nonce=n1"));
+    try std.testing.expect(t.hasText("Start again"));
+    // Why the last one failed shows where it was asked for.
+    a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":\"the sign-in wasn't finished in 15 minutes; start it again\"}");
+    t.settle(1);
+    try std.testing.expect(t.hasText("the sign-in wasn't finished in 15 minutes; start it again"));
+    try std.testing.expect(!t.hasText("https://unbrowse.ai/link?nonce=n1"));
+    // The wallet lands (the node's identity event reads link_status again): the window, signed in.
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
+    t.settle(2);
+    try std.testing.expect(!t.hasText("Skip for now"));
+    try std.testing.expect(t.hasText("Online"));
+    try std.testing.expect(t.hasText("Signed in"));
+    try std.testing.expect(a.screen == .node);
+    // It doesn't come back, linked or not.
+    a.store.put(.link_status, unlinked);
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Skip for now"));
+}
+
+test "skipping the first-run sign-in lands on the window with no wallet linked, and Money still links one" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    var t: ui.Tester = undefined;
+    try answeredNew(a, &t, 3200);
+    defer t.deinit();
+    try t.clickText("Skip for now");
+    t.settle(1);
+    // Skipping asks the node for nothing: it is as it was, on its own wallet.
+    try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
+    try std.testing.expect(!t.hasText("Skip for now"));
+    try std.testing.expect(t.hasText("Online"));
+    try std.testing.expect(t.hasText("My routes"));
+    try std.testing.expect(a.screen == .node);
+    try std.testing.expect(!a.signInDue());
+    a.go(.wallet);
+    a.money_advanced = true;
+    t.settle(1);
+    try std.testing.expect(t.hasText("None, and none is needed: your node uses its own wallet"));
+    try t.clickText("Link a wallet");
+    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
+}
+
+test "only a new node is asked to sign in: newer terms, or a wallet already linked, go straight to the window" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.link_status, unlinked);
+    a.store.put(.settings, settings_due);
+    a.acceptTerms();
+    a.store.put(.settings, canned[1][1]);
+    try std.testing.expect(!a.signInDue());
+    // A new node whose wallet was linked before the window got there (the node's own `onboard`).
+    a.store.put(.settings, settings_new);
+    a.acceptTerms();
+    a.store.put(.settings, canned[1][1]);
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
+    try std.testing.expect(!a.signInDue());
+}
+
 test "a node older than the question asks nothing of the owner" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);

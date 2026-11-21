@@ -4,7 +4,7 @@ The node's native window, in Zig on [nanoui](https://github.com/justrach/nanoui)
 with the owner's token, starts the node if nothing answers, and leaves it running when it closes: agents keep working
 without the window.
 
-Screens (`src/screens/`): first run (the terms and keeping the node off the network, before all else), overview, routes, the live walk, the browser (a site's page to click and type on when it
+Screens (`src/screens/`): first run (the terms and keeping the node off the network, before all else), sign-in (on a new node, after the terms; skippable), overview, routes, the live walk, the browser (a site's page to click and type on when it
 needs the owner, `hands.zig`), activity, access (agent keys), the vault (logins, card limits) and settings (the per-fetch maximum among them).
 
 ## The node's types

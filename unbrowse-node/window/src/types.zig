@@ -343,6 +343,7 @@ pub const Money = struct {
 
 /// The owner's wallet linked to this node, and a sign-in waited on.
 pub const OwnerLink = wire.OwnerLink;
+pub const LinkStart = wire.LinkStart;
 
 /// The node's resources the window reads, each a command with no arguments
 /// (activity takes its limit).
