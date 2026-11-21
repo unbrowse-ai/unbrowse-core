@@ -156,6 +156,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet jsonschema==4.23.0
           "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s .github/qa -p 'test_*.py'
+      # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
+      - name: Stop what an earlier job left running
+        run: sh .github/qa/stop-left-nodes.sh
       - name: Start the node
         run: sh .github/qa/start-node.sh unbrowse-node/target/debug/unbrowse-node "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unbrowse"
       - name: MCP contract and journey
@@ -296,6 +299,9 @@ jobs:
           ( cd "$ts" && npm ci --silent --ignore-scripts && npm run build --silent && npm pack --silent --pack-destination "$RUNNER_TEMP/npm" )
           tar -xzf "$RUNNER_TEMP"/npm/unbrowse-*.tgz -C "$RUNNER_TEMP/npm/global"
           test -f "$RUNNER_TEMP/npm/global/package/dist/cli.js"
+      # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
+      - name: Stop what an earlier job left running
+        run: sh .github/qa/stop-left-nodes.sh
       - name: Start the node
         env:
           AGENT_BROWSER_FILE_ROOT: ${{ github.workspace }}/qa-shots
@@ -573,6 +579,9 @@ jobs:
         run: |
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
+      # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
+      - name: Stop what an earlier job left running
+        run: sh .github/qa/stop-left-nodes.sh
       - name: Start the scratch nodes and write the clients' runs
         run: |
           mkdir -p "$GATE"
