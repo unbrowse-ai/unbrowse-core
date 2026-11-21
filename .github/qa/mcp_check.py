@@ -395,15 +395,25 @@ def journey(mcp, plan, tools, steps, chrome, shots, schemas):
     called_ok = set()
     for n, step in enumerate(plan["steps"], 1):
         step = {**step, "n": n}
-        args = fill(step.get("args") or {}, saved)
-        started = time.monotonic()
-        reply = mcp.request("tools/call", {"name": step["tool"], "arguments": args}, timeout=step.get("timeout", 180))
+        method = step.get("method")
+        if method:
+            # A request that isn't a tool call (resources/list, resources/read): its result is the reply, as JSON.
+            step["tool"] = method
+            args = fill(step.get("params") or {}, saved)
+            started = time.monotonic()
+            reply = mcp.request(method, args, timeout=step.get("timeout", 60))
+            result = reply.get("result")
+            is_error, body, text = False, result, json.dumps(result) if result is not None else ""
+        else:
+            args = fill(step.get("args") or {}, saved)
+            started = time.monotonic()
+            reply = mcp.request("tools/call", {"name": step["tool"], "arguments": args}, timeout=step.get("timeout", 180))
+            is_error, body, text = reply_of(reply.get("result"))
         ms = int((time.monotonic() - started) * 1000)
-        is_error, body, text = reply_of(reply.get("result"))
         protocol = (reply.get("error") or {}).get("message")
         expect = fill(step.get("expect") or {}, saved)
         problems = ["no answer in time"] if reply.get("timeout") else expect_problems(expect, is_error, body, text, protocol)
-        if not is_error and not protocol and not reply.get("timeout"):
+        if not method and not is_error and not protocol and not reply.get("timeout"):
             problems += schemas.problems(step["tool"], body)
         # A tool counts as exercised when a step meant to be taken (ok, or either way) got an answer in time.
         if not reply.get("timeout") and expect.get("result", "ok") in ("ok", "any"):

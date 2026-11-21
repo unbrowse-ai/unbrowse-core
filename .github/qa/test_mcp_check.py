@@ -30,6 +30,8 @@ for line in sys.stdin:
         ok({"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "1"}})
     elif m == "tools/list":
         ok({"tools": TOOLS})
+    elif m == "resources/list":
+        ok({"resources": [{"uri": "ui://fake/answer.html", "mimeType": "text/html;profile=mcp-app"}]})
     elif m == "tools/call":
         name, args = msg["params"]["name"], msg["params"].get("arguments", {})
         if name == "t_read":
@@ -74,6 +76,18 @@ class McpCheckTest(unittest.TestCase):
 
     def failed(self, result):
         return {s["id"] for s in result["steps"] if not s["pass"]}
+
+    def test_a_request_that_is_not_a_tool_call_is_checked_like_one(self):
+        steps = [
+            {"id": "read", "tool": "t_read", "args": {"id": "a"}, "expect": {"has": ["thing"]}},
+            {"id": "list", "tool": "t_list", "args": {}},
+            {"id": "app", "method": "resources/list", "params": {}, "expect": {"says": ["ui://fake/answer.html"], "has": ["resources.0.uri"]}},
+            {"id": "app-missing", "method": "resources/list", "params": {}, "expect": {"says": ["ui://other.html"]}},
+            {"id": "no-method", "method": "resources/nope", "params": {}},
+        ]
+        code, result, _ = self.run_check(journey={"steps": steps, "waived": {}})
+        self.assertEqual(code, 1)
+        self.assertEqual(self.failed(result), {"app-missing", "no-method"})
 
     def test_a_sound_server_passes_with_a_picture_of_every_step(self):
         code, result, out = self.run_check()
