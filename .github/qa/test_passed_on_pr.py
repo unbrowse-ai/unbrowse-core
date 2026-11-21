@@ -109,8 +109,9 @@ class WhatItReads(unittest.TestCase):
         self.assertIn("tree=$(git rev-parse 'HEAD^{tree}')\n          echo \"tree=$tree\" >> \"$GITHUB_OUTPUT\"", slice_job)
         self.assertIn("name: gate-bank-slice-${{ steps.verdict.outputs.tree || github.sha }}", slice_job)
         self.assertEqual(pp.WORKFLOW, ".github/workflows/pr-agent-checks.yml")
-        # Its last job is green only when every agent check passed: that is the conclusion a hit needs.
-        self.assertIn('length == 7 and (to_entries | all(.value.result == "success"))', workflow)
+        # Its last job is green only when every agent check passed: that is the conclusion a hit needs. Eight needs since
+        # the place job joined them (#787).
+        self.assertIn('length == 8 and (to_entries | all(.value.result == "success"))', workflow)
 
 
 class Main(unittest.TestCase):
