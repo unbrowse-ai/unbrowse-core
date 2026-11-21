@@ -231,6 +231,12 @@ jobs:
         run: |
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
+          # A debug node looks for its browser where it was built (browse.rs binary()); this build may come from another
+          # runner (Blacksmith's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
+          # checks come back "blocked: browser_missing" and its verdict still passes (staging QA 44917313753).
+          browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
+          test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
+          echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
       # The checks' own tests first: a checker that can't fail proves nothing (fake server, fake browser, no node).
       - name: Test the checks
         run: |
@@ -395,6 +401,12 @@ jobs:
         run: |
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
+          # A debug node looks for its browser where it was built (browse.rs binary()); this build may come from another
+          # runner (Blacksmith's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
+          # checks come back "blocked: browser_missing" and its verdict still passes (staging QA 44917313753).
+          browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
+          test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
+          echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
       # The npm package as npm ships it (pack-sdks.sh's steps, with no release manifest): built and packed from this
       # commit, unpacked where `npm install -g` would put it.
       - name: Pack the npm package
@@ -436,7 +448,8 @@ jobs:
             '.mcpServers.qa = {command: $py, args: ["-I", ($kit + "/qa_tools.py")], env: ((.mcpServers.unbrowse.env) + {
               QA_PROGRAMS: ($kit + "/bin"), QA_WINDOW: ($kit + "/bin/unbrowse-window"), QA_NPM_CLI: $npm, QA_SHOTS: ($ws + "/qa-shots"),
               QA_WORK: ($ws + "/qa-work"), QA_FIXTURES: ($kit + "/fixtures"), QA_CHROME: $chrome, UNBROWSE_HOME: $home,
-              PATH: env.PATH} + (if $display == "" then {} else {DISPLAY: $display} end))}' \
+              PATH: env.PATH} + (if $display == "" then {} else {DISPLAY: $display} end)
+              + (if env.UNBROWSE_BROWSER then {UNBROWSE_BROWSER: env.UNBROWSE_BROWSER} else {} end))}' \
             "$RUNNER_TEMP/unbrowse/mcp.json" > "$RUNNER_TEMP/unbrowse/qa-mcp.json"
           echo "QA_FIXTURES=$kit/fixtures" >> "$GITHUB_ENV"
 
@@ -528,14 +541,21 @@ jobs:
           EXECUTION: ${{ steps.claude.outputs.execution_file }}
         run: |
           mkdir -p "$RUNNER_TEMP/qa-out/shots"
-          [ -f qa-report.md ] || echo "Claude QA wrote no report: see the QA step's log." > qa-report.md
+          # The checklist says the repository root; a run that wrote its report into WORK instead (PR #792's run
+          # passed all 27 checks and put both files in qa-work/) is still read, never a link the agent planted.
+          for f in qa-report.md qa-verdict.json; do
+            if [ ! -e "$f" ] && [ -f "qa-work/$f" ] && [ ! -L "qa-work/$f" ]; then cp "qa-work/$f" "$f"; fi
+          done
+          wrote=yes
+          [ -f qa-report.md ] || { wrote=no; echo "Claude QA wrote no report: its last words are in qa-cost.json's result." > qa-report.md; }
           cp qa-report.md "$RUNNER_TEMP/qa-out/qa-report.md"
           cp qa-verdict.json "$RUNNER_TEMP/qa-out/qa-verdict.json" 2>/dev/null || echo '{"pass": false, "checks": []}' > "$RUNNER_TEMP/qa-out/qa-verdict.json"
           # What the run cost, from the CLI's stream: its result event alone, never the conversation. When the
-          # run ended in an error, its first words say why (a spent or expired token says so here).
+          # run ended in an error, or ended without a report (PR #789's run stopped after check 26 with no word of
+          # why), its last words say why (a spent or expired token says so here), scrubbed below like the report.
           if [ -n "$EXECUTION" ] && [ -f "$EXECUTION" ]; then
-            jq -sc '[.[] | select(.type == "result")] | last | {type, subtype, is_error, total_cost_usd, num_turns, duration_ms, usage,
-              result: (if .is_error then ((.result // "") | tostring | .[0:300]) else null end)}' "$EXECUTION" > "$RUNNER_TEMP/qa-out/qa-cost.json" || true
+            jq -sc --arg wrote "$wrote" '[.[] | select(.type == "result")] | last | {type, subtype, is_error, total_cost_usd, num_turns, duration_ms, usage,
+              result: (if .is_error or $wrote == "no" then ((.result // "") | tostring | .[0:600]) else null end)}' "$EXECUTION" > "$RUNNER_TEMP/qa-out/qa-cost.json" || true
           fi
           cp "$RUNNER_TEMP"/tool-choice/*.md "$RUNNER_TEMP"/tool-choice/*.json "$RUNNER_TEMP/qa-out/" 2>/dev/null || true
           # The terminal's and the window's own pictures, a PNG per step (qa_tools.py), and their log.

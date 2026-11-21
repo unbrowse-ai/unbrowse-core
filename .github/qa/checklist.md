@@ -171,7 +171,7 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     `ask` (drawn twelve seconds on, while the ask waits), then at once `unbrowse_browse` in `qa-w` with `["ask_owner", "qa: please sign in (no one will answer)",
     "--timeout", "15"]`. The ask reaches the window: its reply is `owner: no_answer` after about fifteen seconds (no one
     pressed anything), not check 7's "no Unbrowse window is open". The picture taken while it waited shows the window
-    with the agent's ask. Then `["close"]` in `qa-w` and `window` `close`.
+    with the agent's ask: a note naming the agent and the site (`qa needs you on the-internet.herokuapp.com`). Then `["close"]` in `qa-w` and `window` `close`.
     Journeys: ask-owner-in-window.
 
 ## Pictures
@@ -186,7 +186,7 @@ picture every call themselves and say where: put the last picture a check made i
 
 ## Report
 
-Write two files in the working directory:
+Write two files in the folder you started in, the repository root (not `WORK`: the job reads them from the root):
 
 - `qa-report.md`: a short report for the pull request. One line per check, `pass`, `fail`, `blocked` or `not run`,
   and for anything but `pass` the reply that shows why (trimmed). End with one line: what an owner should look at
