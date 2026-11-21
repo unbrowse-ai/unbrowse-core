@@ -876,7 +876,7 @@ export interface AgentPrimitives {
       goal?: string;
       /** One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client. */
       session?: string;
-      /** ask_owner only: ms its call waits for the owner before answering still_working (45000 unsaid, max 300000); the owner's wait goes on. */
+      /** ask_owner: ms before still_working; 45000 unsaid. */
       wait_ms?: number;
     };
     result: BrowseReply;
