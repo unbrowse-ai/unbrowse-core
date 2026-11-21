@@ -3682,6 +3682,10 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
                 if !c.has_its_arguments(&a) {
                     return Err(OwnerError::Failed(format!("{cmd} is missing an argument it needs: nothing was done")));
                 }
+                // A malformed entry id is refused by name before the dialog, not after the owner said yes.
+                if a.get("entry").is_some() {
+                    entry_arg(&a, "entry")?;
+                }
                 owner_dialog::ask(node.key().ok(), question).await.map_err(OwnerError::Failed)?;
             }
             c.run(node, &a).await
