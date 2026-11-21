@@ -261,5 +261,18 @@ class Window(unittest.TestCase):
         self.assertFalse(qa_tools.window_alive())
 
 
+class ChildEnvTest(unittest.TestCase):
+    def test_the_terminal_is_told_where_the_browser_is_and_nothing_else_leaks(self):
+        # Check 23: a build unpacked on another runner finds its browser only by UNBROWSE_BROWSER.
+        qa_tools.ENV["UNBROWSE_BROWSER"] = "/runner/agent-browser"
+        qa_tools.ENV["GITHUB_TOKEN"] = "ghs_not_for_the_agent"
+        try:
+            env = qa_tools.child_env()
+        finally:
+            qa_tools.ENV.pop("UNBROWSE_BROWSER"); qa_tools.ENV.pop("GITHUB_TOKEN")
+        self.assertEqual(env["UNBROWSE_BROWSER"], "/runner/agent-browser")
+        self.assertNotIn("GITHUB_TOKEN", env)
+
+
 if __name__ == "__main__":
     unittest.main()

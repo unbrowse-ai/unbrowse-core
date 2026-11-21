@@ -373,7 +373,8 @@ jobs:
             '.mcpServers.qa = {command: $py, args: ["-I", ($kit + "/qa_tools.py")], env: ((.mcpServers.unbrowse.env) + {
               QA_PROGRAMS: ($kit + "/bin"), QA_WINDOW: ($kit + "/bin/unbrowse-window"), QA_NPM_CLI: $npm, QA_SHOTS: ($ws + "/qa-shots"),
               QA_WORK: ($ws + "/qa-work"), QA_FIXTURES: ($kit + "/fixtures"), QA_CHROME: $chrome, UNBROWSE_HOME: $home,
-              PATH: env.PATH} + (if $display == "" then {} else {DISPLAY: $display} end))}' \
+              PATH: env.PATH} + (if $display == "" then {} else {DISPLAY: $display} end)
+              + (if env.UNBROWSE_BROWSER then {UNBROWSE_BROWSER: env.UNBROWSE_BROWSER} else {} end))}' \
             "$RUNNER_TEMP/unbrowse/mcp.json" > "$RUNNER_TEMP/unbrowse/qa-mcp.json"
           echo "QA_FIXTURES=$kit/fixtures" >> "$GITHUB_ENV"
       - name: Tool choice setup
