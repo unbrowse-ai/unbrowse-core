@@ -204,7 +204,7 @@ class BrowseArgs(_BrowseArgsRequired, total=False):
     session: str
     """One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client."""
     wait_ms: int
-    """ask_owner only: ms its call waits for the owner before answering still_working (45000 unsaid, max 300000); the owner's wait goes on."""
+    """ask_owner: ms before still_working; 45000 unsaid."""
 
 
 class _BrowseReplyRequired(TypedDict):
