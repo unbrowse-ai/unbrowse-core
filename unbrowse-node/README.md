@@ -300,6 +300,8 @@ node that only earns needs a few cents once, for its identity.
 ```bash
 unbrowse-node wallet                     # the node's address, the linked owner wallet, the network and its gas
 unbrowse-node wallet address --copy      # the address alone, and on the clipboard
+unbrowse-node onboard                    # new here: start the node, passphrase, terms and sign-in, on this terminal
+unbrowse-node onboard status             # whether the node runs and is signed in (exit 0 only when both)
 unbrowse-node sign-in                    # sign in to the network (Privy on the site, or --wallet <address>)
 unbrowse-node share                      # what the node lists by itself, and why each route waits
 unbrowse-node network [on|off|light|full]
