@@ -35,7 +35,7 @@ jobs:
       pull-requests: read
     name: What this change reaches
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
       settlement: ${{ steps.scope.outputs.settlement }}
       engine: ${{ steps.scope.outputs.engine }}
@@ -51,7 +51,7 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
       # Skipped on hosted runners.
       - name: Tools the local runner may lack
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
         run: dpkg -s gh > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq gh > /dev/null; }
       - id: scope
         env:
@@ -81,7 +81,7 @@ jobs:
     # papers/ is a byte copy of unbrowse-papers' built files; this fails on a hand edit or a file it doesn't map.
     name: Papers are copies
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,7 +96,7 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
       # Skipped on hosted runners.
       - name: Tools the local runner may lack
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
         run: dpkg -s python3-yaml > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml > /dev/null; }
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -121,7 +121,7 @@ jobs:
       contents: read
     name: SDK (TypeScript)
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: unbrowse-sdk/typescript
@@ -152,7 +152,7 @@ jobs:
     # Then the Hermes plugin's tests, against the Python SDK in this checkout. Python's standard library only.
     name: Agent plugins
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -177,7 +177,7 @@ jobs:
     # is asked.
     name: Route x-ray
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -191,7 +191,7 @@ jobs:
     # didn't start, and keeps the evidence through cleanup. Standard library only; no node is built or started.
     name: Verify skill CLI
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -206,7 +206,7 @@ jobs:
     # gates must keep doing. Standard library only; nothing is built, started or fetched.
     name: Requirements held by the source
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -218,7 +218,7 @@ jobs:
       contents: read
     name: SDK (Python ${{ matrix.python }})
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     strategy:
       matrix:
         python: ["3.9.25", "3.13.18"]
@@ -251,7 +251,7 @@ jobs:
       contents: read
     name: Browser dashboard
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: unbrowse-browser/packages/dashboard
@@ -259,11 +259,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.2
-        with:
-          bun-version: 1.4.3
-      # The dashboard's rules are plain modules, so their tests need no install.
-      - run: bun test src
+      # Since #773 the dashboard is upstream agent-browser v0.43.0's, unchanged: its chat history, session settings and
+      # lifecycle edits, and the tests of them, went with the old fork (unbrowse-browser/FORK.md). Upstream's own CI
+      # builds it (its "Dashboard" job). What is ours to hold here is that it stays upstream's: no line of the fork in
+      # it. `bun test src` found no test file and failed every run since.
+      - name: The dashboard is upstream's, with no fork line in it
+        run: |
+          if grep -rn "Unbrowse fork" . ; then echo "::error::A fork line in the dashboard: fork code lives in cli/src/native/unbrowse/ (FORK.md)"; exit 1; fi
+          version=$(jq -r .version package.json)
+          fork=$(grep -o '\*\*v[0-9][0-9.]*\*\*' ../../FORK.md | head -1 | tr -d '*v')
+          [ -n "$fork" ] && [ "$version" = "$fork" ] || { echo "::error::dashboard $version, FORK.md upstream v$fork"; exit 1; }
+          echo "dashboard $version, as upstream v$fork"
 
   engine:
     permissions:
@@ -271,7 +277,7 @@ jobs:
     name: Browser engine (${{ matrix.part }})
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true')) }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     # Two halves side by side (UNB-235): the engine with its walks and the CLI's own tests (8.5 minutes on staging
     # 549788a0), and the CLI's tests in a real browser (9 minutes). One job ran both, 18 minutes. Both halves keep the
     # one job's cache: rust-cache keys a job by its id, and a matrix shares the id.
@@ -290,7 +296,7 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it. Each
       # workspace's target/ lives in the pool's shared cache, so rust-cache is skipped there. Skipped on hosted runners.
       - name: Tools and cargo cache on the local runner pool
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
         run: |
           dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
           for w in unbrowse-node/crates/browser unbrowse-browser/cli; do
@@ -302,7 +308,7 @@ jobs:
           toolchain: 1.99.1
       # Saved by the half that builds both workspaces' tests, so the cache never holds only half of them.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: runner.environment != 'self-hosted'
+        if: (runner.environment != 'self-hosted' || startsWith(runner.name, 'blacksmith-'))
         with:
           save-if: ${{ matrix.part == 'engine' }}
           workspaces: |
@@ -323,13 +329,20 @@ jobs:
       # Upstream's own suite, as upstream runs it, plus the fork's module (`cli/src/native/unbrowse/`). What the node
       # needs of the browser in a real one (the capture log, a secret named, a replay) is the node job's learn_shop
       # and replay_shop tests.
+      # Upstream runs this suite optimised (`--profile ci`); here it is a debug build, sharing the cache above, whose
+      # frames are larger: `test_a_confirmed_launch_keeps_the_allowed_domains_it_was_parked_with` overflowed the 2 MiB
+      # test thread stack (run 44902930272). The same tests, with the stack an optimised build doesn't need.
       - name: Test the CLI
         if: matrix.part == 'engine'
         working-directory: unbrowse-browser/cli
+        env:
+          RUST_MIN_STACK: "16777216"
         run: cargo test --locked
       - name: Test the fork's module
         if: matrix.part == 'browser'
         working-directory: unbrowse-browser/cli
+        env:
+          RUST_MIN_STACK: "16777216"
         run: cargo test --locked -- "unbrowse::"
 
   node:
@@ -338,7 +351,7 @@ jobs:
     name: Node
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
-    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
+    runs-on: blacksmith-6vcpu-macos-latest
     defaults:
       run:
         working-directory: unbrowse-node
@@ -415,8 +428,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: Linux, runner: [self-hosted, linux, x64] }
-          - { os: Windows, runner: windows-2025 }
+          - { os: Linux, runner: blacksmith-4vcpu-ubuntu-2204 }
+          - { os: Windows, runner: blacksmith-4vcpu-windows-2025 }
     runs-on: ${{ matrix.runner }}
     env:
       AGENT_BROWSER_NO_SANDBOX: "1"
@@ -430,7 +443,7 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it. Each
       # workspace's target/ lives in the pool's shared cache, so rust-cache is skipped there. Skipped on hosted runners.
       - name: Tools and cargo cache on the local runner pool
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
         run: |
           dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
           for w in unbrowse-node unbrowse-browser/cli; do
@@ -449,7 +462,7 @@ jobs:
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: runner.environment != 'self-hosted'
+        if: (runner.environment != 'self-hosted' || startsWith(runner.name, 'blacksmith-'))
         with:
           workspaces: |
             unbrowse-node -> target
@@ -487,7 +500,7 @@ jobs:
     name: Window (nanoui)
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true')) }}
-    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
+    runs-on: blacksmith-6vcpu-macos-latest
     defaults:
       run:
         working-directory: unbrowse-node/window
@@ -506,7 +519,7 @@ jobs:
       contents: read
     name: Telemetry worker
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: unbrowse-telemetry
@@ -524,7 +537,7 @@ jobs:
       contents: read
     name: RPC gateway
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: unbrowse-rpc
@@ -545,7 +558,7 @@ jobs:
     name: Settlement contracts
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true')) }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     env:
       FOUNDRY_VERSION: v1.8.5
     defaults:
@@ -598,7 +611,7 @@ jobs:
     name: Route-coin spec, part ${{ matrix.part }}${{ matrix.shard != '1/1' && format(' ({0})', matrix.shard) || '' }}
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true')) }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: read
     strategy:
@@ -634,7 +647,7 @@ jobs:
     name: Route-coin spec
     needs: coins-spec
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core') }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions: {}
     steps:
       - env:

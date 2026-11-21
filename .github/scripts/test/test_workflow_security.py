@@ -40,16 +40,15 @@ def _evaluate(expr, draft, same_repo):
     return eval(expr, {"__builtins__": {}})  # noqa: S307: only and/or/not/True/False/==/!= and brackets reach here
 
 
-# UNB-166: jobs run on Lewis's own machines (the local runner pool: [self-hosted, linux, x64] podman slots on the Steam
-# Machine, [self-hosted, macos, arm64] on his Macs). A pool job's `if` opens with this, so a fork's pull request never
-# reaches one; on a push or a dispatch it is true.
+# UNB-166: agent jobs may run on Lewis's own machines (the local runner pool: [self-hosted, linux, x64] podman slots on
+# the Steam Machine, [self-hosted, macOS, ARM64, lewis-mbp] on his Mac). A pool job's `if` opens with this, so a fork's
+# pull request never reaches one; on a push or a dispatch it is true.
 SAME_REPO_GUARD = "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
-# A job that must run for a fork's pull request too (pr-agent-checks' verdict) picks its machine with this instead.
-FORK_TO_HOSTED = "${{ github.event.pull_request.head.repo.full_name == github.repository && fromJSON('[\"self-hosted\", \"linux\", \"x64\"]') || 'ubuntu-24.04' }}"
-# A macOS job runs where the repository variable MAC_RUNNER says (the pool's Mac slots, once one exists), else on a
-# Blacksmith Mac. The variable can send it to the pool, so it is held to every pool rule: the fork guard below, and
-# nothing built for users (release.yml and updates.yml never read it).
-MAC_RUNNER = "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}"
+# A job reaches the pool only through its workflow's `place` job (.github/scripts/place_jobs.py), which hands out a free
+# local runner and otherwise a Blacksmith machine. Such a job can be on the pool, so it is held to every pool rule.
+PLACED = re.compile(r"^\$\{\{ fromJSON\(needs\.place\.outputs\.(\w+)\) \}\}$")
+# Hosted machines: Blacksmith's and GitHub's. Every other job (build, unit, lint, coverage) runs on one of these.
+HOSTED = re.compile(r"^(blacksmith-\d+vcpu-(ubuntu-\d{4}(-arm)?|macos-[\w.]+|windows-\d{4})|ubuntu-[\d.]+(-arm)?|macos-[\d.]+|windows-\d{4})$")
 # Environments holding the keys that sign what users install, or publish it.
 SHIP_ENVIRONMENTS = {"release", "targets-cosign"}
 # Workflows whose builds users install (installers.yml: the draft release's installers; installers-device-test.yml:
@@ -68,7 +67,8 @@ def _runners(job):
 
 
 def _on_the_pool(runner):
-    return runner == MAC_RUNNER or "self-hosted" in (runner if isinstance(runner, list) else [str(runner)]) or "self-hosted" in str(runner)
+    """A job that can run on one of Lewis's machines: placed there, or naming a self-hosted label."""
+    return bool(PLACED.match(str(runner))) or "self-hosted" in (runner if isinstance(runner, list) else [str(runner)]) or "self-hosted" in str(runner)
 
 
 def _opens_with(cond, guard):
@@ -556,29 +556,58 @@ class WorkflowSecurityTest(unittest.TestCase):
                     continue
                 checked += 1
                 where = f"{path.name}:{name}"
-                if job.get("runs-on") == FORK_TO_HOSTED:
-                    continue
-                if job.get("runs-on") != MAC_RUNNER:
+                if not PLACED.match(str(job.get("runs-on"))):
                     self.assertNotIn("${{", str(job.get("runs-on")).replace("${{ matrix.runner }}", ""), f"{where}: a runs-on expression this test can't read")
                 cond = str(job.get("if", ""))
                 self.assertTrue(_opens_with(cond, SAME_REPO_GUARD) or _opens_with(cond, PR_GUARD), f"{where}: its `if` opens with the same-repository guard")
                 self.assertFalse(_runs_for_a_fork(cond), f"{where} runs for a fork's pull request")
-        self.assertGreater(checked, 30, "the pull-request workflows' pool jobs were found")
+        self.assertGreaterEqual(checked, 4, "the pull-request workflows' pool jobs were found")
 
-    def test_every_macos_job_reads_the_mac_runner_variable(self):
-        # A macOS job named for the pool's Mac slots waits for ever when no Mac is in the pool, and the run never
-        # ends (20 to 21 Nov 2026). Each one reads MAC_RUNNER instead, which falls back to a hosted Mac.
-        found = 0
+    def test_no_job_waits_on_a_local_runner_without_a_fallback(self):
+        # A job named for a local runner waits for ever when that runner is asleep, offline or busy, and the run never
+        # ends: 0 of 43 pull requests into staging went green on the pool (20 to 21 Nov 2026, UNB-166). Every job runs
+        # on a hosted machine, or is placed by its workflow's `place` job, which falls back to Blacksmith.
+        placed = 0
         for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             if path.name in SHIPS_TO_USERS:
                 continue
-            for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
+            doc = yaml.safe_load(path.read_text())
+            jobs = doc.get("jobs") or {}
+            outputs = ((jobs.get("place") or {}).get("outputs")) or {}
+            for name, job in jobs.items():
+                where = f"{path.name}:{name}"
                 for runner in _runners(job):
-                    if runner == MAC_RUNNER:
-                        found += 1
+                    if runner is None and "uses" in job:
+                        continue
+                    m = PLACED.match(str(runner))
+                    if m:
+                        placed += 1
+                        self.assertIn(m.group(1), outputs, f"{where}: its workflow's place job has no output for it")
+                        needs = job.get("needs") or []
+                        self.assertIn("place", [needs] if isinstance(needs, str) else needs, f"{where}: needs place")
                     else:
-                        self.assertNotRegex(str(runner).lower(), r"macos", f"{path.name}:{name} names a Mac runner itself")
-        self.assertGreaterEqual(found, 11, "the macOS jobs were found")
+                        self.assertRegex(str(runner), HOSTED, f"{where} runs on {runner}, which has no fallback")
+            if "place" in jobs:
+                place = jobs["place"]
+                self.assertRegex(str(place.get("runs-on")), HOSTED, f"{path.name}: the place job runs on a hosted machine")
+                self.assertEqual(place.get("permissions"), {"actions": "read", "contents": "read"}, f"{path.name}: place reads only")
+        self.assertGreaterEqual(placed, 11, "the placed agent jobs were found")
+
+    def test_every_agent_job_is_placed(self):
+        # The agent and simulation jobs (a model, a simulated user, the task bank) are the ones that may use Lewis's
+        # runners; build, unit, lint and coverage run on Blacksmith, side by side.
+        agents = {
+            "pr-agent-checks.yml": {"check", "qa", "skills", "slice"},
+            "qa.yml": {"check", "qa", "skills"},
+            "bank.yml": {"hard-sites", "writes"},
+            "gate-bank.yml": {"bank"},
+            "claude-review.yml": {"review"},
+            "sdk-polish.yml": {"polish"},
+        }
+        for name, ids in agents.items():
+            jobs = yaml.safe_load((ROOT / ".github/workflows" / name).read_text())["jobs"]
+            got = {j for j, job in jobs.items() if PLACED.match(str(job.get("runs-on")))}
+            self.assertEqual(got, ids, name)
 
     def test_the_fork_guard_check_can_fail(self):
         # Positive controls for the test above.
@@ -592,8 +621,12 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertTrue(_runs_for_a_fork("github.event_name == 'pull_request'"))
         self.assertTrue(_on_the_pool(["self-hosted", "linux", "x64"]))
         self.assertFalse(_on_the_pool("ubuntu-24.04"))
-        self.assertTrue(_on_the_pool(MAC_RUNNER))
+        self.assertTrue(_on_the_pool("${{ fromJSON(needs.place.outputs.qa) }}"))
         self.assertFalse(_on_the_pool("blacksmith-6vcpu-macos-latest"))
+        self.assertNotRegex("${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}", HOSTED)
+        self.assertNotRegex("self-hosted", HOSTED)
+        self.assertRegex("blacksmith-4vcpu-ubuntu-2204", HOSTED)
+        self.assertRegex("ubuntu-22.04-arm", HOSTED)
 
     def test_nothing_built_signed_or_published_for_users_runs_on_the_local_pool(self):
         # UNB-166: the pool runs pull-request code and shares a cargo cache across jobs, so a release build, a signing
