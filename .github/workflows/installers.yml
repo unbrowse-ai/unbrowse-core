@@ -122,7 +122,7 @@ jobs:
         name: Build Unbrowse.app
         working-directory: unbrowse-node/window
         # A bundle's version is numbers alone (CFBundleShortVersionString): a prerelease's is its X.Y.Z.
-        run: zig build app -Doptimize=ReleaseSafe -Dversion="${VERSION%%-*}"
+        run: zig build app -Doptimize=ReleaseSafe -Dcpu=baseline -Dversion="${VERSION%%-*}"
       - if: startsWith(matrix.platform, 'darwin')
         name: Pack the disk image (signed ad hoc)
         run: |
@@ -132,7 +132,9 @@ jobs:
       - if: ${{ !startsWith(matrix.platform, 'darwin') }}
         name: Build the window
         working-directory: unbrowse-node/window
-        run: zig build -Doptimize=ReleaseSafe
+        # -Dcpu=baseline: Zig builds for the build machine's own processor unless told, and a window built for a newer
+        # one dies on start with an illegal instruction on an older one (0xc000001d on Windows runners, Nov 2026).
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
       - if: ${{ !startsWith(matrix.platform, 'darwin') }}
         name: Pack the programs
         run: sh .github/scripts/package-programs.sh "$VERSION" "${{ matrix.platform }}" dist
