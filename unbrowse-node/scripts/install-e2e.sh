@@ -102,14 +102,60 @@ until proof && [ -s "$HOME/.unbrowse/owner.token" ]; do
   kill -0 "$pid" 2>/dev/null || fail "the node exited"
   sleep 0.5
 done
-# The owner's token goes in a header file, never on a command line.
-umask 077
-printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$(cat "$HOME/.unbrowse/owner.token")" > "$work/owner.headers"
-owner() { curl -sS -X POST -H @"$work/owner.headers" --data-binary "$2" "$UNBROWSE_NODE/owner/$1"; }
+# The window's call, signed as the window signs it (`unbrowse_core::signed`): the owner's token names itself by its key
+# and signs each request, and is never sent. Python has no Keccak-256, so it is here, from the spec.
+cat > "$work/owner.py" <<'PY'
+import hashlib, hmac, json, os, sys, time, urllib.error, urllib.request
+RC = [0x1, 0x8082, 0x800000000000808A, 0x8000000080008000, 0x808B, 0x80000001, 0x8000000080008081, 0x8000000000008009,
+      0x8A, 0x88, 0x80008009, 0x8000000A, 0x8000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+      0x8000000000008002, 0x8000000000000080, 0x800A, 0x800000008000000A, 0x8000000080008081, 0x8000000000008080,
+      0x80000001, 0x8000000080008008]
+ROT = [[0, 36, 3, 41, 18], [1, 44, 10, 45, 2], [62, 6, 43, 15, 61], [28, 55, 25, 21, 56], [27, 20, 39, 8, 14]]
+M = (1 << 64) - 1
+def rol(v, n):
+    return ((v << n) | (v >> (64 - n))) & M if n else v
+def keccak256(data):
+    a = [[0] * 5 for _ in range(5)]
+    rate = 136
+    data = bytearray(data) + b"\x01" + b"\x00" * ((-len(data) - 1) % rate)
+    data[-1] |= 0x80
+    for off in range(0, len(data), rate):
+        for i in range(rate // 8):
+            a[i % 5][i // 5] ^= int.from_bytes(data[off + 8 * i:off + 8 * i + 8], "little")
+        for rc in RC:
+            c = [a[x][0] ^ a[x][1] ^ a[x][2] ^ a[x][3] ^ a[x][4] for x in range(5)]
+            d = [c[(x - 1) % 5] ^ rol(c[(x + 1) % 5], 1) for x in range(5)]
+            a = [[a[x][y] ^ d[x] for y in range(5)] for x in range(5)]
+            b = [[0] * 5 for _ in range(5)]
+            for x in range(5):
+                for y in range(5):
+                    b[y][(2 * x + 3 * y) % 5] = rol(a[x][y], ROT[x][y])
+            a = [[b[x][y] ^ (~b[(x + 1) % 5][y] & b[(x + 2) % 5][y]) for y in range(5)] for x in range(5)]
+            a[0][0] ^= rc
+    return b"".join(a[i % 5][i // 5].to_bytes(8, "little") for i in range(4))
+assert keccak256(b"").hex() == "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+home, base, cmd, body = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].encode()
+token = open(home + "/.unbrowse/owner.token").read().strip()
+authority = base.split("://", 1)[1].rstrip("/").lower()
+target = "/owner/" + cmd
+t, nonce = str(int(time.time())), os.urandom(16).hex()
+parts = [b"unbrowse/request/v2", b"POST", authority.encode(), target.encode(), hashlib.sha256(body).hexdigest().encode(), t.encode(), nonce.encode()]
+sig = hmac.new(token.encode(), b"\n".join(parts), hashlib.sha256).hexdigest()
+req = urllib.request.Request(base + target, data=body, method="POST", headers={
+    "content-type": "application/json", "x-unbrowse-key": keccak256(b"unbrowse/node-key\n" + token.encode()).hex(),
+    "x-unbrowse-time": t, "x-unbrowse-nonce": nonce, "x-unbrowse-signature": sig})
+try:
+    with urllib.request.urlopen(req, timeout=300) as r:
+        sys.stdout.write(r.read().decode())
+except urllib.error.HTTPError as e:
+    sys.stdout.write(e.read().decode())
+    sys.exit(1)
+PY
+owner() { python3 -I "$work/owner.py" "$HOME" "$UNBROWSE_NODE" "$1" "$2"; }
 i=0
-until owner agents_list '{}' | grep -q '"index"'; do
+until owner agents_list '{}' > "$work/agents.json" 2>&1 && grep -q '"index"' "$work/agents.json"; do
   i=$((i + 1))
-  [ "$i" -lt 120 ] || fail "the node made no first agent key"
+  [ "$i" -lt 120 ] || fail "the node made no first agent key: $(head -c 400 "$work/agents.json")"
   sleep 0.5
 done
 
