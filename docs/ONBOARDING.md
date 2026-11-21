@@ -128,6 +128,15 @@ page's address to open on any device, and `unbrowse-node sign-in --key-file <pat
 keeps in a file of their own (`chmod 600`), here, with nothing else to open. The flow is one module the shell and any
 other front end share (`unbrowse-node/app/src/login.rs`).
 
+**From nothing to signed in, on one terminal.** `unbrowse-node onboard` walks a new owner through every step with no
+window: it starts the node if none runs here (in the background, its output in `node.log` in the node's home), sets
+the owner passphrase where the machine has no screen (offered where it has one), shows the terms and takes them when
+`accept` is typed (`--keep-off` keeps the node off the peer network), asks how to sign in (the website, a wallet key
+file, or a wallet that signs elsewhere, whose signature is pasted back), and answers the node's question for the
+owner's yes on the same terminal. A step done already is skipped, so running it again carries on where it stopped.
+`unbrowse-node onboard status` says where each step stands, and exits 0 only when the node runs and is signed in
+(`unbrowse-node/app/src/onboard.rs`).
+
 **Advanced: the account underneath, and bringing your own.** The account is a wallet Privy keeps for you, and the
 message it signs is a plain EIP-191 one, so any wallet signs it on any chain. To use a wallet of your own instead,
 `unbrowse-node sign-in --wallet <address>` prints the message and the nonce, and `--nonce … --signature …` links it
