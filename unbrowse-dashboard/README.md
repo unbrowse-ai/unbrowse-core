@@ -15,7 +15,9 @@ Staging: https://unbrowse-dashboard-staging.$CF_WORKERS_SUBDOMAIN.workers.dev (`
 | Minutes per run | all five, with CI | the run's start and end |
 
 QA and Gate bank call `.github/workflows/dashboard-post.yml` from their last job; CI, Coverage and Bank take pull requests or
-change often, so `.github/workflows/dashboard.yml` posts them on `workflow_run`. Pull request runs are never posted.
+change often, so `.github/workflows/dashboard.yml` posts them on `workflow_run`, one post per run that ended (a post
+is one run's record), and the nightly `Fresh seeds` run with them (its conclusion and minutes). Pull request runs are
+never posted.
 The repository secret `DASHBOARD_INGEST_KEY` signs each post (HMAC-SHA256 over `<unix time>.<body>`, `src/lib/sign.mjs`).
 
 ## Commands
