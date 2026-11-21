@@ -280,9 +280,9 @@ def render(target, script, wait):
     program = window_program()
     if not program:
         return f"the window isn't built on this runner ({ENV.get('QA_WINDOW')})"
-    cmd = [program, f"--nanoui-snapshot={target}", f"--nanoui-wait={wait:g}"]
-    if script:
-        cmd.append("--nanoui-script=" + ";".join(script))
+    # The window asks the node for a screen's words when it first draws it: a few seconds of its event loop first, so
+    # what a person would see after a moment (the terms, the node's numbers) is there before the first step.
+    cmd = [program, f"--nanoui-snapshot={target}", f"--nanoui-wait={wait:g}", "--nanoui-script=" + ";".join(["live:3", *script])]
     try:
         done = subprocess.run(cmd, env={**child_env(), "HOME": str(owner_home())}, capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=wait + 120, check=False)  # fmt: skip
@@ -337,15 +337,20 @@ def window(args):
         script = STATE.setdefault("script", [])
         if len(script) >= MAX_STEPS:
             return True, f"refused: {MAX_STEPS} steps in one window; close it and open it again"
-        tried = [*script, step, "live:2"]
         n, target = step_file(f"window-{label}")
-        why = render(target, tried, wait)
-        log_step({"n": n, "tool": "window", "action": f"{action} {step.split(':', 1)[1]}", "name": label, "alive": window_alive(), "picture": None if why else target.name})
-        if why:
+        why = render(target, [*script, step, "live:2"], wait)
+        fresh = False
+        if why and script:
+            # Each picture is a new run of the window from where it opens, the steps so far done again. A step that
+            # changed the node (Open my node on the terms) is gone from where it opens now: the new step alone, then.
+            fresh = render(target, [step, "live:2"], wait) is None
+        log_step({"n": n, "tool": "window", "action": f"{action} {step.split(':', 1)[1]}", "name": label, "alive": window_alive(), "picture": target.name if fresh or not why else None})
+        if why and not fresh:
             return True, f"{action} didn't happen: {why}"
-        script.append(step)
-        script.append("live:2")
-        return False, f"done: {step}; picture: {target}"
+        if fresh:
+            script.clear()
+        script.extend([step, "live:2"])
+        return False, f"done: {step}" + (" (from the window as it opens now: the earlier steps changed the node)" if fresh else "") + f"; picture: {target}"
     if action == "shot":
         after = min(float(args.get("after_s") or 0), 120)
         if after > 0:
