@@ -28,6 +28,8 @@ case "$os" in
       say INSTALL_OK
     else say "INSTALL_FAIL"; fail=1; fi
     open /Applications/Unbrowse.app
+    reopen() { osascript -e 'quit app "Unbrowse"' || true; sleep 3; open /Applications/Unbrowse.app; }
+    running() { pgrep -lf Unbrowse.app || true; }
     node=/Applications/Unbrowse.app/Contents/MacOS/unbrowse-node
     home=$HOME
     shot() { screencapture -x "$out/macos-$1.png"; }
@@ -44,6 +46,11 @@ case "$os" in
     else say "INSTALL_FAIL"; ls -la "$LOCALAPPDATA/Programs/Unbrowse" 2>&1 | tee -a "$out/result.txt"; fail=1; fi
     # The Start menu entry, as a person clicks it.
     powershell -NoProfile -Command "Start-Process -FilePath \"\$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Unbrowse.lnk\""
+    reopen() {
+      taskkill //IM unbrowse-window.exe //F || true; sleep 3
+      powershell -NoProfile -Command "Start-Process -FilePath \"\$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Unbrowse.lnk\""
+    }
+    running() { powershell -NoProfile -Command "Get-Process unbrowse-window,unbrowse-node -ErrorAction SilentlyContinue | Format-Table Id,ProcessName,SessionId,MainWindowTitle,MainWindowHandle -AutoSize | Out-String -Width 200"; }
     node="$LOCALAPPDATA/Programs/Unbrowse/unbrowse-node.exe"
     home=$USERPROFILE
     shot() {
@@ -75,6 +82,8 @@ exec $exec_line
 EOF
     chmod +x "$session"
     (cd ~ && nohup dbus-run-session "$session" >"$out/window.log" 2>&1 &)
+    reopen() { pkill -x unbrowse-window || true; sleep 2; (cd ~ && nohup dbus-run-session "$session" >>"$out/window.log" 2>&1 &); }
+    running() { pgrep -a unbrowse || true; }
     node=/usr/bin/unbrowse-node
     home=$HOME
     shot() { DISPLAY=:9 import -window root "$out/linux-$1.png" || true; }
@@ -105,8 +114,12 @@ else say "LOCAL_MCP_FAIL"; head -c 400 "$out/mcp-initialize.json" "$out/mcp-tool
 
 # The screen after the terms, where a person connects their agents and the remote MCP address. A person presses "Open
 # my node"; the test accepts the terms with the node's own command instead (no clicks on a runner), then looks.
+# The window reads the terms when it opens, so it is opened again after.
+running | tee "$out/running.txt"
 "$node" terms accept >"$out/terms.txt" 2>&1 || true
-sleep 8
+reopen
+sleep 10
+running | tee -a "$out/running.txt"
 shot after-terms
 
 [ "$fail" = 0 ] && say DEVICE_TEST_OK || say DEVICE_TEST_FAIL
