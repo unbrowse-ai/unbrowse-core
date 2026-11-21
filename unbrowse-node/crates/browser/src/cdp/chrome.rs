@@ -313,15 +313,40 @@ fn xvfb_applicable(options: &LaunchOptions) -> bool {
     !options.effectively_headless()
 }
 
+/// The number of a display on this machine (`:99`, `:0.0`, `unix:1`); `None` for one on another host, which is not
+/// this machine's to ask.
+#[cfg(any(target_os = "linux", test))]
+fn local_display_number(display: &str) -> Option<u32> {
+    let (host, rest) = display.rsplit_once(':')?;
+    if !(host.is_empty() || host == "unix") {
+        return None;
+    }
+    rest.split('.').next()?.parse().ok()
+}
+
+/// Whether an X server answers at `display`. A display on this machine is asked the way an X client asks it: its
+/// socket, by name or by file, takes a connection. One on another host is taken to answer; Chrome finds out itself.
+#[cfg(target_os = "linux")]
+fn display_answers(display: &str) -> bool {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixStream};
+    let Some(number) = local_display_number(display) else { return true };
+    let socket = format!("/tmp/.X11-unix/X{number}");
+    UnixStream::connect(&socket).is_ok()
+        || SocketAddr::from_abstract_name(socket.as_bytes()).is_ok_and(|named| UnixStream::connect_addr(&named).is_ok())
+}
+
 #[cfg(target_os = "linux")]
 fn maybe_start_xvfb(options: &LaunchOptions) -> Option<XvfbServer> {
     if !xvfb_applicable(options) {
         return None;
     }
-    if std::env::var("DISPLAY")
-        .map(|d| !d.is_empty())
-        .unwrap_or(false)
-    {
+    // A display is taken at its word only while something answers on it: a `DISPLAY` left naming a server that
+    // never started, or has gone, is no display, and Chrome would exit on it. Where a Wayland display is named
+    // too, Chrome may open its window there, so the choice stays Chrome's.
+    let named = std::env::var("DISPLAY").ok().filter(|d| !d.is_empty());
+    let wayland = std::env::var("WAYLAND_DISPLAY").is_ok_and(|w| !w.is_empty());
+    if named.is_some_and(|d| wayland || display_answers(&d)) {
         return None;
     }
     if options.no_xvfb {
@@ -1208,6 +1233,10 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
             }
             Err(e) => {
                 last_err = e;
+                // No display is the machine's answer, and the same at every attempt.
+                if last_err.starts_with(NO_DISPLAY) {
+                    break;
+                }
                 if attempt < max_attempts {
                     // Use write! instead of eprintln! to avoid panicking
                     // if the daemon's stderr pipe is broken (parent dropped it).
@@ -1605,7 +1634,29 @@ fn said_of_lock(user_data_dir: &Path, error: String) -> String {
     )
 }
 
+/// How a launch that was asked for a window, on a machine with no display to open it on, starts what it says: one
+/// plain line ahead of Chrome's own, which name a source file and `$DISPLAY` and nothing a caller can act on.
+pub const NO_DISPLAY: &str = "a window was asked for and this machine has no display to open it on";
+
+/// Chrome's last words when its window found no display.
+const CHROME_FOUND_NO_DISPLAY: &str = "Missing X server or $DISPLAY";
+
+/// What this process's environment names for a display, for [`NO_DISPLAY`]: the launch already tried to stand a
+/// private Xvfb in for one that is missing (`maybe_start_xvfb`), so reaching here means none started either.
+fn display_named() -> String {
+    match std::env::var("DISPLAY").ok().filter(|d| !d.is_empty()) {
+        Some(display) => format!("Chrome could open none at DISPLAY={display}"),
+        None => "DISPLAY is not set, and no Xvfb was started to stand in for one".to_string(),
+    }
+}
+
 fn chrome_launch_error(message: &str, stderr_lines: &[String]) -> String {
+    if let Some(said) = stderr_lines.iter().find(|l| l.contains(CHROME_FOUND_NO_DISPLAY)) {
+        return format!(
+            "{NO_DISPLAY}: {}. Start a display, install Xvfb (a headed launch starts its own), or ask for no window.\n{message}\nChrome stderr:\n  {said}",
+            display_named()
+        );
+    }
     let relevant: Vec<&String> = stderr_lines
         .iter()
         .filter(|l| {
@@ -3088,6 +3139,32 @@ exec sleep 60"#,
         assert!(msg.contains("sandbox error"));
         assert!(msg.contains("Hint:"));
         assert!(msg.contains("--no-sandbox"));
+    }
+
+    /// A window with no display to open on is said in one plain line, first, with Chrome's own line kept after it.
+    #[test]
+    fn a_launch_with_no_display_says_so() {
+        let lines = vec![
+            "[1:1:ERROR:dbus/bus.cc:405] Failed to connect to the bus".to_string(),
+            "[1:1:ERROR:ui/ozone/platform/x11/ozone_platform_x11.cc:259] Missing X server or $DISPLAY".to_string(),
+            "[1:1:ERROR:ui/aura/env.cc:262] The platform failed to initialize.  Exiting.".to_string(),
+        ];
+        let msg = chrome_launch_error("Chrome exited early (exit code: 1) before its debugger answered", &lines);
+        assert!(msg.starts_with(NO_DISPLAY), "{msg}");
+        assert!(msg.contains("Xvfb") && msg.contains("Chrome exited early (exit code: 1)") && msg.contains("Missing X server or $DISPLAY"), "{msg}");
+        // Another failure is not read as one.
+        assert!(!chrome_launch_error("Chrome exited", &["Failed to move to new namespace: sandbox error".to_string()]).starts_with(NO_DISPLAY));
+    }
+
+    /// Only a display on this machine is asked whether it answers.
+    #[test]
+    fn a_display_on_this_machine_is_known_by_its_number() {
+        assert_eq!(local_display_number(":99"), Some(99));
+        assert_eq!(local_display_number(":0.0"), Some(0));
+        assert_eq!(local_display_number("unix:1"), Some(1));
+        assert_eq!(local_display_number("build-host:0"), None);
+        assert_eq!(local_display_number("wayland-0"), None);
+        assert_eq!(local_display_number(":"), None);
     }
 
     #[test]

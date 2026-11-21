@@ -95,7 +95,9 @@ async fn mint_rejects_challenges_and_preserves_attached_browser() {
         settle_ms: 100,
         ..Default::default()
     }).await.unwrap_err();
-    let endpoint = error.split("reconnect at ").nth(1).expect("handoff endpoint");
+    // What the walk said goes with the failure: a machine with no display for the window says so there
+    // (`cdp::chrome::NO_DISPLAY`), where a bare "no endpoint" sends its reader to the engine's source.
+    let endpoint = error.split("reconnect at ").nth(1).unwrap_or_else(|| panic!("a headed walk left at a door keeps its browser open and says where: {error}"));
     let client = agent_browser_core::cdp::client::CdpClient::connect(endpoint).await.unwrap();
     client.send_command("Target.getTargets", None, None).await.unwrap();
     let _ = client.send_command("Browser.close", None, None).await;
