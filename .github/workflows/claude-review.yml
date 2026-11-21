@@ -1,5 +1,5 @@
-# Claude reviews each pull request's code for bugs and posts what it finds inline (the code-review plugin; CLAUDE.md
-# and AGENTS.md are its rules). It reads the code; QA (qa.yml) is the one that runs it.
+# Claude reads each change pushed to staging for bugs and says what it finds on the pull request that carried it (and
+# on the run's summary). CLAUDE.md and AGENTS.md are its rules. It reads the code; QA (qa.yml) is the one that runs it.
 #
 # Needs the Claude GitHub App on the repository and a Claude credential as a repository secret, ANTHROPIC_API_KEY or
 # CLAUDE_CODE_OAUTH_TOKEN: `/install-github-app` in Claude Code does both. Without a credential the job says so and
@@ -22,7 +22,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-      id-token: write
     name: Claude review
     if: >-
       github.ref == 'refs/heads/staging'
@@ -63,12 +62,86 @@ jobs:
           TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
           TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
-      - if: steps.auth.outputs.ok == 'true'
-        uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed # v1.0.271
-        with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude_code_oauth_token: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          plugin_marketplaces: "https://github.com/anthropics/claude-code.git#ce6cb8ee39759afb5d8bf2e3fd26582f575e9095"
-          plugins: "code-review@claude-code-plugins"
-          prompt: "/code-review:code-review"
-          claude_args: '--allowedTools "mcp__github_inline_comment__create_inline_comment"'
+      # The change this push carried, as one diff, asked of GitHub: the checkout is one commit deep and keeps no
+      # credential, so git here could not fetch the commit before it. A dispatch has no "before": it reads the head commit.
+      - name: The pushed change
+        if: steps.auth.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          case "$BEFORE" in
+            '' | 0000000000000000000000000000000000000000) path="repos/$GITHUB_REPOSITORY/commits/$AFTER" ;;
+            *) path="repos/$GITHUB_REPOSITORY/compare/$BEFORE...$AFTER" ;;
+          esac
+          gh api "$path" -H "Accept: application/vnd.github.diff" > review-change.diff
+          # A review of half a change reads as a clean bill for the rest, so the cut is said in the file itself.
+          if [ "$(wc -c < review-change.diff)" -gt 400000 ]; then
+            head -c 400000 review-change.diff > review-change.cut && mv review-change.cut review-change.diff
+            printf '\n[the change is longer than 400,000 characters: the rest was not read]\n' >> review-change.diff
+          fi
+          wc -lc review-change.diff
+
+      # The reviewer, run by the pinned CLI as Claude QA is. claude-code-action throws "Unsupported event type: push"
+      # for every push (it takes issues, pull requests, comments, dispatch, schedule and workflow_run), so from the day
+      # this workflow moved to a push to staging the review never ran: 86 runs, 86 failures (18 to 21 Nov 2026).
+      # It may read and search the checkout, nothing else: no shell, no web, no edit, no GitHub token, and nothing in
+      # the runner's temp folder. Capped in turns, and the job in minutes.
+      - name: Review
+        id: claude
+        if: steps.auth.outputs.ok == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          PROMPT: >-
+            review-change.diff in this folder is the change just pushed to staging. Review it for bugs: read the
+            diff, then read as much of the surrounding code as you need to be sure. Report only defects you can show
+            from the code (wrong behaviour, a crash, lost data, a security hole, a broken rule from CLAUDE.md or
+            AGENTS.md), each as one bullet: `path:line`, what goes wrong, and the input or state that makes it go
+            wrong. No style notes, no praise, no summary of the change. If you find none, reply with exactly
+            "No bugs found." Your last message is posted as the review, so it holds nothing else.
+        run: |
+          echo "execution_file=$RUNNER_TEMP/review-execution.jsonl" >> "$GITHUB_OUTPUT"
+          "$GITHUB_WORKSPACE/.github/tools/claude-cli/node_modules/.bin/claude" -p "$PROMPT" --output-format stream-json --verbose \
+            --strict-mcp-config --setting-sources project \
+            --tools Read,Grep,Glob --allowedTools "Read,Grep,Glob" \
+            --disallowedTools "Bash,WebFetch,WebSearch,Edit,Write,NotebookEdit,Read(/$RUNNER_TEMP/**)" \
+            --max-turns 60 --no-session-persistence \
+            > "$RUNNER_TEMP/review-execution.jsonl" < /dev/null
+
+      # The review, from the CLI's last result event, with nothing shaped like a key in it: on the run's summary, and
+      # as one comment on the pull request this push merged (a push with no pull request has only the summary). This
+      # step holds the GitHub token and no model credential; from here on only shell, jq and perl run. A review that
+      # ended in an error fails the job with its first words, so a reviewer that never ran is red, never quiet.
+      - name: Post the review
+        if: always() && steps.auth.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXECUTION: ${{ steps.claude.outputs.execution_file }}
+          AFTER: ${{ github.sha }}
+        run: |
+          out="$RUNNER_TEMP/review.md"
+          if [ -z "$EXECUTION" ] || [ ! -s "$EXECUTION" ]; then
+            echo "::error::Claude review wrote nothing: see the Review step's log"
+            exit 1
+          fi
+          jq -sr '[.[] | select(.type == "result")] | last | (.result // "") | tostring' "$EXECUTION" > "$out"
+          perl -pi -e '
+            s/\bunb_[A-Za-z0-9_.-]+/[redacted]/g;
+            s/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/[redacted]/g;
+            s/\bsk-ant-[A-Za-z0-9_-]+/[redacted]/g;
+          ' "$out"
+          jq -sc '[.[] | select(.type == "result")] | last | {subtype, is_error, total_cost_usd, num_turns, duration_ms}' "$EXECUTION"
+          if [ "$(jq -sr '[.[] | select(.type == "result")] | last | .is_error' "$EXECUTION")" != "false" ]; then
+            echo "::error::Claude review ended in an error: $(head -c 300 "$out")"
+            exit 1
+          fi
+          { echo "## Claude review of ${AFTER}"; echo; cat "$out"; } >> "$GITHUB_STEP_SUMMARY"
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$AFTER/pulls" --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            { echo "**Claude review** of \`${AFTER}\` (this pull request, as it landed on staging)"; echo; cat "$out"; } > "$RUNNER_TEMP/review-comment.md"
+            gh pr comment "$pr" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/review-comment.md"
+          else
+            echo "No pull request carried $AFTER: the review is on the run's summary only"
+          fi
