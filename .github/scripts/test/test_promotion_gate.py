@@ -180,7 +180,7 @@ def summary_of(files, commit="base"):
 NODE_A = "unbrowse-node/app/src/a.rs"
 NODE_B = "unbrowse-node/crates/learn/src/b.rs"
 PY = "unbrowse-sdk/python/src/unbrowse/client.py"
-EVERY_PART = {NODE_A: (100, 80), NODE_B: (100, 90), "unbrowse-browser/core/src/c.rs": (10, 9),
+EVERY_PART = {NODE_A: (100, 80), NODE_B: (100, 90), "unbrowse-node/crates/browser/src/c.rs": (10, 9),
               "unbrowse-browser/cli/src/d.rs": (10, 9), "unbrowse-sdk/typescript/src/e.ts": (10, 9), PY: (10, 9)}
 
 
@@ -454,7 +454,7 @@ class Unmeasured(unittest.TestCase):
 
     def test_the_coverage_table_says_unmeasured_for_a_part_that_did_not_run(self):
         md = gate.coverage_markdown(summary_of({k: v for k, v in EVERY_PART.items() if not k.startswith(
-            "unbrowse-browser/core/")}))
+            "unbrowse-node/crates/browser/")}))
         row = next(line for line in md.splitlines() if line.startswith("| rust:browser-core "))
         self.assertIn("UNMEASURED", row)
         self.assertIn("refuses", row)

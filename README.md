@@ -14,7 +14,7 @@ values as inputs. An agent says what it wants; the node calls the route that doe
 ```
 agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API      (a route, plain HTTP)
                             │
-                            └── links unbrowse-browser/core ──▶ Chrome   (once, to learn the route)
+                            └── links unbrowse-node/crates/browser ──▶ Chrome   (once, to learn the route)
 ```
 
 ## Choose a starting point

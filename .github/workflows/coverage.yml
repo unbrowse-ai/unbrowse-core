@@ -140,7 +140,7 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: |
           dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
-          for w in unbrowse-browser/core unbrowse-browser/cli; do
+          for w in unbrowse-node/crates/browser unbrowse-browser/cli; do
             d="$STEAM_MACHINE_CARGO_TARGET_DIR/$(echo "$w" | tr / -)"
             mkdir -p "$d" && ln -sfn "$d" "$w/target"
           done
@@ -156,12 +156,12 @@ jobs:
           prefix-key: coverage
           save-if: ${{ matrix.part == 'cli' }}
           workspaces: |
-            unbrowse-browser/core -> target
+            unbrowse-node/crates/browser -> target
             unbrowse-browser/cli -> target
       - run: cargo install cargo-llvm-cov --locked --version "$CARGO_LLVM_COV"
       - name: Engine tests, measured
         if: matrix.part == 'core'
-        working-directory: unbrowse-browser/core
+        working-directory: unbrowse-node/crates/browser
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
           cargo llvm-cov --locked --no-fail-fast --no-report > "$RUNNER_TEMP/cov/rust-browser-core.log" 2>&1 || echo "::warning::some engine tests failed under coverage"
@@ -169,27 +169,14 @@ jobs:
           cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 --skip windows_process >> "$RUNNER_TEMP/cov/rust-browser-core.log" 2>&1 || echo "::warning::an engine walk failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-core.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-core.lcov"
-      # ci.yml's three CLI runs: the rest, the timed tests one at a time, and every #[ignore]d test in a real browser
-      # less tests/ignored-not-run.txt.
+      # ci.yml's CLI run: upstream's suite with the fork's module.
       - name: CLI tests, measured
         if: matrix.part == 'cli'
         working-directory: unbrowse-browser/cli
-        env:
-          RUST_MIN_STACK: "16777216"
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
           log="$RUNNER_TEMP/cov/rust-browser-cli.log"
-          cargo llvm-cov --locked --no-fail-fast --no-report -- \
-            --skip test_failed_local_initialization_disconnects_and_reaps \
-            --skip test_failed_lightpanda_initialization_disconnects_before_retry \
-            --skip cross_origin_command_post_is_rejected_without_relaying_to_daemon \
-            --skip same_origin_command_post_relays_without_wildcard_cors > "$log" 2>&1 || echo "::warning::some CLI tests failed under coverage"
-          cargo llvm-cov --locked --no-fail-fast --no-report -- --test-threads=1 \
-            test_failed_local_initialization_disconnects_and_reaps \
-            test_failed_lightpanda_initialization_disconnects_before_retry \
-            cross_origin_command_post_is_rejected_without_relaying_to_daemon \
-            same_origin_command_post_relays_without_wildcard_cors >> "$log" 2>&1 || echo "::warning::a timed CLI test failed under coverage"
-          cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 $(sed -n 's/^\([a-z][a-z0-9_]*\)$/--skip \1/p' tests/ignored-not-run.txt) >> "$log" 2>&1 || echo "::warning::a CLI test in a real browser failed under coverage"
+          cargo llvm-cov --locked --no-fail-fast --no-report > "$log" 2>&1 || echo "::warning::some CLI tests failed under coverage"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-cli.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-cli.lcov"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
