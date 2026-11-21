@@ -293,7 +293,7 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: |
           dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
-          for w in unbrowse-browser/core unbrowse-browser/cli; do
+          for w in unbrowse-node/crates/browser unbrowse-browser/cli; do
             d="$STEAM_MACHINE_CARGO_TARGET_DIR/$(echo "$w" | tr / -)"
             mkdir -p "$d" && ln -sfn "$d" "$w/target"
           done
@@ -306,11 +306,11 @@ jobs:
         with:
           save-if: ${{ matrix.part == 'engine' }}
           workspaces: |
-            unbrowse-browser/core -> target
+            unbrowse-node/crates/browser -> target
             unbrowse-browser/cli -> target
       - name: Test the engine
         if: matrix.part == 'engine'
-        working-directory: unbrowse-browser/core
+        working-directory: unbrowse-node/crates/browser
         run: cargo test --locked
       # The engine's walks in a real browser (the runner's Chrome): what a walk records (each call's stack, every
       # script with its hash, wasm as bytes, storage at settle and at the end), that it hears every frame and worker,
@@ -318,41 +318,19 @@ jobs:
       # that, so they run here, one at a time. A walk that can't start its browser fails (UNB-208).
       - name: Test the engine's walks in a real browser
         if: matrix.part == 'engine'
-        working-directory: unbrowse-browser/core
+        working-directory: unbrowse-node/crates/browser
         run: cargo test --locked -- --ignored --test-threads=1 --skip windows_process
-      # Four tests time a fake browser or daemon against tight deadlines, two of them through a process-wide socket
-      # directory, which a full parallel run can trip: they run one at a time after the rest.
+      # Upstream's own suite, as upstream runs it, plus the fork's module (`cli/src/native/unbrowse/`). What the node
+      # needs of the browser in a real one (the capture log, a secret named, a replay) is the node job's learn_shop
+      # and replay_shop tests.
       - name: Test the CLI
         if: matrix.part == 'engine'
         working-directory: unbrowse-browser/cli
-        run: >-
-          cargo test --locked --
-          --skip test_failed_local_initialization_disconnects_and_reaps
-          --skip test_failed_lightpanda_initialization_disconnects_before_retry
-          --skip cross_origin_command_post_is_rejected_without_relaying_to_daemon
-          --skip same_origin_command_post_relays_without_wildcard_cors
-      - name: Test the CLI's timed tests, one at a time
-        if: matrix.part == 'engine'
-        working-directory: unbrowse-browser/cli
-        run: >-
-          cargo test --locked -- --test-threads=1
-          test_failed_local_initialization_disconnects_and_reaps
-          test_failed_lightpanda_initialization_disconnects_before_retry
-          cross_origin_command_post_is_rejected_without_relaying_to_daemon
-          same_origin_command_post_relays_without_wildcard_cors
-      # Every `#[ignore]`d CLI test, against a real browser (the runner's Chrome), one at a time (UNB-208 step 10). They
-      # are `#[ignore]`d because they need a browser. Among them: what an agent's script and commands can reach in a
-      # signed-in page (a refactor once dropped one of those refusals and nothing that ran noticed: the `srcdoc`
-      # property), how a fill reaches React's and Vue's models and an emptied field is no success, and when a cover is
-      # no cover. Until 18 Nov only 13 ran by name and two went stale unseen. tests/ignored-not-run.txt names the ones a
-      # runner can't run and why (off in the Unbrowse build, no ffmpeg, or failing for a reason a later step owns). The
-      # larger stack is the e2e harness's need.
-      - name: Test the CLI in a real browser
+        run: cargo test --locked
+      - name: Test the fork's module
         if: matrix.part == 'browser'
         working-directory: unbrowse-browser/cli
-        env:
-          RUST_MIN_STACK: "16777216"
-        run: cargo test --locked -- --ignored --test-threads=1 $(sed -n 's/^\([a-z][a-z0-9_]*\)$/--skip \1/p' tests/ignored-not-run.txt)
+        run: cargo test --locked -- "unbrowse::"
 
   node:
     permissions:

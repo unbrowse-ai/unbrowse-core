@@ -184,7 +184,7 @@ pub fn run(s: &Setup, site: &str, who: &str, node: Option<&crate::Node>) -> Resu
     let mut act = |args: &[String]| crate::browse::act(args, Some(site), who, crate::browse::HEAL);
     let mut vault = |args: &[String]| {
         let node = node.ok_or("nothing here can open the vault")?;
-        typed_at_rest(site, s.kind, || crate::browse::fill_from_vault(args, Some(site), who, crate::browse::HEAL, node.key()?))
+        typed_at_rest(site, s.kind, || crate::browse::fill_from_vault(args, Some(site), who, crate::browse::HEAL, node.key()?, false))
     };
     if s.kind == Kind::Choice {
         rest(site, s.kind);

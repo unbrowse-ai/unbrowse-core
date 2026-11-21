@@ -24,7 +24,7 @@ unbrowse-net = { path = "../crates/net" }
 # The pinned credential detector (R6.36): run before listing and on every fetched body.
 unbrowse-detector = { path = "../crates/detector" }
 # The engine's DevTools client, for the vault's passkey authenticator (passkey.rs).
-agent-browser-core = { path = "../../unbrowse-browser/core" }
+agent-browser-core = { path = "../crates/browser" }
 axum = "0.8"
 # Runs a request through the node's own router, for one that came over the peer network (`api/direct.rs`).
 tower = { version = "0.5", default-features = false, features = ["util"] }
