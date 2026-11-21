@@ -39,6 +39,8 @@ mod leak;
 mod learn;
 mod listing;
 mod link;
+mod login;
+mod onboard;
 mod money;
 mod network;
 mod owner_authn;
@@ -3100,53 +3102,42 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `sign-in`: links another wallet to this node, on the website with Privy, or with a wallet of their own. Never needed
-/// to join: the node is on the network with its own wallet (spec §86). A linked wallet receives withdrawals, and its
-/// deposit can pay for several nodes.
-/// - `sign-in` opens the website's sign-in and waits for it;
+/// `sign-in`: links another wallet to this node, on the website with Privy, or with a wallet of their own, through the
+/// headless sign-in (`login`), which needs no window. Never needed to join: the node is on the network with its own
+/// wallet (spec §86). A linked wallet receives withdrawals, and its deposit can pay for several nodes.
+/// - `sign-in` opens the website's sign-in (or, with no browser here, says its address) and waits for it;
 /// - `sign-in --wallet <address>` prints the message that wallet signs, and its nonce;
-/// - `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` links it with what it signed.
+/// - `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` links it with what it signed;
+/// - `sign-in --key-file <path>` signs with the wallet key in that file (the owner's alone), here: nothing else needed.
 ///
 /// Then it says what linking does and shows which routes the node will share, which the first listing waits for.
 fn sign_in_cli(args: &[String]) -> i32 {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = (|| -> Result<(), String> {
-        match a.as_slice() {
-            [] => {
-                let started = owner_call("link_start", serde_json::json!({}))?;
-                println!("sign in with email or Google at {}", started["url"].as_str().unwrap_or_default());
-                if started["opened"] == true {
+        let way = match a.as_slice() {
+            [] => login::Way::Website,
+            ["--wallet", owner] => login::Way::Message { owner: owner.to_string() },
+            ["--wallet", owner, "--nonce", nonce, "--signature", sig] => login::Way::Signed { owner: owner.to_string(), nonce: nonce.to_string(), signature: sig.to_string() },
+            ["--key-file", path] => login::Way::Key(login::key_from_file(std::path::Path::new(path))?),
+            _ => return Err("usage: unbrowse-node sign-in [--wallet <address> [--nonce <nonce> --signature <0x…>] | --key-file <path>]".into()),
+        };
+        let said = &mut |step: login::Step| match step {
+            login::Step::Page { url, opened } => {
+                println!("sign in with email or Google at {url}");
+                if opened {
                     println!("(opened in your browser)");
                 }
-                println!("waiting for you to sign in…");
-                let mut linked = false;
-                for _ in 0..(15 * 60 / 2) {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                    let st = owner_call("link_status", serde_json::json!({}))?;
-                    if let Some(e) = st["error"].as_str() {
-                        return Err(e.to_string());
-                    }
-                    if let Some(owner) = finished_link(&st) {
-                        println!("linked {owner} to this node");
-                        linked = true;
-                        break;
-                    }
-                }
-                if !linked {
-                    return Err("the sign-in wasn't finished in 15 minutes; run `unbrowse-node sign-in` again".into());
-                }
             }
-            ["--wallet", owner] => {
-                let m = owner_call("link_message", serde_json::json!({ "owner": owner }))?;
-                println!("sign this message with {} (as a plain message, personal_sign):\n\n{}\n", m["owner"].as_str().unwrap_or(owner), m["message"].as_str().unwrap_or_default());
-                println!("then: unbrowse-node sign-in --wallet {} --nonce {} --signature <0x…>", m["owner"].as_str().unwrap_or(owner), m["nonce"].as_str().unwrap_or_default());
+            login::Step::Waiting => println!("waiting for you to sign in…"),
+            login::Step::Asking { owner } => println!("linking {owner}: allow it in the dialog the node opens, or, on a machine with no screen, with `unbrowse-node confirm` on its terminal"),
+        };
+        match login::sign_in(&owner_call_within, way, &login::Waits::default(), said)? {
+            login::Done::ToSign { owner, message, nonce } => {
+                println!("sign this message with {owner} (as a plain message, personal_sign):\n\n{message}\n");
+                println!("then: unbrowse-node sign-in --wallet {owner} --nonce {nonce} --signature <0x…>");
                 return Ok(());
             }
-            ["--wallet", owner, "--nonce", nonce, "--signature", sig] => {
-                let st = owner_call("link_wallet", serde_json::json!({ "owner": owner, "nonce": nonce, "signature": sig }))?;
-                println!("linked {} to this node", st["owner"].as_str().unwrap_or(owner));
-            }
-            _ => return Err("usage: unbrowse-node sign-in [--wallet <address> [--nonce <nonce> --signature <0x…>]]".into()),
+            login::Done::Linked { owner } => println!("linked {owner} to this node"),
         }
         println!("{}", link::signed_in_note(store::load_settings().share_routes));
         println!();
@@ -3693,11 +3684,6 @@ fn passkey_cli(args: &[String]) -> i32 {
     }
 }
 
-/// The wallet a sign-in under way has linked, once it has: until it ends, `owner` is the link from before.
-fn finished_link(status: &serde_json::Value) -> Option<&str> {
-    (status["waiting"] != true).then(|| status["owner"].as_str()).flatten()
-}
-
 /// How long `passkey enrol` arms the site, in whole minutes as the node takes it (1 to 30, `passkey::arm`), and how long
 /// the command waits, in seconds: the same span. A shorter wait would say nothing was kept while a passkey could still be.
 fn enrol_span(asked: u64) -> (u64, u64) {
@@ -3820,6 +3806,10 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
             if let Some(question) = commands::asks_the_owner(cmd, &a) {
                 if !c.has_its_arguments(&a) {
                     return Err(OwnerError::Failed(format!("{cmd} is missing an argument it needs: nothing was done")));
+                }
+                // A malformed entry id is refused by name before the dialog, not after the owner said yes.
+                if a.get("entry").is_some() {
+                    entry_arg(&a, "entry")?;
                 }
                 owner_dialog::ask(node.key().ok(), question).await.map_err(OwnerError::Failed)?;
             }
@@ -4177,9 +4167,9 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 30] = [
+const NODE_COMMAND_WORDS: [&str; 31] = [
     "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty", "domain",
-    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
+    "passkey", "session", "wallet", "share", "sign-in", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
 /// Whether the words after the program's name start the node, and the source tag they give: `Some(None)` for no
@@ -4298,6 +4288,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("sign-in") {
         std::process::exit(sign_in_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("onboard") {
+        std::process::exit(onboard::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("telemetry") {
         std::process::exit(telemetry::cli(&args[2..]));
@@ -4850,17 +4843,6 @@ mod tests {
         let url = format!("http://{}/owner/restart", gone.local_addr().unwrap());
         drop(gone);
         assert!(matches!(ask_at(&url, "t", serde_json::json!({}), wait), Err(Unanswered::NoNode(_))), "nothing listening is no node");
-    }
-
-    /// A sign-in started on a node already linked: the old wallet is in `owner` the whole time the new page is open, and
-    /// reading it as success said "linked" for a wallet the owner was replacing.
-    #[test]
-    fn a_link_from_before_is_not_the_sign_in_under_way() {
-        let status = |owner: Option<&str>, waiting: bool| serde_json::json!({ "owner": owner, "waiting": waiting, "error": null });
-        assert_eq!(finished_link(&status(Some("0xold"), true)), None);
-        assert_eq!(finished_link(&status(Some("0xnew"), false)), Some("0xnew"));
-        assert_eq!(finished_link(&status(None, true)), None);
-        assert_eq!(finished_link(&status(None, false)), None);
     }
 
     /// The command and the node's window on the site are one span, whatever is asked: the command never says nothing was
