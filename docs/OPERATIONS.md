@@ -612,7 +612,8 @@ jobs that can't.
 | `gate-bank.yml` (Gate bank) | push to `staging` (the six-task slice), nightly on staging and every push to `release/**` (the whole bank), by hand | the task gate's bank through a scratch node's MCP, a model as client and judge, on `blacksmith-6vcpu-macos-latest`; no pull request starts it (it holds a model credential); keeps `gate-bank-<scope>-<tree>` |
 | `promotion-gate.yml` (Promotion gate) | pull requests, pushes to `staging` and `release/**` | the gate's own tests and its refusal of staging as measured on 17 Nov 2026; on a pull request into `main`, the gate's verdict on the release branch's tree |
 | `qa.yml` | nightly on staging, by hand | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
-| `claude.yml`, `claude-review.yml` | `@claude` mentions, pull requests | `blacksmith-2vcpu-ubuntu-2404` |
+| `claude.yml` | by hand on staging | local pool (`self-hosted, linux, x64`) |
+| `claude-review.yml` | pushes to `staging`, by hand | local pool (`self-hosted, linux, x64`); comments on the merged pull request |
 
 What each CI job tests is in [TESTING.md](TESTING.md).
 
