@@ -17,8 +17,9 @@ UNMEASURED; target set once the baseline is read.
   v13.18.1 (2026-11-06), has them.
 - `.github/scripts/package-macos.sh` builds the DMG with `hdiutil` (UDZO, HFS+, the app beside an `/Applications`
   link). It signs with `codesign` (a Developer ID when `MACOS_SIGN_IDENTITY` is set, otherwise ad hoc), and it
-  notarizes and staples with `notarytool` / `stapler` when `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` are
-  set.
+  notarizes and staples with `notarytool` / `stapler` with an App Store Connect team key (`APPLE_API_KEY`,
+  `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`), a keychain profile (`NOTARY_PROFILE`), or `APPLE_ID`, `APPLE_TEAM_ID` and
+  `APPLE_APP_PASSWORD`, the first that is set. A submission Apple doesn't accept fails the build with its log.
 - `Unbrowse.app/Contents/MacOS` holds `unbrowse-window`, `unbrowse-node` and `unb` (`package-macos.sh:33`). The
   window starts the node from beside itself, detached, and the node outlives the window (`window/src/api.zig:242`).
 - `unb connect` (`app/src/bin/unb.rs:669`, `bin/unb/migrate.rs`) registers the node with **Claude Code only**, through
@@ -160,7 +161,8 @@ update channel (`updates.yml`).
 
 ## Open, owner's to answer
 
-- **Notarization needs `APPLE_ID` and an app-specific `APPLE_APP_PASSWORD` in the repo's release secrets.** Without
+- **Notarization needs an App Store Connect team key (`APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`) in the
+  repo's release secrets** (or `APPLE_ID` with an app-specific `APPLE_APP_PASSWORD`). Without
   them, step 1 of the install flow still needs System Settings › Open Anyway, and the goal's "no terminal step"
   holds but "opens like any app" doesn't. This is needed before step 6 (release), not before steps 3–5.
 - The UNB-152 keychain prompts on first launch (one per secret per build) add prompts to this flow until that
