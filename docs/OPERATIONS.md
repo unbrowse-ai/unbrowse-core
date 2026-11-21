@@ -614,7 +614,6 @@ triggers, the gate bank and its slice, Bank, Claude review, SDK polish) may run 
 | `gate-bank.yml` (Gate bank) | called by QA (qa.yml) on every push to `staging` and `main` (the six-task slice, in QA's report; not again for a push to staging whose tree already passed it on its pull request), nightly on staging and every push to `release/**` (the whole bank), by hand | the task gate's bank through a scratch node's MCP, a model as client and judge, on `blacksmith-6vcpu-macos-latest`; no pull request starts it (it holds a model credential); keeps `gate-bank-<scope>-<tree>` |
 | `promotion-gate.yml` (Promotion gate) | pull requests, pushes to `staging` and `release/**` | the gate's own tests and its refusal of staging as measured on 17 Nov 2026; on a pull request into `main`, the gate's verdict on the release branch's tree |
 | `qa.yml` | nightly on staging, by hand | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
-| `claude.yml` | by hand on staging | `blacksmith-2vcpu-ubuntu-2404` |
 | `claude-review.yml` | pushes to `staging`, by hand | placed (below); comments on the merged pull request |
 | `pr-closed.yml` | a pull request closes or merges | cancels that pull request's runs still waiting or running |
 

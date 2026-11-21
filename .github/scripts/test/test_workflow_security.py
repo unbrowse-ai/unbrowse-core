@@ -321,13 +321,12 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertIn("updates-cosigned", str(consumer), str(path))
 
     def test_claude_secret_workflows_require_trusted_authors(self):
-        claude = (ROOT / ".github/workflows/claude.yml").read_text()
+        # claude.yml ("Claude Code", by hand on staging) is gone (UNB-166): 506 runs, every one skipped, none by hand.
+        # No workflow answers a comment or an issue with a model credential in reach.
+        for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            self.assertFalse({"issue_comment", "issues", "pull_request_review", "pull_request_review_comment"} & set(_triggers(yaml.safe_load(path.read_text()))), path.name)
         review = (ROOT / ".github/workflows/claude-review.yml").read_text()
-        self.assertIn("github.ref == 'refs/heads/staging'", claude)
-        self.assertNotIn("pull_request_review_comment:", claude)
-        self.assertNotIn("issue_comment:", claude)
         self.assertIn("branches: [staging]", review)
-        self.assertIn("persist-credentials: false", claude)
         self.assertIn("persist-credentials: false", review)
 
     def test_qa_does_not_run_secret_bearing_pr_code_from_untrusted_forks(self):
