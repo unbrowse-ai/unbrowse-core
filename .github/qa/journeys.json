@@ -667,7 +667,7 @@
    "expected": "Its check passes.",
    "picture": "the job's log",
    "runs_in": [
-    "ci.yml#verify-skill"
+    "ci.yml#short"
    ]
   },
   {
