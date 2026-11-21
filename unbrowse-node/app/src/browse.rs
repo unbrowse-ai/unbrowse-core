@@ -27,7 +27,7 @@ const COMMANDS: &[&str] = &[
 /// it (`-d` is a snapshot's depth, and a download's path to a wait), and the browser takes any other flag, anywhere in
 /// the command, as one that launches the browser some other way.
 const FLAGS: &[(&str, &[&str])] = &[
-    ("snapshot", &["-i", "--interactive", "-c", "--compact", "-d", "--depth", "-s", "--selector", "--full"]),
+    ("snapshot", &["-i", "--interactive", "-c", "--compact", "-d", "--depth", "-s", "--selector", "--full", "-u", "--urls"]),
     ("scroll", &["-s", "--selector"]),
     ("screenshot", &["--full", "--annotate"]),
     ("wait", &["--text", "--url", "--load", "--fn", "--timeout"]),
@@ -1860,14 +1860,26 @@ fn close(site: &str, tab: &str) -> Result<Said, String> {
     }
 }
 
-/// An eval's `--timeout <ms>` where the browser reads it, before the script, wherever the agent put it.
+/// How long an agent's script is given when it names no time: a page command's 30 s, said as such when it runs out.
+const SCRIPT_MS: &str = "30000";
+
+/// An eval's `--timeout <ms>` where the browser reads it, before the script, wherever the agent put it; and an eval
+/// that names none gets `SCRIPT_MS`. Without one the browser waits on the script with no time of its own, and the
+/// agent got the socket's read timeout, "Failed to read: Resource temporarily unavailable (os error 35)", in place of
+/// "the script was given 30 s and hadn't answered" (QA check 11, staging QA 44912147606).
 fn script_timeout_first(args: &[String]) -> Vec<String> {
     let mut args = args.to_vec();
     if args.first().map(String::as_str) == Some("eval") {
-        if let Some(at) = args.iter().position(|a| a == "--timeout").filter(|at| *at > 1 && at + 1 < args.len()) {
-            let ms = args.remove(at + 1);
-            args.remove(at);
-            args.splice(1..1, ["--timeout".to_string(), ms]);
+        match args.iter().position(|a| a == "--timeout") {
+            Some(at) if at > 1 && at + 1 < args.len() => {
+                let ms = args.remove(at + 1);
+                args.remove(at);
+                args.splice(1..1, ["--timeout".to_string(), ms]);
+            }
+            Some(_) => {}
+            None => {
+                args.splice(1..1, ["--timeout".to_string(), SCRIPT_MS.to_string()]);
+            }
         }
     }
     args
@@ -4318,7 +4330,9 @@ mod tests {
         let want = args(&["eval", "--timeout", "60000", "await slow()"]);
         assert_eq!(super::script_timeout_first(&args(&["eval", "await slow()", "--timeout", "60000"])), want);
         assert_eq!(super::script_timeout_first(&want), want);
-        assert_eq!(super::script_timeout_first(&args(&["eval", "1"])), args(&["eval", "1"]));
+        // One that names no time is given 30 s, so running out is said plainly, not as the socket's read timeout.
+        assert_eq!(super::script_timeout_first(&args(&["eval", "1"])), args(&["eval", "--timeout", "30000", "1"]));
+        assert_eq!(super::script_timeout_first(&args(&["eval", "-b", "MQ=="])), args(&["eval", "--timeout", "30000", "-b", "MQ=="]));
         assert_eq!(super::script_timeout_first(&args(&["wait", "--text", "x", "--timeout", "5"])), args(&["wait", "--text", "x", "--timeout", "5"]));
         assert!(super::site_for(&args(&["eval", "--timeout", "60000", "1"]), Some("a.example"), "").is_ok());
     }
@@ -5367,7 +5381,10 @@ mod tests {
         let err = site_for(&args(&["open", "https://example.com", "--executable-path", "/bin/sh"]), None, "").unwrap_err();
         assert!(err.contains("UNBROWSE_BROWSER") && err.ends_with("open takes no flags: send it without --executable-path"), "{err}");
         let err = site_for(&args(&["snapshot", "--profile", "x"]), Some("a.example"), "").unwrap_err();
-        assert!(err.ends_with("snapshot takes -i, --interactive, -c, --compact, -d, --depth, -s, --selector, --full"), "{err}");
+        assert!(err.ends_with("snapshot takes -i, --interactive, -c, --compact, -d, --depth, -s, --selector, --full, -u, --urls"), "{err}");
+        // A link's address, which `get attr <ref> href` already reads one at a time: a list of events or results whose
+        // links the agent must hand on (ticketmaster.com's search, gate bank) needs them all at once.
+        assert!(site_for(&args(&["snapshot", "-i", "--urls"]), Some("a.example"), "").is_ok(), "a snapshot may name its links' addresses");
         assert!(site_for(&args(&["open", "https://example.com"]), None, "").is_ok(), "the door named opens");
     }
 

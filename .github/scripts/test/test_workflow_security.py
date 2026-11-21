@@ -40,21 +40,21 @@ def _evaluate(expr, draft, same_repo):
     return eval(expr, {"__builtins__": {}})  # noqa: S307: only and/or/not/True/False/==/!= and brackets reach here
 
 
-# UNB-166: jobs run on Lewis's own machines (the local runner pool: [self-hosted, linux, x64] podman slots on the Steam
-# Machine, [self-hosted, macos, arm64] on his Macs). A pool job's `if` opens with this, so a fork's pull request never
-# reaches one; on a push or a dispatch it is true.
+# UNB-166: agent jobs may run on Lewis's own machines (the local runner pool: [self-hosted, linux, x64] podman slots on
+# the Steam Machine, [self-hosted, macOS, ARM64, lewis-mbp] on his Mac). A pool job's `if` opens with this, so a fork's
+# pull request never reaches one; on a push or a dispatch it is true.
 SAME_REPO_GUARD = "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
-# A job that must run for a fork's pull request too (pr-agent-checks' verdict) picks its machine with this instead.
-FORK_TO_HOSTED = "${{ github.event.pull_request.head.repo.full_name == github.repository && fromJSON('[\"self-hosted\", \"linux\", \"x64\"]') || 'ubuntu-24.04' }}"
-# A macOS job runs where the repository variable MAC_RUNNER says (the pool's Mac slots, once one exists), else on a
-# Blacksmith Mac. The variable can send it to the pool, so it is held to every pool rule: the fork guard below, and
-# nothing built for users (release.yml and updates.yml never read it).
-MAC_RUNNER = "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}"
+# A job reaches the pool only through its workflow's `place` job (.github/scripts/place_jobs.py), which hands out a free
+# local runner and otherwise a Blacksmith machine. Such a job can be on the pool, so it is held to every pool rule.
+PLACED = re.compile(r"^\$\{\{ fromJSON\(needs\.place\.outputs\.(\w+)\) \}\}$")
+# Hosted machines: Blacksmith's and GitHub's. Every other job (build, unit, lint, coverage) runs on one of these.
+HOSTED = re.compile(r"^(blacksmith-\d+vcpu-(ubuntu-\d{4}(-arm)?|macos-[\w.]+|windows-\d{4})|ubuntu-[\d.]+(-arm)?|macos-[\d.]+|windows-\d{4})$")
 # Environments holding the keys that sign what users install, or publish it.
 SHIP_ENVIRONMENTS = {"release", "targets-cosign"}
-# Workflows whose builds users install (installers.yml: the draft release's installers), held to the release rules: a
+# Workflows whose builds users install (installers.yml: the draft release's installers; installers-device-test.yml:
+# installs them on fresh machines before the draft), held to the release rules: a
 # fresh GitHub-hosted machine for every job, never the pool, and no shared cache.
-SHIPS_TO_USERS = ("release.yml", "updates.yml", "installers.yml")
+SHIPS_TO_USERS = ("release.yml", "updates.yml", "installers.yml", "installers-device-test.yml")
 
 
 def _runners(job):
@@ -67,7 +67,8 @@ def _runners(job):
 
 
 def _on_the_pool(runner):
-    return runner == MAC_RUNNER or "self-hosted" in (runner if isinstance(runner, list) else [str(runner)]) or "self-hosted" in str(runner)
+    """A job that can run on one of Lewis's machines: placed there, or naming a self-hosted label."""
+    return bool(PLACED.match(str(runner))) or "self-hosted" in (runner if isinstance(runner, list) else [str(runner)]) or "self-hosted" in str(runner)
 
 
 def _opens_with(cond, guard):
@@ -101,7 +102,6 @@ class WorkflowSecurityTest(unittest.TestCase):
     def test_no_job_with_id_token_or_a_secret_executes_a_file_from_an_artifact(self):
         workflows = [
             *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
-            *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml")),
         ]
         for workflow_path in workflows:
             workflow = yaml.safe_load(workflow_path.read_text())
@@ -167,7 +167,7 @@ class WorkflowSecurityTest(unittest.TestCase):
                     self.assertNotIn("npm-cli.js", run_text, f"{workflow_path}:{job_name}")
 
     def test_model_secrets_are_unavailable_to_pull_request_controlled_workflow_code(self):
-        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]
+        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]
         for workflow in workflows:
             text = workflow.read_text()
             # No workflow takes pull_request_target, which runs with secrets on a fork's pull request.
@@ -200,7 +200,6 @@ class WorkflowSecurityTest(unittest.TestCase):
     def test_no_step_with_a_model_secret_runs_pull_request_scripts_or_unlocked_installs(self):
         workflows = [
             *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
-            *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml")),
         ]
         secret_names = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
         for workflow in workflows:
@@ -225,7 +224,7 @@ class WorkflowSecurityTest(unittest.TestCase):
             r"\b(?:npm\s+(?:install|i|ci|exec|update)|npx|pnpm\s+(?:install|i|add|dlx)|yarn(?:\s+(?:install|add|dlx))?|bunx?(?:\s+(?:install|add|x))?|pip3?\s+install|python3?\s+-m\s+pip|pipx|uvx?|cargo\s+install|brew\s+install|apt(?:-get)?\s+install|curl|wget)\b"
         )
         model = re.compile(r"secrets\s*\.\s*(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*)", re.IGNORECASE)
-        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]
+        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]
         for path in workflows:
             doc = yaml.safe_load(path.read_text()) or {}
             self.assertNotRegex(yaml.safe_dump(doc.get("env") or {}), model, f"{path.name}: a model credential in the workflow's env")
@@ -288,7 +287,6 @@ class WorkflowSecurityTest(unittest.TestCase):
         spec.loader.exec_module(module)
         workflows = [
             *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
-            *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml")),
         ]
         errors = [error for workflow in workflows for error in module.check(workflow)]
         self.assertEqual(errors, [])
@@ -323,13 +321,12 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertIn("updates-cosigned", str(consumer), str(path))
 
     def test_claude_secret_workflows_require_trusted_authors(self):
-        claude = (ROOT / ".github/workflows/claude.yml").read_text()
+        # claude.yml ("Claude Code", by hand on staging) is gone (UNB-166): 506 runs, every one skipped, none by hand.
+        # No workflow answers a comment or an issue with a model credential in reach.
+        for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            self.assertFalse({"issue_comment", "issues", "pull_request_review", "pull_request_review_comment"} & set(_triggers(yaml.safe_load(path.read_text()))), path.name)
         review = (ROOT / ".github/workflows/claude-review.yml").read_text()
-        self.assertIn("github.ref == 'refs/heads/staging'", claude)
-        self.assertNotIn("pull_request_review_comment:", claude)
-        self.assertNotIn("issue_comment:", claude)
         self.assertIn("branches: [staging]", review)
-        self.assertIn("persist-credentials: false", claude)
         self.assertIn("persist-credentials: false", review)
 
     def test_qa_does_not_run_secret_bearing_pr_code_from_untrusted_forks(self):
@@ -337,11 +334,23 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertNotIn("github.event.pull_request.author_association", qa)
         self.assertIn("github.ref == 'refs/heads/staging'", qa)
 
+    def test_shipped_window_builds_target_a_baseline_processor(self):
+        # Zig builds for the build machine's own processor unless told otherwise: the Windows window from one runner died
+        # with an illegal instruction (0xc000001d) on 3 of 9 fresh runners (21 Nov 2026). Every build users install says
+        # -Dcpu=baseline.
+        found = 0
+        for name in SHIPS_TO_USERS:
+            path = ROOT / ".github/workflows" / name
+            for line in path.read_text().splitlines():
+                if re.search(r"\bzig build\b", line) and "test" not in line:
+                    found += 1
+                    self.assertIn("-Dcpu=baseline", line, f"{name}: {line.strip()}")
+        self.assertGreaterEqual(found, 4, "the shipped window builds were found")
+
     def test_release_builds_do_not_restore_shared_caches(self):
         release_workflows = [
             ROOT / ".github/workflows/release.yml",
             ROOT / ".github/workflows/installers.yml",
-            ROOT / "unbrowse-browser/.github/workflows/release.yml",
         ]
         for path in release_workflows:
             text = path.read_text()
@@ -352,8 +361,10 @@ class WorkflowSecurityTest(unittest.TestCase):
         # An agent given Write, or a node reading the web, can change the work tree. A cache saved at the job's end (as
         # rust-cache and actions/cache do in their post step) would carry that into the next run, which builds and runs
         # it beside the model secrets. So such a job restores and saves explicitly, and saves right after its build.
-        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]
-        checked = 0
+        # Since the node is built once per run (UNB-166), the agent jobs unpack that build and save no cache at all; a
+        # job that builds for itself again is held to the save-right-after-the-build rule.
+        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]
+        agents = 0
         for path in workflows:
             for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
                 steps = [s for s in job.get("steps", []) if isinstance(s, dict)]
@@ -361,6 +372,7 @@ class WorkflowSecurityTest(unittest.TestCase):
                 if not any(str(s.get("uses", "")).startswith("anthropics/claude-code-action@") or ".github/tools/claude-cli/node_modules/.bin/claude\" -p" in str(s.get("run", "")) or "\"$cli\" -p" in str(s.get("run", "")) for s in steps):
                     continue
                 where = f"{path.name}: job {name}"
+                agents += 1
                 for step in steps:
                     uses = str(step.get("uses", ""))
                     self.assertFalse(uses.startswith("Swatinem/rust-cache@"), f"{where} saves its build folders after the agent ran")
@@ -368,10 +380,9 @@ class WorkflowSecurityTest(unittest.TestCase):
                 for i, step in enumerate(steps):
                     if not str(step.get("uses", "")).startswith("actions/cache/save@"):
                         continue
-                    checked += 1
                     self.assertGreater(i, 0, where)
                     self.assertIn("cargo build", str(steps[i - 1].get("run", "")), f"{where} saves a cache other than right after its build")
-        self.assertGreaterEqual(checked, 2, "bank and QA save their build caches")
+        self.assertGreaterEqual(agents, 5, "the agent jobs were found: bank's writes, QA's and the pull request's QA and skill triggers")
 
     def test_bank_does_not_run_secret_bearing_agent_on_pull_request_code(self):
         bank = (ROOT / ".github/workflows/bank.yml").read_text()
@@ -471,7 +482,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertEqual(set(re.findall(r"pull_request\.head\.[\w.]+", text)), {"pull_request.head.repo.full_name"})
         self.assertNotRegex(text, r"refs/pull/|github\.head_ref")
         # No other workflow may use the environment, so only these guarded runs can reach what it holds.
-        for workflow in [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]:
+        for workflow in [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]:
             if workflow == PR_AGENT_CHECKS:
                 continue
             for name, job in (yaml.safe_load(workflow.read_text()).get("jobs") or {}).items():
@@ -546,29 +557,58 @@ class WorkflowSecurityTest(unittest.TestCase):
                     continue
                 checked += 1
                 where = f"{path.name}:{name}"
-                if job.get("runs-on") == FORK_TO_HOSTED:
-                    continue
-                if job.get("runs-on") != MAC_RUNNER:
+                if not PLACED.match(str(job.get("runs-on"))):
                     self.assertNotIn("${{", str(job.get("runs-on")).replace("${{ matrix.runner }}", ""), f"{where}: a runs-on expression this test can't read")
                 cond = str(job.get("if", ""))
                 self.assertTrue(_opens_with(cond, SAME_REPO_GUARD) or _opens_with(cond, PR_GUARD), f"{where}: its `if` opens with the same-repository guard")
                 self.assertFalse(_runs_for_a_fork(cond), f"{where} runs for a fork's pull request")
-        self.assertGreater(checked, 30, "the pull-request workflows' pool jobs were found")
+        self.assertGreaterEqual(checked, 4, "the pull-request workflows' pool jobs were found")
 
-    def test_every_macos_job_reads_the_mac_runner_variable(self):
-        # A macOS job named for the pool's Mac slots waits for ever when no Mac is in the pool, and the run never
-        # ends (20 to 21 Nov 2026). Each one reads MAC_RUNNER instead, which falls back to a hosted Mac.
-        found = 0
+    def test_no_job_waits_on_a_local_runner_without_a_fallback(self):
+        # A job named for a local runner waits for ever when that runner is asleep, offline or busy, and the run never
+        # ends: 0 of 43 pull requests into staging went green on the pool (20 to 21 Nov 2026, UNB-166). Every job runs
+        # on a hosted machine, or is placed by its workflow's `place` job, which falls back to Blacksmith.
+        placed = 0
         for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             if path.name in SHIPS_TO_USERS:
                 continue
-            for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
+            doc = yaml.safe_load(path.read_text())
+            jobs = doc.get("jobs") or {}
+            outputs = ((jobs.get("place") or {}).get("outputs")) or {}
+            for name, job in jobs.items():
+                where = f"{path.name}:{name}"
                 for runner in _runners(job):
-                    if runner == MAC_RUNNER:
-                        found += 1
+                    if runner is None and "uses" in job:
+                        continue
+                    m = PLACED.match(str(runner))
+                    if m:
+                        placed += 1
+                        self.assertIn(m.group(1), outputs, f"{where}: its workflow's place job has no output for it")
+                        needs = job.get("needs") or []
+                        self.assertIn("place", [needs] if isinstance(needs, str) else needs, f"{where}: needs place")
                     else:
-                        self.assertNotRegex(str(runner).lower(), r"macos", f"{path.name}:{name} names a Mac runner itself")
-        self.assertGreaterEqual(found, 11, "the macOS jobs were found")
+                        self.assertRegex(str(runner), HOSTED, f"{where} runs on {runner}, which has no fallback")
+            if "place" in jobs:
+                place = jobs["place"]
+                self.assertRegex(str(place.get("runs-on")), HOSTED, f"{path.name}: the place job runs on a hosted machine")
+                self.assertEqual(place.get("permissions"), {"actions": "read", "contents": "read"}, f"{path.name}: place reads only")
+        self.assertGreaterEqual(placed, 11, "the placed agent jobs were found")
+
+    def test_every_agent_job_is_placed(self):
+        # The agent and simulation jobs (a model, a simulated user, the task bank) are the ones that may use Lewis's
+        # runners; build, unit, lint and coverage run on Blacksmith, side by side.
+        agents = {
+            "pr-agent-checks.yml": {"check", "qa", "skills", "slice"},
+            "qa.yml": {"check", "qa", "skills"},
+            "bank.yml": {"hard-sites", "writes"},
+            "gate-bank.yml": {"bank"},
+            "claude-review.yml": {"review"},
+            "sdk-polish.yml": {"polish"},
+        }
+        for name, ids in agents.items():
+            jobs = yaml.safe_load((ROOT / ".github/workflows" / name).read_text())["jobs"]
+            got = {j for j, job in jobs.items() if PLACED.match(str(job.get("runs-on")))}
+            self.assertEqual(got, ids, name)
 
     def test_the_fork_guard_check_can_fail(self):
         # Positive controls for the test above.
@@ -582,8 +622,12 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertTrue(_runs_for_a_fork("github.event_name == 'pull_request'"))
         self.assertTrue(_on_the_pool(["self-hosted", "linux", "x64"]))
         self.assertFalse(_on_the_pool("ubuntu-24.04"))
-        self.assertTrue(_on_the_pool(MAC_RUNNER))
+        self.assertTrue(_on_the_pool("${{ fromJSON(needs.place.outputs.qa) }}"))
         self.assertFalse(_on_the_pool("blacksmith-6vcpu-macos-latest"))
+        self.assertNotRegex("${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}", HOSTED)
+        self.assertNotRegex("self-hosted", HOSTED)
+        self.assertRegex("blacksmith-4vcpu-ubuntu-2204", HOSTED)
+        self.assertRegex("ubuntu-22.04-arm", HOSTED)
 
     def test_nothing_built_signed_or_published_for_users_runs_on_the_local_pool(self):
         # UNB-166: the pool runs pull-request code and shares a cargo cache across jobs, so a release build, a signing

@@ -29,15 +29,22 @@ jobs:
   # and says, in this job's summary, why each runs or is left out. A push, a manual run, a change to .github/, or a
   # list of changed files GitHub can't give in full runs every job, and a long job runs if this one fails. The short
   # jobs don't wait for it.
+  # The contracts' tests and the route-coin spec read a closed set of files (ci-scope.py, READS), and were 49% of a
+  # push's Linux minutes with no failure in 1,064 spec jobs and 3 in 253 forge jobs (17 to 21 Nov 2026, UNB-166). Each
+  # records a pass under the hash of the files it read; a push or pull request whose files have that hash is told so
+  # here and leaves the job out. A manual run runs both whatever is on record.
   scope:
     permissions:
       contents: read
       pull-requests: read
     name: What this change reaches
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
       settlement: ${{ steps.scope.outputs.settlement }}
+      spec: ${{ steps.scope.outputs.spec }}
+      settlement-key: ${{ steps.keys.outputs.settlement-key }}
+      spec-key: ${{ steps.keys.outputs.spec-key }}
       engine: ${{ steps.scope.outputs.engine }}
       node: ${{ steps.scope.outputs.node }}
       elsewhere: ${{ steps.scope.outputs.elsewhere }}
@@ -51,8 +58,25 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
       # Skipped on hosted runners.
       - name: Tools the local runner may lack
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
         run: dpkg -s gh > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq gh > /dev/null; }
+      # The checkout holds every folder's listing (only file contents are left out), which is all a key is made of.
+      # No key, no pass looked up: the jobs run.
+      - id: keys
+        continue-on-error: true
+        run: python3 -I .github/scripts/ci-scope.py --keys >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.keys.outputs.settlement-key != '' && github.event_name != 'workflow_dispatch'
+        continue-on-error: true
+        with:
+          path: passed/settlement
+          key: passed-settlement-${{ steps.keys.outputs.settlement-key }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.keys.outputs.spec-key != '' && github.event_name != 'workflow_dispatch'
+        continue-on-error: true
+        with:
+          path: passed/spec
+          key: passed-spec-${{ steps.keys.outputs.spec-key }}
       - id: scope
         env:
           GH_TOKEN: ${{ github.token }}
@@ -71,7 +95,7 @@ jobs:
             [ "$(grep -c '^f ' listed.txt || true)" -ge "$CHANGED" ] || complete=false
             cut -c3- listed.txt > changed.txt
           fi
-          python3 -I .github/scripts/ci-scope.py --event "$EVENT" --complete "$complete" < changed.txt 2> why.txt >> "$GITHUB_OUTPUT"
+          python3 -I .github/scripts/ci-scope.py --event "$EVENT" --complete "$complete" --passed passed < changed.txt 2> why.txt >> "$GITHUB_OUTPUT"
           cat why.txt
           { echo "### What this change reaches"; sed 's/^/- /' why.txt; } >> "$GITHUB_STEP_SUMMARY"
 
@@ -79,9 +103,13 @@ jobs:
     permissions:
       contents: read
     # papers/ is a byte copy of unbrowse-papers' built files; this fails on a hand edit or a file it doesn't map.
+    # Also every test of the workflows' own scripts (.github/scripts/test), once, on every push and pull request:
+    # release-check.yml ran the folder for a pull request that changed a workflow or a script, while this job and
+    # promotion-gate.yml ran six of the same files by name (UNB-166). release.yml holds the signing keys and has no
+    # trigger a pull request can fire, so no pull request's code ever runs in it.
     name: Papers are copies
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,7 +124,7 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
       # Skipped on hosted runners.
       - name: Tools the local runner may lack
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
         run: dpkg -s python3-yaml > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml > /dev/null; }
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -104,11 +132,16 @@ jobs:
       - run: python3 -I .github/scripts/check-pinned-actions.py --verify-upstream
       - name: Check update root transition metadata
         run: node .github/scripts/updates.mjs root-check --main-updates "$GITHUB_WORKSPACE/trusted-main/.github/scripts/updates.mjs"
-      - run: python3 -I .github/scripts/test/test_pinned_actions.py
-      - run: python3 -I .github/scripts/test/test_artifact_hashes.py
-      - run: python3 -I .github/scripts/test/test_workflow_security.py
-      - run: python3 -I .github/scripts/test/test_ci_scope.py
-      - run: node --test .github/scripts/test/updates.test.mjs
+      - name: Test the update metadata script
+        run: node --test .github/scripts/test/*.test.mjs
+      # The release workflow has no trigger a pull request can fire. Every job that reads a signing key runs in the
+      # `release` environment and installs nothing: it uses no action but checkout and the artifact actions, and runs
+      # no package manager's install. No other workflow names a signing key (external security review round 3,
+      # 2026-11-04).
+      - name: The signing keys sit in jobs of their own
+        run: python3 .github/scripts/test/check_signing_jobs.py
+      - name: Every test of the workflows' scripts
+        run: python3 -m unittest discover -s .github/scripts/test -p 'test_*.py' -v
       - run: python3 -I papers/sync.py check
       # Every number core hard-codes equals papers/params.toml (papers/params-map.json says where each one lives).
       # Report-only until the contracts follow spec §84 and §85: it fails today on the retired priced bond, the domain
@@ -121,7 +154,7 @@ jobs:
       contents: read
     name: SDK (TypeScript)
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: unbrowse-sdk/typescript
@@ -152,7 +185,7 @@ jobs:
     # Then the Hermes plugin's tests, against the Python SDK in this checkout. Python's standard library only.
     name: Agent plugins
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -177,7 +210,7 @@ jobs:
     # is asked.
     name: Route x-ray
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -191,7 +224,7 @@ jobs:
     # didn't start, and keeps the evidence through cleanup. Standard library only; no node is built or started.
     name: Verify skill CLI
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -206,7 +239,7 @@ jobs:
     # gates must keep doing. Standard library only; nothing is built, started or fetched.
     name: Requirements held by the source
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -218,7 +251,7 @@ jobs:
       contents: read
     name: SDK (Python ${{ matrix.python }})
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     strategy:
       matrix:
         python: ["3.9.25", "3.13.18"]
@@ -251,7 +284,7 @@ jobs:
       contents: read
     name: Browser dashboard
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: unbrowse-browser/packages/dashboard
@@ -259,26 +292,35 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.2
-        with:
-          bun-version: 1.4.3
-      # The dashboard's rules are plain modules, so their tests need no install.
-      - run: bun test src
+      # Since #773 the dashboard is upstream agent-browser v0.43.0's, unchanged: its chat history, session settings and
+      # lifecycle edits, and the tests of them, went with the old fork (unbrowse-browser/FORK.md). Upstream's own CI
+      # builds it (its "Dashboard" job). What is ours to hold here is that it stays upstream's: no line of the fork in
+      # it. `bun test src` found no test file and failed every run since.
+      - name: The dashboard is upstream's, with no fork line in it
+        run: |
+          if grep -rn "Unbrowse fork" . ; then echo "::error::A fork line in the dashboard: fork code lives in cli/src/native/unbrowse/ (FORK.md)"; exit 1; fi
+          version=$(jq -r .version package.json)
+          fork=$(grep -o '\*\*v[0-9][0-9.]*\*\*' ../../FORK.md | head -1 | tr -d '*v')
+          [ -n "$fork" ] && [ "$version" = "$fork" ] || { echo "::error::dashboard $version, FORK.md upstream v$fork"; exit 1; }
+          echo "dashboard $version, as upstream v$fork"
 
   engine:
     permissions:
       contents: read
     name: Browser engine (${{ matrix.part }})
     needs: scope
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true')) }}
-    runs-on: [self-hosted, linux, x64]
-    # Two halves side by side (UNB-235): the engine with its walks and the CLI's own tests (8.5 minutes on staging
-    # 549788a0), and the CLI's tests in a real browser (9 minutes). One job ran both, 18 minutes. Both halves keep the
-    # one job's cache: rust-cache keys a job by its id, and a matrix shares the id.
+    # coverage.yml's two browser jobs run these same tests, measured, on a push to staging or a release branch and on a
+    # pull request into staging, a release branch or main, and fail when one fails: there this job is left out, so the
+    # tests run once (UNB-166). It runs for what coverage.yml doesn't see: a push to main, a manual run, and a pull
+    # request into any other branch.
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true') && !((github.event_name == 'push' && github.ref != 'refs/heads/main') || (github.event_name == 'pull_request' && (github.base_ref == 'staging' || github.base_ref == 'main' || startsWith(github.base_ref, 'release/'))))) }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    # One part since the fork's module became a subset of the CLI's own run (#773): the second half ran
+    # `cargo test -- "unbrowse::"`, tests the step "Test the CLI" already runs. The matrix stays for the check's name.
     strategy:
       fail-fast: false
       matrix:
-        part: [engine, browser]
+        part: [engine]
     # The runner's AppArmor holds user namespaces back, so Chrome runs without its sandbox here, said outright: the
     # browser no longer turns its sandbox off for a `CI` variable (external security review round 4).
     env:
@@ -290,7 +332,7 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it. Each
       # workspace's target/ lives in the pool's shared cache, so rust-cache is skipped there. Skipped on hosted runners.
       - name: Tools and cargo cache on the local runner pool
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
         run: |
           dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
           for w in unbrowse-node/crates/browser unbrowse-browser/cli; do
@@ -300,16 +342,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
-      # Saved by the half that builds both workspaces' tests, so the cache never holds only half of them.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: runner.environment != 'self-hosted'
+        if: (runner.environment != 'self-hosted' || startsWith(runner.name, 'blacksmith-'))
         with:
-          save-if: ${{ matrix.part == 'engine' }}
           workspaces: |
             unbrowse-node/crates/browser -> target
             unbrowse-browser/cli -> target
       - name: Test the engine
-        if: matrix.part == 'engine'
         working-directory: unbrowse-node/crates/browser
         run: cargo test --locked
       # The engine's walks in a real browser (the runner's Chrome): what a walk records (each call's stack, every
@@ -317,20 +356,19 @@ jobs:
       # how it refuses, hands off and hides the launch mode. `#[ignore]`d because they need a browser; they need only
       # that, so they run here, one at a time. A walk that can't start its browser fails (UNB-208).
       - name: Test the engine's walks in a real browser
-        if: matrix.part == 'engine'
         working-directory: unbrowse-node/crates/browser
         run: cargo test --locked -- --ignored --test-threads=1 --skip windows_process
       # Upstream's own suite, as upstream runs it, plus the fork's module (`cli/src/native/unbrowse/`). What the node
       # needs of the browser in a real one (the capture log, a secret named, a replay) is the node job's learn_shop
       # and replay_shop tests.
+      # Upstream runs this suite optimised (`--profile ci`); here it is a debug build, sharing the cache above, whose
+      # frames are larger: `test_a_confirmed_launch_keeps_the_allowed_domains_it_was_parked_with` overflowed the 2 MiB
+      # test thread stack (run 44902930272). The same tests, with the stack an optimised build doesn't need.
       - name: Test the CLI
-        if: matrix.part == 'engine'
         working-directory: unbrowse-browser/cli
+        env:
+          RUST_MIN_STACK: "16777216"
         run: cargo test --locked
-      - name: Test the fork's module
-        if: matrix.part == 'browser'
-        working-directory: unbrowse-browser/cli
-        run: cargo test --locked -- "unbrowse::"
 
   node:
     permissions:
@@ -338,7 +376,7 @@ jobs:
     name: Node
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
-    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
+    runs-on: blacksmith-6vcpu-macos-latest
     defaults:
       run:
         working-directory: unbrowse-node
@@ -415,8 +453,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: Linux, runner: [self-hosted, linux, x64] }
-          - { os: Windows, runner: windows-2025 }
+          - { os: Linux, runner: blacksmith-4vcpu-ubuntu-2204 }
+          - { os: Windows, runner: blacksmith-4vcpu-windows-2025 }
     runs-on: ${{ matrix.runner }}
     env:
       AGENT_BROWSER_NO_SANDBOX: "1"
@@ -430,7 +468,7 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it. Each
       # workspace's target/ lives in the pool's shared cache, so rust-cache is skipped there. Skipped on hosted runners.
       - name: Tools and cargo cache on the local runner pool
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
         run: |
           dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
           for w in unbrowse-node unbrowse-browser/cli; do
@@ -449,7 +487,7 @@ jobs:
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: runner.environment != 'self-hosted'
+        if: (runner.environment != 'self-hosted' || startsWith(runner.name, 'blacksmith-'))
         with:
           workspaces: |
             unbrowse-node -> target
@@ -487,7 +525,7 @@ jobs:
     name: Window (nanoui)
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true')) }}
-    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
+    runs-on: blacksmith-6vcpu-macos-latest
     defaults:
       run:
         working-directory: unbrowse-node/window
@@ -506,7 +544,7 @@ jobs:
       contents: read
     name: Telemetry worker
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: unbrowse-telemetry
@@ -524,7 +562,7 @@ jobs:
       contents: read
     name: RPC gateway
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: unbrowse-rpc
@@ -545,7 +583,7 @@ jobs:
     name: Settlement contracts
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true')) }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     env:
       FOUNDRY_VERSION: v1.8.5
     defaults:
@@ -587,6 +625,18 @@ jobs:
       - name: Antithesis harness reads match the embedded ABIs
         working-directory: .
         run: python3 -I antithesis/test/check_contract_reads.py
+      # Every step above passed on these files: recorded under their key, so the scope job of a later run that reads
+      # the same files leaves this job out. The fuzz and invariant tests draw fresh seeds each run; left out here, they
+      # get them every night instead (fresh-seeds.yml).
+      - name: Record the pass
+        if: needs.scope.outputs.settlement-key != ''
+        working-directory: .
+        run: mkdir -p passed/settlement && echo "run $GITHUB_RUN_ID of $GITHUB_SHA" > passed/settlement/run
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: needs.scope.outputs.settlement-key != ''
+        with:
+          path: passed/settlement
+          key: passed-settlement-${{ needs.scope.outputs.settlement-key }}
 
   coins-spec:
     # The Quint spec of the route-coin contracts (unbrowse-settlement/spec/coins): the invariants every switch holds
@@ -595,10 +645,12 @@ jobs:
     # (8, 17, 12, 2 and 12 on staging 40c12c79), so each runs in a job of its own; together they make the same quint
     # runs, and "Route-coin spec" below passes only when every part did.
     # The contracts' sources are private (`.github/public-tree-exclude`): the public unbrowse-ai/unbrowse carries none.
+    # check.sh runs fixed seeds, so the same files give the same lines: once they passed, the scope job leaves every
+    # part out until one of them changes.
     name: Route-coin spec, part ${{ matrix.part }}${{ matrix.shard != '1/1' && format(' ({0})', matrix.shard) || '' }}
     needs: scope
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true')) }}
-    runs-on: [self-hosted, linux, x64]
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.spec == 'true')) }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: read
     strategy:
@@ -629,12 +681,12 @@ jobs:
 
   coins-spec-all:
     # The one check that says the whole spec passed, under the name it always had. Skipped means no part was asked to
-    # run (a pull request the contracts' files don't reach, once ci.yml chooses jobs by changed files); a part that
-    # failed or was cancelled fails it.
+    # run (a pull request the contracts' files don't reach, or files that already passed); a part that failed or was
+    # cancelled fails it. When every part passed, the pass is recorded under the key of the files the spec reads.
     name: Route-coin spec
-    needs: coins-spec
+    needs: [scope, coins-spec]
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core') }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions: {}
     steps:
       - env:
@@ -642,3 +694,11 @@ jobs:
         run: |
           echo "the parts: $RESULT"
           case $RESULT in success | skipped) ;; *) exit 1 ;; esac
+      - name: Record the pass
+        if: needs.coins-spec.result == 'success' && needs.scope.outputs.spec-key != ''
+        run: mkdir -p passed/spec && echo "run $GITHUB_RUN_ID of $GITHUB_SHA" > passed/spec/run
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: needs.coins-spec.result == 'success' && needs.scope.outputs.spec-key != ''
+        with:
+          path: passed/spec
+          key: passed-spec-${{ needs.scope.outputs.spec-key }}

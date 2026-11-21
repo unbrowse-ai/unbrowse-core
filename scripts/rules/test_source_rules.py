@@ -211,6 +211,8 @@ OFF_THE_CALL_PATH = {
     "play.google.com": "app links' store page (a site the owner's app names)",
     "eips.ethereum.org": "a link in the ERC-8004 registration text",
     "gateway.codegraff.com": "the learner's optional judge, only with the owner's own TYPESAFE_API_KEY; unset, nothing is sent",
+    "github.com": "a link in the error that says another browser engine isn't installed (crates/browser/src/cdp); never asked",
+    "lightpanda.io": "a link in the error that says another browser engine isn't installed (crates/browser/src/cdp); never asked",
 }
 LOCAL = re.compile(r"^(?:127\.0\.0\.1|localhost|host|[^.]+|.*\.(?:example|invalid|local|test)|example\.(?:com|org|net))$")
 

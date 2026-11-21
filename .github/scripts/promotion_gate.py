@@ -36,6 +36,9 @@ not a report). It refuses:
   - a gated part not measured on the pull request, or on none of the staging runs given: UNMEASURED is a finding,
     never a pass; and a pull request whose diff did not reach the check. A run in which no line of a part ran (0/N)
     failed: it is UNMEASURED, on the pull request and on staging alike.
+A part named with --not-reached is one coverage.yml left out because no file the pull request changes can reach it
+(ci-scope.py): it is as staging has it, so it is neither UNMEASURED nor compared. If the diff does touch a counted
+file of such a part, the table that left it out is wrong, and that is refused.
 --base is staging's summaries, nearest first (coverage-base.sh fetches them); each part is compared with the lowest of
 the first RATCHET_BASES that measured it, so a staging run that lost a job, or whose browser run had a Chrome the pull
 request's did not, is not held against it. Staging is read with the pull request's exclusions, so a newly approved row is not a fall.
@@ -240,10 +243,13 @@ def resummarise(summary, exclusions):
     return out
 
 
-def coverage_markdown(summary):
+def coverage_markdown(summary, not_reached=()):
     rows = ["| Part | Lines covered / total | Line % | Gate |", "|---|---|---|---|"]
     for name in list(GATED_PARTS) + [p for p in PARTS if p not in GATED_PARTS]:
         p = summary["parts"].get(name)
+        if not p and name in not_reached:
+            rows.append(f"| {name} | — | not run | no changed file reaches it: as on staging |")
+            continue
         if not p:
             rows.append(f"| {name} | — | UNMEASURED | {'refuses' if name in GATED_PARTS else 'reported apart'} |")
             continue
@@ -389,10 +395,11 @@ def _measured(p):
     return bool(p and p["total"] and p["covered"])
 
 
-def ratchet(head, bases, new_lines, exclusions, unmeasured_new=()):
+def ratchet(head, bases, new_lines, exclusions, unmeasured_new=(), not_reached=()):
     """(problems, lines): head is the pull request's summary (None when none reached the check), bases staging's,
     nearest first; new_lines diff_coverage's answer, or None when no diff reached the check; unmeasured_new the parts
-    the diff touches that no line report reached."""
+    the diff touches that no line report reached; not_reached the parts left out of this run because no changed file
+    can reach them."""
     head = resummarise(head, exclusions) if head else None
     bases = [resummarise(b, exclusions) for b in bases]
     problems = []
@@ -407,12 +414,18 @@ def ratchet(head, bases, new_lines, exclusions, unmeasured_new=()):
                            default=None)
         b = base_summary["parts"][name] if base_summary else None
         n = (new_lines or {}).get(name)
-        row = f"  {name:20} " + (f"{h['pct']:6.2f}% {h['covered']}/{h['total']}" if h else "UNMEASURED")
+        left_out = name in not_reached and not h
+        row = f"  {name:20} " + (f"{h['pct']:6.2f}% {h['covered']}/{h['total']}" if h else
+                                 "not run (no changed file reaches it)" if left_out else "UNMEASURED")
         row += "  staging " + (f"{b['pct']:6.2f}% ({base_summary.get('commit', '')[:8]})" if b else "UNMEASURED")
         row += "  new lines " + (f"{_pct(n['covered'], n['total']):.2f}% {n['covered']}/{n['total']}" if n else
                                  ("UNMEASURED" if new_lines is None or name in unmeasured_new else "none"))
         lines.append(row)
-        if not h:
+        if left_out:
+            # Nothing of it changed, so nothing of it is compared. A diff that touches it all the same is caught
+            # below: no line report reached the check for a part the diff touches.
+            pass
+        elif not h:
             problems.append(f"coverage ratchet: {name} UNMEASURED on this pull request (its coverage job failed, was "
                             f"skipped, wrote no report or ran no line): a part not measured is a finding, never a pass")
         elif not b:
@@ -424,7 +437,8 @@ def ratchet(head, bases, new_lines, exclusions, unmeasured_new=()):
                             f"{_more_unrun(base_summary, head, name)}")
         if name in unmeasured_new:
             problems.append(f"coverage ratchet: {name} lines this pull request adds or changes are UNMEASURED (no "
-                            f"line report of that part reached the check)")
+                            f"line report of that part reached the check)"
+                            + (": it was left out as not reached, though the diff touches it" if left_out else ""))
         elif n and n["total"] and not _meets(n):
             short = sorted(((-len(f["missed"]), rel, f) for rel, f in n["files"].items() if f["missed"]))
             files = "; ".join(f"{rel} lines {_ranges(f['missed'])}" for _, rel, f in short[:10])
@@ -611,6 +625,14 @@ def _inputs(a, kinds):
     return inputs
 
 
+def _not_reached(a):
+    parts = a.not_reached or []
+    for part in parts:
+        if part not in PARTS:
+            raise SystemExit(f"unknown part {part}; parts: {', '.join(PARTS)}")
+    return parts
+
+
 def cmd_ratchet(a):
     head = _load_json(a.head)
     bases = [s for s in (_load_json(p) for p in a.base or []) if s]
@@ -622,7 +644,7 @@ def cmd_ratchet(a):
         inputs = _inputs(a, ("lcov", "istanbul", "coveragepy"))
         new_lines = diff_coverage(changed, inputs, a.root, exclusions)
         unmeasured_new = sorted(touched_parts(changed, exclusions) - {part for _, part, _ in inputs})
-    problems, lines = ratchet(head, bases, new_lines, exclusions, unmeasured_new)
+    problems, lines = ratchet(head, bases, new_lines, exclusions, unmeasured_new, _not_reached(a))
     verdict = f"RATCHET_REFUSED: {len(problems)} rule(s) unmet" if problems else "RATCHET_OK"
     out = lines + [f"REFUSE {p}" for p in problems] + [verdict]
     print("\n".join(out))
@@ -638,7 +660,7 @@ def cmd_coverage(a):
     summary = summarise(inputs, a.root, exclusions, commit=a.commit or "")
     with open(a.out, "w") as f:
         json.dump(summary, f, indent=1, sort_keys=True)
-    md = coverage_markdown(summary)
+    md = coverage_markdown(summary, _not_reached(a))
     print(md)
     if a.md:
         with open(a.md, "w") as f:
@@ -667,6 +689,7 @@ def main(argv=None):
     for kind in ("llvm", "istanbul", "coveragepy", "lcov"):
         c.add_argument(f"--{kind}", action="append", metavar="PART=PATH")
     c.add_argument("--exclusions")
+    c.add_argument("--not-reached", action="append", metavar="PART")
     c.add_argument("--commit")
     c.add_argument("--out", required=True)
     c.add_argument("--md")
@@ -693,6 +716,7 @@ def main(argv=None):
     for kind in ("lcov", "istanbul", "coveragepy"):
         t.add_argument(f"--{kind}", action="append", metavar="PART=PATH")
     t.add_argument("--exclusions")
+    t.add_argument("--not-reached", action="append", metavar="PART")
     t.add_argument("--md")
     a = ap.parse_args(argv)
     return {"coverage": cmd_coverage, "check": cmd_check, "record": cmd_record, "ratchet": cmd_ratchet}[a.cmd](a)

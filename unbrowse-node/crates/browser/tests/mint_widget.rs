@@ -7,7 +7,7 @@
 //! nothing to press. Neither is a door, and neither should send a walk to a
 //! window.
 use agent_browser_core::cdp::chrome::{launch_chrome, LaunchOptions};
-use agent_browser_core::session::{mint, MintOptions};
+use agent_browser_core::session::{mint, MintOptions, Waits};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
@@ -125,6 +125,9 @@ async fn a_framed_widget_is_a_door_only_where_the_site_refuses() {
             capture_dir: Some(dir.path().to_path_buf()),
             cdp_endpoint: Some(chrome.ws_url.clone()),
             settle_ms: 1_500,
+            // The widget's door never opens, and the pages answer from this machine: the door is given up on after a
+            // second and a half, and each page settles for the 1.5 s asked here, not the walk's least.
+            waits: Waits { door: std::time::Duration::from_millis(1_500), least_settle: std::time::Duration::ZERO, ..Default::default() },
             ..Default::default()
         })
         .await;

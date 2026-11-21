@@ -6,6 +6,7 @@
 #                         confident wrong answer, or on a slice task right on the reference that is not right now
 #                         ("changed" until a person re-reads that site by hand). QA (qa.yml) calls it on those pushes,
 #                         so its verdict sits in the same report as every journey (UNB-235)
+#                         and it runs the node QA's run built once (`build_digest`), not a build of its own
 #   nightly, on staging   the whole bank: a number to read, and the floor's early warning
 #   push to release/**    the whole bank on the candidate: the run the promotion gate (release.yml, promotion-gate.yml)
 #                         reads, kept as the artifact `gate-bank-full-<tree>`
@@ -32,6 +33,12 @@ on:
         description: slice or full
         type: string
         default: slice
+      # QA builds the node once for its jobs and this one (qa.yml's `build`): the SHA-256 of the archive it kept as
+      # the artifact `qa-node-build`. Empty (a release branch's push, the nightly run, a run by hand): this job builds.
+      build_digest:
+        description: SHA-256 of the calling run's qa-node-build archive (empty = build here)
+        type: string
+        default: ""
     secrets:
       ANTHROPIC_API_KEY:
         required: false
@@ -40,6 +47,8 @@ on:
       CLAUDE_CODE_OAUTH_TOKEN_2:
         required: false
       DASHBOARD_INGEST_KEY:
+        required: false
+      RUNNER_READ_TOKEN:
         required: false
   schedule:
     - cron: '47 18 * * *'
@@ -58,10 +67,37 @@ concurrency:
 permissions: {}
 
 jobs:
+  # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
+  # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
+  # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
+  place:
+    name: Where the agent jobs run
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      bank: ${{ steps.place.outputs.bank }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/place_jobs.py
+          sparse-checkout-cone-mode: false
+      - id: place
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
+          MAC_POOL: ${{ vars.MAC_RUNNER }}
+          LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
+        run: python3 -I .github/scripts/place_jobs.py bank=mac
+
   bank:
+    needs: place
     if: github.event_name != 'schedule' || github.ref == 'refs/heads/staging'
     name: Gate bank (${{ (inputs.scope == 'slice' || github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) && 'slice' || 'full' }})
-    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
+    runs-on: ${{ fromJSON(needs.place.outputs.bank) }}
     timeout-minutes: 300
     permissions:
       contents: read
@@ -94,20 +130,39 @@ jobs:
           TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
           TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      # Called by QA with the build its run made: checked against the SHA-256 QA's build job gave, then unpacked, and
+      # nothing is built here. A push has no inputs and a run by hand has no build_digest: both are null, which is
+      # false, so `!inputs.build_digest` is true exactly when this job must build.
+      - if: ${{ inputs.build_digest }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-node-build
+          path: ${{ runner.temp }}/node-build
+      - name: Unpack the build the calling run made
+        if: ${{ inputs.build_digest }}
+        env:
+          DIGEST: ${{ inputs.build_digest }}
+        run: |
+          echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
+          tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
+      # On its own (a release branch, nightly, by hand) it builds the node itself.
+      - if: ${{ !inputs.build_digest }}
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - if: ${{ !inputs.build_digest }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: vendor
         with:
           path: unbrowse-node/vendor
           key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
-      - if: steps.vendor.outputs.cache-hit != 'true'
+      - if: ${{ !inputs.build_digest && steps.vendor.outputs.cache-hit != 'true' }}
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
       # Restored, and saved straight after the build, before any node or model runs: a cache this job saves holds only
       # what the build made. Its own key: no other workflow restores it.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - if: ${{ !inputs.build_digest }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: build-cache
         with:
           path: |
@@ -119,11 +174,12 @@ jobs:
           key: gate-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}
           restore-keys: gate-${{ runner.os }}-rust-1.99.1-
       - name: Build the node and its browser
+        if: ${{ !inputs.build_digest }}
         run: |
           cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
           cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
       - name: Save the build's folders before anything else runs
-        if: steps.build-cache.outputs.cache-hit != 'true'
+        if: ${{ !inputs.build_digest && steps.build-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
