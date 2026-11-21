@@ -243,6 +243,9 @@ fn choices(session: &Session, site: &str) -> Vec<Setup> {
         if asks.is_empty() || asks == answered {
             continue;
         }
+        if leaves_a_state(session, site, last.t, to) {
+            continue;
+        }
         let Some(steps) = steps_of(&done) else { continue };
         let setup = Setup { kind: Kind::Choice, page: trace.exchanges[asked].url.to_string(), asks: Some(asks), earns, steps, native: None, sealed: None };
         out.retain(|s| !s.same_as(&setup));
@@ -274,12 +277,40 @@ fn choices(session: &Session, site: &str) -> Vec<Setup> {
         if earns.is_empty() {
             continue;
         }
+        if leaves_a_state(session, site, a.t, next) {
+            continue;
+        }
         let Some(steps) = steps_of(&done) else { continue };
         let setup = Setup { kind: Kind::Choice, page: trace.exchanges[on].url.to_string(), asks: None, earns, steps, native: None, sealed: None };
         out.retain(|s| !s.same_as(&setup));
         out.push(setup);
     }
     out
+}
+
+/// Whether what was done between `from` and `to` took a state away rather than made one: the site's own answers took
+/// out a cookie the visitor was sending, and set none of the name again before `to`. A sign-out does that (the session
+/// goes, and the page after it may hand out fresh cookies of other names), and so does anything that clears what the
+/// owner had; a choice made again only ever adds. A sign-in takes the old session too, but sets the new one at once.
+fn leaves_a_state(session: &Session, site: &str, from: f64, to: f64) -> bool {
+    let trace = &session.trace;
+    let own = |i: usize| trace.exchanges[i].url.host_str().is_some_and(|h| on_site(h, site));
+    let sent: BTreeSet<String> = (0..trace.exchanges.len()).filter(|&i| session.time_of(i) <= from && own(i)).flat_map(|i| trace.exchanges[i].cookies().into_iter().map(|(k, _)| k)).collect();
+    let (mut taken, mut set) = (BTreeSet::new(), BTreeSet::new());
+    for i in (0..trace.exchanges.len()).filter(|&i| own(i) && session.time_of(i) > from && session.time_of(i) <= to) {
+        for change in trace.exchanges[i].cookie_changes_whole() {
+            match change.value {
+                None if sent.contains(&change.name) => {
+                    taken.insert(change.name);
+                }
+                Some(_) => {
+                    set.insert(change.name);
+                }
+                None => {}
+            }
+        }
+    }
+    taken.iter().any(|name| !set.contains(name))
 }
 
 /// What the browsing in `session` shows `site` needs done.
@@ -441,6 +472,31 @@ mod tests {
         let found = choices(&session(&lines), "shop.example");
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].asks.as_deref(), Some("Choose your country"));
+    }
+
+    /// Signing out reads like a choice: a click on the site's page, another page after it, and a cookie the browser
+    /// begins sending (the signed-out page hands out fresh ones). Made again whenever a route lacked that cookie, it would
+    /// end the owner's session (Fandom: the avatar, then "sign out", took `fandom_session`). What tells it apart is what the
+    /// site did: it took out a cookie the visitor was sending and set none of the name again. A sign-in takes the old
+    /// session too, but sets the new one at once, and a choice only adds.
+    #[test]
+    fn a_click_that_takes_the_session_away_is_no_choice() {
+        let mut out = page(2.5, "https://shop.example/logout", "", "seen=1; sid=s3ss10n-7731");
+        out["entry"]["response"]["status"] = json!(302);
+        out["entry"]["response"]["headers"] = json!([{ "name": "Set-Cookie", "value": "sid=; Max-Age=0; Path=/" }, { "name": "Set-Cookie", "value": "visitor=v-1; Path=/" }]);
+        let signed_in = vec![
+            action(1.0, "navigate", None, Some("https://shop.example/"), false),
+            page(1.5, "https://shop.example/", "Your account", "seen=1; sid=s3ss10n-7731"),
+            action(2.0, "click", Some("a[href=\"/logout\"]"), None, false),
+            out.clone(),
+            page(3.0, "https://shop.example/", "Shop: home", "seen=1; visitor=v-1"),
+        ];
+        assert!(choices(&session(&signed_in), "shop.example").is_empty(), "signing out is no choice to make again");
+        // The same click whose answer sets the session it took again is no sign-out: it renewed it.
+        let mut renewed = signed_in.clone();
+        renewed[3]["entry"]["response"]["headers"].as_array_mut().unwrap().push(json!({ "name": "Set-Cookie", "value": "sid=n3w-s3ss10n-8812; Path=/" }));
+        renewed[4] = page(3.0, "https://shop.example/", "Shop: home", "seen=1; visitor=v-1; sid=n3w-s3ss10n-8812");
+        assert_eq!(choices(&session(&renewed), "shop.example").len(), 1, "a step that set the session again stands as a choice");
     }
 
     /// An ordinary link earns no cookie, so reading on through a site is no choice.
