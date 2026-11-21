@@ -96,7 +96,7 @@ jobs:
   # slice under this tree; anything it cannot read is no hit and every check runs. The nightly run and a run by hand
   # never look. A plain job, on Blacksmith (#787).
   passed:
-    name: Already passed on its pull request
+    name: Look up the pull request's run
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
@@ -713,7 +713,7 @@ jobs:
     name: Skill triggers, remembered
     needs: skills
     if: needs.skills.outputs.pass == 'true' && needs.skills.outputs.key != ''
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions: {}
     steps:
