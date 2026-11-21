@@ -9,8 +9,15 @@
 # longest single job, not the sum. The summary of a push to staging or a release branch is kept as the artifact
 # `coverage-summary-<tree>`, which the promotion gate fetches by the tree it is about to ship.
 #
-# Tests run here for their coverage; CI is still what says they pass. A test that fails here is counted on the run's
-# summary and the coverage of what ran is kept. Nothing here holds a secret.
+# On a pull request a part runs only when a changed file can reach it (the `scope` job, by ci.yml's own table,
+# .github/scripts/ci-scope.py): a part left out is as staging has it, and the ratchet is told so. A push measures
+# every part, since the promotion gate reads its summary.
+#
+# The browser's engine and CLI are tested once on Linux, here: these two jobs are the test run as well as the
+# measurement, and fail when a test fails (ci.yml's `engine` job ran the same tests a second time, 21.8 of a push's 130
+# Linux minutes, UNB-166; it now runs only for the events this workflow doesn't). For the node, CI's macOS job is still
+# what says the tests pass: one that fails here is counted on the run's summary and the coverage of what ran is kept.
+# Nothing here holds a secret.
 name: Coverage
 
 on:
@@ -30,11 +37,58 @@ env:
   CARGO_LLVM_COV: 0.9.1
 
 jobs:
+  # The same job as ci.yml's `scope`, without the passes on record: which parts a pull request's changed files reach.
+  # A push or a manual run reaches every part, and a part runs if this job fails.
+  scope:
+    permissions:
+      contents: read
+      pull-requests: read
+    name: What this change reaches (coverage)
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    outputs:
+      settlement: ${{ steps.scope.outputs.settlement }}
+      engine: ${{ steps.scope.outputs.engine }}
+      node: ${{ steps.scope.outputs.node }}
+      window: ${{ steps.scope.outputs.window }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/ci-scope.py
+          sparse-checkout-cone-mode: false
+      # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
+      # Skipped on hosted runners.
+      - name: Tools the local runner may lack
+        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
+        run: dpkg -s gh > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq gh > /dev/null; }
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+        run: |
+          complete=true
+          : > changed.txt
+          if [ "$EVENT" = pull_request ]; then
+            gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
+              --jq '.[] | "f \(.filename)", (.previous_filename // empty | "p \(.)")' > listed.txt || complete=false
+            [ "$(grep -c '^f ' listed.txt || true)" -ge "$CHANGED" ] || complete=false
+            cut -c3- listed.txt > changed.txt
+          fi
+          python3 -I .github/scripts/ci-scope.py --event "$EVENT" --complete "$complete" < changed.txt 2> why.txt >> "$GITHUB_OUTPUT"
+          cat why.txt
+          { echo "### What this change reaches"; sed 's/^/- /' why.txt; } >> "$GITHUB_STEP_SUMMARY"
+
   rust-node:
     permissions:
       contents: read
     name: Coverage, node
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: scope
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 75
     env:
@@ -119,7 +173,8 @@ jobs:
     permissions:
       contents: read
     name: Coverage, browser (${{ matrix.part }})
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: scope
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true')) }}
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 60
     # The engine (6 minutes on staging 549788a0) and the CLI (15) side by side: one job ran both, 21.5 minutes, the
@@ -164,22 +219,34 @@ jobs:
         working-directory: unbrowse-node/crates/browser
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
-          cargo llvm-cov --locked --no-fail-fast --no-report > "$RUNNER_TEMP/cov/rust-browser-core.log" 2>&1 || echo "::warning::some engine tests failed under coverage"
-          # ci.yml's second engine run: the walks in a real browser, one at a time.
-          cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 --skip windows_process >> "$RUNNER_TEMP/cov/rust-browser-core.log" 2>&1 || echo "::warning::an engine walk failed under coverage"
+          log="$RUNNER_TEMP/cov/rust-browser-core.log"
+          status=0
+          cargo llvm-cov --locked --no-fail-fast --no-report > "$log" 2>&1 || { status=1; echo "::error::an engine test failed"; }
+          # The walks in a real browser (the runner's Chrome), one at a time: what a walk records, that it hears every
+          # frame and worker, how it refuses, hands off and hides the launch mode. `#[ignore]`d because they need a
+          # browser; a walk that can't start its browser fails (UNB-208).
+          cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 --skip windows_process >> "$log" 2>&1 || { status=1; echo "::error::an engine walk failed"; }
+          # The coverage of what ran is kept either way; the failures are printed here, and the whole log is in the artifact.
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-core.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-core.lcov"
-      # ci.yml's CLI run: upstream's suite with the fork's module.
+          grep -aE '^test result:|^test .* FAILED$|^---- .* stdout ----$|panicked at' "$log" | tail -n 80
+          exit "$status"
+      # Upstream's own suite, as upstream runs it, plus the fork's module (`cli/src/native/unbrowse/`).
       - name: CLI tests, measured
         if: matrix.part == 'cli'
         working-directory: unbrowse-browser/cli
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
           log="$RUNNER_TEMP/cov/rust-browser-cli.log"
-          cargo llvm-cov --locked --no-fail-fast --no-report > "$log" 2>&1 || echo "::warning::some CLI tests failed under coverage"
+          status=0
+          cargo llvm-cov --locked --no-fail-fast --no-report > "$log" 2>&1 || { status=1; echo "::error::a CLI test failed"; }
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-cli.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-cli.lcov"
+          grep -aE '^test result:|^test .* FAILED$|^---- .* stdout ----$|panicked at' "$log" | tail -n 80
+          exit "$status"
+      # Kept when a test failed too: the report and the ratchet read what ran.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
           name: cov-rust-browser-${{ matrix.part }}
           path: ${{ runner.temp }}/cov/
@@ -253,7 +320,8 @@ jobs:
     # Reported apart, never gating. Coverage mode compiles with --ir-minimum, where nine tests fail that pass in
     # ci.yml's `forge test` (17 Nov 2026), and full fuzz and invariant runs pass 25 minutes: so few runs here, and the
     # judging of the contracts stays with ci.yml. The contracts' sources are private (`.github/public-tree-exclude`).
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.repository == 'unbrowse-ai/unbrowse-core') }}
+    needs: scope
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true')) }}
     permissions:
       contents: read
     name: Coverage, settlement (reported apart)
@@ -292,7 +360,8 @@ jobs:
     permissions:
       contents: read
     name: Coverage, window (reported apart)
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: scope
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true')) }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     # A local slot unpacks zig once into its own tool cache; that first unpack took 15 minutes on the pool's USB drive.
     timeout-minutes: 40
@@ -333,8 +402,8 @@ jobs:
 
   report:
     # The numbers per part, the promotion gate's verdict on them, and the summary the gate fetches. A part whose job
-    # failed or was skipped is UNMEASURED, which the gate refuses.
-    needs: [rust-node, rust-browser, sdk-typescript, sdk-python, settlement, window]
+    # failed is UNMEASURED, which the gate refuses; one the scope job left out of a pull request is said to be not run.
+    needs: [scope, rust-node, rust-browser, sdk-typescript, sdk-python, settlement, window]
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled()) }}
     permissions:
       contents: read
@@ -351,12 +420,19 @@ jobs:
           path: ${{ runner.temp }}/cov
       - name: Summarise
         id: tree
+        env:
+          NODE: ${{ needs.scope.outputs.node }}
+          ENGINE: ${{ needs.scope.outputs.engine }}
         run: |
           tree=$(git rev-parse 'HEAD^{tree}')
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/summary"
           c="$RUNNER_TEMP/cov"
-          python3 -I .github/scripts/promotion_gate.py coverage --root "$GITHUB_WORKSPACE" \
+          # The parts the scope job left out (its output is the word `false`; a scope job that failed left none out).
+          set --
+          [ "$NODE" != false ] || set -- "$@" --not-reached rust:unbrowse-node
+          [ "$ENGINE" != false ] || set -- "$@" --not-reached rust:browser-core --not-reached rust:browser-cli
+          python3 -I .github/scripts/promotion_gate.py coverage --root "$GITHUB_WORKSPACE" "$@" \
             --llvm "rust:unbrowse-node=$c/rust-node.json" --llvm "rust:browser-core=$c/rust-browser-core.json" \
             --llvm "rust:browser-cli=$c/rust-browser-cli.json" --istanbul "sdk:typescript=$c/sdk-typescript.json" \
             --coveragepy "sdk:python=$c/sdk-python.json" --lcov "settlement=$c/settlement.info" \
@@ -396,7 +472,7 @@ jobs:
     # was skipped: that part is UNMEASURED, which refuses. "Coverage, ratchet" is a required check on staging once Lewis
     # sets it in branch protection. It holds no secret and writes nothing; what it downloads (staging's summaries and
     # this run's reports) is JSON and text, read by the checkout's own script.
-    needs: report
+    needs: [scope, report]
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.event_name == 'pull_request') }}
     permissions:
       contents: read
@@ -437,11 +513,17 @@ jobs:
           sh .github/scripts/coverage-base.sh HEAD^1 "$RUNNER_TEMP/base" > "$RUNNER_TEMP/base.list"
           cat "$RUNNER_TEMP/base.list"
       - name: The ratchet
+        env:
+          NODE: ${{ needs.scope.outputs.node }}
+          ENGINE: ${{ needs.scope.outputs.engine }}
         run: |
           c="$RUNNER_TEMP/cov"
           mkdir -p "$RUNNER_TEMP/ratchet"
           set --
           while read -r f; do set -- "$@" --base "$f"; done < "$RUNNER_TEMP/base.list"
+          # A part the scope job left out is as staging has it; a diff that touches it all the same is refused.
+          [ "$NODE" != false ] || set -- "$@" --not-reached rust:unbrowse-node
+          [ "$ENGINE" != false ] || set -- "$@" --not-reached rust:browser-core --not-reached rust:browser-cli
           status=0
           python3 -I .github/scripts/promotion_gate.py ratchet --root "$GITHUB_WORKSPACE" \
             --head "$RUNNER_TEMP/summary/coverage-summary.json" "$@" --diff "$RUNNER_TEMP/pr.diff" \
@@ -463,9 +545,10 @@ jobs:
     # Behaviour coverage (.github/scripts/behaviour_coverage.py): of the lines this pull request adds or changes on the
     # node's serving path (.github/behaviour.json), the share the behaviour suite ran, which must reach the config's
     # floor; every listed behaviour test must pass; and a run where none of the path ran is UNMEASURED, which refuses.
-    # It reads the node job's reports and holds no secret.
-    needs: rust-node
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled()) }}
+    # It reads the node job's reports and holds no secret. A pull request no file of which reaches the node has no line
+    # on the serving path, and the node job did not run: this is left out with it.
+    needs: [scope, rust-node]
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
     permissions:
       contents: read
     name: Coverage, behaviour
