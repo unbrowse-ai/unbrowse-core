@@ -13,9 +13,10 @@
         results as data; never decides a step's result itself (Claude and the checks did).
 
 QA steps: a check in checklist.md names its journeys on a line `Journeys: a, b.`; a step in mcp-journey.json in
-`journeys`; a journey names a job in `runs_in` (`<workflow>#<job>`, a workflow that runs on every push to staging) or
-gate bank tasks in `bank` (the slice runs on every push, the whole bank nightly). Standard library only: the check runs
-before anything is installed.
+`journeys`; a journey names a job in `runs_in` (`<workflow>#<job>`, a workflow that runs on a push to staging, or one
+that runs every night and takes no push: its journey is walked nightly, as a whole-bank task is) or gate bank tasks in
+`bank` (the slice runs on a push, the whole bank nightly). Standard library only: the check runs before anything is
+installed.
 """
 
 import argparse
@@ -43,14 +44,16 @@ def checklist_checks(text):
 
 
 def workflow_jobs(path):
-    """(job ids, whether a push to staging runs it) for a workflow file, read as text (no YAML parser needed)."""
+    """(job ids, whether a push to staging runs it, whether it runs every night) for a workflow file, read as text (no
+    YAML parser needed)."""
     if not path.is_file():
-        return set(), False
+        return set(), False, False
     text = path.read_text()
     jobs = set(re.findall(r"(?m)^  ([A-Za-z0-9_-]+):\s*$", text.split("\njobs:", 1)[-1]))
     on = text.split("\njobs:", 1)[0]
     push = re.search(r"(?m)^  push:\s*\n\s+branches:\s*\[([^\]]*)\]", on)
-    return jobs, bool(push and re.search(r"\bstaging\b", push.group(1)))
+    nightly = re.search(r"(?m)^  schedule:\s*\n\s+- cron:", on)
+    return jobs, bool(push and re.search(r"\bstaging\b", push.group(1))), bool(nightly)
 
 
 def bank_ids(root):
@@ -98,13 +101,15 @@ def coverage(root=ROOT, qa=None):
                 problems.append(f"journey {jid} has no {field}")
         for ref in j.get("runs_in") or []:
             workflow, _, job = ref.partition("#")
-            jobs, on_push = workflow_jobs(root / ".github/workflows" / workflow)
+            jobs, on_push, nightly = workflow_jobs(root / ".github/workflows" / workflow)
             if job not in jobs:
                 problems.append(f"journey {jid}: {ref} names a job that doesn't exist")
-            elif not on_push:
-                problems.append(f"journey {jid}: {workflow} doesn't run on a push to staging")
-            else:
+            elif on_push:
                 walks[jid].append(f"job {ref}")
+            elif nightly:
+                walks[jid].append(f"job {ref} (nightly)")
+            else:
+                problems.append(f"journey {jid}: {workflow} doesn't run on a push to staging, nor every night")
         nightly = []
         for task in j.get("bank") or []:
             if task not in in_bank:
