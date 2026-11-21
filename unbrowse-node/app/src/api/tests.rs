@@ -870,6 +870,117 @@ fn a_token_the_site_handed_over_never_reaches_an_agent() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// What a walk was handed and sent back is held as its session only until the site says it again. A page that loads
+/// its own parts hands back a path, a file's name and a build's number as a login answer hands back a token: the
+/// learner reads both alike, since both are made again from an earlier answer. The site tells them apart: the node's
+/// own call, with no browser, is a request apart from the walk, and what its answer says again is what the site says
+/// each time it is asked. So the page's own words stand in every answer after, a token the walk alone was handed is
+/// still `{session}`, and a cookie is the session's by its place, however often the site says it back.
+#[test]
+fn what_the_site_says_again_to_the_nodes_own_call_is_not_the_session() {
+    let home = store::scratch_home("said-again");
+    let (rt, node, agent) = agent_node(&home);
+    let (part, build, token, sid) = ("wp-catalog-parts-7q", "20261107v88ga4", "tok3nMadeForThisWalk91x", "CookieTheSiteSaysBack55z");
+    let ex = |url: &str, cookie: Option<&str>, set: Option<&str>, kind: &str, answer: String| unbrowse_learn::trace::Exchange {
+        method: "GET".into(),
+        url: url.parse().unwrap(),
+        request_headers: cookie.map(|c| vec![("Cookie".to_string(), c.to_string())]).unwrap_or_default(),
+        request_body: None,
+        status: 200,
+        response_headers: set.map(|c| vec![("Set-Cookie".to_string(), c.to_string())]).unwrap_or_default(),
+        response_body: Some(answer),
+        response_mime: "application/json".into(),
+        resource_type: Some(kind.into()),
+        main_frame: Some(true),
+    };
+    let page = json!({ "parts": format!("/{part}/list.js"), "build": build, "token": token }).to_string();
+    crate::session_held::note_trace(&unbrowse_learn::Trace {
+        exchanges: vec![
+            ex("https://shop.example/cases", None, Some(&format!("sid={sid}; Path=/; HttpOnly")), "XHR", page),
+            ex(&format!("https://shop.example/{part}/list?b={build}&t={token}"), Some(&format!("sid={sid}")), None, "XHR", "{}".into()),
+        ],
+        inputs: Vec::new(),
+    });
+    let said = json!({ "next": format!("https://shop.example/{part}/list?b={build}&t={token}"), "you": sid });
+    let before = heard_by_an_agent(&rt, &node, &agent, said.clone());
+    assert!(!before.contains(part) && !before.contains(build) && !before.contains(token) && !before.contains(sid), "handed back, and nothing said again yet: {before}");
+    // The node's own call of a route of the site: its answer says the page's parts and its build again, the visitor's
+    // cookie too, and a token of its own.
+    let (port, _) = hearing_site(json!({ "parts": format!("/{part}/list.js"), "build": build, "token": "an0therTokenOfThisCall7", "you": sid, "title": "a case" }).to_string());
+    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
+    owners_route("said-again", port, "lamps", json!([
+        step_of("GET", &format!("http://127.0.0.1:{port}/cases?q={{q}}"), json!([
+            { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" },
+        ])),
+    ]));
+    let called = {
+        let (at, agent) = (node.clone(), agent.clone());
+        match rt.block_on(async move { do_call(&at, &agent, "said-again".into(), HashMap::from([("q".to_string(), "desks".to_string())])).await }) {
+            Ok(v) => v.to_string(),
+            Err((_, e)) => e,
+        }
+    };
+    assert!(called.contains("a case") && called.contains(part) && called.contains(build), "the call's own answer says the page's words: {called}");
+    let after = heard_by_an_agent(&rt, &node, &agent, said);
+    assert!(after.contains(&format!("https://shop.example/{part}/list?b={build}&t={{session}}")), "{after}");
+    assert!(!after.contains(token) && !after.contains(sid) && after.contains(r#""you":"{session}""#), "what the walk alone was handed stays held, and so does its cookie, which the call's answer said back too: {after}");
+    // A later walk handed the same parts holds nothing by them.
+    crate::session_held::handed([part.to_string(), build.to_string()]);
+    let later = heard_by_an_agent(&rt, &node, &agent, json!({ "parts": part, "build": build }));
+    assert!(later.contains(part) && later.contains(build), "{later}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A page an agent reads through the browser says what its walk was handed and sent back, and no call of the node's
+/// own follows a read to say which of it is the page's. So the node asks the page again itself, plainly, with no
+/// session: what that answer says again stands in the read, and what only the walk was handed (a token the page
+/// made for it) is still `{session}`. A page a plain request can't have (it answers a visitor with no session with
+/// its door) releases nothing.
+#[test]
+fn a_page_read_through_the_browser_is_asked_again_with_no_session() {
+    let home = store::scratch_home("asked-again");
+    let (rt, node, agent) = agent_node(&home);
+    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
+    let (shelf, shelf_token) = ("wp-shelf-parts-4k", "tok3nOfTheShelfWalk27q");
+    let (vault, vault_token) = ("acct-vault-parts-9m", "tok3nOfTheVaultWalk63d");
+    let (open, asked) = hearing_site(format!("<html><script src=\"/{shelf}/list.js\"></script><p>shelves</p></html>"));
+    let (door, _) = hearing_site("<html><p>sign in to go on</p></html>".to_string());
+    // A walk of each page: the page handed the walk a part's path and a token, and the page's own call sent both back.
+    let walked = |port: u16, part: &str, token: &str| {
+        let ex = |url: String, kind: &str, answer: String| unbrowse_learn::trace::Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(answer),
+            response_mime: "text/html".into(),
+            resource_type: Some(kind.into()),
+            main_frame: Some(true),
+        };
+        crate::session_held::note_trace(&unbrowse_learn::Trace {
+            exchanges: vec![
+                ex(format!("http://127.0.0.1:{port}/shelves"), "Document", format!("<html><script src=\"/{part}/list.js\"></script><i>{token}</i></html>")),
+                ex(format!("http://127.0.0.1:{port}/{part}/list?t={token}"), "XHR", "{}".into()),
+            ],
+            inputs: Vec::new(),
+        });
+    };
+    walked(open, shelf, shelf_token);
+    walked(door, vault, vault_token);
+    let read = heard_by_an_agent(&rt, &node, &agent, json!({ "page": format!("/{shelf}/list.js"), "it": shelf_token }));
+    assert!(read.contains(&format!("/{shelf}/list.js")), "what the page says to a visitor with no session stands: {read}");
+    assert!(!read.contains(shelf_token), "what only the walk was handed is held: {read}");
+    assert_eq!(asked.lock().unwrap().as_slice(), ["/shelves"], "the page was asked once, plainly");
+    let again = heard_by_an_agent(&rt, &node, &agent, json!({ "it": shelf_token }));
+    assert!(!again.contains(shelf_token) && asked.lock().unwrap().len() == 1, "and is not asked again: {again}");
+    // A page whose plain answer is its door: nothing it handed the walk is said.
+    let kept = heard_by_an_agent(&rt, &node, &agent, json!({ "page": format!("/{vault}/list.js"), "it": vault_token }));
+    assert!(!kept.contains(vault) && !kept.contains(vault_token), "{kept}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// What comes back from an agent's own call, answer or error, says nothing the owner's own session gave the route: a
 /// site that remembers what the owner searched says it back, and the agent hears `{q}` there. What the agent sent
 /// itself it hears back as it was.
