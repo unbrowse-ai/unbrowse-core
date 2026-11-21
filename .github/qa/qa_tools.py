@@ -18,7 +18,13 @@ them. Anything shaped like a key is scrubbed from what comes back.
 
 Environment (set in the MCP config the workflow writes): QA_PROGRAMS (folder with unbrowse-node and unb), QA_NPM_CLI
 (the packed npm package's dist/cli.js), QA_WINDOW (the window program), QA_SHOTS, QA_WORK (a folder the agent may
-write to), QA_FIXTURES, QA_CHROME, UNBROWSE_HOME, UNBROWSE_NODE, UNBROWSE_AGENT_TOKEN, DISPLAY (Linux).
+write to), QA_FIXTURES, QA_CHROME, UNBROWSE_HOME, UNBROWSE_NODE, UNBROWSE_AGENT_TOKEN, DISPLAY (Linux),
+QA_OWNERS_SCREEN (1 when the runner is a person's own Mac: anything but a hosted runner).
+
+On a person's own Mac the screen is theirs: a picture is of the QA window alone, never the whole screen, and a key
+goes to the QA window only, brought to the front first and pressed only if it is in front. Everywhere, the keys are
+the window's screen shortcuts (ctrl+0..9) and escape, return and tab: never a letter, which with cmd closes or quits
+whatever has the keys.
 Standard library only; run with python3 -I.
 """
 
@@ -236,13 +242,48 @@ def terminal(args):
     return False, reply
 
 
-def capture(target):
-    """The whole screen, as the owner sees it."""
-    system = platform.system()
+def owners_screen():
+    return ENV.get("QA_OWNERS_SCREEN", "1") != "0"
+
+
+# The on-screen window of a process, by its number (CGWindowListCopyWindowInfo: 1 is on-screen only, 0 every window).
+WINDOW_OF = """ObjC.import('CoreGraphics');
+function run(argv) {
+  var pid = parseInt(argv[0], 10);
+  var all = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0))) || [];
+  for (var i = 0; i < all.length; i++) {
+    if (all[i].kCGWindowOwnerPID === pid && all[i].kCGWindowLayer === 0) return String(all[i].kCGWindowNumber);
+  }
+  return "";
+}"""
+
+
+def window_number(pid):
+    try:
+        done = subprocess.run(["osascript", "-l", "JavaScript", "-e", WINDOW_OF, str(pid)], capture_output=True, text=True, timeout=20, check=False)
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    number = done.stdout.strip()
+    return number if number.isdigit() else ""
+
+
+def capture_commands(system, pid, number, owners):
+    """How to picture the screen: the QA window alone when its number is known, else the whole screen unless it is a
+    person's own (then nothing)."""
     if system == "Darwin":
-        cmd = [["screencapture", "-x", str(target)]]
-    else:
-        cmd = [["import", "-window", "root", f"png:{target}"], ["gnome-screenshot", "-f", str(target)]]
+        if number:
+            return [["screencapture", "-x", "-o", "-l", number, "{target}"]]
+        return [] if owners else [["screencapture", "-x", "{target}"]]
+    return [["import", "-window", "root", "png:{target}"], ["gnome-screenshot", "-f", "{target}"]]
+
+
+def capture(target, pid=None):
+    """The QA window as the owner sees it (on Linux, the runner's own display)."""
+    system = platform.system()
+    if pid is None and window_alive():
+        pid = STATE["window"].pid
+    number = window_number(pid) if system == "Darwin" and pid else ""
+    cmd = [[part.replace("{target}", str(target)) for part in c] for c in capture_commands(system, pid, number, owners_screen())]
     for c in cmd:
         if shutil.which(c[0]):
             try:
@@ -259,12 +300,35 @@ def window_alive():
     return proc is not None and proc.poll() is None
 
 
+KEYS = re.compile(r"^(ctrl\+[0-9]|escape|return|tab)$")
+MAC_KEY_CODES = {"escape": 53, "return": 36, "tab": 48}
+
+
+def mac_press_script(keys, pid):
+    """AppleScript that brings the QA window's process to the front and presses the key there, and only there."""
+    if keys.startswith("ctrl+"):
+        stroke = f'keystroke "{keys[5:]}" using {{command down}}'
+    else:
+        stroke = f"key code {MAC_KEY_CODES[keys]}"
+    return (
+        'tell application "System Events"\n'
+        f"  set frontmost of (first process whose unix id is {int(pid)}) to true\n"
+        "  delay 0.3\n"
+        f"  if unix id of (first process whose frontmost is true) is not {int(pid)} then error \"the QA window isn't in front\"\n"
+        f"  {stroke}\n"
+        "end tell"
+    )
+
+
 def press(keys):
-    """A shortcut, as the owner presses it: ctrl+2 (cmd on a Mac)."""
+    """A screen's shortcut, as the owner presses it: ctrl+2 (cmd on a Mac), to the QA window only."""
+    keys = keys.strip().lower()
+    if not KEYS.match(keys):
+        return f"refused: {keys!r} isn't a screen shortcut (ctrl+0 to ctrl+9, escape, return, tab)"
     if platform.system() == "Darwin":
-        *mods, key = keys.lower().split("+")
-        using = ", ".join(f"{'command' if m in ('ctrl', 'cmd') else m} down" for m in mods)
-        script = f'tell application "System Events" to keystroke "{key}"' + (f" using {{{using}}}" if using else "")
+        if not window_alive():
+            return "no window is open: open it first"
+        script = mac_press_script(keys, STATE["window"].pid)
         done = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=20, check=False)
     elif shutil.which("xdotool"):
         done = subprocess.run(["xdotool", "key", "--clearmodifiers", keys], capture_output=True, text=True, timeout=20, check=False,
@@ -335,7 +399,7 @@ def shot(label, what):
 TOOLS = [
     {"name": "terminal", "description": "Run one of Unbrowse's own commands in a terminal, as its owner or an agent types it: program unb, unbrowse-node or unbrowse (the npm package), and the words after it. No shell: one command, its words as given. Answers with what it printed, its exit code and a picture of the terminal. stdin only for `unbrowse-node vault add <site> <account> --stored`, the password.",
      "inputSchema": {"type": "object", "properties": {"program": {"type": "string", "enum": ["unb", "unbrowse-node", "unbrowse"]}, "args": {"type": "array", "items": {"type": "string"}}, "stdin": {"type": "string"}, "timeout": {"type": "integer"}}, "required": ["program", "args"]}},
-    {"name": "window", "description": "The node's window, as its owner sees it. action open: start it on this node and picture it. shot: picture the screen now, or with after_s a few seconds later while you call another tool (the path comes back at once). key: press a shortcut (keys like ctrl+2) and picture the screen. close: quit it.",
+    {"name": "window", "description": "The node's window, as its owner sees it. action open: start it on this node and picture it. shot: picture the screen now, or with after_s a few seconds later while you call another tool (the path comes back at once). key: press a screen shortcut (ctrl+0 to ctrl+9, escape, return or tab) in the window and picture it. close: quit it.",
      "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["open", "shot", "key", "close"]}, "keys": {"type": "string"}, "after_s": {"type": "number"}, "name": {"type": "string"}, "wait_s": {"type": "number"}}, "required": ["action"]}},
 ]  # fmt: skip
 
@@ -380,4 +444,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # `qa_tools.py --picture <pid> <png>`: the same picture for a workflow step (the MCP check's window).
+    if sys.argv[1:2] == ["--picture"] and len(sys.argv) == 4:
+        sys.exit(0 if capture(Path(sys.argv[3]), int(sys.argv[2])) else 1)
     main()
