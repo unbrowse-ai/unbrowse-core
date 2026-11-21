@@ -6,6 +6,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -181,8 +182,30 @@ class Window(unittest.TestCase):
         err, text = call("window", {"action": "click", "text": "Nope", "wait_s": 0.1})
         self.assertTrue(err)
         self.assertIn("TextNotFound", text)
+        call("window", {"action": "click", "text": "Add a card", "wait_s": 0.1})
+        self.assertIn("--nanoui-script=live:3;click:Vault;live:2;click:Add a card;live:2", self.runs()[-1])
         call("window", {"action": "click", "text": "Money", "wait_s": 0.1})
-        self.assertIn("--nanoui-script=live:3;click:Vault;live:2;click:Money;live:2", self.runs()[-1])
+        self.assertIn("--nanoui-script=live:3;click:Vault;live:2;click:Add a card;live:2;click:Money;live:2", self.runs()[-1])
+
+    def test_a_walk_through_the_sidebar_is_not_walked_again_for_each_picture(self):
+        walk = ["click:Skip for now", "live:2", "click:Live", "live:2", "click:Browser", "live:2", "click:Vault", "live:2",
+                "click:Add a card", "live:2", "click:Money", "live:2", "click:Node", "live:2"]
+        self.assertEqual(qa_tools.replay(walk), ["click:Skip for now", "live:2", "click:Vault", "live:2", "click:Add a card",
+                                                 "live:2", "click:Node", "live:2"])
+        self.assertEqual(qa_tools.replay([]), [])
+
+    def test_a_picture_after_some_seconds_is_drawn_that_long_after_the_call(self):
+        call("window", {"action": "open", "wait_s": 0.2})
+        for name in ("Live", "Browser", "Money", "Settings", "Node"):
+            call("window", {"action": "click", "text": name, "wait_s": 0.1})
+        err, text = call("window", {"action": "shot", "after_s": 12, "name": "ask"})
+        self.assertFalse(err, text)
+        deadline = time.time() + 5
+        while time.time() < deadline and "window-ask" not in self.runs()[-1]:
+            time.sleep(0.05)
+        drawn = self.runs()[-1]
+        self.assertIn("--nanoui-wait=1 ", drawn)
+        self.assertTrue(drawn.endswith("--nanoui-script=live:3;click:Node;live:2;live:6"), drawn)
 
     def test_a_step_that_changed_the_node_is_not_done_again(self):
         call("window", {"action": "open", "wait_s": 0.2})
@@ -195,11 +218,12 @@ class Window(unittest.TestCase):
         self.assertIn("earlier steps changed the node", text)
         self.assertTrue(self.runs()[-1].endswith("--nanoui-script=live:3;click:Vault;live:2"), self.runs()[-1])
         err, text = call("window", {"action": "click", "text": "Money", "wait_s": 0.1})
-        self.assertIn("--nanoui-script=live:3;click:Vault;live:2;click:Money;live:2", self.runs()[-1])
-        gone.write_text("click:Vault")  # a picture now: the steps so far no longer apply, so the window as it opens
+        self.assertIn("--nanoui-script=live:3;click:Money;live:2", self.runs()[-1])
+        call("window", {"action": "click", "text": "Add a card", "wait_s": 0.1})
+        gone.write_text("click:Money")  # a picture now: the steps so far no longer apply, so the window as it opens
         err, text = call("window", {"action": "shot", "wait_s": 0.1})
         self.assertFalse(err, text)
-        self.assertTrue(self.runs()[-1].endswith("--nanoui-script=live:3"), self.runs()[-1])
+        self.assertTrue(self.runs()[-1].endswith("--nanoui-script=live:3;live:2"), self.runs()[-1])
 
     def test_only_keys_and_one_line_texts_are_taken(self):
         call("window", {"action": "open", "wait_s": 0.2})

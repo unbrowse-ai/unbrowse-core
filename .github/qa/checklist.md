@@ -167,8 +167,8 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     would, and say so. A click whose text isn't drawn comes back as an error naming it: that screen is missing, `fail`.
     Journeys: window-screens.
 27. **an agent that needs the owner asks in the window.** With the window open: `unbrowse_browse` in session `qa-w`
-    with `["open", "https://the-internet.herokuapp.com/login"]`, then `window` `shot` with `after_s` `6` and `name`
-    `ask`, then at once `unbrowse_browse` in `qa-w` with `["ask_owner", "qa: please sign in (no one will answer)",
+    with `["open", "https://the-internet.herokuapp.com/login"]`, then `window` `shot` with `after_s` `12` and `name`
+    `ask` (drawn twelve seconds on, while the ask waits), then at once `unbrowse_browse` in `qa-w` with `["ask_owner", "qa: please sign in (no one will answer)",
     "--timeout", "15"]`. The ask reaches the window: its reply is `owner: no_answer` after about fifteen seconds (no one
     pressed anything), not check 7's "no Unbrowse window is open". The picture taken while it waited shows the window
     with the agent's ask. Then `["close"]` in `qa-w` and `window` `close`.
