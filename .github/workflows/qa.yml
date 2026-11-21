@@ -122,6 +122,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet jsonschema==4.23.0
           "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s .github/qa -p 'test_*.py'
+      # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
+      - name: Stop what an earlier job left running
+        run: sh .github/qa/stop-left-nodes.sh
       - name: Start the node
         run: sh .github/qa/start-node.sh unbrowse-node/target/debug/unbrowse-node "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unbrowse"
       - name: MCP contract and journey
@@ -322,6 +325,9 @@ jobs:
           tar -xzf "$RUNNER_TEMP"/npm/unbrowse-*.tgz -C "$RUNNER_TEMP/npm/global"
           test -f "$RUNNER_TEMP/npm/global/package/dist/cli.js"
 
+      # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
+      - name: Stop what an earlier job left running
+        run: sh .github/qa/stop-left-nodes.sh
       # The node's browser writes files only under its file root, which the owner picks: the agent's screenshots go to
       # SHOTS, where the step that takes them looks. With the default root (~/.agent-browser/files) every one was
       # refused and the report fell back to pictures of each check's page (run 44656967013, UNB-235).
