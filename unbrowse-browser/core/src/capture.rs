@@ -447,8 +447,11 @@ fn scrub(v: &mut Value, secrets: &[(String, String)]) {
         }
         Value::Array(a) => a.iter_mut().for_each(|x| scrub(x, secrets)),
         Value::Object(m) => {
+            // What an action says of the element it acted on (its field's name, the selectors that find it) is the
+            // page's own, as a request's field names are (`names_a_field`): never what was typed into it.
+            let acted = m.get("type").and_then(Value::as_str) == Some("action");
             for (k, x) in m.iter_mut() {
-                if k != "response" {
+                if k != "response" && !(acted && matches!(k.as_str(), "field" | "selector" | "locator")) {
                     scrub(x, secrets);
                 }
             }
@@ -469,6 +472,19 @@ fn inside_a_name(text: &str, at: usize) -> bool {
     NAME_STARTS.iter().any(|n| token.starts_with(n))
 }
 
+/// Whether `text[start..end]` stands where a request names a field, not where it carries a value: a key of a form
+/// body or a query (first, or after `&` or `?`, and followed by `=`), or a key of a JSON body (a quoted string after
+/// `{` or `,` and followed by `:`). A field's name is the page's own word, written by the page before anyone typed:
+/// a secret that happens to be the same word (a password that is `password`) was typed into the value, and replacing
+/// the name too left the request carrying no field the site knows, and the step that fills it aiming at none.
+fn names_a_field(text: &str, start: usize, end: usize) -> bool {
+    let (before, after) = (&text[..start], &text[end..]);
+    let form_key = (before.is_empty() || before.ends_with('&') || before.ends_with('?')) && after.starts_with('=');
+    let json_key = before.strip_suffix('"').is_some_and(|b| b.trim_end().ends_with(['{', ',']))
+        && after.strip_prefix('"').is_some_and(|a| a.trim_start().starts_with(':'));
+    form_key || json_key
+}
+
 /// `text` with each `from` said as `to`, but never inside a name the log already holds: a value named after a vault
 /// fill (a login's account, typed into its own field) leaves the vault reference that names the password as it is,
 /// or the reference no longer says whose login it is. With `standalone` (a short secret such as a card's code), only
@@ -483,7 +499,7 @@ fn replace_outside_names(text: &str, from: &str, to: &str, standalone: bool) -> 
         let end = start + from.len();
         out.push_str(&text[at..start]);
         let alone = !(word(text[..start].chars().next_back()) || word(text[end..].chars().next()));
-        if inside_a_name(text, start) || (standalone && !alone) {
+        if inside_a_name(text, start) || names_a_field(text, start, end) || (standalone && !alone) {
             out.push_str(from);
         } else {
             out.push_str(to);
@@ -797,7 +813,9 @@ mod tests {
     use super::*;
 
     fn log() -> (CaptureLog, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("capture-secrets-{}-{}", std::process::id(), now_secs()));
+        // One folder a log: two tests that start in the same second wrote into each other's file.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("capture-secrets-{}-{}-{}", std::process::id(), now_secs(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         (CaptureLog::open_in(&dir, "s").unwrap(), dir.join("s.jsonl"))
     }
 
@@ -818,6 +836,32 @@ mod tests {
         assert!(text.contains("confirm=vault%3Ashop.example%3Anew-user"), "{text}");
         assert!(text.contains("\"value\":\"vault:shop.example:new-user\""), "{text}");
         assert!(!text.contains("pw-123456"), "{text}");
+    }
+
+    /// A field's own name is the page's word, not what was typed. A login whose password is the very word its field
+    /// is named by (a practice site's `password`) had the name replaced too: the request then carried no field the
+    /// site knew, and the step that fills the field aimed at none. The value is named wherever a request carries it,
+    /// in a form, a query and a JSON body; the field's name, and what an action says of the element it acted on,
+    /// stay. A value that only ends as a name would (`…=` in base64) is still named.
+    #[test]
+    fn a_secret_that_is_its_fields_own_name_leaves_the_name() {
+        let (mut log, path) = log();
+        log.keep_secret("password", Some("vault:shop.example:me"));
+        log.keep_secret("dGVzdA", Some("vault:shop.example:other"));
+        log.write(serde_json::json!({ "type": "action", "action": "fill", "field": "password", "selector": "@e5", "locator": "#password", "value": "password", "secret": true }));
+        log.write(serde_json::json!({ "type": "exchange", "entry": { "request": {
+            "url": "https://shop.example/login?password=password&next=/",
+            "postData": { "text": "_token=abc&email=me&password=password" } } } }));
+        log.write(serde_json::json!({ "type": "exchange", "entry": { "request": { "postData": { "text": serde_json::json!({ "user": "me", "password": "password" }).to_string() } } } }));
+        log.write(serde_json::json!({ "type": "exchange", "entry": { "request": { "postData": { "text": "key=dGVzdA==&dGVzdA=1" } } } }));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r##""field":"password""##) && text.contains(r##""locator":"#password""##), "{text}");
+        assert!(text.contains(r#""value":"vault:shop.example:me""#), "{text}");
+        assert!(text.contains("?password=vault%3Ashop.example%3Ame&next=/") || text.contains("?password=vault:shop.example:me&next=/"), "{text}");
+        assert!(text.contains("&password=vault:shop.example:me") || text.contains("&password=vault%3Ashop.example%3Ame"), "{text}");
+        assert!(text.contains(r#"\"password\":\"vault:shop.example:me\""#), "{text}");
+        assert!(!text.contains("=password") && !text.contains(r#":\"password\""#), "the value is never left as typed: {text}");
+        assert!(text.contains("key=vault:shop.example:other==") || text.contains("key=vault%3Ashop.example%3Aother"), "a value ending as a name would is still named: {text}");
     }
 
     /// The file holds the name wherever the password went: in the action, in a
