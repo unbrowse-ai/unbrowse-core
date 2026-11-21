@@ -2567,8 +2567,9 @@ mod tests {
     fn an_answer_is_whole_or_says_what_was_cut() {
         store::scratch_home("run-truncated");
         // 2000 records (3000 when the ceiling was 64 KB): their ids alone, the default fields, fit the 32 KB ceiling.
+        // The long text is a body, not a title: a record's name is handed back however long it runs (`fields::name_rank`).
         let rows: Vec<serde_json::Value> = (0..183).map(|i| serde_json::json!({ "day": format!("2026-04-{i:03}"), "subscribers": 1000 + i })).collect();
-        let items: Vec<serde_json::Value> = (0..2000).map(|i| serde_json::json!({ "id": i, "title": "x".repeat(900) })).collect();
+        let items: Vec<serde_json::Value> = (0..2000).map(|i| serde_json::json!({ "id": i, "body": "x".repeat(900) })).collect();
         let port = test_site(vec![
             ("/rows", 200, "application/json", serde_json::json!({ "count": 183, "historical_daily": rows }).to_string()),
             ("/big", 200, "application/json", serde_json::json!({ "count": 2000, "items": items }).to_string()),
@@ -2586,7 +2587,7 @@ mod tests {
         assert!(r.ok && r.truncated.is_none(), "{:?}", r.truncated);
         assert_eq!(r.data.as_ref().unwrap()["items"].as_array().unwrap().len(), 2000);
         let shown = r.fields.as_ref().expect("the fields it handed back");
-        assert!(shown.more.iter().any(|f| f.path == "items[].title" && f.kind == "long text"), "{shown:?}");
+        assert!(shown.more.iter().any(|f| f.path == "items[].body" && f.kind == "long text"), "{shown:?}");
         // Asked for the whole of it, the answer is over a reply, and is cut.
         let route = store::load_route("big").unwrap();
         let r = call_with(route, &crate::vault::Filled::plain(HashMap::new()), "You", None, &[unbrowse_learn::fields::ALL.to_string()], None).unwrap();

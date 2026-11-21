@@ -2653,21 +2653,26 @@ fn an_evals_reply_says_its_own_requests_are_never_learned() {
     assert!(tool.contains("An eval's own requests") && tool.contains("never learned") && tool.contains("needs_owner"), "{tool}");
 }
 
-/// The tools an agent is handed when it connects are read on every turn, so their list stays small: the whole
-/// `tools/list` reply within `TOOLS_LIST_MAX` bytes (the goal is 12 000). Saying it in fewer words never takes an
-/// argument away: each tool keeps every property it takes, each with its type, and the same required list.
+/// The tools an agent is handed when it connects are read on every turn, so their list stays small: what the model
+/// reads of each tool (its name, description and input) within `TOOLS_LIST_MAX` bytes (the goal is 12 000). The title,
+/// hints and screen link an MCP Apps host reads to draw and confirm (`mcp_app::tool`) reach no model, and are held
+/// apart to `HOST_FIELDS_MAX`. Saying it in fewer words never takes an argument away: each tool keeps every property
+/// it takes, each with its type, and the same required list.
 #[test]
 fn the_tool_list_stays_small_and_keeps_every_argument() {
     const TOOLS_LIST_MAX: usize = 18_000;
-    let reply = json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": tools() } });
-    let bytes = serde_json::to_string(&reply).unwrap().len();
-    assert!(bytes <= TOOLS_LIST_MAX, "tools/list is {bytes} bytes, over {TOOLS_LIST_MAX}: say the same in fewer words");
+    const HOST_FIELDS_MAX: usize = 3_000;
+    let read: Vec<Value> = tools().as_array().unwrap().iter().map(|t| json!({ "name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"] })).collect();
+    let reply = |tools: Value| serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": tools } })).unwrap().len();
+    let (bytes, whole) = (reply(Value::Array(read)), reply(tools()));
+    assert!(bytes <= TOOLS_LIST_MAX, "tools/list is {bytes} bytes as a model reads it, over {TOOLS_LIST_MAX}: say the same in fewer words");
+    assert!(whole - bytes <= HOST_FIELDS_MAX, "the hosts' titles, hints and screen links are {} bytes, over {HOST_FIELDS_MAX}", whole - bytes);
     let takes: &[(&str, &[&str], &[&str])] = &[
         ("unbrowse_search", &["query"], &[]),
         ("unbrowse_do", &["ask", "browser", "budget_usdc", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], &[]),
         ("unbrowse_walk", &["goal", "pick", "session", "url", "what"], &["url"]),
         ("unbrowse_browse", &["do", "goal", "session", "site"], &["do"]),
-        ("unbrowse_challenge", &["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], &["action"]),
+        ("unbrowse_challenge", &["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], &["action"]),
         ("unbrowse_observe", &["goal", "session", "site"], &[]),
         ("unbrowse_logins", &[], &[]),
         ("unbrowse_open", &["link"], &["link"]),
@@ -4404,7 +4409,7 @@ fn text_over_mcp(rt: &tokio::runtime::Runtime, node: &Arc<Node>, headers: &Heade
 #[test]
 fn the_ceiling_holds_when_the_ids_alone_exceed_it() {
     let (home, rt, node, headers) = node_with_a_token("ceiling-ids");
-    let items: Vec<Value> = (0..3000).map(|i| json!({ "id": 100_000 + i, "title": "x".repeat(900) })).collect();
+    let items: Vec<Value> = (0..3000).map(|i| json!({ "id": 100_000 + i, "body": "x".repeat(900) })).collect();
     let site = crate::run::test_site(vec![("/api/items", 200, "application/json", json!({ "count": 3000, "items": items }).to_string())]);
     let url = format!("http://127.0.0.1:{site}/api/items");
     let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "list the items", "You") else { panic!("a JSON url is its own route") };
@@ -4413,7 +4418,7 @@ fn the_ceiling_holds_when_the_ids_alone_exceed_it() {
     assert_eq!((r["outcome"].as_str(), r["outcome_from"].as_str()), (Some("answered_cut"), Some("call.truncated")), "{}", r["truncated"]);
     let kept = r["data"]["items"].as_array().expect("the records, cut");
     assert!(kept.len() > 1000 && kept.len() < 3000, "{}", kept.len());
-    assert!(kept.iter().enumerate().all(|(i, it)| it["id"] == json!(100_000 + i) && it.get("title").is_none()), "whole records, from the front, as shown by default");
+    assert!(kept.iter().enumerate().all(|(i, it)| it["id"] == json!(100_000 + i) && it.get("body").is_none()), "whole records, from the front, as shown by default");
     let t = &r["truncated"];
     assert_eq!(t["cuts"][0], json!({ "at": "/items", "kept": kept.len(), "total": 3000, "unit": "items" }), "{t}");
     let note = t["note"].as_str().unwrap();

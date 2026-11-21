@@ -1239,6 +1239,8 @@ fn a_log_read_longer_than_the_cap_pages() {
 /// and lapsed lines don't.
 #[test]
 fn a_line_is_never_signed_past_the_payers_deposit() {
+    // dir() follows the process's chain, which a test holding this lock may set.
+    let _one = crate::testchain::one_at_a_time_blocking();
     let folder = std::env::temp_dir().join(format!("unbrowse-covers-test-{}", std::process::id()));
     let line = |amount: f64, passed: bool, claimed: bool| Receipt {
         index: 0,
@@ -1324,6 +1326,8 @@ fn cap_is_checked_before_the_site_is_called() {
 /// three get a place and the others are refused, and the lines they write sum to no more than the cap.
 #[test]
 fn no_passed_line_past_the_cap() {
+    // dir() follows the process's chain, which a test holding this lock may set.
+    let _one = crate::testchain::one_at_a_time_blocking();
     let home = store::scratch_home("no-line-past-cap");
     let (agent, epoch) = (902, 60_000);
     let places: Vec<_> = (0..10)
@@ -1460,6 +1464,8 @@ fn the_escrow_wait_is_the_deploys_choice() {
 /// epoch the call guessed after the fact (epoch 0 when the chain didn't answer).
 #[test]
 fn passed_lines_are_filed_under_their_real_epoch() {
+    // dir() follows the process's chain, which a test holding this lock may set.
+    let _one = crate::testchain::one_at_a_time_blocking();
     let _home = store::scratch_home("line-epoch");
     let (agent, epoch) = (903, 70_000);
     let place = reserve(agent, epoch, 0.5, 0.0, 10.0, 100.0).unwrap();
@@ -1472,6 +1478,8 @@ fn passed_lines_are_filed_under_their_real_epoch() {
 /// written, and the file is never written over with a shorter ledger.
 #[test]
 fn receipt_ledger_never_shrinks() {
+    // dir() follows the process's chain, which a test holding this lock may set.
+    let _one = crate::testchain::one_at_a_time_blocking();
     let _home = store::scratch_home("ledger-never-shrinks");
     let (agent, epoch) = (904, 80_000);
     let path = receipts_path(agent, epoch);
@@ -2221,6 +2229,8 @@ fn caps_and_deposits_compare_in_token_units() {
 /// record can't say whose its state is, so it moves on too; the same Settlement moves nothing.
 #[test]
 fn a_folder_moves_on_when_its_settlement_changes() {
+    // dir() follows the process's chain, which a test holding this lock may set.
+    let _one = crate::testchain::one_at_a_time_blocking();
     let _home = store::scratch_home("own-folder");
     std::fs::create_dir_all(dir()).unwrap();
     let on = |byte: u8| Deployment { settlement: Address::repeat_byte(byte), ..Deployment::default() };
@@ -2242,6 +2252,8 @@ fn a_folder_moves_on_when_its_settlement_changes() {
 /// paid again from this one's deposit.
 #[test]
 fn a_voucher_never_covers_a_line_written_under_another_settlement() {
+    // dir() follows the process's chain, which a test holding this lock may set.
+    let _one = crate::testchain::one_at_a_time_blocking();
     let _home = store::scratch_home("unrecorded-receipts");
     std::fs::create_dir_all(dir().join("receipts")).unwrap();
     add_receipt(0, 7, "route-a", 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
@@ -3346,6 +3358,8 @@ async fn a_bounty_allowed_before_its_coin_waits_for_a_hand_confirm_on_a_local_ch
 /// agents signed is no claim on the other's. `cargo test -p unbrowse-node-app a_deposit_answers_only`
 #[test]
 fn a_deposit_answers_only_for_the_lines_of_its_own_payer() {
+    // dir() follows the process's chain, which a test holding this lock may set.
+    let _one = crate::testchain::one_at_a_time_blocking();
     let _home = store::scratch_home("per-payer");
     let own = crate::agents::Agent { index: 1, name: "own".into(), address: String::new(), cap_usdc: 100.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, auto: false, cap_set: false, payers: vec![], gateway: None };
     let wallet = crate::agents::Agent { index: 2, name: "wallet's".into(), payers: vec![(0, Some(format!("{:#x}", Address::repeat_byte(0xaa))))], ..own.clone() };
@@ -3359,6 +3373,8 @@ fn a_deposit_answers_only_for_the_lines_of_its_own_payer() {
 /// change of payer waits for the next stream, as it does for a line already written.
 #[test]
 fn a_call_in_flight_keeps_the_payer_it_was_checked_against() {
+    // dir() follows the process's chain, which a test holding this lock may set.
+    let _one = crate::testchain::one_at_a_time_blocking();
     let _home = store::scratch_home("payer-flip");
     assert_eq!(moving_payer(7, 10, |from| from), 10, "a stream that hasn't begun moves now");
     let place = reserve(7, 10, 1.0, 0.0, 100.0, 100.0).unwrap();
@@ -3568,6 +3584,8 @@ fn a_body_is_refused_when_the_deposit_cannot_cover_its_stream_and_what_is_owed()
 /// doesn't. A ledger that doesn't read says yes, so nothing is paid on a doubt.
 #[test]
 fn a_bounty_counts_a_passed_line_claimed_after_it_was_posted() {
+    // dir() follows the process's chain, which a test holding this lock may set.
+    let _one = crate::testchain::one_at_a_time_blocking();
     let folder = std::env::temp_dir().join(format!("unbrowse-counted-since-{}", std::process::id()));
     let entry = test_entry("route-a");
     let at = |at: u64, passed: bool, claimed: bool| Receipt { at, entry: Some(entry), ..line(0.1, passed, claimed) };
@@ -3645,6 +3663,8 @@ fn a_server_claims_early_when_a_payers_headroom_falls_below_what_it_is_owed() {
 /// word reads them spent; a line already claimed stays claimed.
 #[test]
 fn a_claim_proven_on_one_rpc_is_never_taken_as_paid() {
+    // dir() follows the process's chain, which a test holding this lock may set.
+    let _one = crate::testchain::one_at_a_time_blocking();
     assert!(!crate::anchor::Witness::One.agrees(), "one RPC on a chain over the network witnesses nothing");
     assert!(crate::anchor::Witness::Here.agrees() && crate::anchor::Witness::Second.agrees(), "a chain here, or a second RPC standing behind the head, does");
     let mut lines = vec![line(4.0, true, false), line(3.0, true, false)];
@@ -3721,6 +3741,8 @@ async fn a_revoke_owed_is_cleared_only_by_a_witnessed_grant_read() {
 /// unwitnessed, still picked by the next look; once a witness reads the stream, the same record settles.
 #[test]
 fn one_rpc_claimed_of_cannot_lapse_or_hide_paid_receipts() {
+    // dir() follows the process's chain, which a test holding this lock may set.
+    let _one = crate::testchain::one_at_a_time_blocking();
     let mut lines = vec![line(4.0, true, false), line(3.0, true, false), line(1.0, true, true)];
     settle_lapsed(&mut lines, None);
     assert!(lines[..2].iter().all(|r| !r.lapsed && !r.claimed && r.unwitnessed), "neither lapsed nor paid on one RPC's word");

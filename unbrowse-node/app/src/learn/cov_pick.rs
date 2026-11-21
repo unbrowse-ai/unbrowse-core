@@ -203,20 +203,27 @@ fn browsing_that_made_a_choice_is_noted_and_the_page_that_asks_it_again_is_known
     assert!(choice_asked(&refused, site).is_none(), "no page, no question");
 }
 
-/// A walk the site sent on to the page the owner signs in on is told so, but a walk of that page itself is not.
+/// A walk the site sent on to the page the owner signs in on is told so, but a walk of that page itself is not. The
+/// login the walk types is one the vault held before it was typed: one it doesn't hold is a sign-up, never kept as the
+/// site's sign-in (`setups::a_sign_up`).
 #[test]
 fn a_walk_sent_to_the_sign_in_the_node_knows_is_told_so() {
+    let _one = crate::testchain::one_at_a_time_blocking();
     store::scratch_home("pick-sign-in");
     std::fs::create_dir_all(crate::browse::capture_dir()).unwrap();
     let site = "signin.example";
+    let keys = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&keys).unwrap();
+    crate::vault::add(&crate::vault_keep(Ok(&keys)).unwrap(), site, "me", "stored", Some("hunter2-pass"), "You").unwrap();
+    let at = store::now() as f64 + 600.0;
     let log = [
-        action_line(1.0, "navigate", None, Some(&format!("https://{site}/login"))),
-        action_line(2.0, "fill", Some("#email"), Some("me@mail.example")),
-        action_line(3.0, "click", Some("button[type=\"submit\"]"), None),
-        action_line(4.0, "fill", Some("#password"), Some(&format!("vault:{site}:me"))),
-        action_line(5.0, "fill", Some("#code"), Some(&format!("vault:code:{site}:me"))),
-        action_line(6.0, "press", None, Some("Enter")),
-        action_line(7.0, "click", Some("a.orders"), None),
+        action_line(at + 1.0, "navigate", None, Some(&format!("https://{site}/login"))),
+        action_line(at + 2.0, "fill", Some("#email"), Some("me@mail.example")),
+        action_line(at + 3.0, "click", Some("button[type=\"submit\"]"), None),
+        action_line(at + 4.0, "fill", Some("#password"), Some(&format!("vault:{site}:me"))),
+        action_line(at + 5.0, "fill", Some("#code"), Some(&format!("vault:code:{site}:me"))),
+        action_line(at + 6.0, "press", None, Some("Enter")),
+        action_line(at + 7.0, "click", Some("a.orders"), None),
     ]
     .join("\n")
         + "\n";
