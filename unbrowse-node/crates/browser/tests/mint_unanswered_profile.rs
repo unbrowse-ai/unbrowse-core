@@ -1,6 +1,6 @@
 //! Local browser regression: a walk the site never answered is not a refusal, so
 //! the profile it walked in stays where it is, whatever a later browser finds.
-use agent_browser_core::session::{mint, MintOptions};
+use agent_browser_core::session::{mint, MintOptions, Waits};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{
@@ -61,6 +61,8 @@ async fn a_page_that_never_answered_leaves_the_profile_in_place() {
         // No window on a test machine: the ask this test is about needs none.
         windowless: true,
         settle_ms: 2_000,
+        // The page answers from this machine or never: each walk settles for the 2 s it asks, not the walk's least.
+        waits: Waits { least_settle: std::time::Duration::ZERO, ..Default::default() },
         ..Default::default()
     };
     mint(walk("first")).await.expect("the first walk must land");

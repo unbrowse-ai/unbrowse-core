@@ -16,9 +16,13 @@ on:
     branches: [staging]
   workflow_dispatch:
 
+# One review per merged change, each in a group of its own: every push to staging is another pull request's change, so
+# a newer push must not cancel the review of the one before it. With one group for the branch and cancel-in-progress,
+# all 21 runs from #757's merge (21 Nov 2026 03:40Z) to 10:22Z were cancelled by the next push while they waited for a
+# pool slot, and none reached a runner (runs 44862301460 to 44894018417; UNB-166).
 concurrency:
-  group: claude-review-${{ github.ref }}
-  cancel-in-progress: true
+  group: claude-review-${{ github.sha }}
+  cancel-in-progress: false
 
 permissions: {}
 

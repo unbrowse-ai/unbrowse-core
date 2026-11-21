@@ -1,4 +1,4 @@
-"""The signing keys sit in jobs of their own (release-check.yml runs this; external security review round 3,
+"""The signing keys sit in jobs of their own (ci.yml's `papers` job runs this; external security review round 3,
 2026-11-04).
 
 - release.yml has no trigger a pull request can fire.

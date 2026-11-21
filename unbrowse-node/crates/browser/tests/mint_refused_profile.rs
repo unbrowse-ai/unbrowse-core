@@ -1,7 +1,7 @@
 //! Local browser regression: a browser that remembers what the site refused is
 //! replaced by one that remembers nothing, and what the site accepts takes its
 //! place.
-use agent_browser_core::session::{mint, MintOptions};
+use agent_browser_core::session::{mint, MintOptions, Waits};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{
@@ -101,6 +101,9 @@ async fn a_profile_the_site_refuses_is_replaced_by_one_it_accepts() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("site.example");
     let profile_arg = Some(profile.to_string_lossy().into_owned());
+    // The door this site shows a browser it remembers never opens, and its pages answer from this machine: the door is
+    // given up on after a second and a half, not 25 s, and each walk settles for the 2 s it asks, not the walk's least.
+    let waits = Waits { door: std::time::Duration::from_millis(1_500), least_settle: std::time::Duration::ZERO, ..Default::default() };
     // The first walk lands, and its browser now remembers what the site handed
     // it. That memory is what the site refuses next time.
     let first = mint(MintOptions {
@@ -108,6 +111,7 @@ async fn a_profile_the_site_refuses_is_replaced_by_one_it_accepts() {
         session: "first".into(),
         profile: profile_arg.clone(),
         settle_ms: 2_000,
+        waits,
         ..Default::default()
     })
     .await;
@@ -122,6 +126,7 @@ async fn a_profile_the_site_refuses_is_replaced_by_one_it_accepts() {
         session: "second".into(),
         profile: profile_arg.clone(),
         settle_ms: 2_000,
+        waits,
         ..Default::default()
     })
     .await;
@@ -148,6 +153,7 @@ async fn a_profile_the_site_refuses_is_replaced_by_one_it_accepts() {
         session: "third".into(),
         profile: profile_arg,
         settle_ms: 2_000,
+        waits,
         ..Default::default()
     })
     .await;

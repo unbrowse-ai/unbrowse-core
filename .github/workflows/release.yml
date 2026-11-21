@@ -14,8 +14,8 @@
 # `unbrowse` and each machine's `@unbrowse/<platform>` go to npm, then (but for staging) `@unbrowse/updates`, the signed
 # metadata nodes update from (.github/scripts/updates.mjs); updates.yml promotes, halts and refreshes it. Run it by hand
 # on staging, a release branch or a tag to release that ref again under a new run. No pull request runs it: this
-# workflow holds the signing keys, so it runs only for those refs, in the `release` environment (release-check.yml tests a
-# pull request's changes to the release scripts, with no secret in reach).
+# workflow holds the signing keys, so it runs only for those refs, in the `release` environment (ci.yml's `papers` job
+# tests a pull request's changes to the release scripts, with no secret in reach).
 name: Release
 
 on:

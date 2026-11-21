@@ -5094,7 +5094,7 @@ fn a_page_the_node_can_pass_by_itself_never_goes_to_the_owner() {
         }
     }
     let loading = goal::hands_said(&Unlearned::Loading, "list the items", "https://shop.example/items", Some("shop.example"), true);
-    assert_eq!(loading.next, Some(json!({ "tool": "unbrowse_browse", "args": { "do": ["snapshot", "-i"], "site": "shop.example" } })), "the node's own browser goes on with the page it has open");
+    assert_eq!(loading.next, Some(json!({ "tool": "unbrowse_browse", "args": { "do": ["snapshot", "-i", "--urls"], "site": "shop.example" } })), "the node's own browser goes on with the page it has open");
 }
 
 /// A check for a person goes to `unbrowse_challenge` first, for the agent's own eyes, with or without an owner to ask:
