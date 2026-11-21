@@ -39,6 +39,14 @@ on:
         description: SHA-256 of the calling run's qa-node-build archive (empty = build here)
         type: string
         default: ""
+      # Where the calling run's place job put this slice (qa.yml's `slice` output), so one place job hands out the Mac
+      # once for the whole run. Without it this workflow's own place job asks, and it cannot see the calling run's own
+      # jobs (place_jobs.py skips its run): QA dispatch 44948600956 put Claude QA's shard 4 and the slice both on the
+      # one Mac, and the slice waited 6.6 min behind it (UNB-235). Empty: placed here.
+      runs_on:
+        description: runs-on JSON from the calling run's place job (empty = place here)
+        type: string
+        default: ""
     secrets:
       ANTHROPIC_API_KEY:
         required: false
@@ -91,7 +99,16 @@ jobs:
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-        run: python3 -I .github/scripts/place_jobs.py bank=mac
+          PLACED: ${{ inputs.runs_on }}
+        run: |
+          if [ -n "$PLACED" ]; then
+            # A runs-on label or label list, nothing else.
+            python3 -I -c 'import json, sys; v = json.loads(sys.argv[1]); assert isinstance(v, str) or (isinstance(v, list) and v and all(isinstance(x, str) for x in v))' "$PLACED"
+            echo "bank=$PLACED" >> "$GITHUB_OUTPUT"
+            echo "bank=$PLACED (placed by the calling run)"
+          else
+            python3 -I .github/scripts/place_jobs.py bank=mac
+          fi
 
   bank:
     needs: place

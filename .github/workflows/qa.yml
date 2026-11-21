@@ -79,6 +79,7 @@ jobs:
       qa2: ${{ steps.place.outputs.qa2 }}
       qa3: ${{ steps.place.outputs.qa3 }}
       qa4: ${{ steps.place.outputs.qa4 }}
+      slice: ${{ steps.place.outputs.slice }}
       check: ${{ steps.place.outputs.check }}
       skills: ${{ steps.place.outputs.skills }}
     steps:
@@ -91,11 +92,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
-          MAC_POOL: ${{ vars.MAC_RUNNER }}
+          # A push (and a run by hand, which measures one) has 15 minutes (UNB-235), and Lewis's Mac can't promise them:
+          # on dispatch 44948600956 it took 9 min 36 s to download the build (42 to 54 s before, 7 to 11 s on
+          # Blacksmith) and ran shard 4 in 430 s against Blacksmith's 295 to 335 s. So only the nightly run uses it.
+          MAC_POOL: ${{ github.event_name == 'schedule' && vars.MAC_RUNNER || '' }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-        # One Mac takes one job: the window shard first, the other shards and the MCP check go to Blacksmith at once,
-        # side by side, rather than queueing behind each other on it.
-        run: python3 -I .github/scripts/place_jobs.py qa4=mac qa1=mac qa2=mac qa3=mac check=mac skills=linux
+        # One Mac takes one job, the gate bank's slice (as before sharding); the Claude QA shards and the MCP check go
+        # to Blacksmith at once, side by side, rather than queueing behind each other on it. The slice's place is
+        # handed to gate-bank.yml (runs_on), whose own place job can't see this run's jobs (UNB-235).
+        run: python3 -I .github/scripts/place_jobs.py slice=mac qa4=mac qa1=mac qa2=mac qa3=mac check=mac skills=linux
 
   # A push to staging whose tree already passed these checks on its pull request does not run them again (UNB-166,
   # Lewis, 21 Nov 2026): pr-agent-checks.yml ran the MCP check, Claude QA and the slice on the pull request's merge
@@ -802,7 +807,7 @@ jobs:
   # and by hand), so its verdict is in this run's report beside the journeys.
   bank:
     name: Gate bank
-    needs: build
+    needs: [place, build]
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.model)
     # actions: read is for gate-bank.yml's dashboard job, which is skipped when QA calls it, but a called workflow's
     # jobs may ask no more than the caller gives.
@@ -813,6 +818,7 @@ jobs:
     with:
       scope: slice
       build_digest: ${{ needs.build.outputs.digest }}
+      runs_on: ${{ needs.place.outputs.slice }}
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
