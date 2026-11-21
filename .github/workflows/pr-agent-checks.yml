@@ -44,12 +44,43 @@ concurrency:
 permissions: {}
 
 jobs:
+  # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
+  # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
+  # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
+  place:
+    name: Where the agent jobs run
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      qa: ${{ steps.place.outputs.qa }}
+      slice: ${{ steps.place.outputs.slice }}
+      check: ${{ steps.place.outputs.check }}
+      skills: ${{ steps.place.outputs.skills }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/place_jobs.py
+          sparse-checkout-cone-mode: false
+      # No runner token here: in this workflow only the model's jobs hold a secret. A Mac that is asleep shows as a
+      # job waiting for it with nothing running on it.
+      - id: place
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAC_POOL: ${{ vars.MAC_RUNNER }}
+          LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
+        run: python3 -I .github/scripts/place_jobs.py qa=mac slice=mac check=mac skills=linux
+
   # The credential's rules, checked on this pull request's own workflows before any job that holds it starts: a pull
   # request that breaks them never reaches the credential here (its change to the test is in the diff for review).
   security:
     name: Workflow security test
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:
       contents: read
@@ -62,7 +93,7 @@ jobs:
   build:
     name: Build the node once
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
+    runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 45
     permissions:
       contents: read
@@ -127,9 +158,9 @@ jobs:
 
   check:
     name: MCP check (no model)
-    needs: build
+    needs: [place, build]
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
+    runs-on: ${{ fromJSON(needs.place.outputs.check) }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -241,10 +272,10 @@ jobs:
   # nothing, so a missing one fails here where qa.yml warns.
   qa:
     name: Claude QA
-    needs: [security, build]
+    needs: [place, security, build]
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     environment: pr-agent-checks
-    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
+    runs-on: ${{ fromJSON(needs.place.outputs.qa) }}
     timeout-minutes: 75
     permissions:
       contents: read
@@ -450,10 +481,10 @@ jobs:
 
   skills:
     name: Skill triggers
-    needs: security
+    needs: [place, security]
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     environment: pr-agent-checks
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ${{ fromJSON(needs.place.outputs.skills) }}
     timeout-minutes: 25
     permissions:
       contents: read
@@ -536,10 +567,10 @@ jobs:
   # own: a red slice is read site by site, with the same task on staging, before it is called this change's.
   slice:
     name: Gate bank (slice)
-    needs: [security, build]
+    needs: [place, security, build]
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     environment: pr-agent-checks
-    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
+    runs-on: ${{ fromJSON(needs.place.outputs.slice) }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -666,7 +697,7 @@ jobs:
     name: QA report
     needs: qa
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (always() && needs.qa.outputs.ran == 'true')
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
     permissions:
       contents: read
@@ -723,11 +754,10 @@ jobs:
   # ready pull request from a branch of this repository. It holds no secret and no permission.
   verdict:
     name: PR agent checks
-    needs: [security, build, check, qa, skills, slice, report]
+    needs: [place, security, build, check, qa, skills, slice, report]
     if: always()
-    # It runs for a fork's pull request too (to be red), so a fork's verdict goes to a GitHub-hosted machine, never a
-    # local pool slot (UNB-166).
-    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted", "linux", "x64"]') || 'ubuntu-24.04' }}
+    # It runs for a fork's pull request too (to be red), so it runs on a hosted machine, never one of Lewis's (UNB-166).
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions: {}
     steps:
@@ -740,4 +770,4 @@ jobs:
           if [ "$DRAFT" != false ]; then echo "::error::A draft: the agent checks run when it is marked ready for review"; exit 1; fi
           if [ "$SAME_REPO" != true ]; then echo "::error::From a fork: the agent checks run only on a branch of this repository; push its commits to one"; exit 1; fi
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$RESULTS" | jq -e 'length == 7 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
+          echo "$RESULTS" | jq -e 'length == 8 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }

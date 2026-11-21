@@ -601,7 +601,9 @@ Leave the centralised app's own routes on the zone alone.
 ## 6. CI
 
 Every workflow is in [`.github/workflows/`](../.github/workflows), and runs on Blacksmith's runners except the two
-jobs that can't.
+jobs that can't. The agent jobs (a model, a simulated user or the task bank: Claude QA, the MCP check, skill
+triggers, the gate bank and its slice, Bank, Claude review, SDK polish) may run on Lewis's own runners instead: see
+**Agent jobs on Lewis's runners** below.
 
 | Workflow | Trigger | Jobs and runners |
 |---|---|---|
@@ -612,8 +614,20 @@ jobs that can't.
 | `gate-bank.yml` (Gate bank) | called by QA (qa.yml) on every push to `staging` and `main` (the six-task slice, in QA's report), nightly on staging and every push to `release/**` (the whole bank), by hand | the task gate's bank through a scratch node's MCP, a model as client and judge, on `blacksmith-6vcpu-macos-latest`; no pull request starts it (it holds a model credential); keeps `gate-bank-<scope>-<tree>` |
 | `promotion-gate.yml` (Promotion gate) | pull requests, pushes to `staging` and `release/**` | the gate's own tests and its refusal of staging as measured on 17 Nov 2026; on a pull request into `main`, the gate's verdict on the release branch's tree |
 | `qa.yml` | nightly on staging, by hand | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
-| `claude.yml` | by hand on staging | local pool (`self-hosted, linux, x64`) |
-| `claude-review.yml` | pushes to `staging`, by hand | local pool (`self-hosted, linux, x64`); comments on the merged pull request |
+| `claude.yml` | by hand on staging | `blacksmith-2vcpu-ubuntu-2404` |
+| `claude-review.yml` | pushes to `staging`, by hand | placed (below); comments on the merged pull request |
+| `pr-closed.yml` | a pull request closes or merges | cancels that pull request's runs still waiting or running |
+
+**Agent jobs on Lewis's runners (UNB-166).** From 20 to 21 Nov 2026 every job ran on the local pool (four slots on
+the Steam Machine, one MacBook). It was asked for about twice what it could do, and 0 of 43 pull requests into staging
+went green. Now each workflow with agent jobs starts with a `place` job on Blacksmith
+(`.github/scripts/place_jobs.py`). It sends an agent job to one of Lewis's runners while one is free, and otherwise to
+a Blacksmith machine that starts at once, and the run's summary says why. The Mac pool is the repository variable
+`MAC_RUNNER` (unset means no Mac pool). The Linux pool is `LINUX_POOL` (default `["self-hosted", "linux", "x64"]`).
+With the repository secret `RUNNER_READ_TOKEN` (a fine-grained token, Administration: read on this repository) the
+placement reads whether each runner is online and idle. Without it, a runner counts as asleep once a job has waited
+2 minutes for it while nothing runs on it. Pull request workflows never get that token, because in them only the
+model's jobs hold a secret.
 
 What each CI job tests is in [TESTING.md](TESTING.md).
 
