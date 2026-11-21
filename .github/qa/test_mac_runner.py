@@ -3,8 +3,8 @@
 On lewis-macbook-pro (run 44870008228) the hosted image's gifts were missing and the owner's things were in the way:
 the runner service has no npm on its PATH ("npm: command not found" in Gate bank's CLI install), and the owner's own
 node holds 127.0.0.1:7788 ("port 7788: Address already in use" when MCP check and Claude QA started theirs). So in
-every job that runs on the Mac runner, nothing calls npm, npx or node before setup-node, and no job and no QA script
-talks to 7788.
+every job that runs on the Mac runner, nothing calls npm, npx or node before setup-node, no job and no QA script
+talks to 7788, and a node left running by an earlier job (17810 held, run 44884521521) is stopped before one starts.
 """
 import re
 import unittest
@@ -65,6 +65,18 @@ class MacRunner(unittest.TestCase):
             with self.subTest(path=path.name):
                 lines = [line for line in path.read_text().splitlines() if not line.strip().startswith("#")]
                 self.assertEqual([line.strip() for line in lines if "127.0.0.1:7788" in line], [])
+
+    def test_a_mac_job_stops_what_an_earlier_job_left_before_starting_a_node(self):
+        for name in WORKFLOWS:
+            for job, j in jobs((ROOT / ".github/workflows" / name).read_text()).items():
+                if "MAC_RUNNER" not in j["runs_on"]:
+                    continue
+                starts = [i for i, step in enumerate(j["steps"]) if re.search(r"(start|scratch)-node\.sh", code(step))]
+                if not starts:
+                    continue
+                with self.subTest(workflow=name, job=job):
+                    stops = [i for i, step in enumerate(j["steps"]) if "stop-left-nodes.sh" in code(step)]
+                    self.assertTrue(stops and stops[0] < starts[0], "no stop-left-nodes.sh step before the first node starts")
 
     def test_a_cli_install_before_setup_node_is_caught(self):
         workflow = (
