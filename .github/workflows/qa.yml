@@ -58,7 +58,7 @@ jobs:
   check:
     name: MCP check (no model)
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging'
-    runs-on: [self-hosted, macos, arm64]
+    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -204,7 +204,7 @@ jobs:
   qa:
     name: Claude QA
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'workflow_dispatch' || inputs.model)
-    runs-on: [self-hosted, macos, arm64]
+    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
     timeout-minutes: 75
     permissions:
       contents: read

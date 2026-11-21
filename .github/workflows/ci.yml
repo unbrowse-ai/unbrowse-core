@@ -1,5 +1,9 @@
 # Runners (UNB-166): Linux jobs run on the local pool's [self-hosted, linux, x64] slots (podman containers on the
-# Steam Machine), macOS jobs on its [self-hosted, macos, arm64] slots (Lewis's Macs); any free slot takes any job.
+# Steam Machine); any free slot takes any job. macOS jobs run where the repository variable MAC_RUNNER says, as a JSON
+# list: `gh variable set MAC_RUNNER -b '["self-hosted","macos","arm64"]'` sends them to the pool's Mac slots (Lewis's
+# Macs). While it is unset they run on blacksmith-6vcpu-macos-latest: on 21 Nov 2026 the pool had no Mac slot (the
+# MacBook was off the tailnet), so every macOS job (Node, Window, QA, Bank, Gate bank, PR agent checks) waited for a
+# runner that did not exist and no CI run could finish.
 # Windows has no local machine and runs on GitHub's windows-2025. No fork's pull request reaches a pool slot: every
 # pool job opens its `if` with the same-repository guard (test_workflow_security.py).
 # Every part of the repository, built and tested. The node and its window are tested on macOS,
@@ -356,7 +360,7 @@ jobs:
     name: Node
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
-    runs-on: [self-hosted, macos, arm64]
+    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
     defaults:
       run:
         working-directory: unbrowse-node
@@ -500,7 +504,7 @@ jobs:
     name: Window (nanoui)
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true')) }}
-    runs-on: [self-hosted, macos, arm64]
+    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
     defaults:
       run:
         working-directory: unbrowse-node/window
