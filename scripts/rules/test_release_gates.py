@@ -37,6 +37,26 @@ def push_branches(text):
     return names, bool(re.search(r"^\s+paths(?:-ignore)?:", push.group(1), re.M))
 
 
+def slice_on_a_push_to_staging(workflows):
+    """Why the task slice does not run on every push to staging, as sentences; none when it does. It runs there when
+    gate-bank.yml takes the push itself, or when a workflow that takes every push to staging calls it for the slice in
+    a job a push starts (qa.yml since #760: one run of the slice, in QA's report)."""
+    branches, narrowed = push_branches(workflows["gate-bank.yml"])
+    if "staging" in branches:
+        return ["gate-bank.yml's push to staging is narrowed by paths"] if narrowed else []
+    for name, text in sorted(workflows.items()):
+        branches, narrowed = push_branches(text)
+        if "staging" not in branches or narrowed:
+            continue
+        for job in re.split(r"(?m)^  (?=[A-Za-z_][\w-]*:\n)", text.split("\njobs:\n", 1)[-1]):
+            if "uses: ./.github/workflows/gate-bank.yml" not in job or not re.search(r"(?m)^      scope: slice$", job):
+                continue
+            cond = re.search(r"(?m)^    if: (.*)$", job)
+            if cond is None or re.match(r"(?:\$\{\{ *)?github\.event_name == 'push' \|\|", cond.group(1)) or cond.group(1).strip() == "github.event_name == 'push'":
+                return []
+    return ["gate-bank.yml takes no push to staging, and no workflow that takes every push to staging calls it for the slice in a job a push starts"]
+
+
 def gate(*args):
     r = subprocess.run([sys.executable, "-I", str(GATE), "check", *args], capture_output=True, text=True, timeout=60)
     return r.returncode, r.stdout
@@ -48,10 +68,24 @@ class EveryMergeIsMeasuredAgain(unittest.TestCase):
     ships and refuses without them."""
 
     def test_coverage_and_the_task_slice_run_on_every_push_to_staging(self):
-        for name in ("coverage.yml", "gate-bank.yml", "promotion-gate.yml"):
+        for name in ("coverage.yml", "promotion-gate.yml"):
             branches, narrowed = push_branches(workflow(name))
             self.assertIn("staging", branches, f"{name} runs on a push to staging")
             self.assertFalse(narrowed, f"{name}'s push to staging is not narrowed by paths: a merge touching any file is measured")
+        self.assertEqual(slice_on_a_push_to_staging({n.name: n.read_text(encoding="utf-8") for n in WORKFLOWS.glob("*.yml")}), [])
+
+    def test_the_task_slice_check_can_fail(self):
+        # Positive and negative controls for the slice's half of the test above, on made-up workflows.
+        own = "on:\n  push:\n    branches: [staging]\njobs:\n  bank:\n    runs-on: x\n"
+        elsewhere = "on:\n  push:\n    branches: [\"release/**\"]\n  workflow_call:\njobs:\n  bank:\n    runs-on: x\n"
+        call = "on:\n  push:\n    branches: [staging, main]\njobs:\n  bank:\n    if: github.event_name == 'push' || inputs.model\n    uses: ./.github/workflows/gate-bank.yml\n    with:\n      scope: slice\n"
+        self.assertEqual(slice_on_a_push_to_staging({"gate-bank.yml": own}), [])
+        self.assertEqual(slice_on_a_push_to_staging({"gate-bank.yml": elsewhere, "qa.yml": call}), [])
+        self.assertTrue(slice_on_a_push_to_staging({"gate-bank.yml": elsewhere}))
+        self.assertTrue(slice_on_a_push_to_staging({"gate-bank.yml": elsewhere, "qa.yml": call.replace("[staging, main]", "[main]")}))
+        self.assertTrue(slice_on_a_push_to_staging({"gate-bank.yml": elsewhere, "qa.yml": call.replace("scope: slice", "scope: none")}))
+        self.assertTrue(slice_on_a_push_to_staging({"gate-bank.yml": elsewhere, "qa.yml": call.replace("github.event_name == 'push' || inputs.model", "inputs.model")}))
+        self.assertTrue(slice_on_a_push_to_staging({"gate-bank.yml": elsewhere, "qa.yml": call.replace("    branches: [staging, main]\n", "    branches: [staging, main]\n    paths: [src/**]\n")}))
 
     def test_the_coverage_of_staging_is_kept_by_its_tree_whatever_part_failed(self):
         cov = workflow("coverage.yml")
