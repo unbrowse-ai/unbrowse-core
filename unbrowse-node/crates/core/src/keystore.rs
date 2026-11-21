@@ -61,6 +61,18 @@ impl KeychainStore {
     }
 }
 
+impl KeychainStore {
+    /// The item, read to move it elsewhere: a keystore that can't be reached at all holds none (`found_to_move`).
+    fn get_to_move(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        found_to_move(retrying(|| self.entry.get_secret()))
+    }
+
+    /// The seed words, read to move them elsewhere, as `get_to_move`.
+    fn seed_to_move(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        Ok(found_to_move(retrying(|| self.seed.get_secret()))?.filter(|s| !s.is_empty()))
+    }
+}
+
 impl KeyStore for KeychainStore {
     fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
         read(&self.entry)
@@ -83,10 +95,26 @@ impl KeyStore for KeychainStore {
 }
 
 fn read(entry: &keyring::Entry) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
-    match retrying(|| entry.get_secret()) {
+    found(retrying(|| entry.get_secret()))
+}
+
+/// What a keystore read says: the secret, nothing stored, or a failure.
+fn found(answer: keyring::Result<Vec<u8>>) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+    match answer {
         Ok(secret) => Ok(Some(Zeroizing::new(secret))),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(unavailable(e)),
+    }
+}
+
+/// What a read for an item to move out of the keystore says. A keystore that answered and refused (locked, a prompt
+/// dismissed: `NoStorageAccess`) may well hold the key, so that stays a failure and no new key is made over it. A
+/// keystore that no one answers for (no session bus, no Secret Service on it: `PlatformFailure`, after `retrying`
+/// has passed over a bad handshake) holds nothing this user could ever have read back, so there is nothing to move.
+fn found_to_move(answer: keyring::Result<Vec<u8>>) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+    match answer {
+        Err(keyring::Error::PlatformFailure(_)) => Ok(None),
+        answer => found(answer),
     }
 }
 
@@ -163,7 +191,7 @@ impl KeyStore for FileStore {
             return Ok(Some(found));
         }
         let Some(old) = &self.migrate_from else { return Ok(None) };
-        let found = old.get()?;
+        let found = old.get_to_move()?;
         if let Some(secret) = &found {
             self.set(secret)?;
         }
@@ -180,8 +208,8 @@ impl KeyStore for FileStore {
             return Ok(Some(found).filter(|s| !s.is_empty()));
         }
         let Some(old) = &self.migrate_from else { return Ok(None) };
-        let Some(found) = old.seed()? else { return Ok(None) };
-        if old.get()? != self.get()? {
+        let Some(found) = old.seed_to_move()? else { return Ok(None) };
+        if old.get_to_move()? != self.get()? {
             return Ok(None);
         }
         self.set_seed(&found)?;
@@ -501,6 +529,18 @@ mod tests {
         *store.store.fail.lock().unwrap() = None;
         assert_eq!(store.get().unwrap().unwrap().as_slice(), &[1; 32]);
         assert_eq!(store.store.reads.load(SeqCst), 2);
+    }
+
+    /// A keystore no one answers for holds no key to move into the file, so a machine without one can make its first
+    /// key; one that answered and refused may hold the key, so that stays a failure and no key is made over it.
+    #[test]
+    fn a_keystore_no_one_answers_for_has_nothing_to_move() {
+        let unreachable = || keyring::Error::PlatformFailure("The name org.freedesktop.secrets was not provided by any .service files".into());
+        assert!(found_to_move(Err(unreachable())).unwrap().is_none());
+        assert!(found(Err(unreachable())).is_err(), "an ordinary read still says the keystore failed");
+        assert!(found_to_move(Err(keyring::Error::NoStorageAccess("locked".into()))).is_err());
+        assert!(found_to_move(Err(keyring::Error::NoEntry)).unwrap().is_none());
+        assert_eq!(found_to_move(Ok(vec![7; 32])).unwrap().unwrap().as_slice(), &[7; 32]);
     }
 
     #[test]
