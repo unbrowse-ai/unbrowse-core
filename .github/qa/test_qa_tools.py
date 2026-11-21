@@ -204,8 +204,8 @@ class Window(unittest.TestCase):
         while time.time() < deadline and "window-ask" not in self.runs()[-1]:
             time.sleep(0.05)
         drawn = self.runs()[-1]
-        self.assertIn("--nanoui-wait=1 ", drawn)
-        self.assertTrue(drawn.endswith("--nanoui-script=live:3;click:Node;live:2;live:6"), drawn)
+        self.assertIn("--nanoui-wait=0 ", drawn)
+        self.assertTrue(drawn.endswith("--nanoui-script=live:3;live:9"), drawn)
 
     def test_a_step_that_changed_the_node_is_not_done_again(self):
         call("window", {"action": "open", "wait_s": 0.2})
