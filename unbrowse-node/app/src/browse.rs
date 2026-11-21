@@ -1901,7 +1901,9 @@ fn frame_site(r: &crate::vault::Ref) -> String {
 /// whose page and own frame are on the login's site: a page elsewhere (a lookalike, a redirect) or another site's
 /// frame inside the right page gets nothing. The password goes to
 /// the browser over its own socket, never on a command line, and the walk record says the login's name instead.
-pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
+/// `whole`: the sign-in is done in one go (account name and code beside the password, the form submitted, the page
+/// cleared of what it still holds); without it only the one field is filled, as a learned route's own steps expect.
+pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: &str, keys: &dyn unbrowse_core::KeyStore, whole: bool) -> Result<String, String> {
     let settings = store::load_settings();
     if settings.paused {
         return Err(crate::outcome::PAUSED.into());
@@ -1943,10 +1945,28 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     // Held before it is typed, whatever the browser answers: a browser that types it and then fails (one too old to
     // check the field, a reply that times out) leaves the page holding it, and the hold must already be there.
     let held = document_of(&site, &tab).unwrap_or_else(|| place_of(&page));
-    let sent = held_then_typed(&site, &tab, &password, &r.name(), &held, &page, || {
-        send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password.as_str(), "as": r.name(), "site": on, "field": field, "tab": tab }))
-            .and_then(|said| checked_field(&said))
-    });
+    let mut cmd = serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password.as_str(), "as": r.name(), "site": on, "field": field, "tab": tab });
+    // A login kept in the vault goes in whole and is sent at once: its account name beside the password, its
+    // one-time code where the form asks for one on the same page, then the form's own submit. What the page still
+    // holds of it afterwards the browser clears, so a sign-in that didn't go through leaves no password in a page
+    // the agent goes on driving. A login being made (`vault:new:`) is one field of a longer form the agent fills.
+    let code_name = crate::vault::Ref { code: true, new: false, ..r.clone() }.name();
+    let mut code = None;
+    if whole && !r.new {
+        cmd["submit"] = serde_json::json!(true);
+        if !r.code {
+            cmd["username"] = serde_json::json!(r.account);
+            if crate::vault::list().iter().any(|l| l.site == r.site && l.account == r.account && l.code) {
+                code = crate::vault::secret_for(&keep, keys, &crate::vault::Ref { code: true, new: false, ..r.clone() }).ok();
+            }
+        }
+    }
+    if let Some(code) = &code {
+        cmd["code"] = serde_json::json!(code.as_str());
+        cmd["codeAs"] = serde_json::json!(code_name);
+        hold_secret(&site, code, &code_name, &held, &page);
+    }
+    let sent = held_then_typed(&site, &tab, &password, &r.name(), &held, &page, || send(&site, cmd).and_then(|said| checked_field(&said)));
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
@@ -1959,7 +1979,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
         tx: None,
         note: sent.as_ref().err().map(|e| e.chars().take(200).collect()),
     });
-    sent?;
+    let sent = sent?;
     // A login the node makes is kept once the site accepts the sign-up, never once its password is typed: a sign-up
     // stopped at a check, or refused, leaves no login with no account behind it (`sign_ups_accepted`). Until then the
     // same reference derives the same password, so a second box or a retry fills the same one.
@@ -1975,7 +1995,27 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     if n > TYPED_KEPT {
         typed.drain(..n - TYPED_KEPT);
     }
-    Ok(format!("Filled {target} with {}", r.name()))
+    Ok(format!("Filled {target} with {}{}", r.name(), sent_on(&sent)))
+}
+
+/// What a vault fill says of the rest of the sign-in the browser did with it: the fields filled beside the secret,
+/// that the form was submitted, and what was cleared from a page that still held the secret afterwards.
+fn sent_on(said: &serde_json::Value) -> String {
+    let mut told = String::new();
+    let beside = |what: &str| said["beside"][what].as_str().is_some_and(|b| b != "none");
+    match (beside("username"), beside("code")) {
+        (true, true) => told.push_str(", with its account name and one-time code"),
+        (true, false) => told.push_str(", with its account name"),
+        (false, true) => told.push_str(", with its one-time code"),
+        (false, false) => {}
+    }
+    if said["submitted"].as_bool() == Some(true) {
+        told.push_str(", and submitted the form: don't click its button. Take a snapshot to see where the sign-in landed");
+    }
+    if said["cleared"].as_u64().is_some_and(|n| n > 0) {
+        told.push_str(". The page still held the secret afterwards (the sign-in didn't go through, or the site showed it back), so the node cleared it from the page");
+    }
+    told
 }
 
 /// A login a `vault:new:` fill made, waiting for the site's word: the reference, its password (in memory only, to tell
@@ -2684,10 +2724,10 @@ fn send_at(door: &Path, mut cmd: serde_json::Value, wait: std::time::Duration) -
     #[cfg(windows)]
     let mut stream = {
         let port: u16 = std::fs::read_to_string(door).ok().and_then(|p| p.trim().parse().ok()).ok_or_else(not_running)?;
-        // A loopback port is anyone's on the machine: the browser's daemon takes a command only with the key it wrote,
-        // owner-only, beside its port file.
-        let key = std::fs::read_to_string(door.with_extension("key")).map_err(|_| not_running())?;
-        cmd["doorKey"] = serde_json::json!(key.trim());
+        // A daemon that writes a key beside its port file takes a command only with it; upstream's daemon writes none.
+        if let Ok(key) = std::fs::read_to_string(door.with_extension("key")) {
+            cmd["doorKey"] = serde_json::json!(key.trim());
+        }
         std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|_| not_running())?
     };
     let _ = stream.set_read_timeout(Some(wait));
@@ -5246,7 +5286,7 @@ mod tests {
         let session = "1:scripted";
         let tab = tab_of(session);
         mark_scripted("scripted.example", &tab);
-        let refused = fill_from_vault(&args(&["fill", "@e1", "vault:scripted.example:me"]), Some("scripted.example"), "agent", session, &keys).unwrap_err();
+        let refused = fill_from_vault(&args(&["fill", "@e1", "vault:scripted.example:me"]), Some("scripted.example"), "agent", session, &keys, true).unwrap_err();
         assert!(refused.contains("script ran in this tab"), "{refused}");
         let refused = fill_card(&args(&["fill", "@e1", "vault:card:visa:number"]), Some("scripted.example"), "agent", session, &keys).unwrap_err();
         assert!(refused.contains("script ran in this tab"), "{refused}");

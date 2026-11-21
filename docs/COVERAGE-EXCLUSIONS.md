@@ -2,7 +2,7 @@
 
 Code left out of the line-coverage count that gates a promotion of staging to public (UNB-208, AGENTS.md "Tests,
 requirements and the merge scorecard"). The count covers the Rust workspaces (`unbrowse-node`,
-`unbrowse-browser/core`, `unbrowse-browser/cli`) and both SDKs (`unbrowse-sdk/typescript`, `unbrowse-sdk/python`).
+`unbrowse-node/crates/browser`, `unbrowse-browser/cli`) and both SDKs (`unbrowse-sdk/typescript`, `unbrowse-sdk/python`).
 
 Only a row in the table below is excluded, and only once Lewis has approved it: the approval column names when and
 where. Nothing else is left out, and nothing is left out to reach the number. A file that is only built on another

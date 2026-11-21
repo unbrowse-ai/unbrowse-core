@@ -64,7 +64,7 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(runs("unbrowse-node/app/icons/icon.png"), {"window", "node", "elsewhere"})
 
     def test_the_browser_reaches_the_node(self):
-        self.assertEqual(runs("unbrowse-browser/core/src/lib.rs"), module.RUST)
+        self.assertEqual(runs("unbrowse-node/crates/browser/src/lib.rs"), module.RUST)
         self.assertEqual(runs("unbrowse-browser/packages/dashboard/src/app.ts"), module.RUST)
 
     def test_the_papers_reach_no_long_job(self):

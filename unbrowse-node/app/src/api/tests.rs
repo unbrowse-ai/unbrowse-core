@@ -678,7 +678,7 @@ fn a_candidate_path_never_carries_the_session_to_an_agent() {
 /// `UNBROWSE_LIVE_SITE=http://<that machine>:<port> UNBROWSE_BROWSER=<agent-browser> cargo test -p unbrowse-node-app
 /// a_signed_in_page_never_hands -- --ignored`.
 #[test]
-#[ignore = "drives the node's browser against a site on another machine: see the doc comment"]
+#[ignore = "drives the node's browser against a site on another machine: see the doc comment. Its first layer (the agent's own world) went with the browser rewrite of 21 Nov 2026 (SECURITY.md, What isn't defended), so the checks of a transformed read fail until it returns"]
 fn a_signed_in_page_never_hands_its_cookies_to_an_agent_through_the_browser() {
     use base64::Engine;
     let site = std::env::var("UNBROWSE_LIVE_SITE").expect("UNBROWSE_LIVE_SITE: the session_site.py fixture's address");
