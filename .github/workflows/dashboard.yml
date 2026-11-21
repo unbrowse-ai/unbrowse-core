@@ -1,0 +1,24 @@
+# The test dashboard's feed for workflows that take pull requests (CI, Coverage) and for Bank (UNB-250): when one of
+# them ends on staging or main, its numbers are posted by dashboard-post.yml. QA and Gate bank post from their own
+# last job. A pull request's run, or a run from another repository, is never posted.
+name: Dashboard
+
+on:
+  workflow_run:
+    workflows: [CI, Coverage, Bank]
+    types: [completed]
+    branches: [staging, main]
+
+permissions: {}
+
+jobs:
+  post:
+    if: github.event.workflow_run.event != 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/dashboard-post.yml
+    with:
+      run_id: ${{ github.event.workflow_run.id }}
+    secrets:
+      DASHBOARD_INGEST_KEY: ${{ secrets.DASHBOARD_INGEST_KEY }}

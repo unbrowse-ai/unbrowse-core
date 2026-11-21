@@ -100,6 +100,9 @@ pub struct RouteClient {
     /// Signs the site in again in its browser, handing back the session that earned: tried before a re-walk when an
     /// answer says the session is gone, since a walk signed out can only learn the signed-out page.
     sign_in: Option<SignIn>,
+    /// Signs the site in again by the sign-in's own request, with no browser, handing back the session that earned
+    /// (`with_plain_sign_in`): tried as soon as an answer says the session is gone, before anything that opens a browser.
+    plain_sign_in: Option<SignIn>,
     /// What the node around this client can do against a wall that the client can't do itself: take in the owner's own
     /// browser session, ask a solver, ask the owner (`with_clearer`). Each is tried where the wall's own list names
     /// it (`refusal::Wall::sources`), in that list's order.
@@ -142,7 +145,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, clearers: Vec::new(), body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), unheld: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, learn_again: false, drifted: None, heal_held: false, #[cfg(test)] wire: None }
+        Self { cdp: None, frames: None, sign_in: None, plain_sign_in: None, clearers: Vec::new(), body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), unheld: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, learn_again: false, drifted: None, heal_held: false, #[cfg(test)] wire: None }
     }
 
     /// A call that, where the site drifted (`a_drift`), does not heal the route in place: no browser re-walks the
@@ -344,6 +347,13 @@ impl RouteClient {
     /// browser, and the owner's login is never spent on someone else's route.
     pub fn with_sign_in(mut self, sign_in: Option<SignIn>) -> Self {
         self.sign_in = sign_in.filter(|_| self.egress == crate::egress::Egress::Own);
+        self
+    }
+
+    /// How to sign the site in again with no browser: the sign-in's own request, as the node kept it from the walk
+    /// that signed in. Held to routes this node learned itself, as `with_sign_in` is.
+    pub fn with_plain_sign_in(mut self, sign_in: Option<SignIn>) -> Self {
+        self.plain_sign_in = sign_in.filter(|_| self.egress == crate::egress::Egress::Own);
         self
     }
 
@@ -1143,6 +1153,19 @@ impl RouteClient {
                 _ => "unconfirmed",
             });
             return (first, first_ledger);
+        }
+        // An answer that says the session is gone, on a site whose sign-in the node holds as a request of its own: that
+        // request is sent, with no browser, and the call made again on the session it earned. It is the owner's own
+        // sign-in made again for the agent's own request, as a choice the site asks again is (`setups`), not a mend of
+        // the route: it is tried where a heal is held and where no browser may open. Sent once, whatever comes of it.
+        if first.as_ref().err().is_some_and(session_gone) {
+            if let Some(jar) = self.plain_sign_in.as_mut().and_then(|sign_in| sign_in()) {
+                self.jar.extend(jar);
+                let (again, ledger) = self.run(inputs);
+                if again.is_ok() || ledger.retry(self.writes) != Retry::AsIs {
+                    return (again, ledger);
+                }
+            }
         }
         // Held, nothing of the node's own mends the call: it fails as it failed (`holding_the_heal`).
         if self.heal_held {
@@ -2197,6 +2220,16 @@ impl Fetch for Runner {
                     .map(|(k, v)| if k.eq_ignore_ascii_case("user-agent") || k.to_ascii_lowercase().starts_with("sec-ch-ua") { format!("{k}={v}") } else { k.clone() })
                     .collect();
                 eprintln!("   [debug] the refused request sent {shape:?}");
+                // What the wall answered by: the vendor's own mark (a DataDome or Cloudflare header) and the page it
+                // served, so a refusal is told apart from the site's own rule without naming a site here.
+                let wall: Vec<String> = plain
+                    .response_headers
+                    .iter()
+                    .filter(|(k, _)| matches!(k.to_ascii_lowercase().as_str(), "server" | "x-datadome" | "cf-ray" | "cf-mitigated" | "x-cache" | "x-datadome-cid"))
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                let body_head: String = plain.response_body.as_deref().unwrap_or_default().chars().take(200).collect();
+                eprintln!("   [debug] the 403 answered {wall:?} body={body_head:?}");
             }
         }
         if plain.status != 403 || self.refused_on_the_walk.contains(&req.exchange) {
@@ -2895,6 +2928,24 @@ impl Runner {
                 self.sandbox_pages.borrow_mut().insert(page.clone(), made);
             }
         }
+        // A plain read the page's own code made no call for is the route's to send: `Fetch::sign_request` already says
+        // None here means the step goes out as the route builds it, and the site's answer says whether it needed the
+        // page's values. Opening a browser instead answers a question the site was never asked, and a page's code that
+        // writes only a reporting header (a trace id, a span) is no reason to load the page again: the route's own
+        // request asks the site, and a refusal there is a failure the call reports.
+        // Whether a step may go plainly is the write rule's question, not its method's (`ledger::writes`, the engine's
+        // one reader of it): a request it names a read — the page sent it as it loaded, it answered with data and set
+        // no cookie, or its path is a query's — asks and changes nothing, so it is sent as the route builds it even
+        // when it is a POST, and the site's answer says whether it needed the page's signature (trip.com's flight list
+        // answers a caller's cities without the page's tokens, and opening a browser for them answered nothing).
+        let goes_plainly = self.steps.get(&req.exchange).map_or_else(
+            || matches!(req.method.to_ascii_uppercase().as_str(), "GET" | "HEAD"),
+            |step| !crate::ledger::writes(step),
+        );
+        if goes_plainly {
+            eprintln!("   [sign] the page made no call at {} {}: a plain read goes as the route builds it", req.method, req.url.path());
+            return None;
+        }
         // Otherwise the page's own code signs it, in the browser the node runs: one page load per run, its calls kept
         // for every step after.
         if self.page_read.get() {
@@ -3418,6 +3469,16 @@ mod tests {
         let client = RouteClient::new(g.clone()).with_egress(crate::egress::Egress::Foreign).with_sign_in(Some(Box::new(|| None)));
         assert!(client.sign_in.is_none());
         assert!(RouteClient::new(g).with_sign_in(Some(Box::new(|| None))).sign_in.is_some());
+    }
+
+    /// The sign-in's own request, sent with no browser, spends the owner's login as the browser's sign-in does: a
+    /// route that came from another node never takes it.
+    #[test]
+    fn someone_elses_route_never_signs_in_by_the_sign_ins_own_request() {
+        let g = Graph { steps: Vec::new(), provisional: false, page_origin: None, ..Graph::default() };
+        let client = RouteClient::new(g.clone()).with_egress(crate::egress::Egress::Foreign).with_plain_sign_in(Some(Box::new(|| None)));
+        assert!(client.plain_sign_in.is_none());
+        assert!(RouteClient::new(g).with_plain_sign_in(Some(Box::new(|| None))).plain_sign_in.is_some());
     }
 
     /// Only an answer that says the session is gone asks for a sign-in: a site that moved, or a bad value, isn't one.
@@ -4790,6 +4851,7 @@ mod tests {
             on_load: false,
             foreign,
             held: vec![],
+            fallbacks: Vec::new(),
         };
         let sent_to_sibling = |foreign: bool| {
             let graph = Graph { steps: vec![step(0, "https://api.shop.example/v1/me", foreign), step(1, "https://www.shop.example/api", foreign)], provisional: false, page_origin: None, ..Graph::default() };
@@ -4882,6 +4944,69 @@ mod tests {
         (r, log, plain)
     }
 
+    /// Whether a step may go plainly is the write rule's question, not its method's: a POST the page sent as it loaded,
+    /// that answered with data and set no cookie, changes nothing (`ledger::writes`), so the page's own code making no
+    /// call for it opens no browser — the route's own request asks the site, and the site's answer says whether it
+    /// needed the page's signature. A POST that may change the site still asks the page, as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_signed_post_that_only_asks_opens_no_browser() {
+        let step = |on_load: bool, sets_cookie: bool| crate::graph::Step {
+            page_signed: true,
+            page_producers: vec![crate::graph::PageProducer {
+                loc: Loc::Header("x-canva-analytics".into()),
+                producer: crate::signing::Producer { script: "https://shop.example/app.js".into(), at: 12, frame: false },
+            }],
+            exchange: 2,
+            method: "POST".into(),
+            status: 200,
+            url: "https://shop.example/_ajax/tiles".into(),
+            fields: vec![],
+            body: None,
+            response_shape: None,
+            needs_browser: true,
+            reads_page: false,
+            sets_cookie,
+            on_load,
+            foreign: false,
+            held: vec![],
+            fallbacks: Vec::new(),
+        };
+        let posting = |url: &str| Request { method: "POST".into(), url: url.parse().unwrap(), exchange: 2, headers: vec![], body: Some(br#"{"query":"resume"}"#.to_vec()) };
+        let (mut r, log, _) = a_walled_site("[200,\"application/json\",[],\"{}\"]", "plain-post");
+        r.page = Some("https://shop.example/templates?query=resume".into());
+        r.page_html = Some("<!doctype html><html><body>templates</body></html>".into());
+        r.sandbox_off.set(true);
+        r.steps.insert(2, step(true, false));
+        assert!(r.sign_request(&posting("https://shop.example/_ajax/tiles"), &HashMap::new()).is_none(), "the route's own request is the step's");
+        assert!(!log.exists(), "the browser was told nothing");
+        assert!(!r.used_browser.load(std::sync::atomic::Ordering::Relaxed), "no browser ran");
+        // The same request setting a cookie may have changed the site: the page's own code is what sends it.
+        r.page_read.set(false);
+        r.steps.insert(2, step(true, true));
+        r.sign_request(&posting("https://shop.example/_ajax/tiles"), &HashMap::new());
+        assert!(log.exists(), "the browser was told, for the write");
+    }
+
+    /// A plain read the page's own code makes no call for goes out as the route builds it: the browser is not opened,
+    /// whatever the page's scripts sign, because `Fetch::sign_request`'s None on a GET already means the route's own
+    /// request and the site's answer says whether the page's values were needed. A page whose only page-written value
+    /// is a reporting header (`sentry-trace`) answered nothing cheaper through a browser.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_read_the_page_makes_no_call_for_opens_no_browser() {
+        let (mut r, log, _) = a_walled_site("[200,\"application/json\",[],\"{}\"]", "plain-read");
+        r.page = Some("https://shop.example/search?q=apollo%2011".into());
+        r.page_html = Some("<!doctype html><html><body>a search</body></html>".into());
+        // The page's code is on the route, and it makes no call of its own: a script that defines a reporter.
+        r.scripts = vec![crate::signing::Script { url: "https://shop.example/app.js".into(), body: "window.__ub_trace = 'x';".into() }];
+        r.sandbox_off.set(true);
+        let asked = get("https://shop.example/services/search/page_production/?user_query=apollo%2011");
+        assert!(r.sign_request(&asked, &HashMap::new()).is_none(), "the route's own request is the step's");
+        assert!(!log.exists(), "the browser was told nothing");
+        assert!(!r.used_browser.load(std::sync::atomic::Ordering::Relaxed), "no browser ran");
+    }
+
     /// The walk saw this step refused, so a refusal is what it answers. No browser opens for it, on any call.
     #[cfg(unix)]
     #[test]
@@ -4935,6 +5060,7 @@ mod tests {
             on_load: false,
             foreign: false,
             held: vec![],
+            fallbacks: Vec::new(),
         };
         let mut first = plain(0, "POST", "https://shop.example/api/visitor");
         first.sets_cookie = true;
@@ -5538,6 +5664,7 @@ mod strangers_tests {
             on_load: false,
             foreign,
             held: vec![],
+            fallbacks: Vec::new(),
         }
     }
 
@@ -6288,6 +6415,7 @@ mod session_refresh_tests {
             on_load: false,
             foreign: false,
             held: vec![],
+            fallbacks: Vec::new(),
         }
     }
 
@@ -6588,6 +6716,7 @@ mod client_state_tests {
             on_load: false,
             foreign: false,
             held: vec![],
+            fallbacks: Vec::new(),
         }
     }
 

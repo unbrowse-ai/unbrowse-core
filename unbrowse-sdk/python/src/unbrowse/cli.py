@@ -33,7 +33,7 @@ HERE = Path(__file__).resolve().parent
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
 NODE_COMMANDS = {
     "agent", "browser", "chain", "bounty", "coin", "domain", "earnings", "max-fetch", "money", "network", "nodes", "passkey", "reports", "restart", "session", "share", "sign-in", "telemetry", "terms", "update",
-    "vault", "wallet",
+    "vault", "wallet", "agent-user", "checkout", "confirm", "passphrase", "remote",
 }
 WINDOWS = sys.platform == "win32"
 

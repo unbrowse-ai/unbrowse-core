@@ -39,6 +39,11 @@ HERE = Path(__file__).resolve().parent
 
 OWNER_PORT = 7788
 WAIT_SECS = 340  # the agent API's call_wait_secs (330), and a little
+# A reply that says the node is still working (how: working) names an ask; the bank collects its answer this many times
+# at most, each waiting COLLECT_WAIT_MS (the node's MOST_WAIT). The node ends an ask's work 120 s behind its first reply
+# (param.ask.wall), so one collect is nearly always enough. Scoring the working reply itself scored no answer at all.
+COLLECTS = 3
+COLLECT_WAIT_MS = 300_000
 GAP_SECS = 4.0  # between two calls to one site
 SITE_GAP_SECS = 10.0  # between two sites
 MAX_BATCH = 5  # sites a run takes at once
@@ -576,7 +581,12 @@ class Node:
         return self.ask("GET", "/v1/routes")[1].get("routes", [])
 
     def do(self, goal, url):
-        return self.ask("POST", "/v1/do", {"goal": goal, "url": url})
+        status, reply = self.ask("POST", "/v1/do", {"goal": goal, "url": url})
+        for _ in range(COLLECTS):
+            if not (200 <= status < 300 and isinstance(reply, dict) and reply.get("how") == "working" and reply.get("ask")):
+                break
+            status, reply = self.ask("POST", "/v1/do", {"ask": reply["ask"], "wait_ms": COLLECT_WAIT_MS})
+        return status, reply
 
     def call(self, route_id, inputs):
         return self.ask("POST", f"/v1/routes/{route_id}/call", {"inputs": inputs})
@@ -1633,7 +1643,11 @@ def load(path, empty):
 
 
 def save(path, doc):
-    Path(path).write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n")
+    """Whole or not at all: a run stopped mid-write (a per-site time cap) leaves the last whole file, never half of one."""
+    file = Path(path)
+    part = file.with_name(file.name + ".part")
+    part.write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n")
+    os.replace(part, file)
 
 
 def digest(site):

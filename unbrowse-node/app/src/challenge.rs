@@ -42,15 +42,52 @@ fn forget(site: &str, session: &str) {
 
 /// Shows the page: a picture of it, its address, its title, its readable text, and whether it still asks for a person.
 pub fn look(who: &str, site: &str, session: &str, url: &str) -> Result<Value, String> {
-    show(who, site, session, url, None)
+    show(who, site, session, url, None, false)
 }
 
 /// Takes one step on the page and shows it again, so the agent sees what its step did.
 pub fn act(who: &str, site: &str, session: &str, act: Act) -> Result<Value, String> {
-    show(who, site, session, "", Some(act))
+    show(who, site, session, "", Some(act), false)
 }
 
-fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>) -> Result<Value, String> {
+/// A hand step (click/drag/type/press) with no picture or page read after it: for beating a short challenge timer,
+/// where the caller already holds the grid and only needs the clicks to land fast. The reply says what was done, not
+/// what the page shows; a `look` afterwards reads the page.
+pub fn act_quick(who: &str, site: &str, session: &str, act: Act) -> Result<Value, String> {
+    show(who, site, session, "", Some(act), true)
+}
+
+/// Several hand steps over ONE browser attachment, no picture or page read between them: a captcha grid's clicks and
+/// its Confirm land in a single fast call, inside a short WAF timer that a round-trip per click would outrun. The
+/// reply says what was done; a `look` afterwards reads the page.
+pub fn batch(who: &str, site: &str, session: &str, steps: Vec<Act>) -> Result<Value, String> {
+    let site = if !site.trim().is_empty() {
+        unbrowse_learn::identity::site_of(site.trim())
+    } else {
+        crate::browse::last_site(session).ok_or("no page is open: give url, or open one with unbrowse_browse")?
+    };
+    crate::browse::in_the_sites_turn(&site.clone(), format!("a challenge batch for {who}"), || {
+        for a in &steps {
+            crate::browse::page_policy(&site, session, &[a.command().to_string()])?;
+        }
+        let tab = crate::browse::tab_of(session);
+        let cdp = crate::browse::cdp_of(&site).ok_or_else(|| format!("{site}'s browser isn't open: it opens when an agent browses the site"))?;
+        let target = crate::browse::target_of(&site, &tab).ok_or("the session's tab isn't open in that browser")?;
+        let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+        let opened = rt.block_on(open(&cdp, &target))?;
+        let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title };
+        let mut done = Vec::new();
+        for a in &steps {
+            match take(&mut page, a) {
+                Ok(()) => { note(&site, session, a.said()); done.push(a.said()); }
+                Err(e) => { note(&site, session, format!("{} failed: {e}", a.said())); done.push(format!("{} failed: {e}", a.said())); }
+            }
+        }
+        Ok(json!({ "site": site, "said": done, "asks": Value::Null, "quick": true, "batched": steps.len() }))
+    })
+}
+
+fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>, quick: bool) -> Result<Value, String> {
     let site = if !url.trim().is_empty() {
         // The page to meet is opened in the session's own tab, as the agent would have opened it.
         crate::browse::act(&["open".to_string(), url.trim().to_string()], None, who, session)?;
@@ -62,28 +99,31 @@ fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>) -> Re
     };
     // The step, and the picture after it, are one turn of the site's browser: no card fill or agent command comes
     // between them, and the gates are read inside it, so a hold begun while it waited is seen.
-    crate::browse::in_the_sites_turn(&site.clone(), format!("a challenge step for {who}"), || shown(who, &site, session, act))
+    crate::browse::in_the_sites_turn(&site.clone(), format!("a challenge step for {who}"), || shown(who, &site, session, act, quick))
 }
 
 /// The browse commands a challenge call amounts to, for the one page policy (`browse::page_policy`) to judge: its step
-/// (a click, a drag, typed text, a key), the picture it may take, and the page's words it reads back.
-fn what_it_does(act: Option<&Act>) -> Vec<Vec<String>> {
+/// (a click, a drag, typed text, a key), the picture it may take, and the page's words it reads back. A quick hand step
+/// takes no picture and reads no words: only the step itself.
+fn what_it_does(act: Option<&Act>, quick: bool) -> Vec<Vec<String>> {
     let mut all = Vec::new();
     if let Some(a) = act.filter(|a| !matches!(a, Act::Wait(_) | Act::Done)) {
         all.push(vec![a.command().to_string()]);
     }
-    all.push(vec!["screenshot".to_string()]);
-    all.push(vec!["get".to_string(), "text".to_string(), "body".to_string()]);
+    if !quick {
+        all.push(vec!["screenshot".to_string()]);
+        all.push(vec!["get".to_string(), "text".to_string(), "body".to_string()]);
+    }
     all
 }
 
-fn shown(_who: &str, site: &str, session: &str, act: Option<Act>) -> Result<Value, String> {
+fn shown(_who: &str, site: &str, session: &str, act: Option<Act>, quick: bool) -> Result<Value, String> {
     let site = site.to_string();
     // The step, the picture and the words read back each cross the same page policy `unbrowse_browse` does, before
     // anything reaches the page: the tab, the owner's hand-off, the pause, the exclusions, the card hold, and the secret
     // rules. A picture can't be scrubbed, so a page that may hold a secret the node filled or the owner typed gets no
     // picture taken, by the same test browse's `screenshot` meets; the words are scrubbed of every secret below.
-    for args in what_it_does(act.as_ref()) {
+    for args in what_it_does(act.as_ref(), quick) {
         crate::browse::page_policy(&site, session, &args)?;
     }
     let tab = crate::browse::tab_of(session);
@@ -93,16 +133,22 @@ fn shown(_who: &str, site: &str, session: &str, act: Option<Act>) -> Result<Valu
     let opened = rt.block_on(open(&cdp, &target))?;
     let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title };
     let done = matches!(act, Some(Act::Done));
+    let hand = act.as_ref().is_some_and(|a| !matches!(a, Act::Wait(_) | Act::Done));
     // A page holding a secret has no picture taken: the page policy above refused it, and the node's own read of what
     // the page paints is asked again before the step and before the picture (a step may show it: the page's own "show
     // password"), a second guard (`browse::may_picture`). The steps themselves are hands, never the agent's code, so
-    // they leave the tab fillable.
-    crate::browse::may_picture(&site, &tab, || page.shown(&site))?;
+    // they leave the tab fillable. A quick hand step skips the read: it only lands the click.
+    if !quick {
+        crate::browse::may_picture(&site, &tab, || page.shown(&site))?;
+    }
     if let Some(act) = &act {
         match take(&mut page, act) {
             Ok(()) => note(&site, session, act.said()),
             Err(e) => note(&site, session, format!("{} failed: {e}", act.said())),
         }
+    }
+    if quick && hand {
+        return Ok(json!({ "site": site, "said": said(&site, session), "asks": Value::Null, "quick": true }));
     }
     if done {
         page.settle(600);
@@ -726,7 +772,7 @@ mod gate_tests {
     /// browse commands; a wait and done take no step of their own.
     #[test]
     fn a_challenge_call_is_judged_as_the_browse_commands_it_amounts_to() {
-        let names = |a: Option<&Act>| what_it_does(a).into_iter().map(|c| c.join(" ")).collect::<Vec<_>>();
+        let names = |a: Option<&Act>| what_it_does(a, false).into_iter().map(|c| c.join(" ")).collect::<Vec<_>>();
         assert_eq!(names(None), ["screenshot", "get text body"]);
         assert_eq!(names(Some(&Act::Click(1.0, 1.0))), ["click", "screenshot", "get text body"]);
         assert_eq!(names(Some(&Act::Wait(5))), ["screenshot", "get text body"]);

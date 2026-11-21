@@ -4,14 +4,16 @@
 #
 #   push to staging/main  the slice (test-banks/gate/slice.json): six tasks right on staging on 17 Nov 2026. Red on a
 #                         confident wrong answer, or on a slice task right on the reference that is not right now
-#                         ("changed" until a person re-reads that site by hand)
+#                         ("changed" until a person re-reads that site by hand). QA (qa.yml) calls it on those pushes,
+#                         so its verdict sits in the same report as every journey (UNB-235)
 #   nightly, on staging   the whole bank: a number to read, and the floor's early warning
 #   push to release/**    the whole bank on the candidate: the run the promotion gate (release.yml, promotion-gate.yml)
 #                         reads, kept as the artifact `gate-bank-full-<tree>`
 #   by hand               either, on any branch
 #
-# No pull request starts it: a workflow that holds a model's credential takes no pull_request trigger
-# (.github/scripts/test/test_workflow_security.py). promotion-gate.yml checks the gate itself on every pull request.
+# No pull request starts it. A ready pull request into staging from a branch of this repository runs the same slice
+# in pr-agent-checks.yml (UNB-248), the one pull request workflow allowed a model's credential, under its own rules in
+# .github/scripts/test/test_workflow_security.py. promotion-gate.yml checks the gate itself on every pull request.
 #
 # The model's credential sits only on the two steps that run the model, and they run nothing of this repository's but
 # the node's own MCP program, which the client starts: the locked Claude CLI is run on argument files a step without
@@ -21,8 +23,24 @@
 name: Gate bank
 
 on:
+  # staging and main: QA calls the slice (workflow_call below), so a push runs it once, in QA's report.
   push:
-    branches: [staging, main, "release/**"]
+    branches: ["release/**"]
+  workflow_call:
+    inputs:
+      scope:
+        description: slice or full
+        type: string
+        default: slice
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN_2:
+        required: false
+      DASHBOARD_INGEST_KEY:
+        required: false
   schedule:
     - cron: '47 18 * * *'
   workflow_dispatch:
@@ -34,7 +52,7 @@ on:
         default: slice
 
 concurrency:
-  group: gate-bank-${{ github.ref }}
+  group: gate-bank-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 permissions: {}
@@ -43,7 +61,7 @@ jobs:
   bank:
     if: github.event_name != 'schedule' || github.ref == 'refs/heads/staging'
     name: Gate bank (${{ (inputs.scope == 'slice' || github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) && 'slice' || 'full' }})
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: ${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}
     timeout-minutes: 300
     permissions:
       contents: read
@@ -55,6 +73,11 @@ jobs:
         with:
           persist-credentials: false
       - run: echo "GATE=$RUNNER_TEMP/gate" >> "$GITHUB_ENV"
+      # Node before the CLI's npm ci: a self-hosted Mac's runner service has no npm on its PATH ("npm: command not
+      # found", run 44870008228 on lewis-macbook-pro); a hosted image ships one.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
       # The Claude CLI the bank runs: the locked one, its lifecycle scripts off, in a step with no secret.
       - name: Install the pinned Claude CLI
         run: |
@@ -71,9 +94,6 @@ jobs:
           TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
           TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 26
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
@@ -81,7 +101,7 @@ jobs:
         id: vendor
         with:
           path: unbrowse-node/vendor
-          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
       - if: steps.vendor.outputs.cache-hit != 'true'
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
@@ -202,3 +222,17 @@ jobs:
             ${{ env.GATE }}/verdict.md
           if-no-files-found: ignore
           retention-days: 90
+
+  # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red. Called from QA, QA
+  # posts its own run's numbers, so this one is skipped there.
+  dashboard:
+    needs: bank
+    if: always() && github.workflow == 'Gate bank'
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/dashboard-post.yml
+    with:
+      conclusion: ${{ (contains(needs.*.result, 'failure') && 'failure') || (contains(needs.*.result, 'cancelled') && 'cancelled') || 'success' }}
+    secrets:
+      DASHBOARD_INGEST_KEY: ${{ secrets.DASHBOARD_INGEST_KEY }}
