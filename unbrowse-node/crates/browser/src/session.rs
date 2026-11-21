@@ -212,36 +212,53 @@ mod tests {
         assert!(asked.contains(&"bjs".to_string()) && !asked.contains(&"2".to_string()), "{asked:?}");
         let (secs, t0) = (std::time::Duration::from_secs, tokio::time::Instant::now());
         let mut open = Open::default();
-        assert!(!open.holds(secs(0), t0), "nothing open");
+        assert!(!open.holds(secs(0), t0, &Waits::default()), "nothing open");
         // An ad's call, on its way: a short while.
         open.note(&sent("ad", "XHR", "https://ads.example/bid?slot=top"), PAGE, &asked, t0);
-        assert!(open.holds(secs(4), t0) && !open.holds(secs(6), t0));
+        assert!(open.holds(secs(4), t0, &Waits::default()) && !open.holds(secs(6), t0, &Waits::default()));
         // The page asking for its answer: longer, and through the answer's arriving.
         let body = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": "list", "type": "Fetch", "request": {"url": "https://air.example/api/FlightListSearch", "postData": "{\"dcity\":\"BJS\"}"}}});
         open.note(&body, PAGE, &asked, t0);
-        assert!(open.holds(secs(12), t0));
+        assert!(open.holds(secs(12), t0, &Waits::default()));
         open.note(&said("Network.responseReceived", "list"), PAGE, &asked, t0);
-        assert!(open.holds(secs(20), t0) && !open.holds(secs(26), t0), "bounded");
+        assert!(open.holds(secs(20), t0, &Waits::default()) && !open.holds(secs(26), t0, &Waits::default()), "bounded");
         open.note(&said("Network.loadingFinished", "list"), PAGE, &asked, t0);
         open.note(&said("Network.loadingFailed", "ad"), PAGE, &asked, t0);
-        assert!(open.holds(secs(12), t0), "a moment for the page to act on its answer");
-        assert!(!open.holds(secs(14), t0 + secs(2)), "then the page has been answered");
+        assert!(open.holds(secs(12), t0, &Waits::default()), "a moment for the page to act on its answer");
+        assert!(!open.holds(secs(14), t0 + secs(2), &Waits::default()), "then the page has been answered");
         // A script still arriving: the page has not asked yet. One that never arrives is not waited for long, and one
         // the page made itself is not waited for at all.
         open.note(&sent("app", "Script", "https://cdn.example/app.js"), PAGE, &asked, t0);
         open.note(&sent("made", "Script", "blob:https://air.example/3857b677"), PAGE, &asked, t0);
-        assert!(open.holds(secs(7), t0 + secs(2)) && !open.holds(secs(9), t0 + secs(2)));
+        assert!(open.holds(secs(7), t0 + secs(2), &Waits::default()) && !open.holds(secs(9), t0 + secs(2), &Waits::default()));
         // A report of the page carries what it was asked, inside its address: it is not the page asking.
         let mut report = Open::default();
         report.note(&sent("err", "Fetch", "https://errors.example/envelope?page=https%3A%2F%2Fair.example%2Fflights%2Fshowfarefirst%3Fdcity%3Dbjs%26acity%3Dsin%26n%3D2"), PAGE, &asked, t0);
-        assert!(!report.holds(secs(6), t0));
+        assert!(!report.holds(secs(6), t0, &Waits::default()));
         // A stream that has begun holds whatever it carries; a call that has not begun and carries nothing does not.
         let mut other = Open::default();
         other.note(&sent("feed", "Fetch", "https://air.example/api/feed"), PAGE, &asked, t0);
-        assert!(!other.holds(secs(6), t0));
+        assert!(!other.holds(secs(6), t0, &Waits::default()));
         other.note(&said("Network.responseReceived", "feed"), PAGE, &asked, t0);
-        assert!(other.holds(secs(6), t0));
+        assert!(other.holds(secs(6), t0, &Waits::default()));
         assert!(carries_what_was_asked("https://air.example/s?q=tiny%20house", &["tiny house".to_string()]));
+    }
+
+    /// A walk whose caller sets no waits waits as walks always have, and one whose caller sets them is held as long as
+    /// it said and no longer.
+    #[test]
+    fn a_walks_waits_are_its_callers_to_set() {
+        let (secs, t0) = (std::time::Duration::from_secs, tokio::time::Instant::now());
+        let said = MintOptions::default().waits;
+        assert_eq!((said.least_settle, said.door, said.asking, said.scripts, said.in_flight), (secs(3), secs(25), secs(25), secs(8), secs(5)));
+        assert_eq!(settle_of(&MintOptions { settle_ms: 100, ..Default::default() }), secs(3), "the least a walk settles");
+        assert_eq!(settle_of(&MintOptions { settle_ms: 6_000, ..Default::default() }), secs(6));
+        let short = Waits { least_settle: std::time::Duration::ZERO, in_flight: secs(1), ..Default::default() };
+        assert_eq!(settle_of(&MintOptions { settle_ms: 100, waits: short, ..Default::default() }), std::time::Duration::from_millis(100));
+        const PAGE: &str = "https://air.example/flights";
+        let mut open = Open::default();
+        open.note(&serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": "ad", "type": "XHR", "request": {"url": "https://ads.example/bid?slot=top"}}}), PAGE, &asked_of(PAGE), t0);
+        assert!(open.holds(secs(4), t0, &Waits::default()) && !open.holds(secs(4), t0, &short), "held as long as the walk said");
     }
 
     /// A nudge the page answers with nothing, in any of its contexts, ends the walk's browsing; one it answers with a
@@ -348,7 +365,7 @@ mod tests {
         let mut answer = open.clone();
         let call = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": "ans", "type": "Fetch", "documentURL": PAGE, "request": {"url": format!("https://shop.example/api/search?q=router&client_url={}", PAGE.replace(':', "%3A").replace('/', "%2F").replace('?', "%3F").replace('=', "%3D"))}}});
         answer.note(&call, PAGE, &asked, ready + ms(50));
-        assert!(answer.holds(std::time::Duration::ZERO, ready + ms(800)), "on its way: waited for");
+        assert!(answer.holds(std::time::Duration::ZERO, ready + ms(800), &Waits::default()), "on its way: waited for");
         answer.note(&serde_json::json!({"method": "Network.loadingFinished", "params": {"requestId": "ans", "encodedDataLength": 40_000}}), PAGE, &asked, ready + ms(700));
         assert_eq!(browse_move(&answer, ready, None, 0, ready + ms(900)), Move::Wait, "acting on its data");
         // A nudge that set off a call: the page read on, the walk goes on.
@@ -369,9 +386,9 @@ mod tests {
         let mut open = Open::default();
         open.note(&sent("bar", "XHR", "https://bar.example/rpc/GetData", "chrome-untrusted://new-tab-page/one-google-bar"), PAGE, &asked, t0);
         open.note(&sent("og", "Script", "https://static.example/og.js", "chrome://new-tab-page/"), PAGE, &asked, t0);
-        assert!(!open.holds(past, t0), "the browser's own page asked: the walk does not wait");
+        assert!(!open.holds(past, t0, &Waits::default()), "the browser's own page asked: the walk does not wait");
         open.note(&sent("x", "XHR", "https://bar.example/rpc/GetData", PAGE), PAGE, &asked, t0);
-        assert!(open.holds(past, t0), "the walked page asked: it waits, as before");
+        assert!(open.holds(past, t0, &Waits::default()), "the walked page asked: it waits, as before");
     }
 
     /// A request the page's code made is kept with the stack that made it: the frames at the send, innermost first,
@@ -1084,6 +1101,43 @@ pub struct MintOptions {
     /// Set when whoever waits on the walk has given up on it (an agent's request cancelled, its connection dropped):
     /// the walk ends at once, with [`STOPPED`], and its browser and profile go back. Nobody would read what it found.
     pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// How long the walk waits where it waits on the page and not on an event from it ([`Waits`]). A caller that sets
+    /// none gets the walk's own; one that knows its page says less.
+    pub waits: Waits,
+}
+
+/// How long a walk waits where what it waits on is the page itself, not an event from it: the walk's patience, as
+/// numbers its caller can read and set. The defaults are the walk's own, each explained at its constant, and every
+/// caller that sets none walks as walks always have. A caller that knows its page says less: a page served from this
+/// machine answers sooner than a site across a network, and a door that will never open is no more closed after the
+/// full wait. It is the same walk, on the same code, at any of these numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waits {
+    /// The least a walk lets its page settle, however little `settle_ms` asks for (`LEAST_SETTLE`): both the longest
+    /// it waits for the page to say it is ready, and how long it then records.
+    pub least_settle: std::time::Duration,
+    /// How long a door that is showing gets to open by itself (`DOOR_WAIT`).
+    pub door: std::time::Duration,
+    /// Past its settle time, how long the walk waits for what the page is plainly still asking (`ASKING_GRACE`).
+    pub asking: std::time::Duration,
+    /// Past its settle time, how long it waits for the page's scripts still arriving (`SCRIPT_GRACE`).
+    pub scripts: std::time::Duration,
+    /// Past its settle time, how long it waits for any other data call on its way (`IN_FLIGHT_GRACE`).
+    pub in_flight: std::time::Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self { least_settle: LEAST_SETTLE, door: DOOR_WAIT, asking: ASKING_GRACE, scripts: SCRIPT_GRACE, in_flight: IN_FLIGHT_GRACE }
+    }
+}
+
+/// The least a walk settles, however little its caller asks for.
+const LEAST_SETTLE: std::time::Duration = std::time::Duration::from_millis(3_000);
+
+/// How long this walk settles: what its caller asked, and never less than its least.
+fn settle_of(opts: &MintOptions) -> std::time::Duration {
+    std::time::Duration::from_millis(opts.settle_ms).max(opts.waits.least_settle)
 }
 
 /// What a walk stopped by its [`MintOptions::stop`] says.
@@ -1904,10 +1958,11 @@ impl Open {
     }
 
     /// Whether the walk waits on, `past` its settle time: for what the page is still asking, and a moment after each
-    /// ends, up to `ASKING_GRACE`; for any other data call on its way, up to `IN_FLIGHT_GRACE`.
-    fn holds(&self, past: std::time::Duration, now: tokio::time::Instant) -> bool {
+    /// ends, up to the walk's `asking` wait (`ASKING_GRACE`); for a script still arriving, up to its `scripts` wait; for
+    /// any other data call on its way, up to its `in_flight` wait (`IN_FLIGHT_GRACE`).
+    fn holds(&self, past: std::time::Duration, now: tokio::time::Instant, waits: &Waits) -> bool {
         let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
-        ((!self.asking.is_empty() || acting) && past < ASKING_GRACE) || (!self.scripts.is_empty() && past < SCRIPT_GRACE) || (!self.calls.is_empty() && past < IN_FLIGHT_GRACE)
+        ((!self.asking.is_empty() || acting) && past < waits.asking) || (!self.scripts.is_empty() && past < waits.scripts) || (!self.calls.is_empty() && past < waits.in_flight)
     }
 }
 
@@ -2411,8 +2466,8 @@ async fn walk_tab(
     // takes far longer than a page's settle (a headed browser often needs
     // 15–20 s), and reading it at the settle window harvests the challenge.
     // A refusal is the site's answer already, and waiting changes nothing.
-    let settled_at = tokio::time::Instant::now() + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
-    let door_deadline = tokio::time::Instant::now() + DOOR_WAIT;
+    let settled_at = tokio::time::Instant::now() + settle_of(opts);
+    let door_deadline = tokio::time::Instant::now() + opts.waits.door;
     let mut pass_deadline = settled_at;
     loop {
         if asked_to_stop(opts) {
@@ -2458,8 +2513,7 @@ async fn walk_tab(
     let mut header_tokens: Vec<(String, String, String)> = Vec::new();
     // The hashes of the script bodies already written: a body is kept once per walk, however often it is parsed.
     let mut kept_scripts: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut deadline = tokio::time::Instant::now()
-        + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
+    let mut deadline = tokio::time::Instant::now() + settle_of(opts);
     // Browsing: up to four nudges, each once the page is quiet (`browse_move`), each giving the page time to answer
     // before the walk ends.
     let browse_from = tokio::time::Instant::now();
@@ -2482,7 +2536,7 @@ async fn walk_tab(
             return Err(STOPPED.to_string());
         }
         if now >= deadline {
-            if open.holds(now.saturating_duration_since(settle_at), now) && !events.line_closed() {
+            if open.holds(now.saturating_duration_since(settle_at), now, &opts.waits) && !events.line_closed() {
                 deadline = now + std::time::Duration::from_millis(250);
                 continue;
             }
