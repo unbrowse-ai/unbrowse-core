@@ -5,7 +5,7 @@
 //! settled and when the walk ended. The fixture page signs its data call in a script of its own after an `await`,
 //! compiles a wasm module from bytes it carries, and writes to its storage once at load and once later.
 use agent_browser_core::cdp::chrome::{launch_chrome, LaunchOptions};
-use agent_browser_core::session::{capture_path, mint, read_capture, MintOptions};
+use agent_browser_core::session::{capture_path, mint, read_capture, MintOptions, Waits};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{
@@ -108,8 +108,22 @@ fn site() -> (SocketAddr, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
     (address, stopped, handle)
 }
 
-/// Walks the fixture page once and returns its capture's lines and the page's address.
+/// The waits of a walk that knows this page: it answers from this machine and sends its one call 50 ms in, so the walk
+/// settles for what it asks, with no least, and waits half a second past that, not five, for the call (the browser
+/// reports no end for it while the walk runs).
+fn short() -> Waits {
+    Waits { least_settle: std::time::Duration::ZERO, in_flight: std::time::Duration::from_millis(500), ..Default::default() }
+}
+
+/// Walks the fixture page once, with the walk's own waits, and returns its capture's lines and the page's address.
 async fn walk(session: &str) -> (Vec<serde_json::Value>, String) {
+    // Long enough that what the page writes four seconds in is before the walk's end, and well after the walk
+    // has found the page ready: the two snapshots are then seconds either side of it, not a race with it.
+    walk_for(session, 6_000, Waits::default()).await
+}
+
+/// Walks the fixture page once, settling for `settle_ms` with `waits`.
+async fn walk_for(session: &str, settle_ms: u64, waits: Waits) -> (Vec<serde_json::Value>, String) {
     let (address, stopped, handle) = site();
     let profile = tempfile::tempdir().unwrap();
     let mut options = LaunchOptions::default();
@@ -123,9 +137,8 @@ async fn walk(session: &str) -> (Vec<serde_json::Value>, String) {
         session: session.to_string(),
         capture_dir: Some(dir.path().to_path_buf()),
         cdp_endpoint: Some(chrome.ws_url.clone()),
-        // Long enough that what the page writes four seconds in is before the walk's end, and well after the walk
-        // has found the page ready: the two snapshots are then seconds either side of it, not a race with it.
-        settle_ms: 6_000,
+        settle_ms,
+        waits,
         ..Default::default()
     })
     .await;
@@ -152,6 +165,7 @@ async fn walk_launched(session: &str, start: &[&str]) -> (Vec<serde_json::Value>
         windowless: true,
         args: start.iter().map(|a| a.to_string()).collect(),
         settle_ms: 2_000,
+        waits: short(),
         ..Default::default()
     })
     .await;
@@ -201,7 +215,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[tokio::test]
 #[ignore = "requires installed Chrome"]
 async fn a_request_carries_the_stack_that_sent_it() {
-    let (lines, url) = walk("stack").await;
+    let (lines, url) = walk_for("stack", 2_000, short()).await;
     let call = of_type(&lines, "request")
         .into_iter()
         .find(|r| r["url"].as_str().is_some_and(|u| u.contains("/api/data")))
@@ -233,7 +247,7 @@ async fn a_request_carries_the_stack_that_sent_it() {
 #[tokio::test]
 #[ignore = "requires installed Chrome"]
 async fn every_script_the_page_parsed_is_listed_with_its_hash() {
-    let (lines, url) = walk("scripts").await;
+    let (lines, url) = walk_for("scripts", 2_000, short()).await;
     let scripts = of_type(&lines, "script");
     let app = scripts
         .iter()
@@ -270,7 +284,7 @@ async fn every_script_the_page_parsed_is_listed_with_its_hash() {
 #[ignore = "requires installed Chrome"]
 async fn a_wasm_module_is_kept_as_its_bytes() {
     use base64::Engine;
-    let (lines, _) = walk("wasm").await;
+    let (lines, _) = walk_for("wasm", 2_000, short()).await;
     let modules: Vec<&serde_json::Value> = of_type(&lines, "script").into_iter().filter(|s| s["language"] == "wasm").collect();
     assert_eq!(modules.len(), 1, "the one module the page compiled is listed: {modules:?}");
     let module = modules[0];
