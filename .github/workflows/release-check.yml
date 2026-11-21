@@ -18,7 +18,7 @@ jobs:
       contents: read
     name: Release scripts
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,7 +33,7 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
       # Skipped on hosted runners.
       - name: Tools the local runner may lack
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
         run: dpkg -s python3-yaml > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml > /dev/null; }
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:

@@ -11,7 +11,10 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKFLOWS = ["qa.yml", "pr-agent-checks.yml", "gate-bank.yml"]
+WORKFLOWS = ["qa.yml", "pr-agent-checks.yml", "gate-bank.yml", "bank.yml"]
+# A job reaches the Mac through the workflow's `place` job (UNB-166): `place_jobs.py qa=mac ...` names it, and its
+# runs-on reads `needs.place.outputs.qa`.
+PLACED_ON = re.compile(r"place_jobs\.py((?: [\w]+=(?:mac|linux))+)")
 NODE_CALL = re.compile(r"(^|[\s;&|(])(npm|npx|node)\s")
 
 
@@ -35,6 +38,19 @@ def jobs(text):
     return {name: {"runs_on": j["runs_on"], "steps": ["\n".join(s) for s in j["steps"]]} for name, j in found.items()}
 
 
+def may_run_on_the_mac(text):
+    """Job ids of a workflow that can land on a Mac runner of Lewis's: placed there, or reading MAC_RUNNER."""
+    placed = set()
+    for match in PLACED_ON.finditer(text):
+        placed |= {arg.split("=")[0] for arg in match.group(1).split() if arg.endswith("=mac")}
+    found = set()
+    for job, j in jobs(text).items():
+        out = re.search(r"needs\.place\.outputs\.(\w+)", j["runs_on"])
+        if "MAC_RUNNER" in j["runs_on"] or (out and out.group(1) in placed):
+            found.add(job)
+    return found
+
+
 def code(step):
     """A step's lines with comments and its name dropped."""
     return "\n".join(line for line in step.splitlines() if not re.match(r"^\s*(- )?(#|name:)", line))
@@ -53,12 +69,16 @@ def node_before_setup(steps):
 
 class MacRunner(unittest.TestCase):
     def test_no_npm_before_setup_node_on_the_mac(self):
+        checked = 0
         for name in WORKFLOWS:
-            for job, j in jobs((ROOT / ".github/workflows" / name).read_text()).items():
-                if "MAC_RUNNER" not in j["runs_on"]:
+            text = (ROOT / ".github/workflows" / name).read_text()
+            for job, j in jobs(text).items():
+                if job not in may_run_on_the_mac(text):
                     continue
+                checked += 1
                 with self.subTest(workflow=name, job=job):
                     self.assertEqual(node_before_setup(j["steps"]), [])
+        self.assertGreaterEqual(checked, 7, "the jobs that can run on the Mac were found")
 
     def test_no_qa_job_or_script_talks_to_the_owners_port(self):
         for path in [ROOT / ".github/workflows" / n for n in WORKFLOWS] + [ROOT / ".github/qa/start-node.sh"]:
@@ -68,8 +88,9 @@ class MacRunner(unittest.TestCase):
 
     def test_a_mac_job_stops_what_an_earlier_job_left_before_starting_a_node(self):
         for name in WORKFLOWS:
-            for job, j in jobs((ROOT / ".github/workflows" / name).read_text()).items():
-                if "MAC_RUNNER" not in j["runs_on"]:
+            text = (ROOT / ".github/workflows" / name).read_text()
+            for job, j in jobs(text).items():
+                if job not in may_run_on_the_mac(text):
                     continue
                 starts = [i for i, step in enumerate(j["steps"]) if re.search(r"(start|scratch)-node\.sh", code(step))]
                 if not starts:
@@ -90,6 +111,22 @@ class MacRunner(unittest.TestCase):
             "      - uses: actions/setup-node@x\n"
         )
         self.assertEqual(node_before_setup(jobs(workflow)["bank"]["steps"]), ["- name: Install the pinned Claude CLI"])
+
+    def test_a_job_placed_on_the_mac_is_found_and_one_placed_on_linux_is_not(self):
+        workflow = (
+            "on: push\njobs:\n"
+            "  place:\n"
+            "    runs-on: blacksmith-2vcpu-ubuntu-2404\n"
+            "    steps:\n"
+            "      - run: python3 -I .github/scripts/place_jobs.py qa=mac skills=linux\n"
+            "  qa:\n"
+            "    runs-on: ${{ fromJSON(needs.place.outputs.qa) }}\n"
+            "  skills:\n"
+            "    runs-on: ${{ fromJSON(needs.place.outputs.skills) }}\n"
+            "  node:\n"
+            "    runs-on: blacksmith-6vcpu-macos-latest\n"
+        )
+        self.assertEqual(may_run_on_the_mac(workflow), {"qa"})
 
     def test_a_node_pid_is_not_a_node_call(self):
         self.assertIsNone(NODE_CALL.search('kill "$(cat "$UNBROWSE_HOME/node.pid")" ; sh start-node.sh unbrowse-node x'))
