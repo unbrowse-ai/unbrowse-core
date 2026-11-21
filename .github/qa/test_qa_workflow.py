@@ -202,5 +202,46 @@ class QaWorkflowTest(unittest.TestCase):
         self.assertIn("passed", needs_of(WORKFLOW.read_text(), "dashboard"))
 
 
+def scrub_head(text):
+    """The Scrub step's lines that pick up the agent's report, up to the cost: shell only, safe to run in a temp dir."""
+    block = text.split("- name: Scrub the report", 1)[1].split("run: |\n", 1)[1]
+    return block.split('if [ -n "$EXECUTION" ]', 1)[0].split("# What the run cost", 1)[0]
+
+
+class ScrubReadsTheReportTest(unittest.TestCase):
+    """PR #792's run passed all 27 checks but wrote both files into WORK (qa-work/), so the verdict read 'no verdict'."""
+
+    def run_scrub(self, workflow, setup):
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"; out = Path(tmp) / "temp"
+            (root / "qa-work").mkdir(parents=True); out.mkdir()
+            setup(root)
+            subprocess.run(["bash", "-e", "-c", scrub_head(workflow.read_text())], cwd=root, check=True,
+                           env={"RUNNER_TEMP": str(out), "PATH": "/usr/bin:/bin"})
+            return (out / "qa-out/qa-verdict.json").read_text(), (out / "qa-out/qa-report.md").read_text()
+
+    def test_a_report_written_into_work_is_read(self):
+        def setup(root):
+            (root / "qa-work/qa-verdict.json").write_text('{"pass": true, "checks": [{"n": 1}]}')
+            (root / "qa-work/qa-report.md").write_text("1 pass")
+        for workflow in (WORKFLOW, WORKFLOW.with_name("pr-agent-checks.yml")):
+            with self.subTest(workflow=workflow.name):
+                verdict, report = self.run_scrub(workflow, setup)
+                self.assertIn('"pass": true', verdict)
+                self.assertEqual(report, "1 pass")
+
+    def test_the_root_report_wins_and_a_planted_link_is_not_followed(self):
+        def setup(root):
+            (root / "secret.json").write_text('{"pass": true, "planted": 1}')
+            (root / "qa-work/qa-verdict.json").symlink_to(root / "secret.json")
+            (root / "qa-report.md").write_text("root report")
+            (root / "qa-work/qa-report.md").write_text("work report")
+        verdict, report = self.run_scrub(WORKFLOW, setup)
+        self.assertNotIn("planted", verdict)
+        self.assertIn('"pass": false', verdict)
+        self.assertEqual(report, "root report")
+
+
 if __name__ == "__main__":
     unittest.main()
