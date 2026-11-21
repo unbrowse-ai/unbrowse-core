@@ -24,6 +24,9 @@ pub struct ClickResult {
     pub x: f64,
     pub y: f64,
     pub button_pressed: bool,
+    /// The press left the control it landed on disabled when it was enabled before: the release then lands on a
+    /// disabled control, and the browser drops the click.
+    pub press_disabled_it: bool,
 }
 
 pub struct PendingRelease {
@@ -55,6 +58,14 @@ pub async fn click(
     // other session belongs to a background tab and must not abort this click.
     let offset =
         session_viewport_offset(client, session_id, &effective_session_id, iframe_sessions).await?;
+    // The control, watched across the press when it is enabled now: a press moves focus, and a page may answer focus
+    // leaving a field by disabling this very control while it checks that field.
+    let watched = match resolve_element_object_id(client, session_id, ref_map, selector_or_ref, iframe_sessions).await {
+        Ok((object_id, object_session)) if control_disabled(client, &object_session, &object_id).await == Ok(false) => {
+            Some((object_id, object_session))
+        }
+        _ => None,
+    };
     let mut result = dispatch_click(
         client,
         &effective_session_id,
@@ -63,12 +74,76 @@ pub async fn click(
         y,
         button,
         click_count,
+        watched.as_ref().map(|(o, s)| (o.as_str(), s.as_str())),
     )
     .await?;
+    // A click fires on the release, so a press that disabled its control sent no click: the page answered the focus
+    // the press moved, not this control. Pressed again once the control is back, as a person presses again.
+    if let (true, false, Some((object_id, object_session))) = (result.press_disabled_it, result.dialog_opened, &watched) {
+        if control_comes_back(client, object_session, object_id).await {
+            let (x, y, effective_session_id) =
+                resolve_element_center(client, session_id, ref_map, selector_or_ref, iframe_sessions).await?;
+            result = dispatch_click(
+                client,
+                &effective_session_id,
+                &[effective_session_id.as_str(), session_id],
+                x,
+                y,
+                button,
+                click_count,
+                None,
+            )
+            .await?;
+            result.position = (x + offset.0, y + offset.1);
+            (result.x, result.y) = result.position;
+            return Ok(result);
+        }
+    }
     // Compute before dispatch: a click may navigate or open a blocking dialog.
     result.position = (x + offset.0, y + offset.1);
     (result.x, result.y) = result.position;
     Ok(result)
+}
+
+/// How long a control a press disabled gets to come back before the click is left as the page had it. A page that
+/// checks a field as focus leaves it holds its button for a round trip; one that never gives it back has said no.
+const PRESS_DROPPED_WAIT_MS: u64 = 5000;
+
+/// Whether the control is disabled, itself or by a disabled fieldset or button around it: the browser sends a disabled
+/// control no click.
+async fn control_disabled(client: &CdpClient, session: &str, object_id: &str) -> Result<bool, String> {
+    let result: EvaluateResult = client
+        .send_command_typed(
+            "Runtime.callFunctionOn",
+            &CallFunctionOnParams {
+                function_declaration: "function() { return !!(this.closest && this.closest(':disabled')); }".to_string(),
+                object_id: Some(object_id.to_string()),
+                arguments: None,
+                return_by_value: Some(true),
+                await_promise: Some(false),
+            },
+            Some(session),
+        )
+        .await?;
+    result
+        .result
+        .value
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| "the control's state couldn't be read".to_string())
+}
+
+/// Whether a control a press disabled is enabled again within `PRESS_DROPPED_WAIT_MS`. A control that can no longer be
+/// read went with its page, and there is nothing left to press.
+async fn control_comes_back(client: &CdpClient, session: &str, object_id: &str) -> bool {
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(PRESS_DROPPED_WAIT_MS);
+    loop {
+        match control_disabled(client, session, object_id).await {
+            Ok(false) => return true,
+            Err(_) => return false,
+            Ok(true) if tokio::time::Instant::now() >= deadline => return false,
+            Ok(true) => tokio::time::sleep(tokio::time::Duration::from_millis(50)).await,
+        }
+    }
 }
 
 pub async fn dblclick(
@@ -1199,6 +1274,7 @@ async fn dispatch_click(
     y: f64,
     button: &str,
     click_count: i32,
+    watched: Option<(&str, &str)>,
 ) -> Result<ClickResult, String> {
     // Move
     if dispatch_mouse_or_dialog(
@@ -1227,6 +1303,7 @@ async fn dispatch_click(
             x,
             y,
             button_pressed: false,
+            press_disabled_it: false,
         });
     }
 
@@ -1270,8 +1347,15 @@ async fn dispatch_click(
             x,
             y,
             button_pressed: true,
+            press_disabled_it: false,
         });
     }
+
+    // Read before the release: what the press did to the control decides whether the release can click it.
+    let press_disabled_it = match watched {
+        Some((object_id, object_session)) => control_disabled(client, object_session, object_id).await == Ok(true),
+        None => false,
+    };
 
     // Release. A dialog here fired from the click/mouseup handler, which runs
     // after the button is already up, so there is nothing left to release.
@@ -1299,6 +1383,7 @@ async fn dispatch_click(
         x,
         y,
         button_pressed: true,
+        press_disabled_it,
     })
 }
 
