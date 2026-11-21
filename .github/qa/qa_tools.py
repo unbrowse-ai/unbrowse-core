@@ -160,7 +160,9 @@ def child_env():
     home = WORK / "home"
     home.mkdir(parents=True, exist_ok=True)
     env = {"PATH": ENV.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "LANG": "C.UTF-8"}
-    for name in ("UNBROWSE_HOME", "UNBROWSE_NODE", "UNBROWSE_AGENT_TOKEN"):
+    # UNBROWSE_BROWSER: a build unpacked on another runner finds its browser only by name, so `unbrowse-node browser
+    # status` said "missing" while the node browsed all run (Claude QA check 23, run 44928507299).
+    for name in ("UNBROWSE_HOME", "UNBROWSE_NODE", "UNBROWSE_AGENT_TOKEN", "UNBROWSE_BROWSER"):
         if ENV.get(name):
             env[name] = ENV[name]
     if ENV.get("QA_PROGRAMS"):
@@ -293,10 +295,6 @@ def replay(script):
     return [s for s in out if s is not None]
 
 
-def seconds_of(script):
-    return sum(float(s[5:]) for s in script if s.startswith("live:"))
-
-
 def render(target, script, wait):
     """The window as its owner sees it, drawn by the window itself: the program runs hidden on this node for `wait`
     seconds, does the script's steps as a person does them (a click on a text clicks its middle), and draws its window
@@ -379,14 +377,13 @@ def window(args):
     if action == "shot":
         after = min(float(args.get("after_s") or 0), 120)
         if after > 0:
-            # Drawn `after` seconds from now, the window watching the node all along: what reached it meanwhile is in the
-            # picture. The window starts now, does the steps so far, and waits out what is left of `after` (nanoui waits
-            # --nanoui-wait before the steps, so the wait goes after them).
+            # Drawn `after` seconds from now by a window that opens now and watches the node all along, so what reaches
+            # it meanwhile (an agent's ask: a note naming the agent and the site, a count by Browser) is in the picture.
+            # The steps so far are not done again: done again they took longer than the ask lasted, and when one no
+            # longer applied the window started over later still (check 27, PR #792's run 44921378042).
             n, target = step_file(f"window-{label}")
-            steps = replay(STATE.get("script") or [])
-            left = max(after - 1 - 3 - seconds_of(steps), 1)
             def later():
-                why = picture_now(target, [*steps, f"live:{left:g}"], 1)
+                why = render(target, [f"live:{max(after - 3, 1):g}"], 0)
                 log_step({"n": n, "tool": "window", "action": "shot", "name": label, "alive": window_alive(), "picture": None if why else target.name, "why": why})
             threading.Thread(target=later, daemon=True).start()
             return False, f"the window will be pictured in {after:g} s, at {target}: carry on, then read that path's name in your note"

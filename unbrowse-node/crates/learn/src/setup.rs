@@ -192,6 +192,7 @@ fn native_sign_in(session: &Session, site: &str, typed: f64) -> Option<serde_jso
     })?;
     let target = &trace.exchanges[sent];
     let graph = crate::graph::build(std::slice::from_ref(trace), |e| e.method == target.method && e.url == target.url && e.request_body == target.request_body).ok()?;
+    let graph = what_the_sign_in_reads(graph);
     let secrets: Vec<&Class> = graph.steps.iter().flat_map(|s| &s.fields).map(|f| &f.class).filter(|c| matches!(c, Class::Input { secret: true, .. })).collect();
     let from_the_vault = |c: &&Class| matches!(c, Class::Input { default: Some(d), .. } if is_vault(d));
     let sends_it = graph.steps.last().is_some_and(|s| s.fields.iter().any(|f| from_the_vault(&&f.class)));
@@ -199,6 +200,46 @@ fn native_sign_in(session: &Session, site: &str, typed: f64) -> Option<serde_jso
         return None;
     }
     serde_json::to_value(&graph).ok()
+}
+
+/// `graph` cut to the steps the sign-in reads a value from: its last step, and each step a kept one takes a value from
+/// in a place that is not a cookie (a page's token, the address a redirect hands over), and theirs in turn. A page loads dozens of
+/// files and calls that each set a cookie every answer sets again (a region, a bot manager's pass), so read by its
+/// cookies the walk is one chain of all of them; a sign-in sent again needs none of it. A cookie a step it no longer
+/// holds set comes from the session (`Minted`), as the browser held it, and the steps it keeps set theirs again.
+fn what_the_sign_in_reads(mut graph: crate::graph::Graph) -> crate::graph::Graph {
+    use crate::graph::Class;
+    let Some(last) = graph.steps.last().map(|s| s.exchange) else { return graph };
+    let mut keep: BTreeSet<usize> = BTreeSet::from([last]);
+    loop {
+        let more: Vec<usize> = graph
+            .steps
+            .iter()
+            .filter(|s| keep.contains(&s.exchange))
+            .flat_map(|s| &s.fields)
+            .filter(|f| !matches!(f.loc, crate::slots::Loc::Cookie(_)))
+            .filter_map(|f| match &f.class {
+                Class::Derived { origin } if !origin.at.sets_a_cookie() => Some(origin.exchange),
+                _ => None,
+            })
+            .filter(|e| !keep.contains(e))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        keep.extend(more);
+    }
+    graph.steps.retain(|s| keep.contains(&s.exchange));
+    for step in &mut graph.steps {
+        for field in &mut step.fields {
+            if let (crate::slots::Loc::Cookie(name), Class::Derived { origin }) = (&field.loc, &field.class) {
+                if !keep.contains(&origin.exchange) {
+                    field.class = Class::Minted { name: name.clone() };
+                }
+            }
+        }
+    }
+    graph
 }
 
 /// Whether an exchange loaded the tab's page. A browsing log may not mark frames, so a frame's own document reads as a
@@ -673,6 +714,31 @@ mod tests {
         let no_request: Vec<Value> = lines.iter().filter(|l| l["entry"]["request"]["url"] != "https://shop.example/session").cloned().collect();
         let kept = read(&session(&no_request), "shop.example");
         assert!(kept.iter().find(|s| s.kind == Kind::SignIn).is_some_and(|s| s.native.is_none() && s.steps.len() == 3));
+    }
+
+    /// A sign-in sent again needs only the steps it reads a value from: the page that hands over its token. A file the
+    /// page loaded that only set a cookie every answer sets again (a region, a bot manager's pass) is no step of it, and
+    /// the cookie comes from the session. Fandom's sign-in read by its cookies was 84 steps; by what it reads, 3.
+    #[test]
+    fn a_sign_in_keeps_only_the_steps_it_reads_a_value_from() {
+        let derived = |key: (&str, &str), exchange: usize, at: Value| json!({ "loc": { "in": key.0, "key": key.1 }, "class": "derived", "origin": { "exchange": exchange, "url": "https://shop.example/", "at": at } });
+        let graph: crate::graph::Graph = serde_json::from_value(json!({ "provisional": false, "steps": [
+            { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/app.css", "needs_browser": false, "sets_cookie": true, "fields": [] },
+            { "exchange": 2, "method": "GET", "status": 200, "url": "https://shop.example/signin", "needs_browser": false, "sets_cookie": true, "fields": [
+                derived(("cookie", "region"), 1, json!({ "from": "set_cookie", "name": "region" })) ] },
+            { "exchange": 3, "method": "POST", "status": 303, "url": "https://shop.example/session", "needs_browser": false, "sets_cookie": true, "fields": [
+                derived(("form", "csrf"), 2, json!({ "from": "json", "pointer": "/csrf" })),
+                derived(("cookie", "region"), 1, json!({ "from": "set_cookie", "name": "region" })),
+                { "loc": { "in": "form", "key": "password" }, "class": "input", "name": "password", "secret": true, "default": "vault:shop.example:me" } ] }
+        ] }))
+        .unwrap();
+        let cut = what_the_sign_in_reads(graph);
+        assert_eq!(cut.steps.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), ["https://shop.example/signin", "https://shop.example/session"]);
+        for step in &cut.steps {
+            let region = step.fields.iter().find(|f| f.loc == crate::slots::Loc::Cookie("region".into())).map(|f| &f.class);
+            assert!(matches!(region, Some(crate::graph::Class::Minted { name }) if name == "region"), "the cookie comes from the session: {region:?}");
+        }
+        assert!(matches!(cut.steps[1].fields[0].class, crate::graph::Class::Derived { .. }), "the token is still read from the page");
     }
 
     #[test]
