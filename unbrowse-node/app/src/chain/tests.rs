@@ -3822,6 +3822,52 @@ async fn a_log_read_waits_out_a_rate_limit() {
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3, "asked again after each refusal");
 }
 
+/// A history read again on a live network asks the RPC only for the blocks past where it was read to, less
+/// `LOGS_REREAD`, and still returns every log it held: each claim pass reads the coins' and Settlement's events from the
+/// deployment's block five times or more, and each read was every window since. The devnet holds nothing.
+#[tokio::test]
+async fn a_history_read_again_asks_only_for_the_new_blocks() {
+    use std::sync::{Arc, Mutex as StdMutex};
+    let asked: Arc<StdMutex<Vec<(u64, u64)>>> = Arc::default();
+    let seen = asked.clone();
+    let hex = |v: &serde_json::Value| u64::from_str_radix(v.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap();
+    // One log, at block 5; every window asked for is noted.
+    let url = rpc_replying(move |body| {
+        let (a, b) = (hex(&body["params"][0]["fromBlock"]), hex(&body["params"][0]["toBlock"]));
+        seen.lock().unwrap().push((a, b));
+        let log = serde_json::json!({"address": Address::repeat_byte(9), "topics": [], "data": "0x", "blockNumber": "0x5", "blockHash": FixedBytes::<32>::ZERO, "transactionHash": FixedBytes::<32>::ZERO, "transactionIndex": "0x0", "logIndex": "0x0", "removed": false});
+        let result = if a <= 5 && 5 <= b { vec![log] } else { vec![] };
+        serde_json::json!({"jsonrpc": "2.0", "id": body["id"], "result": result})
+    })
+    .await;
+    let url: reqwest_url::Url = url.parse().unwrap();
+    let filter = alloy::rpc::types::Filter::new().address(Address::repeat_byte(9));
+    // A chain no other test holds histories on.
+    let chain = Some(0xC0FFEE_u64);
+
+    let first = gas::held_logs(&url, chain, &filter, 0, 25_000).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(asked.lock().unwrap().drain(..).count(), 3, "the first read is every window");
+
+    let again = gas::held_logs(&url, chain, &filter, 0, 25_100).await.unwrap();
+    assert_eq!(again.len(), 1, "the log held from the first read is still there");
+    assert_eq!(asked.lock().unwrap().clone(), vec![(25_000 - gas::LOGS_REREAD + 1, 25_100)], "only the blocks past the held history, and the last few again");
+    asked.lock().unwrap().clear();
+
+    let behind = gas::held_logs(&url, chain, &filter, 0, 1_000).await.unwrap();
+    assert_eq!(behind.len(), 1, "a read to a block already held asks nothing");
+    assert!(asked.lock().unwrap().is_empty());
+
+    // Another start block is another history.
+    gas::held_logs(&url, chain, &filter, 10, 25_100).await.unwrap();
+    assert_eq!(asked.lock().unwrap().drain(..).count(), 3);
+
+    // The devnet holds nothing: each read is every window.
+    gas::held_logs(&url, None, &filter, 0, 25_000).await.unwrap();
+    gas::held_logs(&url, None, &filter, 0, 25_000).await.unwrap();
+    assert_eq!(asked.lock().unwrap().len(), 6);
+}
+
 /// A JSON-RPC endpoint on this machine that answers `eth_chainId` as `chain_id`, for as long as the test runs.
 async fn rpc_answering(chain_id: u64) -> String {
     rpc_saying(move |id| serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": format!("{chain_id:#x}") })).await
@@ -3829,6 +3875,11 @@ async fn rpc_answering(chain_id: u64) -> String {
 
 /// A JSON-RPC endpoint on this machine that answers every call with what `reply` makes of its id.
 async fn rpc_saying(reply: impl Fn(serde_json::Value) -> serde_json::Value + Send + Sync + 'static) -> String {
+    rpc_replying(move |body| reply(body["id"].clone())).await
+}
+
+/// A JSON-RPC endpoint on this machine that answers every call with what `reply` makes of the whole request.
+async fn rpc_replying(reply: impl Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static) -> String {
     let reply = std::sync::Arc::new(reply);
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3852,7 +3903,7 @@ async fn rpc_saying(reply: impl Fn(serde_json::Value) -> serde_json::Value + Sen
                     let length = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
                     if asked.len() >= end + 4 + length {
                         let body: serde_json::Value = serde_json::from_slice(&asked[end + 4..end + 4 + length]).unwrap_or_default();
-                        let reply = reply(body["id"].clone()).to_string();
+                        let reply = reply(&body).to_string();
                         let _ = conn.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).as_bytes()).await;
                         return;
                     }
