@@ -171,7 +171,7 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     `ask` (drawn twelve seconds on, while the ask waits), then at once `unbrowse_browse` in `qa-w` with `["ask_owner", "qa: please sign in (no one will answer)",
     "--timeout", "15"]`. The ask reaches the window: its reply is `owner: no_answer` after about fifteen seconds (no one
     pressed anything), not check 7's "no Unbrowse window is open". The picture taken while it waited shows the window
-    with the agent's ask. Then `["close"]` in `qa-w` and `window` `close`.
+    with the agent's ask (a note naming the agent and the site, and a count by Browser). Then `["close"]` in `qa-w` and `window` `close`.
     Journeys: ask-owner-in-window.
 
 ## Pictures
