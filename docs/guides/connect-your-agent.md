@@ -70,6 +70,14 @@ backs them up to `~/.unbrowse/migration/<time>/`, and replaces them only once th
 shell gets the plan and no change: run it in a terminal, or add `--yes`. `unbrowse connect --dry-run` shows the plan
 alone; `unbrowse connect --undo` puts the old entries back, and `--undo --purge` also deletes the backup.
 
+Claude Desktop, Cursor and Codex are written the same way, each in its own config file, by the app's Connect button
+(first run, or Agent access) or by `unbrowse connect --client claude-desktop,cursor,codex` (`all`: every client found
+here). The entry is started and asked for its tools before any file changes; each file is kept beside itself as
+`<file>.before-unbrowse-<time>`; an `unbrowse` server no Unbrowse wrote is left alone and named; and the window's Undo
+puts every file back (`app/src/connect.rs`, `scripts/install-e2e.sh`). Claude Desktop and Cursor read their config only
+as they start: quit and reopen them. Connecting from the window the first time asks the owner once, in the node's
+dialog, since it hands the client the first agent's grant.
+
 Then give Claude Code the skill: a global npm install puts it in `~/.claude/skills/unbrowse`; otherwise
 `unbrowse skill` ([the-skill.md](../reference/the-skill.md)).
 
@@ -110,7 +118,7 @@ An entry an older Unbrowse (12.x) wrote, such as `npx -y unbrowse mcp` or `node 
 agent and carries no token. Run against this version it acts as the node's first agent, at `127.0.0.1:7788` unless
 `UNBROWSE_NODE` says otherwise, and its old flags are ignored. It never reads the hosted sign-in in `~/.config/unbrowse`
 and leaves it as it was, so going back to 12.5.0 still finds it. Until the owner lets the first agent in, the entry
-still starts: it lists one tool, `unbrowse_connect`, which says to run `unbrowse connect` once
+still starts: it lists one tool, `unbrowse_connect`, which says to click Connect in the app or run `unbrowse connect` once
 (`scripts/legacy-mcp-e2e.sh` checks both).
 
 What remains, by design: a grant is a file of this OS user's, 0600 in `~/.unbrowse/bridges`, so any program running as

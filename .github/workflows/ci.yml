@@ -392,6 +392,11 @@ jobs:
       # token on a command line (scripts/connect-e2e.sh).
       - name: Connect, end to end
         run: cargo build --locked -p unbrowse-node-app --bins && sh scripts/connect-e2e.sh target/debug/unbrowse-node target/debug/unb
+      # The install with no terminal (UNB-266): with only a GUI app's PATH, the window's Connect (`agent_connect`)
+      # writes Claude Code, Claude Desktop, Cursor and Codex, each entry answers with the node's tools, a stopped node
+      # is started by the entry, no token is written anywhere, and undo puts every file back (scripts/install-e2e.sh).
+      - name: Install with no terminal, end to end
+        run: cargo build --locked -p unbrowse-node-app --bins && sh scripts/install-e2e.sh target/debug/unbrowse-node target/debug/unb
       # The MCP entries an older Unbrowse wrote (`npx -y unbrowse mcp`, `… dist/cli.js mcp --account x`), run against
       # this build through the npm command: they list the node's tools at its default address, and the old hosted
       # sign-in is left byte-identical (scripts/legacy-mcp-e2e.sh).

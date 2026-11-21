@@ -305,6 +305,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          MACOS_ALLOW_UNNOTARIZED: ${{ vars.MACOS_ALLOW_UNNOTARIZED }}
         run: |
           # A production release is never signed ad hoc: an ad hoc build is quarantined on every machine that downloads it,
           # and its programs' code identity changes every build, which the Keychain rule for the node's key checks
@@ -331,6 +332,9 @@ jobs:
           fi
           mkdir -p dist
           sh .github/scripts/package-macos.sh "$VERSION" dist
+          # The disk image as an owner gets it (UNB-266): mounted, the app copied out, its node started, the window's
+          # Connect sent, and every client's entry answering with the node's tools. Prints MAC_INSTALL_E2E_OK.
+          sh unbrowse-node/scripts/install-e2e.sh --dmg dist/Unbrowse-"$VERSION"-macos-*.dmg
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: programs-${{ matrix.platform }}
@@ -741,9 +745,12 @@ jobs:
       - name: Tag and publish
         env:
           NOTARIZED: ${{ vars.MACOS_NOTARIZED }}
+          CHANNEL: ${{ needs.version.outputs.channel }}
+          ALLOW_UNNOTARIZED: ${{ vars.MACOS_ALLOW_UNNOTARIZED }}
         run: |
-          # The Mac app is notarized when the repository's MACOS_NOTARIZED variable says so (set it with the Developer ID
-          # and notary secrets); until then macOS asks its owner to open it once by hand.
+          # A production Mac app is notarized, or package-macos.sh stopped the release (unless MACOS_ALLOW_UNNOTARIZED
+          # let it through); another channel's is when the repository's MACOS_NOTARIZED variable says so.
+          if [ "$CHANNEL" = production ] && [ "$ALLOW_UNNOTARIZED" != true ]; then NOTARIZED=true; fi
           if [ "$NOTARIZED" = true ]; then
             MAC_TRUST="It is signed with Unbrowse's Developer ID and notarized by Apple, so it opens like any app."
           else
@@ -751,7 +758,7 @@ jobs:
           the app for malware. Open it once by hand: in Applications, right-click (or Control-click) Unbrowse and choose
           Open, then Open again. On macOS 15 (Sequoia) or later that no longer offers Open: after the warning, go to
           System Settings > Privacy & Security, scroll to Security, click Open Anyway beside \"Unbrowse was blocked\",
-          and confirm. From a terminal, \`xattr -dr com.apple.quarantine /Applications/Unbrowse.app\` does the same."
+          and confirm."
           fi
           cd dist
           # The newest Mac app at a name that stays: releases/latest/download/Unbrowse-macos-<arch>.dmg.

@@ -11,11 +11,18 @@
 //! - every cookie the cookie store of each running site browser holds, HttpOnly or not, for any domain
 //!   (`browse::session_cookies`): a superset of the site's own registrable domain;
 //! - a cookie, or a value in HTTP's own credential fields, a route carries as a fixed value;
-//! - what each walk's capture held as its session ([`note_trace`]), read by the learner's own rule
-//!   (`provenance::session_values`): its cookies, every value an answer of the walk delivered that a later request sent
-//!   back in any position (a login answer's token sent on in a header, an address or a body), its credential fields,
-//!   and a token-shaped value in any other header; kept in memory, since a walk's browser may have closed before its
-//!   answer goes out.
+//! - what each walk's capture held in a session's own places ([`note_trace`]): its cookies, its credential fields, and
+//!   a token-shaped value in any other header; kept in memory, since a walk's browser may have closed before its
+//!   answer goes out;
+//! - what a walk was handed and sent back in any other place (`provenance::session_values`: a value an answer of the
+//!   walk delivered that a later request sent, in an address, a header or a body), until the site says it again
+//!   ([`said_again`]). That reading is the learner's, and it says how a value is made again, not whose it is: a path,
+//!   a file name, a scheme and a build number are handed back by every page that loads its own parts, as a login
+//!   answer's token is. What tells them apart is the site itself: the node's own call, made again from the root with no
+//!   browser, is a separate request, and a value its answer says again is what the site says each time it is asked,
+//!   never what it handed one walk to hold. An answer the browser gave is read the same way against a plain request
+//!   of the page it came from, with no session at all ([`ask_again`]). A value no such answer says (a token made for the walk, a nonce of one
+//!   load) stays held. A value in a session's own place stays held whatever any answer says.
 //!
 //! A value is masked whole however it is written (`trace::written_forms`, the one list of it: as itself, percent- or
 //! form-encoded, as JSON or markup escapes it, as base64). A flag or a value shorter than [`SHORTEST`] carries nothing that signs anyone in
@@ -45,8 +52,27 @@ pub(crate) const SAID: &str = "{session}";
 
 /// The most values [`note_trace`] keeps; the oldest go first.
 const NOTED_MOST: usize = 4096;
-/// Session values the walks' captures held, the newest last.
+/// Session values the walks' captures held in a session's own places (a cookie, a credential field, a token-shaped
+/// header), the newest last.
 static NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// What the walks were handed and sent back in any other place, the newest last: held until the site says it again
+/// ([`said_again`]).
+static HANDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The most values [`said_again`] remembers the site saying again; the oldest go first.
+const SAID_AGAIN_MOST: usize = 16384;
+/// What the node's own calls were told again, the newest last: a later walk handed one of these holds nothing by it.
+static SAID_AGAIN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The pages each value in [`HANDED`] was handed by: the addresses of the documents its walk read with a GET, which
+/// the node may ask again itself ([`ask_again`]).
+static HANDED_BY: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
+/// The pages [`ask_again`] has asked, the newest last, at most [`NOTED_MOST`]: each is asked once.
+static ASKED_AGAIN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The most pages one answer has [`ask_again`] ask.
+const ASK_AGAIN_MOST: usize = 2;
+/// How long [`ask_again`] waits for one page.
+const ASK_AGAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// The layers [`said_again`] last read an answer with: the finders of what was handed back then.
+static HANDED_KEPT: Mutex<Vec<std::sync::Arc<Layer>>> = Mutex::new(Vec::new());
 
 /// Whether a short value is a site's setting rather than a credential: under [`ANYWHERE`] characters, and plain words
 /// only, joined by `-` or `_` (`en-us`, `en_US`, `none`, `dark`), as `provenance::a_plain_word` reads a word: letters
@@ -307,6 +333,38 @@ impl Held {
         Held::said(&out, &whole)
     }
 
+    /// The values still held that stand in `v`, in any string of it, a key too: each as the mask would find it (a long
+    /// one, or a form that sits inside longer text, anywhere; a short one where it stands whole).
+    fn standing(&self, v: &Value, found: &mut std::collections::BTreeSet<String>) {
+        match v {
+            Value::String(s) => self.standing_in(s, found),
+            Value::Array(items) => items.iter().for_each(|i| self.standing(i, found)),
+            Value::Object(m) => m.iter().for_each(|(k, i)| {
+                self.standing_in(k, found);
+                self.standing(i, found);
+            }),
+            _ => {}
+        }
+    }
+
+    /// [`Held::standing`], of one text.
+    fn standing_in(&self, text: &str, found: &mut std::collections::BTreeSet<String>) {
+        let alnum_at = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        for (layer, still) in &self.layers {
+            for (finder, whole) in [(layer.anywhere.as_ref(), false), (layer.whole.as_ref(), true)] {
+                let Some(finder) = finder.filter(|f| f.ac.is_match(text)) else { continue };
+                for m in finder.ac.find_overlapping_iter(text) {
+                    let of = finder.of[m.pattern().as_usize()] as usize;
+                    let held = still.as_ref().is_none_or(|still| still[of]);
+                    let stands = !whole || (!alnum_at(text[..m.start()].chars().next_back()) && !alnum_at(text[m.end()..].chars().next()));
+                    if held && stands {
+                        found.insert(layer.values[of].clone());
+                    }
+                }
+            }
+        }
+    }
+
     /// `v` with every string in it, keys too, said through [`Held::text`].
     pub(crate) fn value(&self, v: Value) -> Value {
         if self.layers.iter().all(|(l, _)| l.anywhere.is_none() && l.whole.is_none()) {
@@ -327,6 +385,7 @@ pub(crate) fn read() -> Result<std::sync::Arc<Held>, String> {
     let mut values = jar_values()?;
     values.extend(route_values());
     values.extend(NOTED.locked().iter().cloned());
+    values.extend(HANDED.locked().iter().cloned());
     values.extend(crate::browse::session_cookies()?);
     values.sort_unstable();
     values.dedup();
@@ -399,33 +458,55 @@ fn route_values() -> Vec<String> {
         .collect()
 }
 
-/// Notes what a walk's capture held as the session, for [`read`]: the learner's own reading of it
-/// (`provenance::session_values`: each cookie sent or set, and each value an answer delivered that a later request
-/// sent back), what sat in HTTP's credential fields (the token alone too, after its scheme), and a token-shaped value of
-/// any other request header but HTTP's representation fields (`recipe::session_shaped`).
+/// Notes what a walk's capture held as the session, for [`read`]. What sat in a session's own place is held
+/// ([`note`]): each cookie the walk's browser sent or was set, what sat in HTTP's credential fields (the token alone
+/// too, after its scheme), and a token-shaped value of any other request header but HTTP's representation fields
+/// (`recipe::session_shaped`). What the walk was handed and sent back anywhere else, by the learner's own reading
+/// (`provenance::session_values`: a value an answer delivered that a later request sent), is held until the site says
+/// it again ([`handed`], [`said_again`]).
 pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
-    // The learner's own reading of what the walk held as its session (`provenance::session_values`): its cookies, and
-    // every value an answer of the walk delivered that a later request sent back, in any position.
-    let mut found = unbrowse_learn::provenance::session_values(trace);
-    // And what sat in a header no answer explains: HTTP's credential fields, and a token-shaped value elsewhere.
+    let mut own: Vec<String> = Vec::new();
     for ex in &trace.exchanges {
+        own.extend(ex.cookies().into_iter().map(|(_, v)| v.trim().to_string()));
+        for (k, v) in &ex.response_headers {
+            if k.eq_ignore_ascii_case("set-cookie") {
+                own.extend(v.lines().filter_map(|line| line.split(';').next()?.split_once('=').map(|(_, v)| v.trim().to_string())));
+            }
+        }
+        // What sat in a header no answer explains: HTTP's credential fields, and a token-shaped value elsewhere.
         for (k, v) in &ex.request_headers {
             if crate::recipe::credential_field(&unbrowse_learn::slots::Loc::Header(k.to_ascii_lowercase())) {
-                found.push(v.trim().to_string());
-                found.extend(v.trim().split_once(' ').map(|(_, t)| t.trim().to_string()));
+                own.push(v.trim().to_string());
+                own.extend(v.trim().split_once(' ').map(|(_, t)| t.trim().to_string()));
             } else if !k.eq_ignore_ascii_case("cookie") && crate::recipe::session_shaped(k, v) {
-                found.push(v.trim().to_string());
+                own.push(v.trim().to_string());
             }
         }
     }
-    note(found);
+    // The learner's reading of the walk: its cookies again, and every value an answer delivered that a later request
+    // sent back, in any position. A cookie's value is the session's by its place; the rest was handed back.
+    let back: Vec<String> = unbrowse_learn::provenance::session_values(trace).into_iter().filter(|v| !own.contains(v)).collect();
+    // The pages the walk read: what handed its values to it, and what the node can ask again itself.
+    let mut pages: Vec<String> = Vec::new();
+    for ex in trace.exchanges.iter().filter(|e| e.is_main_document() && e.method == "GET" && (200..300).contains(&e.status) && matches!(e.url.scheme(), "http" | "https")) {
+        if !pages.iter().any(|p| p == ex.url.as_str()) {
+            pages.push(ex.url.to_string());
+        }
+    }
+    note(own);
+    handed_by(back, &pages);
 }
 
-/// Keeps `values` for [`read`], the newest last, at most [`NOTED_MOST`].
+/// Whether the mask would leave `v` alone whoever held it: nothing to keep.
+fn kept_by_none(v: &str) -> bool {
+    unbrowse_learn::slots::bound_by_key(v) || v.chars().count() < SHORTEST
+}
+
+/// Keeps `values` for [`read`], the newest last, at most [`NOTED_MOST`]: what sat in a session's own place.
 pub(crate) fn note(values: impl IntoIterator<Item = String>) {
     let mut noted = NOTED.locked();
     for v in values {
-        if unbrowse_learn::slots::bound_by_key(&v) || v.chars().count() < SHORTEST {
+        if kept_by_none(&v) {
             continue;
         }
         noted.retain(|n| *n != v);
@@ -433,6 +514,133 @@ pub(crate) fn note(values: impl IntoIterator<Item = String>) {
     }
     let over = noted.len().saturating_sub(NOTED_MOST);
     noted.drain(..over);
+}
+
+/// Keeps `values` for [`read`] until the site says them again ([`said_again`]), the newest last, at most
+/// [`NOTED_MOST`]: what a walk was handed and sent back outside a session's own places. One the site already said
+/// again to the node's own call is what it says each time it is asked, and is not kept.
+#[cfg(test)]
+pub(crate) fn handed(values: impl IntoIterator<Item = String>) {
+    handed_by(values, &[]);
+}
+
+/// [`handed`]'s keeping, with the `pages` whose walk handed the values: the documents it read with a GET.
+fn handed_by(values: impl IntoIterator<Item = String>, pages: &[String]) {
+    let again = SAID_AGAIN.locked();
+    let mut handed = HANDED.locked();
+    let mut by = HANDED_BY.locked();
+    for v in values {
+        if kept_by_none(&v) || again.contains(&v) {
+            continue;
+        }
+        handed.retain(|n| *n != v);
+        handed.push(v.clone());
+        if !pages.is_empty() {
+            match by.iter_mut().find(|(held, _)| *held == v) {
+                Some((_, at)) => at.extend(pages.iter().filter(|p| !at.contains(p)).cloned().collect::<Vec<_>>()),
+                None => by.push((v, pages.to_vec())),
+            }
+        }
+    }
+    let over = handed.len().saturating_sub(NOTED_MOST);
+    handed.drain(..over);
+    by.retain(|(v, _)| handed.contains(v));
+}
+
+/// What a walk was handed and sent back ([`handed`]) that stands in `answer`, found as the mask would find it, in
+/// every form it is written. Nothing where the finders can't be built: everything handed back then stays held.
+fn handed_in(answer: &Value) -> std::collections::BTreeSet<String> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut values: Vec<String> = HANDED.locked().clone();
+    if values.is_empty() {
+        return found;
+    }
+    values.sort_unstable();
+    values.dedup();
+    let mut kept = HANDED_KEPT.locked();
+    let Ok(layers) = layered(&kept, &values) else { return found };
+    *kept = layers.clone();
+    Held::over(layers, &values).standing(answer, &mut found);
+    found
+}
+
+/// Whether `answer` says a value a walk was handed and sent back that no call of the node's own has been told again
+/// yet: the mask would take it out, and the site's next answer to the node may say it is the page's own.
+pub(crate) fn says_handed(answer: &Value) -> bool {
+    !handed_in(answer).is_empty()
+}
+
+/// Before `answer` goes to an agent: where it says what a walk was handed and sent back ([`says_handed`]), the node
+/// asks the pages that walk read once more itself, plainly, over its own transport with no browser, no cookie and
+/// nothing of the walk's (as `learn::learn_plain` asks a page before it is ever walked), and what such an answer says
+/// again is no longer held ([`said_again`]). An answer the browser gave (a page read, a snapshot, a walk's list of
+/// calls) is the walk's own session speaking and tells nothing by itself; the plain request is one apart from it, from
+/// a visitor with no session at all, so a page a sign-in keeps answers it with its door and everything it handed the
+/// walk stays held. Each page is asked once, at most [`ASK_AGAIN_MOST`] for one answer, each within
+/// [`ASK_AGAIN_WAIT`]; a page that doesn't answer, or a host the owner excluded, releases nothing.
+pub(crate) fn ask_again(answer: &Value) {
+    let found = handed_in(answer);
+    if found.is_empty() {
+        return;
+    }
+    let pages: Vec<String> = {
+        let by = HANDED_BY.locked();
+        let mut asked = ASKED_AGAIN.locked();
+        let mut pages: Vec<String> = Vec::new();
+        // The newest page first: the one the answer in hand most likely reads.
+        for page in by.iter().filter(|(v, _)| found.contains(v)).flat_map(|(_, at)| at.iter().rev()) {
+            if pages.len() < ASK_AGAIN_MOST && !asked.contains(page) && !pages.contains(page) {
+                pages.push(page.clone());
+            }
+        }
+        asked.extend(pages.iter().cloned());
+        let over = asked.len().saturating_sub(NOTED_MOST);
+        asked.drain(..over);
+        pages
+    };
+    for page in pages {
+        if let Some(body) = asked_plainly(&page) {
+            said_again(&Value::String(body));
+        }
+    }
+}
+
+/// What `page` answers a plain GET over the node's own transport, with nothing of any session: none for an address
+/// that isn't a site's, a host the owner excluded, a request that fails or runs past [`ASK_AGAIN_WAIT`], or an answer
+/// that isn't a 2xx.
+fn asked_plainly(page: &str) -> Option<String> {
+    let url = url::Url::parse(page).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+    let host = url.host_str()?;
+    if crate::store::load_settings().excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(host, e)) {
+        return None;
+    }
+    let mut transport = unbrowse_learn::http::ChromeFetch::new().ok()?;
+    transport.until(Some(std::time::Instant::now() + ASK_AGAIN_WAIT));
+    let req = unbrowse_learn::replay::Request { method: "GET".into(), url, exchange: 0, headers: Vec::new(), body: None };
+    let got = unbrowse_learn::replay::Fetch::fetch(&mut transport, &req).ok()?;
+    (200..300).contains(&got.status).then(|| got.response_body.unwrap_or_default())
+}
+
+/// Reads `answer`, what a site answered the node's own call with no browser, for what a walk was handed and sent back
+/// ([`handed`]): a value it says again is no longer held as a session's. The call is a request apart from every walk,
+/// made again from the route's root, so what its answer says is what the site says each time it is asked (a path, a
+/// file name, a scheme, the site's own name), and what a walk alone was handed (a token made for it, a nonce of one
+/// page load) is not in it. What sits in a session's own place (a cookie, a credential field, a jar) is not read here
+/// and stays held whatever the answer says: a site that says a visitor's cookie back in its page says it on every call.
+///
+/// Never called with an answer the browser gave: that is the walk's own session speaking, not a request apart.
+pub(crate) fn said_again(answer: &Value) {
+    let found = handed_in(answer);
+    if found.is_empty() {
+        return;
+    }
+    HANDED.locked().retain(|v| !found.contains(v));
+    HANDED_BY.locked().retain(|(v, _)| !found.contains(v));
+    let mut again = SAID_AGAIN.locked();
+    again.retain(|a| !found.contains(a));
+    again.extend(found);
+    let over = again.len().saturating_sub(SAID_AGAIN_MOST);
+    again.drain(..over);
 }
 
 #[cfg(test)]

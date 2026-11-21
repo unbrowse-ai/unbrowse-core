@@ -139,6 +139,9 @@ jobs:
       - name: The window, on this node
         id: window
         continue-on-error: true
+        # 1 on a person's own Mac (any runner not hosted): the picture is of the window alone, never their screen.
+        env:
+          QA_OWNERS_SCREEN: ${{ (runner.environment == 'github-hosted' || startsWith(runner.name, 'blacksmith-')) && '0' || '1' }}
         run: |
           owner="$RUNNER_TEMP/owner"
           mkdir -p "$owner" "$RUNNER_TEMP/check/shots"
@@ -147,7 +150,7 @@ jobs:
           pid=$!
           sleep 20
           shot="$RUNNER_TEMP/check/shots/window.png"
-          screencapture -x "$shot" || echo "screencapture failed"
+          python3 -I .github/qa/qa_tools.py --picture "$pid" "$shot" || echo "no picture of the window"
           alive=no; kill -0 "$pid" 2>/dev/null && alive=yes
           kill "$pid" 2>/dev/null || true
           size=$(wc -c < "$shot" 2>/dev/null || echo 0)
@@ -333,6 +336,8 @@ jobs:
       # so nothing the agent writes in the work tree is ever run.
       - name: The terminal and the window, for the agent
         if: steps.auth.outputs.ok == 'true'
+        env:
+          QA_OWNERS_SCREEN: ${{ (runner.environment == 'github-hosted' || startsWith(runner.name, 'blacksmith-')) && '0' || '1' }}
         run: |
           kit="$RUNNER_TEMP/qa-kit"
           mkdir -p "$kit/bin" qa-work
@@ -342,9 +347,10 @@ jobs:
           cp -R .github/qa/fixtures "$kit/fixtures"
           jq --arg py "$(command -v python3)" --arg kit "$kit" --arg ws "$GITHUB_WORKSPACE" --arg home "$UNBROWSE_HOME" \
             --arg chrome "$QA_CHROME" --arg npm "$RUNNER_TEMP/npm/global/package/dist/cli.js" --arg display "${DISPLAY:-}" \
+            --arg owners "$QA_OWNERS_SCREEN" \
             '.mcpServers.qa = {command: $py, args: ["-I", ($kit + "/qa_tools.py")], env: ((.mcpServers.unbrowse.env) + {
               QA_PROGRAMS: ($kit + "/bin"), QA_WINDOW: ($kit + "/bin/unbrowse-window"), QA_NPM_CLI: $npm, QA_SHOTS: ($ws + "/qa-shots"),
-              QA_WORK: ($ws + "/qa-work"), QA_FIXTURES: ($kit + "/fixtures"), QA_CHROME: $chrome, UNBROWSE_HOME: $home,
+              QA_WORK: ($ws + "/qa-work"), QA_FIXTURES: ($kit + "/fixtures"), QA_CHROME: $chrome, UNBROWSE_HOME: $home, QA_OWNERS_SCREEN: $owners,
               PATH: env.PATH} + (if $display == "" then {} else {DISPLAY: $display} end))}' \
             "$RUNNER_TEMP/unbrowse/mcp.json" > "$RUNNER_TEMP/unbrowse/qa-mcp.json"
           echo "QA_FIXTURES=$kit/fixtures" >> "$GITHUB_ENV"
