@@ -189,7 +189,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         let scripted_before = crate::browse::script_may_have_run(&on, crate::browse::Scope::Tab(&tab));
         let done = match (crate::browse::card_fill(&args), crate::browse::vault_fill(&args)) {
             (Some(_), _) => n.key().and_then(|keys| crate::browse::fill_card(&args, named, &who2, &session, keys)),
-            (None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, &session, keys)),
+            (None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, &session, keys, true)),
             (None, None) => crate::browse::act(&args, named, &who2, &session),
         };
         if let Some(leaving) = leaving {
@@ -928,21 +928,42 @@ pub(super) async fn do_challenge(
     text: Option<String>,
     key: Option<String>,
     ms: Option<u64>,
+    quick: bool,
+    steps: Vec<Value>,
 ) -> Result<Value, Fail> {
     ready(node, crate::browsers::Need::Hands, crate::browsers::Use::Auto).await?;
     let session = browse_session(a, &session);
     let who = a.name.clone();
     let (action, site, url) = (action.trim().to_string(), site.trim().to_string(), url.trim().to_string());
+    // A batch of hand steps lands over one browser attachment (a captcha grid's clicks + Confirm inside a short timer).
+    let mut batch_acts = Vec::new();
+    for s in &steps {
+        let g = |k: &str| s.get(k);
+        let act = unbrowse_learn::challenge::Act::of(
+            g("action").and_then(Value::as_str).unwrap_or("click"),
+            g("x").and_then(Value::as_f64), g("y").and_then(Value::as_f64),
+            g("to_x").and_then(Value::as_f64), g("to_y").and_then(Value::as_f64),
+            g("text").and_then(Value::as_str), g("key").and_then(Value::as_str),
+            g("ms").and_then(Value::as_u64),
+        ).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        batch_acts.push(act);
+    }
     // What the agent asked for, read before the browser: a step that names no point reaches no one.
-    let act = if action == "look" {
+    let act = if action == "look" || !batch_acts.is_empty() {
         None
     } else {
         Some(unbrowse_learn::challenge::Act::of(&action, x, y, to_x, to_y, text.as_deref(), key.as_deref(), ms).map_err(|e| (StatusCode::BAD_REQUEST, e))?)
     };
     let (sess, what) = (session.clone(), action.clone());
-    let out = tokio::task::spawn_blocking(move || match act {
-        None => crate::challenge::look(&who, &site, &sess, &url),
-        Some(act) => crate::challenge::act(&who, &site, &sess, act),
+    let out = tokio::task::spawn_blocking(move || {
+        if !batch_acts.is_empty() {
+            return crate::challenge::batch(&who, &site, &sess, batch_acts);
+        }
+        match act {
+            None => crate::challenge::look(&who, &site, &sess, &url),
+            Some(act) if quick => crate::challenge::act_quick(&who, &site, &sess, act),
+            Some(act) => crate::challenge::act(&who, &site, &sess, act),
+        }
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

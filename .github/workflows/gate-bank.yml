@@ -4,14 +4,16 @@
 #
 #   push to staging/main  the slice (test-banks/gate/slice.json): six tasks right on staging on 17 Nov 2026. Red on a
 #                         confident wrong answer, or on a slice task right on the reference that is not right now
-#                         ("changed" until a person re-reads that site by hand)
+#                         ("changed" until a person re-reads that site by hand). QA (qa.yml) calls it on those pushes,
+#                         so its verdict sits in the same report as every journey (UNB-235)
 #   nightly, on staging   the whole bank: a number to read, and the floor's early warning
 #   push to release/**    the whole bank on the candidate: the run the promotion gate (release.yml, promotion-gate.yml)
 #                         reads, kept as the artifact `gate-bank-full-<tree>`
 #   by hand               either, on any branch
 #
-# No pull request starts it: a workflow that holds a model's credential takes no pull_request trigger
-# (.github/scripts/test/test_workflow_security.py). promotion-gate.yml checks the gate itself on every pull request.
+# No pull request starts it. A ready pull request into staging from a branch of this repository runs the same slice
+# in pr-agent-checks.yml (UNB-248), the one pull request workflow allowed a model's credential, under its own rules in
+# .github/scripts/test/test_workflow_security.py. promotion-gate.yml checks the gate itself on every pull request.
 #
 # The model's credential sits only on the two steps that run the model, and they run nothing of this repository's but
 # the node's own MCP program, which the client starts: the locked Claude CLI is run on argument files a step without
@@ -21,8 +23,26 @@
 name: Gate bank
 
 on:
+  # staging and main: QA calls the slice (workflow_call below), so a push runs it once, in QA's report.
   push:
-    branches: [staging, main, "release/**"]
+    branches: ["release/**"]
+  workflow_call:
+    inputs:
+      scope:
+        description: slice or full
+        type: string
+        default: slice
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN_2:
+        required: false
+      DASHBOARD_INGEST_KEY:
+        required: false
+      RUNNER_READ_TOKEN:
+        required: false
   schedule:
     - cron: '47 18 * * *'
   workflow_dispatch:
@@ -34,16 +54,43 @@ on:
         default: slice
 
 concurrency:
-  group: gate-bank-${{ github.ref }}
+  group: gate-bank-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 permissions: {}
 
 jobs:
+  # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
+  # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
+  # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
+  place:
+    name: Where the agent jobs run
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      bank: ${{ steps.place.outputs.bank }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/place_jobs.py
+          sparse-checkout-cone-mode: false
+      - id: place
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
+          MAC_POOL: ${{ vars.MAC_RUNNER }}
+          LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
+        run: python3 -I .github/scripts/place_jobs.py bank=mac
+
   bank:
+    needs: place
     if: github.event_name != 'schedule' || github.ref == 'refs/heads/staging'
     name: Gate bank (${{ (inputs.scope == 'slice' || github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) && 'slice' || 'full' }})
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: ${{ fromJSON(needs.place.outputs.bank) }}
     timeout-minutes: 300
     permissions:
       contents: read
@@ -55,6 +102,11 @@ jobs:
         with:
           persist-credentials: false
       - run: echo "GATE=$RUNNER_TEMP/gate" >> "$GITHUB_ENV"
+      # Node before the CLI's npm ci: a self-hosted Mac's runner service has no npm on its PATH ("npm: command not
+      # found", run 44870008228 on lewis-macbook-pro); a hosted image ships one.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
       # The Claude CLI the bank runs: the locked one, its lifecycle scripts off, in a step with no secret.
       - name: Install the pinned Claude CLI
         run: |
@@ -71,9 +123,6 @@ jobs:
           TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
           TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 26
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
@@ -81,7 +130,7 @@ jobs:
         id: vendor
         with:
           path: unbrowse-node/vendor
-          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
       - if: steps.vendor.outputs.cache-hit != 'true'
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
@@ -114,6 +163,9 @@ jobs:
             unbrowse-browser/cli/target
           key: gate-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}
 
+      # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
+      - name: Stop what an earlier job left running
+        run: sh .github/qa/stop-left-nodes.sh
       # One fresh scratch node per round of twelve tasks, all started now, each stopped when its round ends: on 17 Nov
       # 2026 one debug node grew from 57 MB to 3.6 GB in 13 minutes of bank tasks (programme 887958, BASELINE.md §4),
       # and a node that big times tasks out.
@@ -202,3 +254,17 @@ jobs:
             ${{ env.GATE }}/verdict.md
           if-no-files-found: ignore
           retention-days: 90
+
+  # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red. Called from QA, QA
+  # posts its own run's numbers, so this one is skipped there.
+  dashboard:
+    needs: bank
+    if: always() && github.workflow == 'Gate bank'
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/dashboard-post.yml
+    with:
+      conclusion: ${{ (contains(needs.*.result, 'failure') && 'failure') || (contains(needs.*.result, 'cancelled') && 'cancelled') || 'success' }}
+    secrets:
+      DASHBOARD_INGEST_KEY: ${{ secrets.DASHBOARD_INGEST_KEY }}

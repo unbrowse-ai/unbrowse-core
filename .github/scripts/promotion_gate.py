@@ -68,7 +68,7 @@ RATCHET_BASES = 5
 # and reported apart (the contracts, the Zig window), never gating.
 PARTS = {
     "rust:unbrowse-node": "unbrowse-node/",
-    "rust:browser-core": "unbrowse-browser/core/",
+    "rust:browser-core": "unbrowse-node/crates/browser/",
     "rust:browser-cli": "unbrowse-browser/cli/",
     "sdk:typescript": "unbrowse-sdk/typescript/",
     "sdk:python": "unbrowse-sdk/python/",

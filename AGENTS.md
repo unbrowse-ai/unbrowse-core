@@ -262,6 +262,11 @@ change has run in the real application, on your machine" and "CI is a gate, neve
                                                         # main run it on their own)
   ```
 
+  A pull request into staging, once it is ready for review, also runs the agent QA and the gate bank's slice on its
+  merge commit (`PR agent checks`, pr-agent-checks.yml, UNB-248; Lewis, 20 November 2026): open it ready, or mark it
+  ready, and watch that run too. A draft or a fork's pull request turns that check red with the reason and never gets
+  the Claude credential. The full bank and the live-site check stay on staging and nightly.
+
   Read the failed job's log and its artifacts, say what broke and why, fix it, push again and watch the new run. A
   failure that is not this change's (red on staging too) is named with the staging run that shows it.
 - **Use it as a person would before you call it done.** The QA run drives the built node through its MCP tools and

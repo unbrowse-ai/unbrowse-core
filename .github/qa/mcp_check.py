@@ -189,7 +189,7 @@ class Schemas:
         validator = jsonschema.Draft202012Validator(schema)
         self.checked.add(tool)
         new = []
-        for problem in (schema_problem(e) for e in validator.iter_errors(body)):
+        for problem in (schema_problem(leaf) for e in validator.iter_errors(body) for leaf in leaves(e)):
             known = next((words for words in self.drift.get(tool, []) if words in problem), None)
             if known:
                 self.seen.add((tool, known))
@@ -203,13 +203,32 @@ class Schemas:
                 for words in all_words if (tool, words) not in self.seen]  # fmt: skip
 
 
+def closest_branch(errors):
+    """The errors of the branch the reply meant: not one whose tag (an enum or const a level down, `how`) it
+    fails, and of those the one with fewest errors. jsonschema's best_match picks by a general weight, and named a
+    `network` branch's missing `entry` for a reply that said `how: learned`."""
+    branches = {}
+    for e in errors:
+        branches.setdefault(e.relative_schema_path[0] if e.relative_schema_path else None, []).append(e)
+    meant = [errs for errs in branches.values() if not any(e.validator in ("enum", "const") and len(e.relative_path) <= 1 for e in errs)]
+    if not meant:
+        return None
+    return min(meant, key=len)
+
+
+def leaves(error):
+    """Each separate way a reply leaves its schema, one problem each, so a known one in the baseline hides no other."""
+    if not error.context:
+        return [error]
+    from jsonschema.exceptions import best_match
+
+    branch = closest_branch(error.context) or [best_match(error.context)]
+    return [leaf for e in branch for leaf in leaves(e)]
+
+
 def schema_problem(error):
     """Where a reply leaves its schema and what about it, short. jsonschema's own message opens with the whole value it
     rejects, so a large reply hid the reason past the cut (UNB-235: "reply breaks its schema at /: {'how': ...")."""
-    from jsonschema.exceptions import best_match
-
-    if error.context:  # anyOf / oneOf: the branch that came closest says what is wrong
-        error = best_match(error.context)
     shown = repr(error.instance)
     message = error.message.replace(shown, f"the {type(error.instance).__name__}") if len(shown) > 60 else error.message
     where = "/" + "/".join(map(str, error.absolute_path))
@@ -376,15 +395,25 @@ def journey(mcp, plan, tools, steps, chrome, shots, schemas):
     called_ok = set()
     for n, step in enumerate(plan["steps"], 1):
         step = {**step, "n": n}
-        args = fill(step.get("args") or {}, saved)
-        started = time.monotonic()
-        reply = mcp.request("tools/call", {"name": step["tool"], "arguments": args}, timeout=step.get("timeout", 180))
+        method = step.get("method")
+        if method:
+            # A request that isn't a tool call (resources/list, resources/read): its result is the reply, as JSON.
+            step["tool"] = method
+            args = fill(step.get("params") or {}, saved)
+            started = time.monotonic()
+            reply = mcp.request(method, args, timeout=step.get("timeout", 60))
+            result = reply.get("result")
+            is_error, body, text = False, result, json.dumps(result) if result is not None else ""
+        else:
+            args = fill(step.get("args") or {}, saved)
+            started = time.monotonic()
+            reply = mcp.request("tools/call", {"name": step["tool"], "arguments": args}, timeout=step.get("timeout", 180))
+            is_error, body, text = reply_of(reply.get("result"))
         ms = int((time.monotonic() - started) * 1000)
-        is_error, body, text = reply_of(reply.get("result"))
         protocol = (reply.get("error") or {}).get("message")
         expect = fill(step.get("expect") or {}, saved)
         problems = ["no answer in time"] if reply.get("timeout") else expect_problems(expect, is_error, body, text, protocol)
-        if not is_error and not protocol and not reply.get("timeout"):
+        if not method and not is_error and not protocol and not reply.get("timeout"):
             problems += schemas.problems(step["tool"], body)
         # A tool counts as exercised when a step meant to be taken (ok, or either way) got an answer in time.
         if not reply.get("timeout") and expect.get("result", "ok") in ("ok", "any"):
@@ -399,7 +428,7 @@ def journey(mcp, plan, tools, steps, chrome, shots, schemas):
             problems.append(f"no screenshot: {why}")
         steps.append({
             "part": "journey", "id": step["id"], "tool": step["tool"], "pass": not problems, "problems": problems, "ms": ms,
-            "note": step.get("what", ""), "reply": text[:600], "shot": shot.name if shot else None, "shot_source": source,
+            "note": step.get("what", ""), "reply": text if problems else text[:600], "shot": shot.name if shot else None, "shot_source": source,
         })  # fmt: skip
     listed = {t.get("name") for t in tools}
     waived = plan.get("waived") or {}
@@ -433,7 +462,7 @@ def report(result):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--unb", required=True)
-    parser.add_argument("--node", default="http://127.0.0.1:7788")
+    parser.add_argument("--node", default=os.environ.get("UNBROWSE_NODE") or "http://127.0.0.1:7788")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--chrome", default="")
     parser.add_argument("--api", default=str(HERE.parents[1] / "unbrowse-node/agent-api.json"))

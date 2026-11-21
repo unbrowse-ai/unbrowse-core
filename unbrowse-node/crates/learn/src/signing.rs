@@ -1398,6 +1398,7 @@ mod tests {
             reads_page: false,
             fields: vec![Field { loc: Loc::Header(name.into()), class }],
             body: None,
+            fallbacks: Vec::new(),
         }
     }
 

@@ -433,7 +433,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/browse",
         renamed: &[],
-        description: "The node's browser by hand, only for unbrowse_do's how: browse; not to read a page it answered (called, learned) or one of that kind (unbrowse_do with its url calls the route). Use no other browser: every step is learned (named by goal), unasked. A call sending what you typed becomes a route when it lands; a page only read, when you leave. Replies list learned; opening with a goal a route does gives route_for_goal: call that, don't click. Your session's tab is yours alone; a popup, sign-in or 3-D Secure window it opens takes your commands until it closes; idle 30 min, it closes. Each site's browser (site; default the last used) keeps its logins. Password box: fill <ref> vault:<site>:<account> to sign in, vault:new:<site>:<account> to sign up, vault:ask:<site>:<account> for an account the vault lacks (see unbrowse_logins). A person check: try yourself first with unbrowse_challenge. Owner needed (a two-step code, a check unbrowse_challenge couldn't pass): ask_owner <what you need> shows it in their window; waits 5 min (--timeout <seconds>, max 1800); owner: done|declined|no_answer, then it's yours, signed in; you never see what they type. unbrowse_whoami's owner says if ask_owner can reach them (off: refused at once; tell the user what you need). A click that changed nothing, or a landing on a sign-in, gives needs_owner: true, next: ask_owner, never done: ask, don't click again. Not done either: outcome gone (error status, site not reached), challenge (a person check; next: the unbrowse_challenge call). An eval's own requests (fetch, XHR) are never learned; only click, fill and press teach. To pay: fill the checkout's other fields, then the card: fill <ref> vault:card:<label>:number|expiry|name (:cvv only if unbrowse_logins lists it). The first card fill on a checkout page waits for the owner's yes (one per card and page); you never see the card. From that ask until the owner calls the checkout finished or dismissed, the site and its checkout's hosts are theirs: only get url, get title and close go there (anything else can run the page's code), no route reaches them, and closing the tab doesn't end it. While any checkout waits, every site is held so and no route runs (a GET can commit an order). So ask_owner \"submit the payment\": the owner checks the order and pays, typing a code the vault doesn't keep; their Done gives the site back. Fields in a frame (a hosted card form) get snapshot refs. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref|selector>|main (back to the page), wait, back, reload, eval [--timeout <ms>] <js> (30 s, max 300000), screenshot, ask_owner, close (your tab).",
+        description: "The node's browser by hand, only for unbrowse_do's how: browse; not to read a page it answered (called, learned) or one of that kind (unbrowse_do with its url calls the route). Use no other browser: every step is learned (named by goal), unasked. A call sending what you typed becomes a route when it lands; a page only read, when you leave. Replies list learned; opening with a goal a route does gives route_for_goal: call that, don't click. Your session's tab is yours alone; a popup, sign-in or 3-D Secure window it opens takes your commands until it closes; idle 30 min, it closes. Each site's browser (site; default the last used) keeps its logins. Password box: fill <ref> vault:<site>:<account> to sign in (fills the account name, submits: click nothing), vault:new:<site>:<account> to sign up, vault:ask:<site>:<account> for an account the vault lacks (see unbrowse_logins). A person check: try yourself first with unbrowse_challenge. Owner needed (a two-step code, a check unbrowse_challenge couldn't pass): ask_owner <what you need> shows it in their window; waits 5 min (--timeout <seconds>, max 1800); owner: done|declined|no_answer, then it's yours, signed in; you never see what they type. unbrowse_whoami's owner says if ask_owner can reach them (off: refused at once; tell the user what you need). A click that changed nothing, or a landing on a sign-in, gives needs_owner: true, next: ask_owner, never done: ask, don't click again. Not done either: outcome gone (error status, site not reached), challenge (a person check; next: the unbrowse_challenge call). An eval's own requests (fetch, XHR) are never learned; only click, fill and press teach. To pay: fill the checkout's other fields, then the card: fill <ref> vault:card:<label>:number|expiry|name (:cvv only if unbrowse_logins lists it). The first card fill on a checkout page waits for the owner's yes (one per card and page); you never see the card. From that ask until the owner calls the checkout finished or dismissed, the site and its checkout's hosts are theirs: only get url, get title and close go there (anything else can run the page's code), no route reaches them, and closing the tab doesn't end it. While any checkout waits, every site is held so and no route runs (a GET can commit an order). So ask_owner \"submit the payment\": the owner checks the order and pays, typing a code the vault doesn't keep; their Done gives the site back. Fields in a frame (a hosted card form) get snapshot refs. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref|selector>|main (back to the page), wait, back, reload, eval [--timeout <ms>] <js> (30 s, max 300000), screenshot, ask_owner, close (your tab).",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -478,7 +478,9 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "to_y": { "type": "number" },
                 "text": { "type": "string" },
                 "key": { "type": "string", "enum": ["Enter", "Tab", "Escape", "Backspace"] },
-                "ms": { "type": "integer" }
+                "ms": { "type": "integer" },
+                "quick": { "type": "boolean", "description": "A hand step (click/drag/type/press) lands with no picture or page read after it: for beating a short challenge timer when the caller already holds the grid. Read the page with a look afterwards." },
+                "steps": { "type": "array", "items": { "type": "object" }, "description": "A batch of hand steps ({action,x,y,...}) landed over ONE browser attachment with no picture between: a captcha grid's clicks + Confirm inside a short timer. Overrides action." }
             },
             "required": ["action"]
         }),
@@ -492,6 +494,8 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 args.get("to_x").and_then(Value::as_f64), args.get("to_y").and_then(Value::as_f64),
                 args.get("text").and_then(Value::as_str).map(String::from), args.get("key").and_then(Value::as_str).map(String::from),
                 args.get("ms").and_then(Value::as_u64),
+                args.get("quick").and_then(Value::as_bool).unwrap_or(false),
+                args.get("steps").and_then(Value::as_array).cloned().unwrap_or_default(),
             ).await
         }),
     },
@@ -796,14 +800,19 @@ async fn unsaid_session(r: Result<Value, Fail>) -> Result<Value, Fail> {
     // reads the owner's real jars or asks the owner's running browsers.
     #[cfg(test)]
     let home = crate::store::home();
+    // What a walk was handed and the answer says is first asked of its page again, plainly
+    // (`session_held::ask_again`): what the site says to a request with no session is the page's own, and is not masked.
     let read = move || {
         #[cfg(test)]
         crate::store::use_home(&home);
-        crate::session_held::read()
+        if let Ok(v) = &r {
+            crate::session_held::ask_again(v);
+        }
+        (crate::session_held::read(), r)
     };
-    let held = match tokio::task::spawn_blocking(read).await {
-        Ok(Ok(held)) => held,
-        Ok(Err(why)) => return Err((StatusCode::SERVICE_UNAVAILABLE, why)),
+    let (held, r) = match tokio::task::spawn_blocking(read).await {
+        Ok((Ok(held), r)) => (held, r),
+        Ok((Err(why), _)) => return Err((StatusCode::SERVICE_UNAVAILABLE, why)),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     };
     match r {

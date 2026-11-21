@@ -470,7 +470,17 @@ pub fn answer_as_json(content_type: &str, bytes: &[u8]) -> Option<String> {
 /// guarded or padded answer, a stream's events, an answer only the site's own code unpacks) is the trace's
 /// `own_json`'s to read, once, the same for a walk's record and a call's live answer.
 pub fn reply_text(content_type: &str, bytes: &[u8]) -> Option<String> {
-    answer_as_json(content_type, bytes).or_else(|| std::str::from_utf8(bytes).ok().filter(|t| !t.contains('\0')).map(String::from))
+    answer_as_json(content_type, bytes)
+        .or_else(|| {
+            // A binary answer its content type mislabels (a protobuf body served as application/json): where the bytes
+            // are no text and open exactly as a codec this crate reads, read them as that codec's JSON. A text body is
+            // never re-read as a codec; bytes that open as none stay unread.
+            if std::str::from_utf8(bytes).ok().filter(|t| !t.contains('\0')).is_some() {
+                return None;
+            }
+            opened(Some("application/octet-stream"), bytes).map(|(_, tree)| tree.to_string())
+        })
+        .or_else(|| std::str::from_utf8(bytes).ok().filter(|t| !t.contains('\0')).map(String::from))
 }
 
 /// [`reply_text`] for a live answer, which is always some text: bytes that are neither are carried lossily, as a
@@ -525,6 +535,18 @@ mod tests {
         let mut filled = tree.clone();
         filled[0]["text"] = json!("teapot");
         assert_eq!(close(Codec::Protobuf, &filled), Some(search("teapot")));
+    }
+
+    /// A binary answer its content type mislabels (a storefront's protobuf search served as `application/json`): the
+    /// type names no codec and the bytes are no text (a high varint byte), but they open exactly as protobuf, so the
+    /// answer is read as the JSON it holds. A text body is never re-read as a codec.
+    #[test]
+    fn a_binary_answer_mislabeled_by_its_content_type_is_read_by_its_bytes() {
+        let bytes = vec![0x0a, 0x03, 0x08, 0x94, 0x4e]; // field 1 = a message holding varint 10004; 0x94 is no UTF-8
+        let text = reply_text("application/json", &bytes).expect("protobuf bytes are read despite the json label");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("read as the JSON the codec holds");
+        assert!(v.to_string().contains("10004"), "{text}");
+        assert_eq!(reply_text("application/json", b"{\"q\":\"kettle\"}").as_deref(), Some("{\"q\":\"kettle\"}"));
     }
 
     /// Bytes that are no text are carried marked and come back as they were; text is carried as itself, and a text
