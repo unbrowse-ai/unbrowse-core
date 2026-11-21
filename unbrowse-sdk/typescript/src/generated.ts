@@ -230,6 +230,7 @@ export type DoResult =
       outcome_from?: string;
       next?: Next;
       ask?: string;
+      notes?: string[];
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
       network_offers?: NetworkOffers;
@@ -625,6 +626,9 @@ export type Route =
       inputs: RouteInput[];
       link?: string;
       also_sends?: RouteStep[];
+      verdict?: "agreed" | "differed" | "failed" | "cannot-tell";
+      why?: string | null;
+      was?: string;
     }
   | {
       id: string;
@@ -889,6 +893,10 @@ export interface AgentPrimitives {
       text?: string;
       key?: "Enter" | "Tab" | "Escape" | "Backspace";
       ms?: number;
+      /** A hand step (click/drag/type/press) lands with no picture or page read after it: for beating a short challenge timer when the caller already holds the grid. Read the page with a look afterwards. */
+      quick?: boolean;
+      /** A batch of hand steps ({action,x,y,...}) landed over ONE browser attachment with no picture between: a captcha grid's clicks + Confirm inside a short timer. Overrides action. */
+      steps?: Record<string, unknown>[];
     };
     result: ChallengeReply;
   };
@@ -1003,7 +1011,7 @@ export const PRIMITIVES = {
   unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["ask", "browser", "budget_usdc", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], required: [], sdk: ["do"], cli: "do" },
   unbrowse_walk: { tool: "unbrowse_walk", method: "POST", path: "/v1/walk", renamed: [], args: ["goal", "pick", "session", "url", "what"], required: ["url"], sdk: ["walk"], cli: "walk" },
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
-  unbrowse_challenge: { tool: "unbrowse_challenge", method: "POST", path: "/v1/challenge", renamed: [], args: ["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], required: ["action"], sdk: ["challenge"], cli: "challenge" },
+  unbrowse_challenge: { tool: "unbrowse_challenge", method: "POST", path: "/v1/challenge", renamed: [], args: ["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], required: ["action"], sdk: ["challenge"], cli: "challenge" },
   unbrowse_observe: { tool: "unbrowse_observe", method: "POST", path: "/v1/observe", renamed: [], args: ["goal", "session", "site"], required: [], sdk: ["observe"], cli: "observe" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_open: { tool: "unbrowse_open", method: "GET", path: "/v1/open", renamed: [{ http: "q", tool: "link" }], args: ["link"], required: ["link"], sdk: ["open"], cli: "open" },
@@ -1056,6 +1064,22 @@ export interface OwnerCommandTypes {
   advance_day: {
     args: Record<string, never>;
     result: null;
+  };
+  agent_clients: {
+    args: Record<string, never>;
+    result: {
+      clients: { id: string; name: string; found: boolean; connected: boolean; path: string; note?: string }[];
+    };
+  };
+  agent_connect: {
+    args: { clients: ("claude_code" | "claude_desktop" | "cursor" | "codex")[] };
+    result: {
+      results: { id: string; name: string; ok: boolean; restart_needed: boolean; error: string | null }[];
+    };
+  };
+  agent_connect_undo: {
+    args: Record<string, never>;
+    result: { restored: { id: string; name: string; path: string }[] };
   };
   agent_create: {
     args: {
@@ -1622,6 +1646,25 @@ export abstract class OwnerCommands {
   /** Moves the devnet's clock one epoch forward. */
   advanceDay(): Promise<null> {
     return this.command<OwnerResult<"advance_day">>("advance_day");
+  }
+
+  /** The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex): whether each is found and connected to this node, and its config file. */
+  agentClients(): Promise<{
+    clients: { id: string; name: string; found: boolean; connected: boolean; path: string; note?: string }[];
+  }> {
+    return this.command<OwnerResult<"agent_clients">>("agent_clients");
+  }
+
+  /** Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it. */
+  connectAgents(clients: ("claude_code" | "claude_desktop" | "cursor" | "codex")[]): Promise<{
+    results: { id: string; name: string; ok: boolean; restart_needed: boolean; error: string | null }[];
+  }> {
+    return this.command<OwnerResult<"agent_connect">>("agent_connect", { clients });
+  }
+
+  /** Puts back every MCP client config the last agent_connect changed, and answers the files it restored. */
+  undoConnectAgents(): Promise<{ restored: { id: string; name: string; path: string }[] }> {
+    return this.command<OwnerResult<"agent_connect_undo">>("agent_connect_undo");
   }
 
   /** Makes an agent key with its cap an epoch in USDC and its lifetime in days, authorises it on the chain, and answers its setup once. */

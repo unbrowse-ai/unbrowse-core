@@ -12,6 +12,7 @@ const live = @import("live.zig");
 const burst_mod = @import("burst.zig");
 const picture_mod = @import("picture.zig");
 const hands_mod = @import("hands.zig");
+const move_to_apps = @import("screens/move_to_apps.zig");
 const Res = types.Res;
 
 pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
@@ -147,6 +148,29 @@ pub const App = struct {
     sign_in_asked: bool = false,
     sign_in_page: ?[]u8 = null,
 
+    /// Connect your agents (screens/connect.zig). The clients the owner has unticked, by their place in the node's list.
+    connect_off: [16]bool = @splat(false),
+    /// What the last `agent_connect` and `agent_connect_undo` answered, kept in an arena of their own so the rows can
+    /// keep saying it after the answer's buffer is gone.
+    connect_arena: ?std.heap.ArenaAllocator = null,
+    connect_results: []const types.ConnectResult = &.{},
+    connect_undone: []const types.UndoneClient = &.{},
+    /// The owner has been through the Connect screen (Done or Skip). Remembered in a file of the node's folder, read once.
+    connect_dismissed: bool = false,
+    connect_checked: bool = false,
+    /// The agent apps the node found (`agent_clients`), in an arena of their own, and whether it has answered yet.
+    clients_arena: ?std.heap.ArenaAllocator = null,
+    client_list: []const types.AgentClient = &.{},
+    clients_known: bool = false,
+
+    /// Where the window's own program runs from, and whether this is a Mac: a window run from the disk image is shown
+    /// only the Move to Applications screen (`mustMove`). Tests set `mac` to try it on any machine.
+    exe_dir: []const u8 = "",
+    mac: bool = @import("builtin").os.tag == .macos,
+    /// The copy to Applications is running, and why it failed when it did.
+    move_busy: bool = false,
+    move_err: Text = .{},
+
     pub fn init(a: *App, gpa: std.mem.Allocator, io: ?std.Io, net: ?*@import("api.zig").Net) void {
         a.* = .{
             .gpa = gpa,
@@ -157,7 +181,10 @@ pub const App = struct {
             .hands_pic = .{ .gpa = gpa },
             .hands = undefined,
             .toaster = .{ .gpa = gpa },
+            .exe_dir = if (net) |n| n.exe_dir else "",
         };
+        // Nothing the window starts may run from a disk image that is about to be ejected.
+        if (net) |n| n.hold_node = a.mustMove() != null;
         a.hands = .{ .gpa = gpa, .store = &a.store, .redraw = .{ .ctx = a, .f = redraw } };
         a.store.hooks = .{ .ctx = a, .redraw = redraw, .event = onEvent, .done = onDone, .opened = onOpened };
     }
@@ -173,6 +200,8 @@ pub const App = struct {
         a.hands_pic.deinit();
         a.hands.deinit();
         a.toaster.deinit();
+        if (a.connect_arena) |*arena| arena.deinit();
+        if (a.clients_arena) |*arena| arena.deinit();
         a.store.deinit();
         for (&a.fields) |*f| std.crypto.secureZero(u8, &f.buf);
     }
@@ -211,6 +240,7 @@ pub const App = struct {
         a.err.len = 0;
         if (s == .access) a.typed_from_ms = a.now_ms;
         for (wants(s)) |r| a.store.fetch(r);
+        if (s == .access) a.fetchClients();
         if (s == .live) {
             a.live_news = false;
             a.fetchPicture();
@@ -427,6 +457,7 @@ pub const App = struct {
         a.refresh();
         // Asks made while the window was away.
         a.store.fetch(.hands);
+        a.fetchClients();
         a.terms_asked = false;
         a.sign_in_asked = false;
     }
@@ -486,6 +517,8 @@ pub const App = struct {
     pub fn done(a: *App, d: store_mod.Done) void {
         defer a.refresh();
         const mine = a.answersDialog(d);
+        // A node that can't list its agents (an older one) simply has no Connect screen: that is no error to show.
+        if (!d.ok and d.tag == .agent_clients) return;
         if (!d.ok) {
             // A dialog that took its place isn't told of a failure that isn't its own; the owner still is.
             if (mine or !a.dialog_open) a.fail(d.text) else a.toaster.push(.{ .status = .danger, .title = "That didn't go through", .message = d.text, .duration = 10 });
@@ -499,6 +532,25 @@ pub const App = struct {
             .card_limit => {
                 if (mine) a.close();
                 a.store.fetch(.card_limits);
+            },
+            .agent_clients => {
+                if (a.clients_arena) |*old| old.deinit();
+                a.clients_arena = .init(a.gpa);
+                const r = std.json.parseFromSliceLeaky(types.AgentClients, a.clients_arena.?.allocator(), d.text, types.parse_options) catch return;
+                a.client_list = r.clients;
+                a.clients_known = true;
+            },
+            .agent_connect => {
+                const r = a.keepConnectAnswer(types.ConnectAnswer, d.text) orelse return;
+                a.connect_results = r.results;
+                a.connect_undone = &.{};
+                a.fetchClients();
+            },
+            .agent_undo => {
+                const r = a.keepConnectAnswer(types.UndoAnswer, d.text) orelse return;
+                a.connect_results = &.{};
+                a.connect_undone = r.restored;
+                a.fetchClients();
             },
             .call_route => {
                 if (!mine) return;
@@ -576,6 +628,195 @@ pub const App = struct {
             },
         }
     }
+
+    // ---- connecting agents ----
+
+    /// Asks the node which agent apps it finds on this Mac. It is not a resource of the store: an older node has no such
+    /// command, and its refusal is not an error to show.
+    pub fn fetchClients(a: *App) void {
+        a.store.actWith(.agent_clients, "agent_clients", "agent_clients", struct {}{});
+    }
+
+    /// The agent apps the node found, once it has said.
+    pub fn clients(a: *App) ?[]const types.AgentClient {
+        return if (a.clients_known) a.client_list else null;
+    }
+
+    /// Reads an answer of the connect commands into the arena that outlives it. A new answer replaces the last.
+    fn keepConnectAnswer(a: *App, comptime T: type, text: []const u8) ?T {
+        if (a.connect_arena) |*old| old.deinit();
+        a.connect_arena = .init(a.gpa);
+        a.connect_results = &.{};
+        a.connect_undone = &.{};
+        const r = std.json.parseFromSliceLeaky(T, a.connect_arena.?.allocator(), text, types.parse_options) catch {
+            a.fail("The node's answer couldn't be read.");
+            return null;
+        };
+        return r;
+    }
+
+    /// The result `agent_connect` gave for client `id`, if the last answer had one.
+    pub fn connectResult(a: *App, id: []const u8) ?types.ConnectResult {
+        for (a.connect_results) |r| if (std.mem.eql(u8, r.id, id)) return r;
+        return null;
+    }
+
+    /// Whether the owner still has to say no to connecting `i`th client of the node's list: ticked unless they untick it.
+    pub fn connectTicked(a: *App, i: usize) bool {
+        return i >= a.connect_off.len or !a.connect_off[i];
+    }
+
+    /// A client the owner can connect now: installed, not connected, and not done by the last answer.
+    pub fn connectable(a: *App, cl: types.AgentClient) bool {
+        if (!cl.found or cl.connected) return false;
+        if (a.connectResult(cl.id)) |r| if (r.ok) return false;
+        return true;
+    }
+
+    /// Sends the ticked clients to `agent_connect`.
+    pub fn sendConnect(a: *App) void {
+        var ids: [16][]const u8 = undefined;
+        var n: usize = 0;
+        for (a.client_list, 0..) |cl, i| {
+            if (n < ids.len and a.connectable(cl) and a.connectTicked(i)) {
+                ids[n] = cl.id;
+                n += 1;
+            }
+        }
+        if (n == 0) return;
+        a.err.len = 0;
+        a.store.actWith(.agent_connect, "agent_connect", "agent_connect", .{ .clients = ids[0..n] });
+    }
+
+    /// Puts every client back as it was before the node touched it.
+    pub fn undoConnect(a: *App) void {
+        a.err.len = 0;
+        a.store.actWith(.agent_undo, "agent_connect_undo", "agent_connect_undo", struct {}{});
+    }
+
+    /// Whether the Connect screen stands in front of the normal ones: the node's clients are known, none of them is
+    /// connected, and the owner hasn't been through it.
+    pub fn connectDue(a: *App) bool {
+        const cs = a.clients() orelse return false;
+        if (a.connectWasDismissed()) return false;
+        // What the button just did stays on screen until the owner says Done, though the client now counts as connected.
+        if (a.connect_results.len > 0) return true;
+        for (cs) |cl| if (cl.connected) return false;
+        return true;
+    }
+
+    fn markerPath(a: *App, buf: []u8) ?[]const u8 {
+        const net = a.store.net orelse return null;
+        return std.fmt.bufPrint(buf, "{s}/connect-seen", .{net.dir}) catch null;
+    }
+
+    fn connectWasDismissed(a: *App) bool {
+        if (!a.connect_checked) {
+            a.connect_checked = true;
+            var buf: [600]u8 = undefined;
+            if (a.markerPath(&buf)) |path| {
+                if (a.io) |io| {
+                    if (std.Io.Dir.cwd().access(io, path, .{})) |_| a.connect_dismissed = true else |_| {}
+                }
+            }
+        }
+        return a.connect_dismissed;
+    }
+
+    /// The owner is done with the Connect screen: it doesn't come back, whether or not they connected anything.
+    pub fn dismissConnect(a: *App) void {
+        a.connect_checked = true;
+        a.connect_dismissed = true;
+        a.connect_results = &.{};
+        var buf: [600]u8 = undefined;
+        const path = a.markerPath(&buf) orelse return;
+        const io = a.io orelse return;
+        std.Io.Dir.cwd().createDirPath(io, a.store.net.?.dir) catch {};
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "1\n" }) catch {};
+    }
+
+    // ---- moving the app to Applications ----
+
+    /// The `.app` folder to copy to Applications when the window runs from a disk image or a quarantine copy; null on
+    /// anything but a Mac, and when it runs from a place that lasts.
+    pub fn mustMove(a: *App) ?[]const u8 {
+        if (!a.mac) return null;
+        return move_to_apps.decide(a.exe_dir);
+    }
+
+    /// Copies the app to Applications (to the owner's own Applications folder when that one can't be written), opens
+    /// the copy and quits this one. The copy takes a few seconds, so it runs apart from the frame.
+    pub fn moveToApplications(a: *App) void {
+        if (a.move_busy) return;
+        const from = a.mustMove() orelse return;
+        const io = a.io orelse return;
+        const net = a.store.net orelse return;
+        const job = a.gpa.create(MoveJob) catch return;
+        job.* = .{ .app = a, .io = io, .from = a.gpa.dupe(u8, from) catch {
+            a.gpa.destroy(job);
+            return;
+        }, .home = a.gpa.dupe(u8, std.fs.path.dirname(net.dir) orelse "") catch "" };
+        a.move_busy = true;
+        a.move_err.len = 0;
+        const t = std.Thread.spawn(.{ .stack_size = 1 << 20 }, MoveJob.run, .{job}) catch {
+            a.move_busy = false;
+            a.move_err.set("The copy couldn't start. Drag Unbrowse onto Applications yourself, then open it from there.");
+            a.gpa.free(job.from);
+            a.gpa.destroy(job);
+            return;
+        };
+        t.detach();
+    }
+
+    const MoveJob = struct {
+        app: *App,
+        io: std.Io,
+        from: []u8,
+        home: []u8,
+        failed: bool = false,
+
+        fn run(job: *MoveJob) void {
+            job.failed = !job.copyAndOpen();
+            nanoui.App.onMain(job, finish);
+        }
+
+        fn copyAndOpen(job: *MoveJob) bool {
+            const gpa = job.app.gpa;
+            var dest: []const u8 = "/Applications/Unbrowse.app";
+            var mine: ?[]u8 = null;
+            defer if (mine) |m| gpa.free(m);
+            if (!job.runs(&.{ "/usr/bin/ditto", job.from, dest })) {
+                // /Applications isn't the owner's to write: their own Applications folder takes it.
+                const own = std.fmt.allocPrint(gpa, "{s}/Applications/Unbrowse.app", .{job.home}) catch return false;
+                mine = own;
+                dest = own;
+                std.Io.Dir.cwd().createDirPath(job.io, std.fs.path.dirname(own).?) catch return false;
+                if (!job.runs(&.{ "/usr/bin/ditto", job.from, dest })) return false;
+            }
+            // `-n`: a new instance of the copy. Without it macOS sees the same bundle id already running (this window,
+            // on the disk image) and only brings it forward, and this window then quits with nothing left open.
+            return job.runs(&.{ "/usr/bin/open", "-n", dest });
+        }
+
+        fn runs(job: *MoveJob, argv: []const []const u8) bool {
+            var child = std.process.spawn(job.io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return false;
+            const term = child.wait(job.io) catch return false;
+            return term == .exited and term.exited == 0;
+        }
+
+        fn finish(ctx: ?*anyopaque) callconv(.c) void {
+            const job: *MoveJob = @ptrCast(@alignCast(ctx));
+            const a = job.app;
+            a.move_busy = false;
+            if (job.failed) {
+                a.move_err.set("Unbrowse couldn't copy itself to Applications. Drag it onto Applications yourself, then open it from there.");
+                redraw(a);
+            } else if (a.window) |w| w.app.quit();
+            a.gpa.free(job.from);
+            a.gpa.free(job.home);
+            a.gpa.destroy(job);
+        }
+    };
 
     // ---- what the frame around the screens says ----
 

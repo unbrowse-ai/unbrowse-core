@@ -1248,6 +1248,28 @@ mod tests {
         assert!(chosen.iter().any(|p| p.ends_with("paragraph.text")), "{chosen:?}");
     }
 
+    /// An id-keyed map of alike products (a storefront grid's `components`, keyed by product id) is read as records:
+    /// the name and price come back for a "products with name and price" goal, not the page's shell.
+    #[test]
+    fn an_id_keyed_map_of_products_answers_with_name_and_price() {
+        let product = |name: &str, price: &str| serde_json::json!({
+            "identifier": {"id": name}, "name": name, "type": "Wear",
+            "pricing": {"price": price, "currency": "SGD"},
+            "media": [{"asset": {"url": "https://img.example/x.jpg"}}]
+        });
+        let answer = serde_json::json!({"components": {
+            "584710805": product("CROPPED LACE T-SHIRT", "29.90"),
+            "584710806": product("LINEN SHIRT", "49.90"),
+            "584710807": product("WOOL COAT", "99.90"),
+            "584710808": product("COTTON HAT", "19.90"),
+            "584710809": product("SILK SCARF", "15.90"),
+            "584710810": product("ANKLE SOCKS", "9.90")
+        }});
+        let chosen = defaults(&paths(&answer), "t-shirt products with name and price", &["t-shirt".to_string()]);
+        assert!(chosen.iter().any(|p| p.ends_with("name")), "product name comes back: {chosen:?}");
+        assert!(chosen.iter().any(|p| p.contains("pricing")), "product price comes back: {chosen:?}");
+    }
+
     #[test]
     fn a_record_says_the_search_back_past_the_example_cut() {
         let products: Vec<serde_json::Value> = (0..12)

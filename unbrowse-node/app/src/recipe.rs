@@ -1248,6 +1248,8 @@ pub(crate) fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing
             held: Vec::new(),
             // A body says nothing of how its page reads, so a fetched route follows its shape, as it always has.
             reads_page: false,
+            // A route another node serves carries what its own walk read for a value, never a fallback of this one's.
+            fallbacks: Vec::new(),
         })
         .collect();
     let digest = listing.content_id.strip_prefix(HASH_PREFIX).unwrap_or(&listing.content_id);
@@ -2289,6 +2291,7 @@ mod tests {
             on_load: false,
             foreign: false,
             held: Vec::new(),
+            fallbacks: Vec::new(),
             reads_page: false,
         };
         let graph = unbrowse_learn::Graph { steps: vec![step], ..Default::default() };
@@ -2330,6 +2333,7 @@ mod tests {
             on_load: false,
             foreign: false,
             held: Vec::new(),
+            fallbacks: Vec::new(),
             reads_page: false,
         };
         assert!(only_its_site(&[step("https://www.shop.example/api")], "shop.example").is_ok());

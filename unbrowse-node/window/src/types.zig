@@ -345,6 +345,33 @@ pub const Money = struct {
 pub const OwnerLink = wire.OwnerLink;
 pub const LinkStart = wire.LinkStart;
 
+/// One agent app the node looked for on this Mac (`agent_clients`): whether it is installed (`found`), whether it already
+/// carries the node's `unbrowse` entry (`connected`), the config file that would hold it, and a word of caution when an
+/// `unbrowse` entry that is not the node's own is there.
+pub const AgentClient = struct {
+    id: []const u8 = "",
+    name: []const u8 = "",
+    found: bool = false,
+    connected: bool = false,
+    path: []const u8 = "",
+    note: ?[]const u8 = null,
+};
+pub const AgentClients = struct { clients: []const AgentClient = &.{} };
+
+/// What `agent_connect` did for one client. `restart_needed`: the app reads its config only when it starts.
+pub const ConnectResult = struct {
+    id: []const u8 = "",
+    name: []const u8 = "",
+    ok: bool = false,
+    restart_needed: bool = false,
+    @"error": ?[]const u8 = null,
+};
+pub const ConnectAnswer = struct { results: []const ConnectResult = &.{} };
+
+/// A client `agent_connect_undo` put back as it was.
+pub const UndoneClient = struct { id: []const u8 = "", name: []const u8 = "", path: []const u8 = "" };
+pub const UndoAnswer = struct { restored: []const UndoneClient = &.{} };
+
 /// The node's resources the window reads, each a command with no arguments
 /// (activity takes its limit).
 pub const Res = enum {

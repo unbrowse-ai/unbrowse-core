@@ -1281,6 +1281,12 @@
             "ask": {
               "type": "string"
             },
+            "notes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "route_failed": {
               "$ref": "#/types/RouteFailure"
             },
@@ -3889,6 +3895,24 @@
               "items": {
                 "$ref": "#/types/RouteStep"
               }
+            },
+            "verdict": {
+              "type": "string",
+              "enum": [
+                "agreed",
+                "differed",
+                "failed",
+                "cannot-tell"
+              ]
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "was": {
+              "type": "string"
             }
           },
           "required": [
@@ -5609,8 +5633,10 @@
         "action",
         "key",
         "ms",
+        "quick",
         "session",
         "site",
+        "steps",
         "text",
         "to_x",
         "to_y",
@@ -5676,6 +5702,17 @@
           },
           "ms": {
             "type": "integer"
+          },
+          "quick": {
+            "type": "boolean",
+            "description": "A hand step (click/drag/type/press) lands with no picture or page read after it: for beating a short challenge timer when the caller already holds the grid. Read the page with a look afterwards."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "A batch of hand steps ({action,x,y,...}) landed over ONE browser attachment with no picture between: a captcha grid's clicks + Confirm inside a short timer. Overrides action."
           }
         },
         "required": [
@@ -6284,6 +6321,172 @@
       "sdk": {
         "ts": "advanceDay",
         "py": "advance_day"
+      }
+    },
+    {
+      "command": "agent_clients",
+      "description": "The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex): whether each is found and connected to this node, and its config file.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "clients": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "found": {
+                  "type": "boolean"
+                },
+                "connected": {
+                  "type": "boolean"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "found",
+                "connected",
+                "path"
+              ]
+            }
+          }
+        },
+        "required": [
+          "clients"
+        ]
+      },
+      "sdk": {
+        "ts": "agentClients",
+        "py": "agent_clients"
+      }
+    },
+    {
+      "command": "agent_connect",
+      "description": "Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "clients": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "claude_code",
+                "claude_desktop",
+                "cursor",
+                "codex"
+              ]
+            }
+          }
+        },
+        "required": [
+          "clients"
+        ]
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "ok": {
+                  "type": "boolean"
+                },
+                "restart_needed": {
+                  "type": "boolean"
+                },
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "ok",
+                "restart_needed",
+                "error"
+              ]
+            }
+          }
+        },
+        "required": [
+          "results"
+        ]
+      },
+      "sdk": {
+        "ts": "connectAgents",
+        "py": "agent_connect"
+      }
+    },
+    {
+      "command": "agent_connect_undo",
+      "description": "Puts back every MCP client config the last agent_connect changed, and answers the files it restored.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "restored": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "path"
+              ]
+            }
+          }
+        },
+        "required": [
+          "restored"
+        ]
+      },
+      "sdk": {
+        "ts": "undoConnectAgents",
+        "py": "agent_connect_undo"
       }
     },
     {

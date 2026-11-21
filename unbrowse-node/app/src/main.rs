@@ -4,6 +4,11 @@ mod agents;
 mod agent_user;
 mod api;
 mod apischema;
+mod connect;
+// The classifier of an older Unbrowse's entries, which `connect` shares with `unb`.
+#[path = "bin/unb/legacy.rs"]
+#[allow(dead_code)]
+mod legacy;
 mod signed_client;
 mod solver;
 mod applinks;
@@ -1828,6 +1833,90 @@ fn agent_token_cli(args: &[String]) -> i32 {
     }
 }
 
+// ---- MCP clients: the window's Connect (`connect.rs`) ----
+
+/// The node's address and the entry its Connect writes: `unb` beside this node, this node's own port.
+fn client_entry(node: St<'_>) -> (String, serde_json::Value) {
+    let base = format!("http://127.0.0.1:{}", node.info.api_port);
+    let entry = connect::entry(std::path::Path::new(&agents::unb_program()), &base);
+    (base, entry)
+}
+
+/// Where each connect run keeps what it changed, for `agent_connect_undo`.
+fn connect_records() -> std::path::PathBuf {
+    store::home().join("connect")
+}
+
+fn agent_clients(node: St<'_>) -> serde_json::Value {
+    let (base, entry) = client_entry(node);
+    serde_json::json!({ "clients": connect::clients(&legacy::Machine::here(&base), &entry) })
+}
+
+/// The agent `unb mcp --agent first` speaks for, as `hand_out_token` picks it: the key the node made itself, else the
+/// first live one.
+fn first_live_agent() -> Option<agents::Agent> {
+    let now = store::now();
+    let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now && a.gateway.is_none()).collect();
+    live.iter().find(|a| a.auto).or_else(|| live.first()).cloned()
+}
+
+/// The first agent's name when connecting a client would hand out its token for the first time, which the owner is asked
+/// about (`commands::asks_the_owner`); `None` when its grant is already there or the root key is in a plain file.
+fn connect_needs_yes() -> Option<String> {
+    if root_in_file() {
+        return None;
+    }
+    match first_live_agent() {
+        Some(a) if agents::read_grant(a.index).is_some() && std::fs::read_to_string(agents::first_path()).ok().and_then(|f| f.trim().parse::<u32>().ok()) == Some(a.index) => None,
+        Some(a) => Some(a.name),
+        None => Some(agents::FIRST.to_string()),
+    }
+}
+
+/// Connects the named clients: the first agent's grant is written (the owner's yes was asked for before this ran), then
+/// `connect::connect` checks the entry answers and writes each client's config.
+async fn agent_connect(node: St<'_>, ids: Vec<String>) -> Result<serde_json::Value, String> {
+    let chosen = ids.iter().map(|i| connect::Client::from_id(i).ok_or_else(|| format!("{}: not a client Unbrowse connects", i.chars().take(40).collect::<String>()))).collect::<Result<Vec<_>, _>>()?;
+    if chosen.is_empty() {
+        return Err("name the clients to connect".into());
+    }
+    let keys = node.key()?;
+    let agent = match first_live_agent() {
+        Some(a) => a,
+        None => agents::ensure_first(keys, node.info.api_port)?.ok_or("this node has no live agent key: add one in Money, Agents, then connect")?,
+    };
+    let root = unbrowse_core::RootKey::load(keys).map_err(|e| format!("couldn't read the node's root key: {e}"))?;
+    agents::write_grant(agent.index, &agents::token_of(&root, &agent), true)?;
+    let (base, entry) = client_entry(node);
+    let outcomes = tokio::task::spawn_blocking(move || {
+        let m = legacy::Machine::here(&base);
+        connect::connect(&m, &chosen, &entry, &connect_records(), &connect::stamp(store::now()), connect::find_claude(&m).as_deref(), &mut connect::verify)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let done: Vec<&str> = outcomes.iter().filter(|o| o.ok).map(|o| o.name).collect();
+    if !done.is_empty() {
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: "You".into(),
+            site: "This node".into(),
+            what: format!("Connected {} as {}", done.join(", "), agent.name),
+            kind: "key".into(),
+            result: "done".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: None,
+        });
+    }
+    Ok(serde_json::json!({ "results": outcomes }))
+}
+
+async fn agent_connect_undo() -> Result<serde_json::Value, String> {
+    let restored = tokio::task::spawn_blocking(|| connect::undo(&connect_records())).await.map_err(|e| e.to_string())??;
+    Ok(serde_json::json!({ "restored": restored.into_iter().map(|(c, p)| serde_json::json!({ "id": c.id(), "name": c.name(), "path": p.display().to_string() })).collect::<Vec<_>>() }))
+}
+
 /// Why an agent's token wasn't handed out.
 #[derive(Debug)]
 enum Handout {
@@ -2381,6 +2470,42 @@ const AGENT_USER_USAGE: &str = "usage: unbrowse-node agent-user install [--agent
        unbrowse-node agent-user run -- <program> [args…]                            run an agent (claude, codex, a script) as that user
        unbrowse-node agent-user status                                             check, as that user, that none of the owner's secrets can be read
        unbrowse-node agent-user remove [--yes]                                     remove the user and its home";
+
+const LEARN_WALK_USAGE: &str = "usage: UNBROWSE_LAB=1 unbrowse-node learn-walk <capture.jsonl> <url> <goal>";
+
+/// The lab's own words, for measuring the engine, not for owners: run only with `UNBROWSE_LAB=1`, and left out of
+/// `NODE_COMMAND_WORDS`, `--help` and the SDKs' command tables. Without it the word is a command the node doesn't have.
+/// `None` when the words aren't a lab command (or the lab is off); `Some(code)` when one ran.
+fn lab_cli(args: &[String]) -> Option<i32> {
+    if !std::env::var("UNBROWSE_LAB").is_ok_and(|v| v.trim() == "1") {
+        return None;
+    }
+    match args.get(1).map(String::as_str) {
+        Some("learn-walk") => Some(learn_walk_cli(&args[2..])),
+        _ => None,
+    }
+}
+
+/// `UNBROWSE_LAB=1 unbrowse-node learn-walk <capture.jsonl> <url> <goal>`: learn the goal's route from a walk kept on
+/// disk, with no browser and no site asked (`learn::learn_kept_walk`), and keep it in this home's routes. Prints the
+/// route's id. A fresh home learns it with an empty jar, so whatever answers the route afterwards answers from the
+/// route alone. The bank loop's measure (UNB-246, UNB-256); not an owner's command.
+fn learn_walk_cli(args: &[String]) -> i32 {
+    let [capture, url, goal] = args else {
+        eprintln!("{LEARN_WALK_USAGE}");
+        return 2;
+    };
+    match learn::learn_kept_walk(std::path::Path::new(capture), url, goal) {
+        Ok(route) => {
+            println!("{}", route.id);
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
 
 /// `unbrowse-node agent-user …`: agents as an OS user of their own (`agent_user`).
 fn agent_user_cli(args: &[String]) -> i32 {
@@ -4185,6 +4310,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("confirm") {
         std::process::exit(confirm_cli(&args[2..]));
     }
+    if let Some(code) = lab_cli(&args) {
+        std::process::exit(code);
+    }
     if args.get(1).map(String::as_str) == Some("agent-user") {
         std::process::exit(agent_user_cli(&args[2..]));
     }
@@ -4375,6 +4503,8 @@ fn main() {
         tokio::spawn(sync::keep_running("remote", move || remote::keep_attached(remote.clone())));
         // A sign-in with a kept passkey that waits on the owner's yes asks them as any ask does (`passkey`).
         passkey::set_node(node.clone());
+        // A sign-in's own request, read from the owner's browsing, is sealed in the vault under the node's key (`setups`).
+        setups::set_node(node.clone());
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
         // batched, always inside the payer's window). Each step that can fail at boot is tried again until it
         // works, so a node that booted while its chain didn't answer comes all the way up once it does.

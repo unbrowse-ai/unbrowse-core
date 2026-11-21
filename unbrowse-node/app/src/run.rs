@@ -600,7 +600,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         // Whether the call went through a sign-in or a choice: its own answer is what says that took.
         let signed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut chose = false;
-        let mut client = client.with_sign_in(if own { crate::setups::signing_in(site.clone(), root_host.clone(), who.to_string(), node.clone(), signed.clone()) } else { None });
+        // Whether the sign-in's own request carried the login in this call and the site didn't take it: nothing types
+        // it again behind that.
+        let spent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut client = client.with_sign_in(if own { crate::setups::signing_in(site.clone(), root_host.clone(), who.to_string(), node.clone(), signed.clone(), spent.clone()) } else { None });
+        // The sign-in's own request, where the node holds it: the owner's sign-in made again for the agent's request,
+        // kept with the choices a site asks again (`own_asks::Ask::Setups`).
+        client = client.with_plain_sign_in(if own && !crate::learn::own_asks::held(crate::learn::own_asks::Ask::Setups) { crate::setups::signing_in_plainly(site.clone(), root_host.clone(), who.to_string(), node.clone(), signed.clone(), spent) } else { None });
         // What the node can do against a wall that the client can't (`clearance`): for its own routes only.
         if own {
             client = client.with_clearer(unbrowse_learn::refusal::Source::OwnerSession, crate::clearance::owners_session(root_host.clone(), who.to_string(), node.clone()));
@@ -667,6 +673,11 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             eprintln!("   [call] {}: ran {}", route.id, if answered_by.ran_body() { "the body it was learned as by example" } else { "its graph, the body beside it" });
         }
         browser_used = answered_by.used_browser();
+        // The node's own call, with no browser, is a request apart from every walk: what its answer says again is what
+        // the site says each time it is asked, and no walk's session (`session_held::said_again`).
+        if let (false, Ok(told)) = (browser_used || chose || signed.load(std::sync::atomic::Ordering::Relaxed), &answer) {
+            crate::session_held::said_again(told);
+        }
         fell_back = answered_by.fell_back();
         unheld = answered_by.unheld();
         made = answered_by.made().clone();
@@ -1569,8 +1580,12 @@ pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Valu
 /// An answer the browser got for `route`'s ask with `values` (a confirming browse's, `learn::confirm`), as a call of
 /// the route hands its answer back: the fields shown are the route's, else the ones its answer's own shape names for
 /// what was asked (`fields::defaults_on`), and an answer over `REPLY_BUDGET` is cut, saying so. Nothing is asked of
-/// the site; what the ask cost is written by `served_by_the_browser`.
-pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], v: serde_json::Value) -> serde_json::Value {
+/// the site; what the ask cost is written by `served_by_the_browser`. The reply is a whole `CallResult`, as
+/// agent-api.json publishes it: `ms` is the ask's time to this answer, nothing was paid, and `browser` says whether
+/// the browser answered (a walk or a confirming browse) or the route's own call did. It once said that in an
+/// `answered_by` the schema never published, and left out `ms`, `paid_usdc`, `paid_unb`, `possible_commit` and
+/// `retry`: every learned `unbrowse_do` broke its schema (QA's MCP check, UNB-235).
+pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], v: serde_json::Value, ms: u64, browser: bool) -> serde_json::Value {
     let all = unbrowse_learn::fields::paths(&v);
     let held = !route.fields.is_empty()
         && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len()
@@ -1587,7 +1602,7 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
     let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
     let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
     let truncated = cut.map(|cut| Truncated::of(&route.id, cut, None));
-    serde_json::json!({ "ok": true, "data": v, "error": null, "truncated": truncated, "fields": shown, "answered_by": "the browser's walk for this value" })
+    serde_json::json!({ "ok": true, "ms": ms, "data": v, "error": null, "paid_usdc": null, "paid_unb": null, "possible_commit": false, "retry": null, "truncated": truncated, "fields": shown, "browser": browser })
 }
 
 /// `answer` as a reply of `route` shows it, its fields already read: its `defaults` and the fields the caller asked

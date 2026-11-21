@@ -1,3 +1,6 @@
+# Every job here runs on a fresh GitHub-hosted machine, never on the local runner pool (UNB-166): the pool runs
+# pull-request code and shares a cargo cache across jobs, so nothing built or signed for users runs there.
+#
 # The programs for every machine (the Mac app on Apple silicon and Intel, Linux on x64 and arm64, Windows on x64) and
 # `unbrowse` for npm and PyPI, for each of the three places a commit goes (CONTRIBUTING.md, "Branches and releases"); the
 # version is the ref's (.github/scripts/release-version.sh):
@@ -58,7 +61,7 @@ jobs:
       github.event_name == 'workflow_dispatch' && inputs.next_to == '' || github.event_name == 'push' ||
       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.free.outputs.version }}
       sha: ${{ steps.next.outputs.sha }}
@@ -132,14 +135,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: darwin-arm64, runner: blacksmith-6vcpu-macos-latest }
-          # Blacksmith has no Intel Macs, so the x64 Mac build stays on GitHub's (billed); moving it means cross-building
+          - { platform: darwin-arm64, runner: macos-15 }
+          # No local Intel Mac, so the x64 Mac build runs on GitHub's (billed); moving it means cross-building
           # on Apple silicon (cargo --target x86_64-apple-darwin, the window's Zig target, package-macos.sh's arch).
           - { platform: darwin-x64, runner: macos-15-intel }
           # Ubuntu 22.04's glibc (2.35) is the oldest a Linux machine needs; the wheels are tagged for it.
-          - { platform: linux-x64, runner: blacksmith-4vcpu-ubuntu-2204 }
-          - { platform: linux-arm64, runner: blacksmith-4vcpu-ubuntu-2204-arm }
-          - { platform: win32-x64, runner: blacksmith-4vcpu-windows-2025 }
+          - { platform: linux-x64, runner: ubuntu-22.04 }
+          - { platform: linux-arm64, runner: ubuntu-22.04-arm }
+          - { platform: win32-x64, runner: windows-2025 }
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -250,7 +253,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: darwin-arm64, runner: blacksmith-6vcpu-macos-latest }
+          - { platform: darwin-arm64, runner: macos-15 }
           - { platform: darwin-x64, runner: macos-15-intel }
     runs-on: ${{ matrix.runner }}
     environment: release
@@ -302,6 +305,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          MACOS_ALLOW_UNNOTARIZED: ${{ vars.MACOS_ALLOW_UNNOTARIZED }}
         run: |
           # A production release is never signed ad hoc: an ad hoc build is quarantined on every machine that downloads it,
           # and its programs' code identity changes every build, which the Keychain rule for the node's key checks
@@ -328,6 +332,9 @@ jobs:
           fi
           mkdir -p dist
           sh .github/scripts/package-macos.sh "$VERSION" dist
+          # The disk image as an owner gets it (UNB-266): mounted, the app copied out, its node started, the window's
+          # Connect sent, and every client's entry answering with the node's tools. Prints MAC_INSTALL_E2E_OK.
+          sh unbrowse-node/scripts/install-e2e.sh --dmg dist/Unbrowse-"$VERSION"-macos-*.dmg
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: programs-${{ matrix.platform }}
@@ -347,7 +354,7 @@ jobs:
       programs: ${{ steps.programs.outputs.programs }}
     needs: [version, programs, mac-sign]
     if: needs.version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -397,7 +404,7 @@ jobs:
     name: Sign the manifest
     needs: [version, platforms]
     if: needs.version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -438,7 +445,7 @@ jobs:
       files: ${{ steps.hashes.outputs.files }}
     needs: [version, platforms, sign-manifest]
     if: needs.version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -494,7 +501,7 @@ jobs:
     name: Sign package hashes
     needs: [version, sdks]
     if: needs.version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -528,7 +535,7 @@ jobs:
     needs: [version, sdks, sign-artifacts, platforms]
     # A staging build goes to npm's `staging` tag alone: no node updates to it.
     if: needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     environment: release
     outputs:
       targets_changed: ${{ steps.sign.outputs.targets_changed }}
@@ -602,7 +609,7 @@ jobs:
     name: Co-sign changed targets
     needs: [version, sign-updates, sdks, sign-artifacts]
     if: needs.sign-updates.outputs.cosign_required == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     environment: targets-cosign
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -646,7 +653,7 @@ jobs:
     outputs:
       updates: ${{ steps.updates.outputs.updates }}
     if: always() && needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging' && needs.sdks.result == 'success' && needs.sign-updates.result == 'success' && needs.sign-updates.outputs.published == 'true' && (needs.cosign-updates.result == 'success' || needs.cosign-updates.result == 'skipped')
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -688,7 +695,7 @@ jobs:
     name: Release
     needs: [version, programs, platforms, sdks, pack-updates, sign-artifacts, npm]
     if: ${{ !cancelled() && !failure() && needs.version.outputs.channel == 'production' && inputs.dry_run != true }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
@@ -738,9 +745,12 @@ jobs:
       - name: Tag and publish
         env:
           NOTARIZED: ${{ vars.MACOS_NOTARIZED }}
+          CHANNEL: ${{ needs.version.outputs.channel }}
+          ALLOW_UNNOTARIZED: ${{ vars.MACOS_ALLOW_UNNOTARIZED }}
         run: |
-          # The Mac app is notarized when the repository's MACOS_NOTARIZED variable says so (set it with the Developer ID
-          # and notary secrets); until then macOS asks its owner to open it once by hand.
+          # A production Mac app is notarized, or package-macos.sh stopped the release (unless MACOS_ALLOW_UNNOTARIZED
+          # let it through); another channel's is when the repository's MACOS_NOTARIZED variable says so.
+          if [ "$CHANNEL" = production ] && [ "$ALLOW_UNNOTARIZED" != true ]; then NOTARIZED=true; fi
           if [ "$NOTARIZED" = true ]; then
             MAC_TRUST="It is signed with Unbrowse's Developer ID and notarized by Apple, so it opens like any app."
           else
@@ -748,7 +758,7 @@ jobs:
           the app for malware. Open it once by hand: in Applications, right-click (or Control-click) Unbrowse and choose
           Open, then Open again. On macOS 15 (Sequoia) or later that no longer offers Open: after the warning, go to
           System Settings > Privacy & Security, scroll to Security, click Open Anyway beside \"Unbrowse was blocked\",
-          and confirm. From a terminal, \`xattr -dr com.apple.quarantine /Applications/Unbrowse.app\` does the same."
+          and confirm."
           fi
           cd dist
           # The newest Mac app at a name that stays: releases/latest/download/Unbrowse-macos-<arch>.dmg.

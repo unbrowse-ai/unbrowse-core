@@ -478,7 +478,9 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "to_y": { "type": "number" },
                 "text": { "type": "string" },
                 "key": { "type": "string", "enum": ["Enter", "Tab", "Escape", "Backspace"] },
-                "ms": { "type": "integer" }
+                "ms": { "type": "integer" },
+                "quick": { "type": "boolean", "description": "A hand step (click/drag/type/press) lands with no picture or page read after it: for beating a short challenge timer when the caller already holds the grid. Read the page with a look afterwards." },
+                "steps": { "type": "array", "items": { "type": "object" }, "description": "A batch of hand steps ({action,x,y,...}) landed over ONE browser attachment with no picture between: a captcha grid's clicks + Confirm inside a short timer. Overrides action." }
             },
             "required": ["action"]
         }),
@@ -492,6 +494,8 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 args.get("to_x").and_then(Value::as_f64), args.get("to_y").and_then(Value::as_f64),
                 args.get("text").and_then(Value::as_str).map(String::from), args.get("key").and_then(Value::as_str).map(String::from),
                 args.get("ms").and_then(Value::as_u64),
+                args.get("quick").and_then(Value::as_bool).unwrap_or(false),
+                args.get("steps").and_then(Value::as_array).cloned().unwrap_or_default(),
             ).await
         }),
     },
@@ -796,14 +800,19 @@ async fn unsaid_session(r: Result<Value, Fail>) -> Result<Value, Fail> {
     // reads the owner's real jars or asks the owner's running browsers.
     #[cfg(test)]
     let home = crate::store::home();
+    // What a walk was handed and the answer says is first asked of its page again, plainly
+    // (`session_held::ask_again`): what the site says to a request with no session is the page's own, and is not masked.
     let read = move || {
         #[cfg(test)]
         crate::store::use_home(&home);
-        crate::session_held::read()
+        if let Ok(v) = &r {
+            crate::session_held::ask_again(v);
+        }
+        (crate::session_held::read(), r)
     };
-    let held = match tokio::task::spawn_blocking(read).await {
-        Ok(Ok(held)) => held,
-        Ok(Err(why)) => return Err((StatusCode::SERVICE_UNAVAILABLE, why)),
+    let (held, r) = match tokio::task::spawn_blocking(read).await {
+        Ok((Ok(held), r)) => (held, r),
+        Ok((Err(why), _)) => return Err((StatusCode::SERVICE_UNAVAILABLE, why)),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     };
     match r {
