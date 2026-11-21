@@ -153,6 +153,8 @@ jobs:
           shots="$RUNNER_TEMP/check/shots"
           mkdir -p "$shots"
           drew=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window.png" > "$RUNNER_TEMP/check/window.log" 2>&1 && drew=pass
+          # A new node opens on its terms: the owner reads them and presses Open my node, then the node is there.
+          opened=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window-open-my-node.png" "click:Open my node;live:4" >> "$RUNNER_TEMP/check/window.log" 2>&1 && opened=pass
           clicked=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window-vault.png" "click:Vault;live:2" >> "$RUNNER_TEMP/check/window.log" 2>&1 && clicked=pass
           size=$(wc -c < "$shots/window.png" 2>/dev/null || echo 0)
           {
@@ -161,10 +163,11 @@ jobs:
             echo "| Step | Result | Note |"
             echo "| --- | --- | --- |"
             echo "| opens on this node and draws | $drew | window.png, $size bytes |"
+            echo "| its terms, then Open my node opens the node | $opened | window-open-my-node.png |"
             echo "| a click on Vault in the sidebar shows the Vault screen | $clicked | window-vault.png |"
           } > "$RUNNER_TEMP/check/window.md"
           cat "$RUNNER_TEMP/check/window.md" "$RUNNER_TEMP/check/window.log"
-          [ "$drew" = pass ] && [ "$clicked" = pass ]
+          [ "$drew" = pass ] && [ "$opened" = pass ] && [ "$clicked" = pass ]
       - name: Collect the node's log
         if: always()
         run: cp "$UNBROWSE_HOME/node.log" "$RUNNER_TEMP/check/node.log" 2>/dev/null || true
