@@ -100,6 +100,9 @@ pub struct RouteClient {
     /// Signs the site in again in its browser, handing back the session that earned: tried before a re-walk when an
     /// answer says the session is gone, since a walk signed out can only learn the signed-out page.
     sign_in: Option<SignIn>,
+    /// Signs the site in again by the sign-in's own request, with no browser, handing back the session that earned
+    /// (`with_plain_sign_in`): tried as soon as an answer says the session is gone, before anything that opens a browser.
+    plain_sign_in: Option<SignIn>,
     /// What the node around this client can do against a wall that the client can't do itself: take in the owner's own
     /// browser session, ask a solver, ask the owner (`with_clearer`). Each is tried where the wall's own list names
     /// it (`refusal::Wall::sources`), in that list's order.
@@ -142,7 +145,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, clearers: Vec::new(), body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), unheld: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, learn_again: false, drifted: None, heal_held: false, #[cfg(test)] wire: None }
+        Self { cdp: None, frames: None, sign_in: None, plain_sign_in: None, clearers: Vec::new(), body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), unheld: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, learn_again: false, drifted: None, heal_held: false, #[cfg(test)] wire: None }
     }
 
     /// A call that, where the site drifted (`a_drift`), does not heal the route in place: no browser re-walks the
@@ -344,6 +347,13 @@ impl RouteClient {
     /// browser, and the owner's login is never spent on someone else's route.
     pub fn with_sign_in(mut self, sign_in: Option<SignIn>) -> Self {
         self.sign_in = sign_in.filter(|_| self.egress == crate::egress::Egress::Own);
+        self
+    }
+
+    /// How to sign the site in again with no browser: the sign-in's own request, as the node kept it from the walk
+    /// that signed in. Held to routes this node learned itself, as `with_sign_in` is.
+    pub fn with_plain_sign_in(mut self, sign_in: Option<SignIn>) -> Self {
+        self.plain_sign_in = sign_in.filter(|_| self.egress == crate::egress::Egress::Own);
         self
     }
 
@@ -1143,6 +1153,19 @@ impl RouteClient {
                 _ => "unconfirmed",
             });
             return (first, first_ledger);
+        }
+        // An answer that says the session is gone, on a site whose sign-in the node holds as a request of its own: that
+        // request is sent, with no browser, and the call made again on the session it earned. It is the owner's own
+        // sign-in made again for the agent's own request, as a choice the site asks again is (`setups`), not a mend of
+        // the route: it is tried where a heal is held and where no browser may open. Sent once, whatever comes of it.
+        if first.as_ref().err().is_some_and(session_gone) {
+            if let Some(jar) = self.plain_sign_in.as_mut().and_then(|sign_in| sign_in()) {
+                self.jar.extend(jar);
+                let (again, ledger) = self.run(inputs);
+                if again.is_ok() || ledger.retry(self.writes) != Retry::AsIs {
+                    return (again, ledger);
+                }
+            }
         }
         // Held, nothing of the node's own mends the call: it fails as it failed (`holding_the_heal`).
         if self.heal_held {

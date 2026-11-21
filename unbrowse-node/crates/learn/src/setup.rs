@@ -73,6 +73,13 @@ pub struct Setup {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earns: Vec<String>,
     pub steps: Vec<Step>,
+    /// A sign-in's own requests, as a graph (`graph::Graph`, written as JSON): the request that sent the login the
+    /// vault typed, and the steps it reads from (the sign-in page's token, a cookie set before it). The login is in it
+    /// only by its vault name, the default of a secret input, as the walk's record writes it. A node sends this with no
+    /// browser before it runs `steps` in one. None where the walk shows no such request, or one only a page's own code
+    /// can make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<serde_json::Value>,
 }
 
 impl Setup {
@@ -149,7 +156,32 @@ fn sign_in(session: &Session, site: &str) -> Option<Setup> {
             }
         }
     }
-    Some(Setup { kind: Kind::SignIn, page, asks: None, earns: Vec::new(), steps: steps_of(&actions[opened + 1..=sent])? })
+    Some(Setup { kind: Kind::SignIn, page, asks: None, earns: Vec::new(), steps: steps_of(&actions[opened + 1..=sent])?, native: native_sign_in(session, site, time) })
+}
+
+/// The sign-in's own requests as a graph, read from the walk: the first request after the login was typed (`typed`)
+/// that changes the site, on the site, and carries the login by its vault name (what the walk's record writes where
+/// the password went), with the steps it reads from. Told by what the request did, never by its address. None when no
+/// request carried it, when a step of it is the page's own code's to make (only a browser sends that), or when it sends
+/// a secret the vault can't fill again: then the sign-in is the steps alone.
+fn native_sign_in(session: &Session, site: &str, typed: f64) -> Option<serde_json::Value> {
+    use crate::graph::Class;
+    let trace = &session.trace;
+    let logins: Vec<&str> = session.actions.iter().filter(|a| a.secret).filter_map(|a| a.value.as_deref()).filter(|v| is_vault(v)).collect();
+    let carries = |e: &crate::trace::Exchange| logins.iter().any(|l| crate::trace::carries_text(e.url.query().unwrap_or_default(), l) || e.request_body.as_deref().is_some_and(|b| crate::trace::carries_text(b, l)));
+    let sent = (0..trace.exchanges.len()).find(|&i| {
+        let e = &trace.exchanges[i];
+        session.time_of(i) > typed && !matches!(e.method.as_str(), "GET" | "HEAD") && e.url.host_str().is_some_and(|h| on_site(h, site)) && carries(e)
+    })?;
+    let target = &trace.exchanges[sent];
+    let graph = crate::graph::build(std::slice::from_ref(trace), |e| e.method == target.method && e.url == target.url && e.request_body == target.request_body).ok()?;
+    let secrets: Vec<&Class> = graph.steps.iter().flat_map(|s| &s.fields).map(|f| &f.class).filter(|c| matches!(c, Class::Input { secret: true, .. })).collect();
+    let from_the_vault = |c: &&Class| matches!(c, Class::Input { default: Some(d), .. } if is_vault(d));
+    let sends_it = graph.steps.last().is_some_and(|s| s.fields.iter().any(|f| from_the_vault(&&f.class)));
+    if !sends_it || !secrets.iter().all(from_the_vault) || graph.steps.iter().any(|s| s.is_page_signed()) {
+        return None;
+    }
+    serde_json::to_value(&graph).ok()
 }
 
 /// Whether an exchange loaded the tab's page. A browsing log may not mark frames, so a frame's own document reads as a
@@ -195,7 +227,7 @@ fn choices(session: &Session, site: &str) -> Vec<Setup> {
             continue;
         }
         let Some(steps) = steps_of(&done) else { continue };
-        let setup = Setup { kind: Kind::Choice, page: trace.exchanges[asked].url.to_string(), asks: Some(asks), earns, steps };
+        let setup = Setup { kind: Kind::Choice, page: trace.exchanges[asked].url.to_string(), asks: Some(asks), earns, steps, native: None };
         out.retain(|s| !s.same_as(&setup));
         out.push(setup);
     }
@@ -226,7 +258,7 @@ fn choices(session: &Session, site: &str) -> Vec<Setup> {
             continue;
         }
         let Some(steps) = steps_of(&done) else { continue };
-        let setup = Setup { kind: Kind::Choice, page: trace.exchanges[on].url.to_string(), asks: None, earns, steps };
+        let setup = Setup { kind: Kind::Choice, page: trace.exchanges[on].url.to_string(), asks: None, earns, steps, native: None };
         out.retain(|s| !s.same_as(&setup));
         out.push(setup);
     }
@@ -526,7 +558,7 @@ mod tests {
 
     #[test]
     fn a_newer_setup_replaces_what_it_does_the_same_as() {
-        let setup = |page: &str, asks: Option<&str>, kind| Setup { kind, page: page.into(), asks: asks.map(String::from), earns: Vec::new(), steps: Vec::new() };
+        let setup = |page: &str, asks: Option<&str>, kind| Setup { kind, page: page.into(), asks: asks.map(String::from), earns: Vec::new(), native: None, steps: Vec::new() };
         let kept = vec![setup("/a", None, Kind::SignIn), setup("/b", Some("Ask"), Kind::Choice)];
         let merged = merge(kept, vec![setup("/c", None, Kind::SignIn)]);
         assert_eq!(merged.iter().map(|s| s.page.as_str()).collect::<Vec<_>>(), ["/b", "/c"]);

@@ -600,7 +600,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         // Whether the call went through a sign-in or a choice: its own answer is what says that took.
         let signed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut chose = false;
-        let mut client = client.with_sign_in(if own { crate::setups::signing_in(site.clone(), root_host.clone(), who.to_string(), node.clone(), signed.clone()) } else { None });
+        // Whether the sign-in's own request carried the login in this call and the site didn't take it: nothing types
+        // it again behind that.
+        let spent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut client = client.with_sign_in(if own { crate::setups::signing_in(site.clone(), root_host.clone(), who.to_string(), node.clone(), signed.clone(), spent.clone()) } else { None });
+        // The sign-in's own request, where the node holds it: the owner's sign-in made again for the agent's request,
+        // kept with the choices a site asks again (`own_asks::Ask::Setups`).
+        client = client.with_plain_sign_in(if own && !crate::learn::own_asks::held(crate::learn::own_asks::Ask::Setups) { crate::setups::signing_in_plainly(site.clone(), root_host.clone(), who.to_string(), node.clone(), signed.clone(), spent) } else { None });
         // What the node can do against a wall that the client can't (`clearance`): for its own routes only.
         if own {
             client = client.with_clearer(unbrowse_learn::refusal::Source::OwnerSession, crate::clearance::owners_session(root_host.clone(), who.to_string(), node.clone()));
