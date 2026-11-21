@@ -262,6 +262,12 @@ pub fn to_ai_friendly_error(error: &str) -> String {
         // expired; the generic message below would hide both.
         return error.to_string();
     }
+    if lower.contains("the script was given") {
+        // Unbrowse fork: a timed eval that ran out says how long it had and
+        // how to give it more (native/unbrowse/eval.rs); its "--timeout" is
+        // advice, not a page that may still be loading.
+        return error.to_string();
+    }
     if lower.contains("timeout") {
         return "Operation timed out. The page may still be loading or the element may not exist."
             .to_string();
@@ -3418,6 +3424,13 @@ mod tests {
             to_ai_friendly_error("Timeout waiting for element"),
             "Operation timed out. The page may still be loading or the element may not exist."
         );
+    }
+
+    /// Unbrowse fork: a timed eval that ran out keeps its own words (QA check 11).
+    #[test]
+    fn test_to_ai_friendly_error_keeps_a_timed_evals_words() {
+        let said = "the script was given 30 s and hadn't answered, so its answer was given up on (it may still be running in the page): return sooner, or give eval --timeout <ms> (up to 300000)";
+        assert_eq!(to_ai_friendly_error(said), said);
     }
 
     /// Load-state timeouts keep the state and budget they report instead of
