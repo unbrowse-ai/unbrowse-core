@@ -28,6 +28,7 @@ case "$os" in
       say INSTALL_OK
     else say "INSTALL_FAIL"; fail=1; fi
     open /Applications/Unbrowse.app
+    node=/Applications/Unbrowse.app/Contents/MacOS/unbrowse-node
     home=$HOME
     shot() { screencapture -x "$out/macos-$1.png"; }
     ;;
@@ -43,6 +44,7 @@ case "$os" in
     else say "INSTALL_FAIL"; ls -la "$LOCALAPPDATA/Programs/Unbrowse" 2>&1 | tee -a "$out/result.txt"; fail=1; fi
     # The Start menu entry, as a person clicks it.
     powershell -NoProfile -Command "Start-Process -FilePath \"\$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Unbrowse.lnk\""
+    node="$LOCALAPPDATA/Programs/Unbrowse/unbrowse-node.exe"
     home=$USERPROFILE
     shot() {
       powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \$b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \$i=New-Object System.Drawing.Bitmap \$b.Width,\$b.Height; [System.Drawing.Graphics]::FromImage(\$i).CopyFromScreen(\$b.Location,[System.Drawing.Point]::Empty,\$b.Size); \$i.Save('$(cygpath -w "$out")\\windows-$1.png')" || true
@@ -73,6 +75,7 @@ exec $exec_line
 EOF
     chmod +x "$session"
     (cd ~ && nohup dbus-run-session "$session" >"$out/window.log" 2>&1 &)
+    node=/usr/bin/unbrowse-node
     home=$HOME
     shot() { DISPLAY=:9 import -window root "$out/linux-$1.png" || true; }
     ;;
@@ -99,6 +102,12 @@ tools=$(grep -o '"name":"unbrowse_[a-z_]*"' "$out/mcp-tools.json" | sort -u | wc
 if grep -q '"serverInfo"' "$out/mcp-initialize.json" && grep -q '"unbrowse_do"' "$out/mcp-tools.json"; then
   say "LOCAL_MCP_OK: $tools tools at http://127.0.0.1:$port/mcp"
 else say "LOCAL_MCP_FAIL"; head -c 400 "$out/mcp-initialize.json" "$out/mcp-tools.json"; fail=1; fi
+
+# The screen after the terms, where a person connects their agents and the remote MCP address. A person presses "Open
+# my node"; the test accepts the terms with the node's own command instead (no clicks on a runner), then looks.
+"$node" terms accept >"$out/terms.txt" 2>&1 || true
+sleep 8
+shot after-terms
 
 [ "$fail" = 0 ] && say DEVICE_TEST_OK || say DEVICE_TEST_FAIL
 exit "$fail"
