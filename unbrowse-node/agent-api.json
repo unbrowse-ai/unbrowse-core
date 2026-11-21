@@ -8453,6 +8453,49 @@
       }
     },
     {
+      "command": "remote_check",
+      "description": "Checks this node's remote MCP address as an app would: asks the URL at the gateway for the node's tools, with the newest remote key when an app has signed in, and answers whether it reached the node, in words for the owner. Spends nothing and makes no key.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "apps": {
+            "type": "integer"
+          },
+          "tools": {
+            "type": "integer"
+          },
+          "said": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "url",
+          "apps",
+          "tools",
+          "said"
+        ]
+      },
+      "sdk": {
+        "ts": "checkRemote",
+        "py": "remote_check"
+      }
+    },
+    {
       "command": "remote_key_create",
       "description": "Makes a remote key for the gateway, which opens this node only through it, and answers its token once with how an MCP client uses it.",
       "input": {

@@ -1202,6 +1202,14 @@ class RemoteAnswersResult(_RemoteAnswersResultRequired, total=False):
     since: int
 
 
+class RemoteCheckResult(TypedDict):
+    ok: bool
+    url: Optional[str]
+    apps: int
+    tools: int
+    said: str
+
+
 class _ReportArgsRequired(TypedDict):
     kind: Literal["wrong_data", "false_success", "failed", "slow", "confusing", "other"]
     summary: str
@@ -2195,6 +2203,10 @@ class OwnerCommands:
     def remote_answers(self, on: Optional[bool] = None, via: Optional[str] = None) -> RemoteAnswersResult:
         """Whether an agent's ask for the owner (a sign-in, a two-step code) may be answered from another device through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner while such a device keeps calling this command with `via` (within 30 s), though no window is open on the machine, and `hands_answer` types the code they send into the page. Turning it on asks the owner first, in the node's dialog; off asks nothing. `on` sets it; null only reads it. `via` names the device that is there ("Telegram")."""
         return self.command("remote_answers", _args({}, on=on, via=via))
+
+    def remote_check(self) -> RemoteCheckResult:
+        """Checks this node's remote MCP address as an app would: asks the URL at the gateway for the node's tools, with the newest remote key when an app has signed in, and answers whether it reached the node, in words for the owner. Spends nothing and makes no key."""
+        return self.command("remote_check")
 
     def remote_key_create(self, name: Optional[str] = None) -> NewRemoteKey:
         """Makes a remote key for the gateway, which opens this node only through it, and answers its token once with how an MCP client uses it."""

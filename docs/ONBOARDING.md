@@ -15,7 +15,12 @@ an ordinary Arc wallet (§1). It joins the network with that wallet; nobody sign
    (`agents::ensure_first`), so `unbrowse connect` works at once: `npm i -g unbrowse && unbrowse connect`. On a Mac
    the disk image needs no terminal: the app is dragged to Applications, and the window's Connect screen writes Claude
    Code, Claude Desktop, Cursor and Codex (`agent_connect`, `connect.rs`) with `<app>/Contents/MacOS/unb mcp --agent
-   first`, which starts the node when a client opens it ([design](design/mac-installer.md)).
+   first`, which starts the node when a client opens it ([design](design/mac-installer.md)). Under its buttons,
+   "Use it from another computer" (also on Agent access) connects an app elsewhere (another computer, a phone, a
+   hosted chat) in four steps: turn on the node's address at unbrowse.ai (`remote_set`), copy it, add it to the app
+   (which signs in through the node, `remote.rs`), and Check, which asks the address for the node's tools as an app
+   would and says whether it reached the node (`remote_check`; tested against a stand-in gateway in CI and against
+   the live unbrowse.ai by `an_mcp_client_reaches_the_node_through_the_real_gateway_peer`).
 2. **Local, if the owner keeps it off.** With the peer network off (`unbrowse-node network off`, or "Keep my node off
    the network" in the window), and until the terms are acknowledged, the node learns and calls its owner's routes and shares nothing
    (`health::LOCAL`). Its chain work goes on: it still claims what its agents paid, and keeps its route coins

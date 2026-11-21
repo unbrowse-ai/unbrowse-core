@@ -2701,3 +2701,96 @@ test "the agent access screen lists the same clients with Connect and Undo, and 
     t.settle(1);
     try std.testing.expect(t.hasText("Put back Cursor."));
 }
+
+// ---------------------------------------------------------------- Using the node from another computer
+
+const remote_off = "{\"on\":false,\"public\":false,\"gateway\":\"https://unbrowse.ai\",\"url\":null,\"peer\":null,\"keys\":[]}";
+const remote_on = "{\"on\":true,\"public\":false,\"gateway\":\"https://unbrowse.ai\",\"url\":\"https://unbrowse.ai/p/12D3KooWB4EK16YiFhXzFEf1YHSoFrGWZ8by8UEXpxLDdgesTfc2/mcp\",\"peer\":\"12D3KooWB4EK16YiFhXzFEf1YHSoFrGWZ8by8UEXpxLDdgesTfc2\",\"keys\":[]}";
+
+test "the connect screen shows the remote address in four steps: turn on, copy, add to the app, check" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    putClients(a, clients_found);
+    a.store.put(.remote_status, remote_off);
+    var arena = scratch();
+    defer arena.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    t.settle(1);
+    // Closed until the owner opens it: the agents on this Mac come first.
+    try std.testing.expect(t.hasText("Connect your agents"));
+    try std.testing.expect(!t.hasText("Turn on your address"));
+    try t.clickText("Use it from another computer  ›");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Turn on your address"));
+    try std.testing.expect(t.containsText("through unbrowse.ai. Only apps you say yes to can use it."));
+    // Off: no address to copy yet, and nothing to check.
+    try std.testing.expect(!t.hasText("Copy your address") and !t.hasText("Check it works"));
+    a.setRemote(true);
+    try std.testing.expectEqualStrings("remote_set {\"on\":true}", a.store.lastLog());
+    answer(a, .remote_set, true, remote_on, arena.allocator());
+    a.store.put(.remote_status, remote_on);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Copy your address"));
+    try std.testing.expect(t.hasText("https://unbrowse.ai/p/12D3KooWB4EK16YiFhXzFEf1YHSoFrGWZ8by8UEXpxLDdgesTfc2/mcp"));
+    try std.testing.expect(t.hasText("Copy address"));
+    try std.testing.expect(t.hasText("Add it to your app"));
+    try std.testing.expect(t.containsText("When the app asks you to sign in, say yes on this computer."));
+    try std.testing.expect(t.hasText("Copy the line for Claude Code"));
+    try std.testing.expect(t.hasText("Check it works"));
+    snap(&t, "test-connect-remote");
+    // The steps run past this window: the page scrolls to the check.
+    try std.testing.expect(t.findText("Check").?.y > 780);
+    for (0..20) |_| t.scroll(590, 400, -40);
+    t.settle(1);
+    try std.testing.expect(t.findText("Check").?.y < 780);
+    try t.clickText("Check");
+    try std.testing.expectEqualStrings("remote_check {}", a.store.lastLog());
+    answer(a, .remote_check, true,
+        \\{"ok":true,"url":"https://unbrowse.ai/p/12D3KooWB4EK16YiFhXzFEf1YHSoFrGWZ8by8UEXpxLDdgesTfc2/mcp","apps":1,"tools":13,"said":"It works. The app you connected can reach this node through unbrowse.ai and use its 13 tools."}
+    , arena.allocator());
+    t.settle(1);
+    try std.testing.expect(t.hasText("It works. The app you connected can reach this node through unbrowse.ai and use its 13 tools."));
+    snap(&t, "test-connect-remote-works");
+    // A check that doesn't reach the node says so, in the node's words, where the success was.
+    answer(a, .remote_check, true,
+        \\{"ok":false,"url":null,"apps":0,"tools":0,"said":"unbrowse.ai can't reach this node yet. It connects a few seconds after the address is turned on, so check again in a moment."}
+    , arena.allocator());
+    t.settle(1);
+    try std.testing.expect(!t.containsText("It works."));
+    try std.testing.expect(t.hasText("unbrowse.ai can't reach this node yet. It connects a few seconds after the address is turned on, so check again in a moment."));
+    // The agents on this Mac are still one button away.
+    try std.testing.expect(t.hasText("Connect"));
+}
+
+test "the agent access screen has the same remote steps under its Connect and Undo" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    putClients(a, clients_one_connected);
+    a.store.put(.remote_status, remote_on);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
+    defer t.deinit();
+    a.go(.access);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Undo"));
+    try t.clickText("Use it from another computer  ›");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Copy your address"));
+    try std.testing.expect(t.hasText("Check it works"));
+}
+
+test "a gateway's host is what the remote steps name" {
+    const connect = @import("screens/connect.zig");
+    try std.testing.expectEqualStrings("unbrowse.ai", connect.hostOf("https://unbrowse.ai"));
+    try std.testing.expectEqualStrings("unbrowse.ai", connect.hostOf("https://unbrowse.ai/"));
+    try std.testing.expectEqualStrings("127.0.0.1:8787", connect.hostOf("http://127.0.0.1:8787"));
+    try std.testing.expectEqualStrings("unbrowse.ai", connect.hostOf(""));
+}

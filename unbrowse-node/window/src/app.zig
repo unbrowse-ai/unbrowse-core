@@ -156,6 +156,11 @@ pub const App = struct {
     clients_arena: ?std.heap.ArenaAllocator = null,
     client_list: []const types.AgentClient = &.{},
     clients_known: bool = false,
+    /// "Use it from another computer" opened under the agent list, and what the last check of the remote address found:
+    /// null until the owner checks, then whether it reached the node, in the node's words.
+    remote_open: bool = false,
+    remote_ok: ?bool = null,
+    remote_said: Text = .{},
 
     /// Where the window's own program runs from, and whether this is a Mac: a window run from the disk image is shown
     /// only the Move to Applications screen (`mustMove`). Tests set `mac` to try it on any machine.
@@ -542,6 +547,19 @@ pub const App = struct {
                 a.connect_undone = r.restored;
                 a.fetchClients();
             },
+            .remote_set => {
+                a.remote_ok = null;
+                a.store.fetch(.remote_status);
+            },
+            .remote_check => {
+                const r = std.json.parseFromSliceLeaky(types.RemoteCheck, d.arena, d.text, types.parse_options) catch {
+                    a.fail("The node's answer couldn't be read.");
+                    return;
+                };
+                a.remote_ok = r.ok;
+                a.remote_said.set(r.said);
+                a.store.fetch(.remote_status);
+            },
             .call_route => {
                 if (!mine) return;
                 const r = std.json.parseFromSliceLeaky(types.CallResult, d.arena, d.text, types.parse_options) catch {
@@ -718,6 +736,28 @@ pub const App = struct {
         const io = a.io orelse return;
         std.Io.Dir.cwd().createDirPath(io, a.store.net.?.dir) catch {};
         std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "1\n" }) catch {};
+    }
+
+    // ---- using the node from another computer ----
+
+    /// Opens or closes "Use it from another computer", reading the remote address when it opens.
+    pub fn toggleRemote(a: *App) void {
+        a.remote_open = !a.remote_open;
+        if (a.remote_open) a.store.fetch(.remote_status);
+    }
+
+    /// Turns this node's remote MCP address at unbrowse.ai on or off. A check of the old setting no longer says anything.
+    pub fn setRemote(a: *App, on: bool) void {
+        a.err.len = 0;
+        a.remote_ok = null;
+        a.store.actWith(.remote_set, "remote_set", "remote_set", .{ .on = on });
+    }
+
+    /// Asks the node to try its remote address the way an app would (`remote_check`).
+    pub fn checkRemote(a: *App) void {
+        a.err.len = 0;
+        a.remote_ok = null;
+        a.store.actWith(.remote_check, "remote_check", "remote_check", struct {}{});
     }
 
     // ---- moving the app to Applications ----

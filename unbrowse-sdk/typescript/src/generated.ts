@@ -1406,6 +1406,10 @@ export interface OwnerCommandTypes {
     args: { on?: boolean | null; via?: string | null };
     result: { on: boolean; since?: number };
   };
+  remote_check: {
+    args: Record<string, never>;
+    result: { ok: boolean; url: string | null; apps: number; tools: number; said: string };
+  };
   remote_key_create: {
     args: { name?: string };
     result: NewRemoteKey;
@@ -2062,6 +2066,11 @@ export abstract class OwnerCommands {
   /** Whether an agent's ask for the owner (a sign-in, a two-step code) may be answered from another device through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner while such a device keeps calling this command with `via` (within 30 s), though no window is open on the machine, and `hands_answer` types the code they send into the page. Turning it on asks the owner first, in the node's dialog; off asks nothing. `on` sets it; null only reads it. `via` names the device that is there ("Telegram"). */
   remoteAnswers(on?: boolean | null, via?: string | null): Promise<{ on: boolean; since?: number }> {
     return this.command<OwnerResult<"remote_answers">>("remote_answers", { on, via });
+  }
+
+  /** Checks this node's remote MCP address as an app would: asks the URL at the gateway for the node's tools, with the newest remote key when an app has signed in, and answers whether it reached the node, in words for the owner. Spends nothing and makes no key. */
+  checkRemote(): Promise<{ ok: boolean; url: string | null; apps: number; tools: number; said: string }> {
+    return this.command<OwnerResult<"remote_check">>("remote_check");
   }
 
   /** Makes a remote key for the gateway, which opens this node only through it, and answers its token once with how an MCP client uses it. */

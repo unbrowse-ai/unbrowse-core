@@ -13,7 +13,8 @@ const App = @import("../app.zig").App;
 
 pub fn view(a: *App, c: *ui.Context) void {
     const x = look.x(c);
-    const page = ui.div(c).column().sizeFull().bg(x.canvas).px(32).pt(46).pb(28).itemsCenter();
+    // It scrolls: "Use it from another computer" opened runs past a short window.
+    const page = ui.div(c).column().sizeFull().bg(x.canvas).scrollY().px(32).pt(46).pb(28).itemsCenter();
     defer page.end();
     const col = ui.div(c).column().wFull().maxW(560).grow().gap(16);
     defer col.end();
@@ -34,7 +35,6 @@ pub fn view(a: *App, c: *ui.Context) void {
         defer sheet.end();
         list(a, c);
     }
-    remoteRow(a, c);
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
         const r = ui.div(c).row().wFull().gap(12).itemsCenter();
@@ -52,13 +52,88 @@ pub fn view(a: *App, c: *ui.Context) void {
             look.small(c, "You can connect them later on the Agent access screen.");
         }
     }
+    // Under the buttons, so opening it never pushes Connect off the screen.
+    remoteRow(a, c);
 }
 
-/// Where a later step adds the row "Use from another machine: remote MCP URL". It sits under the list on this screen,
-/// and the Agent access screen's panel may call it too.
+/// "Use it from another computer": this node's remote MCP address at unbrowse.ai, for an app on another computer, a
+/// phone or a hosted chat, in four steps an owner can follow top to bottom: turn the address on, copy it, add it to the
+/// app, check it works. Closed until the owner opens it, under the agent list here and on the Agent access screen.
 pub fn remoteRow(a: *App, c: *ui.Context) void {
-    _ = a;
-    _ = c;
+    if (look.ghost(c, if (a.remote_open) "Use it from another computer  ▾" else "Use it from another computer  ›", .{})) a.toggleRemote();
+    if (!a.remote_open) return;
+    const x = look.x(c);
+    const sheet = ui.div(c).column().wFull().minW(0).bg(c.theme.surface).border(x.frame).rounded(16).p(16).gap(14);
+    defer sheet.end();
+    const r = a.store.get(.remote_status) orelse return look.body(c, a.store.err(.remote_status) orelse "Reading…");
+    if (r.public) return look.body(c, "This node is a public peer: it answers anyone at the gateway, so it has no address of its own to connect.");
+    const host = hostOf(r.gateway);
+    {
+        const s = step(c, 1, "Turn on your address", c.print("Apps on another computer, your phone or a hosted chat reach this node through {s}. Only apps you say yes to can use it.", .{host}));
+        defer s.end();
+        var on = r.on;
+        if (look.toggle(c, &on)) a.setRemote(on);
+    }
+    const url = (if (r.on) r.url else null) orelse return;
+    {
+        const s = step(c, 2, "Copy your address", null);
+        defer s.end();
+        look.well(c, url);
+        if (look.secondary(c, "Copy address", .{})) copy(a, c, url);
+    }
+    {
+        const s = step(c, 3, "Add it to your app", "In Claude, add a custom connector and paste the address. In Cursor, ChatGPT or another app, add it as an MCP server. When the app asks you to sign in, say yes on this computer.");
+        defer s.end();
+        const line = c.print("claude mcp add --transport http unbrowse-remote {s}", .{url});
+        if (look.ghost(c, "Copy the line for Claude Code", .{})) copy(a, c, line);
+    }
+    {
+        const s = step(c, 4, "Check it works", null);
+        defer s.end();
+        if (look.secondary(c, "Check", .{ .loading = a.store.isBusy("remote_check") })) a.checkRemote();
+        if (a.remote_ok) |ok| {
+            if (ok) look.status(c, .ok, a.remote_said.get()) else look.failText(c, a.remote_said.get());
+        }
+    }
+}
+
+/// One numbered step of the remote row: its number, its name and what to do, with room under them for its control
+/// (draw it, then `end`).
+fn step(c: *ui.Context, n: u8, name: []const u8, what: ?[]const u8) Step {
+    const r = ui.div(c).row().wFull().gap(12).itemsStart();
+    {
+        const dot = ui.div(c).w(22).h(22).roundedFull().bg(look.x(c).selected).itemsCenter().justifyCenter();
+        defer dot.end();
+        ui.text(c, c.print("{d}", .{n}), .{ .size = 12, .weight = .semibold });
+    }
+    const col = ui.div(c).column().grow().minW(0).gap(6);
+    look.label(c, name);
+    if (what) |w| look.body(c, w);
+    return .{ .inner = col, .outer = r };
+}
+
+const Step = struct {
+    inner: ui.Div,
+    outer: ui.Div,
+    fn end(s: Step) void {
+        s.inner.end();
+        s.outer.end();
+    }
+};
+
+fn copy(a: *App, c: *ui.Context, s: []const u8) void {
+    c.clipboard.write(c.clipboard.ctx, s);
+    a.toaster.push(.{ .status = .success, .title = "Copied", .duration = 2 });
+}
+
+/// A gateway's host, as an owner reads it: `https://unbrowse.ai/` → `unbrowse.ai`.
+pub fn hostOf(gateway: []const u8) []const u8 {
+    var h = gateway;
+    for ([_][]const u8{ "https://", "http://" }) |p| if (std.mem.startsWith(u8, h, p)) {
+        h = h[p.len..];
+    };
+    if (std.mem.indexOfScalar(u8, h, '/')) |i| h = h[0..i];
+    return if (h.len == 0) "unbrowse.ai" else h;
 }
 
 /// Whether the last answer connected something, or something already was.

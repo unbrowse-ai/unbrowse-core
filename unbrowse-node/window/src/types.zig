@@ -371,6 +371,10 @@ pub const ConnectAnswer = struct { results: []const ConnectResult = &.{} };
 pub const UndoneClient = struct { id: []const u8 = "", name: []const u8 = "", path: []const u8 = "" };
 pub const UndoAnswer = struct { restored: []const UndoneClient = &.{} };
 
+/// What `remote_check` found: whether this node's remote MCP address reaches it through the gateway, the address, how
+/// many apps have signed in there, how many tools they see, and what it means in the owner's words.
+pub const RemoteCheck = struct { ok: bool = false, url: ?[]const u8 = null, apps: u32 = 0, tools: u32 = 0, said: []const u8 = "" };
+
 /// The node's resources the window reads, each a command with no arguments
 /// (activity takes its limit).
 pub const Res = enum {

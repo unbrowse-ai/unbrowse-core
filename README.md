@@ -50,7 +50,8 @@ default of a build from source, or a node whose `chain` setting is `devnet`.
   [Intel](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-x64.dmg), open it and
   drag Unbrowse onto Applications, then open it. After the terms, its "Connect your agents" screen lists the MCP
   clients on the Mac (Claude Code, Claude Desktop, Cursor, Codex) and Connect adds the node's server to each: no
-  terminal, Node or npm. Opened from the disk image itself, the app first offers to move itself to Applications. A
+  terminal, Node or npm. "Use it from another computer" on the same screen gives the node's address at unbrowse.ai
+  to paste into an app elsewhere, with a Check button that tells you whether it reaches your node. Opened from the disk image itself, the app first offers to move itself to Applications. A
   build that isn't notarized is stopped by macOS on its first launch: right-click it and choose Open, or on macOS 15
   and later, after the warning, System Settings > Privacy & Security > Open Anyway (production releases are notarized).
   `Unbrowse-<version>-macos-<arch>.zip` is the same app in a zip.

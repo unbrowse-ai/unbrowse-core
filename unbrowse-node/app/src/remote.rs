@@ -658,6 +658,80 @@ pub fn revoke_all() -> Result<Value, String> {
     Ok(status())
 }
 
+/// What the connection check sends when no app has signed in yet: no key opens anything with it, so only the node
+/// itself can answer it, and its refusal (`NOT_THIS_GATEWAY`) proves the address reaches the node.
+const CHECK_BEARER: &str = "unbrowse-connection-check";
+/// How long the connection check waits for the gateway.
+const CHECK_WAIT: Duration = Duration::from_secs(20);
+
+/// Checks this node's remote MCP address the way an app would (`remote_check`): it asks the URL at the gateway for
+/// the node's tools, with the newest remote key when an app has one, and says what happened in words for the owner.
+/// `ok` means the address reaches this node through the gateway. Nothing is spent and nothing is made: a list of tools
+/// is no call, and without a key the node's own refusal is the proof.
+pub async fn check(node: &Node) -> Value {
+    let r = Remote::load();
+    let host = r.host().unwrap_or_else(|| "the gateway".into());
+    let keys = r.arrival().map(|a| live_keys(&a)).unwrap_or_default();
+    let apps = keys.len();
+    let url = r.url();
+    let answer = |ok: bool, tools: usize, said: String| json!({ "ok": ok, "url": url, "apps": apps, "tools": tools, "said": said });
+    if r.public {
+        return answer(false, 0, "This node is a public peer: it answers anyone at the gateway, so there is no address of its own to check.".into());
+    }
+    let Some(to) = url.clone().filter(|_| r.on) else {
+        return answer(false, 0, "Your remote address is off. Turn it on first.".into());
+    };
+    let token = keys.iter().max_by_key(|k| k.index).and_then(|k| unbrowse_core::RootKey::load(node.keys.as_ref()).ok().map(|root| agents::token_of(&root, k)));
+    let keyed = token.is_some();
+    let client = match reqwest::Client::builder().timeout(CHECK_WAIT).build() {
+        Ok(c) => c,
+        Err(e) => return answer(false, 0, format!("The check couldn't start: {e}")),
+    };
+    let sent = client
+        .post(&to)
+        .header("authorization", format!("Bearer {}", token.as_deref().unwrap_or(CHECK_BEARER)))
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .send()
+        .await;
+    let (ok, tools, said) = match sent {
+        Err(e) if e.is_timeout() => (false, 0, format!("{host} didn't answer within {} seconds. Check that this computer is online, then try again.", CHECK_WAIT.as_secs())),
+        Err(_) => (false, 0, format!("This computer couldn't reach {host}. Check that it is online, then try again.")),
+        Ok(res) => {
+            let status = res.status().as_u16();
+            let body = res.text().await.unwrap_or_default();
+            read_check(&host, status, &body, keyed, apps)
+        }
+    };
+    answer(ok, tools, said)
+}
+
+/// What one answer to the connection check means, in the owner's words: whether the address reached this node, how
+/// many tools an app sees there, and what to do next.
+fn read_check(host: &str, status: u16, body: &str, keyed: bool, apps: usize) -> (bool, usize, String) {
+    // The gateway answers an event stream when the node's answer is one; the message is on its `data:` line.
+    let said: Value = serde_json::from_str(body)
+        .ok()
+        .or_else(|| body.lines().filter_map(|l| l.strip_prefix("data:")).find_map(|d| serde_json::from_str(d.trim()).ok()))
+        .unwrap_or(Value::Null);
+    let message = said.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();
+    let tools = said.pointer("/result/tools").and_then(Value::as_array).map(Vec::len);
+    match (status, tools) {
+        (200, Some(n)) if n > 0 => {
+            let who = if apps == 1 { "The app you connected".to_string() } else { format!("Your {apps} connected apps") };
+            (true, n, format!("It works. {who} can reach this node through {host} and use its {n} tools."))
+        }
+        // Only the node says this: the gateway passed the ask on, so the address reaches it.
+        (401, _) if message == NOT_THIS_GATEWAY && !keyed => {
+            (true, 0, format!("It works: {host} reaches this node. No app has signed in yet. Add the address to your app, and say yes here when it asks."))
+        }
+        (401, _) if message == NOT_THIS_GATEWAY => (true, 0, format!("{host} reaches this node, but the key it was checked with is no longer accepted. Connect your app again.")),
+        (503, _) => (false, 0, format!("{host} can't reach this node yet. It connects a few seconds after the address is turned on, so check again in a moment.")),
+        _ if !message.is_empty() => (false, 0, format!("{host} answered: {message}")),
+        _ => (false, 0, format!("{host} answered something unexpected (status {status}). Try again in a moment.")),
+    }
+}
+
 /// `unbrowse-node remote …`: this node's own remote MCP URL.
 ///
 ///   unbrowse-node remote                    on or off, and the URL
@@ -1215,10 +1289,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// What each answer to the connection check means: the node's tools, the node's own refusal of a check with no
+    /// key (which proves the address reaches it), the gateway with no link to the node, and anything else.
+    #[test]
+    fn the_connection_check_reads_each_answer_in_plain_words() {
+        let tools = json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": [{ "name": "unbrowse_do" }, { "name": "unbrowse_call" }] } }).to_string();
+        let (ok, n, said) = read_check("unbrowse.ai", 200, &tools, true, 1);
+        assert!(ok && n == 2 && said.starts_with("It works. The app you connected can reach this node through unbrowse.ai"), "{said}");
+        let streamed = format!("event: message\ndata: {tools}\n\n");
+        assert_eq!(read_check("unbrowse.ai", 200, &streamed, true, 2).1, 2, "an event stream is read too");
+        let refused = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32001, "message": NOT_THIS_GATEWAY } }).to_string();
+        let (ok, _, said) = read_check("unbrowse.ai", 401, &refused, false, 0);
+        assert!(ok && said.contains("No app has signed in yet"), "{said}");
+        let (ok, _, said) = read_check("unbrowse.ai", 401, &refused, true, 1);
+        assert!(ok && said.contains("Connect your app again"), "{said}");
+        let gateway_sign_in = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32001, "message": "sign in to this node" } }).to_string();
+        assert!(!read_check("unbrowse.ai", 401, &gateway_sign_in, false, 0).0, "the gateway's own refusal doesn't prove the node was reached");
+        let (ok, _, said) = read_check("unbrowse.ai", 503, "{}", false, 0);
+        assert!(!ok && said.contains("can't reach this node yet"), "{said}");
+        let (ok, _, said) = read_check("unbrowse.ai", 502, "<html>", false, 0);
+        assert!(!ok && said.contains("status 502"), "{said}");
+    }
+
+    /// The connection check end to end, against a gateway in front of this node's own door as the gateway Worker is:
+    /// it passes an ask on only while the node is linked, as `worker/gateway.js` does. Off, the check says to turn the
+    /// address on; unlinked, that the gateway can't reach the node yet; linked with no app signed in, that the address
+    /// reaches the node; with a remote key, that an app sees the node's tools.
+    #[test]
+    fn the_connection_check_passes_against_a_running_gateway() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let home = store::scratch_home("remote-check");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        store::use_home(&home);
+        let node = node_for_test();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gateway = format!("http://{}", listener.local_addr().unwrap());
+            let off = check(&node).await;
+            assert_eq!(off["ok"], false);
+            assert_eq!(off["said"], "Your remote address is off. Turn it on first.");
+            let r = turn_on(&gateway).unwrap();
+            let linked = Arc::new(AtomicBool::new(false));
+            let door = Arc::new(RemoteDoor { node: node.clone(), arrival: r.arrival().unwrap(), public: false });
+            let (l, d) = (linked.clone(), door.clone());
+            let app = axum::Router::new().fallback(move |headers: HeaderMap, body: axum::body::Bytes| {
+                let (linked, door) = (l.clone(), d.clone());
+                async move {
+                    if !linked.load(Ordering::SeqCst) {
+                        let e = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32003, "message": "this node isn't connected to the gateway" } });
+                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response();
+                    }
+                    let headers = headers.iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.to_string(), v.to_string()))).collect();
+                    let ask = unbrowse_net::McpAsk { method: "POST".into(), target: "/mcp".into(), headers, body: body.to_vec() };
+                    let a = unbrowse_net::Mcp::answer(door.as_ref(), unbrowse_net::PeerId::random(), ask).await;
+                    (axum::http::StatusCode::from_u16(a.status).unwrap(), a.body).into_response()
+                }
+            });
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let unlinked = check(&node).await;
+            assert_eq!(unlinked["ok"], false, "{unlinked}");
+            assert!(unlinked["said"].as_str().unwrap().contains("can't reach this node yet"), "{unlinked}");
+            linked.store(true, Ordering::SeqCst);
+            let reached = check(&node).await;
+            assert_eq!(reached["ok"], true, "{reached}");
+            assert_eq!(reached["apps"], 0);
+            assert!(reached["said"].as_str().unwrap().contains("No app has signed in yet"), "{reached}");
+            agents::create_for_gateway(node.keys.as_ref(), "Claude", 1.0, 30, &r.host().unwrap()).unwrap();
+            let works = check(&node).await;
+            assert_eq!(works["ok"], true, "{works}");
+            assert_eq!(works["apps"], 1);
+            assert!(works["tools"].as_u64().unwrap() > 0, "{works}");
+            assert_eq!(works["url"], r.url().unwrap());
+            assert!(works["said"].as_str().unwrap().starts_with("It works. The app you connected can reach this node"), "{works}");
+            eprintln!("REMOTE_CHECK_OK {}: {}", r.url().unwrap(), works["said"]);
+        });
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// The node against the real gateway peer: the Worker in `wrangler dev` (unbrowse-landing, `npx wrangler dev -c
     /// wrangler.staging.jsonc --local`), at UNBROWSE_TEST_GATEWAY. The node asks the gateway who it is, links to its
     /// peer over libp2p, and an MCP client calls this node's URL there with its remote key and gets the node's own tools;
-    /// with a door key, a refusal.
+    /// with a door key, a refusal; and the owner's connection check (`check`) passes. Also runs against the live
+    /// gateway: UNBROWSE_TEST_GATEWAY=https://unbrowse.ai.
     #[test]
     #[ignore = "needs the gateway Worker running: UNBROWSE_TEST_GATEWAY=http://127.0.0.1:8787"]
     fn an_mcp_client_reaches_the_node_through_the_real_gateway_peer() {
@@ -1261,6 +1416,11 @@ mod tests {
             assert!(listed["result"]["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["name"] == "unbrowse_do")), "{listed}");
             let refused = ask(local_token, url).await;
             assert_eq!(refused.status(), 401);
+            // The owner's check of the address, as the window's Connect screen runs it, passes through the same gateway.
+            let checked = check(&node).await;
+            assert_eq!(checked["ok"], true, "{checked}");
+            assert!(checked["tools"].as_u64().unwrap_or(0) > 0, "{checked}");
+            eprintln!("REMOTE_CHECK_REAL_GATEWAY_OK {}", checked["said"]);
             eprintln!("REMOTE_REAL_GATEWAY_PEER_OK {} via peer {}", r.url().unwrap(), Remote::load().gateway_peer);
         });
         drop(rt);

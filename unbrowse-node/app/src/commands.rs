@@ -390,6 +390,18 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |_, _| Box::pin(async move { out(crate::remote::revoke_all()?) }),
     },
     OwnerCommand {
+        name: "remote_check",
+        description: "Checks this node's remote MCP address as an app would: asks the URL at the gateway for the node's tools, with the newest remote key when an app has signed in, and answers whether it reached the node, in words for the owner. Spends nothing and makes no key.",
+        input: none,
+        returns: || {
+            json!({ "type": "object", "properties": { "ok": yes(), "url": { "type": ["string", "null"] }, "apps": { "type": "integer" }, "tools": { "type": "integer" }, "said": s() },
+                "required": ["ok", "url", "apps", "tools", "said"] })
+        },
+        sdk_ts: "checkRemote",
+        sdk_py: "remote_check",
+        run: |node, _| Box::pin(async move { out(crate::remote::check(&node).await) }),
+    },
+    OwnerCommand {
         name: "unlink",
         description: "Forgets the owner's signature, leaving the wallet itself untouched.",
         input: none,
@@ -2029,6 +2041,7 @@ mod tests {
             ("remote_key_create", json!({ "name": "laptop" })),
             ("remote_revoke", json!({})),
             ("remote_set", json!({ "on": false })),
+            ("remote_check", json!({})),
             ("vault_reveal", json!({ "site": "a.example", "account": "me" })),
             ("vault_rotate", json!({ "site": "b.example", "account": "me" })),
             ("vault_code", json!({ "site": "a.example", "account": "me", "key": "JBSWY3DPEHPK3PXP" })),
