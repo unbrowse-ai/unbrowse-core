@@ -430,12 +430,13 @@ jobs:
           EXECUTION: ${{ steps.claude.outputs.execution_file }}
         run: |
           mkdir -p "$RUNNER_TEMP/qa-out/shots"
-          [ -f qa-report.md ] || echo "Claude QA wrote no report: see the QA step's log." > qa-report.md
+          wrote=yes
+          [ -f qa-report.md ] || { wrote=no; echo "Claude QA wrote no report: its last words are in qa-cost.json's result." > qa-report.md; }
           cp qa-report.md "$RUNNER_TEMP/qa-out/qa-report.md"
           cp qa-verdict.json "$RUNNER_TEMP/qa-out/qa-verdict.json" 2>/dev/null || echo '{"pass": false, "checks": []}' > "$RUNNER_TEMP/qa-out/qa-verdict.json"
           if [ -n "$EXECUTION" ] && [ -f "$EXECUTION" ]; then
-            jq -sc '[.[] | select(.type == "result")] | last | {type, subtype, is_error, total_cost_usd, num_turns, duration_ms, usage,
-              result: (if .is_error then ((.result // "") | tostring | .[0:300]) else null end)}' "$EXECUTION" > "$RUNNER_TEMP/qa-out/qa-cost.json" || true
+            jq -sc --arg wrote "$wrote" '[.[] | select(.type == "result")] | last | {type, subtype, is_error, total_cost_usd, num_turns, duration_ms, usage,
+              result: (if .is_error or $wrote == "no" then ((.result // "") | tostring | .[0:600]) else null end)}' "$EXECUTION" > "$RUNNER_TEMP/qa-out/qa-cost.json" || true
           fi
           cp "$RUNNER_TEMP"/tool-choice/*.md "$RUNNER_TEMP"/tool-choice/*.json "$RUNNER_TEMP/qa-out/" 2>/dev/null || true
           # The terminal's and the window's own pictures, a PNG per step (qa_tools.py), and their log.
