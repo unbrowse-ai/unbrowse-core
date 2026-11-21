@@ -343,6 +343,7 @@ pub const Money = struct {
 
 /// The owner's wallet linked to this node, and a sign-in waited on.
 pub const OwnerLink = wire.OwnerLink;
+pub const LinkStart = wire.LinkStart;
 
 /// One agent app the node looked for on this Mac (`agent_clients`): whether it is installed (`found`), whether it already
 /// carries the node's `unbrowse` entry (`connected`), the config file that would hold it, and a word of caution when an
