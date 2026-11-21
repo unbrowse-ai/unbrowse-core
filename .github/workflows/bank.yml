@@ -1,27 +1,28 @@
 # Staging's live-site check (UNB-249): the 30 hardest sites we know of (test-banks/popular-sites/staging-hard-sites.json,
-# each with why it is hard and its evidence), read on a scratch node built from staging on every push to staging and
-# every night. Live sites go down and change on their own, so it never gates a pull request: it reports here, where
-# someone reads why.
+# each with why it is hard and its evidence), read on a scratch node built from staging every night, and by hand. Live
+# sites go down and change on their own, so it never gates a pull request: it reports here, where someone reads why.
+#
+# Not on a push to staging (UNB-166, Lewis, 21 Nov 2026; UNB-249 first asked for every push): 27 of the 40 push runs of
+# 17 to 21 Nov were cancelled by the next push after a median 17.5 minutes, 1,350 runner-minutes for 6 reads that
+# finished (the CI audit of 21 Nov 2026, U6). The nightly run reads the same 30 sites on staging's head.
 #
 # Reads: ten jobs side by side, three sites each, through the agent API (run_bank.py, one site per call so each site's
 # time is measured); the report job sorts every site into right, wrong, needs a browser, walled or unknown
 # (hard_sites.py) and puts the table in the run's summary. A site that answers wrong is a finding, not a red run: the
 # run is red only when the check itself did not run. The 13 sites this read before stay in the task gate (lundy:*).
-# Writes, nightly and by hand only: Claude works through .github/qa/writes.md on sites built to be written to.
+# Writes, nightly and by hand on staging: Claude works through .github/qa/writes.md on sites built to be written to.
 #
 # The agent reads pages anyone can write, so its job holds what QA's does: a read-only token kept off the disk, no shell,
 # no web of its own, and a report scrubbed before it leaves.
 name: Bank
 
 on:
-  push:
-    branches: [staging]
   schedule:
     - cron: '17 19 * * *'
   workflow_dispatch:
 
-# A newer push to staging replaces the read of the one before; the nightly run has its own group, so a push never
-# cancels it.
+# A run started by hand on a branch replaces the one before it there; the nightly run has its own group, so a run by
+# hand never cancels it.
 concurrency:
   group: bank-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
@@ -210,7 +211,7 @@ jobs:
 
   writes:
     needs: place
-    if: github.ref == 'refs/heads/staging' && github.event_name != 'push'
+    if: github.ref == 'refs/heads/staging'
     name: Writes
     runs-on: ${{ fromJSON(needs.place.outputs.writes) }}
     timeout-minutes: 90
