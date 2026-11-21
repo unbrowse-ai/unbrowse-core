@@ -186,7 +186,7 @@ picture every call themselves and say where: put the last picture a check made i
 
 ## Report
 
-Write two files in the working directory:
+Write two files in the folder you started in, the repository root (not `WORK`: the job reads them from the root):
 
 - `qa-report.md`: a short report for the pull request. One line per check, `pass`, `fail`, `blocked` or `not run`,
   and for anything but `pass` the reply that shows why (trimmed). End with one line: what an owner should look at
