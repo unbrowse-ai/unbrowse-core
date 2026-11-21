@@ -253,9 +253,11 @@ pub const Net = struct {
         const exe = if (std.Io.Dir.cwd().access(n.io, beside, .{}) catch null) |_| beside else name;
         var lbuf: [600]u8 = undefined;
         const log = std.fmt.bufPrint(&lbuf, "{s}/node.log", .{n.dir}) catch return;
+        // A new account has no ~/.unbrowse yet: node.log goes in it, and a shell can't open a file in a folder that
+        // isn't there, so the node would never start.
+        std.Io.Dir.cwd().createDirPath(n.io, n.dir) catch {};
         if (windows) {
             // A child outlives its parent on Windows; it runs without a console window, this run's output in node.log.
-            std.Io.Dir.cwd().createDirPath(n.io, n.dir) catch {};
             const f = std.Io.Dir.cwd().createFile(n.io, log, .{}) catch return;
             defer f.close(n.io);
             _ = std.process.spawn(n.io, .{ .argv = &.{exe}, .stdin = .ignore, .stdout = .{ .file = f }, .stderr = .{ .file = f }, .create_no_window = true }) catch return;
