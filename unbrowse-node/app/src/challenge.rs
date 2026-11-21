@@ -68,7 +68,7 @@ pub fn batch(who: &str, site: &str, session: &str, steps: Vec<Act>) -> Result<Va
     };
     crate::browse::in_the_sites_turn(&site.clone(), format!("a challenge batch for {who}"), || {
         for a in &steps {
-            crate::browse::page_policy(&site, session, &vec![a.command().to_string()])?;
+            crate::browse::page_policy(&site, session, &[a.command().to_string()])?;
         }
         let tab = crate::browse::tab_of(session);
         let cdp = crate::browse::cdp_of(&site).ok_or_else(|| format!("{site}'s browser isn't open: it opens when an agent browses the site"))?;
