@@ -98,6 +98,52 @@ async fn e2e_a_check_that_leaves_the_page_succeeded() {
     assert_success(&execute_command(&json!({ "id": "4", "action": "close" }), &mut state).await);
 }
 
+/// A page that checks a field when focus leaves it, and holds its submit button disabled while it checks. Pressing the
+/// button is what moves focus off the field, so the press itself disables the button and the release lands on a
+/// disabled control: the browser drops that click. A person presses again once the button is back; so does a click.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_press_the_page_disabled_mid_press_is_pressed_again() {
+    let mut state = DaemonState::new();
+    let page = "data:text/html,<form id=f><input id=e><button id=b style='width:120px;height:40px'>Go</button></form><script>\
+        window.submits = 0; const b = document.getElementById('b');\
+        document.getElementById('e').addEventListener('blur', () => { b.disabled = true; setTimeout(() => b.disabled = false, 300); });\
+        document.getElementById('f').addEventListener('submit', ev => { ev.preventDefault(); submits++; });</script>";
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "navigate", "url": page }),
+        json!({ "id": "3", "action": "fill", "selector": "#e", "value": "a@b.co" }),
+        json!({ "id": "4", "action": "click", "selector": "#b" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_evaluate(&mut state, "5", "submits", json!(1)).await;
+    assert_success(&execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await);
+}
+
+/// A button whose own click disables it (a form that says it is sending) took the click: it is pressed once, never
+/// again when it comes back.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_control_its_own_click_disables_is_pressed_once() {
+    let mut state = DaemonState::new();
+    let page = "data:text/html,<form id=f><button id=b style='width:120px;height:40px'>Send</button></form><script>\
+        window.submits = 0; const b = document.getElementById('b');\
+        document.getElementById('f').addEventListener('submit', ev => { ev.preventDefault(); submits++;\
+        b.disabled = true; setTimeout(() => b.disabled = false, 300); });</script>";
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "navigate", "url": page }),
+        json!({ "id": "3", "action": "click", "selector": "#b" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert_evaluate(&mut state, "4", "submits", json!(1)).await;
+    assert_success(&execute_command(&json!({ "id": "5", "action": "close" }), &mut state).await);
+}
+
 fn assert_error_code(resp: &Value, code: &str) {
     assert_eq!(
         resp.get("success").and_then(Value::as_bool),
