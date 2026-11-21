@@ -37,6 +37,10 @@ pub struct Field {
     /// what the answer lists.
     #[serde(skip)]
     pub most: usize,
+    /// Some record held it as a text no longer than `LONG_TEXT`: a field long in one record and short in others is a
+    /// name that ran long there, one long in every record is the records' body.
+    #[serde(skip)]
+    pub short: bool,
 }
 
 /// Asks for the whole answer, in a call's `fields`.
@@ -69,7 +73,25 @@ pub fn paths(answer: &Value) -> Vec<Field> {
     let mut read = Read::default();
     read.measure(answer, 0);
     walk(answer, "", 0, 0, &mut out, MOST_PATHS, &read);
+    // A list's records past the first are read only for fields none of the earlier ones held: whether a long text is
+    // long in every record is read from the records themselves (`can_name`).
+    for f in out.iter_mut().filter(|f| f.kind == "long text" && !f.short) {
+        f.short = any_short_at(answer, &steps(&f.path));
+    }
     out
+}
+
+/// Whether some value at `steps` (each list's first `RECORDS_READ` records) is a text no longer than `LONG_TEXT`.
+fn any_short_at(v: &Value, steps: &[Step]) -> bool {
+    match steps.split_first() {
+        None => v.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= LONG_TEXT),
+        Some((Step::Key(k), rest)) => v.get(k).is_some_and(|x| any_short_at(x, rest)),
+        Some((Step::Each, rest)) => match v {
+            Value::Array(items) => items.iter().take(RECORDS_READ).any(|x| any_short_at(x, rest)),
+            Value::Object(map) => map.values().take(RECORDS_READ).any(|x| any_short_at(x, rest)),
+            _ => false,
+        },
+    }
 }
 
 /// What one pass over an answer learns of each of its objects and lists, read back by `walk`: how many fields each needs
@@ -263,6 +285,7 @@ fn note(out: &mut Vec<Field>, path: &str, v: &Value, held: usize) {
     let (kind, example) = kind_of(v);
     let asking = v.as_str().filter(|s| s.contains('?') && !s.contains(char::is_whitespace)).map(String::from);
     let whole = v.as_str().filter(|s| s.chars().count() <= LONG_TEXT && addresses(s).is_empty()).map(|s| s.to_lowercase());
+    let short = v.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= LONG_TEXT);
     match out.iter_mut().find(|f| f.path == path) {
         Some(f) if f.kind == "empty" && kind != "empty" => {
             f.kind = kind;
@@ -271,13 +294,15 @@ fn note(out: &mut Vec<Field>, path: &str, v: &Value, held: usize) {
             f.whole = whole;
             f.sole &= sole;
             f.most = f.most.max(held);
+            f.short |= short;
         }
         // Seen again in a list of several, the list is one of records.
         Some(f) => {
             f.sole &= sole;
             f.most = f.most.max(held);
+            f.short |= short;
         }
-        None => out.push(Field { path: path.to_string(), kind, example, asking, whole, sole, most: held }),
+        None => out.push(Field { path: path.to_string(), kind, example, asking, whole, sole, most: held, short }),
     }
 }
 
@@ -403,10 +428,18 @@ fn names_as(key: &str) -> Option<String> {
 }
 
 /// How surely a field is its record's name, the surest first: the shallowest, then the one whose key is the name word
-/// alone (`name` before `sellerName`, which names another thing the record holds). A name is a name however long: a
-/// shop's product names run past `LONG_TEXT`, and read as body text they were passed over for the seller's name.
+/// alone (`name` before `sellerName`, which names another thing the record holds). A name that runs long in some records
+/// is still a name (`can_name`): a shop's product names run past `LONG_TEXT`, and read as body text they were passed
+/// over for the seller's name.
 fn name_rank(f: &Field) -> (usize, usize) {
     (depth_in(&f.path), name_words(leaf(&f.path)).len())
+}
+
+/// Whether a field can stand as its records' name: short text, or long text some record held short (a name that ran
+/// long in one record). A field long in every record of several is what the records say, not what they are called: a
+/// default of it fills the reply with a few whole records' bodies instead of every record's name.
+fn can_name(f: &Field) -> bool {
+    f.kind != "long text" || f.short || f.most <= 1
 }
 
 /// A field's own name: the last key of its path (`items[].price.amount` is `amount`, under `price`).
@@ -777,7 +810,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     // The records come back with their names, whatever else was kept.
     if let Some(list) = main_list {
         if !keep.is_empty() {
-            let named = NAMES.iter().filter_map(|n| usable.iter().filter(|f| records_of(&f.path) == list && name_words(leaf(&f.path)).last().is_some_and(|w| w == n)).min_by_key(|f| name_rank(f)));
+            let named = NAMES.iter().filter_map(|n| usable.iter().filter(|f| records_of(&f.path) == list && can_name(f) && name_words(leaf(&f.path)).last().is_some_and(|w| w == n)).min_by_key(|f| name_rank(f)));
             keep.extend(named.take(2).map(|f| f.path.as_str()));
         }
     }
@@ -838,7 +871,7 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     // Two names at most: a title and a code (`title`, `ticker`) tell records apart; more is the record again.
     for list in &lists {
         let named = NAMES.iter().filter_map(|n| {
-            usable.iter().filter(|f| records_of(&f.path) == *list && names_as(leaf(&f.path)).is_some_and(|w| w == *n)).min_by_key(|f| name_rank(f))
+            usable.iter().filter(|f| records_of(&f.path) == *list && can_name(f) && names_as(leaf(&f.path)).is_some_and(|w| w == *n)).min_by_key(|f| name_rank(f))
         });
         keep.extend(named.take(2).map(|f| f.path.as_str()));
     }
@@ -1352,6 +1385,21 @@ mod tests {
         let at = |p: &str| d.iter().position(|c| c == p);
         assert!(at("mods.listItems[].sellerName").is_none_or(|s| at("mods.listItems[].name").is_some_and(|n| n < s)), "the product's name before the seller's: {d:?}");
     }
+    /// The other side of a long name: a field long in every record of several is what the records say, not what they
+    /// are called. Taken for their name, it filled a reply with a few dozen whole records instead of every record's
+    /// short fields (2000 records of an id and a 900-character title kept 35 records, cut).
+    #[test]
+    fn a_field_long_in_every_record_is_no_name() {
+        let items: Vec<Value> = (0..40).map(|i| json!({ "id": i, "title": "x".repeat(900) })).collect();
+        let d = defaults(&paths(&json!({ "count": 40, "items": items })), "list the items", &[]);
+        assert!(d.contains(&"items[].id".to_string()) && !d.contains(&"items[].title".to_string()), "{d:?}");
+        // One record of several with a short title: the field is a name that ran long, and comes back.
+        let mut items: Vec<Value> = (0..40).map(|i| json!({ "id": i, "title": "x".repeat(900) })).collect();
+        items[3] = json!({ "id": 3, "title": "A short title" });
+        let d = defaults(&paths(&json!({ "count": 40, "items": items })), "list the items", &[]);
+        assert!(d.contains(&"items[].title".to_string()), "{d:?}");
+    }
+
     use serde_json::json;
 
     /// A page whose state is a scrap of config (a footer's columns of links) and whose text renders the results is
