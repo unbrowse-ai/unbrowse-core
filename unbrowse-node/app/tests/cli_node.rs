@@ -366,9 +366,9 @@ fn run(home: &Path, args: &[&str]) -> Ran {
 }
 
 /// Every word a shell can give the node as a command.
-const COMMAND_WORDS: [&str; 30] = [
+const COMMAND_WORDS: [&str; 31] = [
     "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty",
-    "domain", "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
+    "domain", "passkey", "session", "wallet", "share", "sign-in", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
 /// C02 (the node's part): `unbrowse-node --help`, `-h` and `help` say how to run the node and name every command the node

@@ -342,7 +342,9 @@ pub const App = struct {
     /// Wipes the dialog's fields: they may have held a password, a card or a secret input.
     pub fn wipeFields(a: *App) void {
         for (&a.fields) |*f| {
-            std.crypto.secureZero(u8, f.buf[0..f.len]);
+            // Zero the whole buffer, not just the bytes that were used: a field's used length is gone after
+            // clear(), and any bytes past it (leftover or never initialised) must not leak a secret.
+            std.crypto.secureZero(u8, &f.buf);
             f.clear();
         }
     }
