@@ -52,9 +52,10 @@ FORK_TO_HOSTED = "${{ github.event.pull_request.head.repo.full_name == github.re
 MAC_RUNNER = "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'blacksmith-6vcpu-macos-latest' }}"
 # Environments holding the keys that sign what users install, or publish it.
 SHIP_ENVIRONMENTS = {"release", "targets-cosign"}
-# Workflows whose builds users install (installers.yml: the draft release's installers), held to the release rules: a
+# Workflows whose builds users install (installers.yml: the draft release's installers; installers-device-test.yml:
+# installs them on fresh machines before the draft), held to the release rules: a
 # fresh GitHub-hosted machine for every job, never the pool, and no shared cache.
-SHIPS_TO_USERS = ("release.yml", "updates.yml", "installers.yml")
+SHIPS_TO_USERS = ("release.yml", "updates.yml", "installers.yml", "installers-device-test.yml")
 
 
 def _runners(job):
