@@ -10,13 +10,21 @@ each query's pass rate, pass@k and pass^k, and the verdict needs both rates (sho
 
     python3 .github/qa/skill_trigger.py --plan <folder>/plan.jsonl          # what a credentialed step runs, no model
     python3 .github/qa/skill_trigger.py --score <folder>                    # score the records it left
+    python3 .github/qa/skill_trigger.py --key                               # the name these inputs' pass is kept under
+
+`--key` prints `passed-skill-triggers-<hash>`: the hash of git's own record (`git ls-tree -r HEAD`) of everything the
+answer depends on but the model (INPUTS below). A run that passed saves an empty cache entry under it, and the next
+run with the same inputs finds it and asks no model again (UNB-166); the nightly run does not look, so a model that
+drifts is still seen within a day.
 
 The credentialed step runs only the locked CLI over plan.jsonl's lines (`record`, `prompt`); this script never holds
 a credential. Writes skill-trigger.json and skill-trigger.md into <folder>. Exits 1 when it couldn't tell (a session
 without the Skill tool or the skills), 0 otherwise: `pass` in skill-trigger.json is the verdict.
 """
 import argparse
+import hashlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -25,6 +33,29 @@ from tool_choice import events, records, tools_called
 
 HERE = Path(__file__).resolve().parent
 OTHER = ("WebFetch", "WebSearch")
+# What a skill-trigger verdict depends on, besides the model: the skills, the queries, this script and what it imports,
+# the locked CLI the sessions run in, and the two workflows that hold the sessions' command line and flags.
+INPUTS = (
+    "skills",
+    ".github/qa/skill-evals.json",
+    ".github/qa/skill_trigger.py",
+    ".github/qa/costs.py",
+    ".github/qa/tool_choice.py",
+    ".github/tools/claude-cli",
+    ".github/workflows/qa.yml",
+    ".github/workflows/pr-agent-checks.yml",
+)
+
+
+def inputs_key(root=HERE.parents[1]):
+    """`passed-skill-triggers-<sha256>` of the checked-out commit's blobs under INPUTS. Raises when one of them has no
+    file in the commit: a key over less than every input would call a changed input unchanged."""
+    listed = subprocess.run(["git", "-C", str(root), "ls-tree", "-r", "HEAD", "--", *INPUTS], capture_output=True, text=True, check=True).stdout
+    paths = [line.split("\t", 1)[1] for line in listed.splitlines() if "\t" in line]
+    for wanted in INPUTS:
+        if not any(p == wanted or p.startswith(wanted + "/") for p in paths):
+            raise RuntimeError(f"{wanted} is not in the commit: the key would leave an input out")
+    return "passed-skill-triggers-" + hashlib.sha256(listed.encode()).hexdigest()
 
 
 def skills_opened(lines):
@@ -100,7 +131,11 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--plan", type=Path, help="write the sessions to run, one JSON line each")
     mode.add_argument("--score", type=Path, help="the folder of session records to score")
+    mode.add_argument("--key", action="store_true", help="print the name a pass of these inputs is kept under")
     args = parser.parse_args(argv)
+    if args.key:
+        print(inputs_key())
+        return 0
     plan = json.loads(args.evals.read_text())
     trials = args.trials or int(plan.get("trials", 1))
     if args.plan:

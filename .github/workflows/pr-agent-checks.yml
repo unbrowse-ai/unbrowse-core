@@ -9,6 +9,7 @@
 #   MCP check             no model: qa.yml's MCP contract, journey, skills and window checks, on that build
 #   Claude QA             qa.yml's Claude QA and tool choice, on that build, a screenshot per check
 #   Skill triggers        qa.yml's skill trigger evals (needs no build)
+#                         not asked again when the same inputs already passed on staging (looked up, never saved)
 #   Gate bank (slice)     gate-bank.yml's slice (test-banks/gate/slice.json), on that build
 #   QA report             qa.yml's report: one picture per check and what the model runs cost, into the run's summary
 #   PR agent checks       the one check to require for merging into staging: green only when every job above passed,
@@ -496,10 +497,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # As in qa.yml: when a run on staging with the same skills, queries, scripts, CLI and workflows already passed,
+      # its pass is kept as an empty cache entry under their hash, and the sessions are not run again here. Looked up,
+      # never saved: nothing a pull request did is remembered, so a pull request that changes a skill asks the model
+      # on each of its pushes until it has merged and staging has passed.
+      - name: What the verdict depends on
+        id: inputs
+        run: |
+          key=$(python3 .github/qa/skill_trigger.py --key)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Whether these inputs already passed
+        id: passed
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .skill-triggers-passed
+          key: ${{ steps.inputs.outputs.key }}
+          lookup-only: true
+      - name: Already passed
+        if: steps.passed.outputs.cache-hit == 'true'
+        env:
+          KEY: ${{ steps.inputs.outputs.key }}
+        run: |
+          { echo "## Skill triggers"; echo; echo "Not run again: a run on staging with the same skills, queries, scripts, CLI and workflows already passed (\`$KEY\`). The nightly run asks the model again."; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.passed.outputs.cache-hit != 'true'
         with:
           node-version: 26
       - name: Install the pinned Claude CLI
+        if: steps.passed.outputs.cache-hit != 'true'
         run: |
           npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
           # The CLI is a stub until its own install.cjs, from the same locked package, links in the native binary of
@@ -507,6 +532,7 @@ jobs:
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
           .github/tools/claude-cli/node_modules/.bin/claude --version
       - name: Pick the Claude credential that answers
+        if: steps.passed.outputs.cache-hit != 'true'
         id: credential
         env:
           CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
@@ -515,11 +541,13 @@ jobs:
           TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
       - name: Prepare the sessions
+        if: steps.passed.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/skill-project/.claude/skills"
           cp -R skills/*/ "$RUNNER_TEMP/skill-project/.claude/skills/"
           python3 .github/qa/skill_trigger.py --plan "$RUNNER_TEMP/skill-runs/plan.jsonl"
       - name: Run skill trigger sessions
+        if: steps.passed.outputs.cache-hit != 'true'
         continue-on-error: true
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -539,16 +567,17 @@ jobs:
           done < "$out/plan.jsonl"
           wait
       - name: Score
+        if: steps.passed.outputs.cache-hit != 'true'
         id: score
         continue-on-error: true
         run: |
           python3 .github/qa/skill_trigger.py --score "$RUNNER_TEMP/skill-runs"
           echo "pass=$(jq -r .pass "$RUNNER_TEMP/skill-runs/skill-trigger.json")" >> "$GITHUB_OUTPUT"
       - name: Summary
-        if: always()
+        if: always() && steps.passed.outputs.cache-hit != 'true'
         run: |
           { echo "## Skill triggers"; echo; cat "$RUNNER_TEMP/skill-runs/skill-trigger.md" 2>/dev/null || echo "**Skill triggers: didn't finish.** See the steps' logs."; } >> "$GITHUB_STEP_SUMMARY"
-      - if: always()
+      - if: always() && steps.passed.outputs.cache-hit != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qa-skill-triggers
@@ -556,7 +585,7 @@ jobs:
             ${{ runner.temp }}/skill-runs/skill-trigger.*
           if-no-files-found: ignore
       - name: Verdict
-        if: always()
+        if: always() && steps.passed.outputs.cache-hit != 'true'
         env:
           PASSED: ${{ steps.score.outputs.pass }}
         run: '[ "$PASSED" = true ] || { echo "::error::A shipped skill was not chosen when it should be, or was chosen for a near miss: see the summary"; exit 1; }'
@@ -680,6 +709,8 @@ jobs:
           python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$GATE/results.jsonl" $pick --md "$GATE/verdict.md" || status=$?
           { echo "### Gate bank (slice), tree \`$tree\`"; cat "$GATE/verdict.md"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      # Kept under the tree of the merge commit this ran on. qa.yml reads the name (.github/qa/passed_on_pr.py): a push
+      # to staging with this tree, after this whole run passed, does not run these checks a second time (UNB-166).
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
