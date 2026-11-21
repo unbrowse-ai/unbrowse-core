@@ -259,11 +259,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.2
-        with:
-          bun-version: 1.4.3
-      # The dashboard's rules are plain modules, so their tests need no install.
-      - run: bun test src
+      # Since #773 the dashboard is upstream agent-browser v0.43.0's, unchanged: its chat history, session settings and
+      # lifecycle edits, and the tests of them, went with the old fork (unbrowse-browser/FORK.md). Upstream's own CI
+      # builds it (its "Dashboard" job). What is ours to hold here is that it stays upstream's: no line of the fork in
+      # it. `bun test src` found no test file and failed every run since.
+      - name: The dashboard is upstream's, with no fork line in it
+        run: |
+          if grep -rn "Unbrowse fork" . ; then echo "::error::A fork line in the dashboard: fork code lives in cli/src/native/unbrowse/ (FORK.md)"; exit 1; fi
+          version=$(jq -r .version package.json)
+          fork=$(grep -o '\*\*v[0-9][0-9.]*\*\*' ../../FORK.md | head -1 | tr -d '*v')
+          [ -n "$fork" ] && [ "$version" = "$fork" ] || { echo "::error::dashboard $version, FORK.md upstream v$fork"; exit 1; }
+          echo "dashboard $version, as upstream v$fork"
 
   engine:
     permissions:
