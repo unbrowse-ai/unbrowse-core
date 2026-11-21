@@ -1879,6 +1879,63 @@ async fn a_new_fee_prices_the_entry_from_the_next_epoch() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The owner's fee, end to end on a node: a route listed at the node's fee (`list_route`), a new fee from the owner
+/// lists it anew (`set_pricing`, `list_at`), the same fee again lists nothing, and an auto-priced node that drew no paid
+/// fetch lowers its fee a tenth once the epoch turns and lists at it (`reprice`), once an epoch. The owner's claim then
+/// takes back nothing: no coin was asked back (`claim_now`, `coins::withdraw_ready`).
+/// `cargo test -p unbrowse-node-app the_owners_fee_lists_the_nodes_live_routes_anew -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn the_owners_fee_lists_the_nodes_live_routes_anew() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let home = crate::testchain::home("owner-fee");
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+    let n = crate::testchain::node("owner-fee");
+    n.chain.start().await.expect("chain").expect("the devnet's contracts");
+    faucet(&n.chain, n.keys.as_ref(), 10_000.0).await.unwrap();
+    deposit(&n.chain, n.keys.as_ref(), 1_000.0).await.unwrap();
+    store::save_pricing(&store::Pricing { fee: 0.5, auto: false, ..Default::default() }).unwrap();
+    let route: store::Route = serde_json::from_value(serde_json::json!({
+        "id": "route-fee", "site": "www.example.com", "what": "Search flights", "method": "GET", "path": "/api/flights",
+        "root": "https://www.example.com/flights", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true,
+        "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
+        "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://www.example.com/api/flights",
+            "needs_browser": false, "response_shape": { "flights": [{ "price": "number" }] }, "fields": [] }] }
+    }))
+    .unwrap();
+    crate::testchain::sign_in(&n);
+    store::save_route(&store::Route { local: Some(false), ..route }).unwrap();
+    crate::list_route(&n, "route-fee".into()).await.expect("listed");
+    let d = n.chain.deployed().unwrap();
+    let listed = || crate::listing::load_book(&n.chain).latest("route-fee").unwrap().listing.clone();
+    // Under the owner's wallet (signed in), so in the wallet's place of versions, waiting for its signature.
+    let v = listed().version;
+    assert_eq!(listed().terms.price.units(), Some(d.fee_units(0.5)), "listed at the node's fee");
+
+    let p = crate::set_pricing(&n, 0.8, false, 0.0, 0.0).await.expect("a new fee");
+    assert_eq!((p.fee, p.auto), (0.8, false));
+    assert_eq!((listed().version, listed().terms.price.units()), (v + 1, Some(d.fee_units(0.8))), "listed anew at the new fee");
+    crate::set_pricing(&n, 0.8, false, 0.0, 0.0).await.unwrap();
+    assert_eq!(listed().version, v + 1, "the same fee lists nothing anew");
+    assert!(crate::set_pricing(&n, 0.0, false, 0.0, 0.0).await.unwrap_err().contains("above zero"));
+
+    // Auto: the look waits for the next epoch, and with no paid fetch the fee falls a tenth, listed at once.
+    crate::set_pricing(&n, 0.8, true, 0.1, 2.0).await.expect("auto pricing");
+    crate::reprice(&n).await.unwrap();
+    assert_eq!(listed().version, v + 1, "no look in the epoch auto pricing started");
+    advance_day(&n.chain).await.unwrap();
+    crate::reprice(&n).await.unwrap();
+    assert_eq!(store::load_pricing().fee, 0.72, "a tenth down: no paid fetch came");
+    assert_eq!((listed().version, listed().terms.price.units()), (v + 2, Some(d.fee_units(0.72))));
+    crate::reprice(&n).await.unwrap();
+    assert_eq!(store::load_pricing().fee, 0.72, "once an epoch");
+    assert!(store::read_activity(50).iter().any(|a| a.kind == "list" && a.note.as_deref().is_some_and(|w| w.contains("0 paid fetches last epoch"))), "said with why");
+
+    assert_eq!(crate::claim_now(&n).await, Ok(0), "nothing to claim and no coin asked back");
+    drop(n);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A write of the node's on a chain is proven against its block: its header rehashes here, its bytes are among the
 /// block's transactions, and the block's receipts say it ran and what it took, so nothing about it rests on the RPC's
 /// word. `cargo test -p unbrowse-node-app a_write_of_the_nodes_is_proven -- --ignored`
