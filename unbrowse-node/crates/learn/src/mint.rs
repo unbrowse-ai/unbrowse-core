@@ -1359,6 +1359,8 @@ impl BrowserMint {
             executable_path: chromium(),
             cookies: self.seed.clone(),
             stop: STOP.with(|s| s.borrow().clone()),
+            // The engine's own waits: what real sites were seen to need.
+            waits: Default::default(),
         };
         // A retry needs the settings once they have been handed to the engine.
         let retry = opts.clone();

@@ -2,8 +2,8 @@
 # sites, line coverage, wall-clock and model cost, signed with DASHBOARD_INGEST_KEY.
 #
 # Called at the end of qa.yml and gate-bank.yml (their own run, still going: --in-progress, conclusion from their
-# jobs), and by dashboard.yml when CI, Coverage or Bank ends (workflows that take pull requests, so they may not hold
-# a secret: test_workflow_security.py). Pull request runs are never posted.
+# jobs), and by dashboard.yml when CI, Coverage, Bank or the nightly fresh-seed run ends (workflows that take pull
+# requests may not hold a secret: test_workflow_security.py). Pull request runs are never posted.
 #
 # It runs only this repository's collector from a trusted checkout; the artifacts it reads are data (JSON, Markdown),
 # parsed and never run. It never fails the run that called it: a dashboard that is down shows as a warning.
@@ -29,7 +29,7 @@ permissions: {}
 jobs:
   post:
     name: Dashboard
-    runs-on: [self-hosted, linux, x64]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:
       actions: read

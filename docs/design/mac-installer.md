@@ -137,7 +137,7 @@ add one only if peer-network uptime needs the node running when no agent is.
 | `unbrowse-node/window/src/api.zig` | Calls for `clients`, `connect` and `undo` |
 | `.github/scripts/package-macos.sh` | A `production` release fails if it isn't notarized. Add `stapler validate` on the DMG and the app. |
 | `.github/workflows/release.yml` | `MAC_TRUST` comes from the stapled ticket, not `vars.MACOS_NOTARIZED`. The Mac line in the release notes no longer mentions `xattr`. |
-| `.github/workflows/ci.yml` (macOS job) or `release-check.yml` | The Mac install end-to-end test below |
+| `.github/workflows/ci.yml` (macOS job) | The Mac install end-to-end test below |
 | `unbrowse-node/scripts/connect-e2e.sh` | Covers all four clients with a fake `$HOME`, the routes, undo, no token in any file, and starting the node on demand |
 | `README.md` (Install), `docs/ONBOARDING.md` §1, `docs/guides/connect-your-agent.md`, `docs/CLI.md`, `LOCAL-USE.md` | Mac: the DMG first and the window's Connect button. CLI: `unb connect --client`, and `unb mcp` starts the node. |
 

@@ -39,6 +39,9 @@ install -m 0644 "$root/.github/installers/linux/unbrowse.desktop" "$pkg/usr/shar
 install -m 0644 "$root/unbrowse-node/app/icons/icon.png" "$pkg/usr/share/icons/hicolor/1024x1024/apps/unbrowse.png"
 
 size=$(du -sk "$pkg" | cut -f1)
+# Recommends, which apt installs with the package: GTK 4 for the window, libsecret for the node's key in the desktop's
+# keyring, and zenity or kdialog, the dialog the node asks its owner's yes in (a remote key, an agent's grant): without
+# one, those steps can only be done from a terminal.
 cat > "$pkg/DEBIAN/control" <<CONTROL
 Package: unbrowse
 Version: $debversion
@@ -46,7 +49,7 @@ Architecture: $arch
 Maintainer: Unbrowse <hello@unbrowse.ai>
 Installed-Size: $size
 Depends: libc6 (>= 2.35)
-Recommends: libgtk-4-1, libsecret-1-0
+Recommends: libgtk-4-1, libsecret-1-0, zenity | kdialog
 Section: net
 Priority: optional
 Homepage: https://unbrowse.ai
