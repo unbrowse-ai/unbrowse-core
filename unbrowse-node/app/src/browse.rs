@@ -27,7 +27,7 @@ const COMMANDS: &[&str] = &[
 /// it (`-d` is a snapshot's depth, and a download's path to a wait), and the browser takes any other flag, anywhere in
 /// the command, as one that launches the browser some other way.
 const FLAGS: &[(&str, &[&str])] = &[
-    ("snapshot", &["-i", "--interactive", "-c", "--compact", "-d", "--depth", "-s", "--selector", "--full"]),
+    ("snapshot", &["-i", "--interactive", "-c", "--compact", "-d", "--depth", "-s", "--selector", "--full", "-u", "--urls"]),
     ("scroll", &["-s", "--selector"]),
     ("screenshot", &["--full", "--annotate"]),
     ("wait", &["--text", "--url", "--load", "--fn", "--timeout"]),
@@ -5367,7 +5367,10 @@ mod tests {
         let err = site_for(&args(&["open", "https://example.com", "--executable-path", "/bin/sh"]), None, "").unwrap_err();
         assert!(err.contains("UNBROWSE_BROWSER") && err.ends_with("open takes no flags: send it without --executable-path"), "{err}");
         let err = site_for(&args(&["snapshot", "--profile", "x"]), Some("a.example"), "").unwrap_err();
-        assert!(err.ends_with("snapshot takes -i, --interactive, -c, --compact, -d, --depth, -s, --selector, --full"), "{err}");
+        assert!(err.ends_with("snapshot takes -i, --interactive, -c, --compact, -d, --depth, -s, --selector, --full, -u, --urls"), "{err}");
+        // A link's address, which `get attr <ref> href` already reads one at a time: a list of events or results whose
+        // links the agent must hand on (ticketmaster.com's search, gate bank) needs them all at once.
+        assert!(site_for(&args(&["snapshot", "-i", "--urls"]), Some("a.example"), "").is_ok(), "a snapshot may name its links' addresses");
         assert!(site_for(&args(&["open", "https://example.com"]), None, "").is_ok(), "the door named opens");
     }
 
