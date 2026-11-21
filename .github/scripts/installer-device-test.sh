@@ -125,6 +125,14 @@ reopen
 sleep 10
 running | tee -a "$out/running.txt"
 shot after-terms
+# A window that has gone: the same program again, its own output kept, to see how it ends.
+if [ "$os" = windows ] && ! tasklist //FI "IMAGENAME eq unbrowse-window.exe" | grep -qi unbrowse-window; then
+  say "WINDOW_GONE: the window exited by itself"
+  diagnose
+  ( cd "$LOCALAPPDATA/Programs/Unbrowse" && timeout 25 ./unbrowse-window.exe >"$out/window-direct.txt" 2>&1; echo "exit $?" >>"$out/window-direct.txt" )
+  tail -5 "$out/window-direct.txt" | tee -a "$out/result.txt"
+  fail=1
+fi
 
 [ "$fail" = 0 ] && say DEVICE_TEST_OK || say DEVICE_TEST_FAIL
 exit "$fail"
