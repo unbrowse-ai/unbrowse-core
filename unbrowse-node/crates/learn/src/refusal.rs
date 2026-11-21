@@ -76,10 +76,11 @@ pub fn read(a: &Answer) -> Option<Wall> {
             return Some(Wall::Script);
         }
         // A page that links nowhere, says a few lines and says nothing of what the asked address named is a refusal
-        // said in a page, whatever status it came with (`page::a_check_not_the_page`).
+        // said in a page, whatever status it came with (`page::a_check_not_the_page`). Not a site out of asks: it has
+        // said why in its status, and no door passes a rate limit — only time does (`Wall::Rate`, below).
         let named: Vec<String> = a.asked.map(|u| u.query_pairs().map(|(_, v)| v.into_owned()).collect()).unwrap_or_default();
         let named: Vec<&str> = named.iter().map(String::as_str).collect();
-        if crate::page::a_check_not_the_page(&crate::page::read(a.body, a.url), &named).is_some() {
+        if a.status != 429 && crate::page::a_check_not_the_page(&crate::page::read(a.body, a.url), &named).is_some() {
             return Some(Wall::Refused);
         }
     }
@@ -244,6 +245,12 @@ mod tests {
         assert_eq!(wall(403, WIDGET), Some(Wall::Person), "what the page holds says more than its status");
         assert_eq!(wall(200, FORM_WITH_A_CHECK), None, "a form of the site with a check before its submit is the page asked for");
         assert_eq!(wall(429, "slow down"), Some(Wall::Rate));
+        assert_eq!(
+            wall(429, "<html><head><title>429 Too Many Requests</title></head><body><center><h1>429 Too Many Requests</h1></center><hr><center>nginx</center></body></html>"),
+            Some(Wall::Rate),
+            "out of asks is what its status says: a page that only says no beside a 429 is no door, and time is all that clears it"
+        );
+        assert_eq!(wall(429, WIDGET), Some(Wall::Person), "a check for a person beside a 429 is still one a person may pass");
         assert_eq!(wall(401, "{}"), Some(Wall::Session));
         assert_eq!(wall(403, "Forbidden"), Some(Wall::Refused));
         assert_eq!(wall(503, ""), Some(Wall::Refused));
