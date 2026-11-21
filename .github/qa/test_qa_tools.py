@@ -1,6 +1,7 @@
 """qa_tools.py: QA's terminal runs only the product's listed commands, hands them nothing but the node's own settings,
 scrubs keys from what comes back, and pictures and logs every call. No node: fake programs stand in."""
 import json
+import re
 import os
 import stat
 import sys
@@ -195,6 +196,10 @@ class Window(unittest.TestCase):
         self.assertTrue(self.runs()[-1].endswith("--nanoui-script=live:3;click:Vault;live:2"), self.runs()[-1])
         err, text = call("window", {"action": "click", "text": "Money", "wait_s": 0.1})
         self.assertIn("--nanoui-script=live:3;click:Vault;live:2;click:Money;live:2", self.runs()[-1])
+        gone.write_text("click:Vault")  # a picture now: the steps so far no longer apply, so the window as it opens
+        err, text = call("window", {"action": "shot", "wait_s": 0.1})
+        self.assertFalse(err, text)
+        self.assertTrue(self.runs()[-1].endswith("--nanoui-script=live:3"), self.runs()[-1])
 
     def test_only_keys_and_one_line_texts_are_taken(self):
         call("window", {"action": "open", "wait_s": 0.2})
@@ -211,6 +216,20 @@ class Window(unittest.TestCase):
         for tool in ("screencapture", "osascript", "xdotool", "System Events", "import -window"):
             with self.subTest(tool=tool):
                 self.assertNotIn(tool, source)
+
+    def test_the_workflows_picture_the_window_as_it_draws_itself(self):
+        # #784 rewrote qa.yml from a copy older than #782 and brought back the window step that read the screen
+        # (QA_OWNERS_SCREEN, --picture <pid>): its MCP check failed on the Vault click of staging QA 44912147606.
+        root = Path(qa_tools.__file__).resolve().parents[2] / ".github" / "workflows"
+        for name in ("qa.yml", "pr-agent-checks.yml"):
+            text = (root / name).read_text()
+            with self.subTest(workflow=name):
+                for tool in ("screencapture", "osascript", "QA_OWNERS_SCREEN"):
+                    self.assertNotIn(tool, text)
+                calls = re.findall(r"qa_tools\.py --picture (\S+)", text)
+                self.assertGreaterEqual(len(calls), 3, calls)
+                for target in calls:
+                    self.assertTrue(target.strip('"').endswith(".png"), target)
 
     def test_close_stops_the_window(self):
         call("window", {"action": "open", "wait_s": 0.2})
