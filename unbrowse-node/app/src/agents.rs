@@ -245,7 +245,7 @@ fn make(keys: &dyn KeyStore, name: &str, cap_usdc: f64, days: u64, port: u16, au
 }
 
 /// `unb` beside this program (the app bundle and the npm platform package keep them together), else the name on PATH.
-fn unb_program() -> String {
+pub fn unb_program() -> String {
     let name = if cfg!(windows) { "unb.exe" } else { "unb" };
     std::env::current_exe()
         .ok()
