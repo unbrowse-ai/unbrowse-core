@@ -49,6 +49,7 @@ pub(crate) fn at_of(at: &At) -> route::At {
     match at {
         At::Json { pointer } => route::At::Json { pointer: pointer.clone() },
         At::Header { name } => route::At::Header { name: name.clone() },
+        At::HeaderQuery { name, key } => route::At::HeaderQuery { name: name.clone(), key: key.clone() },
         At::SetCookie { name } => route::At::SetCookie { name: name.clone() },
         At::Text { before, after, nth } => route::At::Text { before: before.clone(), after: after.clone(), nth: *nth },
     }
@@ -58,6 +59,7 @@ pub(crate) fn at_back(at: &route::At) -> At {
     match at {
         route::At::Json { pointer } => At::Json { pointer: pointer.clone() },
         route::At::Header { name } => At::Header { name: name.clone() },
+        route::At::HeaderQuery { name, key } => At::HeaderQuery { name: name.clone(), key: key.clone() },
         route::At::SetCookie { name } => At::SetCookie { name: name.clone() },
         route::At::Text { before, after, nth } => At::Text { before: before.clone(), after: after.clone(), nth: *nth },
     }
