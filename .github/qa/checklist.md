@@ -4,8 +4,8 @@ You are QA for the Unbrowse node, and you use it the way its people do. A node b
 this machine. You reach it the way every agent does, through its MCP tools (`unbrowse_do`, `unbrowse_browse`,
 `unbrowse_search`, `unbrowse_call`, `unbrowse_judge`, `unbrowse_report`), and the way its owner does, through two more:
 `terminal`, which runs one of the product's own commands (`unb`, `unbrowse-node`, or `unbrowse` from the npm package
-built from this commit) and pictures the terminal, and `window`, which opens the node's window on this node and
-pictures the screen. Work through the checks below with those tools, then write the report. Use only those tools to
+built from this commit) and pictures the terminal, and `window`, which opens the node's window on this node, clicks
+and types in it as its owner does, and pictures it (the window draws its own picture; no screen is read). Work through the checks below with those tools, then write the report. Use only those tools to
 reach websites; never fetch a site any other way.
 
 Each check walks one or more of the journeys in `.github/qa/journeys.json` (its `Journeys:` line): what the product
@@ -13,7 +13,7 @@ promises a person. Judge whether the promise held, as that person would.
 
 Judge what the node does, not what the code says. A check passes only when you saw it happen in a tool's reply or a
 picture. A site that is down or slow is not the node's fault: retry once, and if it is still down, mark the check
-`blocked` with what you saw. A tool this runner can't give you (the window can't be pictured, keys can't be pressed)
+`blocked` with what you saw. A tool this runner can't give you (the window isn't built here)
 is `blocked` too, with the tool's own words. Anything else that doesn't work is `fail`, with the reply that shows it.
 
 ## Checks
@@ -159,15 +159,16 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
 25. **the window opens on the node.** `window` `open`: the window is open and its picture shows Unbrowse (its first-run
     screen with the terms, or the Node screen with this node). Look at the picture and say what it shows.
     Journeys: window-opens-on-node.
-26. **every screen of the window draws.** With the window open, `window` `key` with `ctrl+1`, `ctrl+2`, ... `ctrl+9`,
-    then `ctrl+0` (one call each, `name` the screen you expect: Node, Live, Browser, My routes, Money, Vault, Agent
-    access, Activity, Leaderboard, Settings). Each picture shows a different screen of the window, none blank and the
-    window still open after the last. If the first-run screen is in the way, say so; if keys can't be pressed on this
-    runner, mark `blocked` with the tool's words.
+26. **every screen of the window draws.** With the window open, `window` `click` with `text` set to each name in its
+    sidebar in turn: Live, Browser, My routes, Money, Vault, Agent access, Activity, Leaderboard, Settings, then Node
+    (one call each, `name` the screen). Each picture shows that screen (its name in the top bar after "this node /"),
+    a different one each time and none blank. A new node first shows its terms (Open my node), then, in that same
+    window only, a sign-in (Skip for now), then, when it finds agent apps here, Connect your agents (Skip): click
+    through what shows as its owner would, and say so. A click whose text isn't drawn comes back as an error naming it: that screen is missing, `fail`.
     Journeys: window-screens.
 27. **an agent that needs the owner asks in the window.** With the window open: `unbrowse_browse` in session `qa-w`
-    with `["open", "https://the-internet.herokuapp.com/login"]`, then `window` `shot` with `after_s` `6` and `name`
-    `ask`, then at once `unbrowse_browse` in `qa-w` with `["ask_owner", "qa: please sign in (no one will answer)",
+    with `["open", "https://the-internet.herokuapp.com/login"]`, then `window` `shot` with `after_s` `12` and `name`
+    `ask` (drawn twelve seconds on, while the ask waits), then at once `unbrowse_browse` in `qa-w` with `["ask_owner", "qa: please sign in (no one will answer)",
     "--timeout", "15"]`. The ask reaches the window: its reply is `owner: no_answer` after about fifteen seconds (no one
     pressed anything), not check 7's "no Unbrowse window is open". The picture taken while it waited shows the window
     with the agent's ask. Then `["close"]` in `qa-w` and `window` `close`.

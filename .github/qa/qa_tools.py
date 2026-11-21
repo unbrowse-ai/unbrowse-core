@@ -8,8 +8,8 @@ person walks in a terminal and in the window, it gets two tools here instead, ea
             given, no shell, and only the commands on the list below: what an owner or an agent types, never a
             command that prints a key or reads a file outside the fixtures. It answers with what the command printed
             and its exit code, and pictures the terminal.
-  window    opens the node's window on this node, pictures the screen (now, or a few seconds later while another tool
-            waits), presses a screen's shortcut, and closes it.
+  window    opens the node's window on this node and keeps it open, clicks a text in it, presses a key, types, and
+            pictures it (now, or a few seconds later while another tool waits).
 
 Every call leaves a picture in <QA_SHOTS>/steps/ and a line in <QA_SHOTS>/steps/steps.jsonl, so the report has a
 picture per step without the agent spending a turn on it. Commands run with a bare environment: the node's address,
@@ -18,19 +18,17 @@ them. Anything shaped like a key is scrubbed from what comes back.
 
 Environment (set in the MCP config the workflow writes): QA_PROGRAMS (folder with unbrowse-node and unb), QA_NPM_CLI
 (the packed npm package's dist/cli.js), QA_WINDOW (the window program), QA_SHOTS, QA_WORK (a folder the agent may
-write to), QA_FIXTURES, QA_CHROME, UNBROWSE_HOME, UNBROWSE_NODE, UNBROWSE_AGENT_TOKEN, DISPLAY (Linux),
-QA_OWNERS_SCREEN (1 when the runner is a person's own Mac: anything but a hosted runner).
+write to), QA_FIXTURES, QA_CHROME, UNBROWSE_HOME, UNBROWSE_NODE, UNBROWSE_AGENT_TOKEN.
 
-On a person's own Mac the screen is theirs: a picture is of the QA window alone, never the whole screen, and a key
-goes to the QA window only, brought to the front first and pressed only if it is in front. Everywhere, the keys are
-the window's screen shortcuts (ctrl+0..9) and escape, return and tab: never a letter, which with cmd closes or quits
-whatever has the keys.
+The window never comes in front of anyone and nothing reads the screen: it runs hidden, and each picture is drawn by the
+window itself (nanoui's --nanoui-snapshot: the window program runs on this node, does the steps so far as a person does
+them, and draws its window to a PNG). So on a person's own Mac QA needs no screen-recording or accessibility
+permission, never pictures their screen and never presses a key in their apps.
 Standard library only; run with python3 -I.
 """
 
 import json
 import os
-import platform
 import re
 import shutil
 import signal
@@ -46,7 +44,7 @@ WORK = Path(ENV.get("QA_WORK", "qa-work"))
 FIXTURES = Path(ENV.get("QA_FIXTURES", Path(__file__).resolve().parent / "fixtures"))
 PNG = b"\x89PNG\r\n\x1a\n"
 LOCK = threading.Lock()
-STATE = {"seq": 0, "window": None}
+STATE = {"seq": 0, "window": None, "script": []}
 
 # What QA's terminal runs: program -> {command: rule}. A rule is a function of the words after the command that says
 # what is wrong with them, or None. Anything not here is refused, naming what is.
@@ -242,57 +240,85 @@ def terminal(args):
     return False, reply
 
 
-def owners_screen():
-    return ENV.get("QA_OWNERS_SCREEN", "1") != "0"
+def owner_home():
+    """The owner's home for the window: its .unbrowse is this node's, so the window reads this node's address."""
+    owner = WORK / "owner"
+    owner.mkdir(parents=True, exist_ok=True)
+    link = owner / ".unbrowse"
+    if not link.exists() and not link.is_symlink() and ENV.get("UNBROWSE_HOME"):
+        link.symlink_to(ENV["UNBROWSE_HOME"])
+    return owner
 
 
-# The on-screen window of a process, by its number (CGWindowListCopyWindowInfo: 1 is on-screen only, 0 every window).
-WINDOW_OF = """ObjC.import('CoreGraphics');
-function run(argv) {
-  var pid = parseInt(argv[0], 10);
-  var all = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0))) || [];
-  for (var i = 0; i < all.length; i++) {
-    if (all[i].kCGWindowOwnerPID === pid && all[i].kCGWindowLayer === 0) return String(all[i].kCGWindowNumber);
-  }
-  return "";
-}"""
+def window_program():
+    program = ENV.get("QA_WINDOW")
+    return program if program and Path(program).is_file() else None
 
 
-def window_number(pid):
-    try:
-        done = subprocess.run(["osascript", "-l", "JavaScript", "-e", WINDOW_OF, str(pid)], capture_output=True, text=True, timeout=20, check=False)
-    except (subprocess.TimeoutExpired, OSError):
-        return ""
-    number = done.stdout.strip()
-    return number if number.isdigit() else ""
+# A step of the window's own test script (nanoui's --nanoui-script): what a person does in it, one at a time.
+KEYS = {"escape", "enter", "tab", "up", "down", "left", "right", "home", "end", "page_up", "page_down", "backspace"}
+MAX_STEPS = 40
 
 
-def capture_commands(system, pid, number, owners):
-    """How to picture the screen: the QA window alone when its number is known, else the whole screen unless it is a
-    person's own (then nothing)."""
-    if system == "Darwin":
-        if number:
-            return [["screencapture", "-x", "-o", "-l", number, "{target}"]]
-        return [] if owners else [["screencapture", "-x", "{target}"]]
-    return [["import", "-window", "root", "png:{target}"], ["gnome-screenshot", "-f", "{target}"]]
+def step_of(args):
+    """The script step for one `click`, `key` or `type`, or why it can't be one."""
+    action = args.get("action")
+    if action == "key":
+        keys = str(args.get("keys") or "").strip().lower()
+        return (f"key:{keys}", None) if keys in KEYS else (None, f"refused: {keys!r} isn't a key here ({', '.join(sorted(KEYS))})")
+    text = str(args.get("text") or "")
+    if not text or len(text) > 200 or ";" in text or "\n" in text:
+        return None, f"refused: {action} takes text, one line under 200 characters, without ';'"
+    return f"{action}:{text}", None
 
 
-def capture(target, pid=None):
-    """The QA window as the owner sees it (on Linux, the runner's own display)."""
-    system = platform.system()
-    if pid is None and window_alive():
-        pid = STATE["window"].pid
-    number = window_number(pid) if system == "Darwin" and pid else ""
-    cmd = [[part.replace("{target}", str(target)) for part in c] for c in capture_commands(system, pid, number, owners_screen())]
-    for c in cmd:
-        if shutil.which(c[0]):
-            try:
-                subprocess.run(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False, env={**child_env(), **({"DISPLAY": ENV["DISPLAY"]} if ENV.get("DISPLAY") else {})})
-            except (subprocess.TimeoutExpired, OSError):
+# The window's sidebar (unbrowse-node/window/src/app.zig screen_labels): a click on one only changes which screen shows.
+SCREENS = {"Node", "Live", "Browser", "My routes", "Money", "Vault", "Agent access", "Activity", "Leaderboard", "Settings"}
+
+
+def replay(script):
+    """The steps so far, to do again from where the window opens: a sidebar click whose screen the next step leaves for
+    another sidebar screen is dropped with its wait, so walking every screen doesn't make each later picture wait for
+    the whole walk (check 27's ask was over before its picture was drawn, QA 44912147606)."""
+    steps, out = list(script), []
+    for i, step in enumerate(steps):
+        if step.startswith("live:") and out and out[-1] is None:
+            continue
+        if step.startswith("click:") and step[6:] in SCREENS:
+            rest = [s for s in steps[i + 1:] if not s.startswith("live:")]
+            if rest and rest[0].startswith("click:") and rest[0][6:] in SCREENS:
+                out.append(None)
                 continue
-            if is_png(target) and target.stat().st_size > 10000:
-                return True
-    return False
+        out.append(step)
+    return [s for s in out if s is not None]
+
+
+def seconds_of(script):
+    return sum(float(s[5:]) for s in script if s.startswith("live:"))
+
+
+def render(target, script, wait):
+    """The window as its owner sees it, drawn by the window itself: the program runs hidden on this node for `wait`
+    seconds, does the script's steps as a person does them (a click on a text clicks its middle), and draws its window
+    to a PNG (nanoui's --nanoui-snapshot, by Metal on a Mac). No screen, no screen-recording or accessibility
+    permission, nothing in front of the person whose Mac it is. Returns why it failed, or None."""
+    program = window_program()
+    if not program:
+        return f"the window isn't built on this runner ({ENV.get('QA_WINDOW')})"
+    # The window asks the node for a screen's words when it first draws it: a few seconds of its event loop first, so
+    # what a person would see after a moment (the terms, the node's numbers) is there before the first step.
+    cmd = [program, f"--nanoui-snapshot={target}", f"--nanoui-wait={wait:g}", "--nanoui-script=" + ";".join(["live:3", *script])]
+    try:
+        done = subprocess.run(cmd, env={**child_env(), "HOME": str(owner_home())}, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=wait + 120, check=False)  # fmt: skip
+    except subprocess.TimeoutExpired:
+        return "the window didn't draw in time"
+    except OSError as e:
+        return f"the window didn't start: {e}"
+    if is_png(target) and target.stat().st_size > 10000:
+        return None
+    said = [line for line in (done.stderr or "").splitlines() if "error" in line.lower()][:3] or (done.stderr or "").strip().splitlines()[-3:]
+    return f"the window drew nothing (exit {done.returncode}): {' | '.join(said)[:400]}"
 
 
 def window_alive():
@@ -300,107 +326,99 @@ def window_alive():
     return proc is not None and proc.poll() is None
 
 
-KEYS = re.compile(r"^(ctrl\+[0-9]|escape|return|tab)$")
-MAC_KEY_CODES = {"escape": 53, "return": 36, "tab": 48}
-
-
-def mac_press_script(keys, pid):
-    """AppleScript that brings the QA window's process to the front and presses the key there, and only there."""
-    if keys.startswith("ctrl+"):
-        stroke = f'keystroke "{keys[5:]}" using {{command down}}'
-    else:
-        stroke = f"key code {MAC_KEY_CODES[keys]}"
-    return (
-        'tell application "System Events"\n'
-        f"  set frontmost of (first process whose unix id is {int(pid)}) to true\n"
-        "  delay 0.3\n"
-        f"  if unix id of (first process whose frontmost is true) is not {int(pid)} then error \"the QA window isn't in front\"\n"
-        f"  {stroke}\n"
-        "end tell"
-    )
-
-
-def press(keys):
-    """A screen's shortcut, as the owner presses it: ctrl+2 (cmd on a Mac), to the QA window only."""
-    keys = keys.strip().lower()
-    if not KEYS.match(keys):
-        return f"refused: {keys!r} isn't a screen shortcut (ctrl+0 to ctrl+9, escape, return, tab)"
-    if platform.system() == "Darwin":
-        if not window_alive():
-            return "no window is open: open it first"
-        script = mac_press_script(keys, STATE["window"].pid)
-        done = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=20, check=False)
-    elif shutil.which("xdotool"):
-        done = subprocess.run(["xdotool", "key", "--clearmodifiers", keys], capture_output=True, text=True, timeout=20, check=False,
-                              env={**child_env(), **({"DISPLAY": ENV["DISPLAY"]} if ENV.get("DISPLAY") else {})})  # fmt: skip
-    else:
-        return "this runner has no way to press keys (no xdotool)"
-    return None if done.returncode == 0 else f"the key press failed: {(done.stderr or done.stdout).strip()[:200]}"
-
-
 def window(args):
     action = args.get("action")
     label = re.sub(r"[^A-Za-z0-9-]+", "-", str(args.get("name") or action or "window"))[:40]
+    wait = min(float(args.get("wait_s") or 4), 60)
     if action == "open":
         if window_alive():
             return True, "the window is already open"
-        program = ENV.get("QA_WINDOW")
-        if not program or not Path(program).is_file():
-            return True, f"the window isn't built on this runner ({program})"
-        owner = WORK / "owner"
-        owner.mkdir(parents=True, exist_ok=True)
-        link = owner / ".unbrowse"
-        if not link.exists() and ENV.get("UNBROWSE_HOME"):
-            link.symlink_to(ENV["UNBROWSE_HOME"])
-        env = {**child_env(), "HOME": str(owner), **({"DISPLAY": ENV["DISPLAY"]} if ENV.get("DISPLAY") else {})}
+        program = window_program()
+        if not program:
+            return True, f"the window isn't built on this runner ({ENV.get('QA_WINDOW')})"
+        # The window open on this node, as the owner keeps it open: watching the node's events, so an agent's ask
+        # reaches it. Hidden: on a person's own Mac nothing comes in front of them. Pictures are drawn apart (render).
         log = open(SHOTS.parent / "window.log", "ab")
-        STATE["window"] = subprocess.Popen([program], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
-        time.sleep(float(args.get("wait_s") or 15))
+        STATE["window"] = subprocess.Popen([program, "--nanoui-hidden"], env={**child_env(), "HOME": str(owner_home())},
+                                           stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)  # fmt: skip
+        STATE["script"] = []
+        time.sleep(min(float(args.get("wait_s") or 8), 60))
         if not window_alive():
             return True, f"the window exited (code {STATE['window'].returncode}); see window.log"
-        return shot(label, "window open")
+        return shot(label, "window open", wait)
     if action == "close":
+        STATE["script"] = []
         if not window_alive():
             return False, "no window was open"
         os.killpg(STATE["window"].pid, signal.SIGTERM)
         STATE["window"].wait(timeout=20)
         return False, "the window is closed"
-    if action == "key":
+    if action in ("click", "key", "type"):
         if not window_alive():
             return True, "no window is open: open it first"
-        why = press(str(args.get("keys") or ""))
+        step, why = step_of(args)
         if why:
             return True, why
-        time.sleep(float(args.get("wait_s") or 3))
-        return shot(label, f"after {args.get('keys')}")
+        script = STATE.setdefault("script", [])
+        if len(script) >= MAX_STEPS:
+            return True, f"refused: {MAX_STEPS} steps in one window; close it and open it again"
+        n, target = step_file(f"window-{label}")
+        why = render(target, replay([*script, step, "live:2"]), wait)
+        fresh = False
+        if why and script:
+            # Each picture is a new run of the window from where it opens, the steps so far done again. A step that
+            # changed the node (Open my node on the terms) is gone from where it opens now: the new step alone, then.
+            fresh = render(target, [step, "live:2"], wait) is None
+        log_step({"n": n, "tool": "window", "action": f"{action} {step.split(':', 1)[1]}", "name": label, "alive": window_alive(), "picture": target.name if fresh or not why else None})
+        if why and not fresh:
+            return True, f"{action} didn't happen: {why}"
+        if fresh:
+            script.clear()
+        script.extend([step, "live:2"])
+        return False, f"done: {step}" + (" (from the window as it opens now: the earlier steps changed the node)" if fresh else "") + f"; picture: {target}"
     if action == "shot":
-        after = float(args.get("after_s") or 0)
+        after = min(float(args.get("after_s") or 0), 120)
         if after > 0:
+            # Drawn `after` seconds from now, the window watching the node all along: what reached it meanwhile is in the
+            # picture. The window starts now, does the steps so far, and waits out what is left of `after` (nanoui waits
+            # --nanoui-wait before the steps, so the wait goes after them).
             n, target = step_file(f"window-{label}")
+            steps = replay(STATE.get("script") or [])
+            left = max(after - 1 - 3 - seconds_of(steps), 1)
             def later():
-                time.sleep(min(after, 120))
-                ok = capture(target)
-                log_step({"n": n, "tool": "window", "action": "shot", "name": label, "alive": window_alive(), "picture": target.name if ok else None})
+                why = picture_now(target, [*steps, f"live:{left:g}"], 1)
+                log_step({"n": n, "tool": "window", "action": "shot", "name": label, "alive": window_alive(), "picture": None if why else target.name, "why": why})
             threading.Thread(target=later, daemon=True).start()
-            return False, f"the screen will be pictured in {after:g} s, at {target}: carry on, then read that path's name in your note"
-        return shot(label, "now")
-    return True, "action is open, shot, key or close"
+            return False, f"the window will be pictured in {after:g} s, at {target}: carry on, then read that path's name in your note"
+        return shot(label, "now", wait)
+    return True, "action is open, click, key, type, shot or close"
 
 
-def shot(label, what):
+def picture_now(target, script, wait):
+    """The window as it is now: the steps so far done again, or, when they no longer apply (a step changed the node),
+    the window as it opens now, and the steps so far are dropped."""
+    why = render(target, replay(script), wait)
+    tail = [s for s in script[-1:] if s.startswith("live:")]
+    if why and script and render(target, tail, wait) is None:
+        STATE["script"] = []
+        return None
+    return why
+
+
+def shot(label, what, wait):
     n, target = step_file(f"window-{label}")
-    ok = capture(target)
-    log_step({"n": n, "tool": "window", "action": what, "name": label, "alive": window_alive(), "picture": target.name if ok else None})
-    if not ok:
-        return True, f"the screen couldn't be pictured on this runner ({what}); the window is {'open' if window_alive() else 'not open'}"
+    why = picture_now(target, list(STATE.get("script") or []), wait)
+    log_step({"n": n, "tool": "window", "action": what, "name": label, "alive": window_alive(), "picture": None if why else target.name})
+    if why:
+        return True, f"the window couldn't be pictured ({what}): {why}; the window is {'open' if window_alive() else 'not open'}"
     return False, f"the window is {'open' if window_alive() else 'not open'}; picture ({what}): {target}"
 
 
 TOOLS = [
     {"name": "terminal", "description": "Run one of Unbrowse's own commands in a terminal, as its owner or an agent types it: program unb, unbrowse-node or unbrowse (the npm package), and the words after it. No shell: one command, its words as given. Answers with what it printed, its exit code and a picture of the terminal. stdin only for `unbrowse-node vault add <site> <account> --stored`, the password.",
      "inputSchema": {"type": "object", "properties": {"program": {"type": "string", "enum": ["unb", "unbrowse-node", "unbrowse"]}, "args": {"type": "array", "items": {"type": "string"}}, "stdin": {"type": "string"}, "timeout": {"type": "integer"}}, "required": ["program", "args"]}},
-    {"name": "window", "description": "The node's window, as its owner sees it. action open: start it on this node and picture it. shot: picture the screen now, or with after_s a few seconds later while you call another tool (the path comes back at once). key: press a screen shortcut (ctrl+0 to ctrl+9, escape, return or tab) in the window and picture it. close: quit it.",
-     "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["open", "shot", "key", "close"]}, "keys": {"type": "string"}, "after_s": {"type": "number"}, "name": {"type": "string"}, "wait_s": {"type": "number"}}, "required": ["action"]}},
+    {"name": "window", "description": "The node's window, as its owner sees it. action open: start it on this node (it stays open, watching the node, so an agent's ask reaches it) and picture it. click: click the text given in `text` (a screen's name in the sidebar, a button's label: the exact words drawn) and picture what follows. key: press a key (escape, enter, tab, up, down, left, right, home, end, page_up, page_down, backspace) and picture it. type: type `text` into what has the keys. shot: picture it now, or with after_s a few seconds later while you call another tool (the path comes back at once). close: quit it. Every picture is drawn by the window itself.",
+     "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["open", "click", "key", "type", "shot", "close"]}, "text": {"type": "string"}, "keys": {"type": "string"}, "after_s": {"type": "number"}, "name": {"type": "string"}, "wait_s": {"type": "number"}}, "required": ["action"]}},
 ]  # fmt: skip
 
 
@@ -444,7 +462,9 @@ def main():
 
 
 if __name__ == "__main__":
-    # `qa_tools.py --picture <pid> <png>`: the same picture for a workflow step (the MCP check's window).
-    if sys.argv[1:2] == ["--picture"] and len(sys.argv) == 4:
-        sys.exit(0 if capture(Path(sys.argv[3]), int(sys.argv[2])) else 1)
+    # `qa_tools.py --picture <png> [script]`: the same picture for a workflow step (the MCP check's window).
+    if sys.argv[1:2] == ["--picture"] and len(sys.argv) in (3, 4):
+        why = render(Path(sys.argv[2]).resolve(), [s for s in sys.argv[3].split(";") if s] if len(sys.argv) == 4 else [], float(ENV.get("QA_WINDOW_WAIT") or 8))
+        print(why or f"pictured: {sys.argv[2]}")
+        sys.exit(1 if why else 0)
     main()

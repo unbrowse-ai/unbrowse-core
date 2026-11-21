@@ -581,7 +581,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             ready(node, crate::browsers::Need::Hands, browser).await?;
             let opened = do_browse(node, a, vec!["open".into(), url.clone()], String::new(), goal.clone(), &body.session).await.map_err(said)?;
             let site = opened["site"].as_str().unwrap_or_default().to_string();
-            let page = do_browse(node, a, vec!["snapshot".into(), "-i".into()], site.clone(), String::new(), &body.session).await?;
+            // With each link's address: a page of results is read for its links as often as for its names (each event's
+            // own page, not the search it was listed on), and without them the agent can only hand on the page itself.
+            let page = do_browse(node, a, vec!["snapshot".into(), "-i".into(), "--urls".into()], site.clone(), String::new(), &body.session).await?;
             let mut reply = json!({ "how": "browse", "site": site, "page": page["output"], "why": why,
                     "note": "The page is open in the node's browser. Drive it with unbrowse_browse (click, fill, press): the call your steps send becomes a route, named in the reply's learned, and next time unbrowse_do calls it." });
             let owner = crate::hands::owner_reach(node.events.watchers(), crate::browsers::headless_only()) != "off";
@@ -632,7 +634,7 @@ pub(super) fn hands_said(why: &Unlearned, goal: &str, url: &str, site: Option<&s
         // The page is open and needs the owner, and none can be asked: said, with no ask_owner to make.
         (Outcome::NeedsPerson, Some(_)) => Said::new(Outcome::OwnerUnavailable, "owner.reach"),
         (Outcome::NeedsPerson, None) => said,
-        (_, Some(site)) => said.then("unbrowse_browse", json!({ "do": ["snapshot", "-i"], "site": site })),
+        (_, Some(site)) => said.then("unbrowse_browse", json!({ "do": ["snapshot", "-i", "--urls"], "site": site })),
         // The page asked for alone, with the goal it was asked for: an ask with no goal (one stopped) has no call to
         // repeat as given.
         (_, None) if !goal.trim().is_empty() => said.then("unbrowse_do", json!({ "goal": goal, "url": url })),

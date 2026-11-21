@@ -10,7 +10,7 @@
 //! is the cost of holding no frame back (a frame of a start page once took 14 s to turn on), and this test does not
 //! hide it: the first call is asserted to run, not to be heard.
 use agent_browser_core::cdp::chrome::{launch_chrome, LaunchOptions};
-use agent_browser_core::session::{capture_path, mint, read_capture, MintOptions};
+use agent_browser_core::session::{capture_path, mint, read_capture, MintOptions, Waits};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{
@@ -100,6 +100,11 @@ async fn a_walk_attaches_to_each_frame_and_worker_and_leaves_none_paused() {
         capture_dir: Some(dir.path().to_path_buf()),
         cdp_endpoint: Some(chrome.ws_url.clone()),
         settle_ms: 3_000,
+        // The browser reports no end for the frame's and the worker's calls while this walk runs (seen: the frame's
+        // later call answered 0.8 s in, no `Network.loadingFinished` by 28 s), so a walk past its settle time waits
+        // on them as on an answer still arriving: 25 s here. Every call this test asks about is sent within the
+        // settle time, so the walk waits a second past it, not 25.
+        waits: Waits { asking: Duration::from_secs(1), in_flight: Duration::from_secs(1), ..Default::default() },
         ..Default::default()
     })
     .await;

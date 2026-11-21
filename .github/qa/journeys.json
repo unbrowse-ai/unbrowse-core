@@ -564,7 +564,7 @@
     "start the window with the node's home"
    ],
    "expected": "It stays open and shows the first-run screen or the Node screen with this node's data.",
-   "picture": "the window on screen",
+   "picture": "the window, drawn by itself on this node",
    "runs_in": [
     "qa.yml#check"
    ]
@@ -578,7 +578,7 @@
     "unbrowse-node/window/src/app.zig: screen_labels"
    ],
    "steps": [
-    "each screen's shortcut in turn"
+    "click each screen's name in the sidebar in turn"
    ],
    "expected": "Each screen is drawn, with no blank screen and no crash.",
    "picture": "the window, per screen"
