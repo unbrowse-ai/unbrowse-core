@@ -329,13 +329,20 @@ jobs:
       # Upstream's own suite, as upstream runs it, plus the fork's module (`cli/src/native/unbrowse/`). What the node
       # needs of the browser in a real one (the capture log, a secret named, a replay) is the node job's learn_shop
       # and replay_shop tests.
+      # Upstream runs this suite optimised (`--profile ci`); here it is a debug build, sharing the cache above, whose
+      # frames are larger: `test_a_confirmed_launch_keeps_the_allowed_domains_it_was_parked_with` overflowed the 2 MiB
+      # test thread stack (run 44902930272). The same tests, with the stack an optimised build doesn't need.
       - name: Test the CLI
         if: matrix.part == 'engine'
         working-directory: unbrowse-browser/cli
+        env:
+          RUST_MIN_STACK: "16777216"
         run: cargo test --locked
       - name: Test the fork's module
         if: matrix.part == 'browser'
         working-directory: unbrowse-browser/cli
+        env:
+          RUST_MIN_STACK: "16777216"
         run: cargo test --locked -- "unbrowse::"
 
   node:
