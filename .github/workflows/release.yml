@@ -332,14 +332,42 @@ jobs:
           fi
           mkdir -p dist
           sh .github/scripts/package-macos.sh "$VERSION" dist
-          # The disk image as an owner gets it (UNB-266): mounted, the app copied out, its node started, the window's
-          # Connect sent, and every client's entry answering with the node's tools. Prints MAC_INSTALL_E2E_OK.
-          sh unbrowse-node/scripts/install-e2e.sh --dmg dist/Unbrowse-"$VERSION"-macos-*.dmg
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: programs-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
+
+  # The disk image as an owner gets it (UNB-266): mounted, the app copied out, its node started, the window's Connect
+  # sent, and every client's entry answering with the node's tools. Prints MAC_INSTALL_E2E_OK. It runs the programs
+  # just built and a script of the repository's, so it has a runner of its own with no signing key on it
+  # (check_signing_jobs.py); the packages below wait for it, so an image that doesn't install is never released.
+  mac-install:
+    permissions:
+      contents: read
+    name: Mac install, end to end (${{ matrix.platform }})
+    needs: [version, mac-sign]
+    if: needs.version.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: darwin-arm64, runner: macos-15 }
+          - { platform: darwin-x64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: programs-${{ matrix.platform }}
+          path: dist
+      - run: sh unbrowse-node/scripts/install-e2e.sh --dmg dist/Unbrowse-"$VERSION"-macos-*.dmg
 
   # Each machine's package and the manifest of their hashes. No secret: what runs here (setup-node, the packing
   # scripts) never shares a runner with a signing key. It also records the hash of every program archive and browser
@@ -352,7 +380,7 @@ jobs:
     outputs:
       hashes: ${{ steps.hashes.outputs.hashes }}
       programs: ${{ steps.programs.outputs.programs }}
-    needs: [version, programs, mac-sign]
+    needs: [version, programs, mac-sign, mac-install]
     if: needs.version.outputs.version != ''
     runs-on: ubuntu-24.04
     env:

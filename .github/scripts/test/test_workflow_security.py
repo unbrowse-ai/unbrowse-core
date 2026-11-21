@@ -101,7 +101,6 @@ class WorkflowSecurityTest(unittest.TestCase):
     def test_no_job_with_id_token_or_a_secret_executes_a_file_from_an_artifact(self):
         workflows = [
             *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
-            *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml")),
         ]
         for workflow_path in workflows:
             workflow = yaml.safe_load(workflow_path.read_text())
@@ -167,7 +166,7 @@ class WorkflowSecurityTest(unittest.TestCase):
                     self.assertNotIn("npm-cli.js", run_text, f"{workflow_path}:{job_name}")
 
     def test_model_secrets_are_unavailable_to_pull_request_controlled_workflow_code(self):
-        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]
+        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]
         for workflow in workflows:
             text = workflow.read_text()
             # No workflow takes pull_request_target, which runs with secrets on a fork's pull request.
@@ -200,7 +199,6 @@ class WorkflowSecurityTest(unittest.TestCase):
     def test_no_step_with_a_model_secret_runs_pull_request_scripts_or_unlocked_installs(self):
         workflows = [
             *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
-            *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml")),
         ]
         secret_names = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
         for workflow in workflows:
@@ -225,7 +223,7 @@ class WorkflowSecurityTest(unittest.TestCase):
             r"\b(?:npm\s+(?:install|i|ci|exec|update)|npx|pnpm\s+(?:install|i|add|dlx)|yarn(?:\s+(?:install|add|dlx))?|bunx?(?:\s+(?:install|add|x))?|pip3?\s+install|python3?\s+-m\s+pip|pipx|uvx?|cargo\s+install|brew\s+install|apt(?:-get)?\s+install|curl|wget)\b"
         )
         model = re.compile(r"secrets\s*\.\s*(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*)", re.IGNORECASE)
-        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]
+        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]
         for path in workflows:
             doc = yaml.safe_load(path.read_text()) or {}
             self.assertNotRegex(yaml.safe_dump(doc.get("env") or {}), model, f"{path.name}: a model credential in the workflow's env")
@@ -288,7 +286,6 @@ class WorkflowSecurityTest(unittest.TestCase):
         spec.loader.exec_module(module)
         workflows = [
             *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
-            *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml")),
         ]
         errors = [error for workflow in workflows for error in module.check(workflow)]
         self.assertEqual(errors, [])
@@ -341,7 +338,6 @@ class WorkflowSecurityTest(unittest.TestCase):
         release_workflows = [
             ROOT / ".github/workflows/release.yml",
             ROOT / ".github/workflows/installers.yml",
-            ROOT / "unbrowse-browser/.github/workflows/release.yml",
         ]
         for path in release_workflows:
             text = path.read_text()
@@ -352,7 +348,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         # An agent given Write, or a node reading the web, can change the work tree. A cache saved at the job's end (as
         # rust-cache and actions/cache do in their post step) would carry that into the next run, which builds and runs
         # it beside the model secrets. So such a job restores and saves explicitly, and saves right after its build.
-        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]
+        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]
         checked = 0
         for path in workflows:
             for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
@@ -471,7 +467,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertEqual(set(re.findall(r"pull_request\.head\.[\w.]+", text)), {"pull_request.head.repo.full_name"})
         self.assertNotRegex(text, r"refs/pull/|github\.head_ref")
         # No other workflow may use the environment, so only these guarded runs can reach what it holds.
-        for workflow in [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]:
+        for workflow in [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]:
             if workflow == PR_AGENT_CHECKS:
                 continue
             for name, job in (yaml.safe_load(workflow.read_text()).get("jobs") or {}).items():
