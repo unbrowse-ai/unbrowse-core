@@ -162,8 +162,8 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
 26. **every screen of the window draws.** With the window open, `window` `click` with `text` set to each name in its
     sidebar in turn: Live, Browser, My routes, Money, Vault, Agent access, Activity, Leaderboard, Settings, then Node
     (one call each, `name` the screen). Each picture shows that screen (its name in the top bar after "this node /"),
-    a different one each time and none blank. If the first-run screen is in the way, say so and click through it as
-    its owner would. A click whose text isn't drawn comes back as an error naming it: that screen is missing, `fail`.
+    a different one each time and none blank. A new node first shows its terms (Open my node), then a sign-in
+    (Skip for now): click through them as its owner would, and say so. A click whose text isn't drawn comes back as an error naming it: that screen is missing, `fail`.
     Journeys: window-screens.
 27. **an agent that needs the owner asks in the window.** With the window open: `unbrowse_browse` in session `qa-w`
     with `["open", "https://the-internet.herokuapp.com/login"]`, then `window` `shot` with `after_s` `6` and `name`

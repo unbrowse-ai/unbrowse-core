@@ -195,6 +195,10 @@ class Window(unittest.TestCase):
         self.assertTrue(self.runs()[-1].endswith("--nanoui-script=live:3;click:Vault;live:2"), self.runs()[-1])
         err, text = call("window", {"action": "click", "text": "Money", "wait_s": 0.1})
         self.assertIn("--nanoui-script=live:3;click:Vault;live:2;click:Money;live:2", self.runs()[-1])
+        gone.write_text("click:Vault")  # a picture now: the steps so far no longer apply, so the window as it opens
+        err, text = call("window", {"action": "shot", "wait_s": 0.1})
+        self.assertFalse(err, text)
+        self.assertTrue(self.runs()[-1].endswith("--nanoui-script=live:3"), self.runs()[-1])
 
     def test_only_keys_and_one_line_texts_are_taken(self):
         call("window", {"action": "open", "wait_s": 0.2})

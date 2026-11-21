@@ -358,7 +358,7 @@ def window(args):
             n, target = step_file(f"window-{label}")
             script = list(STATE.get("script") or [])
             def later():
-                why = render(target, script, after)
+                why = picture_now(target, script, after)
                 log_step({"n": n, "tool": "window", "action": "shot", "name": label, "alive": window_alive(), "picture": None if why else target.name, "why": why})
             threading.Thread(target=later, daemon=True).start()
             return False, f"the window will be pictured in {after:g} s, at {target}: carry on, then read that path's name in your note"
@@ -366,9 +366,19 @@ def window(args):
     return True, "action is open, click, key, type, shot or close"
 
 
+def picture_now(target, script, wait):
+    """The window as it is now: the steps so far done again, or, when they no longer apply (a step changed the node),
+    the window as it opens now, and the steps so far are dropped."""
+    why = render(target, script, wait)
+    if why and script and render(target, [], wait) is None:
+        STATE["script"] = []
+        return None
+    return why
+
+
 def shot(label, what, wait):
     n, target = step_file(f"window-{label}")
-    why = render(target, list(STATE.get("script") or []), wait)
+    why = picture_now(target, list(STATE.get("script") or []), wait)
     log_step({"n": n, "tool": "window", "action": what, "name": label, "alive": window_alive(), "picture": None if why else target.name})
     if why:
         return True, f"the window couldn't be pictured ({what}): {why}; the window is {'open' if window_alive() else 'not open'}"
