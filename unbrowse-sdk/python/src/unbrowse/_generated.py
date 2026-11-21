@@ -79,6 +79,44 @@ class Agent(_AgentRequired, total=False):
     """The gateway a remote key opens the node through (its host); none for a key of the node's own door."""
 
 
+class AgentClientsResult(TypedDict):
+    clients: List[AgentClientsResultClientsItem]
+
+
+class _AgentClientsResultClientsItemRequired(TypedDict):
+    id: str
+    name: str
+    found: bool
+    connected: bool
+    path: str
+
+
+class AgentClientsResultClientsItem(_AgentClientsResultClientsItemRequired, total=False):
+    note: str
+
+
+class AgentConnectResult(TypedDict):
+    results: List[AgentConnectResultResultsItem]
+
+
+class AgentConnectResultResultsItem(TypedDict):
+    id: str
+    name: str
+    ok: bool
+    restart_needed: bool
+    error: Optional[str]
+
+
+class AgentConnectUndoResult(TypedDict):
+    restored: List[AgentConnectUndoResultRestoredItem]
+
+
+class AgentConnectUndoResultRestoredItem(TypedDict):
+    id: str
+    name: str
+    path: str
+
+
 class AgentSpend(TypedDict):
     index: int
     spent: float
@@ -1833,6 +1871,18 @@ class OwnerCommands:
     def advance_day(self) -> None:
         """Moves the devnet's clock one epoch forward."""
         return self.command("advance_day")
+
+    def agent_clients(self) -> AgentClientsResult:
+        """The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex): whether each is found and connected to this node, and its config file."""
+        return self.command("agent_clients")
+
+    def agent_connect(self, clients: List[Literal["claude_code", "claude_desktop", "cursor", "codex"]]) -> AgentConnectResult:
+        """Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it."""
+        return self.command("agent_connect", {"clients": clients})
+
+    def agent_connect_undo(self) -> AgentConnectUndoResult:
+        """Puts back every MCP client config the last agent_connect changed, and answers the files it restored."""
+        return self.command("agent_connect_undo")
 
     def agent_create(self, name: str, cap_usdc: float, days: int, cap_unb: Optional[float] = None) -> NewAgent:
         """Makes an agent key with its cap an epoch in USDC and its lifetime in days, authorises it on the chain, and answers its setup once."""

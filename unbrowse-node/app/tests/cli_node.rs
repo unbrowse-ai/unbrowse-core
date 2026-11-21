@@ -363,9 +363,9 @@ fn run(home: &Path, args: &[&str]) -> Ran {
 }
 
 /// Every word a shell can give the node as a command.
-const COMMAND_WORDS: [&str; 31] = [
+const COMMAND_WORDS: [&str; 30] = [
     "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty",
-    "domain", "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "learn-walk", "--help",
+    "domain", "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
 /// C02 (the node's part): `unbrowse-node --help`, `-h` and `help` say how to run the node and name every command the node
@@ -402,6 +402,23 @@ fn an_unknown_command_exits_2_with_the_usage_and_starts_no_node() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// `learn-walk` is the lab's measure, not an owner's command: without `UNBROWSE_LAB=1` it is a word the node doesn't
+/// have (exit 2, the usage, no node started); with it, given the wrong words, it says how to use it and exits 2.
+#[test]
+fn learn_walk_runs_only_in_the_lab() {
+    let home = home("lab");
+    let o = command(&home, free_port(), &["learn-walk"]).env_remove("UNBROWSE_LAB").stdin(Stdio::null()).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(err.starts_with("unbrowse-node: no command \"learn-walk\"\n"), "{err}");
+    let o = command(&home, free_port(), &["learn-walk"]).env("UNBROWSE_LAB", "1").stdin(Stdio::null()).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(err.contains("usage: UNBROWSE_LAB=1 unbrowse-node learn-walk <capture.jsonl> <url> <goal>"), "{err}");
+    assert!(nodes_of(&home).is_empty());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A command given the wrong words says how to use it and exits 2, and changes nothing.
 #[test]
 fn a_command_given_the_wrong_words_prints_its_usage_and_exits_2() {
@@ -419,7 +436,6 @@ fn a_command_given_the_wrong_words_prints_its_usage_and_exits_2() {
         (&["agent", "cap"], "usage: unbrowse-node agent cap <index> <dollars a day>"),
         (&["agent", "new"], "usage: unbrowse-node agent new <name> [cap_usdc, 5 by default] [days]"),
         (&["agent-user"], "usage: unbrowse-node agent-user install"),
-        (&["learn-walk"], "usage: unbrowse-node learn-walk <capture.jsonl> <url> <goal>"),
         (&["session"], "usage: unbrowse-node session list | import <host>"),
         (&["passkey"], "usage: unbrowse-node passkey on | off | never <site>"),
         (&["passphrase", "foo"], "usage: unbrowse-node passphrase"),
