@@ -34,6 +34,8 @@ TABLE = (
     # The window is a zig build of its own (build.zig reads src/ and the icons above): the window job tests it, the
     # builds elsewhere build it.
     ("unbrowse-node/window/", {"window", "elsewhere"}),
+    # The browser engine the node links and the browser's CLI writes its capture log with: the engine job tests it.
+    ("unbrowse-node/crates/browser/", RUST),
     ("unbrowse-node/", {"node", "elsewhere"}),
     # The node builds on the browser's engine, its tests drive the browser's CLI, and the CLI embeds the dashboard.
     ("unbrowse-browser/", RUST),
