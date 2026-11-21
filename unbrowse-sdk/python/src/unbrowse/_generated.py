@@ -79,6 +79,44 @@ class Agent(_AgentRequired, total=False):
     """The gateway a remote key opens the node through (its host); none for a key of the node's own door."""
 
 
+class AgentClientsResult(TypedDict):
+    clients: List[AgentClientsResultClientsItem]
+
+
+class _AgentClientsResultClientsItemRequired(TypedDict):
+    id: str
+    name: str
+    found: bool
+    connected: bool
+    path: str
+
+
+class AgentClientsResultClientsItem(_AgentClientsResultClientsItemRequired, total=False):
+    note: str
+
+
+class AgentConnectResult(TypedDict):
+    results: List[AgentConnectResultResultsItem]
+
+
+class AgentConnectResultResultsItem(TypedDict):
+    id: str
+    name: str
+    ok: bool
+    restart_needed: bool
+    error: Optional[str]
+
+
+class AgentConnectUndoResult(TypedDict):
+    restored: List[AgentConnectUndoResultRestoredItem]
+
+
+class AgentConnectUndoResultRestoredItem(TypedDict):
+    id: str
+    name: str
+    path: str
+
+
 class AgentSpend(TypedDict):
     index: int
     spent: float
@@ -310,6 +348,10 @@ class ChallengeArgs(_ChallengeArgsRequired, total=False):
     text: str
     key: Literal["Enter", "Tab", "Escape", "Backspace"]
     ms: int
+    quick: bool
+    """A hand step (click/drag/type/press) lands with no picture or page read after it: for beating a short challenge timer when the caller already holds the grid. Read the page with a look afterwards."""
+    steps: List[Dict[str, Any]]
+    """A batch of hand steps ({action,x,y,...}) landed over ONE browser attachment with no picture between: a captcha grid's clicks + Confirm inside a short timer. Overrides action."""
 
 
 class _ChallengeReplyRequired(TypedDict):
@@ -463,6 +505,7 @@ class DoResultCalled(_DoResultCalledRequired, total=False):
     outcome_from: str
     next: Next
     ask: str
+    notes: List[str]
     route_failed: RouteFailure
     network_skipped: NetworkSkipped
     network_offers: NetworkOffers
@@ -1268,6 +1311,9 @@ class _Route1Required(TypedDict):
 class Route1(_Route1Required, total=False):
     link: str
     also_sends: List[RouteStep]
+    verdict: Literal["agreed", "differed", "failed", "cannot-tell"]
+    why: Optional[str]
+    was: str
 
 
 class _Route2Required(TypedDict):
@@ -1760,7 +1806,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["ask", "browser", "budget_usdc", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], "required": [], "sdk": ["do"], "cli": "do"},
     "unbrowse_walk": {"tool": "unbrowse_walk", "method": "POST", "path": "/v1/walk", "renamed": [], "args": ["goal", "pick", "session", "url", "what"], "required": ["url"], "sdk": ["walk"], "cli": "walk"},
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
-    "unbrowse_challenge": {"tool": "unbrowse_challenge", "method": "POST", "path": "/v1/challenge", "renamed": [], "args": ["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], "required": ["action"], "sdk": ["challenge"], "cli": "challenge"},
+    "unbrowse_challenge": {"tool": "unbrowse_challenge", "method": "POST", "path": "/v1/challenge", "renamed": [], "args": ["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], "required": ["action"], "sdk": ["challenge"], "cli": "challenge"},
     "unbrowse_observe": {"tool": "unbrowse_observe", "method": "POST", "path": "/v1/observe", "renamed": [], "args": ["goal", "session", "site"], "required": [], "sdk": ["observe"], "cli": "observe"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
@@ -1825,6 +1871,18 @@ class OwnerCommands:
     def advance_day(self) -> None:
         """Moves the devnet's clock one epoch forward."""
         return self.command("advance_day")
+
+    def agent_clients(self) -> AgentClientsResult:
+        """The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex): whether each is found and connected to this node, and its config file."""
+        return self.command("agent_clients")
+
+    def agent_connect(self, clients: List[Literal["claude_code", "claude_desktop", "cursor", "codex"]]) -> AgentConnectResult:
+        """Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it."""
+        return self.command("agent_connect", {"clients": clients})
+
+    def agent_connect_undo(self) -> AgentConnectUndoResult:
+        """Puts back every MCP client config the last agent_connect changed, and answers the files it restored."""
+        return self.command("agent_connect_undo")
 
     def agent_create(self, name: str, cap_usdc: float, days: int, cap_unb: Optional[float] = None) -> NewAgent:
         """Makes an agent key with its cap an epoch in USDC and its lifetime in days, authorises it on the chain, and answers its setup once."""

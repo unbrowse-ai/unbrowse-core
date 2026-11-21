@@ -4,6 +4,11 @@ mod agents;
 mod agent_user;
 mod api;
 mod apischema;
+mod connect;
+// The classifier of an older Unbrowse's entries, which `connect` shares with `unb`.
+#[path = "bin/unb/legacy.rs"]
+#[allow(dead_code)]
+mod legacy;
 mod signed_client;
 mod solver;
 mod applinks;
@@ -34,6 +39,8 @@ mod leak;
 mod learn;
 mod listing;
 mod link;
+mod login;
+mod onboard;
 mod money;
 mod network;
 mod owner_authn;
@@ -1846,6 +1853,90 @@ fn agent_token_cli(args: &[String]) -> i32 {
     }
 }
 
+// ---- MCP clients: the window's Connect (`connect.rs`) ----
+
+/// The node's address and the entry its Connect writes: `unb` beside this node, this node's own port.
+fn client_entry(node: St<'_>) -> (String, serde_json::Value) {
+    let base = format!("http://127.0.0.1:{}", node.info.api_port);
+    let entry = connect::entry(std::path::Path::new(&agents::unb_program()), &base);
+    (base, entry)
+}
+
+/// Where each connect run keeps what it changed, for `agent_connect_undo`.
+fn connect_records() -> std::path::PathBuf {
+    store::home().join("connect")
+}
+
+fn agent_clients(node: St<'_>) -> serde_json::Value {
+    let (base, entry) = client_entry(node);
+    serde_json::json!({ "clients": connect::clients(&legacy::Machine::here(&base), &entry) })
+}
+
+/// The agent `unb mcp --agent first` speaks for, as `hand_out_token` picks it: the key the node made itself, else the
+/// first live one.
+fn first_live_agent() -> Option<agents::Agent> {
+    let now = store::now();
+    let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now && a.gateway.is_none()).collect();
+    live.iter().find(|a| a.auto).or_else(|| live.first()).cloned()
+}
+
+/// The first agent's name when connecting a client would hand out its token for the first time, which the owner is asked
+/// about (`commands::asks_the_owner`); `None` when its grant is already there or the root key is in a plain file.
+fn connect_needs_yes() -> Option<String> {
+    if root_in_file() {
+        return None;
+    }
+    match first_live_agent() {
+        Some(a) if agents::read_grant(a.index).is_some() && std::fs::read_to_string(agents::first_path()).ok().and_then(|f| f.trim().parse::<u32>().ok()) == Some(a.index) => None,
+        Some(a) => Some(a.name),
+        None => Some(agents::FIRST.to_string()),
+    }
+}
+
+/// Connects the named clients: the first agent's grant is written (the owner's yes was asked for before this ran), then
+/// `connect::connect` checks the entry answers and writes each client's config.
+async fn agent_connect(node: St<'_>, ids: Vec<String>) -> Result<serde_json::Value, String> {
+    let chosen = ids.iter().map(|i| connect::Client::from_id(i).ok_or_else(|| format!("{}: not a client Unbrowse connects", i.chars().take(40).collect::<String>()))).collect::<Result<Vec<_>, _>>()?;
+    if chosen.is_empty() {
+        return Err("name the clients to connect".into());
+    }
+    let keys = node.key()?;
+    let agent = match first_live_agent() {
+        Some(a) => a,
+        None => agents::ensure_first(keys, node.info.api_port)?.ok_or("this node has no live agent key: add one in Money, Agents, then connect")?,
+    };
+    let root = unbrowse_core::RootKey::load(keys).map_err(|e| format!("couldn't read the node's root key: {e}"))?;
+    agents::write_grant(agent.index, &agents::token_of(&root, &agent), true)?;
+    let (base, entry) = client_entry(node);
+    let outcomes = tokio::task::spawn_blocking(move || {
+        let m = legacy::Machine::here(&base);
+        connect::connect(&m, &chosen, &entry, &connect_records(), &connect::stamp(store::now()), connect::find_claude(&m).as_deref(), &mut connect::verify)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let done: Vec<&str> = outcomes.iter().filter(|o| o.ok).map(|o| o.name).collect();
+    if !done.is_empty() {
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: "You".into(),
+            site: "This node".into(),
+            what: format!("Connected {} as {}", done.join(", "), agent.name),
+            kind: "key".into(),
+            result: "done".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: None,
+        });
+    }
+    Ok(serde_json::json!({ "results": outcomes }))
+}
+
+async fn agent_connect_undo() -> Result<serde_json::Value, String> {
+    let restored = tokio::task::spawn_blocking(|| connect::undo(&connect_records())).await.map_err(|e| e.to_string())??;
+    Ok(serde_json::json!({ "restored": restored.into_iter().map(|(c, p)| serde_json::json!({ "id": c.id(), "name": c.name(), "path": p.display().to_string() })).collect::<Vec<_>>() }))
+}
+
 /// Why an agent's token wasn't handed out.
 #[derive(Debug)]
 enum Handout {
@@ -2399,6 +2490,42 @@ const AGENT_USER_USAGE: &str = "usage: unbrowse-node agent-user install [--agent
        unbrowse-node agent-user run -- <program> [args…]                            run an agent (claude, codex, a script) as that user
        unbrowse-node agent-user status                                             check, as that user, that none of the owner's secrets can be read
        unbrowse-node agent-user remove [--yes]                                     remove the user and its home";
+
+const LEARN_WALK_USAGE: &str = "usage: UNBROWSE_LAB=1 unbrowse-node learn-walk <capture.jsonl> <url> <goal>";
+
+/// The lab's own words, for measuring the engine, not for owners: run only with `UNBROWSE_LAB=1`, and left out of
+/// `NODE_COMMAND_WORDS`, `--help` and the SDKs' command tables. Without it the word is a command the node doesn't have.
+/// `None` when the words aren't a lab command (or the lab is off); `Some(code)` when one ran.
+fn lab_cli(args: &[String]) -> Option<i32> {
+    if !std::env::var("UNBROWSE_LAB").is_ok_and(|v| v.trim() == "1") {
+        return None;
+    }
+    match args.get(1).map(String::as_str) {
+        Some("learn-walk") => Some(learn_walk_cli(&args[2..])),
+        _ => None,
+    }
+}
+
+/// `UNBROWSE_LAB=1 unbrowse-node learn-walk <capture.jsonl> <url> <goal>`: learn the goal's route from a walk kept on
+/// disk, with no browser and no site asked (`learn::learn_kept_walk`), and keep it in this home's routes. Prints the
+/// route's id. A fresh home learns it with an empty jar, so whatever answers the route afterwards answers from the
+/// route alone. The bank loop's measure (UNB-246, UNB-256); not an owner's command.
+fn learn_walk_cli(args: &[String]) -> i32 {
+    let [capture, url, goal] = args else {
+        eprintln!("{LEARN_WALK_USAGE}");
+        return 2;
+    };
+    match learn::learn_kept_walk(std::path::Path::new(capture), url, goal) {
+        Ok(route) => {
+            println!("{}", route.id);
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
 
 /// `unbrowse-node agent-user …`: agents as an OS user of their own (`agent_user`).
 fn agent_user_cli(args: &[String]) -> i32 {
@@ -2995,53 +3122,42 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `sign-in`: links another wallet to this node, on the website with Privy, or with a wallet of their own. Never needed
-/// to join: the node is on the network with its own wallet (spec §86). A linked wallet receives withdrawals, and its
-/// deposit can pay for several nodes.
-/// - `sign-in` opens the website's sign-in and waits for it;
+/// `sign-in`: links another wallet to this node, on the website with Privy, or with a wallet of their own, through the
+/// headless sign-in (`login`), which needs no window. Never needed to join: the node is on the network with its own
+/// wallet (spec §86). A linked wallet receives withdrawals, and its deposit can pay for several nodes.
+/// - `sign-in` opens the website's sign-in (or, with no browser here, says its address) and waits for it;
 /// - `sign-in --wallet <address>` prints the message that wallet signs, and its nonce;
-/// - `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` links it with what it signed.
+/// - `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` links it with what it signed;
+/// - `sign-in --key-file <path>` signs with the wallet key in that file (the owner's alone), here: nothing else needed.
 ///
 /// Then it says what linking does and shows which routes the node will share, which the first listing waits for.
 fn sign_in_cli(args: &[String]) -> i32 {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = (|| -> Result<(), String> {
-        match a.as_slice() {
-            [] => {
-                let started = owner_call("link_start", serde_json::json!({}))?;
-                println!("sign in with email or Google at {}", started["url"].as_str().unwrap_or_default());
-                if started["opened"] == true {
+        let way = match a.as_slice() {
+            [] => login::Way::Website,
+            ["--wallet", owner] => login::Way::Message { owner: owner.to_string() },
+            ["--wallet", owner, "--nonce", nonce, "--signature", sig] => login::Way::Signed { owner: owner.to_string(), nonce: nonce.to_string(), signature: sig.to_string() },
+            ["--key-file", path] => login::Way::Key(login::key_from_file(std::path::Path::new(path))?),
+            _ => return Err("usage: unbrowse-node sign-in [--wallet <address> [--nonce <nonce> --signature <0x…>] | --key-file <path>]".into()),
+        };
+        let said = &mut |step: login::Step| match step {
+            login::Step::Page { url, opened } => {
+                println!("sign in with email or Google at {url}");
+                if opened {
                     println!("(opened in your browser)");
                 }
-                println!("waiting for you to sign in…");
-                let mut linked = false;
-                for _ in 0..(15 * 60 / 2) {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                    let st = owner_call("link_status", serde_json::json!({}))?;
-                    if let Some(e) = st["error"].as_str() {
-                        return Err(e.to_string());
-                    }
-                    if let Some(owner) = finished_link(&st) {
-                        println!("linked {owner} to this node");
-                        linked = true;
-                        break;
-                    }
-                }
-                if !linked {
-                    return Err("the sign-in wasn't finished in 15 minutes; run `unbrowse-node sign-in` again".into());
-                }
             }
-            ["--wallet", owner] => {
-                let m = owner_call("link_message", serde_json::json!({ "owner": owner }))?;
-                println!("sign this message with {} (as a plain message, personal_sign):\n\n{}\n", m["owner"].as_str().unwrap_or(owner), m["message"].as_str().unwrap_or_default());
-                println!("then: unbrowse-node sign-in --wallet {} --nonce {} --signature <0x…>", m["owner"].as_str().unwrap_or(owner), m["nonce"].as_str().unwrap_or_default());
+            login::Step::Waiting => println!("waiting for you to sign in…"),
+            login::Step::Asking { owner } => println!("linking {owner}: allow it in the dialog the node opens, or, on a machine with no screen, with `unbrowse-node confirm` on its terminal"),
+        };
+        match login::sign_in(&owner_call_within, way, &login::Waits::default(), said)? {
+            login::Done::ToSign { owner, message, nonce } => {
+                println!("sign this message with {owner} (as a plain message, personal_sign):\n\n{message}\n");
+                println!("then: unbrowse-node sign-in --wallet {owner} --nonce {nonce} --signature <0x…>");
                 return Ok(());
             }
-            ["--wallet", owner, "--nonce", nonce, "--signature", sig] => {
-                let st = owner_call("link_wallet", serde_json::json!({ "owner": owner, "nonce": nonce, "signature": sig }))?;
-                println!("linked {} to this node", st["owner"].as_str().unwrap_or(owner));
-            }
-            _ => return Err("usage: unbrowse-node sign-in [--wallet <address> [--nonce <nonce> --signature <0x…>]]".into()),
+            login::Done::Linked { owner } => println!("linked {owner} to this node"),
         }
         println!("{}", link::signed_in_note(store::load_settings().share_routes));
         println!();
@@ -3588,11 +3704,6 @@ fn passkey_cli(args: &[String]) -> i32 {
     }
 }
 
-/// The wallet a sign-in under way has linked, once it has: until it ends, `owner` is the link from before.
-fn finished_link(status: &serde_json::Value) -> Option<&str> {
-    (status["waiting"] != true).then(|| status["owner"].as_str()).flatten()
-}
-
 /// How long `passkey enrol` arms the site, in whole minutes as the node takes it (1 to 30, `passkey::arm`), and how long
 /// the command waits, in seconds: the same span. A shorter wait would say nothing was kept while a passkey could still be.
 fn enrol_span(asked: u64) -> (u64, u64) {
@@ -3715,6 +3826,10 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
             if let Some(question) = commands::asks_the_owner(cmd, &a) {
                 if !c.has_its_arguments(&a) {
                     return Err(OwnerError::Failed(format!("{cmd} is missing an argument it needs: nothing was done")));
+                }
+                // A malformed entry id is refused by name before the dialog, not after the owner said yes.
+                if a.get("entry").is_some() {
+                    entry_arg(&a, "entry")?;
                 }
                 owner_dialog::ask(node.key().ok(), question).await.map_err(OwnerError::Failed)?;
             }
@@ -4072,9 +4187,9 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 30] = [
+const NODE_COMMAND_WORDS: [&str; 31] = [
     "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty", "domain",
-    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
+    "passkey", "session", "wallet", "share", "sign-in", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
 /// Whether the words after the program's name start the node, and the source tag they give: `Some(None)` for no
@@ -4194,6 +4309,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("sign-in") {
         std::process::exit(sign_in_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("onboard") {
+        std::process::exit(onboard::cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("telemetry") {
         std::process::exit(telemetry::cli(&args[2..]));
     }
@@ -4211,6 +4329,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("confirm") {
         std::process::exit(confirm_cli(&args[2..]));
+    }
+    if let Some(code) = lab_cli(&args) {
+        std::process::exit(code);
     }
     if args.get(1).map(String::as_str) == Some("agent-user") {
         std::process::exit(agent_user_cli(&args[2..]));
@@ -4407,6 +4528,8 @@ fn main() {
         tokio::spawn(sync::keep_running("remote", move || remote::keep_attached(remote.clone())));
         // A sign-in with a kept passkey that waits on the owner's yes asks them as any ask does (`passkey`).
         passkey::set_node(node.clone());
+        // A sign-in's own request, read from the owner's browsing, is sealed in the vault under the node's key (`setups`).
+        setups::set_node(node.clone());
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
         // batched, always inside the payer's window). Each step that can fail at boot is tried again until it
         // works, so a node that booted while its chain didn't answer comes all the way up once it does.
@@ -4745,17 +4868,6 @@ mod tests {
         let url = format!("http://{}/owner/restart", gone.local_addr().unwrap());
         drop(gone);
         assert!(matches!(ask_at(&url, "t", serde_json::json!({}), wait), Err(Unanswered::NoNode(_))), "nothing listening is no node");
-    }
-
-    /// A sign-in started on a node already linked: the old wallet is in `owner` the whole time the new page is open, and
-    /// reading it as success said "linked" for a wallet the owner was replacing.
-    #[test]
-    fn a_link_from_before_is_not_the_sign_in_under_way() {
-        let status = |owner: Option<&str>, waiting: bool| serde_json::json!({ "owner": owner, "waiting": waiting, "error": null });
-        assert_eq!(finished_link(&status(Some("0xold"), true)), None);
-        assert_eq!(finished_link(&status(Some("0xnew"), false)), Some("0xnew"));
-        assert_eq!(finished_link(&status(None, true)), None);
-        assert_eq!(finished_link(&status(None, false)), None);
     }
 
     /// The command and the node's window on the site are one span, whatever is asked: the command never says nothing was

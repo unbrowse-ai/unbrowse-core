@@ -21,6 +21,7 @@ test {
     _ = @import("hands.zig");
     _ = @import("screens/lanes.zig");
     _ = @import("screens/access.zig");
+    _ = @import("screens/move_to_apps.zig");
 }
 
 const canned = .{
@@ -120,6 +121,113 @@ test "an owner already off the network stays off when asked about new terms" {
     t.settle(1);
     try t.clickText("Open my node");
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":true}", a.store.lastLog());
+}
+
+const settings_new = "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":null,\"peer_network\":true}";
+const unlinked = "{\"owner\":null,\"waiting\":false,\"error\":null}";
+
+/// A new node, its terms answered on the first-run screen: what stands in front of the window next.
+fn answeredNew(a: *App, t: *ui.Tester, height: f32) !void {
+    load(a);
+    a.store.put(.settings, settings_new);
+    a.store.put(.terms_text, terms_text);
+    a.store.put(.link_status, unlinked);
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = height });
+    t.settle(1);
+    try t.clickText("Open my node");
+    try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
+    a.store.put(.settings, canned[1][1]);
+    t.settle(1);
+}
+
+test "a new node's owner is asked to sign in once the terms are answered, and signing in lets them through" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    var t: ui.Tester = undefined;
+    try answeredNew(a, &t, 780);
+    defer t.deinit();
+    try std.testing.expect(!t.hasText("Before your node joins the network"));
+    try std.testing.expect(t.hasText("Sign in"));
+    try std.testing.expect(t.hasText("Skip for now"));
+    // Nothing behind it yet: no sidebar, no node card.
+    try std.testing.expect(!t.hasText("Online"));
+    try std.testing.expect(!t.hasText("My routes"));
+    snap(&t, "test-sign-in");
+    // Seeing it sends nothing; Sign in opens the page through the node, as Money's Link a wallet does.
+    try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
+    try t.clickText("Continue in your browser");
+    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
+    // The node couldn't open the browser: the page is there to copy, while the node waits on it.
+    var arena = scratch();
+    defer arena.deinit();
+    a.done(.{ .tag = .link_start, .label = "link_start", .ok = true, .text = "{\"url\":\"https://unbrowse.ai/link?nonce=n1\",\"opened\":false}", .arena = arena.allocator() });
+    a.store.put(.link_status, "{\"owner\":null,\"waiting\":true,\"error\":null}");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Waiting for you to finish in your browser…"));
+    try std.testing.expect(t.hasText("https://unbrowse.ai/link?nonce=n1"));
+    try std.testing.expect(t.hasText("Start again"));
+    // Why the last one failed shows where it was asked for.
+    a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":\"the sign-in wasn't finished in 15 minutes; start it again\"}");
+    t.settle(1);
+    try std.testing.expect(t.hasText("the sign-in wasn't finished in 15 minutes; start it again"));
+    try std.testing.expect(!t.hasText("https://unbrowse.ai/link?nonce=n1"));
+    // The wallet lands (the node's identity event reads link_status again): the window, signed in.
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
+    t.settle(2);
+    try std.testing.expect(!t.hasText("Skip for now"));
+    try std.testing.expect(t.hasText("Online"));
+    try std.testing.expect(t.hasText("Signed in"));
+    try std.testing.expect(a.screen == .node);
+    // It doesn't come back, linked or not.
+    a.store.put(.link_status, unlinked);
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Skip for now"));
+}
+
+test "skipping the first-run sign-in lands on the window with no wallet linked, and Money still links one" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    var t: ui.Tester = undefined;
+    try answeredNew(a, &t, 3200);
+    defer t.deinit();
+    try t.clickText("Skip for now");
+    t.settle(1);
+    // Skipping asks the node for nothing: it is as it was, on its own wallet.
+    try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
+    try std.testing.expect(!t.hasText("Skip for now"));
+    try std.testing.expect(t.hasText("Online"));
+    try std.testing.expect(t.hasText("My routes"));
+    try std.testing.expect(a.screen == .node);
+    try std.testing.expect(!a.signInDue());
+    a.go(.wallet);
+    a.money_advanced = true;
+    t.settle(1);
+    try std.testing.expect(t.hasText("None, and none is needed: your node uses its own wallet"));
+    try t.clickText("Link a wallet");
+    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
+}
+
+test "only a new node is asked to sign in: newer terms, or a wallet already linked, go straight to the window" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.link_status, unlinked);
+    a.store.put(.settings, settings_due);
+    a.acceptTerms();
+    a.store.put(.settings, canned[1][1]);
+    try std.testing.expect(!a.signInDue());
+    // A new node whose wallet was linked before the window got there (the node's own `onboard`).
+    a.store.put(.settings, settings_new);
+    a.acceptTerms();
+    a.store.put(.settings, canned[1][1]);
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
+    try std.testing.expect(!a.signInDue());
 }
 
 test "a node older than the question asks nothing of the owner" {
@@ -1477,7 +1585,11 @@ test "Add card sends the card to the node once and wipes its fields; the securit
     a.store.running_n = 0;
     t.settle(1);
     try std.testing.expect(!a.dialog_open);
-    for (a.fields) |f| try std.testing.expect(f.len == 0 and std.mem.allEqual(u8, f.buf[0..32], 0));
+    // Nothing the owner typed is left in a field: the bytes past what was typed were never written, so only what was is read.
+    for (a.fields) |f| {
+        try std.testing.expect(f.len == 0);
+        for ([_][]const u8{ "4242", "01/30", "Ada", "visa" }) |typed| try std.testing.expect(std.mem.indexOf(u8, &f.buf, typed) == null);
+    }
 
     // Kept codes on: the dialog asks for the code, masked, and sends it.
     a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"keep_card_codes\":true}");
@@ -2489,4 +2601,218 @@ test "My routes shows only routes the node sent: none before it answers or when 
     try std.testing.expect(t.containsText("1 route learned"));
     try std.testing.expect(!t.containsText("No routes yet.") and !t.hasText("Nothing learned yet."));
     try std.testing.expect(!t.containsText("search Rust crates") and !t.containsText("search npm packages"));
+}
+
+// ---------------------------------------------------------------- Connect your agents, and the move to Applications
+
+const clients_found = "{\"clients\":[" ++
+    "{\"id\":\"claude_code\",\"name\":\"Claude Code\",\"found\":true,\"connected\":false,\"path\":\"/Users/x/.claude.json\"}," ++
+    "{\"id\":\"claude_desktop\",\"name\":\"Claude Desktop\",\"found\":true,\"connected\":false,\"path\":\"/Users/x/Library/Application Support/Claude/claude_desktop_config.json\",\"note\":null}," ++
+    "{\"id\":\"cursor\",\"name\":\"Cursor\",\"found\":true,\"connected\":false,\"path\":\"/Users/x/.cursor/mcp.json\",\"note\":\"An unbrowse entry that is not ours is there.\"}," ++
+    "{\"id\":\"codex\",\"name\":\"Codex\",\"found\":false,\"connected\":false,\"path\":\"\"}]}";
+const clients_none = "{\"clients\":[{\"id\":\"codex\",\"name\":\"Codex\",\"found\":false,\"connected\":false,\"path\":\"\"}]}";
+const clients_one_connected = "{\"clients\":[{\"id\":\"cursor\",\"name\":\"Cursor\",\"found\":true,\"connected\":true,\"path\":\"/Users/x/.cursor/mcp.json\"}]}";
+
+/// An answer of the node to a command the window sent, taken in as the store would hand it over.
+fn answer(a: *App, tag: @import("store.zig").Tag, ok: bool, text: []const u8, arena: std.mem.Allocator) void {
+    a.done(.{ .tag = tag, .label = @tagName(tag), .ok = ok, .text = text, .arena = arena });
+}
+
+/// The node's answer to `agent_clients`, taken in.
+fn putClients(a: *App, json: []const u8) void {
+    var arena = scratch();
+    defer arena.deinit();
+    answer(a, .agent_clients, true, json, arena.allocator());
+}
+
+test "the connect screen lists the clients found, each ticked, and sends the ticked ones" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    putClients(a, clients_found);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    t.settle(1);
+    try std.testing.expect(t.hasText("Connect your agents"));
+    try std.testing.expect(t.hasText("Claude Code"));
+    try std.testing.expect(t.hasText("Claude Desktop"));
+    try std.testing.expect(t.hasText("Cursor"));
+    try std.testing.expect(t.hasText("An unbrowse entry that is not ours is there."));
+    // Codex wasn't found on this Mac: no row for it.
+    try std.testing.expect(!t.hasText("Codex"));
+    try std.testing.expect(!t.hasText("Online"));
+    // Each is ticked until the owner unticks it.
+    try std.testing.expect(a.connectTicked(0) and a.connectTicked(1) and a.connectTicked(2));
+    try t.clickText("Claude Code");
+    t.settle(1);
+    try std.testing.expect(!a.connectTicked(0));
+    snap(&t, "test-connect");
+    try t.clickText("Connect");
+    try std.testing.expectEqualStrings("agent_connect {\"clients\":[\"claude_desktop\",\"cursor\"]}", a.store.lastLog());
+}
+
+test "after the node answers, each row says what happened in plain words" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    putClients(a, clients_found);
+    var arena = scratch();
+    defer arena.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    t.settle(1);
+    answer(a, .agent_connect, true,
+        \\{"results":[{"id":"claude_code","name":"Claude Code","ok":true,"restart_needed":false,"error":null},
+        \\{"id":"claude_desktop","name":"Claude Desktop","ok":true,"restart_needed":true,"error":null},
+        \\{"id":"cursor","name":"Cursor","ok":false,"restart_needed":false,"error":"Cursor's config file isn't valid JSON, so nothing was changed."}]}
+    , arena.allocator());
+    // The node now says Claude Code is connected: the screen stays for the owner to read the rows.
+    putClients(a, "{\"clients\":[{\"id\":\"claude_code\",\"name\":\"Claude Code\",\"found\":true,\"connected\":true,\"path\":\"p\"},{\"id\":\"claude_desktop\",\"name\":\"Claude Desktop\",\"found\":true,\"connected\":true,\"path\":\"q\"},{\"id\":\"cursor\",\"name\":\"Cursor\",\"found\":true,\"connected\":false,\"path\":\"r\"}]}");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Connect your agents"));
+    try std.testing.expect(t.hasText("Connected"));
+    try std.testing.expect(t.hasText("Connected: quit and reopen Claude Desktop"));
+    try std.testing.expect(t.hasText("Cursor's config file isn't valid JSON, so nothing was changed."));
+    snap(&t, "test-connect-results");
+    // Something connected: Done leaves, and the screen doesn't come back.
+    try std.testing.expect(t.hasText("Done"));
+    try t.clickText("Done");
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Connect your agents"));
+    try std.testing.expect(t.hasText("Online"));
+    try std.testing.expect(!a.connectDue());
+}
+
+test "a connect the node refuses shows its words on the screen and leaves the rows to try again" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    putClients(a, clients_found);
+    var arena = scratch();
+    defer arena.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    t.settle(1);
+    answer(a, .agent_connect, false, "You said no to changing your agents' files.", arena.allocator());
+    t.settle(1);
+    try std.testing.expect(t.hasText("You said no to changing your agents' files."));
+    try std.testing.expect(t.hasText("Connect your agents"));
+    // Still there to press again.
+    try t.clickText("Connect");
+    try std.testing.expectEqualStrings("agent_connect {\"clients\":[\"claude_code\",\"claude_desktop\",\"cursor\"]}", a.store.lastLog());
+}
+
+test "with no agent found the connect screen says so in a line and offers Skip" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    putClients(a, clients_none);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    t.settle(1);
+    try std.testing.expect(t.hasText("No agent found on this Mac yet."));
+    try std.testing.expect(!t.hasText("Connect"));
+    try t.clickText("Skip");
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Connect your agents"));
+    try std.testing.expect(t.hasText("Online"));
+}
+
+test "the window stands the move, the terms, signing in and Connect in that order, then the normal screens" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const Front = shell.Front;
+    // Nothing is known of the agents yet: no Connect screen to flash.
+    try std.testing.expectEqual(Front.none, shell.front(a));
+    putClients(a, clients_found);
+    try std.testing.expectEqual(Front.connect, shell.front(a));
+    a.store.put(.settings, settings_due);
+    try std.testing.expectEqual(Front.terms, shell.front(a));
+    // Run from the disk image on a Mac: the move comes before the terms.
+    a.mac = true;
+    a.exe_dir = "/Volumes/Unbrowse/Unbrowse.app/Contents/MacOS";
+    try std.testing.expectEqual(Front.move, shell.front(a));
+    // The same path on any other system is nothing to move.
+    a.mac = false;
+    try std.testing.expectEqual(Front.terms, shell.front(a));
+    a.mac = true;
+    a.exe_dir = "/Applications/Unbrowse.app/Contents/MacOS";
+    try std.testing.expectEqual(Front.terms, shell.front(a));
+    a.store.put(.settings, canned[1][1]);
+    try std.testing.expectEqual(Front.connect, shell.front(a));
+    // A new node, its terms answered for the first time: signing in stands before Connect; skipped, Connect follows.
+    a.store.put(.link_status, unlinked);
+    a.store.put(.settings, settings_new);
+    a.acceptTerms();
+    a.store.put(.settings, canned[1][1]);
+    try std.testing.expectEqual(Front.sign_in, shell.front(a));
+    a.skipSignIn();
+    try std.testing.expectEqual(Front.connect, shell.front(a));
+    // An agent already connected means nothing is asked.
+    putClients(a, clients_one_connected);
+    try std.testing.expectEqual(Front.none, shell.front(a));
+    // Dismissed: not again, however the node's list changes.
+    putClients(a, clients_found);
+    try std.testing.expectEqual(Front.connect, shell.front(a));
+    a.dismissConnect();
+    try std.testing.expectEqual(Front.none, shell.front(a));
+}
+
+test "the move screen has one line and one button, and nothing else of the window" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.mac = true;
+    a.exe_dir = "/private/var/folders/x/AppTranslocation/y/d/Unbrowse.app/Contents/MacOS";
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    t.settle(1);
+    try std.testing.expect(t.containsText("has to live in your Applications folder"));
+    try std.testing.expect(t.hasText("Move to Applications"));
+    try std.testing.expect(!t.hasText("Online"));
+    snap(&t, "test-move-to-apps");
+}
+
+test "the agent access screen lists the same clients with Connect and Undo, and no copy-paste claude line" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    putClients(a, clients_one_connected);
+    var arena = scratch();
+    defer arena.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    a.go(.access);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Cursor"));
+    try std.testing.expect(t.hasText("Connected"));
+    try std.testing.expect(t.hasText("Undo"));
+    try std.testing.expect(t.hasText("Copy example requests"));
+    try std.testing.expect(!t.containsText("claude mcp add"));
+    try t.clickText("Undo");
+    try std.testing.expectEqualStrings("agent_connect_undo {}", a.store.lastLog());
+    answer(a, .agent_undo, true, "{\"restored\":[{\"id\":\"cursor\",\"name\":\"Cursor\",\"path\":\"/Users/x/.cursor/mcp.json\"}]}", arena.allocator());
+    t.settle(1);
+    try std.testing.expect(t.hasText("Put back Cursor."));
 }

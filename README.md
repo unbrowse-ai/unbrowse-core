@@ -14,7 +14,7 @@ values as inputs. An agent says what it wants; the node calls the route that doe
 ```
 agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API      (a route, plain HTTP)
                             │
-                            └── links unbrowse-browser/core ──▶ Chrome   (once, to learn the route)
+                            └── links unbrowse-node/crates/browser ──▶ Chrome   (once, to learn the route)
 ```
 
 ## Choose a starting point
@@ -48,8 +48,11 @@ default of a build from source, or a node whose `chain` setting is `devnet`.
 - **macOS, without npm:** download the disk image,
   [Apple silicon](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-arm64.dmg) or
   [Intel](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-x64.dmg), open it and
-  drag Unbrowse onto Applications. It is signed ad hoc, not notarized, so open it the first time by hand: right-click
-  it and choose Open, or on macOS 15 and later, after the warning, System Settings > Privacy & Security > Open Anyway.
+  drag Unbrowse onto Applications, then open it. After the terms, its "Connect your agents" screen lists the MCP
+  clients on the Mac (Claude Code, Claude Desktop, Cursor, Codex) and Connect adds the node's server to each: no
+  terminal, Node or npm. Opened from the disk image itself, the app first offers to move itself to Applications. A
+  build that isn't notarized is stopped by macOS on its first launch: right-click it and choose Open, or on macOS 15
+  and later, after the warning, System Settings > Privacy & Security > Open Anyway (production releases are notarized).
   `Unbrowse-<version>-macos-<arch>.zip` is the same app in a zip.
 - **Linux or Windows, without npm:** `unbrowse-<version>-linux-<arch>.tar.gz` or `unbrowse-<version>-windows-x64.zip`
   holds the node, `unb`, the browser and the window in one folder, with a README that says how to start them. Check the
@@ -104,8 +107,10 @@ left at `target/release/` — `unbrowse-node <command>` and `unb <command>`. Eac
 
 ## Connect an agent
 
-On a fresh machine, `npm i -g unbrowse && unbrowse connect` is enough for Claude Code: `connect` starts the node if
-it isn't running and registers the agent the node made on its first run. For another agent, make a key (in the
+On a Mac with the app, click Connect in its window (first run, or Agent access later). On a fresh machine with npm,
+`npm i -g unbrowse && unbrowse connect` is enough for Claude Code: `connect` starts the node if it isn't running and
+registers the agent the node made on its first run; `unbrowse connect --client all` also writes Claude Desktop, Cursor
+and Codex. `unb mcp` starts a node that isn't running, so a client opened after a reboot works without the window. For another agent, make a key (in the
 window: Money, Add agent; or `unbrowse agent new <name>`), then point an MCP client at the node with the key's
 token:
 

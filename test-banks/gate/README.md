@@ -22,7 +22,8 @@ answer), `infra` (no server, or no verdict from the judge: rerun, never scored).
 
 Where it runs:
 
-- `.github/workflows/gate-bank.yml`: the slice on every push to staging, the whole bank nightly and on every push to a
+- `.github/workflows/gate-bank.yml`: the slice on every push to staging and main (called by QA, `qa.yml`, so its verdict
+  is in QA's report beside every journey), the whole bank nightly and on every push to a
   release branch (the run the promotion gate reads, artifact `gate-bank-full-<tree>`), either by hand. No pull request
   starts it, because a workflow that holds a model's credential takes no pull-request trigger.
 - The Deck's hub (routine "UNB-208 task slice"): `deck-slice.sh` on each new head of a pull request into staging, the

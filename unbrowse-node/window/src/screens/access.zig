@@ -9,6 +9,7 @@ const look = @import("../look.zig");
 const fmt = @import("../fmt.zig");
 const App = @import("../app.zig").App;
 const wallet = @import("wallet.zig");
+const connect = @import("connect.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
     {
@@ -27,6 +28,16 @@ pub fn view(a: *App, c: *ui.Context) void {
     const b = look.pad(c);
     defer b.end();
     look.body(c, "The node listens on this machine only. An agent searches for a route, has the node learn one when none fits, and calls it; a listed route's fee goes on the agent's voucher only if the call passes.");
+    // The agent apps on this Mac: the same list as the Connect screen, one button to add the node to each.
+    {
+        const sheet = ui.div(c).column().wFull().minW(0).border(look.x(c).hair).rounded(8).clip();
+        defer sheet.end();
+        connect.list(a, c);
+    }
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    connect.buttons(a, c);
+    connect.remoteRow(a, c);
+    look.body(c, "Any other agent, or a script, can send these requests:");
     look.well(c, typed(a, c, example));
     if (look.secondary(c, "Copy example requests", .{})) {
         c.clipboard.write(c.clipboard.ctx, example);
@@ -35,14 +46,11 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
 }
 
-/// How an agent connects, for the screen to show and copy: Claude Code starts `unb mcp`, which signs each request with
-/// the token, so no example hands the token to an HTTP MCP client (which would send it to whatever answers there).
+/// How an agent that isn't in the list connects, for the screen to show and copy: the token is read as the line runs, so
+/// no example hands it to an HTTP MCP client (which would send it to whatever answers there). The apps the window can
+/// connect itself are the list's, not an example's.
 pub const example_fmt =
-    \\# Claude Code: names the agent (its number, or first); let it in once, then add it (you are asked once):
-    \\unb grant first
-    \\claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:{d} -- unb mcp --agent first
-    \\
-    \\# Any agent, or a script (the token is read as the line runs, never written down):
+    \\# Any other agent, or a script, on this machine (127.0.0.1:{d}). The token is read as the line runs, never written down:
     \\export UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
     \\unb do search Hacker News stories --url "https://hn.algolia.com/?q=rust"
     \\unb do search Hacker News stories q=tauri
@@ -54,7 +62,8 @@ test "the window's example never hands an MCP client a bearer token" {
     const shown = try std.fmt.bufPrint(&buf, example_fmt, .{7788});
     try std.testing.expect(std.mem.indexOf(u8, shown, "Bearer") == null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "--transport") == null);
-    try std.testing.expect(std.mem.indexOf(u8, shown, "-- unb mcp --agent first") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "claude mcp add") == null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "127.0.0.1:7788") != null);
     // No token on a command line or in a config: the agent is named, and a shell reads the token as the line runs.
     try std.testing.expect(std.mem.indexOf(u8, shown, "--env UNBROWSE_AGENT_TOKEN") == null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "unb_") == null);

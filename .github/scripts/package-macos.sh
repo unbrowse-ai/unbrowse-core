@@ -15,6 +15,11 @@
 # signed with it under the hardened runtime, and with APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD (an app-specific
 # password) the disk image is notarized and the ticket stapled to it and to the app. Signed with an identity, it also
 # writes Unbrowse-<version>-macos-<arch>.team: the Team ID the app's signature names.
+#
+# CHANNEL=production refuses to finish without notarization: a disk image that isn't notarized can't be opened by a
+# click on macOS 15, so the owner would need System Settings or a terminal before the app's first screen. The stapled
+# ticket is checked on the image and the app (`stapler validate`). MACOS_ALLOW_UNNOTARIZED=true lets a production
+# release through un-notarized, with a warning, for when the notary secrets aren't set yet.
 set -eu
 
 version=$1
@@ -80,9 +85,20 @@ if [ -n "$identity" ]; then
     # packs next. A copy dragged out of the image is checked online on its first launch.
     xcrun stapler staple "$dmg"
     xcrun stapler staple "$app"
+    xcrun stapler validate "$dmg"
+    xcrun stapler validate "$app"
     spctl --assess --type execute --verbose "$app"
+    notarized=1
   else
     echo "Signed with $identity but not notarized: APPLE_ID, APPLE_TEAM_ID or APPLE_APP_PASSWORD isn't set"
+  fi
+fi
+if [ "${CHANNEL:-}" = production ] && [ -z "${notarized:-}" ]; then
+  if [ "${MACOS_ALLOW_UNNOTARIZED:-}" = true ]; then
+    echo "::warning::this production Mac app isn't notarized (MACOS_ALLOW_UNNOTARIZED=true): macOS blocks its first launch until the owner allows it in System Settings"
+  else
+    echo "::error::a production Mac app must be notarized: set APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD (an app-specific password) in the release environment, or the repository variable MACOS_ALLOW_UNNOTARIZED=true to release it un-notarized"
+    exit 1
   fi
 fi
 hdiutil verify "$dmg"
