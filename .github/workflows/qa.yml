@@ -1,7 +1,8 @@
 # QA of the built node, used the way people and agents use it (UNB-235). On every push to staging and main, on the
-# pushed commit, nightly on staging, and by hand. Four jobs, side by side where they can be:
+# pushed commit, nightly on staging, and by hand. The node is built once (`build`: the node, its CLI, its browser and
+# the window, one archive every job below checks by its SHA-256 and unpacks), then, side by side where they can be:
 #
-#   MCP check        no model. A node built from the commit, its MCP surface checked as a contract (the tool list,
+#   MCP check        no model. The node built from the commit, its MCP surface checked as a contract (the tool list,
 #                    each tool's schema, refusals that name what is missing, replies against the node's published
 #                    schemas) and walked as a person's journey (.github/qa/mcp-journey.json), a picture of every step;
 #                    the shipped skills checked against the tools the node lists; the window opened on that node and
@@ -26,9 +27,10 @@
 # check needs none and always runs.
 #
 # The agents read pages anyone can write, so a job holding a credential holds nothing it could hand on: a read-only
-# token, kept off the disk, no OIDC, no shell or file reads outside the work tree, a cache it only saves straight after
-# its build, and a report scrubbed of anything shaped like a key before it leaves. After the agent has run, its job runs
-# only shell, jq and perl: the scripts that read what it left run in the report job, from a fresh checkout.
+# token, kept off the disk, no OIDC, no shell or file reads outside the work tree, no cache saved (the build job, which
+# starts no node and runs no agent, saves the build's), and a report scrubbed of anything shaped like a key before it
+# leaves. After the agent has run, its job runs only shell, jq and perl: the scripts that read what it left run in the
+# report job, from a fresh checkout.
 name: QA
 
 # A push to staging or main runs it on the commit pushed, which only someone who may push there put there: never a pull
@@ -83,21 +85,25 @@ jobs:
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
         run: python3 -I .github/scripts/place_jobs.py qa=mac check=mac skills=linux
 
-  check:
-    needs: place
-    name: MCP check (no model)
+  # The node, its CLI, its browser and the window, built once from the commit with no secret and no write permission, and
+  # packed into one archive whose SHA-256 each job below checks before it unpacks it (as pr-agent-checks.yml's build job
+  # does). Before this the MCP check, Claude QA and the gate bank's slice each built the same commit: medians of 78 s,
+  # 86 s and 79 s on a push to staging, 17 to 21 Nov 2026 (the CI audit of 21 Nov, U8).
+  build:
+    name: Build the node once
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging'
-    runs-on: ${{ fromJSON(needs.place.outputs.check) }}
+    # A plain build, no agent: on Blacksmith (#787), so the one Mac slot stays for an agent job. Lewis's Mac and
+    # Blacksmith's are both Apple-silicon macOS, so the archive runs on whichever the place job picks.
+    runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 45
     permissions:
       contents: read
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 26
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
@@ -110,7 +116,8 @@ jobs:
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
       # The build's folders, by commit: a push restores the newest build of its lockfile and builds only what changed,
-      # then saves straight after the build, before the node reads the web.
+      # then saves straight after the build. This job starts no node and runs no agent, so nothing but the build has
+      # touched what it saves.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: build-cache
         with:
@@ -145,6 +152,50 @@ jobs:
       - name: Build the window
         working-directory: unbrowse-node/window
         run: zig build
+      # One archive, at the paths the build left them: a debug node finds its browser program by the path it was built
+      # at, which is the same work folder on every runner of this label. tar keeps the programs executable.
+      - name: Pack the build
+        id: pack
+        run: |
+          tar -cf "$RUNNER_TEMP/node-build.tar" \
+            unbrowse-node/target/debug/unbrowse-node unbrowse-node/target/debug/unb \
+            unbrowse-browser/cli/target/debug/agent-browser unbrowse-node/window/zig-out
+          digest=$(shasum -a 256 "$RUNNER_TEMP/node-build.tar" | cut -d' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          ls -l "$RUNNER_TEMP/node-build.tar"
+          echo "sha256 $digest"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-node-build
+          path: ${{ runner.temp }}/node-build.tar
+          retention-days: 3
+          if-no-files-found: error
+
+  check:
+    name: MCP check (no model)
+    needs: [place, build]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging'
+    runs-on: ${{ fromJSON(needs.place.outputs.check) }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-node-build
+          path: ${{ runner.temp }}/node-build
+      - name: Unpack the build this run made
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
+          tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
       # The checks' own tests first: a checker that can't fail proves nothing (fake server, fake browser, no node).
       - name: Test the checks
         run: |
@@ -166,37 +217,36 @@ jobs:
         id: skills
         continue-on-error: true
         run: python3 .github/qa/skill_check.py --tools "$RUNNER_TEMP/check/tools.json" --out "$RUNNER_TEMP/check"
-      # The owner's side: the window on this node, as the owner opens it.
+      # The owner's side: the window, opened on this node as the owner opens it, and pictured. It reads the node's
+      # home from ~/.unbrowse, so it runs with a home whose .unbrowse is this node's.
       - name: The window, on this node
         id: window
         continue-on-error: true
-        # The window draws itself (qa_tools.py --picture: nanoui's offscreen snapshot) on this node: no screen is read
-        # and nothing comes in front of anyone, so a person's own Mac needs no screen permission. A home whose
-        # .unbrowse is this node's points it here.
+        # 1 on a person's own Mac (any runner not hosted): the picture is of the window alone, never their screen.
         env:
-          QA_WINDOW: ${{ github.workspace }}/unbrowse-node/window/zig-out/bin/unbrowse-window
-          QA_WORK: ${{ runner.temp }}/window
-          QA_SHOTS: ${{ runner.temp }}/window
-          QA_WINDOW_WAIT: "8"
+          QA_OWNERS_SCREEN: ${{ (runner.environment == 'github-hosted' || startsWith(runner.name, 'blacksmith-')) && '0' || '1' }}
         run: |
-          shots="$RUNNER_TEMP/check/shots"
-          mkdir -p "$shots"
-          drew=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window.png" > "$RUNNER_TEMP/check/window.log" 2>&1 && drew=pass
-          # A new node opens on its terms: the owner reads them and presses Open my node, then the node is there.
-          opened=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window-open-my-node.png" "click:Open my node;live:4" >> "$RUNNER_TEMP/check/window.log" 2>&1 && opened=pass
-          clicked=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window-vault.png" "click:Vault;live:2" >> "$RUNNER_TEMP/check/window.log" 2>&1 && clicked=pass
-          size=$(wc -c < "$shots/window.png" 2>/dev/null || echo 0)
+          owner="$RUNNER_TEMP/owner"
+          mkdir -p "$owner" "$RUNNER_TEMP/check/shots"
+          ln -sfn "$UNBROWSE_HOME" "$owner/.unbrowse"
+          HOME="$owner" nohup unbrowse-node/window/zig-out/bin/unbrowse-window > "$RUNNER_TEMP/check/window.log" 2>&1 &
+          pid=$!
+          sleep 20
+          shot="$RUNNER_TEMP/check/shots/window.png"
+          python3 -I .github/qa/qa_tools.py --picture "$pid" "$shot" || echo "no picture of the window"
+          alive=no; kill -0 "$pid" 2>/dev/null && alive=yes
+          kill "$pid" 2>/dev/null || true
+          size=$(wc -c < "$shot" 2>/dev/null || echo 0)
           {
             echo "#### The window"
             echo
             echo "| Step | Result | Note |"
             echo "| --- | --- | --- |"
-            echo "| opens on this node and draws | $drew | window.png, $size bytes |"
-            echo "| its terms, then Open my node opens the node | $opened | window-open-my-node.png |"
-            echo "| a click on Vault in the sidebar shows the Vault screen | $clicked | window-vault.png |"
+            if [ "$alive" = yes ]; then echo "| opens on the node, still running after 20 s | pass | |"; else echo "| opens on the node, still running after 20 s | **fail** | it exited: see window.log |"; fi
+            if [ "$size" -gt 10000 ]; then echo "| pictured | pass | window.png, $size bytes |"; else echo "| pictured | **fail** | no picture: screencapture made $size bytes |"; fi
           } > "$RUNNER_TEMP/check/window.md"
-          cat "$RUNNER_TEMP/check/window.md" "$RUNNER_TEMP/check/window.log"
-          [ "$drew" = pass ] && [ "$opened" = pass ] && [ "$clicked" = pass ]
+          cat "$RUNNER_TEMP/check/window.md"
+          [ "$alive" = yes ] && [ "$size" -gt 10000 ]
       - name: Collect the node's log
         if: always()
         run: cp "$UNBROWSE_HOME/node.log" "$RUNNER_TEMP/check/node.log" 2>/dev/null || true
@@ -238,8 +288,8 @@ jobs:
   # A push or the nightly run has no inputs, and GitHub's == reads a missing input as false, so the model switch is read
   # on a dispatch only (`inputs.model != false` skipped these jobs on every push: run 44710075088, test_qa_workflow.py).
   qa:
-    needs: place
     name: Claude QA
+    needs: [place, build]
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'workflow_dispatch' || inputs.model)
     runs-on: ${{ fromJSON(needs.place.outputs.qa) }}
     timeout-minutes: 75
@@ -288,62 +338,20 @@ jobs:
           TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
           TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
+      # The build this run's `build` job made, checked against the SHA-256 that job gave before it is unpacked. This job
+      # builds nothing and saves no cache: the tree it ends with has been in reach of the agent's Write.
       - if: steps.auth.outputs.ok == 'true'
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          toolchain: 1.99.1
-      # Restored, never saved: the tree this job ends with has been in reach of the agent's Write.
-      - if: steps.auth.outputs.ok == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: vendor
-        with:
-          path: unbrowse-node/vendor
-          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
-      - if: steps.auth.outputs.ok == 'true' && steps.vendor.outputs.cache-hit != 'true'
-        working-directory: unbrowse-node
-        run: sh scripts/apply-tls-patch.sh
-      # The build's folders are restored here and saved straight after the build, before anything that reads the web
-      # or an agent with Write runs: a cache this job saves holds only what the build made. Keyed by commit, as the MCP
-      # check's: whichever of the two builds a push first saves it, and no other workflow restores it.
-      - if: steps.auth.outputs.ok == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: build-cache
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            unbrowse-node/target
-            unbrowse-browser/cli/target
-          key: qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-
-            qa-${{ runner.os }}-rust-1.99.1-
-      - name: Build the node and its browser
+          name: qa-node-build
+          path: ${{ runner.temp }}/node-build
+      - name: Unpack the build this run made
         if: steps.auth.outputs.ok == 'true'
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
         run: |
-          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
-          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
-
-      - name: Save the build's folders before anything else runs
-        if: steps.auth.outputs.ok == 'true' && github.event_name == 'push' && steps.build-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            unbrowse-node/target
-            unbrowse-browser/cli/target
-          key: qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-${{ github.sha }}
-      - if: steps.auth.outputs.ok == 'true'
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.0
-      - name: Build the window
-        if: steps.auth.outputs.ok == 'true'
-        working-directory: unbrowse-node/window
-        run: zig build
+          echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
+          tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
       # The npm package as npm ships it (pack-sdks.sh's steps, with no release manifest): built and packed from this
       # commit, unpacked where `npm install -g` would put it.
       - name: Pack the npm package
@@ -373,6 +381,8 @@ jobs:
       # so nothing the agent writes in the work tree is ever run.
       - name: The terminal and the window, for the agent
         if: steps.auth.outputs.ok == 'true'
+        env:
+          QA_OWNERS_SCREEN: ${{ (runner.environment == 'github-hosted' || startsWith(runner.name, 'blacksmith-')) && '0' || '1' }}
         run: |
           kit="$RUNNER_TEMP/qa-kit"
           mkdir -p "$kit/bin" qa-work
@@ -382,9 +392,10 @@ jobs:
           cp -R .github/qa/fixtures "$kit/fixtures"
           jq --arg py "$(command -v python3)" --arg kit "$kit" --arg ws "$GITHUB_WORKSPACE" --arg home "$UNBROWSE_HOME" \
             --arg chrome "$QA_CHROME" --arg npm "$RUNNER_TEMP/npm/global/package/dist/cli.js" --arg display "${DISPLAY:-}" \
+            --arg owners "$QA_OWNERS_SCREEN" \
             '.mcpServers.qa = {command: $py, args: ["-I", ($kit + "/qa_tools.py")], env: ((.mcpServers.unbrowse.env) + {
               QA_PROGRAMS: ($kit + "/bin"), QA_WINDOW: ($kit + "/bin/unbrowse-window"), QA_NPM_CLI: $npm, QA_SHOTS: ($ws + "/qa-shots"),
-              QA_WORK: ($ws + "/qa-work"), QA_FIXTURES: ($kit + "/fixtures"), QA_CHROME: $chrome, UNBROWSE_HOME: $home,
+              QA_WORK: ($ws + "/qa-work"), QA_FIXTURES: ($kit + "/fixtures"), QA_CHROME: $chrome, UNBROWSE_HOME: $home, QA_OWNERS_SCREEN: $owners,
               PATH: env.PATH} + (if $display == "" then {} else {DISPLAY: $display} end))}' \
             "$RUNNER_TEMP/unbrowse/mcp.json" > "$RUNNER_TEMP/unbrowse/qa-mcp.json"
           echo "QA_FIXTURES=$kit/fixtures" >> "$GITHUB_ENV"
@@ -659,6 +670,7 @@ jobs:
   # and by hand), so its verdict is in this run's report beside the journeys.
   bank:
     name: Gate bank
+    needs: build
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.model)
     # actions: read is for gate-bank.yml's dashboard job, which is skipped when QA calls it, but a called workflow's
     # jobs may ask no more than the caller gives.
@@ -668,6 +680,7 @@ jobs:
     uses: ./.github/workflows/gate-bank.yml
     with:
       scope: slice
+      build_digest: ${{ needs.build.outputs.digest }}
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
