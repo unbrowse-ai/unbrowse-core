@@ -50,6 +50,10 @@ case "$os" in
       taskkill //IM unbrowse-window.exe //F || true; sleep 3
       powershell -NoProfile -Command "Start-Process -FilePath \"\$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Unbrowse.lnk\""
     }
+    # Why a window that didn't start didn't: a crash it left in the event log, or Defender holding the program.
+    diagnose() {
+      powershell -NoProfile -Command "Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-10)} -ErrorAction SilentlyContinue | Where-Object { \$_.ProviderName -match 'Application Error|Windows Error Reporting|SideBySide' } | Select-Object -First 6 | Format-List TimeCreated,ProviderName,Id,Message | Out-String -Width 300; Get-MpThreatDetection -ErrorAction SilentlyContinue | Format-List | Out-String -Width 300; Get-ChildItem \"\$env:LOCALAPPDATA\\Programs\\Unbrowse\" | Format-Table Name,Length -AutoSize | Out-String" >"$out/diagnose.txt" 2>&1 || true
+    }
     running() { powershell -NoProfile -Command "Get-Process unbrowse-window,unbrowse-node -ErrorAction SilentlyContinue | Format-Table Id,ProcessName,SessionId,MainWindowTitle,MainWindowHandle -AutoSize | Out-String -Width 200"; }
     node="$LOCALAPPDATA/Programs/Unbrowse/unbrowse-node.exe"
     home=$USERPROFILE
@@ -97,7 +101,7 @@ for i in $(seq 1 90); do
   if curl -fs -m 3 "http://127.0.0.1:$port/v1/health" >"$out/health.json" 2>/dev/null && test -s "$home/.unbrowse/owner.token"; then up=$i; break; fi
   sleep 1
 done
-if [ -n "$up" ]; then say "NODE_UP_OK after ${up}s"; else say "NODE_UP_FAIL: nothing answered on $port within 90 s"; fail=1; fi
+if [ -n "$up" ]; then say "NODE_UP_OK after ${up}s"; else say "NODE_UP_FAIL: nothing answered on $port within 90 s"; fail=1; running | tee -a "$out/result.txt"; type diagnose >/dev/null 2>&1 && diagnose; fi
 head -c 1500 "$out/health.json" 2>/dev/null; echo
 ls -la "$home/.unbrowse" 2>&1 | head -40 >"$out/unbrowse-home.txt"
 cp "$home/.unbrowse/node.log" "$out/node.log" 2>/dev/null || true
