@@ -127,5 +127,41 @@ class TerminalTest(unittest.TestCase):
         self.assertIn("no window is open", text)
 
 
+class OwnersScreen(unittest.TestCase):
+    """On a person's own Mac (lewis-macbook-pro) the window tool may not type into their apps or picture their screen."""
+
+    def test_only_screen_shortcuts_are_pressed(self):
+        for keys in ("cmd+q", "ctrl+w", "ctrl+q", "q", "ctrl+shift+1", "ctrl+10", "cmd+1"):
+            with self.subTest(keys=keys):
+                self.assertTrue(qa_tools.press(keys).startswith("refused"))
+        for keys in ("ctrl+1", "ctrl+0", "escape", "return", "tab", " CTRL+2 "):
+            with self.subTest(keys=keys):
+                self.assertTrue(qa_tools.KEYS.match(keys.strip().lower()))
+
+    def test_a_mac_key_goes_to_the_qa_window_only(self):
+        script = qa_tools.mac_press_script("ctrl+3", 4242)
+        self.assertIn("set frontmost of (first process whose unix id is 4242) to true", script)
+        self.assertIn("if unix id of (first process whose frontmost is true) is not 4242 then error", script)
+        self.assertLess(script.index("then error"), script.index('keystroke "3" using {command down}'))
+        self.assertIn("key code 53", qa_tools.mac_press_script("escape", 1))
+
+    def test_a_picture_is_of_the_window_and_never_a_persons_whole_screen(self):
+        self.assertEqual(qa_tools.capture_commands("Darwin", 7, "311", True), [["screencapture", "-x", "-o", "-l", "311", "{target}"]])
+        self.assertEqual(qa_tools.capture_commands("Darwin", 7, "311", False), [["screencapture", "-x", "-o", "-l", "311", "{target}"]])
+        self.assertEqual(qa_tools.capture_commands("Darwin", 7, "", True), [])
+        self.assertEqual(qa_tools.capture_commands("Darwin", 7, "", False), [["screencapture", "-x", "{target}"]])
+
+    def test_unknown_runners_count_as_a_persons_screen(self):
+        saved = os.environ.pop("QA_OWNERS_SCREEN", None)
+        try:
+            self.assertTrue(qa_tools.owners_screen())
+            os.environ["QA_OWNERS_SCREEN"] = "0"
+            self.assertFalse(qa_tools.owners_screen())
+        finally:
+            os.environ.pop("QA_OWNERS_SCREEN", None)
+            if saved is not None:
+                os.environ["QA_OWNERS_SCREEN"] = saved
+
+
 if __name__ == "__main__":
     unittest.main()
