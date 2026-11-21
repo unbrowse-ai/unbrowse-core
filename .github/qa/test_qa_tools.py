@@ -204,8 +204,8 @@ class Window(unittest.TestCase):
         while time.time() < deadline and "window-ask" not in self.runs()[-1]:
             time.sleep(0.05)
         drawn = self.runs()[-1]
-        self.assertIn("--nanoui-wait=1 ", drawn)
-        self.assertTrue(drawn.endswith("--nanoui-script=live:3;click:Node;live:2;live:6"), drawn)
+        self.assertIn("--nanoui-wait=0 ", drawn)
+        self.assertTrue(drawn.endswith("--nanoui-script=live:3;live:9"), drawn)
 
     def test_a_step_that_changed_the_node_is_not_done_again(self):
         call("window", {"action": "open", "wait_s": 0.2})
@@ -259,6 +259,19 @@ class Window(unittest.TestCase):
         call("window", {"action": "open", "wait_s": 0.2})
         self.assertEqual(call("window", {"action": "close"}), (False, "the window is closed"))
         self.assertFalse(qa_tools.window_alive())
+
+
+class ChildEnvTest(unittest.TestCase):
+    def test_the_terminal_is_told_where_the_browser_is_and_nothing_else_leaks(self):
+        # Check 23: a build unpacked on another runner finds its browser only by UNBROWSE_BROWSER.
+        qa_tools.ENV["UNBROWSE_BROWSER"] = "/runner/agent-browser"
+        qa_tools.ENV["GITHUB_TOKEN"] = "ghs_not_for_the_agent"
+        try:
+            env = qa_tools.child_env()
+        finally:
+            qa_tools.ENV.pop("UNBROWSE_BROWSER"); qa_tools.ENV.pop("GITHUB_TOKEN")
+        self.assertEqual(env["UNBROWSE_BROWSER"], "/runner/agent-browser")
+        self.assertNotIn("GITHUB_TOKEN", env)
 
 
 if __name__ == "__main__":

@@ -2236,65 +2236,10 @@ fn said(fell_back: &std::sync::Mutex<Vec<String>>, what: String) {
     }
 }
 
-impl Fetch for Runner {
-    /// A check of where a page lands is answered by the call's own fetch: every request of the call goes through the
-    /// call's transport (`Held`), whose redirect hops are each held to the call's rule ([`Fetch::fetch_within`]).
-    fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-        self.fetch(req)
-    }
-
-    fn allows(&self, req: &Request) -> Result<(), ReplayError> {
-        self.transport.allows(req)
-    }
-
-    fn browser_made(&self, exchange: usize) -> bool {
-        self.walled.contains(&exchange)
-    }
-
-    /// The page's own scripts, run again: booted at the route's page with the caller's values in its address, the
-    /// page's code builds and signs the call, and the headers it sets are the answer. A route with no scripts (or a
-    /// machine with no signing runtime) says so, and the step goes to the browser.
-    fn environment(&self) -> crate::generated::Environment {
-        crate::generated::Environment {
-            fingerprint: self.fingerprint.clone(),
-            storage: self.storage.clone(),
-            page_url: self.page.clone(),
-            html: self.page_html.clone(),
-            answers: self.answers.clone(),
-            scripts: self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect(),
-        }
-    }
-
-    /// The page's own call for `req` (`signed_by_the_page`), kept only where it asks what `req` asks: each caller's
-    /// value `req` carries is in the call the page made (`carries_the_values`). A page whose call asks another value
-    /// (the page as walked, its address unable to carry this value; a visit of the browser's that read another
-    /// visit's page) signs another request: its answer is that value's, whenever it runs, and the step is walled.
-    fn sign_request(&mut self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
-        let signed = self.signed_by_the_page(req, inputs)?;
-        match carries_the_values(req, inputs, &signed) {
-            Ok(()) => Some(signed),
-            Err(value) => {
-                eprintln!("   [sign] the page's call at {} {} does not ask {value:?}, which this request asks: another value's call", req.method, req.url.path());
-                said(&self.fell_back, "the page's own call asked another value than this request, so it was not sent".to_string());
-                None
-            }
-        }
-    }
-
-    /// What the call fell back on, said where the reply carries it: a step the page's own code made nothing for, sent
-    /// as the route builds it (`replay::run`'s read of [`Fetch::sign_request`]'s None).
-    fn fell_back(&mut self, why: String) {
-        said(&self.fell_back, why);
-    }
-
-    /// What the store holds of a session step's cookies, when it holds them all. A jar short of any leaves the step to
-    /// run for real, and earn them: there is nothing to serve, and nothing to say the step answered.
-    fn session_values(&mut self, exchange: usize) -> Option<Vec<(String, String)>> {
-        let names = self.session_steps.get(&exchange)?;
-        names.iter().map(|n| self.jar.get(n).map(|v| ("set-cookie".to_string(), format!("{n}={v}; Path=/")))).collect()
-    }
-
-    fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+impl Runner {
+    /// One request of the call: its session put on, every check it is held to made, the cookies its answer sets kept.
+    /// `follow` says whether its redirects are followed (each hop held to the call's rule) or the redirect is the answer.
+    fn send(&mut self, req: &Request, follow: bool) -> Result<Exchange, ReplayError> {
         // A session the site replaced, whether a step or the page's own code asked, ends the call before anything more
         // is sent under it.
         if let Some(why) = self.ended() {
@@ -2313,7 +2258,7 @@ impl Fetch for Runner {
         if self.owner.as_ref().is_some_and(|owner| sends_the_owners_session(owner, req)) {
             self.under_owner.insert(req.exchange);
         }
-        let plain = self.transport.fetch(req)?;
+        let plain = if follow { self.transport.fetch(req)? } else { self.transport.fetch_unredirected(req)? };
         self.keep_set_cookies(&plain);
         // The request reached the site, so it may hold it: the call ends as one whose last step was sent.
         if let Some(why) = self.ended() {
@@ -2393,7 +2338,70 @@ impl Fetch for Runner {
         }
         Ok(ex)
     }
+}
 
+impl Fetch for Runner {
+    /// The request alone, its redirect the answer: sent as every request of the call is (its session, its checks, the
+    /// cookies it is set kept), over the call's transport (`Held`), which holds its one address to the call's rule. A
+    /// step whose redirect a later step reads (a sign-in's flow id in the address it hands over) is sent so.
+    fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+        self.send(req, false)
+    }
+
+    fn allows(&self, req: &Request) -> Result<(), ReplayError> {
+        self.transport.allows(req)
+    }
+
+    fn browser_made(&self, exchange: usize) -> bool {
+        self.walled.contains(&exchange)
+    }
+
+    /// The page's own scripts, run again: booted at the route's page with the caller's values in its address, the
+    /// page's code builds and signs the call, and the headers it sets are the answer. A route with no scripts (or a
+    /// machine with no signing runtime) says so, and the step goes to the browser.
+    fn environment(&self) -> crate::generated::Environment {
+        crate::generated::Environment {
+            fingerprint: self.fingerprint.clone(),
+            storage: self.storage.clone(),
+            page_url: self.page.clone(),
+            html: self.page_html.clone(),
+            answers: self.answers.clone(),
+            scripts: self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect(),
+        }
+    }
+
+    /// The page's own call for `req` (`signed_by_the_page`), kept only where it asks what `req` asks: each caller's
+    /// value `req` carries is in the call the page made (`carries_the_values`). A page whose call asks another value
+    /// (the page as walked, its address unable to carry this value; a visit of the browser's that read another
+    /// visit's page) signs another request: its answer is that value's, whenever it runs, and the step is walled.
+    fn sign_request(&mut self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+        let signed = self.signed_by_the_page(req, inputs)?;
+        match carries_the_values(req, inputs, &signed) {
+            Ok(()) => Some(signed),
+            Err(value) => {
+                eprintln!("   [sign] the page's call at {} {} does not ask {value:?}, which this request asks: another value's call", req.method, req.url.path());
+                said(&self.fell_back, "the page's own call asked another value than this request, so it was not sent".to_string());
+                None
+            }
+        }
+    }
+
+    /// What the call fell back on, said where the reply carries it: a step the page's own code made nothing for, sent
+    /// as the route builds it (`replay::run`'s read of [`Fetch::sign_request`]'s None).
+    fn fell_back(&mut self, why: String) {
+        said(&self.fell_back, why);
+    }
+
+    /// What the store holds of a session step's cookies, when it holds them all. A jar short of any leaves the step to
+    /// run for real, and earn them: there is nothing to serve, and nothing to say the step answered.
+    fn session_values(&mut self, exchange: usize) -> Option<Vec<(String, String)>> {
+        let names = self.session_steps.get(&exchange)?;
+        names.iter().map(|n| self.jar.get(n).map(|v| ("set-cookie".to_string(), format!("{n}={v}; Path=/")))).collect()
+    }
+
+    fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+        self.send(req, true)
+    }
     /// A session value for a step to place anywhere but the cookie header (a header token, or wherever a body's hole
     /// asks). A route that came from another node places a cookie only in the cookie header ([`Self::minted_cookie`]):
     /// a name the jar knows as a cookie (a line set it, or a browser recorded its path or reach) is never handed to it

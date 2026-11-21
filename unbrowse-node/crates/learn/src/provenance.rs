@@ -45,6 +45,10 @@ const DESCRIPTIVE_HEADERS: &[&str] = &[
 pub enum At {
     Json { pointer: String },
     Header { name: String },
+    /// A value of the query of an address a header hands over: the `key` parameter of the URL the `name` header holds
+    /// (a redirect's `location`), read against the request's own address. A sign-in service hands a one-time flow id
+    /// over this way, on the way to the page that asks for the login.
+    HeaderQuery { name: String, key: String },
     SetCookie { name: String },
     /// Text such as HTML or JS: the value follows the `nth` occurrence of `before`
     /// (0-based) and ends at `after`. A page lists many files after the same pattern,
@@ -911,6 +915,14 @@ fn read_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
         let name_lc = name.to_ascii_lowercase();
         if name_lc != "set-cookie" && !DESCRIPTIVE_HEADERS.contains(&name_lc.as_str()) && !name_lc.starts_with("access-control-") {
             out.push((v.clone(), At::Header { name: name.to_ascii_lowercase() }));
+            // An address the header hands over gives each value of its query too, where the request didn't send it.
+            if let Some(to) = handed_address(ex, v) {
+                for (key, value) in to.query_pairs() {
+                    if value.len() >= MIN_TRACEABLE && !says_back(ex, &value) {
+                        out.push((value.into_owned(), At::HeaderQuery { name: name_lc.clone(), key: key.into_owned() }));
+                    }
+                }
+            }
         }
     }
     if let Some(json) = ex.json_body().filter(|_| !echoes(trace, i)) {
@@ -925,6 +937,13 @@ fn read_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
         }
     }
     out
+}
+
+/// The address a header's value hands over, read against the request's own: only a value written as one (absolute, or
+/// a path from the root).
+fn handed_address(ex: &crate::trace::Exchange, v: &str) -> Option<url::Url> {
+    let v = v.trim();
+    (v.starts_with("http://") || v.starts_with("https://") || v.starts_with('/')).then(|| ex.url.join(v).ok()).flatten()
 }
 
 /// A URL without its query, which can hold what the agent typed.
@@ -1065,6 +1084,7 @@ pub fn extract(ex: &crate::trace::Exchange, at: &At) -> Option<String> {
     match at {
         At::SetCookie { name } => ex.set_cookies().into_iter().find(|(k, _)| k == name).map(|(_, v)| v),
         At::Header { name } => ex.response_header(name).map(str::to_string),
+        At::HeaderQuery { name, key } => handed_address(ex, ex.response_header(name)?)?.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned()),
         At::Json { pointer } => {
             // A page can carry several JSON documents (its own state, a layout's, an ad's), and which one holds the
             // value can change with what was asked: the value is the first document's that has it.

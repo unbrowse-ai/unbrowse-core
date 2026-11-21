@@ -1041,6 +1041,7 @@ pub fn consent_question(site: &str, root: &str, graph: &unbrowse_learn::Graph) -
                 format!("the value at JSON pointer {}{note}", value(pointer)?)
             }
             At::Header { name } => format!("its header {}", value(name)?),
+            At::HeaderQuery { name, key } => format!("the {} of the address its header {} hands over", value(key)?, value(name)?),
             At::SetCookie { name } => format!("the cookie {} it sets", value(name)?),
             At::Text { before, after, nth } => format!("the text after occurrence {} of {} up to {}", nth + 1, value(before)?, value(after)?),
         };
