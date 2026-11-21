@@ -144,7 +144,7 @@ fn main() -> ExitCode {
     match ask(&base, &token, req) {
         Ok(v) => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-            if v.get("error").is_some() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+            if failed(&v) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
         Err(e) => {
             eprintln!("{e}");
@@ -1085,8 +1085,22 @@ fn agent_token(program: &std::path::Path, index: Option<u32>, deadline: Option<s
     }
 }
 
+/// Whether the node's answer is a failure: an `error` that says something. A call's result carries `"error": null` beside
+/// `"ok": true` when it worked, and `unb call` exited 1 on it (UNB-235 QA check 19, run 44884521521).
+fn failed(answer: &Value) -> bool {
+    answer.get("error").is_some_and(|e| !e.is_null())
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_worked_call_with_a_null_error_is_not_a_failure() {
+        assert!(!failed(&json!({ "ok": true, "data": { "stories": [] }, "error": null, "retry": "as_is" })));
+        assert!(!failed(&json!({ "route": "r" })));
+        assert!(failed(&json!({ "ok": false, "error": "route_failed" })));
+        assert!(failed(&json!({ "error": { "code": "owner_unavailable" } })));
+    }
     use super::*;
 
     /// M07 (moved from legacy.rs, which the node includes too): an entry the 12.x CLI wrote (`npx -y unbrowse@12 mcp --account x --base-url https://…`, or the same pinned
