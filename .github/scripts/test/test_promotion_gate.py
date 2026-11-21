@@ -372,6 +372,29 @@ class Ratchet(unittest.TestCase):
         self.assertIn("rust:browser-core", problems[0])
         self.assertIn("UNMEASURED", problems[0])
 
+    def test_a_part_no_changed_file_reaches_is_as_staging_has_it(self):
+        # coverage.yml left the browser's two parts out: no report of them, and nothing of them changed.
+        head = {k: v for k, v in EVERY_PART.items() if not k.startswith(("unbrowse-node/crates/browser/", "unbrowse-browser/cli/"))}
+        left_out = ["rust:browser-core", "rust:browser-cli"]
+        problems, lines = gate.ratchet(summary_of(head, "head"), [summary_of(EVERY_PART)], {}, [], not_reached=left_out)
+        self.assertEqual(problems, [])
+        self.assertEqual(sum("not run (no changed file reaches it)" in line for line in lines), 2, lines)
+        # Without the scope's word for it, the same run is refused, part by part.
+        problems, _ = gate.ratchet(summary_of(head, "head"), [summary_of(EVERY_PART)], {}, [])
+        self.assertEqual(len(problems), 2, problems)
+
+    def test_a_part_left_out_that_the_diff_touches_is_refused(self):
+        head = {k: v for k, v in EVERY_PART.items() if not k.startswith("unbrowse-node/crates/browser/")}
+        problems, _ = gate.ratchet(summary_of(head, "head"), [summary_of(EVERY_PART)], {}, [],
+                                   unmeasured_new=["rust:browser-core"], not_reached=["rust:browser-core"])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("left out as not reached, though the diff touches it", problems[0])
+
+    def test_a_part_named_not_reached_that_was_measured_is_still_compared(self):
+        head = dict(EVERY_PART, **{NODE_B: (100, 80)})
+        problems, _ = gate.ratchet(summary_of(head, "head"), [summary_of(EVERY_PART)], {}, [], not_reached=["rust:unbrowse-node"])
+        self.assertEqual(len(problems), 1, problems)
+
     def test_a_part_reported_apart_never_refuses(self):
         base = dict(EVERY_PART, **{"unbrowse-settlement/src/Coin.sol": (100, 90)})
         head = dict(EVERY_PART, **{"unbrowse-settlement/src/Coin.sol": (100, 10)})
@@ -458,6 +481,13 @@ class Unmeasured(unittest.TestCase):
         row = next(line for line in md.splitlines() if line.startswith("| rust:browser-core "))
         self.assertIn("UNMEASURED", row)
         self.assertIn("refuses", row)
+
+    def test_the_coverage_table_says_not_run_for_a_part_no_changed_file_reaches(self):
+        md = gate.coverage_markdown(summary_of({k: v for k, v in EVERY_PART.items() if not k.startswith(
+            "unbrowse-node/crates/browser/")}), ["rust:browser-core"])
+        row = next(line for line in md.splitlines() if line.startswith("| rust:browser-core "))
+        self.assertIn("not run", row)
+        self.assertNotIn("UNMEASURED", row)
 
     def test_the_summary_lists_the_parts_that_did_not_run(self):
         s = summary_of({k: v for k, v in EVERY_PART.items() if not k.startswith("unbrowse-sdk/")})
