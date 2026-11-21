@@ -196,11 +196,23 @@ jobs:
           path: installers/*
           if-no-files-found: error
 
+  # Each installer on a fresh machine of its kind, installed and opened as a person does: the window must start the node
+  # and the node's MCP must answer (installers-device-test.yml). No draft is made from an installer that fails.
+  device-test:
+    permissions:
+      contents: read
+      actions: read
+    name: Device test
+    needs: installers
+    uses: ./.github/workflows/installers-device-test.yml
+    with:
+      run-id: ${{ github.run_id }}
+
   # The draft: every installer and SHA256SUMS, each file checked against the hash the installers job recorded. It runs
   # nothing it downloads.
   draft:
     name: Draft release
-    needs: [version, installers]
+    needs: [version, installers, device-test]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
