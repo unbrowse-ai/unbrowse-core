@@ -272,6 +272,31 @@ def step_of(args):
     return f"{action}:{text}", None
 
 
+# The window's sidebar (unbrowse-node/window/src/app.zig screen_labels): a click on one only changes which screen shows.
+SCREENS = {"Node", "Live", "Browser", "My routes", "Money", "Vault", "Agent access", "Activity", "Leaderboard", "Settings"}
+
+
+def replay(script):
+    """The steps so far, to do again from where the window opens: a sidebar click whose screen the next step leaves for
+    another sidebar screen is dropped with its wait, so walking every screen doesn't make each later picture wait for
+    the whole walk (check 27's ask was over before its picture was drawn, QA 44912147606)."""
+    steps, out = list(script), []
+    for i, step in enumerate(steps):
+        if step.startswith("live:") and out and out[-1] is None:
+            continue
+        if step.startswith("click:") and step[6:] in SCREENS:
+            rest = [s for s in steps[i + 1:] if not s.startswith("live:")]
+            if rest and rest[0].startswith("click:") and rest[0][6:] in SCREENS:
+                out.append(None)
+                continue
+        out.append(step)
+    return [s for s in out if s is not None]
+
+
+def seconds_of(script):
+    return sum(float(s[5:]) for s in script if s.startswith("live:"))
+
+
 def render(target, script, wait):
     """The window as its owner sees it, drawn by the window itself: the program runs hidden on this node for `wait`
     seconds, does the script's steps as a person does them (a click on a text clicks its middle), and draws its window
@@ -338,7 +363,7 @@ def window(args):
         if len(script) >= MAX_STEPS:
             return True, f"refused: {MAX_STEPS} steps in one window; close it and open it again"
         n, target = step_file(f"window-{label}")
-        why = render(target, [*script, step, "live:2"], wait)
+        why = render(target, replay([*script, step, "live:2"]), wait)
         fresh = False
         if why and script:
             # Each picture is a new run of the window from where it opens, the steps so far done again. A step that
@@ -354,11 +379,14 @@ def window(args):
     if action == "shot":
         after = min(float(args.get("after_s") or 0), 120)
         if after > 0:
-            # Drawn after `after` seconds of the window watching the node: what reached it meanwhile is in the picture.
+            # Drawn `after` seconds from now, the window watching the node all along: what reached it meanwhile is in the
+            # picture. The window starts now, does the steps so far, and waits out what is left of `after` (nanoui waits
+            # --nanoui-wait before the steps, so the wait goes after them).
             n, target = step_file(f"window-{label}")
-            script = list(STATE.get("script") or [])
+            steps = replay(STATE.get("script") or [])
+            left = max(after - 1 - 3 - seconds_of(steps), 1)
             def later():
-                why = picture_now(target, script, after)
+                why = picture_now(target, [*steps, f"live:{left:g}"], 1)
                 log_step({"n": n, "tool": "window", "action": "shot", "name": label, "alive": window_alive(), "picture": None if why else target.name, "why": why})
             threading.Thread(target=later, daemon=True).start()
             return False, f"the window will be pictured in {after:g} s, at {target}: carry on, then read that path's name in your note"
@@ -369,8 +397,9 @@ def window(args):
 def picture_now(target, script, wait):
     """The window as it is now: the steps so far done again, or, when they no longer apply (a step changed the node),
     the window as it opens now, and the steps so far are dropped."""
-    why = render(target, script, wait)
-    if why and script and render(target, [], wait) is None:
+    why = render(target, replay(script), wait)
+    tail = [s for s in script[-1:] if s.startswith("live:")]
+    if why and script and render(target, tail, wait) is None:
         STATE["script"] = []
         return None
     return why
