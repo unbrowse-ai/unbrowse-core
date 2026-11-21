@@ -131,6 +131,10 @@ class TerminalTest(unittest.TestCase):
 # that isn't drawn ("Nope"). Every run's words go to a log.
 WINDOW = """#!/bin/sh
 echo "$HOME | $*" >> "$(dirname "$0")/window-runs.log"
+gone="$(cat "$(dirname "$0")/gone" 2>/dev/null)"
+if [ -n "$gone" ]; then
+  for a in "$@"; do case $a in --nanoui-script=*"$gone;live:2;"*) echo "error: TextNotFound" >&2; exit 1 ;; esac; done
+fi
 for a in "$@"; do
   case $a in
     --nanoui-hidden) exec sleep 60 ;;
@@ -172,12 +176,25 @@ class Window(unittest.TestCase):
         call("window", {"action": "open", "wait_s": 0.2})
         err, text = call("window", {"action": "click", "text": "Vault", "wait_s": 0.1})
         self.assertFalse(err, text)
-        self.assertIn("--nanoui-script=click:Vault;live:2", self.runs()[-1])
+        self.assertIn("--nanoui-script=live:3;click:Vault;live:2", self.runs()[-1])
         err, text = call("window", {"action": "click", "text": "Nope", "wait_s": 0.1})
         self.assertTrue(err)
         self.assertIn("TextNotFound", text)
         call("window", {"action": "click", "text": "Money", "wait_s": 0.1})
-        self.assertIn("--nanoui-script=click:Vault;live:2;click:Money;live:2", self.runs()[-1])
+        self.assertIn("--nanoui-script=live:3;click:Vault;live:2;click:Money;live:2", self.runs()[-1])
+
+    def test_a_step_that_changed_the_node_is_not_done_again(self):
+        call("window", {"action": "open", "wait_s": 0.2})
+        gone = TMP / "bin/gone"  # after the first click, the terms are gone from where the window opens
+        gone.write_text("click:Open my node")
+        self.addCleanup(gone.unlink, missing_ok=True)
+        self.assertFalse(call("window", {"action": "click", "text": "Open my node", "wait_s": 0.1})[0])
+        err, text = call("window", {"action": "click", "text": "Vault", "wait_s": 0.1})
+        self.assertFalse(err, text)
+        self.assertIn("earlier steps changed the node", text)
+        self.assertTrue(self.runs()[-1].endswith("--nanoui-script=live:3;click:Vault;live:2"), self.runs()[-1])
+        err, text = call("window", {"action": "click", "text": "Money", "wait_s": 0.1})
+        self.assertIn("--nanoui-script=live:3;click:Vault;live:2;click:Money;live:2", self.runs()[-1])
 
     def test_only_keys_and_one_line_texts_are_taken(self):
         call("window", {"action": "open", "wait_s": 0.2})
