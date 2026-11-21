@@ -78,9 +78,30 @@ pub fn note(site: &str, session: &unbrowse_learn::session::Session) {
     note_with(site, session, keys.map(|k| k as &dyn unbrowse_core::KeyStore));
 }
 
+/// Whether `s`, read as a sign-in, is the sign-up that made its login: the login it typed from the vault is not one the
+/// vault holds, or the vault made it after it was typed (a `vault:new:` fill is kept once the site accepts the sign-up,
+/// `browse::wait_for_sign_up`). Replayed, a sign-up asks for the account again, and the site's own sign-in, read on a
+/// later walk, would not be known for one. A login the vault held before it was typed (one added, imported or made on
+/// an earlier walk) signs in.
+fn a_sign_up(s: &Setup, session: &unbrowse_learn::session::Session) -> bool {
+    if s.kind != Kind::SignIn {
+        return false;
+    }
+    let login = s.steps.iter().find_map(|step| match step {
+        Step::Fill { value, .. } => crate::vault::Ref::parse(value).filter(|r| !r.code),
+        _ => None,
+    });
+    let Some(r) = login else { return false };
+    let typed = session.actions.iter().filter(|a| a.secret && a.value.as_deref().is_some_and(|v| crate::vault::Ref::parse(v).is_some_and(|t| t.site == r.site && t.account == r.account))).map(|a| a.t).fold(f64::NEG_INFINITY, f64::max);
+    match crate::vault::list().into_iter().find(|l| l.site == r.site && l.account == r.account) {
+        None => true,
+        Some(l) => typed.is_finite() && l.created as f64 >= typed.floor(),
+    }
+}
+
 /// [`note`], sealing with `keys`: a sign-in's own request goes into the vault (`seal`), never into the setups file.
 fn note_with(site: &str, session: &unbrowse_learn::session::Session, keys: Option<&dyn unbrowse_core::KeyStore>) {
-    let fresh: Vec<Setup> = setup::read(session, site).into_iter().map(|s| seal(site, s, keys)).collect();
+    let fresh: Vec<Setup> = setup::read(session, site).into_iter().filter(|s| !a_sign_up(s, session)).map(|s| seal(site, s, keys)).collect();
     if fresh.is_empty() {
         return;
     }
@@ -731,6 +752,27 @@ mod tests {
         assert!(is_the_sign_in_with(&route_at("https://shop.example/session/"), Some(&keys)), "the same address");
         assert!(!is_the_sign_in_with(&route_at("https://shop.example/account/password"), Some(&keys)), "another call that sends a secret");
         assert!(is_the_sign_in_with(&route_at("https://shop.example/account/password"), None), "with the vault shut, one that sends a secret and sets the session is taken for it");
+    }
+
+    /// A sign-up types its new login from the vault as a sign-in does, so its steps read as the site's sign-in. Kept as
+    /// one, it was replayed as the sign-in (asking for the account again), and the site's real sign-in, read on a later
+    /// walk, was no longer known for one and was kept as a route any agent could call (Fandom). A login the vault made
+    /// after it was typed, or doesn't hold, is a sign-up; one it held before signs in.
+    #[test]
+    fn a_sign_up_is_never_kept_as_the_sites_sign_in() {
+        let _one = crate::testchain::one_at_a_time_blocking();
+        store::scratch_home("setup-sign-up");
+        let typed_at = |t: f64| {
+            let line = serde_json::json!({ "type": "action", "t": t, "action": "fill", "selector": "@e2", "locator": "#password", "value": "vault:shop.example:me", "secret": true });
+            unbrowse_learn::session::Session::from_log(&line.to_string()).unwrap()
+        };
+        let now = store::now() as f64;
+        assert!(a_sign_up(&sign_in(), &typed_at(now)), "a login the vault doesn't hold: a sign-up the site hasn't taken yet");
+        keys_with_login("shop.example");
+        assert!(a_sign_up(&sign_in(), &typed_at(now - 600.0)), "the vault made the login after it was typed");
+        assert!(!a_sign_up(&sign_in(), &typed_at(now + 600.0)), "a login the vault held before it was typed signs in");
+        let choice = Setup { kind: Kind::Choice, ..sign_in() };
+        assert!(!a_sign_up(&choice, &typed_at(now - 600.0)), "only a sign-in is read for one");
     }
 
     fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
