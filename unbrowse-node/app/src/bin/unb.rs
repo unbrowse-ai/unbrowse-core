@@ -30,18 +30,24 @@
 //!   unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,path>] [--writes|--reads] [--bounty <id> --entry <entry>]
 //!                                           say what a route's answer was: wrong for a page (the next `unb do` for it
 //!                                           learns it afresh), what it really is, or which fields are the answer
-//!   unb connect [agent index] [--dry-run] [--yes]
+//!   unb connect [agent index] [--dry-run] [--yes] [--client claude-code|claude-desktop|cursor|codex|all]
 //!                                           register this node with Claude Code as agent `index` (default: the key the
 //!                                           node made itself), starting the node first if it isn't running. An older
 //!                                           Unbrowse's entries are shown first, backed up, and replaced once the new
 //!                                           one answers (`migrate`); without a terminal it only shows them unless
-//!                                           `--yes`
-//!   unb connect --undo [<time>] [--purge]   put back what connect replaced; --purge then deletes the backup
+//!                                           `--yes`. `--client` (again, or a comma list) names the clients instead:
+//!                                           Claude Desktop, Cursor and Codex get `unb mcp --agent first` in their own
+//!                                           config (`connect.rs`, as the app's Connect button does); `all` is every
+//!                                           client found here
+//!   unb connect --undo [<time>] [--purge]   put back what connect replaced; --purge then deletes the backup. With
+//!                                           `--client` (any), what the app's Connect or `connect --client` changed
 //!   unb grant [<n> | first]                 let agent `n` (else the node's first key) be used by a client on this
 //!                                           machine: the owner is asked once, and the yes is kept as its grant
 //!   unb mcp [--agent <index|first>]         the node's MCP server over stdio, for an agent host to start: the agent's
 //!                                           token is read from its grant (`unb grant`), never a command line or
-//!                                           config, and each message goes to the node signed with it
+//!                                           config, and each message goes to the node signed with it. A node on this
+//!                                           machine that isn't running is started first, so a client opened after a
+//!                                           reboot works without the app's window
 //!   unb mcp --peer <peer id> --addr <multiaddr> [--addr …]
 //!                                           the same, to a node on another machine over the peer network, with no
 //!                                           gateway between (graph `gateway.direct`): each message goes over
@@ -64,6 +70,8 @@ mod signed_client;
 mod legacy;
 #[path = "unb/migrate.rs"]
 mod migrate;
+#[path = "../connect.rs"]
+mod connect;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -82,6 +90,9 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+        if over.is_none() {
+            node_on_demand(&base);
+        }
         let mcp = |base: &str, token: &str| match &over {
             Some((peer, addrs)) => mcp_peer(*peer, addrs.clone(), token),
             None => mcp(base, token),
@@ -668,6 +679,14 @@ fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<Strin
 /// new entry answers (`migrate`).
 fn connect(base: &str, args: &[String]) -> ExitCode {
     use std::io::IsTerminal;
+    let (args, clients) = match client_args(args) {
+        Ok(v) => v,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return ExitCode::from(2);
+        }
+    };
+    let args = &args[..];
     let opts = match migrate::parse(args) {
         Ok(o) => o,
         Err(usage) => {
@@ -679,6 +698,21 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
     let root = unbrowse_files::private::home().join("migration");
     let mut hosts = migrate::Real::here();
     let mut out = std::io::stdout();
+    if opts.undo.is_some() && !clients.is_empty() {
+        // `--undo --client …`: what the window's Connect or `connect --client` last changed.
+        return match connect::undo(&unbrowse_files::private::home().join("connect")) {
+            Ok(restored) => {
+                for (c, file) in restored {
+                    println!("{}: put back {}", c.name(), file.display());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Some(at) = &opts.undo {
         return match migrate::undo(&machine, &root, at.as_deref(), opts.purge, &mut hosts, &mut out) {
             Ok(()) => ExitCode::SUCCESS,
@@ -690,9 +724,23 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
     }
     let unb = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("unb"));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let plan = migrate::Plan::new(machine, migrate::entry(base, opts.index, &unb), root.join(migrate::stamp(now)));
-    print!("{}", plan.text());
-    match migrate::next(&opts, plan.changes(), std::io::stdin().is_terminal()) {
+    // Claude Code goes the way it always has (`migrate`); the other clients named go through `connect.rs`.
+    let claude_code = clients.is_empty() || clients.contains(&connect::Client::ClaudeCode);
+    let others: Vec<connect::Client> = clients.iter().copied().filter(|c| *c != connect::Client::ClaudeCode).collect();
+    if !others.is_empty() && opts.index.is_some() {
+        eprintln!("--client {} connects the node's first agent: leave out the agent number", others.iter().map(|c| c.id()).collect::<Vec<_>>().join(","));
+        return ExitCode::from(2);
+    }
+    let plan = migrate::Plan::new(machine.clone(), migrate::entry(base, opts.index, &unb), root.join(migrate::stamp(now)));
+    if claude_code {
+        print!("{}", plan.text());
+    }
+    for c in &others {
+        println!("{}: `unbrowse` in {}", c.name(), c.config(&machine).display());
+    }
+    // Clients named on the command line are the owner's yes for them; Claude Code's plan is asked about as before.
+    let next = if claude_code { migrate::next(&opts, plan.changes(), std::io::stdin().is_terminal()) } else if opts.dry_run { migrate::Next::OnlyShow } else { migrate::Next::Go };
+    match next {
         migrate::Next::OnlyShow if opts.dry_run => {
             println!("\nDry run: nothing was changed.");
             return ExitCode::SUCCESS;
@@ -762,12 +810,87 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
     // (`agent_token` above) and signs each message with it: the token is in no command line and no config, and Claude
     // never sends it. An earlier Unbrowse's entries (a bearer header, or the token in their environment) are replaced.
     drop(token);
-    match migrate::apply(&plan, &mut hosts, &mut out) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+    let mut failed = false;
+    if claude_code {
+        if let Err(e) = migrate::apply(&plan, &mut hosts, &mut out) {
             eprintln!("{e}");
-            ExitCode::FAILURE
+            failed = true;
         }
+    }
+    if !others.is_empty() {
+        let entry = connect::entry(&unb, base);
+        let records = unbrowse_files::private::home().join("connect");
+        for o in connect::connect(&machine, &others, &entry, &records, &connect::stamp(now), connect::find_claude(&machine).as_deref(), &mut connect::verify) {
+            match (&o.error, o.restart_needed) {
+                (Some(e), _) => {
+                    eprintln!("{}: {e}", o.name);
+                    failed = true;
+                }
+                (None, true) => println!("{}: connected. Quit and reopen {} to use it.", o.name, o.name),
+                (None, false) => println!("{}: connected.", o.name),
+            }
+        }
+    } else if clients.is_empty() {
+        let found: Vec<&str> = connect::clients(&machine, &connect::entry(&unb, base)).into_iter().filter(|s| s.found && !s.connected && s.id != "claude_code").map(|s| s.name).collect();
+        if !found.is_empty() {
+            println!("Also on this machine: {}. `unbrowse connect --client all` connects them too.", found.join(", "));
+        }
+    }
+    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+/// `--client <id>[,<id>…]` (again for more, `all` for every client found here) taken out of connect's arguments.
+fn client_args(args: &[String]) -> Result<(Vec<String>, Vec<connect::Client>), String> {
+    let usage = || format!("--client takes claude-code, claude-desktop, cursor, codex or all\n{}", migrate::USAGE);
+    let (mut rest, mut clients) = (Vec::new(), Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let named = match a.strip_prefix("--client=") {
+            Some(v) => v.to_string(),
+            None if a == "--client" => it.next().cloned().ok_or_else(usage)?,
+            None => {
+                rest.push(a.clone());
+                continue;
+            }
+        };
+        for word in named.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+            if word == "all" {
+                let m = legacy::Machine::here("");
+                clients.extend(connect::ALL.into_iter().filter(|c| c.found(&m)));
+            } else {
+                clients.push(connect::Client::from_id(word).ok_or_else(usage)?);
+            }
+        }
+        if clients.is_empty() {
+            return Err("--client all: no MCP client (Claude Code, Claude Desktop, Cursor, Codex) is set up on this machine".into());
+        }
+    }
+    let mut seen = Vec::new();
+    clients.retain(|c| !seen.contains(c) && { seen.push(*c); true });
+    Ok((rest, clients))
+}
+
+/// A node on this machine that doesn't answer is started (the way `unb connect` starts it) and given up to 15 s to come
+/// up, so an agent host started after a reboot gets the node's server without the window. Says nothing on stdout,
+/// which is the MCP stream.
+fn node_on_demand(base: &str) {
+    let local = url::Url::parse(base).ok().and_then(|u| u.host_str().map(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]" | "::1"))).unwrap_or(false);
+    let probe = signed_client::plain(std::time::Duration::from_secs(2));
+    if !local || answers(&probe, base) {
+        return;
+    }
+    let program = node_program();
+    if let Err(e) = start_node(&program, base) {
+        eprintln!("unbrowse: the node isn't running and couldn't be started: {e}");
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !answers(&probe, base) {
+        if std::time::Instant::now() > deadline {
+            eprintln!("unbrowse: started the node, but it didn't answer at {base} in 15 s; its log is {}", node_log().display());
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }
 
@@ -858,7 +981,7 @@ fn not_connected(why: &str) -> ExitCode {
 fn not_connected_answer(message: &Value, why: &str) -> Option<Value> {
     let id = message.get("id").cloned().filter(|i| !i.is_null())?;
     let say = format!(
-        "Unbrowse now runs on this machine, and this agent isn't connected to it yet: run `unbrowse connect` in a terminal once, then restart the agent. ({why})"
+        "Unbrowse now runs on this machine, and this agent isn't connected to it yet: open the Unbrowse app and click Connect (or run `unbrowse connect` in a terminal once), then restart the agent. ({why})"
     );
     let result = match message.get("method").and_then(Value::as_str) {
         Some("initialize") => json!({
@@ -965,6 +1088,38 @@ fn agent_token(program: &std::path::Path, index: Option<u32>, deadline: Option<s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M07 (moved from legacy.rs, which the node includes too): an entry the 12.x CLI wrote (`npx -y unbrowse@12 mcp --account x --base-url https://…`, or the same pinned
+    /// anywhere in 12.x, 6.x, 1.x or 0.x) is Legacy, and what it starts, `unb mcp` with those flags, is carried on by the shim: the
+    /// flags are ignored, the node's first agent speaks, and with no grant for it the entry is told the one step to take.
+    #[test]
+    fn m07_a_12x_entry_is_found_and_unb_mcp_carries_it_on_with_its_flags_ignored() {
+        let node = "http://127.0.0.1:7788";
+        let base = "https://unbrowse.ai";
+        for pinned in ["unbrowse@12", "unbrowse@12.5.0", "unbrowse@6.1.0", "unbrowse@1.0.0", "unbrowse@0.9.1"] {
+            let entry = json!({ "type": "stdio", "command": "npx", "args": ["-y", pinned, "mcp", "--account", "x", "--base-url", base] });
+            assert_eq!(crate::legacy::classify(&entry, node), crate::legacy::Kind::Legacy, "{pinned}");
+            // The same words as one string, as some hosts keep them.
+            assert_eq!(crate::legacy::classify(&json!({ "command": format!("npx -y {pinned} mcp --account x --base-url {base}") }), node), crate::legacy::Kind::Legacy, "{pinned} as one string");
+            // What the host starts is `unb mcp` with the words after `mcp`: no agent is named, no flag is read.
+            let tail: Vec<String> = ["--account", "x", "--base-url", base].map(String::from).to_vec();
+            assert_eq!(mcp_agent(&tail), Ok(None), "{pinned}: the node's first agent, never an address or an account from the flags");
+        }
+        // A 12.x entry that names a node agent is this node's, not the old client's.
+        assert_eq!(crate::legacy::classify(&json!({ "command": "npx", "args": ["-y", "unbrowse", "mcp", "--agent", "first"] }), node), crate::legacy::Kind::Core);
+        // With no grant the shim answers, naming the step: no grant file, no token.
+        let h = crate::legacy::tests::home("m07");
+        let said = granted_token(&h.0, None).unwrap_err();
+        assert!(said.contains("unbrowse grant first") && said.contains("unbrowse connect"), "{said}");
+        let reply = not_connected_answer(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {} }), &said).unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("unbrowse connect"));
+        // Once the owner has let the first agent in, the same entry speaks for it.
+        std::fs::create_dir_all(h.0.join("bridges")).unwrap();
+        std::fs::write(h.0.join("bridges/first"), "0").unwrap();
+        std::fs::write(h.0.join("bridges/agent-0.token"), "unb_granted\n").unwrap();
+        assert_eq!(granted_token(&h.0, None).as_deref(), Ok("unb_granted"));
+    }
 
     /// Every primitive the node has (`agent-api.json`, written from its PRIMITIVES) has a command here that sends the
     /// primitive's method to its route: a primitive added to the node fails this until unb has it.

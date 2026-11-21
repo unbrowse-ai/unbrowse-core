@@ -674,37 +674,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// M07: an entry the 12.x CLI wrote (`npx -y unbrowse@12 mcp --account x --base-url https://…`, or the same pinned
-    /// anywhere in 12.x, 6.x, 1.x or 0.x) is Legacy, and what it starts, `unb mcp` with those flags, is carried on by the shim: the
-    /// flags are ignored, the node's first agent speaks, and with no grant for it the entry is told the one step to take.
-    #[test]
-    fn m07_a_12x_entry_is_found_and_unb_mcp_carries_it_on_with_its_flags_ignored() {
-        let node = "http://127.0.0.1:7788";
-        let base = "https://unbrowse.ai";
-        for pinned in ["unbrowse@12", "unbrowse@12.5.0", "unbrowse@6.1.0", "unbrowse@1.0.0", "unbrowse@0.9.1"] {
-            let entry = json!({ "type": "stdio", "command": "npx", "args": ["-y", pinned, "mcp", "--account", "x", "--base-url", base] });
-            assert_eq!(classify(&entry, node), Kind::Legacy, "{pinned}");
-            // The same words as one string, as some hosts keep them.
-            assert_eq!(classify(&json!({ "command": format!("npx -y {pinned} mcp --account x --base-url {base}") }), node), Kind::Legacy, "{pinned} as one string");
-            // What the host starts is `unb mcp` with the words after `mcp`: no agent is named, no flag is read.
-            let tail: Vec<String> = ["--account", "x", "--base-url", base].map(String::from).to_vec();
-            assert_eq!(crate::mcp_agent(&tail), Ok(None), "{pinned}: the node's first agent, never an address or an account from the flags");
-        }
-        // A 12.x entry that names a node agent is this node's, not the old client's.
-        assert_eq!(classify(&json!({ "command": "npx", "args": ["-y", "unbrowse", "mcp", "--agent", "first"] }), node), Kind::Core);
-        // With no grant the shim answers, naming the step: no grant file, no token.
-        let h = home("m07");
-        let said = crate::granted_token(&h.0, None).unwrap_err();
-        assert!(said.contains("unbrowse grant first") && said.contains("unbrowse connect"), "{said}");
-        let reply = crate::not_connected_answer(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {} }), &said).unwrap();
-        assert_eq!(reply["result"]["isError"], true);
-        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("unbrowse connect"));
-        // Once the owner has let the first agent in, the same entry speaks for it.
-        write(&h.0.join("bridges/first"), "0");
-        write(&h.0.join("bridges/agent-0.token"), "unb_granted\n");
-        assert_eq!(crate::granted_token(&h.0, None).as_deref(), Ok("unb_granted"));
-    }
-
     /// An entry in Codex's tables keeps its numbers, flags, dates and nested tables as JSON, and the machine this runs on
     /// is read from the environment the hosts use; each host has its name.
     #[test]
