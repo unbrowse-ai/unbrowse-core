@@ -218,13 +218,15 @@ fn a_candidate_names_the_keys_of_the_record_that_carries_the_answer() {
     assert!(at("42").is_empty(), "a bare number has no keys");
 }
 
-/// A call whose address names a captcha or a challenge is the puzzle the site set, never a call that answers the page,
-/// whatever it answers with.
+/// A call whose answer is a challenge's own (a key that names one beside the records), or whose address names a captcha,
+/// is the puzzle the site set, never a call that answers the page.
 #[test]
-fn a_call_made_to_a_challenge_path_is_not_a_candidate_for_the_answer() {
+fn a_call_that_answers_with_a_challenge_is_not_a_candidate_for_the_answer() {
     let body = r#"{"items":[{"id":1,"title":"Brass lamp"},{"id":2,"title":"Brass lamp two"}]}"#;
     assert!(is_candidate(&seen("GET", "https://shop.example/api/list?q=lamp", body, false), "shop.example"));
     assert!(!is_candidate(&seen("GET", "https://shop.example/captcha/verify?q=lamp", body, false), "shop.example"));
+    let with_a_challenge = r#"{"challenge":"abc123","items":[{"id":1,"title":"Brass lamp"},{"id":2,"title":"Brass lamp two"}]}"#;
+    assert!(!is_candidate(&seen("GET", "https://shop.example/api/list?q=lamp", with_a_challenge, false), "shop.example"), "a key that names a challenge");
 }
 
 /// Data is JSON that holds something, or text of more than a bare line; an empty answer, an acknowledgement and a
@@ -250,7 +252,9 @@ fn a_call_sends_a_word_of_its_own_inside_a_json_list_and_nothing_shorter_than_tw
     call.request_headers.push(("content-type".into(), "application/json".into()));
     assert!(sends_as_its_own(&call, "cats"));
     assert!(!sends_as_its_own(&call, "bird"));
-    assert!(!sends_as_its_own(&call, "c"));
+    let mut short = seen("POST", "https://shop.example/api/find", "{}", false);
+    short.request_body = Some(r#"{"filter":{"terms":["c"]}}"#.into());
+    assert!(!sends_as_its_own(&short, "c"), "a one-character value is not told from any other");
     assert!(!sends_value(&call, "  "), "nothing is not sent");
     assert!(!asks_by_value(&call, " "), "nothing is not asked");
     assert!(sends_value(&call, "dogs") && asks_by_value(&call, "dogs"));
@@ -423,4 +427,34 @@ fn a_page_that_could_not_be_learned_comes_to_what_it_was_and_keeps_its_kind_when
     assert_eq!(Unlearned::SignIn("sign in".into(), "learn.sign_in_asked").and("more"), Unlearned::SignIn("sign in; more".into(), "learn.sign_in_asked"));
     assert_eq!(Unlearned::Hands("hands".into()).and("more"), Unlearned::Hands("hands; more".into()));
     assert_eq!(Unlearned::Gone("404".into()).and("more"), Unlearned::Gone("404".into()), "a page that is not there is not told more");
+}
+
+/// What a page does when its controls are tried is what its route can then be asked for: the count a list climbs by
+/// becomes how it reads on, a value the page offers a few of becomes an input with those choices, and a header that
+/// changed between the tries (the session's) is no choice at all.
+#[test]
+fn the_controls_of_a_page_that_were_tried_become_paging_and_choices_of_its_route() {
+    let base = "https://list.walk-tried.example";
+    let mut route = a_list_route_at(base);
+    let again = |query: &str, header: &str| {
+        let mut e = seen("GET", &format!("{base}/api/list?{query}"), r#"{"items":["a brass lamp"]}"#, false);
+        e.request_headers.push(("x-trace".into(), header.into()));
+        e
+    };
+    let tried = Trace { exchanges: vec![again("q=lamp&offset=0", "t1"), again("q=lamp&offset=10&sort=price", "t2"), again("q=lamp&offset=20&sort=new", "t3")], inputs: Vec::new() };
+    what_the_page_took(&mut route, &tried);
+    assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Count { input: "offset".into(), step: 10 }));
+    let sort = route.inputs.iter().find(|i| i.name == "sort").expect("the page's sort is an input now");
+    assert_eq!(sort.options.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(), vec!["price", "new"]);
+    assert!(sort.optional, "a caller need not choose");
+    assert!(route.inputs.iter().all(|i| !i.name.contains("trace")), "a header that changed is the session's, not an input: {:?}", route.inputs.iter().map(|i| &i.name).collect::<Vec<_>>());
+    // A call that is not the route's own, or answered with an error, teaches nothing.
+    let mut failed = again("q=lamp&offset=10", "t1");
+    failed.status = 500;
+    let elsewhere = seen("GET", &format!("{base}/api/other?q=lamp&offset=10"), r#"{"items":["a brass lamp"]}"#, false);
+    for repeat in [failed, elsewhere] {
+        let mut untouched = a_list_route_at(base);
+        what_the_page_took(&mut untouched, &Trace { exchanges: vec![again("q=lamp&offset=0", "t1"), repeat], inputs: Vec::new() });
+        assert_eq!(untouched.paging, None);
+    }
 }
