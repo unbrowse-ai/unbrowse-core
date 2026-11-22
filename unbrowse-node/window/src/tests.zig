@@ -14,6 +14,7 @@ test {
     _ = @import("fmt.zig");
     _ = @import("api.zig");
     _ = @import("store.zig");
+    _ = @import("handoff.zig");
     _ = @import("live.zig");
     _ = @import("burst.zig");
     _ = @import("picture.zig");
