@@ -930,6 +930,7 @@ pub const Settings = struct {
     list_per_day: f64 = 0,
     private_network: bool = false,
     terms_accepted: ?[]const u8 = null,
+    advanced: ?bool = null,
     peer_network: bool = false,
     light: bool = false,
     serve_kept: bool = false,

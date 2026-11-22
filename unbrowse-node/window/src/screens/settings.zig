@@ -62,6 +62,12 @@ pub fn view(a: *App, c: *ui.Context) void {
     browser(a, c);
     look.rule(c);
     mapping(a, c, s);
+    look.rule(c);
+    {
+        const sec = section(c, "This window", "What the window shows. The basic screens are Agents, Money, Vault and Settings, and the Browser when a site needs you.");
+        defer sec.end();
+        toggle(a, c, "Show advanced screens", "Adds the node's map, live walks, your routes, the full activity log and the leaderboard to the sidebar.", a.advanced(), "advanced");
+    }
     // Advanced: launching the owner's entries' coins, which spends their UNB by itself.
     look.rule(c);
     {
