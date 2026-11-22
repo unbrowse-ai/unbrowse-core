@@ -612,7 +612,8 @@ class WorkflowSecurityTest(unittest.TestCase):
                 cond = str(job.get("if", ""))
                 self.assertTrue(_opens_with(cond, SAME_REPO_GUARD) or _opens_with(cond, PR_GUARD), f"{where}: its `if` opens with the same-repository guard")
                 self.assertFalse(_runs_for_a_fork(cond), f"{where} runs for a fork's pull request")
-        self.assertGreaterEqual(checked, 4, "the pull-request workflows' pool jobs were found")
+        # Three since pr-agent-checks.yml's copy of the MCP check went (22 Nov 2026): qa, skills and slice.
+        self.assertGreaterEqual(checked, 3, "the pull-request workflows' pool jobs were found")
 
     def test_no_job_waits_on_a_local_runner_without_a_fallback(self):
         # A job named for a local runner waits for ever when that runner is asleep, offline or busy, and the run never
@@ -649,7 +650,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         # The agent and simulation jobs (a model, a simulated user, the task bank) are the ones that may use Lewis's
         # runners; build, unit, lint and coverage run on Blacksmith, side by side.
         agents = {
-            "pr-agent-checks.yml": {"check", "qa", "skills", "slice"},
+            "pr-agent-checks.yml": {"qa", "skills", "slice"},
             "qa.yml": {"check", "qa", "skills"},
             "bank.yml": {"hard-sites", "writes"},
             "gate-bank.yml": {"bank"},
@@ -739,8 +740,9 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertTrue(_credential_free_problems(yaml.safe_load(bad), bad), f"{what} went unnoticed")
 
     def test_pr_check_runs_the_same_steps_as_the_checks_it_stands_for(self):
-        # Copies drift; these can't. The MCP check is pr-agent-checks.yml's `check` (its build, then its steps from the
-        # checks' own tests on), the coverage is qa.yml's `coverage`, step for step.
+        # Copies drift; these can't. The MCP check builds as pr-agent-checks.yml's `build` does, step for step, and the
+        # coverage is qa.yml's `coverage`. pr-agent-checks.yml no longer runs the MCP check a second time (22 Nov 2026):
+        # this is the only copy a pull request runs, and qa.yml skips a push only when it passed (passed_on_pr.py).
         mine = yaml.safe_load(PR_CHECK.read_text())["jobs"]
         agent = yaml.safe_load(PR_AGENT_CHECKS.read_text())["jobs"]
         qa = yaml.safe_load((ROOT / ".github/workflows/qa.yml").read_text())["jobs"]
@@ -750,9 +752,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         build = agent["build"]["steps"]
         built = [s.get("name") for s in build].index("Build the window") + 1
         self.assertEqual(steps[:split], build[:built])
-        tests = names.index("Test the checks")
-        theirs = agent["check"]["steps"]
-        self.assertEqual(steps[tests:], theirs[[s.get("name") for s in theirs].index("Test the checks"):])
+        self.assertNotIn("check", agent, "the MCP check runs once, in pr-check.yml")
         self.assertEqual(mine["coverage"]["steps"], qa["coverage"]["steps"])
         self.assertEqual(mine["coverage"]["runs-on"], qa["coverage"]["runs-on"])
 

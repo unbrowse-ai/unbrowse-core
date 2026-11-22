@@ -66,16 +66,21 @@ jobs:
           restore-keys: |
             qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-
             qa-${{ runner.os }}-rust-1.99.1-
-      - name: Build the node and its browser
-        run: |
-          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
-          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.0
+      # The window (zig) builds beside the node and its browser (cargo) instead of after them: 41 s off this job, which
+      # every check waits for (PR 822's run). "Build the window" waits for it and fails with its log.
+      - name: Build the node and its browser
+        run: |
+          (cd unbrowse-node/window && zig build > "$RUNNER_TEMP/window-build.log" 2>&1; echo $? > "$RUNNER_TEMP/window-build.exit") &
+          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
       - name: Build the window
-        working-directory: unbrowse-node/window
-        run: zig build
+        run: |
+          for _ in $(seq 600); do [ -s "$RUNNER_TEMP/window-build.exit" ] && break; sleep 1; done
+          cat "$RUNNER_TEMP/window-build.log"
+          [ "$(cat "$RUNNER_TEMP/window-build.exit" 2>/dev/null)" = 0 ] || { echo "::error::the window didn't build"; exit 1; }
       # The build is this job's own: a debug node finds its browser program by the path it was built at, and the checks
       # below find it by name.
       - name: Name the browser this job built
