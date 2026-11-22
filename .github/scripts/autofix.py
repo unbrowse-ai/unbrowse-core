@@ -90,23 +90,70 @@ def plan(run_id, out_dir, repo, gh=gh):
     return {"act": True, "signatures": left, "sha": run["headSha"], "url": run["url"], "branch": f"autofix/{run['headSha'][:9]}-{run_id}"}
 
 
-def changed(base):
-    """The files the agent changed against `base`: each one's text at `base` (empty for a new file) and its diff with no
-    context, leaving out the agent's own notes."""
-    names = subprocess.run(["git", "diff", "--name-only", base], capture_output=True, text=True, check=True).stdout.split()
-    untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], capture_output=True, text=True, check=True).stdout.split()
+def plan_pr(run_id, pr_number, out_dir, repo, gh=gh):
+    """A pull request's red run: whether the fixer may work on its branch, and what it reads. It may only on an open,
+    ready pull request into staging from a branch of this repository, not labelled `no-autofix`, whose head is still the
+    commit that failed, with fewer than two autofix commits and none on top; and only on what failed there and not on
+    staging too (staging's own failures are staging's fixer's)."""
+    run = json.loads(gh(["run", "view", str(run_id), "-R", repo, "--json", "workflowName,headSha,headBranch,event,url,jobs"]))
+    fields = "number,state,isDraft,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,labels,commits"
+    pr = json.loads(gh(["pr", "view", str(pr_number), "-R", repo, "--json", fields]))
+    owner, name = repo.split("/", 1)
+    head_repo = f"{(pr.get('headRepositoryOwner') or {}).get('login', '')}/{(pr.get('headRepository') or {}).get('name', '')}"
+    commits = pr.get("commits") or []
+    by_fixer = [c for c in commits if "Autofix-Run:" in (c.get("messageBody") or "")]
+    stop = (
+        "the pull request isn't open" if pr.get("state") != "OPEN" else
+        "a draft" if pr.get("isDraft") else
+        "not into staging" if pr.get("baseRefName") != "staging" else
+        "from another repository" if head_repo.lower() != f"{owner}/{name}".lower() else
+        "labelled no-autofix" if any(l.get("name") == "no-autofix" for l in pr.get("labels") or []) else
+        "a newer commit is on the branch" if pr.get("headRefOid") != run["headSha"] else
+        "the last commit is the fixer's own: a person looks next" if commits and "Autofix-Run:" in (commits[-1].get("messageBody") or "") else
+        f"the fixer has made {len(by_fixer)} commits here already" if len(by_fixer) >= 2 else
+        None
+    )
+    if stop:
+        return {"act": False, "why": stop}
+    mine = failures(run.get("jobs") or [])
+    if not mine:
+        return {"act": False, "why": "no failed job"}
+    last = json.loads(gh(["run", "list", "-R", repo, "--workflow", run["workflowName"], "--branch", "staging", "--status", "completed", "-L", "1", "--json", "databaseId,conclusion"]))
+    on_staging = []
+    if last and last[0].get("conclusion") == "failure":
+        on_staging = failures(json.loads(gh(["run", "view", str(last[0]["databaseId"]), "-R", repo, "--json", "jobs"])).get("jobs") or [])
+    left = [f for f in mine if f not in on_staging]
+    if not left:
+        return {"act": False, "why": f"staging fails the same way: {'; '.join(mine)}"}
+    os.makedirs(out_dir, exist_ok=True)
+    log = ANSI.sub("", gh(["run", "view", str(run_id), "-R", repo, "--log-failed"]))
+    with open(os.path.join(out_dir, "failed.log"), "w") as f:
+        f.write("\n".join(log.splitlines()[-LOG_LINES:]) + "\n")
+    with open(os.path.join(out_dir, "run.md"), "w") as f:
+        f.write(f"Pull request: #{pr['number']}\nRun: {run['url']}\nCommit: {run['headSha']}\nFailed here and not on staging:\n" + "".join(f"- {run['workflowName']} / {x}\n" for x in left))
+        if on_staging:
+            f.write("Also failing on staging (not this pull request's to fix):\n" + "".join(f"- {x}\n" for x in on_staging if x in mine))
+    return {"act": True, "signatures": [f"{run['workflowName']} / {x}" for x in left], "sha": run["headSha"], "url": run["url"], "branch": pr["headRefName"], "pr": pr["number"]}
+
+
+def changed(base, where="."):
+    """The files the agent changed against `base` in the work tree `where`: each one's text at `base` (empty for a new
+    file) and its diff with no context, leaving out the agent's own notes."""
+    git = lambda *a: subprocess.run(["git", "-C", where, *a], capture_output=True, text=True)
+    names = git("diff", "--name-only", base).stdout.split()
+    untracked = git("ls-files", "--others", "--exclude-standard").stdout.split()
     out = {}
     for f in [n for n in names + untracked if not n.startswith(".autofix/")]:
         if f in untracked:
             try:
-                with open(f, errors="replace") as fh:
+                with open(os.path.join(where, f), errors="replace") as fh:
                     text = fh.read()
             except OSError:
                 text = ""
             out[f] = {"base": "", "diff": f"@@ -0,0 +1,{len(text.splitlines())} @@\n" + "".join(f"+{line}\n" for line in text.splitlines())}
             continue
-        was = subprocess.run(["git", "show", f"{base}:{f}"], capture_output=True, text=True)
-        diff = subprocess.run(["git", "diff", "-U0", base, "--", f], capture_output=True, text=True, check=True).stdout
+        was = git("show", f"{base}:{f}")
+        diff = git("diff", "-U0", base, "--", f).stdout
         out[f] = {"base": was.stdout if was.returncode == 0 else "", "diff": diff}
     return out
 
@@ -172,23 +219,25 @@ def main(argv=None):
     pl.add_argument("--run", required=True)
     pl.add_argument("--out", required=True)
     pl.add_argument("--repo", required=True)
+    pl.add_argument("--pr", help="the pull request whose run failed; without it, staging's")
     gu = sub.add_parser("guard")
     gu.add_argument("--base", required=True)
+    gu.add_argument("--dir", default=".", help="the work tree the agent changed")
     a = p.parse_args(argv)
     if a.cmd == "plan":
         try:
-            r = plan(a.run, a.out, a.repo)
+            r = plan_pr(a.run, a.pr, a.out, a.repo) if a.pr else plan(a.run, a.out, a.repo)
         except RuntimeError as e:
             r = {"act": False, "why": f"could not read the run: {e}"}
         print(f"AUTOFIX_PLAN {json.dumps(r)}")
         with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a") as f:
             f.write(f"act={'true' if r['act'] else 'false'}\n")
-            for k in ("sha", "url", "branch"):
+            for k in ("sha", "url", "branch", "pr"):
                 if k in r:
                     f.write(f"{k}={r[k]}\n")
             f.write(f"signatures={json.dumps(r.get('signatures', []))}\n")
         return 0
-    diffs = changed(a.base)
+    diffs = changed(a.base, a.dir)
     if not diffs:
         print("AUTOFIX_GUARD nothing changed")
         with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a") as f:
