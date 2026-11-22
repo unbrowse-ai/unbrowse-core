@@ -493,6 +493,11 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         },
         None => false,
     };
+    // A route from another node that carries its site's sign-in, on a node with no session there: on the owner's yes the
+    // node takes that sign-in as its own, fills it from its own vault, and signs in as its own owner (`signs_in_as_its_owner`).
+    if egress != unbrowse_learn::egress::Egress::Own {
+        signs_in_as_its_owner(&route, who, node.as_deref(), &mut |q| ask_on_this_thread(node.as_deref(), q).unwrap_or_else(|| Err("no one to ask".into())))?;
+    }
     // A route this node didn't learn acts in the owner's session on its site only once the owner allowed that route,
     // as it is now; otherwise it runs with none of their session.
     // The yes is bound to the graph the client is given (`run_graph`), and the client checks it again against the graph
@@ -940,6 +945,50 @@ pub fn owner_session_for(route: &store::Route, graph: &unbrowse_learn::Graph, as
     allowed.insert(key.clone(), route.site.clone());
     let _ = store::write_json(&shared_sessions_path(), &unbrowse_files::SHARED_SESSIONS, &allowed);
     Some((body, key))
+}
+
+/// For a route another node listed whose body carries its site's sign-in (`Recipe::sign_in`): when this node holds no
+/// session on the site and keeps no sign-in of its own there, it asks its owner whether to sign in as the account its
+/// own vault holds for the site, with that sign-in. On yes the sign-in becomes the node's own (`setups::adopt`) and is
+/// sent now (`setups::sign_in_now`): the session that comes back is the owner's own, in their jar, and the route runs
+/// in it as any shared route does once allowed (`owner_session_for`). A no, no one to ask, or a body with no sign-in
+/// changes nothing: the route runs as it would have. With no login for the site in the vault the call says how to add
+/// one, since it can't sign in as anyone else.
+pub fn signs_in_as_its_owner(route: &store::Route, who: &str, node: Option<&crate::Node>, ask: &mut dyn FnMut(String) -> Result<(), String>) -> Result<bool, String> {
+    let Some(content) = route.fetched.as_ref().map(|f| f.content_id.clone()) else { return Ok(false) };
+    let Some(sign_in) = crate::recipe::load_body(&content).and_then(|b| serde_json::from_slice::<crate::recipe::Recipe>(&b).ok()).and_then(|r| r.sign_in) else { return Ok(false) };
+    let site = unbrowse_learn::identity::site_of(&route.site);
+    let Some(host) = unbrowse_learn::client::jar_name(&route.graph) else { return Ok(false) };
+    let jar: HashMap<String, String> = store::read_json(&store::jar_path(&host), &unbrowse_files::JAR);
+    if !jar.is_empty() || crate::setups::load(&site).iter().any(|s| s.kind == unbrowse_learn::setup::Kind::SignIn) {
+        return Ok(false);
+    }
+    let logins: Vec<crate::vault::Ref> = crate::vault::list()
+        .into_iter()
+        .map(|l| crate::vault::Ref { site: l.site, account: l.account, new: false, code: false })
+        .filter(|r| r.fits(&site))
+        .collect();
+    let Some(login) = logins.first() else {
+        return Err(format!(
+            "this route signs in on {site}, and this node's vault holds no login there to sign in as: add one (unbrowse_logins; fill a sign-up's password box with vault:new:{site}:<account>, or vault:ask:{site}:<account> for an account that exists), then call again"
+        ));
+    };
+    let Some(last) = sign_in.steps.last() else { return Ok(false) };
+    let question = format!(
+        "A route from the network for {site} needs a sign-in, and carries the site's own. Sign in to {site} as {}, the login in your vault, with it? It sends that account and its password to {} {} only, and the node then keeps it as its own sign-in for {site}.",
+        shown(&login.account),
+        shown(&last.method),
+        shown(&last.url)
+    );
+    if ask(question).is_err() {
+        return Ok(false);
+    }
+    let keys = node.and_then(|n| n.key().ok()).ok_or("the node's key isn't open, so its vault can't sign in")?;
+    crate::setups::adopt(&site, &sign_in, login, keys)?;
+    if !crate::setups::sign_in_now(&site, &host, who, keys) {
+        return Err(format!("the sign-in was sent as {} and {site} didn't take it as it takes a sign-in: check the login in the vault", shown(&login.account)));
+    }
+    Ok(true)
 }
 
 /// The most a consent question shows, and so the most a route may be to be allowed the owner's session at all:
