@@ -1,9 +1,9 @@
 # Contributing
 
 Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit, with diagrams, and [AGENTS.md](AGENTS.md):
-the pipeline, and the rules learned building it. When something breaks locally, start with
-[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Then
-[CLAUDE.md](CLAUDE.md), which every change follows:
+the pipeline, and the rules learned building it (root [CLAUDE.md](CLAUDE.md) is the same file, byte for byte). When
+something breaks locally, start with [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). The one rule every change
+follows:
 
 **Fixes are general, never written for one site.** A site that breaks is a case of a class. State the fix as a
 property of the walk ("a call that sends the walked page's own address is reporting the page"), never as a host,

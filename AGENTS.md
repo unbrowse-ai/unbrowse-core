@@ -1,7 +1,10 @@
-# AGENTS.md — the strategy and the pattern
+# unbrowse-core — the strategy and the pattern
 
 How this project turns a site someone browses into calls an agent can make
 without a browser. Written for agents working in this repository.
+
+Root `CLAUDE.md` and `AGENTS.md` are one file, byte for byte, so every agent reads the same rules: edit `CLAUDE.md`,
+copy it over `AGENTS.md`, and `cmp CLAUDE.md AGENTS.md` (CI runs it, and `.github/scripts/test/test_agent_guide.py`).
 
 **Design source of truth: `unbrowse-ai/unbrowse-graph`** (private, `~/work/unbrowse-graph`). Read its `INDEX.md`
 before changing the contracts, the node or the money docs. Code comments, PRs and docs cite node ids
@@ -51,14 +54,63 @@ mint   -> walk   -> trace   -> route        -> call
 5. **call** — `RouteClient` replays the route over a Chrome-shaped transport,
    drawing session values from the jar.
 
-## The meta pattern
+## Fixes are general, never hard-coded
 
-A route the learner cannot work out generically is still a general problem
-before it is a site's: generation may **propose** a shape from the walk (which
-step, which value is the caller's, which page to carry, which producer), the
-engine **applies** it to the same generic graph, and the **site verifies** it by
-replay. Generation at learn time only, never in the call path and never as
-per-site code; a wall is a problem to solve, not a boundary. The full rule is in `CLAUDE.md`.
+The one rule every change follows. A site that breaks is a case of a class. Fix the class.
+
+- **No site, vendor or host names in the engine, the learner or the transport.**
+  No `if host == "sistic.com.sg"`, no list of ad or analytics hosts to skip,
+  no path that only one site uses.
+- **State the rule as a property of the walk.** Say what the call does, read
+  from its own traffic: "a call that sends the walked page's own address is
+  reporting the page, not answering it". Not "googleadservices is noise".
+- **Site names belong in tests, as fixtures.** A regression test may be built
+  from the walk that exposed the bug, named for the property it checks
+  (`a_call_reporting_the_page_never_wins`), not for the site.
+- **No lists of names to grow.** The old `NOISE` and `GATEKEEPER_HOSTS` lists
+  were replaced by properties of the walk (`Trace::door`, a call reporting the
+  page, a cookie only a browser can earn). When something new slips through,
+  find the property it stands for and test that, never add its name.
+- **Before finishing, check the fix against a site that isn't the one in
+  front of you.** If it only works because of that site's names, it isn't the
+  fix yet.
+
+## The meta pattern: propose from the walk, let the site verify
+
+The rule above is how a *fix* stays general. The same shape covers a route the
+learner cannot work out generically, and it is the pattern to reach for before
+writing any special case:
+
+- **The walk is the asset.** A route is data read from it: the call, the
+  caller's values, the page it carries, the producer it needs. The engine learns
+  by reading the capture, not by reconstructing a site.
+- **Generation proposes; the engine applies; the site verifies.** A model or a
+  search may propose a *shape* from the walk — which step is the answer, which
+  value is the caller's, which page to carry, which producer to run. It never
+  ships as per-site code. The proposal is applied to the same generic graph and
+  is kept only if replay passes: a second value changes the answer, a nonsense
+  value finds nothing, a recheck matches, no write is sent twice.
+- **Generative at learn/repair time only.** The call path is deterministic,
+  warm HTTP. A model in the call path loses the route.
+- **Generated code stays in the sandbox.** A program that reproduces a
+  page-computed value runs only in the restricted sandbox, is the route's
+  private data, and is never shared as code (shared routes carry no code).
+- **A wall is a problem, not a boundary.** A captcha, Turnstile or DataDome is a
+  step to satisfy like any other: meet it with the browser, the transport or a
+  solver, keep the fix general, and say so plainly. Unbrowse is open about
+  bypassing anti-bot; what it never ships is a fake success. A wall that still
+  holds is an honest failure, and the site's answer remains the judge.
+- **A property, not a vendor.** When a new site exposes a gap, name the property
+  of the walk it stands for and fix that: “a value the page's address carries
+  into its call is an input”, “a module script runs as a module”, “a page the
+  route carries is not a live door”. The site that exposed it stays in a test
+  fixture.
+
+Worked examples: Substack's `/search/<term>` became an input because the
+address handed the value to the call, not because Substack is special; Etsy's
+vendor chunk ran as a module because the document said `type="module"`, not
+because Etsy is special. The browser remains the fallback for a page that will
+not boot, and the site's answer remains the judge.
 
 ## The pattern, learned the hard way
 
@@ -244,20 +296,34 @@ weird deterministic code".
 
 Lewis, 19 November 2026 (UNB-235, "full"): CI runs the node end to end on every push, an agent and a model-free MCP
 check included, so push early and read what it found. This replaces the 18 November rules "No pull request before the
-change has run in the real application, on your machine" and "CI is a gate, never the first run".
+change has run in the real application, on your machine" and "CI is a gate, never the first run". Lewis, 22 November
+2026 (hub programme 5c79a6, UNB-235): the pushing session watches the run, fixes failures in the same session, and
+testing moves off the host machine.
 
-- **Push, then watch the run, in the same session.** CI is where the change first meets a built node, a real browser
-  and an agent; the session that pushed reads the result and fixes it before it stops. A pushed branch nobody watched
-  is not finished.
+- **Testing runs in CI, not on your machine.** Before a push, run only the fast unit check of the part you changed:
+  its own unit tests, with a name filter where one fits (`cargo test -p <crate> <filter>`, one script's
+  `python3 -I .github/scripts/test/test_<name>.py`, one SDK's `npm test`), in a few minutes. Never run the full
+  suites on the host: not `cargo test --workspace`, workspace clippy, the ignored end-to-end tests, a release build
+  to make sure, the QA run, the bank or the task gate, coverage. CI runs every one of them on the push; read them
+  there. Driving one site on a scratch node to find out why it fails ("Testing against sites") is an investigation,
+  not a suite, and stays on the machine.
+- **After every push, watch every run that push started, to its end, in the same session.** Not only the one you
+  expect: the push's own runs, its pull request's (`PR check (no credential)`, `PR agent checks`, CI, Coverage, the
+  promotion gate, Claude review) and any run another workflow starts from them. List them by the pushed commit and
+  `gh run watch` each; `.github/scripts/watch_runs.py` does exactly that, picks up runs that start later, and ends on
+  `RUNS_GREEN`, `RUNS_RED` (each red run's failed jobs and steps, the end of its failed log, its artifacts
+  downloaded) or `RUNS_NONE`.
 
   ```sh
   git push -u origin <branch>
-  gh run list --branch <branch> --limit 10              # the runs this push started, with their ids
-  gh run watch <run-id> --exit-status                   # wait; exits non-zero if the run failed
+  python3 .github/scripts/watch_runs.py                 # every run on HEAD, to the end: RUNS_GREEN / RUNS_RED / RUNS_NONE
+  gh run list --commit "$(git rev-parse HEAD)"          # the same runs by hand, with their ids
+  gh run watch <run-id> --exit-status                   # wait on one; exits non-zero if it failed
   gh run view <run-id> --log-failed                     # the failed steps' log, and only those
   gh run view <run-id> --json jobs --jq '.jobs[] | select(.conclusion=="failure") | .name'
   gh run download <run-id> -D /tmp/run-<run-id>         # artifacts: qa-mcp-check (step report and a picture per
                                                         # step), qa-screenshots, qa-report, coverage files
+  gh run rerun <run-id> --failed                        # once, for a failure that is not this change's
   gh workflow run qa.yml --ref <branch>                 # Agent QA on a branch, by hand (pushes to staging and
                                                         # main run it on their own)
   ```
@@ -269,21 +335,30 @@ change has run in the real application, on your machine" and "CI is a gate, neve
   staging or main, a draft too, also runs `PR check (no credential)` (pr-check.yml, UNB-235): the MCP check (no model)
   and journey coverage, with no secret at all, so a draft shows most breakage in minutes; it prints `PR_CHECK_OK`.
   Which checks run on a pull request and which only after a push is written out in qa.yml's header.
-
-  Read the failed job's log and its artifacts, say what broke and why, fix it, push again and watch the new run. A
-  failure that is not this change's (red on staging too) is named with the staging run that shows it.
+- **A red run is fixed in the same session, from the runner's own logs.** Read its `--log-failed` and its artifacts
+  (the MCP check's step report and pictures, the QA screenshots and report), say what broke and why, fix it, push, and
+  watch the new runs. Repeat until every run on the last pushed commit is green. Diagnose from what the runner
+  recorded; do not re-run the suite on your machine to find out. A failure that is not this change's (red on staging
+  too, a runner that died) is rerun once; if it stays red, name the staging run that shows it.
+- **Stop only on a cause you cannot fix, and say exactly which.** A missing secret, a refused credential, a runner
+  that will not start, a failure staging has that this change does not own, a decision only Lewis can make. Name the
+  failing workflow, job and step, the run id and the reason, quote the log line, and mark the ticket Blocked with that
+  line in its one comment. The UNB board has no Blocked state: the ticket stays In Progress and the comment starts
+  `Blocked:`. Then stop.
+- **Never report done on a red or unwatched run.** Done names every run on the last pushed commit, with its id and
+  its conclusion, all green (`RUNS_GREEN`). "Pushed", "CI started", "green on my machine" and a run nobody watched to
+  its end are not done. A cancelled run is not green: when a newer push cancelled it, the newer commit's runs are the
+  ones to watch.
 - **Use it as a person would before you call it done.** The QA run drives the built node through its MCP tools and
-  window and pictures each step; read the pictures for the path your change touches. On your own machine, when you
-  can, build the node and drive it as an agent does too (the section above says how). "It compiles", a clean clippy
+  window and pictures each step; read the pictures for the path your change touches. "It compiles", a clean clippy
   and passing unit tests are necessary and say nothing about use.
 - **Baseline, then treatment.** State the claim so it can fail: what, measured how, by how much ("a `fill` replies in
-  under 500 ms; it took 3 s"). Run the same steps on the build before the change and on the build with it, and compare
-  the raw output: timings, replies, the node's log.
-- **The pull request carries the evidence:** the commands run, the before and after, and one verdict: verified, not
-  verified or inconclusive. A negative result is said plainly, not softened.
-- **If CI can't run it** (a missing secret, a refused credential, a runner that will not start), say what blocks it,
-  with the run's own words, and stop there. Free the blocker or ask.
-- A docs-only change needs no run; its pull request says it is docs-only.
+  under 500 ms; it took 3 s"). Take both sides from CI where a job measures it (staging's last run before, your run
+  after); on your machine only when no job does. Compare the raw output: timings, replies, the node's log.
+- **The pull request carries the evidence:** the commands run, the run ids, the before and after, and one verdict:
+  verified, not verified or inconclusive. A negative result is said plainly, not softened.
+- A docs-only change runs no suite of its own; its pull request says it is docs-only, and its runs are still watched
+  to the end.
 
 ## Tests, requirements and the merge scorecard
 
