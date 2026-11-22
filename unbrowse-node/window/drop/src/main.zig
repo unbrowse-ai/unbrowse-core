@@ -23,6 +23,7 @@ const panel_mod = @import("panel.zig");
 const linux = @import("linux.zig");
 const focus = @import("focus.zig");
 const demo = @import("demo.zig");
+const mock = @import("mock.zig");
 const node = @import("node.zig");
 const client_mod = @import("client.zig");
 const views = @import("views.zig");
@@ -71,6 +72,8 @@ pub const Host = struct {
     /// Mapped unseen at start so the first hotkey doesn't pay for realizing the window and its GL context.
     warming: bool = false,
     warm_timer: c_uint = 0,
+    /// Live: the warm-up's first half (rows) is on; the second draws S15.
+    warm_half: bool = false,
     /// What to do once warm: open (--open) or play the demo (--demo).
     after_warm: enum { nothing, open, demo } = .nothing,
     hotkey: linux.Hotkey = .{ .on_press = onHotkey, .ctx = null },
@@ -158,16 +161,25 @@ pub const Host = struct {
         host.d.event(.hotkey, host.now());
         var out: [8]machine.Effect = undefined;
         _ = host.d.takeEffects(&out); // its .show: map unseen, and nothing else
+        // Live, the first open shows the node's rows or S15 "not running", neither drawn yet: the warm-up draws
+        // rows (the mocked ones) and then S15, so their text is rasterized before anyone sees it (else the first
+        // frame after the node answers stalls ~50 ms, spotlight.sh check 6 at load 18, 2026-11-23).
+        if (host.opts.live) {
+            host.d.own = &mock.own;
+            host.d.routes_known = true;
+            host.warm_half = true;
+        }
         host.win.show();
         linux.skipCloseAnimation(gw);
         host.win.redraw();
-        host.warm_timer = linux.timeout(warm_ms, onWarm, host);
+        host.warm_timer = linux.timeout(if (host.warm_half) warm_ms / 2 else warm_ms, onWarm, host);
     }
 
     /// Ends the warm-up: hidden, seen again, and the machine as if it had never opened.
     fn endWarm(host: *Host) void {
         if (!host.warming) return;
         host.warming = false;
+        host.warm_half = false;
         linux.cancel(host.warm_timer);
         host.warm_timer = 0;
         host.win.hide();
@@ -180,6 +192,15 @@ pub const Host = struct {
     fn onWarm(ctx: ?*anyopaque) callconv(.c) c_int {
         const host: *Host = @ptrCast(@alignCast(ctx));
         host.warm_timer = 0;
+        if (host.warm_half) {
+            host.warm_half = false;
+            host.d.event(.{ .routes = .{ .status = 0, .body = "" } }, host.now());
+            var out: [8]machine.Effect = undefined;
+            _ = host.d.takeEffects(&out);
+            host.win.redraw();
+            host.warm_timer = linux.timeout(warm_ms / 2, onWarm, host);
+            return 0;
+        }
         host.endWarm();
         switch (host.after_warm) {
             .nothing => {},

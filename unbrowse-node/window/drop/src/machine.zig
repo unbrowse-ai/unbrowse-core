@@ -1045,6 +1045,7 @@ pub const Drop = struct {
                 d.err_text = "nothing answers on the node's port";
                 d.node_start_at = null;
                 d.set(.s15_error, now);
+                d.opening(now);
             }
             return;
         }
@@ -1062,7 +1063,17 @@ pub const Drop = struct {
             d.node_started = true;
             d.rise_rows = false;
             d.set(.s2_idle, now);
+            d.opening(now);
         }
+    }
+
+    /// An answer that comes before the drop-in shows its content (§3: the caret at 120 ms) decides the state Drop
+    /// opens at: no crossfade from the one it started with, which nobody saw (and drawing both cost the first open
+    /// a 52-67 ms frame on a loaded box, 2026-11-23).
+    fn opening(d: *Drop, now: f64) void {
+        if (d.phase != .dropping or now - d.opened_at >= spec.drop_caret) return;
+        d.changed_at = -1e9;
+        d.rise_rows = d.state == .s2_idle;
     }
 
     fn gotSearch(d: *Drop, seq: u32, rep: Reply, now: f64) void {
