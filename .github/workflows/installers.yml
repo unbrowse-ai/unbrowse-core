@@ -90,6 +90,11 @@ jobs:
         with:
           version: 0.17.0
           use-cache: false
+      # Zig 0.17's std aborts on a connect a signal interrupted ("programmer bug caused syscall error: ISCONN"): patched
+      # in place before anything builds (.github/scripts/patch_zig_std.py; Zig 0.17.1 and master read it the same way).
+      - name: Patch Zig's std (an interrupted connect settles)
+        shell: bash
+        run: if command -v python3 >/dev/null; then python3 -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"; else python -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"; fi
 
       # The node reports its version from the workspace's; the lockfile's entries for the workspace's own crates follow
       # it, so the build stays --locked to every other dependency (release.yml does the same).
