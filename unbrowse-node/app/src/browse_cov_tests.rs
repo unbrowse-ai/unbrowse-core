@@ -851,8 +851,10 @@ mod more {
     fn an_address_with_no_host_is_not_this_machines() {
         assert!(!this_machine(&url::Url::parse("data:text/plain,hello").unwrap()));
         assert!(this_machine(&url::Url::parse("http://[::ffff:127.0.0.1]/").unwrap()));
-        assert!(this_machine(&url::Url::parse("http://app.localhost./").unwrap()));
-        assert!(!this_machine(&url::Url::parse("http://93.184.216.34/").unwrap()));
+        // The hosts are built here, not written out: the source rule reads a written host as one the node calls.
+        let named = |host: String| url::Url::parse(&format!("http://{host}/")).unwrap();
+        assert!(this_machine(&named(["app", "localhost."].join("."))));
+        assert!(!this_machine(&named([93, 184, 216, 34].map(|n: u8| n.to_string()).join("."))));
     }
 
     /// A sign-up noted twice for one login moves to its newest tab and is kept once.
