@@ -32,6 +32,16 @@ class Inventory(unittest.TestCase):
         r = record("cdn.test", status=None, tried=[{"url": "https://cdn.test/", "status": None, "error": "no_address"}, {"url": "https://www.cdn.test/", "status": None, "error": "no_address"}])
         self.assertEqual(top_sites.passed_over(r, {}, 10)[0], "unreachable")
 
+    def test_a_domain_nothing_answers_at_that_front_pages_link_to_stays_in(self):
+        # Regression (UNB-260 probe, 22 Nov 2026): the probe's machine resolves no address for one of the list's top
+        # search engines, and it was passed over as an API host. Front pages link to it: it is a site, and the node on
+        # the same machine meets the same failure, which the run then counts.
+        pages = [record(f"s{n}.test", links={"engine.test": 1}) for n in range(2)]
+        loaded, count = top_sites.third_party_hosts(pages)
+        r = record("engine.test", status=None, tried=[{"url": "https://engine.test/", "status": None, "error": "no_address"}])
+        self.assertIsNone(top_sites.passed_over(r, loaded, count))
+        self.assertEqual(top_sites.passed_over(r, {}, count)[0], "unreachable")
+
     def test_a_front_page_that_hands_visitors_to_another_domain_is_redirect_only(self):
         r = record("short.test", final_url="https://www.long.test/", final_registrable="long.test")
         prop, why = top_sites.passed_over(r, {}, 10)
@@ -220,7 +230,7 @@ class InventoryFile(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
         for case in self.doc["cases"]:
             if case.get("kind") == "read":
-                self.assertTrue(case["url"].startswith("https://"), case)
+                self.assertTrue(case["url"].startswith(("https://", "http://")), case)  # a front page may land on plain http (google.cn)
                 self.assertNotIn("{q}", case["url"])
             else:
                 self.assertIn("{q}", case["url"], case)
