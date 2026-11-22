@@ -4404,3 +4404,393 @@ exec sleep 60"#,
         assert!(AUTO_CONNECT_WS_VERIFY_TIMEOUT < client_floor);
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod host_lookup_tests {
+    use super::*;
+    use crate::test_utils::EnvGuard;
+    use std::os::unix::fs::PermissionsExt;
+
+    const CA_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIDBTCCAe2gAwIBAgIUFhZ9tlfduuEvOIOcGuOA7E0SSL4wDQYJKoZIhvcNAQEL\n\
+BQAwEjEQMA4GA1UEAwwHdGVzdC1jYTAeFw0yNjAzMjUxNDE5MDVaFw0yNzAzMjUx\n\
+NDE5MDVaMBIxEDAOBgNVBAMMB3Rlc3QtY2EwggEiMA0GCSqGSIb3DQEBAQUAA4IB\n\
+DwAwggEKAoIBAQDcgmzozr7Ia72OCsxk2uKUFhM6wR0H69cv4qO5OViu+0qFoYr6\n\
+Bny2o+Q/ooqCCYveamPukYlZMFilnk9b4M2VwxK72pOVTkvyWUWpIJrV6OQKqsaf\n\
+DNgDdl4U4i2U/HKKNXTNtaVPzc3d40rcwy8dHVzFaTs8o7UG73foHQ2/7KQ6sY5d\n\
+gjOchbLDlhN2Nkyc4WxXEipesonUogLzZxx9gSMZN6VmXaIyijncAFxO9vSenTQd\n\
+FstTlTI/FCPQU2cg5K3rtToPli3j7z9oeeMrrt3pp1xmU5/cliz5kQ3CXxbH1UR3\n\
+uFAaW09wTsK+fSo8rBgGWO5JU706M1aL5wvXAgMBAAGjUzBRMB0GA1UdDgQWBBR3\n\
+yFGDemoQUIFA/YW1BJYhT6hlhzAfBgNVHSMEGDAWgBR3yFGDemoQUIFA/YW1BJYh\n\
+T6hlhzAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQCq5bl2J+JO\n\
+LpOZG4n4xbQUi456bV40a9lxFwXyR4toiOnLc9QTiFLtrRRMjiAYBlpnp7Aq7rPK\n\
+0dxGhFsNhTHYv5bKF3Wt6EKnfmjC5J2PQ4j4fZbqnBJVNhtP3/QdTg/Alx2DgVlP\n\
+vUaYBYvyM8aeAGCvlTr9XbciLgDHrO6xE0mppF87jG3DbVIqhGAa8z7KR286Hmw3\n\
+JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
+9yOorGsG0RB4CaEy4fpiKTewGNMdHNoZNevXB1s7jm3YdW5BDxvG4Su5RGqAjS+Y\n\
+49s7jC+okfzl\n\
+-----END CERTIFICATE-----\n";
+
+    fn exe(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    /// PATH with `bin` in front: the rest of it stays, so other tests' `sleep` and `true` still resolve.
+    fn path_with(guard: &EnvGuard, bin: &Path) {
+        let old = std::env::var("PATH").unwrap_or_default();
+        guard.set("PATH", &format!("{}:{old}", bin.display()));
+    }
+
+    fn real_bundle(dir: &Path) -> CaBundle {
+        let file = dir.join("ca.pem");
+        std::fs::write(&file, CA_PEM).unwrap();
+        crate::ca_bundle::load(file.to_str().unwrap()).unwrap()
+    }
+
+    /// The `-d` database path of the first certutil call in the log, and so the temporary home it lives under.
+    fn home_of(log: &str) -> PathBuf {
+        let db = log.split_whitespace().find_map(|w| w.strip_prefix("sql:")).unwrap();
+        PathBuf::from(db).ancestors().nth(4).unwrap().to_path_buf()
+    }
+
+    #[test]
+    fn a_ca_certificate_is_imported_into_a_private_trust_store_and_the_staged_copy_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        exe(dir.path(), "certutil", &format!("echo \"$@\" >> {l}", l = log.display()));
+        let guard = EnvGuard::new(&["PATH"]);
+        path_with(&guard, dir.path());
+
+        let home = prepare_nss_home(&real_bundle(dir.path())).unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(lines.len(), 2, "{calls}");
+        assert!(lines[0].starts_with("-N --empty-password -d sql:"), "{calls}");
+        assert!(lines[1].starts_with("-A -d sql:") && lines[1].contains("-t C,, -n agent-browser-ca-0 -i "), "{calls}");
+
+        let path = home.path().to_path_buf();
+        assert_eq!(path, home_of(&calls));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::read_link(path.join(".pki")).unwrap(), PathBuf::from(".local/share/pki"));
+        assert!(!path.join("ca-0.der").exists(), "the staged certificate goes once imported");
+        drop(home);
+        assert!(!path.exists(), "the store goes with its last holder");
+    }
+
+    #[test]
+    fn a_certutil_that_refuses_the_import_fails_the_launch_and_leaves_no_trust_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        exe(
+            dir.path(),
+            "certutil",
+            &format!("echo \"$@\" >> {l}\nif [ \"$1\" = -A ]; then echo 'bad certificate' >&2; exit 1; fi", l = log.display()),
+        );
+        let guard = EnvGuard::new(&["PATH"]);
+        path_with(&guard, dir.path());
+
+        let err = prepare_nss_home(&real_bundle(dir.path())).err().expect("import must fail");
+        assert_eq!(err, "Failed to import the CA certificate: bad certificate");
+        let home = home_of(&std::fs::read_to_string(&log).unwrap());
+        assert!(!home.exists(), "a failed setup removes the store it made");
+    }
+
+    #[test]
+    fn a_certutil_that_fails_silently_is_reported_by_its_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        exe(dir.path(), "certutil", "exit 4");
+        let guard = EnvGuard::new(&["PATH"]);
+        path_with(&guard, dir.path());
+        let err = prepare_nss_home(&real_bundle(dir.path())).err().unwrap();
+        assert!(err.starts_with("Failed to initialize the NSS database: certutil exited with"), "{err}");
+        assert!(err.contains("libnss3-tools"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_certutil_says_how_to_install_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let guard = EnvGuard::new(&["PATH"]);
+        guard.set("PATH", &empty.display().to_string());
+        let err = run_certutil(&["-N"], "initialize the NSS database").unwrap_err();
+        assert!(err.starts_with("Failed to initialize the NSS database: could not run certutil"), "{err}");
+        assert!(err.contains("agent-browser install --with-deps"), "{err}");
+    }
+
+    #[test]
+    fn a_launch_takes_a_prepared_store_before_a_bundle_and_a_bundle_before_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        exe(dir.path(), "certutil", "exit 0");
+        let guard = EnvGuard::new(&["PATH"]);
+        path_with(&guard, dir.path());
+
+        assert!(resolve_prepared_nss_home(&LaunchOptions::default()).unwrap().is_none());
+
+        let prepared = prepare_nss_home(&real_bundle(dir.path())).unwrap();
+        let options = LaunchOptions {
+            prepared_nss_home: Some(prepared.clone()),
+            ca_cert: Some("/path/that/must/not/be/read".into()),
+            ..Default::default()
+        };
+        let got = resolve_prepared_nss_home(&options).unwrap().unwrap();
+        assert_eq!(got.path(), prepared.path());
+
+        let options = LaunchOptions { ca_bundle: Some(real_bundle(dir.path())), ca_cert: Some("/path/that/must/not/be/read".into()), ..Default::default() };
+        let made = resolve_prepared_nss_home(&options).unwrap().unwrap();
+        assert_ne!(made.path(), prepared.path());
+
+        let file = dir.path().join("ca.pem");
+        let options = LaunchOptions { ca_cert: Some(file.display().to_string()), ..Default::default() };
+        assert!(resolve_prepared_nss_home(&options).unwrap().is_some(), "a named file is loaded and imported");
+
+        let options = LaunchOptions { ca_cert: Some(dir.path().join("missing.pem").display().to_string()), ..Default::default() };
+        let err = resolve_prepared_nss_home(&options).err().unwrap();
+        assert!(err.contains("Failed to read CA certificate"), "{err}");
+    }
+
+    /// A DevToolsActivePort that names a live server: it answers the first command, as Chrome does.
+    async fn live_cdp_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use futures_util::{SinkExt, StreamExt};
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { continue };
+                if let Some(Ok(_)) = ws.next().await {
+                    let _ = ws.send(tokio_tungstenite::tungstenite::Message::Text(r#"{"id":1,"result":{}}"#.into())).await;
+                }
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn the_devtools_port_file_gives_a_port_and_a_path_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_devtools_active_port(dir.path()), None);
+        let file = dir.path().join("DevToolsActivePort");
+        std::fs::write(&file, "9333\n/devtools/browser/abc\n").unwrap();
+        assert_eq!(read_devtools_active_port(dir.path()), Some((9333, "/devtools/browser/abc".to_string())));
+        std::fs::write(&file, "9333").unwrap();
+        assert_eq!(read_devtools_active_port(dir.path()), Some((9333, "/devtools/browser".to_string())), "no path line: the default");
+        std::fs::write(&file, "not-a-port\n/x").unwrap();
+        assert_eq!(read_devtools_active_port(dir.path()), None);
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(read_devtools_active_port(dir.path()), None);
+    }
+
+    #[test]
+    fn chromes_profile_folders_sit_under_the_homes_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["HOME"]);
+        guard.set("HOME", &dir.path().display().to_string());
+        let dirs = get_chrome_user_data_dirs();
+        assert_eq!(dirs.len(), 4);
+        assert_eq!(dirs[0], dir.path().join(".config/google-chrome"));
+        assert_eq!(dirs[3], dir.path().join(".config/BraveSoftware/Brave-Browser"));
+        assert_eq!(find_chrome_user_data_dir(), None);
+        std::fs::create_dir_all(dir.path().join(".config/chromium")).unwrap();
+        std::fs::write(dir.path().join(".config/chromium/Local State"), "{}").unwrap();
+        assert_eq!(find_chrome_user_data_dir(), Some(dir.path().join(".config/chromium")));
+    }
+
+    #[tokio::test]
+    async fn an_auto_connect_takes_the_live_browser_a_port_file_names() {
+        let port = live_cdp_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["HOME"]);
+        guard.set("HOME", &dir.path().display().to_string());
+        let profile = dir.path().join(".config/google-chrome");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("DevToolsActivePort"), format!("{port}\n/devtools/browser/xyz")).unwrap();
+
+        let url = auto_connect_cdp().await.unwrap();
+        assert_eq!(url, format!("ws://127.0.0.1:{port}/devtools/browser/xyz"));
+        assert!(profile.join("DevToolsActivePort").exists(), "a live port file stays");
+    }
+
+    #[tokio::test]
+    async fn an_auto_connect_removes_the_port_file_a_dead_browser_left() {
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["HOME"]);
+        guard.set("HOME", &dir.path().display().to_string());
+        let profile = dir.path().join(".config/chromium");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("DevToolsActivePort"), format!("{dead}\n/devtools/browser/old")).unwrap();
+
+        let result = auto_connect_cdp().await;
+        assert!(!profile.join("DevToolsActivePort").exists(), "the stale file goes: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn an_auto_connect_with_no_port_file_finds_nothing_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["HOME"]);
+        guard.set("HOME", &dir.path().display().to_string());
+        // 9222 and 9229 are probed last: a machine with a browser on one of them answers, any other gets the refusal.
+        if let Err(e) = auto_connect_cdp().await {
+            assert!(e.starts_with("No running Chrome instance found"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_profile_copy_is_marked_cleanly_closed_only_when_it_said_crashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("Preferences");
+        let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&prefs).unwrap()).unwrap();
+
+        std::fs::write(&prefs, r#"{"profile":{"exit_type":"Crashed","name":"A"},"x":1}"#).unwrap();
+        mark_cleanly_closed(dir.path());
+        let v = read();
+        assert_eq!(v["profile"]["exit_type"], "Normal");
+        assert_eq!((&v["profile"]["name"], &v["x"]), (&serde_json::json!("A"), &serde_json::json!(1)));
+        let temps = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(temps, 1, "no temporary file is left behind");
+
+        let other = r#"{"profile":{"exit_type":"SessionEnded"}}"#;
+        std::fs::write(&prefs, other).unwrap();
+        mark_cleanly_closed(dir.path());
+        assert_eq!(std::fs::read_to_string(&prefs).unwrap(), other);
+
+        std::fs::write(&prefs, "{not json").unwrap();
+        mark_cleanly_closed(dir.path());
+        assert_eq!(std::fs::read_to_string(&prefs).unwrap(), "{not json");
+
+        std::fs::write(&prefs, r#"{"x":1}"#).unwrap();
+        mark_cleanly_closed(dir.path());
+        assert_eq!(std::fs::read_to_string(&prefs).unwrap(), r#"{"x":1}"#);
+
+        std::fs::remove_file(&prefs).unwrap();
+        mark_cleanly_closed(dir.path());
+        assert!(!prefs.exists());
+    }
+
+    #[test]
+    fn a_directory_copy_keeps_nested_files_and_skips_the_cache_folders() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let s = src.path();
+        std::fs::create_dir_all(s.join("Default/Local Storage")).unwrap();
+        std::fs::create_dir_all(s.join("Default/Cache")).unwrap();
+        std::fs::create_dir_all(s.join("Code Cache")).unwrap();
+        std::fs::write(s.join("Local State"), "ls").unwrap();
+        std::fs::write(s.join("Default/Cookies"), "c").unwrap();
+        std::fs::write(s.join("Default/Local Storage/a"), "a").unwrap();
+        std::fs::write(s.join("Default/Cache/big"), "x").unwrap();
+        std::fs::write(s.join("Code Cache/big"), "x").unwrap();
+
+        let out = dst.path().join("copy");
+        copy_dir_recursive(s, &out).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("Local State")).unwrap(), "ls");
+        assert_eq!(std::fs::read_to_string(out.join("Default/Cookies")).unwrap(), "c");
+        assert_eq!(std::fs::read_to_string(out.join("Default/Local Storage/a")).unwrap(), "a");
+        assert!(!out.join("Default/Cache").exists() && !out.join("Code Cache").exists());
+    }
+
+    #[test]
+    fn a_directory_copy_of_a_missing_folder_names_it() {
+        let dst = tempfile::tempdir().unwrap();
+        let err = copy_dir_recursive(&dst.path().join("nope"), &dst.path().join("out")).unwrap_err();
+        assert!(err.starts_with("Failed to read directory ") && err.contains("nope"), "{err}");
+    }
+
+    #[test]
+    fn the_sandbox_goes_off_when_the_operator_says_so_and_never_twice() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_NO_SANDBOX"]);
+        guard.set("AGENT_BROWSER_NO_SANDBOX", "1");
+        assert!(should_disable_sandbox(&[]));
+        assert!(!should_disable_sandbox(&["--no-sandbox".to_string()]));
+    }
+
+    #[test]
+    fn the_newest_puppeteer_chrome_wins_by_version_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["PUPPETEER_CACHE_DIR", "HOME", "USERPROFILE"]);
+        guard.set("PUPPETEER_CACHE_DIR", &dir.path().display().to_string());
+        guard.set("HOME", &home.path().display().to_string());
+        guard.set("USERPROFILE", &home.path().display().to_string());
+        assert_eq!(find_puppeteer_chrome(), None);
+        for v in ["linux-9.0.1", "linux-10.0.0", "linux-8.0.0"] {
+            let bin = dir.path().join("chrome").join(v).join("chrome-linux64");
+            std::fs::create_dir_all(&bin).unwrap();
+            if v != "linux-8.0.0" {
+                std::fs::write(bin.join("chrome"), "").unwrap();
+            }
+        }
+        std::fs::create_dir_all(dir.path().join("chrome/linux-99.0.0")).unwrap();
+        assert_eq!(find_puppeteer_chrome(), Some(dir.path().join("chrome/linux-10.0.0/chrome-linux64/chrome")));
+    }
+
+    #[test]
+    fn a_puppeteer_cache_under_the_home_is_searched_too() {
+        let empty = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["PUPPETEER_CACHE_DIR", "HOME", "USERPROFILE"]);
+        guard.set("PUPPETEER_CACHE_DIR", &empty.path().display().to_string());
+        guard.set("HOME", &home.path().display().to_string());
+        guard.set("USERPROFILE", &home.path().display().to_string());
+        let bin = home.path().join(".cache/puppeteer/chrome/linux-1.0.0/chrome-linux64");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("chrome"), "").unwrap();
+        assert_eq!(find_puppeteer_chrome(), Some(bin.join("chrome")));
+    }
+
+    #[test]
+    fn the_newest_playwright_chromium_wins_and_the_testing_layout_is_the_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["PLAYWRIGHT_BROWSERS_PATH", "HOME", "USERPROFILE"]);
+        guard.set("PLAYWRIGHT_BROWSERS_PATH", &dir.path().display().to_string());
+        guard.set("HOME", &home.path().display().to_string());
+        guard.set("USERPROFILE", &home.path().display().to_string());
+        assert_eq!(find_playwright_chromium(), None);
+        let make = |name: &str, layout: &str| {
+            let d = dir.path().join(name).join(layout);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("chrome"), "").unwrap();
+        };
+        make("chromium-1000", "chrome-linux");
+        make("chromium-1100", "chrome-linux64");
+        make("firefox-2000", "chrome-linux");
+        assert_eq!(find_playwright_chromium(), Some(dir.path().join("chromium-1100/chrome-linux64/chrome")));
+        make("chromium-1100", "chrome-linux");
+        assert_eq!(find_playwright_chromium(), Some(dir.path().join("chromium-1100/chrome-linux/chrome")), "the standard layout is preferred");
+    }
+
+    #[test]
+    fn a_playwright_cache_under_the_home_is_searched_too() {
+        let home = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["PLAYWRIGHT_BROWSERS_PATH", "HOME", "USERPROFILE"]);
+        guard.remove("PLAYWRIGHT_BROWSERS_PATH");
+        guard.set("HOME", &home.path().display().to_string());
+        guard.set("USERPROFILE", &home.path().display().to_string());
+        let d = home.path().join(".cache/ms-playwright/chromium-5/chrome-linux");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("chrome"), "").unwrap();
+        assert_eq!(find_playwright_chromium(), Some(d.join("chrome")));
+    }
+
+    #[test]
+    fn a_chrome_on_the_path_is_found_when_none_was_installed_for_the_engine() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["PATH", "HOME", "USERPROFILE", "PUPPETEER_CACHE_DIR", "PLAYWRIGHT_BROWSERS_PATH"]);
+        guard.set("HOME", &home.path().display().to_string());
+        guard.set("USERPROFILE", &home.path().display().to_string());
+        guard.remove("PUPPETEER_CACHE_DIR");
+        guard.remove("PLAYWRIGHT_BROWSERS_PATH");
+        // `which` is found in the system folders; a stand-in `chromium` sits first.
+        let chromium = exe(bin.path(), "chromium", "exit 0");
+        path_with(&guard, bin.path());
+        assert_eq!(find_chrome(), Some(chromium));
+        // A cache folder that exists but holds no browser only warns; the search goes on.
+        std::fs::create_dir_all(home.path().join(".agent-browser/browsers")).unwrap();
+        assert_eq!(find_chrome().map(|p| p.file_name().unwrap().to_owned()), Some("chromium".into()));
+    }
+}
