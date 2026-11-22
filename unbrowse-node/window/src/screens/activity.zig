@@ -31,7 +31,7 @@ fn in(v: View, kind: []const u8) bool {
 fn kindWord(kind: []const u8) []const u8 {
     const words = [_][2][]const u8{
         .{ "call", "Route call" },  .{ "approval", "Approval" },  .{ "deposit", "Balance" },       .{ "withdraw", "Withdrawal" },
-        .{ "bond", "Chain write" }, .{ "pledge", "Chain write" }, .{ "claim", "Usage collected" }, .{ "list", "Listing" },
+        .{ "bond", "Network record" }, .{ "pledge", "Network record" }, .{ "claim", "Usage collected" }, .{ "list", "Listing" },
         .{ "coin", "Route coin" },  .{ "bounty", "Bounty" },      .{ "learn", "Learning" },        .{ "key", "Agent key" },
         .{ "vault", "Vault" },
     };

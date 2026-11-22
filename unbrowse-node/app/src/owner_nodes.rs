@@ -149,7 +149,7 @@ pub async fn sign_listing(node: St<'_>, id: &str, signature: &str) -> Result<ser
         ms: None,
         unb: None,
         tx: None,
-        note: Some(if spread { "It is listed under your wallet's identity now.".into() } else { "It is listed under your wallet's identity once its root is posted.".into() }),
+        note: Some(if spread { "It is listed under your account now.".into() } else { "It is listed under your account once its root is posted.".into() }),
     });
     node.events.emit("activity", ());
     Ok(serde_json::json!({ "id": id, "spread": spread }))
