@@ -363,12 +363,17 @@ def third_party_hosts(records):
 def passed_over(record, loaded, pages):
     """Why a domain is no web-facing site, from what its own front page did, or None when it is one."""
     domain = record["domain"]
+    load, link = loaded.get(registrable(domain), (0, 0))
     if record.get("status") is None:
+        # A domain other front pages link to is a site people visit, even where this machine gets no answer from it
+        # (a name its resolver doesn't resolve): the node on the same machine meets the same, and the run counts it.
+        if link >= LINKED_BY:
+            return None
         kinds = sorted({t["error"] for t in record.get("tried", []) if t.get("error")})
-        return "unreachable", "no web page answers at the domain or its www host (" + ", ".join(kinds) + "): an API, CDN or tracking host"
+        return "unreachable", (f"nothing answers from the probe's machine at the domain or its www host ({', '.join(kinds)}), and {link} front pages "
+                               "link to it: an API, CDN or tracking host")
     if record.get("final_registrable") and record["final_registrable"] != registrable(domain):
         return "redirect_only", f"its front page hands its visitors to {record['final_registrable']}"
-    load, link = loaded.get(registrable(domain), (0, 0))
     if pages and load >= THIRD_PARTY_SHARE * pages and link < LINKED_PER_LOAD * load and not record.get("search"):
         return "loaded_not_visited", f"{load} of {pages} front pages load from it and {link} link to it: an ad, tracking, font or CDN host"
     if record.get("challenge"):
