@@ -551,7 +551,11 @@ pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) -> O
         Some(sel) if STEPS_ON_AN_ELEMENT.contains(&action) => on_element(state, sel, UNIQUE_SELECTOR, None).await.and_then(|v| v.as_str().map(String::from)),
         _ => None,
     };
-    let line = json!({ "type": "action", "t": t, "action": action, "selector": selector, "field": field, "locator": locator, "value": value, "secret": secret });
+    let mut line = json!({ "type": "action", "t": t, "action": action, "selector": selector, "field": field, "locator": locator, "value": value, "secret": secret });
+    // A fill that submits its form itself (a vault login's one step) says so: no click or key after it sends it.
+    if cmd.get("submit").and_then(Value::as_bool) == Some(true) {
+        line["submit"] = json!(true);
+    }
     if matches!(action, "fill" | "type" | "select") {
         return Some(line);
     }

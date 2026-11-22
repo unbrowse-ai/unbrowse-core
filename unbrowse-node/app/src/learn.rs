@@ -6892,7 +6892,7 @@ fn browsed_from(site: &str, start: u64, sockets: u64) -> Result<unbrowse_learn::
     // What the agent read off the pages, as actions of its own: the browser records what was done, the node what
     // was read.
     for (t, text) in crate::browse::reads(site) {
-        session.actions.push(unbrowse_learn::Action { t, kind: "read".into(), selector: None, field: None, locator: None, value: Some(text), secret: false });
+        session.actions.push(unbrowse_learn::Action { t, kind: "read".into(), selector: None, field: None, locator: None, value: Some(text), secret: false , submit: false});
     }
     session.actions.sort_by(|a, b| a.t.total_cmp(&b.t));
     Ok(session)

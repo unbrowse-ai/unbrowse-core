@@ -888,6 +888,7 @@ mod tests {
             locator: locator.map(String::from),
             value: value.map(String::from),
             secret,
+            submit: false,
         };
         let actions = [
             act("navigate", None, None, Some("https://a.example/"), false),
