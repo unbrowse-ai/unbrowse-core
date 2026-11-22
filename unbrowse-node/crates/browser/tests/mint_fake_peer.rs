@@ -450,11 +450,13 @@ async fn a_walk_in_a_page_that_signs_keeps_what_its_code_built_and_the_cookies_i
     std::env::set_var("UNBROWSE_SIGN_PROBE", "1");
     let fake = a_page_that("ready", loads_the_shop_page()).await;
     let (options, dir) = with_capture("https://shop.example/", &fake.url);
-    // A reply the node's own capture kept: a cookie set for the whole site, and a header with no value that sets none.
+    // A reply the node's own capture kept: a cookie set for the whole site, one with no attributes at all, and a header
+    // with no value that sets none.
     let earlier = [
         json!({ "type": "exchange", "entry": { "response": { "headers": [
             { "name": "set-cookie", "value": "late=1; Domain=.shop.example; Path=/" },
             { "name": "set-cookie", "value": "no-equals-sign; Path=/" },
+            { "name": "set-cookie", "value": "bare=2" },
             { "name": "content-type", "value": "text/html" },
         ] } } }),
         json!({ "type": "exchange", "entry": { "response": {} } }),
@@ -466,6 +468,8 @@ async fn a_walk_in_a_page_that_signs_keeps_what_its_code_built_and_the_cookies_i
 
     assert_eq!(session.cookies.get("late").map(String::as_str), Some("1"));
     assert_eq!(session.domains.get("late").map(String::as_str), Some(".shop.example"));
+    assert_eq!(session.cookies.get("bare").map(String::as_str), Some("2"), "a cookie with no attributes is a cookie");
+    assert!(!session.domains.contains_key("bare"), "and it names no domain");
     let log = lines(&dir);
     let probe = log.iter().find(|l| l["type"] == "sign_probe").expect("the page's signing is in the record");
     assert_eq!(probe["probes"][0][0], "x-sign");
