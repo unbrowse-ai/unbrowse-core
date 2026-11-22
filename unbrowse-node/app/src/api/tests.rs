@@ -2997,6 +2997,73 @@ fn a_route_that_needs_a_value_the_ask_lacks_gives_way_to_the_page() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// Lewis, 22 Nov 2026: "another node should be able to login via the login route to get the same experience with their
+/// own sessions", and "another agent from a different node's account cannot login as others". An agent asks this node
+/// (B) for a route node A listed, whose body carries the site's sign-in, with no session on the site. With no login of
+/// the site in B's vault the reply says how to add one and nothing is asked or kept. With B's own login the owner is
+/// asked, and on yes B takes the sign-in as its own, filled from B's login (never A's), and sends it as B: here the site
+/// isn't there, so the reply says the sign-in sent as B's account wasn't taken, and the sign-in is let go so the next
+/// call asks again.
+#[test]
+fn a_route_another_node_listed_signs_in_only_as_this_nodes_own_owner() {
+    let home = store::scratch_home("shared-sign-in-goal");
+    let route = crate::setups::tests::a_fetched_route_with_its_sites_sign_in(&home);
+    let site = crate::setups::tests::SHARED_SITE;
+    store::save_settings(&store::Settings { fetch_browser: false, ..store::Settings::default() }).unwrap();
+    store::save_route(&route).unwrap();
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .on_thread_start(move || {
+            store::use_home(&h);
+            crate::owner_dialog::answer_in_test(Some(true));
+        })
+        .build()
+        .unwrap();
+    let node_with = |login: Option<&str>| {
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        if let Some(account) = login {
+            crate::vault::add(&crate::vault_keep(Ok(&keys)).unwrap(), site, account, "stored", Some("bobs-own-pass"), "You").unwrap();
+        }
+        let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7790).unwrap();
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        (node, a)
+    };
+    let ask = |node: &Arc<Node>, a: &agents::Agent| {
+        let (n, a) = (node.clone(), a.clone());
+        let body = DoBody { goal: "the orders on my account".into(), url: format!("https://{site}/orders"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+        rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&n, &a, body)).await.expect("answered") })
+    };
+    let kept = || crate::setups::load(&unbrowse_learn::identity::site_of(site));
+    // No login of the site in this node's vault: told how to add one, nothing kept.
+    let (node, a) = node_with(None);
+    let (_, said) = ask(&node, &a).unwrap_err();
+    assert!(said.contains("holds no login") && said.contains(&format!("vault:new:{}", unbrowse_learn::identity::site_of(site))), "{said}");
+    assert!(kept().is_empty(), "nothing kept");
+    // This node's own login: the owner says yes, and the sign-in is taken as this node's own, under its own login.
+    let (node, a) = node_with(Some("bob@mail.example"));
+    let (_, said) = ask(&node, &a).unwrap_err();
+    assert!(said.contains("the sign-in was sent as bob@mail.example") && !said.contains("me@mail.example"), "{said}");
+    // The site didn't take it (it isn't there): the sign-in taken for it is let go whole, so the next call asks again,
+    // and nothing of it is left in the vault.
+    assert!(kept().is_empty(), "{:?}", kept());
+    let keep = crate::vault_keep(Ok(node.keys.as_ref())).unwrap();
+    assert!(crate::vault::sign_in(&keep, &crate::vault::Ref::parse(&format!("vault:{site}:bob@mail.example")).unwrap()).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A node with an agent, for a goal run straight through `do_goal`, and a site on this machine that answers each
 /// request with the next of `answers` (status and body), the last one from then on.
 fn node_and_site(name: &str, answers: Vec<(u16, &'static str)>) -> (std::path::PathBuf, tokio::runtime::Runtime, Arc<Node>, agents::Agent, u16) {

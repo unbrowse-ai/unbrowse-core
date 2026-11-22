@@ -148,6 +148,14 @@ def _credential_free_problems(doc, text):
     return problems
 
 
+BY_HAND = re.compile(r"^\s*github\.event_name\s*==\s*'workflow_dispatch'\s*(&&|$)")
+
+
+def _by_hand_on_the_pool(job, runner):
+    """A job only a person's dispatch runs, naming the pool's own labels: nothing automatic ever waits on it."""
+    return isinstance(runner, list) and "self-hosted" in runner and bool(BY_HAND.match(str(job.get("if", ""))))
+
+
 class WorkflowSecurityTest(unittest.TestCase):
     def test_no_job_with_id_token_or_a_secret_executes_a_file_from_an_artifact(self):
         workflows = [
@@ -619,7 +627,11 @@ class WorkflowSecurityTest(unittest.TestCase):
         # A job named for a local runner waits for ever when that runner is asleep, offline or busy, and the run never
         # ends: 0 of 43 pull requests into staging went green on the pool (20 to 21 Nov 2026, UNB-166). Every job runs
         # on a hosted machine, or is placed by its workflow's `place` job, which falls back to Blacksmith.
-        placed = 0
+        # One exception: a job only a person starts by hand (its `if` opens with the workflow_dispatch guard) may
+        # name the pool's own labels. No pull request, push or deploy waits on it, so it holds nothing up, and a
+        # benchmark that must read from a home connection is what it is for (UNB-260, Lewis, 22 Nov 2026: the top
+        # 1,000 sites "on Lewis's own CI runners ... never on paid Blacksmith machines for the site reads").
+        placed, by_hand = 0, 0
         for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             if path.name in SHIPS_TO_USERS:
                 continue
@@ -638,6 +650,8 @@ class WorkflowSecurityTest(unittest.TestCase):
                             self.assertIn(out, outputs, f"{where}: its workflow's place job has no output for it")
                         needs = job.get("needs") or []
                         self.assertIn("place", [needs] if isinstance(needs, str) else needs, f"{where}: needs place")
+                    elif _by_hand_on_the_pool(job, runner):
+                        by_hand += 1
                     else:
                         self.assertRegex(str(runner), HOSTED, f"{where} runs on {runner}, which has no fallback")
             if "place" in jobs:
@@ -645,6 +659,14 @@ class WorkflowSecurityTest(unittest.TestCase):
                 self.assertRegex(str(place.get("runs-on")), HOSTED, f"{path.name}: the place job runs on a hosted machine")
                 self.assertEqual(place.get("permissions"), {"actions": "read", "contents": "read"}, f"{path.name}: place reads only")
         self.assertGreaterEqual(placed, 11, "the placed agent jobs were found")
+
+    def test_only_a_job_started_by_hand_names_the_pool_without_a_fallback(self):
+        bank = yaml.safe_load((ROOT / ".github/workflows/bank.yml").read_text())["jobs"]
+        self.assertTrue(_by_hand_on_the_pool(bank["top-sites"], bank["top-sites"]["runs-on"]))
+        for cond in ("always()", "github.ref == 'refs/heads/staging'", "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'",
+                     "github.event_name != 'workflow_dispatch'"):
+            self.assertFalse(_by_hand_on_the_pool({"if": cond}, ["self-hosted", "Linux", "X64", "steam-machine"]), cond)
+        self.assertFalse(_by_hand_on_the_pool({"if": "github.event_name == 'workflow_dispatch'"}, "blacksmith-2vcpu-ubuntu-2404"))
 
     def test_every_agent_job_is_placed(self):
         # The agent and simulation jobs (a model, a simulated user, the task bank) are the ones that may use Lewis's

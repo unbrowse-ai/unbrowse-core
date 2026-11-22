@@ -986,6 +986,7 @@ pub fn signs_in_as_its_owner(route: &store::Route, who: &str, node: Option<&crat
     let keys = node.and_then(|n| n.key().ok()).ok_or("the node's key isn't open, so its vault can't sign in")?;
     crate::setups::adopt(&site, &sign_in, login, keys)?;
     if !crate::setups::sign_in_now(&site, &host, who, keys) {
+        crate::setups::drop_adopted(&site, keys);
         return Err(format!("the sign-in was sent as {} and {site} didn't take it as it takes a sign-in: check the login in the vault", shown(&login.account)));
     }
     Ok(true)

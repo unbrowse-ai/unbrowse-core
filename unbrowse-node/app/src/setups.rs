@@ -574,6 +574,21 @@ pub fn adopt(site: &str, sign_in: &crate::recipe::Recipe, login: &crate::vault::
     store::write_json(&path(&site), &unbrowse_files::SETUPS, &kept).map_err(|e| e.to_string())
 }
 
+/// Lets go of a sign-in taken from another node's route ([`adopt`]) that didn't sign in. It has no steps of its own, so
+/// with its request let go (as a kept sign-in's is when it fails) nothing would be left of it but its name, and the node
+/// would take that for a sign-in of its own and never ask its owner again: it goes whole, and the next call asks.
+pub fn drop_adopted(site: &str, keys: &dyn unbrowse_core::KeyStore) {
+    let site = unbrowse_learn::identity::site_of(site);
+    forget_native(&site, Some(keys));
+    let kept = load(&site);
+    let left: Vec<Setup> = kept.iter().filter(|s| !(s.kind == Kind::SignIn && s.steps.is_empty())).cloned().collect();
+    if left.len() != kept.len() {
+        if let Err(e) = store::write_json(&path(&site), &unbrowse_files::SETUPS, &left) {
+            eprintln!("   [setup] {site}: {e}");
+        }
+    }
+}
+
 /// Signs `site` in now by its kept sign-in's own requests (`natively`), as a call that found its session gone would:
 /// whether the site answered as it does to a sign-in that took.
 pub fn sign_in_now(site: &str, host: &str, who: &str, keys: &dyn unbrowse_core::KeyStore) -> bool {
@@ -625,7 +640,7 @@ pub fn judged_by_the_call(site: &str, who: &str, passed: bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
 
@@ -947,6 +962,30 @@ mod tests {
         by_get.steps[0].method = "GET".into();
         assert!(adopt(SITE, &by_get, &bob, &b_keys).is_err());
     }
+
+    /// A route node A listed on [`SITE`], as node B holds it once fetched: B's own route, `fetched`, whose body (kept in
+    /// B's home under its content id) carries A's shared sign-in. A's sign-in is kept in a home of its own, and B's home
+    /// is `b_home` again when this returns.
+    pub(crate) fn a_fetched_route_with_its_sites_sign_in(b_home: &std::path::Path) -> store::Route {
+        store::scratch_home("setup-shared-route-lister");
+        let a_keys = keys_with_login(SITE);
+        store::write_json(&path(&unbrowse_learn::identity::site_of(SITE)), &unbrowse_files::SETUPS, &vec![seal(SITE, public_sign_in(), Some(&a_keys))]).unwrap();
+        let sign_in = shared_with(SITE, &a_keys).unwrap();
+        store::use_home(b_home);
+        let graph: unbrowse_learn::graph::Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "url": format!("https://{SITE}/orders"), "needs_browser": false, "foreign": true, "fields": [] }] })).unwrap();
+        let mut route = as_a_route(&graph, SITE, &format!("https://{SITE}/orders")).unwrap();
+        route.id = "shared-orders".into();
+        route.what = "the orders on my account".into();
+        let mut body = crate::recipe::compile(&route).unwrap();
+        body.sign_in = Some(Box::new(sign_in));
+        let content = crate::recipe::save_body(&crate::recipe::canonical(&body)).unwrap();
+        route.fetched = Some(store::Fetched { entry_id: format!("0x{}", "ab".repeat(32)), route_id: "r".into(), agent_id: "7".into(), content_id: content, listed_as: "orders".into(), fetched_at: 1 });
+        route
+    }
+
+    /// [`SITE`], for a test outside this module.
+    pub(crate) const SHARED_SITE: &str = SITE;
 
     /// A route from another node that carries its site's sign-in signs this node in only as its own owner: with no
     /// login of the site in its vault the call says how to add one, a no from the owner takes nothing, and a node that
