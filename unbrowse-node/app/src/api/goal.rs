@@ -391,8 +391,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     let learned = match plain {
         Some(learned) => learned,
         None => {
-            // Past here the page is walked: the browser, or `browser_missing` saying what it lacks.
-            ready(node, crate::browsers::Need::Walk, browser).await?;
+            // Past here the page is walked: the browser, or `browser_missing` saying what it lacks. A route tried before it
+            // that failed is said with that, so an agent that can't let the browser in still hears why the route didn't
+            // answer (a route from the network that signs in, on a node whose vault holds no login for the site).
+            ready(node, crate::browsers::Need::Walk, browser).await.map_err(|(status, e)| (status, tried_first(e, failed.as_ref())))?;
             learn_page(node, &a.name, &url, &goal).await.map(|(route, by, walk)| {
                 walked = Some(walk);
                 (route, by)
@@ -814,6 +816,14 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
         return Some(json!("it answered with no values for this page"));
     }
     (!ok && page).then(|| r["error"].clone())
+}
+
+/// `said`, with the route tried before it that failed (`failed`, as the goal keeps it: `{route_id, error}`) said after it.
+fn tried_first(said: String, failed: Option<&Value>) -> String {
+    match failed.and_then(|f| f["error"].as_str()).filter(|w| !w.is_empty()) {
+        Some(why) => format!("{}. A route for it was tried first and didn't answer: {why}", said.trim_end_matches('.')),
+        None => said,
+    }
 }
 
 /// Whether a call of `route` that came back an error ends the goal, for the route that was first as for the one after
