@@ -10,7 +10,7 @@ own routes on 127.0.0.1 (`node.zig`, `client.zig`); `--mock` (and `--demo`, `--e
 **Verify:** from `unbrowse-node/window`, Zig 0.17:
 
 ```bash
-zig build test-drop            # Drop's 66 tests (in `zig build test` too): timeline, machine, view rule, focus rules, hotkey, panel under ui.Tester, the node's requests and answers
+zig build test-drop            # Drop's 68 tests (in `zig build test` too): timeline, machine, view rule, focus rules, hotkey, panel under ui.Tester, the node's requests and answers
 zig build && drop/tools/spotlight.sh   # live: window → Drop, Ctrl+Space, Esc, click-away, focus back → SPOTLIGHT_LIVE_OK
 drop/tools/routes.sh NODE_HOME # live: Drop on a test node's routes, a query + Enter → S9 in the rule's view, and plain text → ROUTES_LIVE_OK
 drop/tools/live.sh             # live: every state on a script (mocked routes), recorded, §4 timings → CHECK_TRACE_OK
@@ -125,6 +125,9 @@ the view ran, not when the compositor showed them.
 
 ## Open
 
+- The dismiss's last drawn frame is 363–412 pt wide: the spec's reversed `ease` covers ~40% of the shrink in the last
+  17 ms, so the 200×32 notch shape is never on screen (step 6 F3, 12/12 dismisses, timing still 183–191 ms). Keep, draw
+  one last notch frame, or soften the curve: Lewis's call.
 - The §6 "longest array" rule taken literally picks npm dist-tags' `dist.signatures[]` as the records (cards), not the
   version. Keep it literal, or prefer the route's default fields (Lewis's call).
 - `open_window` starts a new `unbrowse-window` process; whether a running window takes it over (single instance) is

@@ -563,3 +563,43 @@ test "§6 values by kind: money, number, date, link, true/false, list" {
     var lb: [32]u8 = undefined;
     try expect(std.mem.eql(u8, views.label("cheapest.price_usd", &lb), "Price usd"));
 }
+
+// Step 6 of the Drop programme (side-by-side of the running panel against ux-spec §2): the live trace drew the
+// danger thread through the whole drop-in of a node-down open, and a result collected while hidden lit its green
+// before the panel was there (spotlight.sh and live.sh traces, 2026-11-23, step6/RESULTS.md F1, F2).
+test "S1: the thread stays off through the drop-in, also when Drop opens at S15 or at a result (§2 S1)" {
+    var d = Drop.init(std.testing.allocator, .{ .node_down = true });
+    defer d.deinit();
+    d.event(.hotkey, 0);
+    var t: f64 = 0;
+    while (t < spec.drop_total - 1) : (t += 1000.0 / 60.0) {
+        d.tick(t);
+        try eq(@as(u8, 1), d.code());
+        try eq(@as(f32, 0), d.threadAt(t, spec.width).alpha);
+    }
+    _ = run(&d, t, spec.drop_total + 20);
+    try eq(@as(u8, 15), d.code());
+    const th = d.threadAt(spec.drop_total + 20, spec.width);
+    try eq(motion.ThreadMode.danger, th.mode);
+    try eq(@as(f32, 1), th.alpha);
+}
+
+test "a result that lands while Drop is hidden holds its green 600 ms from when the re-open settles (§2 S9, S12)" {
+    var d = Drop.init(std.testing.allocator, .{});
+    defer d.deinit();
+    var t = opened(&d);
+    t = find(&d, t, "meetups");
+    d.event(.enter, t);
+    d.event(.focus_lost, t + 100);
+    // Hidden by +290; the result lands while hidden, well before the owner re-opens.
+    _ = run(&d, t + 100, t + 4000);
+    try eq(@as(u8, 0), d.code());
+    const at = t + 4000;
+    d.event(.hotkey, at);
+    _ = run(&d, at, at + spec.drop_total + 1);
+    try eq(@as(u8, 9), d.code());
+    const settled = at + spec.drop_total + 1;
+    // Lit in full for the whole hold after the drop-in, then faded by hold + fade.
+    try eq(@as(f32, 1), d.threadAt(settled + spec.outcome_hold - 20, spec.width).alpha);
+    try eq(@as(f32, 0), d.threadAt(settled + spec.outcome_hold + spec.outcome_fade + 20, spec.width).alpha);
+}
