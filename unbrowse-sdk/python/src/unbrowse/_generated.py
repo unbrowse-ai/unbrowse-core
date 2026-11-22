@@ -627,6 +627,15 @@ class FirstBuy(TypedDict):
     at: int
 
 
+class _ForPersonRequired(TypedDict):
+    kind: Literal["link", "dialog", "app"]
+    say: str
+
+
+class ForPerson(_ForPersonRequired, total=False):
+    url: str
+
+
 class Funding(TypedDict):
     live: Optional[str]
     short: Optional[GasShort]
@@ -1046,7 +1055,7 @@ class NewRemoteKey(TypedDict):
 
 
 class Next(TypedDict):
-    tool: Literal["unbrowse_do", "unbrowse_call", "unbrowse_browse", "unbrowse_challenge", "unbrowse_search"]
+    tool: Literal["unbrowse_do", "unbrowse_call", "unbrowse_browse", "unbrowse_challenge", "unbrowse_search", "unbrowse_setup"]
     args: Dict[str, Any]
 
 
@@ -1502,6 +1511,33 @@ class Settings(_SettingsRequired, total=False):
     check_rpc: Optional[str]
 
 
+class Setup(TypedDict):
+    steps: List[SetupStep]
+    left: List[str]
+    did: str
+    ok: bool
+    said: str
+    person: Optional[ForPerson]
+
+
+class SetupArgs(TypedDict, total=False):
+    do: Literal["accept_terms", "sign_in", "connect_apps", "web", "connect_site"]
+    host: str
+
+
+class SetupStatus(TypedDict):
+    steps: List[SetupStep]
+    left: List[str]
+
+
+class SetupStep(TypedDict):
+    id: str
+    done: bool
+    optional: bool
+    said: str
+    next: Optional[Next]
+
+
 class ShareBlockedLocked(TypedDict):
     kind: Literal["locked", "network_off"]
 
@@ -1818,6 +1854,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_inspect": {"tool": "unbrowse_inspect", "method": "GET", "path": "/v1/routes/{id}/inspect", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["route_id"], "required": ["route_id"], "sdk": ["inspect"], "cli": "inspect"},
     "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_whoami": {"tool": "unbrowse_whoami", "method": "GET", "path": "/v1/whoami", "renamed": [], "args": [], "required": [], "sdk": ["whoami"], "cli": "whoami"},
+    "unbrowse_setup": {"tool": "unbrowse_setup", "method": "POST", "path": "/v1/setup", "renamed": [], "args": ["do", "host"], "required": [], "sdk": ["setup"], "cli": "setup"},
     "unbrowse_report": {"tool": "unbrowse_report", "method": "POST", "path": "/v1/report", "renamed": [], "args": ["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], "required": ["kind", "summary", "expected", "got"], "sdk": ["report"], "cli": "report"},
 }
 
@@ -1880,7 +1917,7 @@ class OwnerCommands:
         """The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, and its config file."""
         return self.command("agent_clients")
 
-    def agent_connect(self, clients: List[Literal["claude_code", "claude_desktop", "cursor", "codex"]]) -> AgentConnectResult:
+    def agent_connect(self, clients: List[Literal["claude_code", "claude_desktop", "cursor", "codex", "vscode", "windsurf", "devin", "gemini_cli", "antigravity", "qwen_code", "copilot_cli", "factory_droid", "kiro", "warp", "amp", "opencode", "kilo_code", "augment", "junie", "cline", "roo_code", "lm_studio", "hermes", "openclaw", "elizaos"]]) -> AgentConnectResult:
         """Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it."""
         return self.command("agent_connect", {"clients": clients})
 
@@ -2259,6 +2296,10 @@ class OwnerCommands:
     def settings(self) -> Settings:
         """The owner's settings."""
         return self.command("settings")
+
+    def setup_status(self) -> SetupStatus:
+        """This node's setup as one list, the same an agent reads with unbrowse_setup: the terms, signing in, the agent apps on this machine, the address for ChatGPT and Claude on the web, the sites it holds a sign-in for, and whether an agent has called it. Each step: done, optional, a line saying where it stands, and the unbrowse_setup call that does it; left names the steps setup still needs."""
+        return self.command("setup_status")
 
     def share_approve(self) -> None:
         """The owner has looked at the routes waiting to be shared and lets the first listing go now, rather than a day after the node told them (R2.8)."""

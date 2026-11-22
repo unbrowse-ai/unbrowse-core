@@ -44,7 +44,7 @@ use crate::{agents, store, Node};
 
 pub const DEFAULT_GATEWAY: &str = "https://unbrowse.ai";
 /// What a message that came through a gateway hears when its key isn't a remote key made for that gateway.
-pub(crate) const NOT_THIS_GATEWAY: &str = "this key doesn't open this node through this gateway: on the node's machine, run `unbrowse-node remote key` to make one that does";
+pub(crate) const NOT_THIS_GATEWAY: &str = "this key doesn't open this node through this gateway: its owner makes one that does in the Unbrowse app (Settings, Make a remote key), or connects this app again from Agents";
 /// How often the node looks at whether the owner changed the remote setting, and pings the gateway: a WebSocket ping
 /// frame, which the gateway's runtime answers without waking it.
 const RECHECK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
@@ -55,8 +55,21 @@ pub const KEY_CAP_USDC: f64 = agents::AUTO_CAP_USDC;
 pub const KEY_DAYS: u64 = 30;
 /// The tools a public peer offers: the ones that find and call a route. Nothing that drives a page.
 pub const PUBLIC_TOOLS: [&str; 5] = ["unbrowse_do", "unbrowse_search", "unbrowse_call", "unbrowse_judge", "unbrowse_report"];
-/// What a public peer answers for anything it doesn't do.
-pub const NEEDS_OWN_NODE: &str = "needs your own node: this is a public Unbrowse peer, which only calls routes, with no browser and no sign-in. Install Unbrowse (unbrowse.ai) and run `unbrowse-node remote on` to use your own node from anywhere, browser and logins included";
+/// Where a person gets the Unbrowse app: the page an agent hands them when what it asked needs their own node.
+pub const GET_UNBROWSE: &str = "https://unbrowse.ai/#install";
+/// What a public peer answers for anything it doesn't do. It names the page to install from, never a command: the
+/// agent asking may have no terminal (ChatGPT or Claude on the web), and its person needs none (`said_to_agents`).
+pub const NEEDS_OWN_NODE: &str = "needs the person's own Unbrowse: this is a public Unbrowse peer, which only calls routes, with no browser and no sign-in. Give the person https://unbrowse.ai/#install: they install the Unbrowse app on their computer, and its Agents screen connects it to this app, browser and logins included. Then ask again";
+
+/// What an agent hands its person when what it asked needs their own node (`person` beside `NEEDS_OWN_NODE`, type
+/// `ForPerson`): a link to open, and the words to say with it.
+pub fn needs_own_node_person() -> serde_json::Value {
+    serde_json::json!({
+        "kind": "link",
+        "url": GET_UNBROWSE,
+        "say": "Install Unbrowse on your computer from this link. Its Agents screen connects it to this app, and then I can use your browser and the sites you're signed in to.",
+    })
+}
 /// What a public peer's key may spend a day for all of its callers together (graph `param.gateway.spend_per_day`).
 pub const PUBLIC_SPEND_PER_DAY_USDC: f64 = 5.0;
 /// The request headers taken from the gateway: MCP's own, and the key.
@@ -264,9 +277,9 @@ tokio::task_local! {
 /// share it.
 pub const PEER_NETWORK: &str = "peer network";
 /// What an ask over the peer network hears when its key wasn't made for the peer network.
-pub(crate) const NOT_A_PEER_KEY: &str = "this key doesn't open this node over the peer network: on the node's machine, run `unbrowse-node remote peer key` to make one that does";
+pub(crate) const NOT_A_PEER_KEY: &str = "this key doesn't open this node over the peer network: it takes a peer key its owner makes for this app";
 /// What an ask over the peer network hears while the owner has made no key for it: the door is shut.
-pub(crate) const PEER_MCP_OFF: &str = "this node doesn't take MCP over the peer network: its owner turns it on by running `unbrowse-node remote peer key` on its machine";
+pub(crate) const PEER_MCP_OFF: &str = "this node doesn't take MCP over the peer network: its owner opens it by making a peer key for this app";
 
 /// `f`, answered as a message that came over the peer network (`api::Direct`): only a key made for the peer network
 /// opens the node then, at the door (`signed::token_for`) and at each tool (`api::agent`).
@@ -469,7 +482,7 @@ async fn mcp_ask(node: Arc<Node>, arrival: String, public: bool, asked: Vec<(Str
             Some(v) => {
                 headers.insert("authorization", v);
             }
-            None => return json_answer(503, json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32003, "message": "this public peer has no key to call with: on its machine, run `unbrowse-node remote public` again" } })),
+            None => return json_answer(503, json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32003, "message": "this public peer has no key to call with: its operator makes it a public peer again" } })),
         }
     }
     // Every message through the gateway needs a remote key made for it, not only tool calls: a caller without one
@@ -511,7 +524,7 @@ async fn mcp_ask(node: Arc<Node>, arrival: String, public: bool, asked: Vec<(Str
 /// the gateway may ask them: long enough to add the URL to an app and connect it.
 pub const SIGN_IN_OPEN: Duration = Duration::from_secs(600);
 /// What a sign-in hears when the owner isn't expecting one.
-pub(crate) const NOT_EXPECTING_SIGN_IN: &str = "this node isn't expecting a sign-in: on its machine, run `unbrowse-node remote sign-in` (or turn the remote on in its window), then connect the app again within 10 minutes";
+pub(crate) const NOT_EXPECTING_SIGN_IN: &str = "this node isn't expecting a sign-in: on its computer, open the Unbrowse app and press \"Adding it now? Let a sign-in ask\" on Agents (or turn the address on there), then connect the app again within 10 minutes";
 /// The most sign-ins that ask the owner each time the owner opens sign-ins.
 const SIGN_INS_PER_OPENING: usize = 5;
 
@@ -560,7 +573,7 @@ fn sign_in_may_ask(open_until: u64, now: u64) -> Result<(), String> {
         return Err("the owner is being asked about another sign-in: try again in a minute".into());
     }
     if s.1 >= SIGN_INS_PER_OPENING {
-        return Err("too many sign-ins asked of this node since its owner opened sign-ins: on its machine, run `unbrowse-node remote sign-in` again".into());
+        return Err("too many sign-ins asked of this node since its owner opened sign-ins: its owner lets one ask again from the Unbrowse app (\"Adding it now? Let a sign-in ask\" on Agents)".into());
     }
     s.1 += 1;
     s.2 = true;
@@ -1226,7 +1239,11 @@ mod tests {
         let browse = rt.block_on(unbrowse_net::Mcp::answer(&door, unbrowse_net::PeerId::random(), ask("/mcp", None, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "unbrowse_browse", "arguments": { "do": ["open", "https://example.com"] } } }))));
         let refused: Value = serde_json::from_str(said(&browse)["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(refused["outcome"], "not_allowed", "{refused}");
-        assert!(refused["why"].as_str().unwrap().contains("needs your own node"));
+        assert!(refused["why"].as_str().unwrap().contains("needs the person's own Unbrowse"), "{refused}");
+        // What the agent hands its person is a link to open, never a command to type.
+        assert_eq!(refused["person"]["kind"], "link", "{refused}");
+        assert_eq!(refused["person"]["url"], GET_UNBROWSE, "{refused}");
+        assert!(refused["why"].as_str().unwrap().contains(GET_UNBROWSE), "the words name the same page: {refused}");
         let sign_in = rt.block_on(unbrowse_net::Mcp::answer(&door, unbrowse_net::PeerId::random(), ask("/remote/authorize", None, json!({ "client": "x" }))));
         assert_eq!(sign_in.status, 404, "a public peer takes no sign-ins");
         drop(rt);

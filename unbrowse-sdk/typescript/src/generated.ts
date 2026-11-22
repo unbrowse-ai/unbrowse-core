@@ -332,6 +332,7 @@ export type FirstBuy = {
   stake_tx: string | null;
   at: number;
 };
+export type ForPerson = { kind: "link" | "dialog" | "app"; url?: string; say: string };
 export type Funding = {
   live: string | null;
   short: GasShort | null;
@@ -501,7 +502,7 @@ export type NetworkSkipped = {
 export type NewAgent = { agent: Agent; setup: string; token: string };
 export type NewRemoteKey = { agent: Agent; token: string; url: string; claude: string };
 export type Next = {
-  tool: "unbrowse_do" | "unbrowse_call" | "unbrowse_browse" | "unbrowse_challenge" | "unbrowse_search";
+  tool: "unbrowse_do" | "unbrowse_call" | "unbrowse_browse" | "unbrowse_challenge" | "unbrowse_search" | "unbrowse_setup";
   args: Record<string, unknown>;
 };
 export type NodeInfo = { name: string; version: string; api_port: number; dev: boolean; terms_version: string };
@@ -706,6 +707,16 @@ export type Settings = {
   keep_card_codes: boolean;
   accept_bearer: boolean;
 };
+export type Setup = {
+  steps: SetupStep[];
+  left: string[];
+  did: string;
+  ok: boolean;
+  said: string;
+  person: ForPerson | null;
+};
+export type SetupStatus = { steps: SetupStep[]; left: string[] };
+export type SetupStep = { id: string; done: boolean; optional: boolean; said: string; next: Next | null };
 export type ShareBlocked =
   | { kind: "locked" | "network_off" }
   | { kind: "no_settlement"; error: string }
@@ -973,6 +984,10 @@ export interface AgentPrimitives {
     args: Record<string, never>;
     result: Whoami;
   };
+  unbrowse_setup: {
+    args: { do?: "accept_terms" | "sign_in" | "connect_apps" | "web" | "connect_site"; host?: string };
+    result: Setup;
+  };
   unbrowse_report: {
     args: {
       kind: "wrong_data" | "false_success" | "failed" | "slow" | "confusing" | "other";
@@ -1022,6 +1037,7 @@ export const PRIMITIVES = {
   unbrowse_inspect: { tool: "unbrowse_inspect", method: "GET", path: "/v1/routes/{id}/inspect", renamed: [{ http: "id", tool: "route_id" }], args: ["route_id"], required: ["route_id"], sdk: ["inspect"], cli: "inspect" },
   unbrowse_judge: { tool: "unbrowse_judge", method: "POST", path: "/v1/routes/{id}/judge", renamed: [{ http: "id", tool: "route_id" }], args: ["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], required: ["route_id", "verdict"], sdk: ["judge"], cli: "judge" },
   unbrowse_whoami: { tool: "unbrowse_whoami", method: "GET", path: "/v1/whoami", renamed: [], args: [], required: [], sdk: ["whoami"], cli: "whoami" },
+  unbrowse_setup: { tool: "unbrowse_setup", method: "POST", path: "/v1/setup", renamed: [], args: ["do", "host"], required: [], sdk: ["setup"], cli: "setup" },
   unbrowse_report: { tool: "unbrowse_report", method: "POST", path: "/v1/report", renamed: [], args: ["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], required: ["kind", "summary", "expected", "got"], sdk: ["report"], cli: "report" },
 } as const satisfies Record<keyof AgentPrimitives, PrimitiveSpec>;
 
@@ -1083,7 +1099,9 @@ export interface OwnerCommandTypes {
     };
   };
   agent_connect: {
-    args: { clients: ("claude_code" | "claude_desktop" | "cursor" | "codex")[] };
+    args: {
+      clients: ("claude_code" | "claude_desktop" | "cursor" | "codex" | "vscode" | "windsurf" | "devin" | "gemini_cli" | "antigravity" | "qwen_code" | "copilot_cli" | "factory_droid" | "kiro" | "warp" | "amp" | "opencode" | "kilo_code" | "augment" | "junie" | "cline" | "roo_code" | "lm_studio" | "hermes" | "openclaw" | "elizaos")[];
+    };
     result: {
       results: { id: string; name: string; ok: boolean; restart_needed: boolean; error: string | null }[];
     };
@@ -1518,6 +1536,10 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: Settings;
   };
+  setup_status: {
+    args: Record<string, never>;
+    result: SetupStatus;
+  };
   share_approve: {
     args: Record<string, never>;
     result: null;
@@ -1675,7 +1697,7 @@ export abstract class OwnerCommands {
   }
 
   /** Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it. */
-  connectAgents(clients: ("claude_code" | "claude_desktop" | "cursor" | "codex")[]): Promise<{
+  connectAgents(clients: ("claude_code" | "claude_desktop" | "cursor" | "codex" | "vscode" | "windsurf" | "devin" | "gemini_cli" | "antigravity" | "qwen_code" | "copilot_cli" | "factory_droid" | "kiro" | "warp" | "amp" | "opencode" | "kilo_code" | "augment" | "junie" | "cline" | "roo_code" | "lm_studio" | "hermes" | "openclaw" | "elizaos")[]): Promise<{
     results: { id: string; name: string; ok: boolean; restart_needed: boolean; error: string | null }[];
   }> {
     return this.command<OwnerResult<"agent_connect">>("agent_connect", { clients });
@@ -2156,6 +2178,11 @@ export abstract class OwnerCommands {
   /** The owner's settings. */
   settings(): Promise<Settings> {
     return this.command<OwnerResult<"settings">>("settings");
+  }
+
+  /** This node's setup as one list, the same an agent reads with unbrowse_setup: the terms, signing in, the agent apps on this machine, the address for ChatGPT and Claude on the web, the sites it holds a sign-in for, and whether an agent has called it. Each step: done, optional, a line saying where it stands, and the unbrowse_setup call that does it; left names the steps setup still needs. */
+  setupStatus(): Promise<SetupStatus> {
+    return this.command<OwnerResult<"setup_status">>("setup_status");
   }
 
   /** The owner has looked at the routes waiting to be shared and lets the first listing go now, rather than a day after the node told them (R2.8). */

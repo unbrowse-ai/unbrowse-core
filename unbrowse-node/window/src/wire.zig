@@ -357,6 +357,13 @@ pub const FirstBuy = struct {
     at: f64 = 0,
 };
 
+pub const ForPerson = struct {
+    pub const Kind = enum { link, dialog, app };
+    kind: []const u8 = "",
+    url: []const u8 = "",
+    say: []const u8 = "",
+};
+
 pub const Funding = struct {
     pub const OtherChains = struct {
         cctp_domain: f64 = 0,
@@ -666,7 +673,7 @@ pub const NewRemoteKey = struct {
 };
 
 pub const Next = struct {
-    pub const Tool = enum { unbrowse_do, unbrowse_call, unbrowse_browse, unbrowse_challenge, unbrowse_search };
+    pub const Tool = enum { unbrowse_do, unbrowse_call, unbrowse_browse, unbrowse_challenge, unbrowse_search, unbrowse_setup };
     tool: []const u8 = "",
     args: std.json.Value = .null,
 };
@@ -947,6 +954,28 @@ pub const Settings = struct {
     accept_bearer: bool = false,
 };
 
+pub const Setup = struct {
+    steps: []const SetupStep = &.{},
+    left: []const []const u8 = &.{},
+    did: []const u8 = "",
+    ok: bool = false,
+    said: []const u8 = "",
+    person: ?ForPerson = null,
+};
+
+pub const SetupStatus = struct {
+    steps: []const SetupStep = &.{},
+    left: []const []const u8 = &.{},
+};
+
+pub const SetupStep = struct {
+    id: []const u8 = "",
+    done: bool = false,
+    optional: bool = false,
+    said: []const u8 = "",
+    next: ?Next = null,
+};
+
 pub const ShareBlocked = std.json.Value;
 
 pub const ShareMode = []const u8;
@@ -1203,6 +1232,7 @@ pub const Command = enum {
     sessions,
     set_pricing,
     settings,
+    setup_status,
     share_approve,
     share_route,
     share_status,
@@ -1335,6 +1365,7 @@ pub fn Returns(comptime c: Command) type {
         .sessions => []const Session,
         .set_pricing => Pricing,
         .settings => Settings,
+        .setup_status => SetupStatus,
         .share_approve => ?std.json.Value,
         .share_route => KeptRoute,
         .share_status => ShareStatus,
@@ -1468,6 +1499,7 @@ pub fn Input(comptime c: Command) type {
         .sessions => struct {},
         .set_pricing => struct { fee: ?f64 = null, auto: ?bool = null, floor: ?f64 = null, ceiling: ?f64 = null },
         .settings => struct {},
+        .setup_status => struct {},
         .share_approve => struct {},
         .share_route => struct { id: ?[]const u8 = null, on: ?bool = null },
         .share_status => struct {},

@@ -110,7 +110,7 @@ pub fn session(host: &str) -> Result<Kept, String> {
     let sources = cookie_sources();
     if sources.is_empty() {
         return Err(format!(
-            "no ordinary browser here to read a session from (the node's own downloaded browser holds no sign-in). Sign in to {host} in a normally installed Chrome, Chromium, Brave, Edge or Vivaldi, or export the cookies and import the file (`unbrowse-node session import {host} --from cookies.json`)"
+            "no ordinary browser here to read a session from (the node's own downloaded browser holds no sign-in). Sign in to {host} in a normally installed Chrome, Chromium, Brave, Edge or Vivaldi, or export its cookies to a file with a cookie extension and import that file"
         ));
     }
 
@@ -157,7 +157,7 @@ pub fn session(host: &str) -> Result<Kept, String> {
     if mine.is_empty() {
         let read = had_store.join(", ");
         let mut msg = format!(
-            "no cookies for {host} in your browsers ({read}). Sign in to {host} in one of them first; if you already are, that browser may lock its cookies to itself (app-bound encryption): export them to a file and import that (`unbrowse-node session import {host} --from cookies.json`), or sign in through Unbrowse once instead"
+            "no cookies for {host} in your browsers ({read}). Sign in to {host} in one of them first; if you already are, that browser may lock its cookies to itself (app-bound encryption): export them to a file with a cookie extension and import that file, or sign in through Unbrowse once instead"
         );
         if !unread.is_empty() {
             msg.push_str(&format!(". Couldn't read: {}", unread.join("; ")));

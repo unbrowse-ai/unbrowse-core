@@ -606,6 +606,15 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         },
     },
     OwnerCommand {
+        name: "setup_status",
+        description: "This node's setup as one list, the same an agent reads with unbrowse_setup: the terms, signing in, the agent apps on this machine, the address for ChatGPT and Claude on the web, the sites it holds a sign-in for, and whether an agent has called it. Each step: done, optional, a line saying where it stands, and the unbrowse_setup call that does it; left names the steps setup still needs.",
+        input: none,
+        returns: || r("SetupStatus"),
+        sdk_ts: "setupStatus",
+        sdk_py: "setup_status",
+        run: |node, _| Box::pin(async move { out(crate::setup::status(node)) }),
+    },
+    OwnerCommand {
         name: "agent_clients",
         description: "The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, and its config file.",
         input: none,
@@ -617,7 +626,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     OwnerCommand {
         name: "agent_connect",
         description: "Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it.",
-        input: || args(json!({ "clients": { "type": "array", "items": { "type": "string", "enum": ["claude_code", "claude_desktop", "cursor", "codex"] } } }), &["clients"]),
+        input: || args(json!({ "clients": { "type": "array", "items": { "type": "string", "enum": crate::connect::ALL.map(|c| c.id()) } } }), &["clients"]),
         returns: || {
             json!({ "type": "object", "properties": { "results": { "type": "array", "items": { "type": "object",
                 "properties": { "id": s(), "name": s(), "ok": yes(), "restart_needed": yes(), "error": { "type": ["string", "null"] } },
@@ -1981,6 +1990,7 @@ mod tests {
         let passphrase = ["a long ", "pass", "phrase"].concat();
         let backup = rt.block_on(owner(&node, "wallet_export", json!({ "passphrase": passphrase }))).ok().unwrap()["backup"].clone();
         let exercised: Vec<(&str, Value)> = vec![
+            ("setup_status", json!({})),
             ("open_link", json!({ "link": "unbrowse://example.com" })),
             ("reports_waiting", json!({})),
             ("checkout_holds", json!({})),
