@@ -162,14 +162,15 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     what it prints.
     Journeys: install-npm-finds-programs, skill-install, connect-claude-code.
 25. **the window opens on the node.** `window` `open`: the window is open and its picture shows Unbrowse (its first-run
-    screen with the terms, or the Node screen with this node). Look at the picture and say what it shows.
+    screen, Welcome, or the Node screen with this node). Look at the picture and say what it shows.
     Journeys: window-opens-on-node.
 26. **every screen of the window draws.** With the window open, `window` `click` with `text` set to each name in its
     sidebar in turn: Live, Browser, My routes, Money, Vault, Agent access, Activity, Leaderboard, Settings, then Node
     (one call each, `name` the screen). Each picture shows that screen (its name in the top bar after "this node /"),
-    a different one each time and none blank. A new node first shows its terms (Open my node), then, in that same
-    window only, a sign-in (Skip for now), then, when it finds agent apps here, Connect your agents (Skip): click
-    through what shows as its owner would, and say so. A click whose text isn't drawn comes back as an error naming it: that screen is missing, `fail`.
+    a different one each time and none blank. A new node first shows setting up, one step at a time: Welcome (Get
+    started), its terms (Agree and continue), then, in that same window only, a sign-in (Skip for now), then the AI
+    apps found here (Skip, or Next when none is found), ChatGPT and Claude on the web (Not now) and You're set (Open
+    Unbrowse): click through what shows as its owner would, and say so. A click whose text isn't drawn comes back as an error naming it: that screen is missing, `fail`.
     Journeys: window-screens.
 27. **an agent that needs the owner asks in the window.** With the window open: `unbrowse_browse` in session `qa-w`
     with `["open", "https://the-internet.herokuapp.com/login"]`, then `window` `shot` with `after_s` `12` and `name`
