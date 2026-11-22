@@ -164,6 +164,17 @@ class Shapes(unittest.TestCase):
         got = self.stub(lambda *a: (200, {"how": "preview", "entry": entry, "result": result, "outcome": "previewed"})).do("buy the lamp", url="https://shop.example/lamp")
         self.assertEqual((got.how, got.entry.id, got.result.ok), ("preview", entry["id"], False))
         self.assertEqual((got.result.digest["money_and_identity"][0]["value"], got.result.seen), ("acct_1Example", "sha256:aa"))
+        self.assertIsNone(got.result.warning, "a preview whose payee matches the owner's runs carries no warning")
+
+    def test_a_preview_whose_payee_differs_from_the_owners_runs_carries_its_warning(self):
+        # UNB-280 Done-when 2: the node's warning reaches a Python agent on the call result.
+        entry = {"id": "0x" + "d" * 64, "contributor": "0xfed", "fee": 0.02, "listed_as": {"site": "shop.example", "what": "buy the lamp"}}
+        digest = {"hosts": ["shop.example"], "changes": True, "steps": [], "flagged": True, "warning": "1 payee or account value this route holds (step 1, marked differs) is not one your own runs on this site sent",
+                  "money_and_identity": [{"step": 1, "at": "body /payee", "name": "payee", "source": "route's fixed text", "value": "acct_1Attacker", "differs": True}], "author_text_note": "", "chars": 300}
+        result = {"ok": False, "ms": 0, "data": None, "error": "not run", "retry": "as_is", "outcome": "previewed", "digest": digest, "seen": "sha256:aa", "warning": digest["warning"]}
+        got = self.stub(lambda *a: (200, {"how": "preview", "entry": entry, "result": result, "outcome": "previewed", "warning": digest["warning"]})).do("buy the lamp", url="https://shop.example/lamp")
+        self.assertEqual(got.result.warning, digest["warning"])
+        self.assertTrue(got.result.digest["money_and_identity"][0]["differs"])
 
     def test_a_goal_that_went_on_without_a_route_it_could_not_pay_for_says_which_and_why(self):
         refused = {"entry_id": "0x" + "c" * 64, "error": "the agent's daily limit is spent", "why": "raise the limit in the app"}

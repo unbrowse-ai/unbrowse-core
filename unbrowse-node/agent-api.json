@@ -803,6 +803,9 @@
         "seen": {
           "type": "string"
         },
+        "warning": {
+          "type": "string"
+        },
         "network": {
           "type": "object",
           "properties": {
@@ -1345,6 +1348,9 @@
               "$ref": "#/types/Next"
             },
             "ask": {
+              "type": "string"
+            },
+            "warning": {
               "type": "string"
             }
           },
@@ -4173,6 +4179,9 @@
               },
               "value": {
                 "type": "string"
+              },
+              "differs": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -4183,6 +4192,15 @@
             ],
             "additionalProperties": false
           }
+        },
+        "warning": {
+          "type": "string"
+        },
+        "flagged": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": "string"
         },
         "author_text_note": {
           "type": "string"

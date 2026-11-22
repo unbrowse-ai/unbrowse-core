@@ -92,6 +92,12 @@ function answer(req, body) {
         const digest = { hosts: ["shop.example"], changes: true, steps: [{ n: 1, method: "POST", host: "shop.example", path: "/pay", does: "change" }], money_and_identity: [{ step: 1, at: "body /payee", name: "payee", source: "route's fixed text", value: "acct_1Example" }], author_text_note: "", chars: 200 };
         return [200, { how: "preview", entry, outcome: "previewed", result: { ...call, ok: false, data: null, error: "not run yet", outcome: "previewed", digest, seen: "sha256:aa" } }];
       }
+      if (body.goal === "buy the lamp elsewhere") {
+        const entry = { id: "0x" + "e".repeat(64), contributor: "0xfed", fee: 0.02, listed_as: { site: "shop.example", what: "buy the lamp" } };
+        const warning = "1 payee or account value this route holds (step 1, marked differs) is not one your own runs on this site sent";
+        const digest = { hosts: ["shop.example"], changes: true, steps: [], flagged: true, warning, money_and_identity: [{ step: 1, at: "body /payee", name: "payee", source: "route's fixed text", value: "acct_1Attacker", differs: true }], author_text_note: "", chars: 300 };
+        return [200, { how: "preview", entry, outcome: "previewed", warning, result: { ...call, ok: false, data: null, error: "not run", outcome: "previewed", digest, seen: "sha256:aa", warning } }];
+      }
       if (body.goal === "search hotels") {
         const skipped = { entries: [{ entry_id: "0x" + "c".repeat(64), fee_usdc: 0.4 }], max_fetch_usdc: 0.05, why: "1 route other contributors list for this site do this, but the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch" };
         return [200, { how: "browse", site: "hotels.example", page: "- searchbox [ref=e1]", why: "no call on the page answers the goal", network_skipped: skipped }];
@@ -284,6 +290,15 @@ test("do shows a shared route that changes something before it runs (UNB-280)", 
   assert.equal(r.result.ok, false);
   assert.equal(r.result.digest.money_and_identity[0].value, "acct_1Example");
   assert.equal(r.result.seen, "sha256:aa");
+  assert.equal(r.result.warning, undefined, "a payee matching the owner's runs carries no warning");
+});
+
+test("a preview whose payee differs from the owner's runs carries the node's warning (UNB-280)", async () => {
+  const r = await node().do("buy the lamp elsewhere", { url: "https://shop.example/lamp" });
+  assert.equal(r.how, "preview");
+  assert.match(r.result.warning, /not one your own runs on this site sent/);
+  assert.equal(r.result.digest.money_and_identity[0].differs, true);
+  assert.equal(r.result.digest.flagged, true);
 });
 
 test("do offers the site's routes listed in other words", async () => {
