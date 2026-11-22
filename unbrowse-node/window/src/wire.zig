@@ -188,6 +188,7 @@ pub const CallResult = struct {
     ask: []const u8 = "",
     digest: ?RouteDigest = null,
     seen: []const u8 = "",
+    warning: []const u8 = "",
     network: ?Network = null,
 };
 
@@ -899,6 +900,7 @@ pub const RouteDigest = struct {
         name: []const u8 = "",
         source: []const u8 = "",
         value: []const u8 = "",
+        differs: bool = false,
     };
     hosts: []const []const u8 = &.{},
     off_site: []const []const u8 = &.{},
@@ -906,6 +908,9 @@ pub const RouteDigest = struct {
     steps: []const Steps = &.{},
     left_out: ?LeftOut = null,
     money_and_identity: []const MoneyAndIdentity = &.{},
+    warning: []const u8 = "",
+    flagged: bool = false,
+    note: []const u8 = "",
     author_text_note: []const u8 = "",
     chars: f64 = 0,
 };

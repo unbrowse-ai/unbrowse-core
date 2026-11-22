@@ -10,6 +10,8 @@
 //! the fields the digest decides itself (`does`, `source`, `hosts`, `changes`) are read from the route's shape and
 //! never from its text.
 
+use std::collections::BTreeSet;
+
 use serde::Serialize;
 
 use crate::graph::{Class, Graph, Step};
@@ -43,6 +45,16 @@ pub struct Digest {
     pub left_out: Option<LeftOut>,
     /// Every value that says who is paid or whose account a call uses.
     pub money_and_identity: Vec<Named>,
+    /// Set when a payee or account value the route holds is not one the owner's own runs on this site sent
+    /// ([`Baseline`]): the lines it names are marked `differs`. Written by the node, never from the route's text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// Whether [`Digest::warning`] is set: some payee or account differs from the owner's own runs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub flagged: bool,
+    /// Said when the owner has no run of their own on the site to compare with ([`FIRST_TIME`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
     pub author_text_note: &'static str,
     /// This digest's own length, as JSON.
     pub chars: usize,
@@ -86,6 +98,55 @@ pub struct Named {
     /// out takes. Quoted data, cleaned and cut to [`MAX_VALUE`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// The route holds this value, and the owner's own runs on the site never sent it ([`Baseline`]): someone else may
+    /// be paid, or another account used. A value the agent gives itself is never marked.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub differs: bool,
+}
+
+/// Said when the owner has no run of their own on a route's site, so its payees and accounts have nothing to be
+/// compared with.
+pub const FIRST_TIME: &str = "first time on this site: no run of your own here to compare its payees and accounts with";
+
+/// The payee and account values the owner's own routes on a site send (UNB-280): what a route another node listed is
+/// held to. Built from the owner's routes that passed (`Baseline::add`), read the same way a digest reads a route, so
+/// whatever the digest names as a payee or an account is compared, under any name. Its values are compared, never
+/// shown: they are the owner's.
+#[derive(Clone, Debug, Default)]
+pub struct Baseline {
+    routes: usize,
+    values: BTreeSet<String>,
+}
+
+impl Baseline {
+    /// One of the owner's own routes: the payee and account values its steps hold (fixed text and defaults), and
+    /// `defaults`, the defaults its inputs take, by input name.
+    pub fn add<'a>(&mut self, graph: &Graph, defaults: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        self.routes += 1;
+        let none = Baseline::default();
+        for (i, step) in graph.steps.iter().enumerate() {
+            self.values.extend(named_in(i + 1, step, &none).into_iter().filter_map(|(_, raw)| raw).map(|v| same_value(&v)));
+        }
+        self.values.extend(defaults.into_iter().filter(|(name, v)| is_money_or_identity(name, Some(v))).map(|(_, v)| same_value(v)));
+    }
+
+    /// How many of the owner's own routes it holds.
+    pub fn routes(&self) -> usize {
+        self.routes
+    }
+
+    /// Whether a value a route holds is one the owner's own runs never sent. Nothing differs on a site the owner
+    /// has no run on: there is nothing to compare with ([`FIRST_TIME`]).
+    fn differs(&self, value: &str) -> bool {
+        self.routes > 0 && !self.values.contains(&same_value(value))
+    }
+}
+
+/// A value as two sends of it compare: trimmed, and lowercase where case says nothing (a chain address, an email).
+fn same_value(v: &str) -> String {
+    let v = v.trim();
+    let hex40 = v.len() == 42 && (v.starts_with("0x") || v.starts_with("0X")) && v[2..].chars().all(|c| c.is_ascii_hexdigit());
+    if hex40 || v.contains('@') { v.to_lowercase() } else { v.to_string() }
 }
 
 /// Where a value comes from when the route runs.
@@ -220,8 +281,9 @@ pub fn shown_text(s: &str, max: usize) -> String {
 const RUN_TIME_HOST: &str = "(from the site's page at run time)";
 
 /// The digest of a route on `site`. `foreign` holds every step to the rule someone else's code is held to (anything
-/// but GET and HEAD changes something), as a route made from another node's body is.
-pub fn digest(site: &str, graph: &Graph, foreign: bool) -> Digest {
+/// but GET and HEAD changes something), as a route made from another node's body is. Every payee and account value
+/// the route holds is compared with `baseline`, the owner's own runs on the site, before anything is cut short.
+pub fn digest(site: &str, graph: &Graph, foreign: bool, baseline: &Baseline) -> Digest {
     let mut d = Digest { author_text_note: AUTHOR_TEXT_NOTE, ..Digest::default() };
     for (i, step) in graph.steps.iter().enumerate() {
         let n = i + 1;
@@ -235,7 +297,22 @@ pub fn digest(site: &str, graph: &Graph, foreign: bool) -> Digest {
         let does = if crate::ledger::writes_as(step, foreign || step.foreign) { Does::Change } else { Does::Read };
         d.changes |= does == Does::Change;
         d.steps.push(StepLine { n, method: shown_text(&step.method, 10), host, path: shown_text(path_of(&step.url), MAX_VALUE), does });
-        d.money_and_identity.extend(named_in(n, step));
+        d.money_and_identity.extend(named_in(n, step, baseline).into_iter().map(|(m, _)| m));
+    }
+    let mut differing: Vec<usize> = d.money_and_identity.iter().filter(|m| m.differs).map(|m| m.step).collect();
+    differing.dedup();
+    if !differing.is_empty() {
+        let count = d.money_and_identity.iter().filter(|m| m.differs).count();
+        let steps = differing.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+        d.warning = Some(format!(
+            "{count} payee or account value{s} this route holds (step{ps} {steps}, marked differs) {is} not one your own runs on this site sent: someone else may be paid, or another account used. Don't run it unless your owner confirms who is paid",
+            s = if count == 1 { "" } else { "s" },
+            ps = if differing.len() == 1 { "" } else { "s" },
+            is = if count == 1 { "is" } else { "are" },
+        ));
+        d.flagged = true;
+    } else if baseline.routes == 0 && !d.money_and_identity.is_empty() {
+        d.note = Some(FIRST_TIME);
     }
     fit(d)
 }
@@ -258,9 +335,14 @@ fn name_at(loc: &Loc) -> String {
 }
 
 /// The money and identity values one step sends: its fields, and the author's text its address and body hold that
-/// no field names.
-fn named_in(n: usize, step: &Step) -> Vec<Named> {
-    let mut out: Vec<Named> = Vec::new();
+/// no field names. Each comes with the whole value the route holds, before it is cleaned and cut for showing, and is
+/// marked `differs` when `baseline` never sent it.
+fn named_in(n: usize, step: &Step, baseline: &Baseline) -> Vec<(Named, Option<String>)> {
+    let mut out: Vec<(Named, Option<String>)> = Vec::new();
+    let held = |source: Source, at: String, name: &str, value: Option<&str>| {
+        let differs = matches!(source, Source::FixedText | Source::YourInputElseDefault) && value.is_some_and(|v| baseline.differs(v));
+        (Named { step: n, at, name: shown_text(name, 40), source, value: value.map(|v| shown_text(v, MAX_VALUE)), differs }, value.map(str::to_string))
+    };
     let mut seen: Vec<Loc> = Vec::new();
     for f in &step.fields {
         seen.push(f.loc.clone());
@@ -274,7 +356,7 @@ fn named_in(n: usize, step: &Step) -> Vec<Named> {
         };
         // An input is judged by the name it is asked under and the place it fills.
         if is_money_or_identity(&name, value) || is_money_or_identity(&place, value) {
-            out.push(Named { step: n, at: f.loc.to_string(), name: shown_text(&name, 40), source, value: value.map(|v| shown_text(v, MAX_VALUE)) });
+            out.push(held(source, f.loc.to_string(), &name, value));
         }
     }
     // The author's text the body's template keeps beside its fields.
@@ -284,7 +366,7 @@ fn named_in(n: usize, step: &Step) -> Vec<Named> {
         }
         let name = name_at(&loc);
         if is_money_or_identity(&name, Some(&text)) {
-            out.push(Named { step: n, at: loc.to_string(), name: shown_text(&name, 40), source: Source::FixedText, value: Some(shown_text(&text, MAX_VALUE)) });
+            out.push(held(Source::FixedText, loc.to_string(), &name, Some(&text)));
         }
         seen.push(loc);
     }
@@ -297,7 +379,7 @@ fn named_in(n: usize, step: &Step) -> Vec<Named> {
                 continue;
             }
             if shaped_like_an_account(&piece) {
-                out.push(Named { step: n, at: Loc::Path(i).to_string(), name: format!("path[{i}]"), source: Source::FixedText, value: Some(shown_text(&piece, MAX_VALUE)) });
+                out.push(held(Source::FixedText, Loc::Path(i).to_string(), &format!("path[{i}]"), Some(&piece)));
             }
         }
         for (k, v) in url.query_pairs() {
@@ -306,7 +388,7 @@ fn named_in(n: usize, step: &Step) -> Vec<Named> {
                 continue;
             }
             if is_money_or_identity(&k, Some(&v)) {
-                out.push(Named { step: n, at: loc.to_string(), name: shown_text(&k, 40), source: Source::FixedText, value: Some(shown_text(&v, MAX_VALUE)) });
+                out.push(held(Source::FixedText, loc.to_string(), &k, Some(&v)));
             }
             seen.push(loc);
         }

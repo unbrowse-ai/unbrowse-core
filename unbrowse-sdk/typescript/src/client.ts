@@ -131,6 +131,7 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
     ...(r.bounties && { bounties: r.bounties }),
     ...(r.digest && { digest: r.digest }),
     ...(r.seen && { seen: r.seen }),
+    ...(r.warning && { warning: r.warning }),
   };
 }
 

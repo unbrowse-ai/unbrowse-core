@@ -129,6 +129,11 @@ export type CallResult<T = Json> = {
   digest?: W.RouteDigest;
   /** With `digest` from a route not yet run: the body you read, to pass back as `CallOptions.seen` to run it. */
   seen?: string;
+  /**
+   * Set, by the node, when a payee or account the route holds differs from your owner's own runs on the site (UNB-280):
+   * the `digest` lines marked `differs`. Nothing ran: run it with `seen` only once your owner confirms who is paid.
+   */
+  warning?: string;
 };
 
 /** What a call's result asks about bounties (spec ch. 8), as the node sends it. */

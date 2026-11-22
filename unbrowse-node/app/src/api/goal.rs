@@ -974,7 +974,12 @@ pub(super) fn network_reply(entry: Value, result: Value) -> Value {
     if !super::call::previewed(&result) {
         return json!({ "how": "network", "entry": entry, "result": result });
     }
-    json!({ "how": "preview", "outcome": result["outcome"], "outcome_from": result["outcome_from"], "next": result["next"], "entry": entry, "result": result })
+    let mut said = json!({ "how": "preview", "outcome": result["outcome"], "outcome_from": result["outcome_from"], "next": result["next"], "entry": entry });
+    if result["warning"].is_string() {
+        said["warning"] = result["warning"].clone();
+    }
+    said["result"] = result;
+    said
 }
 
 pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: &DoBody, tried: &[String]) -> Result<(Option<Value>, Vec<Value>, Skipped), Fail> {

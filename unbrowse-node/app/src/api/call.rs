@@ -117,6 +117,13 @@ pub(super) enum Confirm {
     Changed,
 }
 
+/// Whether a route another node listed is shown before it runs: it changes something, or its digest is `flagged`, a
+/// payee or account in it differing from the owner's own runs on the site (UNB-280). Such a read is shown first too,
+/// so its warning reaches the agent before anything reaches the site.
+pub(super) fn shown_first(writes: bool, digest: &Value) -> bool {
+    writes || digest["flagged"] == true
+}
+
 /// Whether a body runs: a route that changes something runs only once the agent has read its preview, and only the
 /// body it read (`seen`, the content id its listing named then). A read runs at once, its digest in the reply.
 pub(super) fn confirm_of(writes: bool, listed: &str, seen: Option<&str>) -> Confirm {
@@ -579,11 +586,12 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     if let Some(why) = cannot_answer(&got.route, reads_only, page) {
         return Err(refuse_unrun(node, a, &mut paying, &got.route, &why).await);
     }
-    // A route that changes something is shown before it runs (UNB-280): its fetch is a failed line, free, as above.
-    if confirm_of(got.route.write, &listed.proven.listing.content_id, seen.as_deref()) == Confirm::Preview {
-        return Ok(Box::pin(preview(node, a, &mut paying, &got.route, entry_hex, &listed.proven.listing.content_id, &inputs)).await);
-    }
+    // A route that changes something, or whose payee or account differs from the owner's own runs on the site, is
+    // shown before it runs (UNB-280): its fetch is a failed line, free, as above.
     let digest = super::digest_json(&got.route);
+    if confirm_of(shown_first(got.route.write, &digest), &listed.proven.listing.content_id, seen.as_deref()) == Confirm::Preview {
+        return Ok(Box::pin(preview(node, a, &mut paying, &got.route, entry_hex, &listed.proven.listing.content_id, &inputs, digest)).await);
+    }
     // The paid network write gate: a route that writes runs paid only for a goal that asks for a change.
     sut_always_or_unreachable!(
         !(reads_only && got.route.write),
@@ -604,7 +612,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
 /// line is failed, free (`decide.failed-fetch-always-free`), and what the route does is remembered, not kept. The agent
 /// runs it by its `next`: the same call with `seen`, the content id of the body it read, so a body its holder swaps
 /// after the preview is refused unfetched ([`confirm_of`]).
-async fn preview(node: &Arc<Node>, a: &Agent, u: &mut Use, route: &store::Route, entry_hex: &str, content_id: &str, inputs: &HashMap<String, String>) -> Value {
+async fn preview(node: &Arc<Node>, a: &Agent, u: &mut Use, route: &store::Route, entry_hex: &str, content_id: &str, inputs: &HashMap<String, String>, digest: Value) -> Value {
     let billed = bill(node, a, u, false).await;
     sut_always!(
         billed.as_ref().is_ok_and(|(line, _)| !line.passed && line.entry == Some(u.entry)) || billed.is_err(),
@@ -629,12 +637,20 @@ async fn preview(node: &Arc<Node>, a: &Agent, u: &mut Use, route: &store::Route,
         note: Some(format!("Nothing ran and nothing was paid{}", note.as_ref().map(|n| format!(". {n}")).unwrap_or_default())),
     });
     node.events.emit("activity", ());
+    let warning = digest["warning"].as_str().map(str::to_string);
     let mut reply = json!({
         "ok": false, "ms": 0, "data": null,
-        "error": "not run yet: this route changes something, so here is what it will do (digest). Nothing reached the site and nothing was paid. Read it; run it with next",
+        "error": match &warning {
+            Some(_) => "not run: a payee or account in this route differs from your own runs on this site (warning; the lines marked differs in digest). Nothing reached the site and nothing was paid. Run it with next only once your owner confirms who is paid",
+            None => "not run yet: this route changes something, so here is what it will do (digest). Nothing reached the site and nothing was paid. Read it; run it with next",
+        },
         "paid_usdc": 0.0, "paid_unb": 0.0, "possible_commit": false, "retry": "as_is", "truncated": null,
-        "digest": super::digest_json(route), "seen": content_id,
+        "digest": digest, "seen": content_id,
     });
+    // The warning stands at the top, where an agent reads first: the node wrote it, never the route's author.
+    if let Some(w) = warning {
+        reply["warning"] = json!(w);
+    }
     crate::outcome::Said::new(crate::outcome::Outcome::Previewed, "call.preview")
         .then("unbrowse_call", json!({ "route_id": entry_hex, "inputs": inputs, "seen": content_id }))
         .put(&mut reply);
@@ -1246,7 +1262,7 @@ mod tests {
         let mut paying = Use { entry, contributor: alloy::primitives::Address::repeat_byte(0xc0), server: Some(alloy::primitives::Address::repeat_byte(0x5e)), server_peer: None, epoch: OWN_EPOCH, held: Some(held), body: b"{}".to_vec() };
         let given = HashMap::from([("item".to_string(), "lamp".to_string())]);
         assert_eq!(confirm_of(checkout.write, &content, None), Confirm::Preview, "a change no agent has seen is shown first");
-        let reply = rt.block_on(preview(&node, &agent, &mut paying, &checkout, &format!("{entry:#x}"), &content, &given));
+        let reply = rt.block_on(preview(&node, &agent, &mut paying, &checkout, &format!("{entry:#x}"), &content, &given, super::super::digest_json(&checkout)));
         println!("{reply}");
         // What the route will really do, read from its body.
         assert_eq!((reply["ok"].clone(), reply["outcome"].clone(), reply["retry"].clone()), (json!(false), json!("previewed"), json!("as_is")), "{reply}");
@@ -1282,6 +1298,92 @@ mod tests {
         let mut stamped: Result<Value, crate::outcome::Failed> = Ok(reply.clone());
         crate::outcome::stamp("unbrowse_call", &mut stamped);
         assert_eq!(stamped.unwrap()["outcome"], "previewed", "the reply names its own outcome, and leaving the node keeps it");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A route on 127.0.0.1 paying `payee`, as `json!` builds a kept route.
+    fn paying(id: &str, payee: &str, write: bool) -> store::Route {
+        serde_json::from_value(json!({
+            "id": id, "site": "127.0.0.1", "what": "buy the lamp", "method": if write { "POST" } else { "GET" }, "path": "/pay",
+            "root": "http://127.0.0.1:9/lamp", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": write, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": if write { "POST" } else { "GET" }, "status": 200, "url": format!("http://127.0.0.1:9/pay?merchant={payee}"), "needs_browser": false,
+                "body": { "kind": "json", "template": { "payee": payee }, "types": {} },
+                "fields": [{ "loc": { "in": "json", "key": "/payee" }, "class": "constant", "value": payee, "origin": null }] }] }
+        }))
+        .unwrap()
+    }
+
+    /// UNB-280 Done-when 2: a route another node listed whose payee differs from the owner's own runs on the site is
+    /// warned about before it runs, and one paying the owner's own account is not. The owner's runs are their own
+    /// routes there that passed; a route fetched from another node, one never passed, or one on another site is no run
+    /// of theirs. A flagged read is shown first too, so its warning reaches the agent before anything reaches the site.
+    #[test]
+    fn a_shared_route_paying_another_account_than_the_owners_runs_is_warned_before_it_runs() {
+        let home = store::scratch_home("preview-payee");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        store::use_home(&home);
+        let fetched = |mut r: store::Route| {
+            r.fetched = Some(store::Fetched { entry_id: "0x01".into(), route_id: r.id.clone(), agent_id: "0x0c".into(), content_id: "sha256:aa".into(), listed_as: "buy the lamp".into(), fetched_at: 1 });
+            r
+        };
+        let theirs = fetched(paying("theirs", "acct_1AuthorShopExample", true));
+        // Nothing of the owner's on the site yet: nothing to compare with, and it is said.
+        let d = super::super::digest_json(&theirs);
+        assert_eq!((d["flagged"].clone(), d["note"].as_str().is_some_and(|n| n.starts_with("first time on this site"))), (Value::Null, true), "{d}");
+        // Routes that are no run of the owner's: never passed, fetched from another node, on another site.
+        let mut never = paying("never-passed", "acct_1Other0000Example", true);
+        never.yours = true;
+        let mut kept = fetched(paying("kept-copy", "acct_1Other0000Example", true));
+        kept.yours = true;
+        kept.stats.passed = 3;
+        let mut elsewhere = paying("elsewhere", "acct_1Other0000Example", true);
+        elsewhere.site = "other.example".into();
+        elsewhere.yours = true;
+        elsewhere.stats.passed = 3;
+        for r in [&never, &kept, &elsewhere] {
+            store::save_route(r).unwrap();
+        }
+        assert_eq!(super::super::own_baseline("127.0.0.1", &store::load_routes_shared()).routes(), 0, "none of those is the owner's run here");
+        // The owner's own checkout on the site, which passed, pays the shop's own account.
+        let mut own = paying("own", "acct_1OwnerShopExample", true);
+        own.yours = true;
+        own.stats.passed = 1;
+        store::save_route(&own).unwrap();
+        assert_eq!(super::super::own_baseline("127.0.0.1", &store::load_routes_shared()).routes(), 1);
+
+        // Another node's checkout paying someone else: flagged, and the preview says so first.
+        let d = super::super::digest_json(&theirs);
+        assert_eq!(d["flagged"], true, "{d}");
+        assert_eq!(d["money_and_identity"].as_array().unwrap().iter().filter(|m| m["differs"] == true).count(), 2, "{d}");
+        assert!(!d.to_string().contains("acct_1OwnerShopExample"), "the owner's account is compared, never shown: {d}");
+        assert!(shown_first(true, &d) && shown_first(false, &d), "a flagged route is shown first, read or change");
+        let node = crate::testchain::node("preview-payee");
+        let (agent, _) = crate::agents::create(node.keys.as_ref(), "agent", 100.0, 30, 0).unwrap();
+        const OWN_EPOCH: u64 = 913_803;
+        let entry = chain::test_entry("preview-payee");
+        let content = chain::test_content("preview-payee");
+        let held = chain::reserve(agent.index, OWN_EPOCH, 0.25, 0.0, 0.25, 100.0).unwrap();
+        let mut u = Use { entry, contributor: alloy::primitives::Address::repeat_byte(0xc0), server: Some(alloy::primitives::Address::repeat_byte(0x5e)), server_peer: None, epoch: OWN_EPOCH, held: Some(held), body: b"{}".to_vec() };
+        let reply = rt.block_on(preview(&node, &agent, &mut u, &theirs, &format!("{entry:#x}"), &content, &HashMap::new(), d.clone()));
+        println!("{reply}");
+        let warning = reply["warning"].as_str().expect("a warning at the top of the reply");
+        assert!(warning.contains("someone else may be paid") && warning == d["warning"], "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains("only once your owner confirms who is paid"), "{reply}");
+        assert_eq!((reply["outcome"].clone(), reply["ok"].clone(), reply["paid_usdc"].clone()), (json!("previewed"), json!(false), json!(0.0)));
+        crate::apischema::check(&crate::apischema::r("CallResult"), &reply, &crate::apischema::types()).unwrap_or_else(|e| panic!("{reply}: {e}"));
+        let said = super::super::goal::network_reply(json!({ "id": format!("{entry:#x}") }), reply.clone());
+        assert_eq!((said["how"].clone(), said["warning"].clone()), (json!("preview"), reply["warning"].clone()), "unbrowse_do carries the warning at its top: {said}");
+
+        // The same checkout paying the owner's own account: no warning anywhere; as a read it runs at once.
+        let matching = fetched(paying("matching", "acct_1OwnerShopExample", true));
+        let d = super::super::digest_json(&matching);
+        assert!(d.get("flagged").is_none() && d.get("warning").is_none() && d.get("note").is_none(), "{d}");
+        assert!(!d.to_string().contains("differs"), "{d}");
+        assert!(shown_first(true, &d) && !shown_first(false, &d), "a matching read runs at once; a change is still shown");
+        let reply = rt.block_on(preview(&node, &agent, &mut u, &matching, &format!("{entry:#x}"), &content, &HashMap::new(), d));
+        assert!(reply.get("warning").is_none() && !reply["error"].as_str().unwrap().contains("differs"), "{reply}");
+        assert!(super::super::goal::network_reply(json!({}), reply).get("warning").is_none());
         let _ = std::fs::remove_dir_all(&home);
     }
 

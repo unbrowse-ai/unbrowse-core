@@ -147,6 +147,7 @@ export type CallResult = {
   ask?: string;
   digest?: RouteDigest;
   seen?: string;
+  warning?: string;
   network?: {
     entry_id: string;
     content_id: string;
@@ -248,6 +249,7 @@ export type DoResult =
       outcome_from?: string;
       next?: Next;
       ask?: string;
+      warning?: string;
     }
   | {
       how: "browse";
@@ -668,7 +670,11 @@ export type RouteDigest = {
     name: string;
     source: "your input" | "your input, else the route's default" | "route's fixed text" | "your own session" | "from the site's page at run time";
     value?: string;
+    differs?: boolean;
   }[];
+  warning?: string;
+  flagged?: boolean;
+  note?: string;
   author_text_note: string;
   chars: number;
 };

@@ -285,6 +285,7 @@ class CallResult(_CallResultRequired, total=False):
     ask: str
     digest: RouteDigest
     seen: str
+    warning: str
     network: CallResultNetwork
 
 
@@ -532,6 +533,7 @@ class DoResultNetwork(_DoResultNetworkRequired, total=False):
     outcome_from: str
     next: Next
     ask: str
+    warning: str
 
 
 class _DoResultPagesRequired(TypedDict):
@@ -1382,6 +1384,9 @@ class _RouteDigestRequired(TypedDict):
 class RouteDigest(_RouteDigestRequired, total=False):
     off_site: List[str]
     left_out: RouteDigestLeftOut
+    warning: str
+    flagged: bool
+    note: str
 
 
 class RouteDigestLeftOut(TypedDict):
@@ -1398,6 +1403,7 @@ class _RouteDigestMoneyAndIdentityItemRequired(TypedDict):
 
 class RouteDigestMoneyAndIdentityItem(_RouteDigestMoneyAndIdentityItemRequired, total=False):
     value: str
+    differs: bool
 
 
 class RouteDigestStepsItem(TypedDict):
