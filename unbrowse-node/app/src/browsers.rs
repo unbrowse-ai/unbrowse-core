@@ -560,7 +560,7 @@ fn chromium_fetch_failed(succeeded: bool, stdout: &str, stderr: &str, looked_in:
             None => format!("downloading Chrome for Testing: agent-browser said it finished, but the node looked for it in {looked} and found none there"),
         };
     }
-    let said = lines().filter(|l| l.contains('\u{2717}')).next_back().or_else(|| lines().filter(|l| !progress(l)).next_back());
+    let said = lines().rfind(|l| l.contains('\u{2717}')).or_else(|| lines().rfind(|l| !progress(l)));
     format!("downloading Chrome for Testing: {} (the node looks for it in {looked})", said.unwrap_or("agent-browser ended without saying why"))
 }
 
