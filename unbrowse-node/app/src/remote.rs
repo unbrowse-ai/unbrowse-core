@@ -59,7 +59,7 @@ pub const PUBLIC_TOOLS: [&str; 5] = ["unbrowse_do", "unbrowse_search", "unbrowse
 pub const GET_UNBROWSE: &str = "https://unbrowse.ai/#install";
 /// What a public peer answers for anything it doesn't do. It names the page to install from, never a command: the
 /// agent asking may have no terminal (ChatGPT or Claude on the web), and its person needs none (`said_to_agents`).
-pub const NEEDS_OWN_NODE: &str = "needs the person's own Unbrowse: this is a public Unbrowse peer, which only calls routes, with no browser and no sign-in. Give the person https://unbrowse.ai/#install: they install the Unbrowse app on their computer and link it to the same Unbrowse account from its Agents screen (Link to my Unbrowse account), browser and logins included. Then ask again";
+pub const NEEDS_OWN_NODE: &str = "needs the person's own Unbrowse: this is a public Unbrowse peer, which only calls routes, with no browser and no sign-in. Give the person https://unbrowse.ai/#install: they install the Unbrowse app on their computer and sign in there with the same Unbrowse account, and it links itself to this app, browser and logins included. Then ask again";
 
 /// What an agent hands its person when what it asked needs their own node (`person` beside `NEEDS_OWN_NODE`, type
 /// `ForPerson`): a link to open, and the words to say with it.
@@ -67,7 +67,7 @@ pub fn needs_own_node_person() -> serde_json::Value {
     serde_json::json!({
         "kind": "link",
         "url": GET_UNBROWSE,
-        "say": "Install Unbrowse on your computer from this link, then on its Agents screen choose Link to my Unbrowse account and sign in with the same account. Then I can use your browser and the sites you're signed in to.",
+        "say": "Install Unbrowse on your computer from this link and sign in there with the same Unbrowse account. It links itself, and then I can use your browser and the sites you're signed in to.",
     })
 }
 /// What a public peer's key may spend a day for all of its callers together (graph `param.gateway.spend_per_day`).
@@ -530,6 +530,26 @@ const SIGN_INS_PER_OPENING: usize = 5;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// This node's peer ID for a sign-in page on `site` to link it to the owner's Unbrowse account in the same visit
+/// (`#own=`, the gateway's `/oauth/node`), so apps signed in to that site's shared `/mcp` as them reach this node with
+/// nothing to paste. Readies the link first: the address is turned on at the page's own site when the owner never set
+/// it up (the page asks that site's gateway to link the node, so the node must be attached there; one they turned off
+/// stays off), and the node expects the sign-in, which still asks the owner in its own dialog. None for a public peer,
+/// a remote the owner turned off, or a remote on at another gateway than the page's site.
+pub fn own_for_sign_in(site: &str) -> Option<String> {
+    let r = Remote::load();
+    if r.public || (!r.on && !r.gateway.is_empty()) {
+        return None;
+    }
+    // The page must be on the gateway's own site, the one its /mcp is: checked before anything is turned on.
+    if r.on && r.host() != host_of(site) {
+        return None;
+    }
+    let r = if r.on { r } else { turn_on_as(site, false).ok()? };
+    expect_sign_in().ok()?;
+    r.peer()
 }
 
 /// `remote_link`: links this node to the owner's Unbrowse account for apps signed in to the gateway's shared /mcp
@@ -1026,6 +1046,33 @@ mod tests {
 
     /// The URL is the node's: turned on, it takes the key the node has on the peer network, so the remote peer ID is
     /// the network's; turned off and on, the URL stays; a new gateway is asked who it is anew.
+    /// The first sign-in links the node to the owner's account in the same visit (`own=`): a node whose owner never set
+    /// the address up gets it turned on at the sign-in page's own site, whose gateway the page asks, and expects the
+    /// sign-in; a page on another site than the gateway the node is on, one the owner turned off, and a public peer
+    /// name nothing, and change nothing.
+    #[test]
+    fn the_first_sign_in_links_the_node_unless_the_owner_turned_the_address_off() {
+        let _home = store::scratch_home("remote-own");
+        let peer = own_for_sign_in("https://unbrowse.ai/").expect("a node never set up is linked as it signs in");
+        let r = Remote::load();
+        assert!(r.on && r.host().as_deref() == Some("unbrowse.ai") && r.peer().as_deref() == Some(peer.as_str()), "{peer}");
+        assert!(r.sign_in_until > now_ms(), "the sign-in may ask the owner");
+        assert_eq!(own_for_sign_in("https://staging.unbrowse.ai"), None, "a page on another site than the node's gateway");
+        assert_eq!(Remote::load().host().as_deref(), Some("unbrowse.ai"), "nothing moved for it");
+        turn_off().unwrap();
+        assert_eq!(own_for_sign_in("https://unbrowse.ai"), None, "the owner turned it off: it stays off");
+        assert!(!Remote::load().on);
+        let mut public = Remote::load();
+        public.on = true;
+        public.public = true;
+        public.save().unwrap();
+        assert_eq!(own_for_sign_in("https://unbrowse.ai"), None, "a public peer is no one's to link");
+        // A staging build signs in on its own site, which runs its own gateway: a node never set up is attached there.
+        let _again = store::scratch_home("remote-own-staging");
+        assert!(own_for_sign_in("https://unbrowse-landing.example.workers.dev").is_some());
+        assert_eq!(Remote::load().host().as_deref(), Some("unbrowse-landing.example.workers.dev"));
+    }
+
     /// `remote_link`: the address turned on if it is off, a sign-in let ask, and the gateway's link page naming this
     /// node opened; a public peer is no one's to link.
     #[test]

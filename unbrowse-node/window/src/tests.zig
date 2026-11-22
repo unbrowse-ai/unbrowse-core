@@ -14,6 +14,7 @@ test {
     _ = @import("fmt.zig");
     _ = @import("api.zig");
     _ = @import("store.zig");
+    _ = @import("handoff.zig");
     _ = @import("live.zig");
     _ = @import("burst.zig");
     _ = @import("picture.zig");
@@ -2700,7 +2701,7 @@ test "after the node answers, each row says what happened in plain words" {
     putClients(a, "{\"clients\":[{\"id\":\"claude_code\",\"name\":\"Claude Code\",\"found\":true,\"connected\":true,\"path\":\"p\"},{\"id\":\"claude_desktop\",\"name\":\"Claude Desktop\",\"found\":true,\"connected\":true,\"path\":\"q\"},{\"id\":\"cursor\",\"name\":\"Cursor\",\"found\":true,\"connected\":false,\"path\":\"r\"}]}");
     t.settle(1);
     try std.testing.expect(t.hasText("Connect your AI apps"));
-    try std.testing.expect(t.hasText("Connected"));
+    try std.testing.expect(t.hasText("Connected: open Claude Code to start using it"));
     try std.testing.expect(t.hasText("Connected: quit and reopen Claude Desktop"));
     try std.testing.expect(t.hasText("Cursor's config file isn't valid JSON, so nothing was changed."));
     snap(&t, "test-connect-results");
@@ -2719,6 +2720,31 @@ test "after the node answers, each row says what happened in plain words" {
     t.settle(1);
     try std.testing.expect(t.hasText("Online"));
     try std.testing.expect(!a.connectDue());
+}
+
+test "a connected app says whether it has reached Unbrowse, here and on You're set" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    // Claude Code was opened since it was connected and said so at MCP initialize (`heard`); Codex hasn't been.
+    putClients(a, "{\"clients\":[{\"id\":\"claude_code\",\"name\":\"Claude Code\",\"found\":true,\"connected\":true,\"path\":\"p\",\"heard\":1795347861},{\"id\":\"codex\",\"name\":\"Codex\",\"found\":true,\"connected\":true,\"path\":\"q\"}]}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    a.go(.access);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Connected: it reached Unbrowse"));
+    try std.testing.expect(t.hasText("Connected: open Codex to start using it"));
+    snap(&t, "test-connect-heard");
+    // Setting up closes on You're set, which says the same of each app, so the owner sees it worked.
+    a.finish_due = true;
+    t.settle(1);
+    try std.testing.expect(t.hasText("You're set"));
+    try std.testing.expect(t.containsText("Claude Code reached Unbrowse"));
+    try std.testing.expect(t.containsText("Codex: open it to start using Unbrowse"));
+    snap(&t, "test-done-heard");
 }
 
 test "a connect the node refuses shows its words on the screen and leaves the rows to try again" {
@@ -2957,7 +2983,7 @@ test "the agent access screen lists the same clients with Connect and Undo, and 
     a.go(.access);
     t.settle(1);
     try std.testing.expect(t.hasText("Cursor"));
-    try std.testing.expect(t.hasText("Connected"));
+    try std.testing.expect(t.hasText("Connected: open Cursor to start using it"));
     try std.testing.expect(t.hasText("Undo"));
     try std.testing.expect(t.hasText("Copy example requests"));
     try std.testing.expect(!t.containsText("claude mcp add"));
