@@ -4876,13 +4876,14 @@ JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
         guard.set("USERPROFILE", &home.path().display().to_string());
         guard.remove("PUPPETEER_CACHE_DIR");
         guard.remove("PLAYWRIGHT_BROWSERS_PATH");
-        // `which` is found in the system folders; a stand-in `chromium` sits first.
-        let chromium = exe(bin.path(), "chromium", "exit 0");
+        // `which` is found in the system folders; a stand-in `google-chrome` (the first name asked for) sits first on
+        // the PATH, so it is found ahead of any Chrome the machine has installed (CI's runner has one).
+        let chrome = exe(bin.path(), "google-chrome", "exit 0");
         path_with(&guard, bin.path());
-        assert_eq!(find_chrome(), Some(chromium));
+        assert_eq!(find_chrome(), Some(chrome));
         // A cache folder that exists but holds no browser only warns; the search goes on.
         std::fs::create_dir_all(home.path().join(".agent-browser/browsers")).unwrap();
-        assert_eq!(find_chrome().map(|p| p.file_name().unwrap().to_owned()), Some("chromium".into()));
+        assert_eq!(find_chrome().map(|p| p.file_name().unwrap().to_owned()), Some("google-chrome".into()));
     }
 }
 
