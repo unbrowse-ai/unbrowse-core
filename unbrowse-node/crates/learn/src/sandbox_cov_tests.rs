@@ -229,3 +229,17 @@ fn the_pages_signed_call_and_the_global_it_leaves_behind_are_read_back() {
     assert_eq!(read.as_deref(), Some("p-q=2"));
     assert_eq!(read_global("__never_set", &bundle, &at("https://SITE/page"), "", &Storage::default(), "", &serde_json::Value::Null, &[], None), None);
 }
+
+/// A run that says a line that is no JSON, then more lines than the channel holds, leaves
+/// `converse` waiting forever: the reader is blocked sending into a full channel, and `converse` joins it before the
+/// receiving end is dropped.
+#[test]
+fn a_run_that_garbles_a_line_and_keeps_talking_does_not_hold_the_call_for_ever() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let script = "echo '{\"t\":\"ready\"}'; echo 'this is not json'; echo '{\"t\":\"other\"}'; echo '{\"t\":\"other\"}'; echo '{\"t\":\"other\"}'";
+        let _ = tx.send(converse(&mut a_run(script), None, None, limits(20_000, 20_000)));
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("converse returned");
+    assert_eq!(got, None);
+}

@@ -2695,6 +2695,8 @@ fn converse(child: &mut std::process::Child, mut net: Option<&mut Net<'_>>, page
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
+    // A reader still holding lines the run said is waiting to hand one over: let it go before waiting for it.
+    drop(rx);
     let _ = reader.join();
     done
 }
