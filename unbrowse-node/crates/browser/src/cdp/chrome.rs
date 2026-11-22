@@ -4405,6 +4405,30 @@ exec sleep 60"#,
     }
 }
 
+
+/// Runs the calling test alone in a child copy of the test binary, so an environment it changes (a PATH without the
+/// system folders, another HOME) never reaches the other tests of this process. Returns true in the child, where the
+/// body goes on; in the parent it runs the child, asserts it passed, and returns false for the body to stop.
+#[cfg(test)]
+pub(crate) fn own_process(module: &str, name: &str) -> bool {
+    let path = format!("{}::{name}", module.split_once("::").map_or(module, |(_, rest)| rest));
+    if std::env::var("U208B_OWN_PROCESS").is_ok_and(|v| v == path) {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([path.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+        .env("U208B_OWN_PROCESS", &path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "the test failed in its own process:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod host_lookup_tests {
     use super::*;
@@ -4511,6 +4535,9 @@ JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
 
     #[test]
     fn a_missing_certutil_says_how_to_install_it() {
+        if !own_process(module_path!(), "a_missing_certutil_says_how_to_install_it") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let empty = dir.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
@@ -4585,6 +4612,9 @@ JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
 
     #[test]
     fn chromes_profile_folders_sit_under_the_homes_config() {
+        if !own_process(module_path!(), "chromes_profile_folders_sit_under_the_homes_config") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let guard = EnvGuard::new(&["HOME"]);
         guard.set("HOME", &dir.path().display().to_string());
@@ -4600,6 +4630,9 @@ JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
 
     #[tokio::test]
     async fn an_auto_connect_takes_the_live_browser_a_port_file_names() {
+        if !own_process(module_path!(), "an_auto_connect_takes_the_live_browser_a_port_file_names") {
+            return;
+        }
         let port = live_cdp_server().await;
         let dir = tempfile::tempdir().unwrap();
         let guard = EnvGuard::new(&["HOME"]);
@@ -4615,6 +4648,9 @@ JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
 
     #[tokio::test]
     async fn an_auto_connect_removes_the_port_file_a_dead_browser_left() {
+        if !own_process(module_path!(), "an_auto_connect_removes_the_port_file_a_dead_browser_left") {
+            return;
+        }
         let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
         let guard = EnvGuard::new(&["HOME"]);
@@ -4629,6 +4665,9 @@ JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
 
     #[tokio::test]
     async fn an_auto_connect_with_no_port_file_finds_nothing_here() {
+        if !own_process(module_path!(), "an_auto_connect_with_no_port_file_finds_nothing_here") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let guard = EnvGuard::new(&["HOME"]);
         guard.set("HOME", &dir.path().display().to_string());
@@ -4701,6 +4740,9 @@ JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
 
     #[test]
     fn the_sandbox_goes_off_when_the_operator_says_so_and_never_twice() {
+        if !own_process(module_path!(), "the_sandbox_goes_off_when_the_operator_says_so_and_never_twice") {
+            return;
+        }
         let guard = EnvGuard::new(&["AGENT_BROWSER_NO_SANDBOX"]);
         guard.set("AGENT_BROWSER_NO_SANDBOX", "1");
         assert!(should_disable_sandbox(&[]));
@@ -4709,6 +4751,9 @@ JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
 
     #[test]
     fn the_newest_puppeteer_chrome_wins_by_version_number() {
+        if !own_process(module_path!(), "the_newest_puppeteer_chrome_wins_by_version_number") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let guard = EnvGuard::new(&["PUPPETEER_CACHE_DIR", "HOME", "USERPROFILE"]);
@@ -4729,6 +4774,9 @@ JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
 
     #[test]
     fn a_puppeteer_cache_under_the_home_is_searched_too() {
+        if !own_process(module_path!(), "a_puppeteer_cache_under_the_home_is_searched_too") {
+            return;
+        }
         let empty = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let guard = EnvGuard::new(&["PUPPETEER_CACHE_DIR", "HOME", "USERPROFILE"]);
@@ -4743,6 +4791,9 @@ JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
 
     #[test]
     fn the_newest_playwright_chromium_wins_and_the_testing_layout_is_the_fallback() {
+        if !own_process(module_path!(), "the_newest_playwright_chromium_wins_and_the_testing_layout_is_the_fallback") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let guard = EnvGuard::new(&["PLAYWRIGHT_BROWSERS_PATH", "HOME", "USERPROFILE"]);
@@ -4765,6 +4816,9 @@ JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
 
     #[test]
     fn a_playwright_cache_under_the_home_is_searched_too() {
+        if !own_process(module_path!(), "a_playwright_cache_under_the_home_is_searched_too") {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let guard = EnvGuard::new(&["PLAYWRIGHT_BROWSERS_PATH", "HOME", "USERPROFILE"]);
         guard.remove("PLAYWRIGHT_BROWSERS_PATH");
@@ -4778,6 +4832,9 @@ JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
 
     #[test]
     fn a_chrome_on_the_path_is_found_when_none_was_installed_for_the_engine() {
+        if !own_process(module_path!(), "a_chrome_on_the_path_is_found_when_none_was_installed_for_the_engine") {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let bin = tempfile::tempdir().unwrap();
         let guard = EnvGuard::new(&["PATH", "HOME", "USERPROFILE", "PUPPETEER_CACHE_DIR", "PLAYWRIGHT_BROWSERS_PATH"]);
@@ -4859,6 +4916,9 @@ mod named_profile_tests {
 
     #[test]
     fn a_launch_with_no_chrome_anywhere_lists_where_it_looked() {
+        if !own_process(module_path!(), "a_launch_with_no_chrome_anywhere_lists_where_it_looked") {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let empty = tempfile::tempdir().unwrap();
         let guard = EnvGuard::new(&["PATH", "HOME", "USERPROFILE", "PUPPETEER_CACHE_DIR", "PLAYWRIGHT_BROWSERS_PATH"]);
@@ -4876,6 +4936,9 @@ mod named_profile_tests {
 
     #[test]
     fn a_profile_named_with_no_chrome_user_data_folder_says_to_give_a_path() {
+        if !own_process(module_path!(), "a_profile_named_with_no_chrome_user_data_folder_says_to_give_a_path") {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let fixture = tempfile::tempdir().unwrap();
         let guard = EnvGuard::new(&["HOME", "USERPROFILE"]);
@@ -4893,6 +4956,9 @@ mod named_profile_tests {
 
     #[test]
     fn a_profile_named_runs_in_a_copy_that_goes_with_its_browser() {
+        if !own_process(module_path!(), "a_profile_named_runs_in_a_copy_that_goes_with_its_browser") {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let fixture = tempfile::tempdir().unwrap();
         let guard = EnvGuard::new(&["HOME", "USERPROFILE"]);
@@ -4918,6 +4984,9 @@ mod named_profile_tests {
 
     #[test]
     fn a_profile_name_no_profile_answers_to_fails_the_launch_before_any_browser_starts() {
+        if !own_process(module_path!(), "a_profile_name_no_profile_answers_to_fails_the_launch_before_any_browser_starts") {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let fixture = tempfile::tempdir().unwrap();
         let guard = EnvGuard::new(&["HOME", "USERPROFILE"]);
@@ -4937,6 +5006,9 @@ mod named_profile_tests {
 
     #[test]
     fn a_browser_that_fails_every_attempt_is_tried_three_times_and_its_profile_copy_removed() {
+        if !own_process(module_path!(), "a_browser_that_fails_every_attempt_is_tried_three_times_and_its_profile_copy_removed") {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let fixture = tempfile::tempdir().unwrap();
