@@ -4,6 +4,7 @@
 //! thread, and each asks for one frame.
 const std = @import("std");
 const nanoui = @import("nanoui");
+const handoff = @import("handoff.zig");
 const ui = nanoui.ui;
 const kit = nanoui.kit;
 const types = @import("types.zig");
@@ -496,6 +497,8 @@ pub const App = struct {
             a.eye.lineDropped();
         } else if (is(name, "activity") or is(name, "tick")) {
             a.refresh();
+            // An app reaching the node says so in the activity log: the rows that say whether it has are asked again.
+            if (is(name, "activity") and a.screen == .access) a.fetchClients();
         } else if (is(name, "call")) {
             a.calls.apply(scratch, data);
             a.burst.apply(scratch, data);
@@ -825,7 +828,7 @@ pub const App = struct {
 
         fn run(job: *MoveJob) void {
             job.failed = !job.copyAndOpen();
-            nanoui.App.onMain(job, finish);
+            handoff.toMain(job, finish);
         }
 
         fn copyAndOpen(job: *MoveJob) bool {

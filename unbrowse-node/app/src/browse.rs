@@ -741,7 +741,9 @@ pub(crate) fn held_from_scripts() -> String {
 // held page. That is the order a sign-up with a human check takes, either way round: the check met with
 // `unbrowse_challenge` (its steps are hands and its reads the node's) before the fill keeps the tab fillable; a page
 // that may hold a secret is pictured by no one (`page_policy` refuses a `screenshot` there, judged without asking the
-// page), and a picture the check tool takes is read once more at its moment ([`may_picture`]).
+// page), and a picture the check tool takes is read once more at its moment ([`may_picture`]). A check the submit
+// itself puts up comes after the fill, on a page holding the password masked in its field: it is met with a snapshot
+// and a click on its box, hands and the node's own read, with no picture.
 
 /// What the node reads of a page to say whether a picture of it could show a secret: the page's text, the value of
 /// every field that paints its value (any but a hidden one, or a password box still masked), in the page and every
@@ -2023,6 +2025,9 @@ fn sent_on(said: &serde_json::Value) -> String {
     }
     if said["submitted"].as_bool() == Some(true) {
         told.push_str(", and submitted the form: don't click its button. Take a snapshot to see where the sign-in landed");
+    }
+    if said["checking"].as_bool() == Some(true) {
+        told.push_str(". The form put up a person check when it was sent (a frame of another site over the page), so the password stays masked in its field and the sign-in goes on once the check is met: take a snapshot, click the check's own box by its reference (no picture is taken while the password sits in the page), then take a snapshot again. Don't fill it again first");
     }
     if said["cleared"].as_u64().is_some_and(|n| n > 0) {
         told.push_str(". The page still held the secret afterwards (the sign-in didn't go through, or the site showed it back), so the node cleared it from the page");
@@ -5234,6 +5239,32 @@ mod tests {
         assert!(held_near_a_secret(&args(&["eval", "1"])));
         assert!(!held_near_a_secret(&args(&["snapshot", "-i"])), "a snapshot is said back with references");
         assert!(!held_near_a_secret(&args(&["click", "@e1"])));
+    }
+
+    /// A check the submit itself puts up stands in front of a sign-in, on the page that holds the password: what meets
+    /// it is a snapshot (its box with a reference, said back with every secret as its name) and a click on that box,
+    /// which a held page takes; a picture of it, as before, is taken by no one.
+    #[test]
+    fn a_check_in_front_of_a_held_sign_in_is_met_by_snapshot_and_click() {
+        let site = "checked.example";
+        FILLED.locked().push((site.into(), "Checked-Pass-77".into(), "vault:checked.example:me".into(), "https://checked.example/login".into()));
+        for meets in [&["snapshot", "-i"][..], &["click", "@e1164"], &["get", "url"]] {
+            assert_eq!(page_policy(site, "1:", &args(meets)), Ok(None), "{meets:?}");
+        }
+        let pictured = page_policy(site, "1:", &args(&["screenshot"])).unwrap_err();
+        assert!(pictured.contains("takes no picture"), "{pictured}");
+        FILLED.locked().retain(|(s, ..)| s != site);
+    }
+
+    /// A fill whose submit put up a person check tells the agent to meet the check, not to fill again: the password
+    /// waits in its field for it. One that cleared the page says that instead.
+    #[test]
+    fn a_fill_waiting_on_a_check_says_to_meet_it() {
+        let waiting = sent_on(&serde_json::json!({ "submitted": true, "cleared": 0, "checking": true }));
+        assert!(waiting.contains("click the check's own box") && waiting.contains("Don't fill it again"), "{waiting}");
+        assert!(!waiting.contains("cleared it"), "{waiting}");
+        let cleared = sent_on(&serde_json::json!({ "submitted": true, "cleared": 1 }));
+        assert!(cleared.contains("cleared it") && !cleared.contains("check's own box"), "{cleared}");
     }
 
     /// A page holding a secret answers no read of a field's value, an attribute or its markup: those come back in

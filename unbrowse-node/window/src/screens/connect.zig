@@ -149,12 +149,14 @@ fn row(a: *App, c: *ui.Context, cl: types.AgentClient, i: usize) void {
     }
 }
 
-/// What a row says on its right, in plain words: what the last answer did for it, else that it is connected already.
+/// What a row says on its right, in plain words: what the last answer did for it, else that it is connected, and
+/// whether the app has reached Unbrowse since. Connecting writes a file the app reads when it starts: until it has, the
+/// owner is told what finishes it.
 fn rowWords(c: *ui.Context, cl: types.AgentClient, result: ?types.ConnectResult) ?[]const u8 {
-    if (result) |r| {
-        if (!r.ok) return r.@"error" orelse "It didn't work, and nothing was changed.";
-        if (r.restart_needed) return c.print("Connected: quit and reopen {s}", .{cl.name});
-        return "Connected";
-    }
-    return if (cl.connected) "Connected" else null;
+    if (result) |r| if (!r.ok) return r.@"error" orelse "It didn't work, and nothing was changed.";
+    const connected = cl.connected or if (result) |r| r.ok else false;
+    if (!connected) return null;
+    if (cl.heard != null) return "Connected: it reached Unbrowse";
+    if (result) |r| if (r.restart_needed) return c.print("Connected: quit and reopen {s}", .{cl.name});
+    return c.print("Connected: open {s} to start using it", .{cl.name});
 }

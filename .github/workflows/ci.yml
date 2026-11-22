@@ -145,6 +145,15 @@ jobs:
         run: cmp CLAUDE.md AGENTS.md
       - name: Every test of the workflows' scripts
         run: python3 -m unittest discover -s .github/scripts/test -p 'test_*.py' -v
+      # The QA checks' own tests and the attack bank's, as the MCP check runs them first ("Test the checks" in
+      # pr-check.yml), here too: on Linux, at the start of the run, they fail in about a minute instead of after the
+      # MCP check's three-minute macOS build (#793's broken unpack showed only there, 22 Nov 2026).
+      - name: The QA checks' own tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet jsonschema==4.23.0
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s .github/qa -p 'test_*.py'
+          python3 -I -m unittest discover -s test-banks/attack -p 'test_*.py'
       - run: python3 -I papers/sync.py check
       # Every number core hard-codes equals papers/params.toml (papers/params-map.json says where each one lives).
       # Report-only until the contracts follow spec §84 and §85: it fails today on the retired priced bond, the domain
@@ -464,6 +473,9 @@ jobs:
       contents: read
     name: Builds on ${{ matrix.os }}
     needs: scope
+    # A Windows build runs about 6 minutes (median of the 15 pull requests before 22 Nov 2026); with no limit, a step
+    # that never returns held a paid Windows machine for GitHub's 6 hours (staging push of 72a44a5b, 22 Nov 2026).
+    timeout-minutes: 45
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.elsewhere == 'true')) }}
     strategy:
       fail-fast: false
@@ -523,6 +535,9 @@ jobs:
       # is installed first where the image has none.
       - name: The engine drives the runner's Chrome
         if: matrix.os == 'Windows'
+        # It sat here for hours on 22 Nov 2026 (the staging push of 72a44a5b and pull request 828): a debugger test that
+        # never answers fails at 15 minutes instead.
+        timeout-minutes: 15
         working-directory: unbrowse-node/crates/browser
         run: |
           chrome="/c/Program Files/Google/Chrome/Application/chrome.exe"
