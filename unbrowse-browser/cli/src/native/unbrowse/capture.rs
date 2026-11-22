@@ -551,11 +551,7 @@ pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) -> O
         Some(sel) if STEPS_ON_AN_ELEMENT.contains(&action) => on_element(state, sel, UNIQUE_SELECTOR, None).await.and_then(|v| v.as_str().map(String::from)),
         _ => None,
     };
-    let mut line = json!({ "type": "action", "t": t, "action": action, "selector": selector, "field": field, "locator": locator, "value": value, "secret": secret });
-    // A fill that submits its form itself (a vault login's one step) says so: no click or key after it sends it.
-    if cmd.get("submit").and_then(Value::as_bool) == Some(true) {
-        line["submit"] = json!(true);
-    }
+    let line = submitted(json!({ "type": "action", "t": t, "action": action, "selector": selector, "field": field, "locator": locator, "value": value, "secret": secret }), cmd);
     if matches!(action, "fill" | "type" | "select") {
         return Some(line);
     }
@@ -563,6 +559,15 @@ pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) -> O
         log.write(line);
     }
     None
+}
+
+/// An action's log `line`, marked `submit` when its command submits its field's form itself (a vault login's one step,
+/// `fill` with `submit`): no click or key after it sends the form, so the learner takes the fill as the step that did.
+fn submitted(mut line: Value, cmd: &Value) -> Value {
+    if cmd.get("submit").and_then(Value::as_bool) == Some(true) {
+        line["submit"] = json!(true);
+    }
+    line
 }
 
 /// Writes a typed action [`log_action`] held back, once its command succeeded.
@@ -874,6 +879,15 @@ mod tests {
 
     /// A browser started again for a session whose log already names a secret goes on writing it, naming the secret,
     /// because the list of what it names is sealed beside the log: never unsealed in the file, never a log gone quiet.
+    #[test]
+    fn a_fill_that_submits_its_form_says_so_in_its_line() {
+        let line = || json!({ "type": "action", "action": "fill", "secret": true });
+        assert_eq!(submitted(line(), &json!({ "action": "fill", "submit": true }))["submit"], json!(true));
+        for cmd in [json!({ "action": "fill" }), json!({ "action": "fill", "submit": false }), json!({ "action": "fill", "submit": "yes" })] {
+            assert!(submitted(line(), &cmd).get("submit").is_none(), "{cmd}");
+        }
+    }
+
     #[test]
     fn a_restarted_browser_goes_on_naming_what_the_log_named() {
         use aes_gcm::KeyInit;

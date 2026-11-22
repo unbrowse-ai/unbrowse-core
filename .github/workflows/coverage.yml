@@ -214,6 +214,10 @@ jobs:
             unbrowse-node/crates/browser -> target
             unbrowse-browser/cli -> target
       - run: cargo install cargo-llvm-cov --locked --version "$CARGO_LLVM_COV"
+      # Upstream's screen-recording tests in Chrome need ffmpeg, which a runner may not have.
+      - name: ffmpeg for the CLI's recording tests
+        if: matrix.part == 'cli'
+        run: command -v ffmpeg || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null; }
       - name: Engine tests, measured
         if: matrix.part == 'core'
         working-directory: unbrowse-node/crates/browser
@@ -244,6 +248,14 @@ jobs:
           log="$RUNNER_TEMP/cov/rust-browser-cli.log"
           status=0
           cargo llvm-cov --locked --no-fail-fast --no-report > "$log" 2>&1 || { status=1; echo "::error::a CLI test failed"; }
+          # The tests that need a browser, in the runner's Chrome, one at a time, as upstream's own CI runs them (its
+          # native-e2e job): upstream's e2e suite (`native/e2e_tests.rs`), the fork's tests in Chrome, and the node's
+          # contract with this browser (`native/unbrowse/contract_cli.rs`), so an upstream release that changes what
+          # the node relies on fails here. #773 dropped this pass. A test listed in
+          # `src/native/unbrowse/tests-not-run.tsv` is skipped, each with why it fails here (UNB-208).
+          skips=$(grep -v '^#' src/native/unbrowse/tests-not-run.tsv | cut -f1 | sed 's/^/--skip /' | tr '\n' ' ')
+          # shellcheck disable=SC2086 # one word per skip
+          cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 --exact $skips >> "$log" 2>&1 || { status=1; echo "::error::a CLI test in Chrome failed"; }
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-cli.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-cli.lcov"
           grep -aE '^test result:|^test .* FAILED$|^---- .* stdout ----$|panicked at' "$log" | tail -n 80
