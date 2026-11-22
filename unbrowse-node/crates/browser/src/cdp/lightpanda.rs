@@ -584,6 +584,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn lightpanda_is_found_on_the_path_and_else_under_the_home_folders() {
+        if !crate::cdp::chrome::own_process(module_path!(), "lightpanda_is_found_on_the_path_and_else_under_the_home_folders") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
