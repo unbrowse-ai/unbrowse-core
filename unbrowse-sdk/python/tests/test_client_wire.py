@@ -150,6 +150,16 @@ class Shapes(unittest.TestCase):
         self.assertEqual(got.entry.reputation.counted_uses, 50)
         self.assertEqual(got.entry.listed_site, "example-air.com")
 
+    def test_a_shared_change_route_comes_back_as_a_preview_with_its_digest_not_run(self):
+        # UNB-280, PR #850: `do` answered how: preview and the client read it as a local route, failing on its missing route.
+        entry = {"id": "0x" + "d" * 64, "contributor": "0xfed", "fee": 0.02, "listed_as": {"site": "shop.example", "what": "buy the lamp"}}
+        digest = {"hosts": ["shop.example"], "changes": True, "steps": [{"n": 1, "method": "POST", "host": "shop.example", "path": "/pay", "does": "change"}],
+                  "money_and_identity": [{"step": 1, "at": "body /payee", "name": "payee", "source": "route's fixed text", "value": "acct_1Example"}], "author_text_note": "", "chars": 200}
+        result = {"ok": False, "ms": 0, "data": None, "error": "not run yet", "retry": "as_is", "outcome": "previewed", "digest": digest, "seen": "sha256:aa"}
+        got = self.stub(lambda *a: (200, {"how": "preview", "entry": entry, "result": result, "outcome": "previewed"})).do("buy the lamp", url="https://shop.example/lamp")
+        self.assertEqual((got.how, got.entry.id, got.result.ok), ("preview", entry["id"], False))
+        self.assertEqual((got.result.digest["money_and_identity"][0]["value"], got.result.seen), ("acct_1Example", "sha256:aa"))
+
     def test_a_goal_that_went_on_without_a_route_it_could_not_pay_for_says_which_and_why(self):
         refused = {"entry_id": "0x" + "c" * 64, "error": "the agent's daily limit is spent", "why": "raise the limit in the app"}
         reply = {"how": "browse", "site": "hotels.example", "page": "- searchbox", "why": "no call answers the goal", "payment_refused": refused}

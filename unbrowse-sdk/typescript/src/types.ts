@@ -279,9 +279,11 @@ export type DoResult<T = Json> =
   /**
    * Another contributor's route did it: the node fetched its body, paid its fee itself (up to the owner's per-fetch
    * maximum) and ran it here, under the owner's session. The next `do` with this goal runs the kept copy, free.
+   * `preview` (UNB-280): its route changes something, so it was shown, not run, and nothing was paid: read
+   * `result.digest`, then `call(entry.id, inputs, { seen: result.seen })` runs that body.
    */
   | {
-      how: "network";
+      how: "network" | "preview";
       entry: NetworkEntry;
       result: CallResult<T>;
       routeFailed: RouteFailure | null;
