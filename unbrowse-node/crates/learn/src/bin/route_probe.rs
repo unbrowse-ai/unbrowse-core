@@ -412,7 +412,7 @@ fn fail(note: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
@@ -513,7 +513,7 @@ mod tests {
         let plain = Session::from_log(&format!("{}\n", serde_json::json!({"type": "exchange", "t": 1.0, "resourceType": "Fetch", "entry": {
             "request": {"method": "GET", "url": "https://shop.example/api/plain", "headers": []},
             "response": {"status": 200, "headers": [], "content": {"mimeType": "application/json", "text": "{}"}}}}))).unwrap();
-        let g = graph::build(&[plain.trace.clone()], |ex| ex.url.path() == "/api/plain").expect("the graph builds");
+        let g = graph::build(std::slice::from_ref(&plain.trace), |ex| ex.url.path() == "/api/plain").expect("the graph builds");
         assert!(recorded_minted(&g, &plain).is_empty());
     }
 

@@ -67,7 +67,7 @@ fn a_folder_that_is_no_case_says_why() {
     let root = std::env::temp_dir().join(format!("corpus-no-case-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("empty")).unwrap();
-    let why = |dir: &std::path::Path| read_case(dir).err().expect("no case");
+    let why = |dir: &std::path::Path| read_case(dir).expect_err("no case");
     assert!(why(&root.join("empty")).starts_with("no case.json"), "no case file");
     let bad = case_at(&root, "bad", serde_json::json!({}), None, false);
     std::fs::write(bad.join("case.json"), "{not json").unwrap();
