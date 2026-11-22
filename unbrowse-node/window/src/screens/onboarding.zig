@@ -143,6 +143,7 @@ fn done(a: *App, c: *ui.Context) void {
         look.title(c, "You're set");
         look.body(c, "Unbrowse is running. Ask your AI to do something on a website, and it uses Unbrowse by itself. If a site needs you, like a sign-in, this window asks.");
     }
+    appsHeard(a, c);
     look.label(c, "Try asking your AI");
     look.well(c, try_this);
     const r = ui.div(c).row().wFull().gap(12).itemsCenter();
@@ -153,6 +154,28 @@ fn done(a: *App, c: *ui.Context) void {
         a.toaster.push(.{ .status = .success, .title = "Copied", .duration = 2 });
         a.cheer();
     }
+}
+
+/// The apps connected while setting up, each saying whether it has reached Unbrowse yet, and the first call once one
+/// came: the owner sees setting up worked rather than taking it on trust. Each changes live, as the node says so.
+fn appsHeard(a: *App, c: *ui.Context) void {
+    const cs = a.clients() orelse return;
+    var any = false;
+    for (cs) |cl| {
+        if (cl.found and cl.connected) any = true;
+    }
+    if (!any) return;
+    const list = ui.div(c).column().wFull().gap(6);
+    defer list.end();
+    look.label(c, "Your AI apps");
+    for (cs) |cl| {
+        if (!cl.found or !cl.connected) continue;
+        ui.key(c, cl.id);
+        if (cl.heard != null) look.status(c, .ok, c.print("{s} reached Unbrowse", .{cl.name})) else look.status(c, .idle, c.print("{s}: open it to start using Unbrowse", .{cl.name}));
+    }
+    if (a.store.get(.setup_status)) |st| for (st.steps) |s| {
+        if (std.mem.eql(u8, s.id, "first_call") and s.done) look.status(c, .ok, s.said);
+    };
 }
 
 /// A first ask that works on any node, with no sign-in: a public site whose answer changes every day.

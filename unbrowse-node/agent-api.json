@@ -6506,7 +6506,7 @@
     },
     {
       "command": "agent_clients",
-      "description": "The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, and its config file.",
+      "description": "The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, its config file, and when it last reached this node (`heard`, unix seconds, by the name it gives at MCP initialize).",
       "input": {
         "type": "object",
         "properties": {},
@@ -6540,6 +6540,9 @@
                 },
                 "manual": {
                   "type": "boolean"
+                },
+                "heard": {
+                  "type": "number"
                 }
               },
               "required": [

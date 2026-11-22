@@ -94,6 +94,7 @@ class _AgentClientsResultClientsItemRequired(TypedDict):
 class AgentClientsResultClientsItem(_AgentClientsResultClientsItemRequired, total=False):
     note: str
     manual: bool
+    heard: float
 
 
 class AgentConnectResult(TypedDict):
@@ -1919,7 +1920,7 @@ class OwnerCommands:
         return self.command("advance_day")
 
     def agent_clients(self) -> AgentClientsResult:
-        """The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, and its config file."""
+        """The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, its config file, and when it last reached this node (`heard`, unix seconds, by the name it gives at MCP initialize)."""
         return self.command("agent_clients")
 
     def agent_connect(self, clients: List[Literal["claude_code", "claude_desktop", "cursor", "codex", "vscode", "windsurf", "devin", "gemini_cli", "antigravity", "qwen_code", "copilot_cli", "factory_droid", "kiro", "warp", "amp", "opencode", "kilo_code", "augment", "junie", "cline", "roo_code", "lm_studio", "hermes", "openclaw", "elizaos"]]) -> AgentConnectResult:
