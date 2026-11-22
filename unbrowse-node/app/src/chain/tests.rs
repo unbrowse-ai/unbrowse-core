@@ -3822,6 +3822,44 @@ async fn a_log_read_waits_out_a_rate_limit() {
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3, "asked again after each refusal");
 }
 
+/// A history read that fails part-way, as a read does that a shared public RPC turns away for its rate past every
+/// retry, keeps the windows it finished: the next read asks only for the rest, so a node that keeps trying gets through
+/// the history where one that started from the deployment's block each time met the refusal at the same window again.
+#[tokio::test]
+async fn a_history_read_that_fails_part_way_keeps_what_it_read() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+    let asked: Arc<StdMutex<Vec<(u64, u64)>>> = Arc::default();
+    let refusing = Arc::new(AtomicBool::new(true));
+    let (seen, refuse) = (asked.clone(), refusing.clone());
+    let hex = |v: &serde_json::Value| u64::from_str_radix(v.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap();
+    // One log, at block 5; the window from block 20,000 is refused while `refusing` holds.
+    let url = rpc_replying(move |body| {
+        let (a, b) = (hex(&body["params"][0]["fromBlock"]), hex(&body["params"][0]["toBlock"]));
+        seen.lock().unwrap().push((a, b));
+        if a == 20_000 && refuse.load(Ordering::SeqCst) {
+            return serde_json::json!({"jsonrpc": "2.0", "id": body["id"], "error": {"code": -32000, "message": "the node is unavailable"}});
+        }
+        let log = serde_json::json!({"address": Address::repeat_byte(7), "topics": [], "data": "0x", "blockNumber": "0x5", "blockHash": FixedBytes::<32>::ZERO, "transactionHash": FixedBytes::<32>::ZERO, "transactionIndex": "0x0", "logIndex": "0x0", "removed": false});
+        let result = if a <= 5 && 5 <= b { vec![log] } else { vec![] };
+        serde_json::json!({"jsonrpc": "2.0", "id": body["id"], "result": result})
+    })
+    .await;
+    let url: reqwest_url::Url = url.parse().unwrap();
+    let filter = alloy::rpc::types::Filter::new().address(Address::repeat_byte(7));
+    // A chain no other test holds histories on.
+    let chain = Some(0xBEEF_u64);
+
+    let e = gas::held_logs(&url, chain, &filter, 0, 35_000).await.unwrap_err();
+    assert!(e.contains("unavailable"), "{e}");
+    assert_eq!(asked.lock().unwrap().drain(..).collect::<Vec<_>>(), vec![(0, 9_999), (10_000, 19_999), (20_000, 29_999)]);
+
+    refusing.store(false, Ordering::SeqCst);
+    let logs = gas::held_logs(&url, chain, &filter, 0, 35_000).await.unwrap();
+    assert_eq!(logs.len(), 1, "the log read before the refusal is still there");
+    assert_eq!(asked.lock().unwrap().clone(), vec![(20_000, 29_999), (30_000, 35_000)], "only the windows the failed read didn't finish");
+}
+
 /// A history read again on a live network asks the RPC only for the blocks past where it was read to, less
 /// `LOGS_REREAD`, and still returns every log it held: each claim pass reads the coins' and Settlement's events from the
 /// deployment's block five times or more, and each read was every window since. The devnet holds nothing.
