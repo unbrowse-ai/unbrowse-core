@@ -4794,3 +4794,172 @@ JtnWOCSAT+dNsAXmz4ebm7kp9OnpLLKjvrNEUNPA20J5S+BXTtPv7x/koRwSX35M\n\
         assert_eq!(find_chrome().map(|p| p.file_name().unwrap().to_owned()), Some("chromium".into()));
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod named_profile_tests {
+    use super::*;
+    use crate::test_utils::EnvGuard;
+
+    /// A Chrome user-data folder holding the given (directory, display name) profiles, each with a crashed-exit Preferences.
+    fn user_data(dir: &Path, profiles: &[(&str, &str)]) {
+        let cache: serde_json::Map<String, serde_json::Value> =
+            profiles.iter().map(|(d, n)| (d.to_string(), serde_json::json!({ "name": n }))).collect();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("Local State"), serde_json::json!({ "profile": { "info_cache": cache } }).to_string()).unwrap();
+        for (d, _) in profiles {
+            std::fs::create_dir_all(dir.join(d).join("Cache")).unwrap();
+            std::fs::write(dir.join(d).join("Cookies"), d).unwrap();
+            std::fs::write(dir.join(d).join("Preferences"), r#"{"profile":{"exit_type":"Crashed"}}"#).unwrap();
+        }
+    }
+
+    #[test]
+    fn profiles_are_listed_by_directory_with_their_display_names() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(list_chrome_profiles(dir.path()).is_empty(), "no Local State");
+        std::fs::write(dir.path().join("Local State"), "{oops").unwrap();
+        assert!(list_chrome_profiles(dir.path()).is_empty(), "unreadable Local State");
+        std::fs::write(dir.path().join("Local State"), r#"{"profile":{"info_cache":[]}}"#).unwrap();
+        assert!(list_chrome_profiles(dir.path()).is_empty(), "an info_cache that is no object");
+        std::fs::write(dir.path().join("Local State"), r#"{"profile":{"info_cache":{"Profile 2":{"name":"Work"},"Default":{}}}}"#).unwrap();
+        let got: Vec<(String, String)> = list_chrome_profiles(dir.path()).into_iter().map(|p| (p.directory, p.name)).collect();
+        assert_eq!(got, [("Default".into(), "Default".into()), ("Profile 2".into(), "Work".into())], "sorted; a missing name is the directory's");
+    }
+
+    #[test]
+    fn a_profile_name_resolves_by_directory_then_display_name_then_either_in_any_case() {
+        let dir = tempfile::tempdir().unwrap();
+        user_data(dir.path(), &[("Default", "Person 1"), ("Profile 1", "Work"), ("Profile 2", "work")]);
+        assert_eq!(resolve_chrome_profile(dir.path(), "Profile 1").unwrap(), "Profile 1");
+        assert_eq!(resolve_chrome_profile(dir.path(), "person 1").unwrap(), "Default");
+        assert_eq!(resolve_chrome_profile(dir.path(), "DEFAULT").unwrap(), "Default");
+        let ambiguous = resolve_chrome_profile(dir.path(), "WORK").unwrap_err();
+        assert!(ambiguous.starts_with("Ambiguous profile name \"WORK\"") && ambiguous.contains("Profile 1 (Work)") && ambiguous.contains("Profile 2 (work)"), "{ambiguous}");
+        let missing = resolve_chrome_profile(dir.path(), "Nobody").unwrap_err();
+        assert!(missing.starts_with("Chrome profile \"Nobody\" not found. Available profiles:\n  Default (Person 1)"), "{missing}");
+        let empty = tempfile::tempdir().unwrap();
+        assert!(resolve_chrome_profile(empty.path(), "x").unwrap_err().starts_with("No Chrome profiles found in "));
+    }
+
+    #[test]
+    fn a_profile_copy_holds_the_profile_without_its_caches_and_says_it_closed_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        user_data(dir.path(), &[("Default", "Person 1")]);
+        let copy = copy_chrome_profile(dir.path(), "Default").unwrap();
+        assert!(copy.join("Local State").is_file());
+        assert_eq!(std::fs::read_to_string(copy.join("Default/Cookies")).unwrap(), "Default");
+        assert!(!copy.join("Default/Cache").exists());
+        let prefs: serde_json::Value = serde_json::from_slice(&std::fs::read(copy.join("Default/Preferences")).unwrap()).unwrap();
+        assert_eq!(prefs["profile"]["exit_type"], "Normal");
+        std::fs::remove_dir_all(&copy).unwrap();
+
+        let err = copy_chrome_profile(dir.path(), "Profile 9").unwrap_err();
+        assert!(err.starts_with("Profile directory not found: ") && err.ends_with("Profile 9"), "{err}");
+    }
+
+    #[test]
+    fn a_launch_with_no_chrome_anywhere_lists_where_it_looked() {
+        let home = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["PATH", "HOME", "USERPROFILE", "PUPPETEER_CACHE_DIR", "PLAYWRIGHT_BROWSERS_PATH"]);
+        for v in ["HOME", "USERPROFILE"] {
+            guard.set(v, &home.path().display().to_string());
+        }
+        guard.set("PATH", &empty.path().display().to_string());
+        guard.remove("PUPPETEER_CACHE_DIR");
+        guard.remove("PLAYWRIGHT_BROWSERS_PATH");
+        let err = launch_chrome(&LaunchOptions::default()).err().expect("no browser to launch");
+        assert!(err.starts_with("Chrome not found. Checked:\n  - agent-browser cache: "), "{err}");
+        assert!(err.contains(&home.path().join(".agent-browser/browsers").display().to_string()), "{err}");
+        assert!(err.ends_with("Run `agent-browser install` to download Chrome, or use --executable-path."), "{err}");
+    }
+
+    #[test]
+    fn a_profile_named_with_no_chrome_user_data_folder_says_to_give_a_path() {
+        let home = tempfile::tempdir().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["HOME", "USERPROFILE"]);
+        for v in ["HOME", "USERPROFILE"] {
+            guard.set(v, &home.path().display().to_string());
+        }
+        let options = LaunchOptions {
+            executable_path: Some(fake_chrome(fixture.path(), "exec sleep 60").display().to_string()),
+            profile: Some("Default".into()),
+            ..Default::default()
+        };
+        let err = launch_chrome(&options).err().unwrap();
+        assert!(err.starts_with("No Chrome user data directory found. Cannot resolve profile name."), "{err}");
+    }
+
+    #[test]
+    fn a_profile_named_runs_in_a_copy_that_goes_with_its_browser() {
+        let home = tempfile::tempdir().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["HOME", "USERPROFILE"]);
+        for v in ["HOME", "USERPROFILE"] {
+            guard.set(v, &home.path().display().to_string());
+        }
+        user_data(&home.path().join(".config/google-chrome"), &[("Default", "Person 1"), ("Profile 1", "Work")]);
+        let options = LaunchOptions {
+            executable_path: Some(fake_chrome(fixture.path(), "exec sleep 60").display().to_string()),
+            profile: Some("work".into()),
+            ..Default::default()
+        };
+        let chrome = launch_chrome(&options).unwrap();
+        let copy = chrome.temp_user_data_dir.clone().expect("the copy is the browser's to clean up");
+        assert!(copy.starts_with(std::env::temp_dir()) && copy.join("Profile 1/Cookies").is_file());
+        assert!(!copy.join("Default/Cookies").exists(), "only the profile asked for is copied");
+        let args = std::fs::read_to_string(copy.join("args")).unwrap();
+        assert!(args.lines().any(|a| a == "--profile-directory=Profile 1"), "{args}");
+        assert!(args.lines().any(|a| a == format!("--user-data-dir={}", copy.display())), "{args}");
+        drop(chrome);
+        assert!(!copy.exists(), "the copy goes with its browser");
+    }
+
+    #[test]
+    fn a_profile_name_no_profile_answers_to_fails_the_launch_before_any_browser_starts() {
+        let home = tempfile::tempdir().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["HOME", "USERPROFILE"]);
+        for v in ["HOME", "USERPROFILE"] {
+            guard.set(v, &home.path().display().to_string());
+        }
+        user_data(&home.path().join(".config/google-chrome"), &[("Default", "Person 1")]);
+        let options = LaunchOptions {
+            executable_path: Some(fake_chrome(fixture.path(), "exec sleep 60").display().to_string()),
+            profile: Some("Nobody".into()),
+            ..Default::default()
+        };
+        let err = launch_chrome(&options).err().unwrap();
+        assert!(err.starts_with("Chrome profile \"Nobody\" not found."), "{err}");
+        assert!(!fixture.path().join("args").exists(), "the browser was never started");
+    }
+
+    #[test]
+    fn a_browser_that_fails_every_attempt_is_tried_three_times_and_its_profile_copy_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["HOME", "USERPROFILE"]);
+        for v in ["HOME", "USERPROFILE"] {
+            guard.set(v, &home.path().display().to_string());
+        }
+        user_data(&home.path().join(".config/google-chrome"), &[("Default", "Person 1")]);
+        let executable = fixture.path().join("chrome");
+        let log = fixture.path().join("runs");
+        std::fs::write(
+            &executable,
+            format!("#!/bin/sh\nfor arg do case \"$arg\" in --user-data-dir=*) echo \"${{arg#*=}}\" >> {} ;; esac; done\necho 'FATAL: nope' >&2\nexit 5\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let options = LaunchOptions { executable_path: Some(executable.display().to_string()), profile: Some("Default".into()), ..Default::default() };
+        let err = launch_chrome(&options).err().unwrap();
+        assert!(err.contains("FATAL: nope") || err.contains("pipe"), "{err}");
+        let runs = std::fs::read_to_string(&log).unwrap();
+        let dirs: Vec<&str> = runs.lines().collect();
+        assert_eq!(dirs.len(), 3, "three attempts: {runs}");
+        assert!(dirs.iter().all(|d| *d == dirs[0]), "every attempt runs in the same copy");
+        assert!(!Path::new(dirs[0]).exists(), "the copy is removed when every attempt has failed");
+    }
+}
