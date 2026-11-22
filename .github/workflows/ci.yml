@@ -464,6 +464,9 @@ jobs:
       contents: read
     name: Builds on ${{ matrix.os }}
     needs: scope
+    # A Windows build runs about 6 minutes (median of the 15 pull requests before 22 Nov 2026); with no limit, a step
+    # that never returns held a paid Windows machine for GitHub's 6 hours (staging push of 72a44a5b, 22 Nov 2026).
+    timeout-minutes: 45
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.elsewhere == 'true')) }}
     strategy:
       fail-fast: false
@@ -523,6 +526,9 @@ jobs:
       # is installed first where the image has none.
       - name: The engine drives the runner's Chrome
         if: matrix.os == 'Windows'
+        # It sat here for hours on 22 Nov 2026 (the staging push of 72a44a5b and pull request 828): a debugger test that
+        # never answers fails at 15 minutes instead.
+        timeout-minutes: 15
         working-directory: unbrowse-node/crates/browser
         run: |
           chrome="/c/Program Files/Google/Chrome/Application/chrome.exe"
