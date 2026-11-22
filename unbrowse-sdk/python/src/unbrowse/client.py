@@ -283,6 +283,18 @@ class UnbrowseNode:
         fetch = r.get("browser_fetch")
         return Whoami(agent=r.get("agent", ""), address=r.get("address", ""), node=r.get("node", ""), browser=r.get("browser"), browser_fetch=fetch if isinstance(fetch, bool) else None, owner=r.get("owner"))
 
+    def setup(self, do: Optional[str] = None, host: Optional[str] = None) -> Dict[str, Any]:
+        """The node's setup, step by step: each step done or not, a line saying where it stands, and the ``setup`` call
+        that does it. ``do`` acts on one (``accept_terms``, ``sign_in``, ``connect_apps``, ``web``, ``connect_site``
+        with ``host``), asking the owner on their screen first. ``person`` in the answer is what to hand them (a link, a
+        place in the app), never a command to type."""
+        args: Dict[str, Any] = {}
+        if do:
+            args["do"] = do
+        if host:
+            args["host"] = host
+        return self._primitive("unbrowse_setup", args)
+
     def capabilities(self) -> Capabilities:
         """What the node can do now: whether it has its browser (``present``, ``missing``, ``installing``, or
         ``unknown`` for a node from before the browser was optional), whether it fetches it itself when a goal needs

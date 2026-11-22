@@ -3521,12 +3521,16 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
 
     // Unbrowse fork: the action is logged before it runs, and a typed value once it has.
     let unbrowse_step = super::unbrowse::before_action(state, action, cmd).await;
+    // Unbrowse fork: a command that may activate an element is read and the check at its moment armed (`world`).
+    let armed = super::unbrowse::world::before_activation(state, action, cmd).await;
 
     let mut result = match action {
+        // Unbrowse fork: a refused activation runs nothing; a caller's script runs in its own world (`world`).
+        _ if armed.is_err() => armed.clone().map(|_| Value::Null),
+        a if super::unbrowse::world::runs_a_script(a, cmd) => super::unbrowse::world::script(a, cmd, state).await,
         // Unbrowse fork: a value bound to a site goes through the fork's checked fill.
         "fill" if super::unbrowse::fill::is_bound(cmd) => super::unbrowse::fill::site_bound(cmd, state).await,
         "document" => super::unbrowse::fill::document(state).await,
-        "evaluate" if super::unbrowse::eval::is_timed(cmd) => super::unbrowse::eval::timed(cmd, state).await,
         "launch" => {
             let applied = match launch_patch.as_ref() {
                 Some(patch) => apply_settings_patch(state, patch, true)
@@ -3724,6 +3728,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         _ => Err(format!("Not yet implemented: {}", action)),
     };
 
+    result = super::unbrowse::world::after_activation(state, armed.unwrap_or(None), result).await; // Unbrowse fork
     super::unbrowse::after_action(state, action, &result, unbrowse_step);
 
     if result.is_ok() && should_validate_restore_after_action(action) {
@@ -11064,6 +11069,7 @@ async fn execute_subaction(
 
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
+    super::unbrowse::world::found(state, selector, subaction).await?; // Unbrowse fork: the found element is read first
 
     match subaction {
         "click" => {

@@ -81,6 +81,12 @@ TOOLS: Dict[str, Dict[str, Any]] = {
         "input_schema": {"type": "object", "properties": {}, "required": []},
         "needs_one_of": [],
     },
+    "setup": {
+        "name": "unbrowse_setup",
+        "description": "This node's setup, step by step (next). do: one step; the person says yes on their screen first. Hand them person, never a command.",
+        "input_schema": {"type": "object", "properties": {"do": {"type": "string", "enum": ["accept_terms", "sign_in", "connect_apps", "web", "connect_site"]}, "host": {"type": "string"}}, "required": []},
+        "needs_one_of": [],
+    },
     "report": {
         "name": "unbrowse_report",
         "description": "Report a problem with Unbrowse itself, once per problem, then carry on: once the owner sends it from their window, a public GitHub issue on unbrowse-ai/unbrowse; scrubbed first, the reply shows what it would send. kind: wrong_data (a result for another thing), false_success (ok: true with a block page, captcha, login wall, error or no data), failed (a call failed, or needed a workaround), slow (far too slow), confusing (an answer or error), other. Not for a site down or lacking what you want. No personal data: the problem, not the user's content. The node adds the route's shape (method, host, path, input names, never values) and your last error; give route_id if you have it. Reply report: waiting_for_owner, off or refused.",

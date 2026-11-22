@@ -40,7 +40,6 @@ Download the app for your computer:
 | Your computer | Download |
 |---|---|
 | Mac with Apple silicon | [Unbrowse-13.21.0-installers.3-macos-arm64.dmg](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.3/Unbrowse-13.21.0-installers.3-macos-arm64.dmg) |
-| Mac with Intel | [Unbrowse-13.21.0-installers.3-macos-x64.dmg](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.3/Unbrowse-13.21.0-installers.3-macos-x64.dmg) |
 | Windows (x64) | [Unbrowse-13.21.0-installers.3-windows-x64-setup.exe](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.3/Unbrowse-13.21.0-installers.3-windows-x64-setup.exe) |
 | Linux, Debian or Ubuntu (x64) | [unbrowse_13.21.0-installers.3_amd64.deb](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.3/unbrowse_13.21.0-installers.3_amd64.deb) |
 | Linux, Debian or Ubuntu (ARM) | [unbrowse_13.21.0-installers.3_arm64.deb](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.3/unbrowse_13.21.0-installers.3_arm64.deb) |
@@ -74,8 +73,8 @@ default of a build from source, or a node whose `chain` setting is `devnet`.
   install` fetches it now; [docs/guides/the-browser.md](docs/guides/the-browser.md)). `pip install` with the release's
   wheel for your machine does the same.
 - **macOS, without npm:** download the disk image,
-  [Apple silicon](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-arm64.dmg) or
-  [Intel](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-x64.dmg), open it and
+  [Apple silicon](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-arm64.dmg) (there is
+  no Intel Mac build), open it and
   drag Unbrowse onto Applications, then open it. After the terms, its "Connect your agents" screen lists the MCP
   clients on the Mac (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI and the rest connect.rs knows)
   and Connect adds the node's server to each, then offers ChatGPT and Claude on the web: no
@@ -103,6 +102,13 @@ Toolchain, the versions CI pins ([.github/workflows/ci.yml](.github/workflows/ci
 | Zig | 0.17.0 | the window |
 | Bun | 1.4.3 | the browser dashboard's tests |
 | Node | 22 | the TypeScript SDK and skill |
+| CMake, and NASM on Windows | a recent CMake | BoringSSL, the node's TLS stack (`apply-tls-patch.sh` vendors it; the build compiles it) |
+| Python | 3.8 or later | `apply-tls-patch.sh`. On Windows, Python from python.org: the Store's `python3` is only a stub |
+
+On Windows, install CMake (cmake.org) and NASM (nasm.us) and put both on `PATH` before the first build.
+A Windows machine with no desktop session (a service, SSH, a hub) may not reach Credential Manager, and the node then
+can't make or read its root key. Run it in a folder of its own with the key in a file there:
+`UNBROWSE_HOME=C:\unbrowse-node UNBROWSE_ROOT_KEY_FILE=1`. The file is a weaker place for the key than the keystore.
 
 ```bash
 # The browser the node drives (its own build and tests: unbrowse-browser/)

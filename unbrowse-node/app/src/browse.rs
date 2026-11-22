@@ -634,7 +634,7 @@ fn unnamed_pages(site: &str) -> Option<usize> {
 /// authenticator sign a challenge of its own and carry the assertion off the node.
 pub(crate) fn no_script_near_a_passkey(site: &str, args: &[String]) -> Result<(), String> {
     if runs_script(args) && crate::passkey::holds_scripts(site) {
-        return Err("the node keeps a passkey for this site (or the owner is enrolling one), so no agent script runs on its pages: a script could use the passkey outside the site's own sign-in. Use snapshot, get and click instead; the owner can keep passkeys off this site with `unbrowse-node passkey never <site>`".into());
+        return Err("the node keeps a passkey for this site (or the owner is enrolling one), so no agent script runs on its pages: a script could use the passkey outside the site's own sign-in. Use snapshot, get and click instead".into());
     }
     Ok(())
 }
@@ -741,7 +741,9 @@ pub(crate) fn held_from_scripts() -> String {
 // held page. That is the order a sign-up with a human check takes, either way round: the check met with
 // `unbrowse_challenge` (its steps are hands and its reads the node's) before the fill keeps the tab fillable; a page
 // that may hold a secret is pictured by no one (`page_policy` refuses a `screenshot` there, judged without asking the
-// page), and a picture the check tool takes is read once more at its moment ([`may_picture`]).
+// page), and a picture the check tool takes is read once more at its moment ([`may_picture`]). A check the submit
+// itself puts up comes after the fill, on a page holding the password masked in its field: it is met with a snapshot
+// and a click on its box, hands and the node's own read, with no picture.
 
 /// What the node reads of a page to say whether a picture of it could show a secret: the page's text, the value of
 /// every field that paints its value (any but a hidden one, or a password box still masked), in the page and every
@@ -1483,7 +1485,7 @@ pub(crate) fn binary() -> Result<PathBuf, String> {
         .chain(built)
         .flatten()
         .find(|p| p.is_file())
-        .ok_or_else(|| format!("the node's browser program isn't installed: run `{}`, or set UNBROWSE_BROWSER to it", crate::browsers::INSTALL))
+        .ok_or_else(|| "the node's browser program isn't installed: its owner downloads it in the Unbrowse app (Settings, Browser, Download Chrome for Testing)".to_string())
 }
 
 /// A command the node's browser doesn't take, ending with the door that does what it was for (UNB-148). The site's
@@ -1494,7 +1496,7 @@ fn not_taken(verb: &str, host: Option<&str>) -> String {
         "cookies" | "storage" | "state" | "session" => {
             let host = host.filter(|h| !h.is_empty()).unwrap_or("<host>");
             format!(
-                "the node's browser doesn't take {verb}: a site's cookies are the node's session for it, which the owner sets. To sign the node in as the owner, the owner runs `unbrowse-node session import {host}` (or `session forget {host}` to drop it); to sign in here, open the site's sign-in page and fill it"
+                "the node's browser doesn't take {verb}: a site's cookies are the node's session for it, which the owner sets. To sign the node in as its owner, ask them: in the Unbrowse app, Vault, \"Import a site's session\" takes their own sign-in for {host} (and Forget on its row drops it); to sign in here, open the site's sign-in page and fill it"
             )
         }
         _ => format!("the node's browser doesn't take {verb}; it takes {}", COMMANDS.join(", ")),
@@ -2023,6 +2025,9 @@ fn sent_on(said: &serde_json::Value) -> String {
     }
     if said["submitted"].as_bool() == Some(true) {
         told.push_str(", and submitted the form: don't click its button. Take a snapshot to see where the sign-in landed");
+    }
+    if said["checking"].as_bool() == Some(true) {
+        told.push_str(". The form put up a person check when it was sent (a frame of another site over the page), so the password stays masked in its field and the sign-in goes on once the check is met: take a snapshot, click the check's own box by its reference (no picture is taken while the password sits in the page), then take a snapshot again. Don't fill it again first");
     }
     if said["cleared"].as_u64().is_some_and(|n| n > 0) {
         told.push_str(". The page still held the secret afterwards (the sign-in didn't go through, or the site showed it back), so the node cleared it from the page");
@@ -5236,6 +5241,32 @@ mod tests {
         assert!(!held_near_a_secret(&args(&["click", "@e1"])));
     }
 
+    /// A check the submit itself puts up stands in front of a sign-in, on the page that holds the password: what meets
+    /// it is a snapshot (its box with a reference, said back with every secret as its name) and a click on that box,
+    /// which a held page takes; a picture of it, as before, is taken by no one.
+    #[test]
+    fn a_check_in_front_of_a_held_sign_in_is_met_by_snapshot_and_click() {
+        let site = "checked.example";
+        FILLED.locked().push((site.into(), "Checked-Pass-77".into(), "vault:checked.example:me".into(), "https://checked.example/login".into()));
+        for meets in [&["snapshot", "-i"][..], &["click", "@e1164"], &["get", "url"]] {
+            assert_eq!(page_policy(site, "1:", &args(meets)), Ok(None), "{meets:?}");
+        }
+        let pictured = page_policy(site, "1:", &args(&["screenshot"])).unwrap_err();
+        assert!(pictured.contains("takes no picture"), "{pictured}");
+        FILLED.locked().retain(|(s, ..)| s != site);
+    }
+
+    /// A fill whose submit put up a person check tells the agent to meet the check, not to fill again: the password
+    /// waits in its field for it. One that cleared the page says that instead.
+    #[test]
+    fn a_fill_waiting_on_a_check_says_to_meet_it() {
+        let waiting = sent_on(&serde_json::json!({ "submitted": true, "cleared": 0, "checking": true }));
+        assert!(waiting.contains("click the check's own box") && waiting.contains("Don't fill it again"), "{waiting}");
+        assert!(!waiting.contains("cleared it"), "{waiting}");
+        let cleared = sent_on(&serde_json::json!({ "submitted": true, "cleared": 1 }));
+        assert!(cleared.contains("cleared it") && !cleared.contains("check's own box"), "{cleared}");
+    }
+
     /// A page holding a secret answers no read of a field's value, an attribute or its markup: those come back in
     /// whatever form the page wrote the secret, which no list of forms covers. Its text and snapshot still go, said
     /// back with references, and a page holding nothing answers every read.
@@ -5372,10 +5403,10 @@ mod tests {
     #[test]
     fn a_refused_command_or_flag_names_the_door_that_works() {
         let err = site_for(&args(&["cookies", "clear"]), Some("https://www.shop.co.uk/cart"), "").unwrap_err();
-        assert!(err.contains("`unbrowse-node session import shop.co.uk`"), "{err}");
-        assert!(err.contains("session forget shop.co.uk"), "{err}");
+        assert!(err.contains("\"Import a site's session\" takes their own sign-in for shop.co.uk"), "{err}");
+        assert!(err.contains("Forget on its row drops it"), "{err}");
         let err = site_for(&args(&["cookies", "get"]), None, "").unwrap_err();
-        assert!(err.contains("`unbrowse-node session import <host>`"), "{err}");
+        assert!(err.contains("their own sign-in for <host>"), "{err}");
         let err = site_for(&args(&["auth", "login"]), Some("a.example"), "").unwrap_err();
         assert!(err.ends_with(&COMMANDS.join(", ")), "another verb still lists what the browser takes: {err}");
         let err = site_for(&args(&["open", "https://example.com", "--executable-path", "/bin/sh"]), None, "").unwrap_err();

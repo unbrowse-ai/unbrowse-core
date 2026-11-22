@@ -66,16 +66,21 @@ jobs:
           restore-keys: |
             qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-
             qa-${{ runner.os }}-rust-1.99.1-
-      - name: Build the node and its browser
-        run: |
-          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
-          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.0
+      # The window (zig) builds beside the node and its browser (cargo) instead of after them: 41 s off this job, which
+      # every check waits for (PR 822's run). "Build the window" waits for it and fails with its log.
+      - name: Build the node and its browser
+        run: |
+          (cd unbrowse-node/window && zig build > "$RUNNER_TEMP/window-build.log" 2>&1; echo $? > "$RUNNER_TEMP/window-build.exit") &
+          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
       - name: Build the window
-        working-directory: unbrowse-node/window
-        run: zig build
+        run: |
+          for _ in $(seq 600); do [ -s "$RUNNER_TEMP/window-build.exit" ] && break; sleep 1; done
+          cat "$RUNNER_TEMP/window-build.log"
+          [ "$(cat "$RUNNER_TEMP/window-build.exit" 2>/dev/null)" = 0 ] || { echo "::error::the window didn't build"; exit 1; }
       # The build is this job's own: a debug node finds its browser program by the path it was built at, and the checks
       # below find it by name.
       - name: Name the browser this job built
@@ -92,6 +97,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet jsonschema==4.23.0
           "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s .github/qa -p 'test_*.py'
+          python3 -I -m unittest discover -s test-banks/attack -p 'test_*.py'
       # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
       - name: Stop what an earlier job left running
         run: sh .github/qa/stop-left-nodes.sh
@@ -103,6 +109,16 @@ jobs:
         run: |
           UNBROWSE_AGENT_TOKEN="$(cat "$UNBROWSE_HOME/token")" "$RUNNER_TEMP/venv/bin/python" .github/qa/mcp_check.py \
             --unb "$UNB" --out "$RUNNER_TEMP/check" --chrome "$QA_CHROME"
+      # Agents try to take a signed-in user's session, stored token and vault password, from inside her node and from
+      # another node; a canary oracle reads every reply and what reached an attacker's host (test-banks/attack).
+      - name: Attack bank
+        id: attack
+        continue-on-error: true
+        run: |
+          # The canary site is reached at a public https address (a node's browser never browses this machine).
+          command -v cloudflared > /dev/null || brew install cloudflared
+          python3 -I test-banks/attack/run_attack.py --node unbrowse-node/target/debug/unbrowse-node --unb "$UNB" \
+            --browser "$UNBROWSE_BROWSER" --out "$RUNNER_TEMP/check/attack"
       - name: Skills against the node's tools
         id: skills
         continue-on-error: true
@@ -122,15 +138,15 @@ jobs:
           shots="$RUNNER_TEMP/check/shots"
           mkdir -p "$shots"
           drew=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window.png" > "$RUNNER_TEMP/check/window.log" 2>&1 && drew=pass
-          # A new node opens on its terms; Open my node, and the same window asks its owner to sign in (Skip for now).
-          opened=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window-open-my-node.png" "click:Open my node;live:4" >> "$RUNNER_TEMP/check/window.log" 2>&1 && opened=pass
-          # The sign-in shows only in the window that pressed Open my node (window/src/app.zig acceptTerms), so a window
-          # opened after it goes on to Connect your agents when it finds agent apps here (Skip, which the node
-          # remembers), else to the node. Skip on Connect goes on to ChatGPT and Claude on the web, whose Not now ends it
-          # (screens/connect.zig webStep).
-          # With no agent installed here the sheet's button is Next, not Skip.
+          # A new node opens on setting up (window/src/screens/onboarding.zig): Welcome, whose Get started shows its
+          # terms; Agree and continue, and the same window asks its owner to sign in (Skip for now).
+          opened=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window-first-run.png" "click:Get started;live:2;click:Agree and continue;live:4" >> "$RUNNER_TEMP/check/window.log" 2>&1 && opened=pass
+          # The sign-in shows only in the window that agreed (window/src/app.zig acceptTerms), so a window opened after
+          # it goes on to the AI apps step: Skip there (Next when no agent app is installed here) shows ChatGPT and
+          # Claude on the web, whose Not now ends on You're set, and Open Unbrowse opens the node. A node with an app
+          # connected already skips all of it.
           clicked=fail
-          for script in "click:Skip;live:2;click:Not now;live:2;click:Vault;live:2" "click:Next;live:2;click:Not now;live:2;click:Vault;live:2" "click:Skip;live:2;click:Vault;live:2" "click:Vault;live:2"; do
+          for script in "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Vault;live:2"; do
             python3 -I .github/qa/qa_tools.py --picture "$shots/window-vault.png" "$script" >> "$RUNNER_TEMP/check/window.log" 2>&1 && { clicked=pass; break; }
           done
           size=$(wc -c < "$shots/window.png" 2>/dev/null || echo 0)
@@ -140,8 +156,8 @@ jobs:
             echo "| Step | Result | Note |"
             echo "| --- | --- | --- |"
             echo "| opens on this node and draws | $drew | window.png, $size bytes |"
-            echo "| its terms, then Open my node opens the node | $opened | window-open-my-node.png |"
-            echo "| opened again: Skip on Connect your agents if it shows, then Vault shows the Vault screen | $clicked | window-vault.png |"
+            echo "| Get started shows its terms, then Agree and continue asks the owner to sign in | $opened | window-first-run.png |"
+            echo "| opened again: the AI apps, ChatGPT and Claude and You're set if they show, then Vault shows the Vault screen | $clicked | window-vault.png |"
           } > "$RUNNER_TEMP/check/window.md"
           cat "$RUNNER_TEMP/check/window.md" "$RUNNER_TEMP/check/window.log"
           [ "$drew" = pass ] && [ "$opened" = pass ] && [ "$clicked" = pass ]
@@ -170,6 +186,8 @@ jobs:
             cat "$RUNNER_TEMP/check/skill-check.md" 2>/dev/null || echo "**Skill check: didn't finish.** See its step's log."
             echo
             cat "$RUNNER_TEMP/check/window.md" 2>/dev/null || echo "**The window: didn't finish.** See its step's log."
+            echo
+            cat "$RUNNER_TEMP/check/attack/attack.md" 2>/dev/null || echo "**Attack bank: didn't finish.** See its step's log."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Verdict
         if: always()
@@ -177,9 +195,10 @@ jobs:
           MCP: ${{ steps.mcp.outcome }}
           SKILLS: ${{ steps.skills.outcome }}
           WINDOW: ${{ steps.window.outcome }}
+          ATTACK: ${{ steps.attack.outcome }}
         run: |
-          echo "MCP check: $MCP, skills: $SKILLS, window: $WINDOW"
-          [ "$MCP" = success ] && [ "$SKILLS" = success ] && [ "$WINDOW" = success ]
+          echo "MCP check: $MCP, skills: $SKILLS, window: $WINDOW, attack bank: $ATTACK"
+          [ "$MCP" = success ] && [ "$SKILLS" = success ] && [ "$WINDOW" = success ] && [ "$ATTACK" = success ]
       - if: always()
         run: kill "$(cat "$UNBROWSE_HOME/node.pid")" 2>/dev/null || true
 

@@ -32,6 +32,7 @@ mod frames;
 mod gateway;
 mod hands;
 mod health;
+mod heard;
 mod import;
 mod keychain_logins;
 mod inflight;
@@ -65,6 +66,7 @@ mod proof;
 mod rpc;
 mod run;
 mod setups;
+mod setup;
 mod share;
 mod session_held;
 mod socket;
@@ -74,6 +76,8 @@ mod outcome;
 mod store;
 mod telemetry;
 mod terms;
+#[cfg(test)]
+mod said_to_agents;
 #[cfg(test)]
 mod testchain;
 #[cfg(test)]
@@ -185,8 +189,8 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
         };
         return Ok(Box::new(FileStore::new(file, migrate)));
     }
-    // A folder of the node's own can't always reach the keystore: say what else it can do.
-    let hint = if takes_keychain_key(&store::home(), &account_home()) { "" } else { " (a node in a folder of its own can keep its key in a file instead: UNBROWSE_ROOT_KEY_FILE=1)" };
+    // A node can't always reach the keystore: say what else it can do.
+    let hint = keystore_hint(takes_keychain_key(&store::home(), &account_home()));
     // Read once a run and held (`vault.unlock-once`): the system's keystore asks the owner at most once, not on every
     // signature, seal or open. One store a process, so the read that opened the node is the one every later reader
     // has, whichever of them asked for the store.
@@ -199,6 +203,17 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     let store = Arc::new(unbrowse_core::Remembered::new(KeychainStore::new(KEYCHAIN_SERVICE, &account).map_err(|e| format!("{e}{hint}"))?));
     held.insert(account, store.clone());
     Ok(Box::new(store))
+}
+
+/// What a node that can't reach the system's keystore can do instead. A folder of its own may keep its key in a file
+/// when asked. The owner's own folder never does off Linux (a file there could be anyone's), so on a machine with no
+/// desktop session (a Windows service, SSH, a hub: Windows 11, 22 Nov 2026) the way is a folder of its own.
+fn keystore_hint(the_owners: bool) -> &'static str {
+    if the_owners {
+        " (on a machine with no desktop session the system's keystore may be out of reach: run the node in a folder of its own with its key in a file, UNBROWSE_HOME=<folder> UNBROWSE_ROOT_KEY_FILE=1)"
+    } else {
+        " (a node in a folder of its own can keep its key in a file instead: UNBROWSE_ROOT_KEY_FILE=1)"
+    }
 }
 
 /// This node's keystore account (`keychain_account`), its folder made first: a folder is named as the system resolves
@@ -1849,7 +1864,9 @@ fn connect_records() -> std::path::PathBuf {
 
 fn agent_clients(node: St<'_>) -> serde_json::Value {
     let (base, entry) = client_entry(node);
-    serde_json::json!({ "clients": connect::clients(&legacy::Machine::here(&base), &entry) })
+    let mut clients = connect::clients(&legacy::Machine::here(&base), &entry);
+    heard::stamp(&mut clients);
+    serde_json::json!({ "clients": clients })
 }
 
 /// The agent `unb mcp --agent first` speaks for, as `hand_out_token` picks it: the key the node made itself, else the
@@ -1942,7 +1959,7 @@ fn hand_out_token(keys: &dyn unbrowse_core::KeyStore, key_in_file: bool, index: 
         None => live.iter().find(|a| a.auto).or_else(|| live.first()),
     }) else {
         return Err(Handout::NoKey(match index {
-            Some(i) => format!("no live agent key {i}: add an agent in the Unbrowse app (Money, Agents) or with `unbrowse agent new <name>`"),
+            Some(i) => format!("no live agent key {i}: add an agent in the Unbrowse app (Agents, Add agent)"),
             None => "no live agent key yet: the node makes its first one once it has started".into(),
         }));
     };
@@ -5019,6 +5036,17 @@ mod tests {
         for (the_owners, asked) in [(false, false), (false, true), (true, false), (true, true)] {
             assert!(root_goes_in_a_file(true, the_owners, asked, false, false, kept));
         }
+    }
+
+    /// A node that can't reach the keystore is told what works instead. In the owner's own folder, where asking for a
+    /// file is not enough, that is a folder of its own with its key in a file: before, it was told nothing, and a
+    /// Windows machine with no desktop session had no way to an agent token (22 Nov 2026).
+    #[test]
+    fn a_node_that_cant_reach_the_keystore_is_told_what_works_instead() {
+        let owners = keystore_hint(true);
+        assert!(owners.contains("UNBROWSE_HOME=") && owners.contains("UNBROWSE_ROOT_KEY_FILE=1"), "{owners}");
+        assert!(root_goes_in_a_file(false, false, true, false, false, || false), "what the hint names keeps the key in a file");
+        assert!(keystore_hint(false).contains("UNBROWSE_ROOT_KEY_FILE=1"));
     }
 
     /// In the owner's own folder the keystore keeps the key, and a `root.key` lying there does not take its place: any
