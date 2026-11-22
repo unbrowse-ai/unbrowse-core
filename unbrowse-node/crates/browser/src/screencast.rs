@@ -459,7 +459,11 @@ mod tests {
         let mut k = vec![0xFF, 0xD8, 0x00, 0x00];
         k.extend_from_slice(&tiny_jpeg(7, 8)[2..]);
         assert_eq!(jpeg_size(&k), Some((7, 8)));
-        assert_eq!(due(Some(Instant::now()), Instant::now()), false);
+        // A segment is skipped by its own length: bytes inside it, a stray FF among them, are not markers.
+        let mut m = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x06, 0x00, 0x00, 0x00, 0xFF];
+        m.extend_from_slice(&tiny_jpeg(70, 80)[8..]);
+        assert_eq!(jpeg_size(&m), Some((70, 80)));
+        assert!(!due(Some(Instant::now()), Instant::now()));
     }
 
     fn settle_replies(method: &str) -> Result<Value, String> {
@@ -610,6 +614,8 @@ mod tests {
             b.push.send(json!({"method": "Noise.event", "params": {"i": i}}).to_string()).unwrap();
         }
         b.push.send(frame_msg(&png(8, 9), 2, 3.0).to_string()).unwrap();
+        // Let all of it arrive before anyone reads: the buffer overflows, the reader is told it fell behind.
+        tokio::time::sleep(Duration::from_millis(800)).await;
         cast.pump(&b.client, "S1", Duration::from_millis(1500)).await;
         assert_eq!(got.try_recv().map(|f| (f.width, f.height)).ok(), Some((8, 9)));
     }
