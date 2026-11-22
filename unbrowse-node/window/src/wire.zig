@@ -784,6 +784,7 @@ pub const Remote = struct {
     public: bool = false,
     gateway: []const u8 = "",
     url: ?[]const u8 = null,
+    account_link: ?[]const u8 = null,
     peer: ?[]const u8 = null,
     keys: []const Agent = &.{},
 };
