@@ -49,6 +49,8 @@ pub(crate) struct Ask {
     children: Mutex<Vec<Arc<Ask>>>,
     /// What a batch's work has answered so far: what a still-working reply of the batch says (`so_far`).
     so_far: Mutex<Option<Value>>,
+    /// The words its caller asked with (`session_held::callers_words`): what an answer collected later leaves as it is.
+    words: Mutex<Vec<String>>,
 }
 
 /// How long `unbrowse_do` waits for its work before it answers still working, when the call says no `wait_ms`:
@@ -101,6 +103,7 @@ impl Ask {
             wall: Mutex::new(WALL),
             children: Mutex::default(),
             so_far: Mutex::default(),
+            words: Mutex::default(),
         });
         ask.write(json!({ "event": "started", "tool": tool }));
         LIVE.locked().push(ask.clone());
@@ -167,8 +170,25 @@ impl Ask {
         });
     }
 
-    /// `child` is the ask of a page this batch's work asked for: it replies when the batch does, if not before.
+    /// Keeps `words`, which its caller asked with, beside those it has.
+    pub(crate) fn hear(&self, words: &[String]) {
+        let mut kept = self.words.locked();
+        for w in words {
+            if !kept.contains(w) {
+                kept.push(w.clone());
+            }
+        }
+    }
+
+    /// The words its callers asked with.
+    pub(crate) fn words(&self) -> Vec<String> {
+        self.words.locked().clone()
+    }
+
+    /// `child` is the ask of a page this batch's work asked for: it replies when the batch does, if not before. It
+    /// takes the batch's words, which asked for its page.
     pub(crate) fn adopt(&self, child: Arc<Ask>) {
+        child.hear(&self.words());
         // Under the batch's own lock: a batch replying now takes the child with it, or has replied before it came.
         let st = self.state.locked();
         if st.replied {
@@ -463,6 +483,11 @@ pub(crate) async fn heard(ask: &Arc<Ask>, mut done: tokio::sync::watch::Receiver
     r
 }
 
+/// The words the callers of the ask `id` of `agent` asked with, while its answer is kept: none for another agent's ask.
+pub(crate) fn words_of(agent: &str, id: &str) -> Vec<String> {
+    DOING.locked().iter().find(|d| d.ask.id == id && d.agent == agent).map(|d| d.ask.words()).unwrap_or_default()
+}
+
 /// The answer kept for the ask `id` of `agent`, waited for within `wait` while its work goes on.
 pub(crate) async fn collect(agent: &str, id: &str, wait: std::time::Duration) -> Result<Value, crate::outcome::Failed> {
     forget_kept(std::time::Instant::now());
@@ -565,6 +590,23 @@ pub(crate) mod tests {
         let fresh = enlist("agent-a", key, || Ask::begin("unbrowse_do"));
         assert_ne!(fresh.ask.id, first.ask.id, "the given-up ask is not handed on");
         assert!(fresh.starter.is_some(), "the new caller's work starts");
+    }
+
+    /// The run that exposed it: a batch asked Amazon for "b550m" and its answer, collected later by its ask, came back
+    /// with the search word as `{session}`. An ask keeps the words its caller asked with, a batch's page takes the
+    /// batch's, and an answer collected by its ask is spared them; another agent's ask gives none.
+    #[test]
+    fn an_answer_collected_later_keeps_the_words_its_caller_asked_with() {
+        let home = crate::store::scratch_home("asks-words");
+        crate::store::use_home(&home);
+        let batch = enlist("agent-a", "do|pages|b550m".to_string(), || Ask::begin("unbrowse_do"));
+        batch.ask.hear(&["https://www.amazon.sg/s?k=b550m".to_string(), "b550m".to_string()]);
+        let page = enlist("agent-a", "do|https://www.amazon.sg/s?k=b550m|boards".to_string(), || Ask::begin("unbrowse_do"));
+        batch.ask.adopt(page.ask.clone());
+        for id in [&batch.ask.id, &page.ask.id] {
+            assert!(words_of("agent-a", id).contains(&"b550m".to_string()), "{id}");
+            assert!(words_of("agent-b", id).is_empty(), "another agent's ask gives none: {id}");
+        }
     }
 
     /// The run that exposed it: two asks of one page at once wrote their lines into each other, a character at a time,
