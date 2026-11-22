@@ -202,6 +202,27 @@ class QaWorkflowTest(unittest.TestCase):
         self.assertIn("passed", needs_of(WORKFLOW.read_text(), "dashboard"))
 
 
+class OnePlaceJobTest(unittest.TestCase):
+    """QA's place job hands out the Mac once for the whole run, the slice included (UNB-235): gate-bank.yml's own place
+    job skips the run it is in, so it put the slice on the Mac beside Claude QA's shard 4 (dispatch 44948600956)."""
+
+    def test_the_slice_is_placed_by_qa_and_handed_to_the_gate_bank(self):
+        text = WORKFLOW.read_text()
+        self.assertIn("place_jobs.py slice=mac ", text)
+        self.assertIn("      slice: ${{ steps.place.outputs.slice }}\n", text)
+        bank = text.split("\n  bank:\n", 1)[1].split("\n  report:\n", 1)[0]
+        self.assertIn("runs_on: ${{ needs.place.outputs.slice }}", bank)
+        self.assertIn("place", needs_of(text, "bank"))
+        gate = WORKFLOW.with_name("gate-bank.yml").read_text().split("\n  place:\n", 1)[1].split("\n  bank:\n", 1)[0]
+        self.assertIn("PLACED: ${{ inputs.runs_on }}", gate)
+        self.assertIn('echo "bank=$PLACED" >> "$GITHUB_OUTPUT"', gate)
+        self.assertIn("python3 -I .github/scripts/place_jobs.py bank=mac", gate)
+
+    def test_only_the_nightly_run_uses_the_mac(self):
+        # A push has 15 minutes; the Mac took 9 min 36 s to download the build on dispatch 44948600956.
+        self.assertIn("MAC_POOL: ${{ github.event_name == 'schedule' && vars.MAC_RUNNER || '' }}", WORKFLOW.read_text())
+
+
 def scrub_head(text):
     """The Scrub step's lines that pick up the agent's report, up to the cost: shell only, safe to run in a temp dir."""
     block = text.split("- name: Scrub the report", 1)[1].split("run: |\n", 1)[1]

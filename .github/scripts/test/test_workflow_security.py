@@ -46,7 +46,9 @@ def _evaluate(expr, draft, same_repo):
 SAME_REPO_GUARD = "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
 # A job reaches the pool only through its workflow's `place` job (.github/scripts/place_jobs.py), which hands out a free
 # local runner and otherwise a Blacksmith machine. Such a job can be on the pool, so it is held to every pool rule.
-PLACED = re.compile(r"^\$\{\{ fromJSON\(needs\.place\.outputs\.(\w+)\) \}\}$")
+# A placed job reads its place job's output, by name, or (a matrix of shards, UNB-235) by a name made of a prefix and
+# each matrix row's value: `needs.place.outputs[format('qa{0}', matrix.shard)]` reads qa1, qa2, ...
+PLACED = re.compile(r"^\$\{\{ fromJSON\(needs\.place\.outputs(?:\.(\w+)|\[format\('(\w+)\{0\}', matrix\.(\w+)\)\])\) \}\}$")
 # Hosted machines: Blacksmith's and GitHub's. Every other job (build, unit, lint, coverage) runs on one of these.
 HOSTED = re.compile(r"^(blacksmith-\d+vcpu-(ubuntu-\d{4}(-arm)?|macos-[\w.]+|windows-\d{4})|ubuntu-[\d.]+(-arm)?|macos-[\d.]+|windows-\d{4})$")
 # Environments holding the keys that sign what users install, or publish it.
@@ -64,6 +66,17 @@ def _runners(job):
         rows = ((job.get("strategy") or {}).get("matrix") or {}).get("include") or []
         return [row.get("runner") for row in rows]
     return [runs_on]
+
+
+def _placed_outputs(job):
+    """The place job outputs a placed job reads: one name, or one per matrix row. None when it isn't placed."""
+    m = PLACED.match(str(job.get("runs-on")))
+    if not m:
+        return None
+    if m.group(1):
+        return [m.group(1)]
+    rows = ((job.get("strategy") or {}).get("matrix") or {}).get("include") or []
+    return [f"{m.group(2)}{row.get(m.group(3))}" for row in rows] or [None]
 
 
 def _on_the_pool(runner):
@@ -580,10 +593,11 @@ class WorkflowSecurityTest(unittest.TestCase):
                 for runner in _runners(job):
                     if runner is None and "uses" in job:
                         continue
-                    m = PLACED.match(str(runner))
-                    if m:
+                    names = _placed_outputs(job) if PLACED.match(str(runner)) else None
+                    if names:
                         placed += 1
-                        self.assertIn(m.group(1), outputs, f"{where}: its workflow's place job has no output for it")
+                        for out in names:
+                            self.assertIn(out, outputs, f"{where}: its workflow's place job has no output for it")
                         needs = job.get("needs") or []
                         self.assertIn("place", [needs] if isinstance(needs, str) else needs, f"{where}: needs place")
                     else:
