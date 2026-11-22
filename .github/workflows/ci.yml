@@ -564,6 +564,8 @@ jobs:
           powershell -NoProfile -Command "(Get-Item '$(cygpath -w "$chrome")').VersionInfo.ProductVersion"
           cargo test --locked --test system_chrome_debugger -- --ignored --nocapture
           cargo test --locked --lib -- --ignored --nocapture a_real_chrome_on_a_port
+          # Whether a process is alive, asked of Windows itself: the unit tests elsewhere run on macOS and Linux only.
+          cargo test --locked --lib -- --nocapture a_live_launchers_record_is_kept_on_every_system
       # Agents as an OS user of their own, for real: the user is made, reads none of the owner's secrets, runs a
       # program with its own token, and is removed.
       - name: Agents' OS user, end to end
