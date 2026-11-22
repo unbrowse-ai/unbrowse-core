@@ -202,6 +202,7 @@ fn take(page: &mut CdpPage, act: &Act) -> Result<(), String> {
     match act {
         Act::Click(x, y) => page.click(*x, *y)?,
         Act::Drag(from, to) => page.drag(*from, *to)?,
+        Act::Hold(x, y, ms) => page.hold(*x, *y, *ms)?,
         Act::Type(text) => page.type_text(text)?,
         Act::Press(key) => page.press(key)?,
         Act::Wait(ms) => page.settle(*ms),
@@ -444,6 +445,16 @@ impl Page for CdpPage {
         std::thread::sleep(std::time::Duration::from_millis(150));
         self.send("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x1, "y": y1, "button": "left", "buttons": 0, "clickCount": 1 }))?;
         self.settle(300);
+        Ok(())
+    }
+
+    fn hold(&mut self, x: f64, y: f64, ms: u64) -> Result<(), String> {
+        self.send("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y }))?;
+        self.send("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 }))?;
+        // Held for the time named: the button fills while it is pressed, and lets the page on once full.
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        self.send("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 }))?;
+        self.settle(500);
         Ok(())
     }
 
@@ -703,7 +714,7 @@ mod gate_tests {
         let _home = crate::store::scratch_home("challenge-any-hold");
         crate::payhold::seal_for_tests();
         crate::payhold::begin("checkout-waiting.example", &[]).unwrap();
-        for a in [Act::Click(10.0, 10.0), Act::Drag((1.0, 1.0), (50.0, 1.0)), Act::Type("hello".into()), Act::Press("Enter".into())] {
+        for a in [Act::Click(10.0, 10.0), Act::Drag((1.0, 1.0), (50.0, 1.0)), Act::Hold(10.0, 10.0, 500), Act::Type("hello".into()), Act::Press("Enter".into())] {
             let why = act("agent", "unrelated.example", "s1", a).unwrap_err();
             assert!(why.contains("waiting for the owner"), "{why}");
         }
