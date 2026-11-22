@@ -359,6 +359,8 @@ pub const AgentClient = struct {
     note: ?[]const u8 = null,
     /// Set up per project (ElizaOS): named with how, never ticked or written.
     manual: bool = false,
+    /// When the app last reached the node (unix seconds), by the name it gives at MCP initialize: null until it has.
+    heard: ?f64 = null,
 };
 pub const AgentClients = struct { clients: []const AgentClient = &.{} };
 

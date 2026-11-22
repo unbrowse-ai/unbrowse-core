@@ -32,7 +32,10 @@ fn step(id: &str, done: bool, optional: bool, said: String, does: Option<&str>) 
 fn apps(node: &Arc<Node>) -> Vec<connect::Status> {
     let base = format!("http://127.0.0.1:{}", node.info.api_port);
     let entry = connect::entry(std::path::Path::new(&crate::agents::unb_program()), &base);
-    connect::clients(&legacy::Machine::here(&base), &entry).into_iter().filter(|c| c.found && !c.manual).collect()
+    let mut found: Vec<connect::Status> =
+        connect::clients(&legacy::Machine::here(&base), &entry).into_iter().filter(|c| c.found && !c.manual).collect();
+    crate::heard::stamp(&mut found);
+    found
 }
 
 /// The names in `list`, said as a list: "Cursor, Codex and opencode".
@@ -41,6 +44,16 @@ fn names(list: &[&str]) -> String {
         [] => String::new(),
         [one] => one.to_string(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// What the apps step adds about the connected apps that haven't reached the node yet (`quiet`, of `connected` in all):
+/// an app connected but never opened since doesn't use Unbrowse until it starts again.
+fn quiet_said(quiet: &[&str], connected: usize) -> String {
+    match quiet.len() {
+        0 => String::new(),
+        n if n == connected => "; none has reached it yet: open one to start it".into(),
+        _ => format!("; not heard from yet: {}", names(quiet)),
     }
 }
 
@@ -75,16 +88,18 @@ pub fn status(node: &Arc<Node>) -> Value {
     let found = apps(node);
     let connected: Vec<&str> = found.iter().filter(|c| c.connected).map(|c| c.name).collect();
     let waiting: Vec<&str> = found.iter().filter(|c| !c.connected).map(|c| c.name).collect();
+    let quiet: Vec<&str> = found.iter().filter(|c| c.connected && c.heard.is_none()).map(|c| c.name).collect();
+    let said: String = match (connected.is_empty(), waiting.is_empty()) {
+        (true, true) => "no agent app found on this computer".into(),
+        (false, true) => format!("connected: {}", names(&connected)),
+        (true, false) => format!("found, not connected yet: {}", names(&waiting)),
+        (false, false) => format!("connected: {}; not yet: {}", names(&connected), names(&waiting)),
+    };
     steps.push(step(
         "apps",
         waiting.is_empty(),
         true,
-        match (connected.is_empty(), waiting.is_empty()) {
-            (true, true) => "no agent app found on this computer".into(),
-            (false, true) => format!("connected: {}", names(&connected)),
-            (true, false) => format!("found, not connected yet: {}", names(&waiting)),
-            (false, false) => format!("connected: {}; not yet: {}", names(&connected), names(&waiting)),
-        },
+        said + &quiet_said(&quiet, connected.len()),
         Some("connect_apps"),
     ));
 
