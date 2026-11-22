@@ -5737,3 +5737,7 @@ mod order_tests {
         assert!(!said.contains("4242 4242"), "{said}");
     }
 }
+
+#[cfg(test)]
+#[path = "browse_cov_tests.rs"]
+mod browse_cov_tests;
