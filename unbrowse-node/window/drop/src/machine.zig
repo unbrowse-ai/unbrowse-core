@@ -1,5 +1,7 @@
-//! Drop's states (§2) and what moves it between them (§5, §7), against the mocked node (mock.zig). Pure: time
-//! comes in as `now` (ms) with every event and tick, so the tests drive it frame by frame and the panel draws it.
+//! Drop's states (§2) and what moves it between them (§5, §7). Pure: time comes in as `now` (ms) with every event and
+//! tick, so the tests drive it frame by frame and the panel draws it. The node is either mocked (mock.zig: the demo,
+//! `--mock`, the tests) or live (`Options.live`): then every request is an effect the host carries out (`load_routes`,
+//! `search`, `call`) and every answer an event (`routes`, `searched`, `answered`) read through node.zig.
 //!
 //! Two things make a state: the `phase` (hidden S0, dropping S1, open, dismissing S11) and, while open, the
 //! content `state` (S2–S15; S7 only ever passes through). `code()` names the spec's state.
@@ -8,6 +10,7 @@ const spec = @import("spec.zig");
 const motion = @import("motion.zig");
 const mock = @import("mock.zig");
 const views = @import("views.zig");
+const node = @import("node.zig");
 const json = std.json;
 
 pub const Route = mock.Route;
@@ -52,7 +55,18 @@ pub const Effect = union(enum) {
     /// The panel's window should show / hide (start and end of S1 / S11).
     show,
     hide,
+    /// Live: read the owner's routes (owner command `routes`); the answer comes back as `.routes`.
+    load_routes,
+    /// Live: the network's rows for `Drop.q()`; the answer comes back as `.searched` with this number.
+    search: u32,
+    /// Live: run what `Drop.ask()` says; the answer comes back as `.answered` with this number.
+    call: u32,
+    /// Live: start the node (S15's Start); the host then reads the routes again, and sends them as `.routes`.
+    start_node,
 };
+
+/// One answer from the node: status 0 when nothing answered. The machine copies what it keeps; the host frees `body`.
+pub const Reply = struct { status: u16, body: []const u8 };
 
 pub const Event = union(enum) {
     hotkey,
@@ -92,6 +106,10 @@ pub const Event = union(enum) {
     click_row: usize,
     /// The notification for a finished call was clicked: open at its result.
     open_result,
+    /// Live: the node's answers to `load_routes`, `search` and `call`.
+    routes: Reply,
+    searched: struct { seq: u32, reply: Reply },
+    answered: struct { seq: u32, reply: Reply },
 };
 
 /// Heights of the panel's parts, in points: the panel draws to these, and `targetHeight` adds them up.
@@ -126,6 +144,8 @@ pub const Options = struct {
     /// Nothing answers on 127.0.0.1:7788 (S15 at open).
     node_down: bool = false,
     screen_h: f32 = 800,
+    /// Calls the node's own routes (node.zig) instead of the mocked ones.
+    live: bool = false,
 };
 
 const max_fields = 8;
@@ -190,7 +210,7 @@ pub const Drop = struct {
     fields_buf: [views.max_fields]views.Field = undefined,
     picked: ?views.Picked = null,
     view: views.View = .empty,
-    remembered: [16]struct { id: []const u8, view: views.View } = undefined,
+    remembered: [16]struct { id: [80]u8, len: usize, view: views.View } = undefined,
     n_remembered: usize = 0,
     result_at: f64 = -1e9,
     rec_sel: ?usize = null,
@@ -207,13 +227,99 @@ pub const Drop = struct {
     copy_buf: [4096]u8 = undefined,
     notify_buf: [160]u8 = undefined,
 
+    // ---- the routes: mocked, or the node's (live) ----
+
+    /// The owner's routes, and the network's for the query (S4).
+    own: []const Route = &mock.own,
+    network: []const Route = &mock.network,
+    /// The sites a 409 named (S15).
+    sites: []const []const u8 = &mock.several_sites,
+    /// Seconds since the epoch, for "2 h ago": the host sets it before each event (live), mocked otherwise.
+    now_unix: i64 = mock.now_unix,
+    /// Live: the owner's routes have come at least once (until then S2 shows no "No routes yet").
+    routes_known: bool = true,
+    routes_arena: std.heap.ArenaAllocator,
+    net_arena: std.heap.ArenaAllocator,
+    /// Live: the chosen route, copied out of the lists (they're replaced as the node answers).
+    route_arena: std.heap.ArenaAllocator,
+    route_copy: Route = .{ .id = "", .site = "", .what = "", .path = "" },
+    /// The run in goal mode: Run again asks the goal again.
+    goal_run: bool = false,
+    /// Numbers of the latest call and search: an answer to an older one is dropped.
+    seq: u32 = 0,
+    net_seq: u32 = 0,
+    goal_buf: [256]u8 = undefined,
+    goal_len: usize = 0,
+    url_buf: [512]u8 = undefined,
+    url_len: usize = 0,
+    ask_buf: [128]u8 = undefined,
+    ask_len: usize = 0,
+    names_buf: [4096]u8 = undefined,
+
     pub fn init(gpa: std.mem.Allocator, opts: Options) Drop {
-        return .{ .gpa = gpa, .opts = opts, .arena = .init(gpa) };
+        var d: Drop = .{ .gpa = gpa, .opts = opts, .arena = .init(gpa), .routes_arena = .init(gpa), .net_arena = .init(gpa), .route_arena = .init(gpa) };
+        if (opts.live) {
+            d.own = &.{};
+            d.network = &.{};
+            d.sites = &.{};
+            d.routes_known = false;
+        }
+        return d;
     }
 
     pub fn deinit(d: *Drop) void {
         d.arena.deinit();
+        d.routes_arena.deinit();
+        d.net_arena.deinit();
+        d.route_arena.deinit();
         d.tries.deinit(d.gpa);
+    }
+
+    /// What the host sends for call `seq` (live): the route, the form's values, the goal.
+    pub fn ask(d: *const Drop, values: *[max_fields][]const u8) node.Ask {
+        const r = d.route orelse &d.route_copy;
+        for (r.inputs, 0..) |_, i| if (i < max_fields) {
+            values[i] = d.value(i);
+        };
+        var a: node.Ask = .{ .route = r, .values = values[0..@min(r.inputs.len, max_fields)] };
+        if (d.goal_run) {
+            a.goal = d.goal_buf[0..d.goal_len];
+            a.url = d.url_buf[0..d.url_len];
+        }
+        a.ask = d.ask_buf[0..d.ask_len];
+        return a;
+    }
+
+    /// Live: `r` copied into Drop's own memory, so it outlives the list it came from.
+    fn hold(d: *Drop, r: *const Route) *const Route {
+        if (!d.opts.live or r == &d.route_copy) return r;
+        var next: std.heap.ArenaAllocator = .init(d.gpa);
+        d.route_copy = copyRoute(next.allocator(), r.*) catch r.*;
+        d.route_arena.deinit();
+        d.route_arena = next;
+        return &d.route_copy;
+    }
+
+    fn copyRoute(a: std.mem.Allocator, r: Route) !Route {
+        var c = r;
+        c.id = try a.dupe(u8, r.id);
+        c.site = try a.dupe(u8, r.site);
+        c.what = try a.dupe(u8, r.what);
+        c.path = try a.dupe(u8, r.path);
+        c.contributor = try a.dupe(u8, r.contributor);
+        c.link = try a.dupe(u8, r.link);
+        c.result = try a.dupe(u8, r.result);
+        const ins = try a.alloc(mock.Input, r.inputs.len);
+        for (r.inputs, ins) |in, *o| {
+            o.* = in;
+            o.name = try a.dupe(u8, in.name);
+            if (in.default) |df| o.default = try a.dupe(u8, df);
+            const opts = try a.alloc([]const u8, in.options.len);
+            for (in.options, opts) |x, *y| y.* = try a.dupe(u8, x);
+            o.options = opts;
+        }
+        c.inputs = ins;
+        return c;
     }
 
     // ---- naming ----
@@ -328,6 +434,8 @@ pub const Drop = struct {
         d.h_to = d.targetHeight();
         d.h_at = now;
         d.push(.show);
+        // Live: the routes as the node has them now (they change as the owner learns and runs them).
+        if (d.opts.live) d.push(.load_routes);
     }
 
     fn reset(d: *Drop, now: f64) void {
@@ -377,6 +485,9 @@ pub const Drop = struct {
             },
             .open_result => if (d.phase == .hidden or d.phase == .dismissing) d.open(now, true),
             .focus_lost, .click_outside => d.dismiss(now),
+            .routes => |r| d.gotRoutes(r, now),
+            .searched => |r| d.gotSearch(r.seq, r.reply, now),
+            .answered => |r| d.gotAnswer(r.seq, r.reply, now),
             else => if (d.phase == .open or d.phase == .dropping) d.key(ev, now),
         }
     }
@@ -482,18 +593,21 @@ pub const Drop = struct {
     }
 
     fn remember(d: *Drop, id: []const u8, v: views.View) void {
-        for (d.remembered[0..d.n_remembered]) |*m| if (std.mem.eql(u8, m.id, id)) {
+        for (d.remembered[0..d.n_remembered]) |*m| if (std.mem.eql(u8, m.id[0..m.len], id)) {
             m.view = v;
             return;
         };
-        if (d.n_remembered < d.remembered.len) {
-            d.remembered[d.n_remembered] = .{ .id = id, .view = v };
+        if (d.n_remembered < d.remembered.len and id.len <= 80) {
+            const m = &d.remembered[d.n_remembered];
+            @memcpy(m.id[0..id.len], id);
+            m.len = id.len;
+            m.view = v;
             d.n_remembered += 1;
         }
     }
 
     fn rememberedView(d: *const Drop, id: []const u8) ?views.View {
-        for (d.remembered[0..d.n_remembered]) |m| if (std.mem.eql(u8, m.id, id)) return m.view;
+        for (d.remembered[0..d.n_remembered]) |*m| if (std.mem.eql(u8, m.id[0..m.len], id)) return m.view;
         return null;
     }
 
@@ -607,6 +721,7 @@ pub const Drop = struct {
                     .route => d.choose(row.route.?, now),
                     .ask => d.goal(now, ""),
                     .teach => {
+                        d.keepGoal(d.q());
                         d.teach = true;
                         d.qlen = 0;
                     },
@@ -642,11 +757,25 @@ pub const Drop = struct {
                 const row = rs[@min(d.sel, rs.len - 1)];
                 switch (row.kind) {
                     .start => {
-                        d.node_start_at = now + mock.node_start_ms;
+                        if (d.node_start_at != null) return;
+                        if (d.opts.live) {
+                            // Done when the routes come back (`gotRoutes`).
+                            d.node_start_at = std.math.inf(f64);
+                            d.push(.start_node);
+                        } else d.node_start_at = now + mock.node_start_ms;
                         d.setThread(.travel, now);
                     },
                     .try_again => d.run(now),
                     .site => {
+                        if (d.opts.live) {
+                            var ub: [512]u8 = undefined;
+                            const url = std.fmt.bufPrint(&ub, "https://{s}/", .{row.site}) catch return;
+                            d.keepUrl(url);
+                            d.goal_site = d.url_buf["https://".len .. d.url_len - 1];
+                            d.goal_run = true;
+                            d.startCall(d.route orelse &d.route_copy, now, true);
+                            return;
+                        }
                         d.goal_site = row.site;
                         d.startCall(&mock.goal, now, true);
                     },
@@ -664,8 +793,10 @@ pub const Drop = struct {
 
     /// S7: a route chosen → S6 if it needs inputs (always for a write, which runs only on ⌘↵), else S14 for a
     /// paid network route, else S8.
-    fn choose(d: *Drop, r: *const Route, now: f64) void {
+    fn choose(d: *Drop, chosen: *const Route, now: f64) void {
+        const r = d.hold(chosen);
         d.route = r;
+        d.goal_run = false;
         d.paid_ok = false;
         d.field = 0;
         for (r.inputs, 0..) |in, i| {
@@ -688,11 +819,31 @@ pub const Drop = struct {
     fn run(d: *Drop, now: f64) void {
         const r = d.route orelse return;
         if (r.network and r.fee > 0 and !d.paid_ok) return d.set(.s14_paid, now);
-        d.startCall(r, now, false);
+        d.startCall(r, now, d.goal_run);
+    }
+
+    fn keepGoal(d: *Drop, s: []const u8) void {
+        d.goal_len = @min(s.len, d.goal_buf.len);
+        @memcpy(d.goal_buf[0..d.goal_len], s[0..d.goal_len]);
+    }
+
+    fn keepUrl(d: *Drop, s: []const u8) void {
+        d.url_len = @min(s.len, d.url_buf.len);
+        @memcpy(d.url_buf[0..d.url_len], s[0..d.url_len]);
     }
 
     fn goal(d: *Drop, now: f64, url: []const u8) void {
-        _ = url;
+        if (d.opts.live) {
+            // "Teach it from a page" kept the goal's words when it asked for the address.
+            if (!d.teach) d.keepGoal(d.q());
+            d.keepUrl(url);
+            d.goal_site = "";
+            d.goal_run = true;
+            d.route_copy = .{ .id = "", .site = views.host(d.url_buf[0..d.url_len]), .what = "Ask the node", .path = "" };
+            d.route = &d.route_copy;
+            d.startCall(&d.route_copy, now, true);
+            return;
+        }
         d.goal_site = "";
         d.route = &mock.goal;
         // A goal several sites answer: `do` answers 409 with the sites (S15).
@@ -706,16 +857,25 @@ pub const Drop = struct {
 
     fn startCall(d: *Drop, r: *const Route, now: f64, is_goal: bool) void {
         d.route = r;
-        d.call = .{ .route = r, .started = now, .due = now + @as(f64, @floatFromInt(r.ms)), .goal = is_goal };
         d.clearResult();
         d.setThread(.travel, now);
         d.set(.s8_running, now);
+        if (d.opts.live) {
+            // The node answers when it's done: no timer here (`gotAnswer`).
+            d.ask_len = 0;
+            d.seq +%= 1;
+            d.call = .{ .route = r, .started = now, .due = std.math.inf(f64), .goal = is_goal };
+            d.push(.{ .call = d.seq });
+            return;
+        }
+        d.call = .{ .route = r, .started = now, .due = now + @as(f64, @floatFromInt(r.ms)), .goal = is_goal };
     }
 
     fn handOff(d: *Drop, now: f64) void {
         const r = d.route orelse return;
         d.push(.{ .open_window = r.id });
-        d.window_done_at = now + mock.window_done_ms;
+        // Live: the window doesn't report back; the owner runs it again from Drop once signed in there.
+        if (!d.opts.live) d.window_done_at = now + mock.window_done_ms;
         d.dismiss(now);
     }
 
@@ -732,13 +892,13 @@ pub const Drop = struct {
                 for (p.records, 0..) |rec, i| {
                     if (d.rec_sel != null and d.rec_sel.? != i) continue;
                     if (rec != .object) continue;
-                    for (fl, 0..) |f, j| if (views.get(rec.object, f.path)) |v| if (views.format(v, f.kind, mock.now_unix, &tmp)) |s| {
+                    for (fl, 0..) |f, j| if (views.get(rec.object, f.path)) |v| if (views.format(v, f.kind, d.now_unix, &tmp)) |s| {
                         w.print("{s}{s}", .{ if (j > 0) "\t" else "", s }) catch {};
                     };
                     w.writeAll("\n") catch {};
                 }
             } else if (p.single) |o| {
-                for (fl) |f| if (views.get(o, f.path)) |v| if (views.format(v, f.kind, mock.now_unix, &tmp)) |s| {
+                for (fl) |f| if (views.get(o, f.path)) |v| if (views.format(v, f.kind, d.now_unix, &tmp)) |s| {
                     var lb: [64]u8 = undefined;
                     w.print("{s}: {s}\n", .{ views.label(f.path, &lb), s }) catch {};
                 };
@@ -763,7 +923,11 @@ pub const Drop = struct {
         }
         if (d.state == .s3_typing) if (d.search_due) |t| if (now >= t) {
             d.search_due = null;
-            d.net_due = now + mock.network_ms;
+            if (d.opts.live) {
+                // The network's rows come back as `.searched` (`gotSearch`).
+                d.net_seq +%= 1;
+                d.push(.{ .search = d.net_seq });
+            } else d.net_due = now + mock.network_ms;
             d.set(.s4_searching, now);
         };
         if (d.state == .s4_searching) if (d.net_due) |t| if (now >= t) {
@@ -807,7 +971,7 @@ pub const Drop = struct {
     pub fn nextDue(d: *const Drop) ?f64 {
         var t: ?f64 = null;
         const cands = [_]?f64{ if (d.call) |c| c.due else null, d.window_done_at, d.node_start_at, d.search_due, d.net_due };
-        for (cands) |c| if (c) |v| {
+        for (cands) |c| if (c) |v| if (std.math.isFinite(v)) {
             t = if (t) |x| @min(x, v) else v;
         };
         return t;
@@ -854,16 +1018,142 @@ pub const Drop = struct {
                 d.set(.s15_error, now);
             },
         }
-        if (hidden) {
-            const what = switch (d.state) {
-                .s9_result => "is ready",
-                .s13_needs_owner => "needs you",
-                .s15_error => "didn't work",
-                else => "finished",
-            };
-            const s = std.fmt.bufPrint(&d.notify_buf, "Drop: {s} {s}", .{ r.what, what }) catch "Drop: finished";
-            d.push(.{ .notify = s });
+        d.notifyIf(hidden, r);
+    }
+
+    /// A call that ended while Drop was hidden gets a system notification (S12).
+    fn notifyIf(d: *Drop, hidden: bool, r: *const Route) void {
+        if (!hidden) return;
+        const what = switch (d.state) {
+            .s9_result => "is ready",
+            .s13_needs_owner => "needs you",
+            .s15_error => "didn't work",
+            else => "finished",
+        };
+        const s = std.fmt.bufPrint(&d.notify_buf, "Drop: {s} {s}", .{ r.what, what }) catch "Drop: finished";
+        d.push(.{ .notify = s });
+    }
+
+    // ---- the live node's answers ----
+
+    fn gotRoutes(d: *Drop, rep: Reply, now: f64) void {
+        if (!d.opts.live) return;
+        if (rep.status != 200) {
+            // Nothing answers: S15 "The node isn't running" (§7), unless Drop is busy with something else.
+            if (rep.status == 0 and d.visible() and d.call == null and (d.listState() or d.state == .s15_error)) {
+                d.err = .node_down;
+                d.err_text = "nothing answers on the node's port";
+                d.node_start_at = null;
+                d.set(.s15_error, now);
+            }
+            return;
         }
+        var next: std.heap.ArenaAllocator = .init(d.gpa);
+        const got = node.routes(next.allocator(), rep.body, d.now_unix) catch {
+            next.deinit();
+            return;
+        };
+        d.routes_arena.deinit();
+        d.routes_arena = next;
+        d.own = got;
+        d.routes_known = true;
+        if (d.state == .s15_error and d.err == .node_down) {
+            d.node_start_at = null;
+            d.node_started = true;
+            d.rise_rows = false;
+            d.set(.s2_idle, now);
+        }
+    }
+
+    fn gotSearch(d: *Drop, seq: u32, rep: Reply, now: f64) void {
+        if (!d.opts.live or seq != d.net_seq or d.state != .s4_searching) return;
+        // A search that failed shows the owner's own rows alone.
+        var next: std.heap.ArenaAllocator = .init(d.gpa);
+        if (rep.status == 200) {
+            if (node.network(next.allocator(), rep.body)) |got| {
+                d.net_arena.deinit();
+                d.net_arena = next;
+                d.network = got;
+            } else |_| {
+                next.deinit();
+                d.network = &.{};
+            }
+        } else {
+            next.deinit();
+            d.network = &.{};
+        }
+        d.net_done = true;
+        d.net_at = now;
+        var buf: [24]Row = undefined;
+        const rs = d.rows(&buf);
+        d.set(if (rs.len <= 1) .s5_no_match else .s3_typing, now);
+    }
+
+    fn gotAnswer(d: *Drop, seq: u32, rep: Reply, now: f64) void {
+        if (!d.opts.live or d.call == null or seq != d.seq) return;
+        const r = d.call.?.route;
+        const hidden = d.phase == .hidden or d.phase == .dismissing;
+        d.clearResult();
+        const a = d.arena.allocator();
+        const v = node.verdict(a, rep.status, rep.body, r.write);
+        // Goal mode: the header names the route the node used.
+        if (v.route) |ro| {
+            const site = if (ro.get("site")) |x| (if (x == .string) x.string else "") else "";
+            const what = if (ro.get("what")) |x| (if (x == .string) x.string else "") else "";
+            if (what.len > 0) {
+                const used: Route = .{ .id = if (ro.get("id")) |x| (if (x == .string) x.string else "") else "", .site = site, .what = what, .path = "", .learned = v.learned };
+                d.route = d.hold(&used);
+                d.call.?.route = d.route.?;
+            }
+        }
+        const rr = d.route orelse r;
+        switch (v.kind) {
+            .still_working => {
+                if (v.ask.len == 0 or v.ask.len > d.ask_buf.len) {
+                    d.call = null;
+                    d.err = .never;
+                    d.err_text = "the node is still on it, and gave no way to collect the answer";
+                    d.set(.s15_error, now);
+                } else {
+                    // Collect it: the node holds the call open until it's done or the wait is up.
+                    @memcpy(d.ask_buf[0..v.ask.len], v.ask);
+                    d.ask_len = v.ask.len;
+                    d.seq +%= 1;
+                    d.push(.{ .call = d.seq });
+                    d.set(.s12_still_working, now);
+                    return;
+                }
+            },
+            .ok => {
+                d.call = null;
+                d.present(v.result, rr.id, now);
+            },
+            .empty => {
+                d.call = null;
+                d.result = v.result;
+                d.set(.s10_empty, now);
+            },
+            .needs_owner => {
+                d.call = null;
+                d.err_text = v.text;
+                d.set(.s13_needs_owner, now);
+            },
+            .as_is, .check_first, .never, .over_max, .node_down, .several_sites => {
+                d.call = null;
+                d.err = switch (v.kind) {
+                    .as_is => .as_is,
+                    .check_first => .check_first,
+                    .over_max => .over_max,
+                    .node_down => .node_down,
+                    .several_sites => .several_sites,
+                    else => .never,
+                };
+                d.err_text = v.text;
+                if (v.kind == .several_sites) d.sites = v.sites;
+                d.set(.s15_error, now);
+            },
+        }
+        d.notifyIf(hidden, rr);
     }
 
     fn showResult(d: *Drop, r: *const Route, now: f64) void {
@@ -874,12 +1164,19 @@ pub const Drop = struct {
             d.err_text = "the result wasn't JSON";
             return d.set(.s15_error, now);
         };
-        d.result = parsed;
-        const data = if (parsed == .object) parsed.object.get("data") orelse .null else .null;
-        const fl = views.fieldsOf(parsed, &d.fields_buf);
+        d.present(parsed, r.id, now);
+    }
+
+    /// A CallResult on screen by the §6 rule: its fields as the node typed them, else as Drop types its data
+    /// (`views.typeData`); a result no view fits shows as plain text. The owner's choice for the route beats the rule.
+    fn present(d: *Drop, result: json.Value, id: []const u8, now: f64) void {
+        d.result = result;
+        const data = if (result == .object) result.object.get("data") orelse .null else .null;
+        var fl: []const views.Field = views.fieldsOf(result, &d.fields_buf);
+        if (fl.len == 0) fl = views.typeData(data, &d.fields_buf, &d.names_buf);
         const p = views.pick(data, fl);
         d.picked = p;
-        d.view = d.rememberedView(r.id) orelse p.view;
+        d.view = d.rememberedView(id) orelse p.view;
         d.result_at = now;
         d.set(if (p.view == .empty) .s10_empty else .s9_result, now);
     }
@@ -907,28 +1204,30 @@ pub const Drop = struct {
         switch (s) {
             .s2_idle => {
                 if (d.opts.empty_node) return buf[0..0];
+                const own = d.own;
                 // Run in the last 7 days, most recent first; then the most called.
-                var picked: [mock.own.len]bool = @splat(false);
+                var picked: [spec.max_rows]usize = undefined;
                 while (n < spec.max_rows) {
                     var best: ?usize = null;
-                    for (mock.own, 0..) |r, i| if (!picked[i] and r.ran_ago != null and r.ran_ago.? <= 7 * 86400) {
-                        if (best == null or r.ran_ago.? < mock.own[best.?].ran_ago.?) best = i;
+                    for (own, 0..) |r, i| if (std.mem.indexOfScalar(usize, picked[0..n], i) == null and r.ran_ago != null and r.ran_ago.? <= 7 * 86400) {
+                        if (best == null or r.ran_ago.? < own[best.?].ran_ago.?) best = i;
                     };
-                    if (best == null) for (mock.own, 0..) |r, i| if (!picked[i]) {
-                        if (best == null or r.calls > mock.own[best.?].calls) best = i;
+                    if (best == null) for (own, 0..) |r, i| if (std.mem.indexOfScalar(usize, picked[0..n], i) == null) {
+                        if (best == null or r.calls > own[best.?].calls) best = i;
                     };
                     const b = best orelse break;
-                    picked[b] = true;
-                    buf[n] = .{ .kind = .route, .route = &mock.own[b] };
+                    picked[n] = b;
+                    buf[n] = .{ .kind = .route, .route = &own[b] };
                     n += 1;
                 }
             },
             .s3_typing, .s4_searching => {
-                for (&mock.own) |*r| if (n < spec.max_rows and matches(r, d.q())) {
+                for (d.own) |*r| if (n < spec.max_rows and matches(r, d.q())) {
                     buf[n] = .{ .kind = .route, .route = r };
                     n += 1;
                 };
-                if (d.net_done) for (&mock.network) |*r| if (n < 20 and r.fee <= mock.per_call_max and matches(r, d.q())) {
+                // The node matched and priced the network's rows itself (live); the mock's are matched here.
+                if (d.net_done) for (d.network) |*r| if (n < 20 and (d.opts.live or (r.fee <= mock.per_call_max and matches(r, d.q())))) {
                     buf[n] = .{ .kind = .route, .route = r, .network = true };
                     n += 1;
                 };
@@ -953,7 +1252,7 @@ pub const Drop = struct {
                     buf[0] = .{ .kind = .try_again };
                     n = 1;
                 },
-                .several_sites => for (mock.several_sites) |site| {
+                .several_sites => for (d.sites[0..@min(d.sites.len, 8)]) |site| {
                     buf[n] = .{ .kind = .site, .site = site };
                     n += 1;
                 },
@@ -995,6 +1294,7 @@ pub const Drop = struct {
             },
             .answer => lay.answer,
             .fact_sheet => nf * lay.fact_row,
+            .plain => lay.pad + @as(f32, @floatFromInt(@max(1, views.plainCount(p.data)))) * lay.reading_line,
             .empty => 0,
         };
     }

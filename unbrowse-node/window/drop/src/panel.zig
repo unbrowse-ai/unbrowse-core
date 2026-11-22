@@ -91,6 +91,7 @@ pub const Panel = struct {
     }
 
     pub fn view(p: *Panel, c: *ui.Context) void {
+        now_unix = p.d.now_unix;
         const d = p.d;
         const t = p.now(c);
         p.input(c, t);
@@ -340,7 +341,7 @@ pub const Panel = struct {
                     .check_first => c.print("It may have gone through. Check {s} first.", .{site}),
                     .never => c.print("{s} refused this, and trying again won't change that.", .{site}),
                     .several_sites => "Several sites answer this. Which one?",
-                    .over_max => c.print("This route now costs more than your per-call maximum ({d:.2} USDC).", .{mock.per_call_max}),
+                    .over_max => if (d.opts.live) "This costs more than your per-call maximum, or more than Drop's key may spend." else c.print("This route now costs more than your per-call maximum ({d:.2} USDC).", .{mock.per_call_max}),
                 };
                 p.message(c, msg, cream);
                 p.list(c, s, t);
@@ -437,7 +438,8 @@ pub const Panel = struct {
         var buf: [24]machine.Row = undefined;
         const rs = d.rowsIn(s, &buf);
         if (s == .s2_idle and rs.len == 0) {
-            p.message(c, "No routes yet. Type a goal and a page address to learn one.", text2);
+            // Live: until the node's list has come once, nothing (not "no routes").
+            if (d.routes_known) p.message(c, "No routes yet. Type a goal and a page address to learn one.", text2);
             return;
         }
         if (s == .s5_no_match and !d.teach) p.message(c, "No route for this yet.", cream);
@@ -474,7 +476,7 @@ pub const Panel = struct {
                     ui.text(c, r.contributor, .{ .size = spec.mono_size, .mono = true, .color = text3 });
                     ui.text(c, if (r.fee > 0) c.print("{d:.2} USDC", .{r.fee}) else "free", .{ .size = spec.mono_size, .mono = true, .color = if (r.fee > 0) cream else text3 });
                 } else if (r.ran_ago) |ago| {
-                    ui.text(c, c.print("{s}", .{views.relative(mock.now_unix - @as(i64, ago), mock.now_unix, &b)}), .{ .size = spec.mono_size, .mono = true, .color = text3 });
+                    ui.text(c, c.print("{s}", .{views.relative(d.now_unix - @as(i64, ago), d.now_unix, &b)}), .{ .size = spec.mono_size, .mono = true, .color = text3 });
                 } else ui.text(c, c.print("{d} calls", .{r.calls}), .{ .size = spec.mono_size, .mono = true, .color = text3 });
                 if (r.write) ui.icon(c, "pencil", .{ .size = 11, .color = text3 });
             },
@@ -657,6 +659,19 @@ pub const Panel = struct {
                     ui.end(c);
                 }
             },
+            .plain => {
+                var buf: [8192]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&buf);
+                views.plainText(pk.data, d.now_unix, &w);
+                ui.column(c, .{ .width = .fill, .padding = .{ .left = 20, .right = 20, .top = lay.pad / 2 } });
+                var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+                while (it.next()) |line| if (line.len > 0) {
+                    ui.row(c, .{ .width = .fill, .height = .{ .px = lay.reading_line }, .align_items = .center });
+                    ui.text(c, c.print("{s}", .{line}), .{ .size = spec.body_size, .color = text2 });
+                    ui.end(c);
+                };
+                ui.end(c);
+            },
             .empty => {},
         }
     }
@@ -719,6 +734,9 @@ pub const Panel = struct {
     }
 };
 
+/// "Now" for the frame being drawn (seconds since the epoch): dates show against it.
+var now_unix: i64 = mock.now_unix;
+
 fn chip(c: *ui.Context, s: []const u8) void {
     ui.row(c, .{ .padding = .xy(7, 2), .radius = 5, .background = cream.alpha(0.07) });
     ui.text(c, s, .{ .size = spec.mono_size - 0.5, .mono = true, .color = text3 });
@@ -729,7 +747,7 @@ fn chip(c: *ui.Context, s: []const u8) void {
 fn fv(c: *ui.Context, o: std.json.ObjectMap, f: views.Field) []const u8 {
     var buf: [512]u8 = undefined;
     const v = views.get(o, f.path) orelse return "";
-    return c.print("{s}", .{views.format(v, f.kind, mock.now_unix, &buf) orelse ""});
+    return c.print("{s}", .{views.format(v, f.kind, now_unix, &buf) orelse ""});
 }
 
 /// A field's label, copied into the frame's memory.
@@ -756,7 +774,7 @@ const days_ = [_][]const u8{ "Thursday", "Friday", "Saturday", "Sunday", "Monday
 
 fn dayName(t: i64, buf: []u8) []const u8 {
     const day = @divFloor(t, 86400);
-    const today = @divFloor(mock.now_unix, 86400);
+    const today = @divFloor(now_unix, 86400);
     if (day == today) return "Today";
     if (day == today + 1) return "Tomorrow";
     if (day == today - 1) return "Yesterday";

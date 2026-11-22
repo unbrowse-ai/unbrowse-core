@@ -1,9 +1,11 @@
 //! unbrowse-drop: Drop, the node's spotlight, as a desktop panel. The node window starts it (src/spotlight.zig) and
-//! it keeps running, hidden and warm, after the window closes. Routes are still mocked (mock.zig; step 5 calls the node).
+//! it keeps running, hidden and warm, after the window closes. It runs the owner's routes on the node on 127.0.0.1
+//! (node.zig, client.zig); `--mock`, `--demo`, `--empty-node` and `--node-down` run on the mocked node instead.
 //!
-//!   unbrowse-drop [--open] [--demo] [--trace=FILE] [--notch] [--reduced-motion] [--empty-node] [--node-down]
+//!   unbrowse-drop [--open] [--demo] [--mock] [--trace=FILE] [--notch] [--reduced-motion] [--empty-node] [--node-down]
 //!              [--notify] [--keep-open]
 //!   unbrowse-drop toggle | result | quit        (sent to the running one, for a desktop shortcut)
+//!   unbrowse-drop ask "<words>" [--row=N]       (no panel: types the words, runs row N (0), prints what Drop shows)
 //!
 //! One runs per desktop session: a second start exits at once. Linux: the panel is a frameless, see-through window
 //! kept above others at the top centre of the screen the pointer is on. Ctrl+Space anywhere opens and closes it (a
@@ -21,6 +23,9 @@ const panel_mod = @import("panel.zig");
 const linux = @import("linux.zig");
 const focus = @import("focus.zig");
 const demo = @import("demo.zig");
+const node = @import("node.zig");
+const client_mod = @import("client.zig");
+const views = @import("views.zig");
 const Drop = machine.Drop;
 const Panel = panel_mod.Panel;
 
@@ -77,6 +82,12 @@ pub const Host = struct {
     hotkeys: u32 = 0,
     focus_hotkeys: u32 = 0,
     focus_timer: c_uint = 0,
+    /// The node's line (live Drop); none on the mocked node.
+    client: ?*client_mod.Client = null,
+    io: ?std.Io = null,
+    /// What the trace last said of the result on screen.
+    marked_view: views.View = .empty,
+    marked_state: u8 = 0,
 
     /// The panel's clock (ms): the surface's, so events from outside line up with the frames.
     pub fn now(host: *Host) f64 {
@@ -88,9 +99,43 @@ pub const Host = struct {
     pub fn send(host: *Host, ev: machine.Event) void {
         host.endWarm(); // a hotkey during the warm-up: the real open starts from scratch
         host.mark("ev", @tagName(ev));
+        host.clock();
         host.d.event(ev, host.now());
         host.effects();
         host.win.redraw();
+    }
+
+    /// The wall clock, for "2 h ago" (live).
+    fn clock(host: *Host) void {
+        if (host.io) |io| if (host.d.opts.live) {
+            host.d.now_unix = std.Io.Clock.real.now(io).toSeconds();
+        };
+    }
+
+    /// An answer from the node, on the main thread (client.zig).
+    fn onNode(ctx: *anyopaque, ev: machine.Event) void {
+        const host: *Host = @ptrCast(@alignCast(ctx));
+        if (host.warming) return;
+        host.mark("node", @tagName(ev));
+        host.clock();
+        host.d.event(ev, host.now());
+        host.effects();
+        host.markResult();
+        host.win.redraw();
+    }
+
+    /// One trace line when a result (S9) or a state the node led to comes up: the state, the view, the route.
+    fn markResult(host: *Host) void {
+        const code = host.d.code();
+        if (code == host.marked_state and host.d.view == host.marked_view) return;
+        host.marked_state = code;
+        host.marked_view = host.d.view;
+        const file = host.trace orelse return;
+        var buf: [512]u8 = undefined;
+        const id = if (host.d.route) |r| r.id else "";
+        const line = std.fmt.bufPrintSentinel(&buf, "{{\"t\":{d:.2},\"shown\":{d},\"view\":\"{s}\",\"route\":\"{s}\"}}\n", .{ host.now(), code, @tagName(host.d.view), id[0..@min(id.len, 80)] }, 0) catch return;
+        _ = fputs(line.ptr, file);
+        _ = fflush(file);
     }
 
     /// One trace line for something that isn't a frame: an event sent in, a demo caption.
@@ -192,8 +237,16 @@ pub const Host = struct {
                 }
             },
             .open_url => |u| std.debug.print("drop: open {s}\n", .{u}),
-            .open_window => |id| std.debug.print("drop: open route {s} in the node window\n", .{id}),
+            .open_window => |id| {
+                std.debug.print("drop: open route {s} in the node window\n", .{id});
+                if (host.client) |c| {
+                    // S13 hands the sign-in to the window's Vault; ⌘O opens My routes, or a network route's own link.
+                    const link = if (host.d.route) |r| (if (std.mem.startsWith(u8, r.link, "unbrowse://")) r.link else "") else "";
+                    c.openWindow(if (host.d.state == .s13_needs_owner) "vault" else "routes", link);
+                }
+            },
             .copy => |s| nanoui.clipboard.writeText(s),
+            .load_routes, .search, .call, .start_node => if (host.client) |c| nodeEffect(&host.d, c, e),
         };
     }
 
@@ -299,6 +352,142 @@ pub const Host = struct {
     }
 };
 
+/// Sends what a node effect asks for (live Drop): the panel's host and `ask` both.
+fn nodeEffect(d: *Drop, c: *client_mod.Client, e: machine.Effect) void {
+    var arena: std.heap.ArenaAllocator = .init(c.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    switch (e) {
+        .load_routes => c.send(.routes, 0, null),
+        .start_node => c.send(.start, 0, null),
+        .search => |seq| c.send(.search, seq, node.search(a, d.q()) catch null),
+        .call => |seq| {
+            var vals: [8][]const u8 = undefined;
+            const req = node.plan(a, d.ask(&vals)) catch {
+                const r: machine.Reply = .{ .status = 400, .body = "{\"error\":\"Drop couldn't put this call into words for the node\"}" };
+                return c.deliver(c.ctx, .{ .answered = .{ .seq = seq, .reply = r } });
+            };
+            c.send(.call, seq, req);
+        },
+        else => {},
+    }
+}
+
+/// `unbrowse-drop ask "<words>"`: Drop without its panel, against the node: opens, types the words, waits out the
+/// search, runs row `row` (its defaults filled; a write is never run), and prints one JSON line of what it shows.
+const Ask = struct {
+    d: *Drop,
+    c: *client_mod.Client,
+    t: f64 = 0,
+    /// Answers carried out inline (no main loop here): each one's effects in turn.
+    fn deliver(ctx: *anyopaque, answer: machine.Event) void {
+        const s: *Ask = @ptrCast(@alignCast(ctx));
+        s.d.event(answer, s.t);
+        s.drain();
+    }
+    fn drain(s: *Ask) void {
+        var out: [8]machine.Effect = undefined;
+        while (true) {
+            const es = s.d.takeEffects(&out);
+            if (es.len == 0) return;
+            var copy: [8]machine.Effect = undefined;
+            @memcpy(copy[0..es.len], es);
+            for (copy[0..es.len]) |e| nodeEffect(s.d, s.c, e);
+        }
+    }
+    fn ev(s: *Ask, e: machine.Event, dt: f64) void {
+        s.t += dt;
+        s.d.tick(s.t);
+        s.d.event(e, s.t);
+        s.drain();
+    }
+    fn wait(s: *Ask, ms: f64) void {
+        var left = ms;
+        while (left > 0) : (left -= 20) {
+            s.t += 20;
+            s.d.tick(s.t);
+            s.drain();
+        }
+    }
+};
+
+fn askHeadless(gpa: std.mem.Allocator, io: std.Io, home: []const u8, exe_dir: []const u8, words: []const u8, row: usize) !void {
+    var d = Drop.init(gpa, .{ .live = true });
+    defer d.deinit();
+    d.now_unix = std.Io.Clock.real.now(io).toSeconds();
+    var c: client_mod.Client = .{ .gpa = gpa, .net = undefined, .deliver = Ask.deliver, .ctx = undefined, .sync = true };
+    try c.init(gpa, io, home, exe_dir);
+    var s: Ask = .{ .d = &d, .c = &c };
+    c.ctx = &s;
+    s.ev(.hotkey, 0);
+    s.wait(spec.drop_total + 20);
+    if (words.len > 0) {
+        s.ev(.{ .chars = words }, 0);
+        s.wait(spec.search_pause + 40);
+    }
+    var rb: [24]machine.Row = undefined;
+    const rows = d.rows(&rb);
+    var w: std.Io.Writer.Allocating = .init(gpa);
+    defer w.deinit();
+    var js: std.json.Stringify = .{ .writer = &w.writer };
+    try js.beginObject();
+    try js.objectField("rows");
+    try js.beginArray();
+    for (rows) |r| try js.write(if (r.route) |x| x.what else @tagName(r.kind));
+    try js.endArray();
+    if (row < rows.len and rows[row].route != null and !rows[row].route.?.write) {
+        d.sel = row;
+        s.ev(.enter, 0);
+        // A route with inputs to fill: its defaults stand, and ↵ runs it.
+        if (d.state == .s6_inputs) s.ev(.enter, 0);
+        if (d.state == .s14_paid) s.ev(.cmd_enter, 0);
+        s.wait(40);
+        try js.objectField("route");
+        try js.write(if (d.route) |r| r.id else "");
+    }
+    try js.objectField("state");
+    try js.write(d.code());
+    try js.objectField("view");
+    try js.write(@tagName(d.view));
+    if (d.picked) |p| {
+        try js.objectField("fields");
+        try js.beginArray();
+        for (p.fieldList()) |f| try js.write(f.path);
+        try js.endArray();
+        var tb: [8192]u8 = undefined;
+        var tw: std.Io.Writer = .fixed(&tb);
+        views.plainText(p.data, d.now_unix, &tw);
+        if (p.view == .plain) {
+            try js.objectField("text");
+            try js.write(tw.buffered());
+        }
+        if (p.shape == .list) {
+            try js.objectField("records");
+            try js.write(p.records.len);
+        }
+    }
+    if (d.result) |res| {
+        // The start of what the node answered, for whoever reads this line (never the panel: §6 shows no JSON).
+        var rb2: [600]u8 = undefined;
+        var rw: std.Io.Writer = .fixed(&rb2);
+        const data = if (res == .object) res.object.get("data") orelse .null else .null;
+        std.json.Stringify.value(data, .{}, &rw) catch {};
+        try js.objectField("data_head");
+        try js.write(rw.buffered()[0..@min(rw.end, 300)]);
+    }
+    if (d.state == .s15_error or d.state == .s13_needs_owner) {
+        try js.objectField("error");
+        try js.write(@tagName(d.err));
+        try js.objectField("details");
+        try js.write(d.err_text);
+    }
+    try js.endObject();
+    var ob: [64]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &ob);
+    try stdout.interface.print("{s}\n", .{w.written()});
+    try stdout.interface.flush();
+}
+
 fn fifoPath(buf: *[256:0]u8, environ: anytype) [:0]const u8 {
     const dir = environ.get("XDG_RUNTIME_DIR") orelse "/tmp";
     return std.fmt.bufPrintSentinel(buf, "{s}/unbrowse-drop.ctl", .{dir}, 0) catch "/tmp/unbrowse-drop.ctl";
@@ -317,7 +506,11 @@ pub fn main(init: std.process.Init) !void {
     var notify = false;
     var keep_open = false;
     var command: ?[]const u8 = null;
+    var mock_node = false;
+    var row: usize = 0;
     for (args[1..]) |a| {
+        if (std.mem.eql(u8, a, "--mock")) mock_node = true;
+        if (std.mem.startsWith(u8, a, "--row=")) row = std.fmt.parseInt(usize, a["--row=".len..], 10) catch 0;
         if (std.mem.eql(u8, a, "--notch")) notch = true;
         if (std.mem.eql(u8, a, "--reduced-motion")) opts.reduced_motion = true;
         if (std.mem.eql(u8, a, "--empty-node")) opts.empty_node = true;
@@ -327,7 +520,26 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, a, "--notify")) notify = true;
         if (std.mem.eql(u8, a, "--keep-open")) keep_open = true;
         if (std.mem.startsWith(u8, a, "--trace=")) trace_path = a["--trace=".len..];
-        if (a.len > 0 and a[0] != '-') command = a;
+        if (a.len > 0 and a[0] != '-' and command == null) command = a;
+    }
+    // The mocked node for the demo and the states only it can stage; the node's own routes otherwise.
+    opts.live = !(mock_node or demo_on or opts.empty_node or opts.node_down);
+    const home = init.environ_map.get("HOME") orelse "/tmp";
+    var exe_buf: [1024]u8 = undefined;
+    const exe_n = std.process.executableDirPath(init.io, &exe_buf) catch 0;
+    const exe_dir = exe_buf[0..exe_n];
+
+    if (command != null and std.mem.eql(u8, command.?, "ask")) {
+        var words: []const u8 = "";
+        var seen_ask = false;
+        for (args[1..]) |a| {
+            if (std.mem.eql(u8, a, "ask") and !seen_ask) {
+                seen_ask = true;
+                continue;
+            }
+            if (seen_ask and a.len > 0 and a[0] != '-') words = a;
+        }
+        return askHeadless(gpa, init.io, home, exe_dir, words, row);
     }
 
     var pbuf: [256:0]u8 = @splat(0);
@@ -369,7 +581,12 @@ pub fn main(init: std.process.Init) !void {
 
     const mon = linux.pointerMonitor() orelse linux.Rect{ .width = 1280, .height = 800 };
     opts.screen_h = @floatFromInt(mon.height);
-    the_host = .{ .gpa = gpa, .d = Drop.init(gpa, opts), .p = undefined, .win = undefined, .w = 0, .h = 0, .notify = notify, .keep_open = keep_open, .opts = opts };
+    the_host = .{ .gpa = gpa, .d = Drop.init(gpa, opts), .p = undefined, .win = undefined, .w = 0, .h = 0, .notify = notify, .keep_open = keep_open, .opts = opts, .io = init.io };
+    var the_client: client_mod.Client = .{ .gpa = gpa, .net = undefined, .deliver = Host.onNode, .ctx = &the_host };
+    if (opts.live) {
+        try the_client.init(gpa, init.io, home, exe_dir);
+        the_host.client = &the_client;
+    }
     the_host.p = .{ .d = &the_host.d, .notch = notch, .hook = .{ .ctx = &the_host, .frame = Host.onFrame } };
     const size = panel_mod.windowSize(&the_host.d);
     the_host.w = size[0];
