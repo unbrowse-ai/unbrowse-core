@@ -6331,7 +6331,7 @@
     },
     {
       "command": "agent_clients",
-      "description": "The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex): whether each is found and connected to this node, and its config file.",
+      "description": "The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, and its config file.",
       "input": {
         "type": "object",
         "properties": {},
@@ -6362,6 +6362,9 @@
                 },
                 "note": {
                   "type": "string"
+                },
+                "manual": {
+                  "type": "boolean"
                 }
               },
               "required": [

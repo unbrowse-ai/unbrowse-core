@@ -78,7 +78,7 @@ fn tx() -> Value {
 
 /// One MCP client as `agent_clients` answers it (`connect::Status`).
 fn client_status() -> Value {
-    json!({ "type": "object", "properties": { "id": s(), "name": s(), "found": yes(), "connected": yes(), "path": s(), "note": s() }, "required": ["id", "name", "found", "connected", "path"] })
+    json!({ "type": "object", "properties": { "id": s(), "name": s(), "found": yes(), "connected": yes(), "path": s(), "note": s(), "manual": yes() }, "required": ["id", "name", "found", "connected", "path"] })
 }
 
 /// The arguments of the commands that name a login.
@@ -607,7 +607,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "agent_clients",
-        description: "The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex): whether each is found and connected to this node, and its config file.",
+        description: "The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, and its config file.",
         input: none,
         returns: || json!({ "type": "object", "properties": { "clients": { "type": "array", "items": client_status() } }, "required": ["clients"] }),
         sdk_ts: "agentClients",
