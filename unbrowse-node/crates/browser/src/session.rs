@@ -3933,3 +3933,72 @@ pub fn walk_page(capture_dir: &Path, session: &str) -> Option<(u16, String, Stri
     }
     best
 }
+
+#[cfg(test)]
+mod replacement_failures {
+    use super::*;
+
+    /// A replacement that can't be finished (the folder it would finish in is closed to this user) leaves its record:
+    /// the record is all that says where the profile went.
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_that_cannot_be_finished_keeps_the_record_that_says_where_the_profile_went() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let remembered = dir.path().join("site.example");
+        let accepted = dir.path().join("clean");
+        std::fs::create_dir_all(&accepted).unwrap();
+        let aside = dir.path().join("refused-aside");
+        let moves = serde_json::json!({ "aside": aside, "accepted": accepted }).to_string();
+        std::fs::write(replacing_record(&remembered), &moves).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        finish_replacing(&remembered);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(replacing_record(&remembered).exists(), "the record stays while the move can't be made");
+        assert!(!remembered.exists() && accepted.exists());
+        // Opened up, the next launch finishes it.
+        finish_replacing(&remembered);
+        assert!(remembered.exists() && !replacing_record(&remembered).exists());
+    }
+
+    /// A replacement that already stands (the profile is at its name) only has its record to remove.
+    #[test]
+    fn a_replacement_that_already_stands_has_only_its_record_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let remembered = dir.path().join("site.example");
+        std::fs::create_dir_all(&remembered).unwrap();
+        let moves = serde_json::json!({ "aside": dir.path().join("a"), "accepted": dir.path().join("b") }).to_string();
+        std::fs::write(replacing_record(&remembered), moves).unwrap();
+        finish_replacing(&remembered);
+        assert!(remembered.exists() && !replacing_record(&remembered).exists());
+    }
+
+    /// The index doctor reads can't be written (a file stands where its folder goes): the profile is still replaced.
+    #[test]
+    fn a_profile_is_replaced_even_when_the_list_doctor_reads_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let remembered = dir.path().join("site.example");
+        let accepted = dir.path().join("clean");
+        std::fs::create_dir_all(&remembered).unwrap();
+        std::fs::write(remembered.join("marker"), "old").unwrap();
+        std::fs::create_dir_all(&accepted).unwrap();
+        std::fs::write(accepted.join("marker"), "new").unwrap();
+        std::fs::write(dir.path().join("not-a-folder"), "").unwrap();
+        replace_profile(&remembered.to_string_lossy(), &accepted.to_string_lossy(), &dir.path().join("not-a-folder/index"));
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "new");
+        let kept: Vec<_> = std::fs::read_dir(dir.path().join("refused")).unwrap().flatten().collect();
+        assert_eq!(kept.len(), 1, "the old profile is kept");
+    }
+
+    /// A clean browser that can't take the name (it is gone) puts the old profile back: the name is never left empty.
+    #[test]
+    fn a_profile_whose_replacement_has_gone_is_put_back_and_never_left_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let remembered = dir.path().join("site.example");
+        std::fs::create_dir_all(&remembered).unwrap();
+        std::fs::write(remembered.join("marker"), "old").unwrap();
+        replace_profile(&remembered.to_string_lossy(), &dir.path().join("never-made").to_string_lossy(), &dir.path().join("index"));
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old");
+        assert!(!replacing_record(&remembered).exists());
+    }
+}
