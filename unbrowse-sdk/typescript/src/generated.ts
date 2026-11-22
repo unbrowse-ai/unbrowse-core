@@ -566,6 +566,7 @@ export type Remote = {
   public: boolean;
   gateway: string;
   url: string | null;
+  account_link: string | null;
   peer: string | null;
   keys: Agent[];
 };
