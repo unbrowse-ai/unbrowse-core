@@ -1070,7 +1070,15 @@ export interface OwnerCommandTypes {
   agent_clients: {
     args: Record<string, never>;
     result: {
-      clients: { id: string; name: string; found: boolean; connected: boolean; path: string; note?: string }[];
+      clients: {
+        id: string;
+        name: string;
+        found: boolean;
+        connected: boolean;
+        path: string;
+        note?: string;
+        manual?: boolean;
+      }[];
     };
   };
   agent_connect: {
@@ -1650,9 +1658,17 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"advance_day">>("advance_day");
   }
 
-  /** The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex): whether each is found and connected to this node, and its config file. */
+  /** The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, and its config file. */
   agentClients(): Promise<{
-    clients: { id: string; name: string; found: boolean; connected: boolean; path: string; note?: string }[];
+    clients: {
+      id: string;
+      name: string;
+      found: boolean;
+      connected: boolean;
+      path: string;
+      note?: string;
+      manual?: boolean;
+    }[];
   }> {
     return this.command<OwnerResult<"agent_clients">>("agent_clients");
   }
