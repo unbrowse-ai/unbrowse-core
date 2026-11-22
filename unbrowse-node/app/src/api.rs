@@ -433,14 +433,15 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/browse",
         renamed: &[],
-        description: "The node's browser by hand, only for unbrowse_do's how: browse; not to read a page it answered or one of that kind (unbrowse_do with its url calls the route). Use no other browser: every step is learned (named by goal). A call sending what you typed becomes a route when it lands; a page only read, when you leave. Replies list learned; opening with a goal a route does gives route_for_goal: call that, don't click. Your session's tab is yours alone; a popup, sign-in or 3-D Secure window it opens takes your commands until it closes; idle 30 min, it closes. Each site's browser (site; default the last used) keeps its logins. Password box: fill <ref> vault:<site>:<account> signs in (fills the account name, submits: click nothing), vault:new:<site>:<account> signs up, vault:ask:<site>:<account> for one the vault lacks (unbrowse_logins). A person check: try yourself first with unbrowse_challenge. Owner needed (a two-step code, a check you couldn't pass): ask_owner <what you need> shows it in their window; waits 5 min (--timeout <s>, max 1800); owner: done|declined|no_answer, then it's yours, signed in; you never see what they type. unbrowse_whoami's owner off: ask_owner is refused at once; tell the user what you need. A click that changed nothing, or a landing on a sign-in: needs_owner: true, next: ask_owner, never done: ask, don't click again. Not done either: outcome gone (error status, site not reached), challenge (next: the unbrowse_challenge call). An eval's own requests are never learned; only click, fill and press teach. To pay: fill the checkout's other fields, then fill <ref> vault:card:<label>:number|expiry|name (:cvv only if unbrowse_logins lists it). The first card fill on a checkout page waits for the owner's yes (once per card and page); you never see the card. From then until the owner marks the checkout finished or dismissed, the site and its checkout's hosts are theirs: only get url, get title and close go there, no route reaches them, closing the tab doesn't end it. While any checkout waits, every site is held so and no route runs (a GET can commit an order). So ask_owner \"submit the payment\": the owner checks and pays, typing a code the vault doesn't keep; their Done gives the site back. Fields in a frame (a hosted card form) get snapshot refs. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref|selector>|main, wait, back, reload, eval [--timeout <ms>] <js> (30 s, max 300000), screenshot, ask_owner, close (your tab).",
+        description: "The node's browser by hand, only for unbrowse_do's how: browse; not to read a page it answered or one of that kind (unbrowse_do with its url calls the route). Use no other browser: every step is learned (named by goal). A call sending what you typed becomes a route when it lands; a page only read, when you leave. Replies list learned; opening with a goal a route does gives route_for_goal: call that, don't click. Your session's tab is yours alone; a popup, sign-in or 3-D Secure window it opens takes your commands until it closes; idle 30 min, it closes. Each site's browser (site; default the last used) keeps its logins. Password box: fill <ref> vault:<site>:<account> signs in (fills the account name, submits: click nothing), vault:new:<site>:<account> signs up, vault:ask:<site>:<account> for one the vault lacks (unbrowse_logins). A person check: try yourself first with unbrowse_challenge. Owner needed (a two-step code, a check you couldn't pass): ask_owner <what you need> shows it in their window; waits 5 min (--timeout <s>, max 1800), replying within wait_ms or still_working (collect with unbrowse_do ask); owner: done|declined|no_answer, then it's yours, signed in; you never see what they type. unbrowse_whoami's owner off: ask_owner is refused at once; tell the user what you need. A click that changed nothing, or a landing on a sign-in: needs_owner: true, next: ask_owner, never done: ask, don't click again. Not done either: outcome gone (error status, site not reached), challenge (next: the unbrowse_challenge call). An eval's own requests are never learned; only click, fill and press teach. To pay: fill the checkout's other fields, then fill <ref> vault:card:<label>:number|expiry|name (:cvv only if unbrowse_logins lists it). The first card fill on a checkout page waits for the owner's yes (once per card and page); you never see the card. From then until the owner marks the checkout finished or dismissed, the site and its checkout's hosts are theirs: only get url, get title and close go there, no route reaches them, closing the tab doesn't end it. While any checkout waits, every site is held so and no route runs (a GET can commit an order). So ask_owner \"submit the payment\": the owner checks and pays, typing a code the vault doesn't keep; their Done gives the site back. Fields in a frame (a hosted card form) get snapshot refs. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref|selector>|main, wait, back, reload, eval [--timeout <ms>] <js> (30 s, max 300000), screenshot, ask_owner, close (your tab).",
         schema: || json!({
             "type": "object",
             "properties": {
                 "do": { "type": "array", "items": { "type": "string" } },
                 "site": { "type": "string" },
                 "goal": { "type": "string" },
-                "session": { "type": "string", "description": "One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client." }
+                "session": { "type": "string", "description": "One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client." },
+                "wait_ms": { "type": "integer", "description": "ask_owner: ms before still_working; 45000 unsaid." }
             },
             "required": ["do"]
         }),
@@ -455,6 +456,16 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                     .map(|d| d.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect())
                     .unwrap_or_default();
                 let asks_the_owner = steps.first().is_some_and(|s| s == "ask_owner");
+                // An ask of the owner waits minutes for a person, past the minute an MCP client waits: answered within
+                // the caller's wait (`asks::answer_within`), still working with its ask, which unbrowse_do collects.
+                if asks_the_owner {
+                    let (n, a2, site, goal, session) = (node.clone(), a.clone(), text_arg(&args, "site"), text_arg(&args, "goal"), text_arg(&args, "session"));
+                    let key = format!("ask_owner|{site}|{session}");
+                    return asks::answer_within(&a.name, key, asks::wait_of(&args), move || async move {
+                        do_browse(&n, &a2, steps, site, goal, &session).await.map_err(|f| owner_unreached(true, f))
+                    })
+                    .await;
+                }
                 do_browse(node, a, steps, text_arg(&args, "site"), text_arg(&args, "goal"), &text_arg(&args, "session")).await.map_err(|f| owner_unreached(asks_the_owner, f))
             })
         },
@@ -464,11 +475,11 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/challenge",
         renamed: &[],
-        description: "Pass a person check you can see (checkbox, image grid, slider, queue) by eye, when unbrowse_browse says the owner is needed; sign-ins and codes stay ask_owner. Each reply: address, title, text (secrets the vault filled or the owner typed said by name), asks (still asking?); a picture (image, w x h CSS px, also saved at path) only of a page that asks and may hold no such secret, else note says why. A step per call: look, click x y, drag x y to_x to_y, type text (focused field), press key, wait ms (default 1000, max 20000), done (you think it passed); x, y in the picture's CSS px. Go on until asks is false. site, session as in unbrowse_browse.",
+        description: "Pass a person check you can see (checkbox, image grid, slider, hold, queue) by eye, when unbrowse_browse says the owner is needed; sign-ins and codes stay ask_owner. Each reply: address, title, text (secrets the vault filled or the owner typed said by name), asks (still asking?); a picture (image, w x h CSS px, also saved at path) only of a page that asks and may hold no such secret, else note says why. A step per call: look, click x y, drag x y to_x to_y, hold x y ms (10000 unsaid), type text (focused field), press key, wait ms (default 1000, max 20000), done (you think it passed); x, y in the picture's CSS px. Go on until asks is false. site, session as in unbrowse_browse.",
         schema: || json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["look", "click", "drag", "type", "press", "wait", "done"] },
+                "action": { "type": "string", "enum": ["look", "click", "drag", "hold", "type", "press", "wait", "done"] },
                 "url": { "type": "string", "description": "Opened first; omit for the open page." },
                 "site": { "type": "string" },
                 "session": { "type": "string" },
