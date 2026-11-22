@@ -1431,6 +1431,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     list_per_day: Optional[int]
     private_network: bool
     terms_accepted: Optional[str]
+    advanced: Optional[bool]
     peer_network: bool
     light: bool
     serve_kept: bool
@@ -1489,6 +1490,7 @@ class _SettingsRequired(TypedDict):
     share_preview_told: Optional[int]
     private_network: bool
     terms_accepted: Optional[str]
+    advanced: Optional[bool]
     peer_network: bool
     light: bool
     serve_kept: bool
