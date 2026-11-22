@@ -38,13 +38,29 @@
 # starts no node and runs no agent, saves the build's), and a report scrubbed of anything shaped like a key before it
 # leaves. After the agent has run, its job runs only shell, jq and perl: the scripts that read what it left run in the
 # report job, from a fresh checkout.
+#
+# Where each check runs: on a pull request, or only after a push (UNB-235). This workflow never runs on a pull request.
+#
+#   Every pull request into staging or main, draft or ready, no credential at all (pr-check.yml):
+#     MCP check (no model)   this workflow's MCP check, on a node built from the merge commit, step for step
+#     Journey coverage       this workflow's journey coverage, step for step
+#     Also no model: CI (ci.yml) and line coverage with its ratchet (coverage.yml).
+#   A ready pull request into staging from a branch of this repository, the Claude credential held in the GitHub
+#   environment `pr-agent-checks` and nowhere else (pr-agent-checks.yml, UNB-248): the MCP check, Claude QA and tool
+#   choice, skill triggers and the gate bank's slice, on the merge commit, before it merges. A draft, a fork's pull
+#   request and a pull request into main never reach that credential; pr-check.yml is what they get.
+#   A push to staging or main (this workflow): the build, MCP check, Claude QA, skill triggers, the gate bank's slice,
+#   journey coverage and the report, on the pushed commit, all on Blacksmith machines. The MCP check, Claude QA and the
+#   slice are not run again for a tree that already passed them on its pull request (`passed`, passed_on_pr.py).
+#   Nightly and by hand only: this workflow whatever passed before (nightly, one job may take Lewis's Mac when it is
+#   free), the full gate bank (gate-bank.yml) and the hard-site and writes banks (bank.yml).
 name: QA
 
 # A push to staging or main runs it on the commit pushed, which only someone who may push there put there: never a pull
 # request, labelled or not, and never a fork's code. A job that holds the model's credential runs no code a pull request
 # brought (test_workflow_security.py). A newer push to the same branch cancels the older run.
-# A ready pull request into staging from a branch of this repository runs these checks in pr-agent-checks.yml (UNB-248),
-# before it merges.
+# On a pull request the checks that need no credential run in pr-check.yml, and the model's in pr-agent-checks.yml
+# (UNB-248) for a ready one from a branch of this repository: the split is in the header above.
 on:
   push:
     branches: [staging, main]
