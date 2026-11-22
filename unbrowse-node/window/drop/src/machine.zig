@@ -913,6 +913,9 @@ pub const Drop = struct {
         switch (d.phase) {
             .dropping => if (now - d.opened_at >= d.dropTotal()) {
                 d.phase = .open;
+                // A result the owner hasn't seen (it landed while Drop was leaving, hidden or dropping in) holds its
+                // green from now, when it can be seen (§2 S9, S12).
+                if (d.thread_mode == .success and d.thread_at >= d.dismiss_at) d.thread_at = now;
             },
             .dismissing => if (now - d.dismiss_at >= d.dismissTotal()) {
                 d.phase = .hidden;
@@ -1395,6 +1398,8 @@ pub const Drop = struct {
 
     /// The thread at `now`.
     pub fn threadAt(d: *const Drop, now: f64, w: f32) motion.Thread {
+        // §2 S1: the thread is off while the panel drops in, whatever state it opens at.
+        if (d.phase == .dropping) return motion.thread(.off, 0, w);
         return motion.thread(d.thread_mode, now - d.thread_at, w);
     }
 
