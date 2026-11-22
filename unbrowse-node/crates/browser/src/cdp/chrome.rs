@@ -1041,7 +1041,27 @@ fn runtime_pid_alive(pid: u32) -> bool {
     {
         i32::try_from(pid).is_ok_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
     }
-    #[cfg(not(unix))]
+    // Windows: a process is alive while its exit code is STILL_ACTIVE (a handle can still be opened for one that has
+    // exited and whose handles are held). One the system won't open for this user is there. It used to say every pid
+    // was alive here, so a kept runtime never read as gone, a profile whose browser had exited was never cleaned up,
+    // and `a_real_chrome_on_a_port_is_reached_and_goes_with_its_launch` could never pass (CI run 45047370096).
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: a handle opened for querying only and closed before returning; the exit code is plain data.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle == 0 {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut code = 0u32;
+            let read = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            read != 0 && code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         true
