@@ -95,9 +95,10 @@ tokio::task_local! {
 }
 
 /// `work`, with every entry it calls held to the body the agent saw previewed (`seen`): that body runs, and one that
-/// changed since is refused unfetched ([`confirm_of`]).
-pub(crate) async fn having_seen<F: std::future::Future>(seen: Option<String>, work: F) -> F::Output {
-    SEEN.scope(seen, work).await
+/// changed since is refused unfetched ([`confirm_of`]). The work is boxed: a call's future is large, and moving it
+/// through another layer by value overflowed a debug build's worker stack on macOS (PR #850).
+pub(crate) fn having_seen<F: std::future::Future>(seen: Option<String>, work: F) -> impl std::future::Future<Output = F::Output> {
+    SEEN.scope(seen, Box::pin(work))
 }
 
 /// The body the agent says it read in a preview, when the task says one.
@@ -580,7 +581,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     }
     // A route that changes something is shown before it runs (UNB-280): its fetch is a failed line, free, as above.
     if confirm_of(got.route.write, &listed.proven.listing.content_id, seen.as_deref()) == Confirm::Preview {
-        return Ok(preview(node, a, &mut paying, &got.route, entry_hex, &listed.proven.listing.content_id, &inputs).await);
+        return Ok(Box::pin(preview(node, a, &mut paying, &got.route, entry_hex, &listed.proven.listing.content_id, &inputs)).await);
     }
     let digest = super::digest_json(&got.route);
     // The paid network write gate: a route that writes runs paid only for a goal that asks for a change.
