@@ -1262,6 +1262,11 @@ mod tests {
         assert_eq!(reply["next"], json!({ "tool": "unbrowse_call", "args": { "route_id": format!("{entry:#x}"), "inputs": { "item": "lamp" }, "seen": content } }));
         assert_eq!(reply["seen"], json!(content));
         crate::apischema::check(&crate::apischema::r("CallResult"), &reply, &crate::apischema::types()).unwrap_or_else(|e| panic!("{reply}: {e}"));
+        // unbrowse_do stops at it, saying `how: preview` with the call that runs it first.
+        let said = super::super::goal::network_reply(json!({ "id": format!("{entry:#x}") }), reply.clone());
+        assert_eq!((said["how"].clone(), said["outcome"].clone(), said["next"].clone()), (json!("preview"), json!("previewed"), reply["next"].clone()), "{said}");
+        let ran = json!({ "ok": true, "data": {} });
+        assert_eq!(super::super::goal::network_reply(json!({}), ran.clone()), json!({ "how": "network", "entry": {}, "result": ran }), "a route that ran is answered as before");
         // Nothing reached the site, nothing was paid, and nothing counts against the entry.
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the site");

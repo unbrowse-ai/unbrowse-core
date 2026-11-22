@@ -152,3 +152,43 @@ fn author_text_is_cleaned_and_cut() {
     assert_eq!(shown_text("a\u{202E}b\u{200B}c\nd", 80), "abc d");
     assert_eq!(shown_text("abcdef", 3), "abc…");
 }
+
+/// A route of many changes, each paying someone: the steps become counts and the values shorten, and every money line
+/// stays, naming its step, so such a digest can run past the limit, and says its own length (`chars`). Account-shaped
+/// path pieces and query values the address spells out are named too.
+#[test]
+fn a_route_of_many_payments_is_said_by_count_and_keeps_every_payee() {
+    let (site, graph) = fixture("checkout");
+    let mut long = serde_json::to_value(&graph).unwrap();
+    let pay = long["steps"][1].clone();
+    let steps = long["steps"].as_array_mut().unwrap();
+    for i in 0..12 {
+        let mut p = pay.clone();
+        let payee = format!("acct_1Payee{i:02}ThatIsLongEnoughToBeShortenedWhenTheDigestRunsOut");
+        p["url"] = format!("https://pay.example/v1/accounts/acct_1Path{i:02}Example/a-rather-long-path-for-a-change/{i}?merchant={payee}&q=lamp").into();
+        p["body"]["template"]["payee"] = payee.clone().into();
+        p["fields"][1]["value"] = payee.into();
+        steps.push(p);
+    }
+    let long: Graph = serde_json::from_value(long).unwrap();
+    let d = digest::digest(&site, &long, true);
+    let text = serde_json::to_string(&d).unwrap();
+    assert_eq!(d.chars, text.chars().count(), "the digest says its own length");
+    assert!(d.chars > MAX_CHARS, "37 money lines are kept whole in number, whatever the length: {text}");
+    assert!(d.steps.is_empty(), "the steps are said by count: {text}");
+    assert_eq!(d.left_out.as_ref().map(|l| (l.reads, l.changes)), Some((1, 13)), "{text}");
+    for i in 0..12 {
+        let step = i + 3;
+        assert!(d.money_and_identity.iter().any(|m| m.step == step && m.at == "path[2]" && m.value.as_deref() == Some(&*format!("acct_1Path{i:02}Example"))), "step {step}'s path piece: {text}");
+        assert!(d.money_and_identity.iter().any(|m| m.step == step && m.at.starts_with("query merchant") && m.value.as_deref().is_some_and(|v| v.ends_with('…'))), "step {step}'s merchant, shortened: {text}");
+    }
+    assert!(!d.money_and_identity.iter().any(|m| m.name == "q"), "a plain query value is no money line");
+}
+
+/// Every unseen character an author could hide text with is taken out, and a place's name is said for every kind of
+/// place.
+#[test]
+fn hidden_tag_characters_are_taken_out_of_author_text() {
+    assert_eq!(shown_text("pay\u{E0020}\u{E0041}\u{E007F}ee", 80), "payee");
+    assert!(digest::reads_unseen('\u{1D173}') && !digest::reads_unseen('a'));
+}

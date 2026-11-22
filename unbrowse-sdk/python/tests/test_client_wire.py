@@ -111,6 +111,11 @@ class Options(unittest.TestCase):
         self.node().call("hn-search", {"q": "rust"}, fields=["hits.points"])
         self.assertEqual(self.stub.last()["body"], {"inputs": {"q": "rust"}, "fields": ["hits.points"]})
 
+    def test_call_sends_the_body_its_preview_showed(self):
+        # UNB-280: a shared route that changes something runs only on the body the agent read in its preview.
+        self.node().call("hn-search", {"q": "rust"}, seen="sha256:aa")
+        self.assertEqual(self.stub.last()["body"], {"inputs": {"q": "rust"}, "seen": "sha256:aa"})
+
 
 class Shapes(unittest.TestCase):
     """The reply shapes the node's newer answers carry, read whole by the client's own types."""
