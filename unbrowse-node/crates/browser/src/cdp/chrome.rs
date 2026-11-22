@@ -1620,15 +1620,30 @@ fn wait_for_debugger(
             said.lock().unwrap_or_else(|e| e.into_inner()).clear();
             return Ok(address);
         }
-        if let Ok(Some(status)) = child.try_wait() {
-            let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "unknown".to_string());
-            return Err(last_words(&format!("Chrome exited early (exit code: {code}) before its debugger answered")));
+        if let Some(exited) = exited_early(child) {
+            return Err(last_words(&exited));
         }
         if closed() {
+            // A browser closes its pipe on its way out, and the pipe's end can come before the exit can be read: wait
+            // a moment for the exit, so the error names it and what Chrome said.
+            let until = std::time::Instant::now() + Duration::from_millis(1000);
+            while std::time::Instant::now() < until {
+                if let Some(exited) = exited_early(child) {
+                    return Err(last_words(&exited));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
             return Err(last_words("Chrome closed its debugger's pipe before answering"));
         }
     }
     Err(PIPE_TIMEOUT.to_string())
+}
+
+/// "Chrome exited early (exit code: n) ..." once the launched browser has exited, else None.
+fn exited_early(child: &mut Child) -> Option<String> {
+    let status = child.try_wait().ok()??;
+    let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "unknown".to_string());
+    Some(format!("Chrome exited early (exit code: {code}) before its debugger answered"))
 }
 
 /// Write `DevToolsActivePort` in Chrome's own shape (port, then path), so the browser can be found again while its
@@ -2891,6 +2906,25 @@ mod reattach_tests {
         let fixture = tempfile::tempdir().unwrap();
         let executable = fixture.path().join("chrome");
         std::fs::write(&executable, "#!/bin/sh\necho 'FATAL: cannot start' >&2\nexit 3\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let profile = tempfile::tempdir().unwrap();
+        let options = LaunchOptions { profile: Some(profile.path().to_string_lossy().into_owned()), ..Default::default() };
+        let err = try_launch_chrome(&executable, &options).err().unwrap();
+        assert!(err.contains("exit code: 3") && err.contains("FATAL: cannot start"), "{err}");
+    }
+
+    /// A browser that closes its debugger's pipe on its way out is a failed launch that names its exit and what it said,
+    /// not a pipe that closed: the pipe's end can reach the launcher before the exit does (UNB-208, seen under a loaded
+    /// test pass).
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_that_closes_its_pipe_and_exits_is_reported_by_its_exit() {
+        let fixture = tempfile::tempdir().unwrap();
+        let executable = fixture.path().join("chrome");
+        std::fs::write(&executable, "#!/bin/sh\nexec 3<&- 4>&-\nsleep 0.2\necho 'FATAL: cannot start' >&2\nexit 3\n").unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
