@@ -165,7 +165,7 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     screen, Welcome, or the Node screen with this node). Look at the picture and say what it shows.
     Journeys: window-opens-on-node.
 26. **every screen of the window draws.** With the window open, `window` `click` with `text` set to each name in its
-    sidebar in turn: Live, Browser, My routes, Money, Vault, Agent access, Activity, Leaderboard, Settings, then Node
+    sidebar in turn: Live, Browser, My routes, Money, Vault, Agents, Activity, Leaderboard, Settings, then Node
     (one call each, `name` the screen). Each picture shows that screen (its name in the top bar after "this node /"),
     a different one each time and none blank. A new node first shows setting up, one step at a time: Welcome (Get
     started), its terms (Agree and continue), then, in that same window only, a sign-in (Skip for now), then the AI
