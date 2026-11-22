@@ -17,6 +17,8 @@
 //! same store or file is dropped before anything is written. This is not a sweep of every cookie from every browser.
 //! No cookie value is printed, logged or returned: callers get counts.
 
+mod other;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -108,9 +110,10 @@ pub fn session(host: &str) -> Result<Kept, String> {
     }
     let host = host_arg(host)?;
     let sources = cookie_sources();
-    if sources.is_empty() {
+    let others = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| other::stores(Path::new(&h))).unwrap_or_default();
+    if sources.is_empty() && others.is_empty() {
         return Err(format!(
-            "no ordinary browser here to read a session from (the node's own downloaded browser holds no sign-in). Sign in to {host} in a normally installed Chrome, Chromium, Brave, Edge or Vivaldi, or export its cookies to a file with a cookie extension and import that file"
+            "no ordinary browser here to read a session from (the node's own downloaded browser holds no sign-in). Sign in to {host} in a normally installed Chrome, Firefox, Safari, Brave or Edge, or export its cookies to a file with a cookie extension and import that file"
         ));
     }
 
@@ -137,10 +140,6 @@ pub fn session(host: &str) -> Result<Kept, String> {
         let _ = std::fs::remove_dir_all(&work);
     }
 
-    if had_store.is_empty() {
-        let tried = sources.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>().join(", ");
-        return Err(format!("no browser here has cookies yet (looked in {tried}): open {host} in your browser and sign in, then try again"));
-    }
     let mut mine = for_host(&host, held, store::now() as f64);
     // The browser gave none, though its store holds the host's: on macOS a browser launched on a copy of the store may
     // be refused its own key (Chrome 158 can no longer open a copied store, and drops every cookie in it). The node
@@ -154,6 +153,32 @@ pub fn session(host: &str) -> Result<Kept, String> {
             }
         }
     }
+    // No Chromium browser holds the host's session: the others, one at a time, the first that holds one kept whole.
+    let mut from = had_store.join(", ");
+    if mine.is_empty() {
+        for s in &others {
+            let work = import.join(format!("{}-{}-{}", session_name(&host), session_name(&s.name), std::process::id()));
+            match other::read(s, &host, &work) {
+                Ok(cookies) => {
+                    had_store.push(s.name.clone());
+                    mine = for_host(&host, cookies, store::now() as f64);
+                    if !mine.is_empty() {
+                        from = s.name.clone();
+                        break;
+                    }
+                }
+                Err(e) => unread.push(format!("{}: {e}", s.name)),
+            }
+        }
+    }
+    if had_store.is_empty() {
+        let tried = sources.iter().map(|(n, _, _)| n.as_str()).chain(others.iter().map(|s| s.name.as_str())).collect::<Vec<_>>().join(", ");
+        let mut msg = format!("no browser here has cookies yet (looked in {tried}): open {host} in your browser and sign in, then try again");
+        if !unread.is_empty() {
+            msg.push_str(&format!(". Couldn't read: {}", unread.join("; ")));
+        }
+        return Err(msg);
+    }
     if mine.is_empty() {
         let read = had_store.join(", ");
         let mut msg = format!(
@@ -164,7 +189,7 @@ pub fn session(host: &str) -> Result<Kept, String> {
         }
         return Err(msg);
     }
-    keep(&host, mine, &had_store.join(", "))
+    keep(&host, mine, &from)
 }
 
 /// The owner's browsers on this machine the node can read a cookie store from: every real browser it can drive, not

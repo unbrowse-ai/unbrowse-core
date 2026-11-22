@@ -1622,7 +1622,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "import_session",
-        description: "Takes a site's cookies from the browser the node uses into the node's session for it, answering how many it kept.",
+        description: "Takes a site's cookies from the owner's browsers on this machine (the Chromium browsers first, then Firefox and Safari, the first that holds the site's session kept whole) into the node's session for it, answering how many it kept.",
         input: || args(json!({ "host": s() }), &["host"]),
         returns: || json!({ "type": "object", "properties": { "cookies": { "type": "integer" } }, "required": ["cookies"], "additionalProperties": false }),
         sdk_ts: "importSession",
