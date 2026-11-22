@@ -1095,6 +1095,7 @@ export interface OwnerCommandTypes {
         path: string;
         note?: string;
         manual?: boolean;
+        heard?: number;
       }[];
     };
   };
@@ -1685,7 +1686,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"advance_day">>("advance_day");
   }
 
-  /** The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, and its config file. */
+  /** The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, its config file, and when it last reached this node (`heard`, unix seconds, by the name it gives at MCP initialize). */
   agentClients(): Promise<{
     clients: {
       id: string;
@@ -1695,6 +1696,7 @@ export abstract class OwnerCommands {
       path: string;
       note?: string;
       manual?: boolean;
+      heard?: number;
     }[];
   }> {
     return this.command<OwnerResult<"agent_clients">>("agent_clients");
