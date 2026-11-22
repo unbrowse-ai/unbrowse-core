@@ -876,12 +876,14 @@ export interface AgentPrimitives {
       goal?: string;
       /** One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client. */
       session?: string;
+      /** ask_owner: ms before still_working; 45000 unsaid. */
+      wait_ms?: number;
     };
     result: BrowseReply;
   };
   unbrowse_challenge: {
     args: {
-      action: "look" | "click" | "drag" | "type" | "press" | "wait" | "done";
+      action: "look" | "click" | "drag" | "hold" | "type" | "press" | "wait" | "done";
       /** Opened first; omit for the open page. */
       url?: string;
       site?: string;
@@ -1010,7 +1012,7 @@ export const PRIMITIVES = {
   unbrowse_search: { tool: "unbrowse_search", method: "GET", path: "/v1/routes", renamed: [{ http: "q", tool: "query" }], args: ["query"], required: [], sdk: ["search"], cli: "search" },
   unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["ask", "browser", "budget_usdc", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], required: [], sdk: ["do"], cli: "do" },
   unbrowse_walk: { tool: "unbrowse_walk", method: "POST", path: "/v1/walk", renamed: [], args: ["goal", "pick", "session", "url", "what"], required: ["url"], sdk: ["walk"], cli: "walk" },
-  unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
+  unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site", "wait_ms"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
   unbrowse_challenge: { tool: "unbrowse_challenge", method: "POST", path: "/v1/challenge", renamed: [], args: ["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], required: ["action"], sdk: ["challenge"], cli: "challenge" },
   unbrowse_observe: { tool: "unbrowse_observe", method: "POST", path: "/v1/observe", renamed: [], args: ["goal", "session", "site"], required: [], sdk: ["observe"], cli: "observe" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },

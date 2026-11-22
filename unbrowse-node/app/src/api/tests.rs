@@ -2655,7 +2655,7 @@ fn the_tool_list_stays_small_and_keeps_every_argument() {
         ("unbrowse_search", &["query"], &[]),
         ("unbrowse_do", &["ask", "browser", "budget_usdc", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], &[]),
         ("unbrowse_walk", &["goal", "pick", "session", "url", "what"], &["url"]),
-        ("unbrowse_browse", &["do", "goal", "session", "site"], &["do"]),
+        ("unbrowse_browse", &["do", "goal", "session", "site", "wait_ms"], &["do"]),
         ("unbrowse_challenge", &["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], &["action"]),
         ("unbrowse_observe", &["goal", "session", "site"], &[]),
         ("unbrowse_logins", &[], &[]),

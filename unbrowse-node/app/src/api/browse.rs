@@ -430,7 +430,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         if crate::solver::configured().is_some() {
             notes.push(SOLVER_CONFIGURED);
         }
-        notes.push("Before ask_owner, try unbrowse_challenge: it shows you the page's check as a picture and takes your clicks one step at a time (look, click, drag, type, press, done). What the picture can't settle (a sign-in, a code only a person has) is the owner's.");
+        notes.push("Before ask_owner, try unbrowse_challenge: it shows you the page's check as a picture and takes your clicks one step at a time (look, click, drag, hold, type, press, done). What the picture can't settle (a sign-in, a code only a person has) is the owner's.");
     }
     if !notes.is_empty() {
         reply["note"] = json!(notes.join(" "));
@@ -584,7 +584,7 @@ pub(super) fn came_said(came: &crate::browse::Came, site: &str, can_ask: bool) -
             format!("sign in to {site}: it sent the page to its sign-in"),
         ),
         Came::Check { at } => Landed {
-            said: format!("The page landed on {at}, a check that asks for a person, not the page asked for. Try it yourself with unbrowse_challenge (look, then click, drag, type, press, done); what the picture can't settle is the owner's: ask_owner."),
+            said: format!("The page landed on {at}, a check that asks for a person, not the page asked for. Try it yourself with unbrowse_challenge (look, then click, drag, hold, type, press, done); what the picture can't settle is the owner's: ask_owner."),
             outcome: Said::new(Outcome::Challenge, "browse.landed.check").then("unbrowse_challenge", json!({ "action": "look", "site": site })),
             needs_owner: false,
         },
@@ -818,6 +818,13 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
         return Err((StatusCode::SERVICE_UNAVAILABLE, crate::outcome::PAUSED.into()));
     }
     let (why, wait) = crate::hands::parse_ask(args).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // The owner's answer is waited for as long as the agent asked, behind a still-working reply (`api::asks`): the
+    // agent's call is answered within the minute an MCP client waits, and the owner's wait isn't ended by the wall
+    // other work behind a reply meets. A minute is added for the window to come up and the page to be read after.
+    if let Some(ask) = super::asks::current() {
+        ask.goes_on_for(wait + crate::hands::WINDOW_WAIT + std::time::Duration::from_secs(60));
+    }
+    super::asks::phase("owner");
     let (named, session2) = (site.trim().to_string(), session.to_string());
     let (on, held) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), String> {
         let on = crate::browse::site(&["snapshot".to_string()], Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
@@ -870,6 +877,7 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     // What the owner had typed by hand on the site before the hand-over: a passkey is kept after it only if they typed
     // a secret during it, their own sign-in.
     let typed_before = crate::browse::owner_secrets_typed(&on);
+    let asked_at = std::time::Instant::now();
     let answer = crate::hands::ask_alone(&on, Some(&tab), &why, &a.name, wait, |ask| {
         events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
         events.emit("activity", ());
@@ -906,7 +914,7 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
             ("The owner didn't answer in time.", "The page is as it was. Ask again later, or tell the user what you need them to do.")
         }
     };
-    Ok(json!({ "site": on, "output": output, "owner": answer, "url": url, "waited_s": wait.as_secs(), "note": note }))
+    Ok(json!({ "site": on, "output": output, "owner": answer, "url": url, "waited_s": asked_at.elapsed().as_secs().min(wait.as_secs()), "note": note }))
 }
 
 
