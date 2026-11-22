@@ -1894,7 +1894,7 @@ mod tests {
         // `hands_stop` below would stop the picture `hands::tests` keeps running.
         let _one = crate::hands::WATCH_FOR_TEST.locked();
         const UNEXERCISED: &[(&str, &str)] = &[
-            ("remote_link", "turns the remote on and opens the owner's browser at the gateway's link page: remote.rs tests what it is made of (own_for_sign_in, account_link, expect_sign_in)"),
+            ("remote_link", "turns the remote on and opens the owner's browser at the gateway's link page: remote.rs tests it with no browser (link_account_opens_the_page_that_names_the_node)"),
             ("agent_clients", "reads the owner's real MCP client configs: connect.rs tests it on a made-up home, scripts/install-e2e.sh against a running node"),
             ("agent_connect", "starts `unb mcp` and writes client configs: connect.rs tests (connect_writes_each_client_and_keeps_everything_else) and scripts/install-e2e.sh"),
             ("agent_connect_undo", "puts back what agent_connect wrote: connect.rs tests (undo_puts_every_file_back) and scripts/install-e2e.sh"),

@@ -13,9 +13,9 @@ get past when you ask.
 
 If there are no Unbrowse tools at all, your person doesn't have Unbrowse yet, or this app isn't connected to it. A
 tool that answers `not_allowed` with `person` (a public Unbrowse peer) says the same. Give them the link,
-https://unbrowse.ai/#install: they install the app and sign in there with the same Unbrowse account, and it links itself
-to you. Never ask them to type a command: they may have no terminal at all (ChatGPT or Claude on the web, a phone), and
-they need none.
+https://unbrowse.ai/#install: they install the app and link it to the same Unbrowse account from its Agents screen (Link
+to my Unbrowse account). Never ask them to type a command: they may have no terminal at all (ChatGPT or Claude on the
+web, a phone), and they need none.
 
 ## Set up (once, with no terminal)
 
