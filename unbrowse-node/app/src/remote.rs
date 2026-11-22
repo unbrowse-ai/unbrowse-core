@@ -127,6 +127,17 @@ impl Remote {
         Some(format!("{}/p/{}/mcp", self.gateway.trim_end_matches('/'), self.peer()?))
     }
 
+    /// The gateway's page that links this node to its owner's Unbrowse account, so that an app signed in to the
+    /// gateway's shared `/mcp` as them reaches this node (unbrowse-landing `worker/signin.js` `linkNode`): the owner
+    /// signs in there, and this node asks them in its own dialog, as any sign-in through the gateway is asked. None for
+    /// a public peer, which answers everyone and is no one's.
+    pub fn account_link(&self) -> Option<String> {
+        if self.public {
+            return None;
+        }
+        Some(format!("{}/link/#own={}", self.gateway.trim_end_matches('/'), self.peer()?))
+    }
+
     /// The setting as the link reads it: everything but when a sign-in is expected, which the link doesn't hold.
     fn linked(&self) -> Remote {
         Remote { sign_in_until: 0, ..self.clone() }
@@ -602,6 +613,7 @@ pub fn status() -> Value {
         "public": r.public,
         "gateway": if r.gateway.is_empty() { DEFAULT_GATEWAY.to_string() } else { r.gateway.clone() },
         "url": r.url(),
+        "account_link": r.account_link(),
         "peer": r.peer(),
         "keys": keys,
     })
@@ -886,6 +898,10 @@ fn sign_in_cli(url: &str) -> i32 {
     println!("connecting yourself. Claude Code:");
     println!("  {}", claude_line(url));
     println!("Another MCP client: give it {url}; if it can't sign in, `unbrowse-node remote key` makes a key for it.");
+    if let Some(link) = Remote::load().account_link() {
+        println!("Apps signed in to Unbrowse as you (claude.ai, ChatGPT): link this node to your account, then say yes here:");
+        println!("  {link}");
+    }
     0
 }
 
@@ -989,6 +1005,8 @@ mod tests {
         let r = turn_on("https://unbrowse.ai/").unwrap();
         assert_eq!(r.peer(), Some(k.public().to_peer_id().to_string()));
         assert_eq!(r.url(), Some(format!("https://unbrowse.ai/p/{}/mcp", k.public().to_peer_id())));
+        assert_eq!(r.account_link(), Some(format!("https://unbrowse.ai/link/#own={}", k.public().to_peer_id())), "the account link names the same node at the same gateway");
+        assert_eq!(Remote { public: true, ..r.clone() }.account_link(), None, "a public peer is no one's to link");
         let mut pinned = Remote::load();
         pinned.gateway_peer = "12D3KooWgateway".into();
         pinned.save().unwrap();
