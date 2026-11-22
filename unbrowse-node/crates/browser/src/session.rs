@@ -3074,7 +3074,9 @@ async fn walk_tab(
                     for h in headers {
                         if h.get("name").and_then(|v| v.as_str()) == Some("set-cookie") {
                             if let Some(raw) = h.get("value").and_then(|v| v.as_str()) {
-                                if let Some((pair, _)) = raw.split_once(';') {
+                                // The cookie is what comes before its first `;`, and a line with no attributes
+                                // is all cookie.
+                                if let Some(pair) = raw.split(';').next() {
                                     if let Some((n, v)) = pair.split_once('=') {
                                         session
                                             .cookies
