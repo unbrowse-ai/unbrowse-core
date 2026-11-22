@@ -39,6 +39,14 @@ on:
         description: SHA-256 of the calling run's qa-node-build archive (empty = build here)
         type: string
         default: ""
+      # Where the calling run's place job put this slice (qa.yml's `slice` output), so one place job hands out the Mac
+      # once for the whole run. Without it this workflow's own place job asks, and it cannot see the calling run's own
+      # jobs (place_jobs.py skips its run): QA dispatch 44948600956 put Claude QA's shard 4 and the slice both on the
+      # one Mac, and the slice waited 6.6 min behind it (UNB-235). Empty: placed here.
+      runs_on:
+        description: runs-on JSON from the calling run's place job (empty = place here)
+        type: string
+        default: ""
     secrets:
       ANTHROPIC_API_KEY:
         required: false
@@ -91,7 +99,16 @@ jobs:
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-        run: python3 -I .github/scripts/place_jobs.py bank=mac
+          PLACED: ${{ inputs.runs_on }}
+        run: |
+          if [ -n "$PLACED" ]; then
+            # A runs-on label or label list, nothing else.
+            python3 -I -c 'import json, sys; v = json.loads(sys.argv[1]); assert isinstance(v, str) or (isinstance(v, list) and v and all(isinstance(x, str) for x in v))' "$PLACED"
+            echo "bank=$PLACED" >> "$GITHUB_OUTPUT"
+            echo "bank=$PLACED (placed by the calling run)"
+          else
+            python3 -I .github/scripts/place_jobs.py bank=mac
+          fi
 
   bank:
     needs: place
@@ -145,6 +162,12 @@ jobs:
         run: |
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
+          # A debug node looks for its browser where it was built (browse.rs binary()); this build may come from another
+          # runner (Blacksmith's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
+          # checks come back "blocked: browser_missing" and its verdict still passes (staging QA 44917313753).
+          browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
+          test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
+          echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
       # On its own (a release branch, nightly, by hand) it builds the node itself.
       - if: ${{ !inputs.build_digest }}
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -269,6 +292,7 @@ jobs:
           status=0
           python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$GATE/results.jsonl" $pick --md "$GATE/verdict.md" || status=$?
           { echo "### Gate bank ($SCOPE), tree \`$tree\`"; cat "$GATE/verdict.md"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" = 0 ] && echo "GATE_OK scope=$SCOPE tree=${tree::12}"
           # The slice's verdict is this run's; the whole bank's is the promotion gate's to give, so here it is read.
           [ "$SCOPE" = full ] || exit "$status"
       - if: ${{ !cancelled() }}

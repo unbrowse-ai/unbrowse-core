@@ -202,6 +202,7 @@ fn take(page: &mut CdpPage, act: &Act) -> Result<(), String> {
     match act {
         Act::Click(x, y) => page.click(*x, *y)?,
         Act::Drag(from, to) => page.drag(*from, *to)?,
+        Act::Hold(x, y, ms) => page.hold(*x, *y, *ms)?,
         Act::Type(text) => page.type_text(text)?,
         Act::Press(key) => page.press(key)?,
         Act::Wait(ms) => page.settle(*ms),
@@ -447,6 +448,16 @@ impl Page for CdpPage {
         Ok(())
     }
 
+    fn hold(&mut self, x: f64, y: f64, ms: u64) -> Result<(), String> {
+        self.send("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y }))?;
+        self.send("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 }))?;
+        // Held for the time named: the button fills while it is pressed, and lets the page on once full.
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        self.send("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 }))?;
+        self.settle(500);
+        Ok(())
+    }
+
     fn type_text(&mut self, text: &str) -> Result<(), String> {
         self.send("Input.insertText", json!({ "text": text }))?;
         self.settle(200);
@@ -637,6 +648,55 @@ pub(crate) fn wants_a_person(text: &str) -> bool {
 }
 
 #[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    /// A DevTools endpoint with one page, keeping each mouse event it was sent and when.
+    fn devtools() -> (String, Arc<Mutex<Vec<(Value, std::time::Instant)>>>) {
+        let heard: Arc<Mutex<Vec<(Value, std::time::Instant)>>> = Arc::default();
+        let kept = heard.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let kept = kept.clone();
+                std::thread::spawn(move || {
+                    let Ok(mut socket) = tokio_tungstenite::tungstenite::accept(stream) else { return };
+                    while let Ok(msg) = socket.read() {
+                        let Ok(cmd) = serde_json::from_str::<Value>(msg.to_text().unwrap_or_default()) else { continue };
+                        if cmd["method"] == "Input.dispatchMouseEvent" {
+                            kept.locked().push((cmd["params"].clone(), std::time::Instant::now()));
+                        }
+                        let result = match cmd["method"].as_str() {
+                            Some("Target.attachToTarget") => json!({ "sessionId": "S1" }),
+                            _ => json!({}),
+                        };
+                        let _ = socket.send(tokio_tungstenite::tungstenite::Message::text(json!({ "id": cmd["id"], "result": result }).to_string()));
+                    }
+                });
+            }
+        });
+        (format!("ws://127.0.0.1:{port}/devtools/browser/fake"), heard)
+    }
+
+    /// A hold presses where it is told and lets go only after the time named, at the same point: a button that fills
+    /// while pressed sees one press, held, and one release.
+    #[test]
+    fn a_hold_is_one_press_let_go_after_its_time() {
+        let (ws, heard) = devtools();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let opened = rt.block_on(open(&ws, "T1")).unwrap();
+        let mut page = CdpPage { rt, client: opened.client, session: opened.session, viewport: opened.viewport, url: opened.url, title: opened.title };
+        take(&mut page, &Act::Hold(664.0, 494.0, 700)).unwrap();
+        let heard = heard.locked().clone();
+        let kinds: Vec<&str> = heard.iter().map(|(p, _)| p["type"].as_str().unwrap_or_default()).collect();
+        assert_eq!(kinds, ["mouseMoved", "mousePressed", "mouseReleased"]);
+        assert!(heard.iter().all(|(p, _)| p["x"] == 664.0 && p["y"] == 494.0), "{heard:?}");
+        assert!(heard[2].1.duration_since(heard[1].1) >= std::time::Duration::from_millis(700), "held for its time");
+    }
+}
+
+#[cfg(test)]
 mod view_tests {
     use super::*;
 
@@ -703,7 +763,7 @@ mod gate_tests {
         let _home = crate::store::scratch_home("challenge-any-hold");
         crate::payhold::seal_for_tests();
         crate::payhold::begin("checkout-waiting.example", &[]).unwrap();
-        for a in [Act::Click(10.0, 10.0), Act::Drag((1.0, 1.0), (50.0, 1.0)), Act::Type("hello".into()), Act::Press("Enter".into())] {
+        for a in [Act::Click(10.0, 10.0), Act::Drag((1.0, 1.0), (50.0, 1.0)), Act::Hold(10.0, 10.0, 500), Act::Type("hello".into()), Act::Press("Enter".into())] {
             let why = act("agent", "unrelated.example", "s1", a).unwrap_err();
             assert!(why.contains("waiting for the owner"), "{why}");
         }

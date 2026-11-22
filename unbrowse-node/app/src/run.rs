@@ -673,11 +673,6 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             eprintln!("   [call] {}: ran {}", route.id, if answered_by.ran_body() { "the body it was learned as by example" } else { "its graph, the body beside it" });
         }
         browser_used = answered_by.used_browser();
-        // The node's own call, with no browser, is a request apart from every walk: what its answer says again is what
-        // the site says each time it is asked, and no walk's session (`session_held::said_again`).
-        if let (false, Ok(told)) = (browser_used || chose || signed.load(std::sync::atomic::Ordering::Relaxed), &answer) {
-            crate::session_held::said_again(told);
-        }
         fell_back = answered_by.fell_back();
         unheld = answered_by.unheld();
         made = answered_by.made().clone();
@@ -1041,6 +1036,7 @@ pub fn consent_question(site: &str, root: &str, graph: &unbrowse_learn::Graph) -
                 format!("the value at JSON pointer {}{note}", value(pointer)?)
             }
             At::Header { name } => format!("its header {}", value(name)?),
+            At::HeaderQuery { name, key } => format!("the {} of the address its header {} hands over", value(key)?, value(name)?),
             At::SetCookie { name } => format!("the cookie {} it sets", value(name)?),
             At::Text { before, after, nth } => format!("the text after occurrence {} of {} up to {}", nth + 1, value(before)?, value(after)?),
         };

@@ -93,6 +93,7 @@ class _AgentClientsResultClientsItemRequired(TypedDict):
 
 class AgentClientsResultClientsItem(_AgentClientsResultClientsItemRequired, total=False):
     note: str
+    manual: bool
 
 
 class AgentConnectResult(TypedDict):
@@ -203,6 +204,8 @@ class BrowseArgs(_BrowseArgsRequired, total=False):
     goal: str
     session: str
     """One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client."""
+    wait_ms: int
+    """ask_owner: ms before still_working; 45000 unsaid."""
 
 
 class _BrowseReplyRequired(TypedDict):
@@ -333,7 +336,7 @@ class ChainStatus(TypedDict):
 
 
 class _ChallengeArgsRequired(TypedDict):
-    action: Literal["look", "click", "drag", "type", "press", "wait", "done"]
+    action: Literal["look", "click", "drag", "hold", "type", "press", "wait", "done"]
 
 
 class ChallengeArgs(_ChallengeArgsRequired, total=False):
@@ -349,9 +352,9 @@ class ChallengeArgs(_ChallengeArgsRequired, total=False):
     key: Literal["Enter", "Tab", "Escape", "Backspace"]
     ms: int
     quick: bool
-    """A hand step (click/drag/type/press) lands with no picture or page read after it: for beating a short challenge timer when the caller already holds the grid. Read the page with a look afterwards."""
+    """A hand step (click/drag/type/press) with no picture or read after it, to beat a short timer when you hold the grid already; look afterwards."""
     steps: List[Dict[str, Any]]
-    """A batch of hand steps ({action,x,y,...}) landed over ONE browser attachment with no picture between: a captcha grid's clicks + Confirm inside a short timer. Overrides action."""
+    """Hand steps ({action,x,y,...}) landed in one go, no picture between: a grid's clicks and Confirm inside a short timer. Overrides action."""
 
 
 class _ChallengeReplyRequired(TypedDict):
@@ -458,9 +461,9 @@ class DoArgs(TypedDict, total=False):
     fields: List[str]
     """Extra paths from result.fields.more (items[].rating; a list or object brings all of it), or ["*"]. Default: the goal's fields and each record's name. Ask only for what you need."""
     pages: List[DoArgsPagesItem]
-    """Instead of url, max 100 (objects or url strings), side by side; a page's goal and inputs win. Reply how: pages: each page's how, ms, data or error, in order; fields once per route. A site's first page goes first; its route answers the rest. A how: browse page isn't opened: ask it alone. Past wait_ms (40 s unsaid), pages still learning are how: working, in pending. The batch's ask (in next) collects it all; each page's own ask, that page; unbrowse_do of that page alone joins its walk."""
+    """Instead of url, max 100 (objects or url strings), side by side; a page's goal and inputs win. Reply how: pages, each page's how, ms, data or error, in order. A site's first page goes first; its route answers the rest. A how: browse page isn't opened: ask it alone. Past wait_ms (40 s unsaid), pages still learning are in pending (how: working); the batch's ask (in next) collects all, a page's own ask that page."""
     browser: Literal["auto", "if_present", "never"]
-    """auto (default): when needed, fetched if missing and the owner allows; if_present: only one present; never: routes, network routes, plain requests only. Missing: error and outcome browser_missing, saying what and how to get it; ruled out: that error, outcome browser_declined, declined: true, nothing to install, next: the call with browser auto."""
+    """auto (default): when needed, fetched if missing and the owner allows; if_present: only one present; never: routes, network routes, plain requests only. Missing: outcome browser_missing, saying how to get it; ruled out: outcome browser_declined, declined: true, next: the call with browser auto."""
     budget_usdc: float
     """USDC this task pays at most to fetch one network route (e.g. 0.01); a fee over it is passed over (network_skipped). Only lowers the owner's max."""
 
@@ -806,7 +809,7 @@ class JudgeArgs(_JudgeArgsRequired, total=False):
     what: str
     fields: List[str]
     links: List[JudgeArgsLinksItem]
-    """Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Checked on the route's walk and on the site, as walked and with word; kept only if both answer and word gets its own answer, else unchanged and the error says why. Alone, with verdict right; never on a write."""
+    """Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Kept only if the walk and the site both answer, with word too, and word gets its own answer; else unchanged, the error says why. Alone, with verdict right; never on a write."""
     word: str
     """With links: another value the site surely answers there; default the one already asked."""
     writes: bool
@@ -1190,6 +1193,7 @@ class Remote(TypedDict):
     public: bool
     gateway: str
     url: Optional[str]
+    account_link: Optional[str]
     peer: Optional[str]
     keys: List[Agent]
 
@@ -1805,7 +1809,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_search": {"tool": "unbrowse_search", "method": "GET", "path": "/v1/routes", "renamed": [{"http": "q", "tool": "query"}], "args": ["query"], "required": [], "sdk": ["search"], "cli": "search"},
     "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["ask", "browser", "budget_usdc", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], "required": [], "sdk": ["do"], "cli": "do"},
     "unbrowse_walk": {"tool": "unbrowse_walk", "method": "POST", "path": "/v1/walk", "renamed": [], "args": ["goal", "pick", "session", "url", "what"], "required": ["url"], "sdk": ["walk"], "cli": "walk"},
-    "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
+    "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site", "wait_ms"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_challenge": {"tool": "unbrowse_challenge", "method": "POST", "path": "/v1/challenge", "renamed": [], "args": ["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], "required": ["action"], "sdk": ["challenge"], "cli": "challenge"},
     "unbrowse_observe": {"tool": "unbrowse_observe", "method": "POST", "path": "/v1/observe", "renamed": [], "args": ["goal", "session", "site"], "required": [], "sdk": ["observe"], "cli": "observe"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
@@ -1873,7 +1877,7 @@ class OwnerCommands:
         return self.command("advance_day")
 
     def agent_clients(self) -> AgentClientsResult:
-        """The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex): whether each is found and connected to this node, and its config file."""
+        """The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, and its config file."""
         return self.command("agent_clients")
 
     def agent_connect(self, clients: List[Literal["claude_code", "claude_desktop", "cursor", "codex"]]) -> AgentConnectResult:

@@ -117,7 +117,8 @@ const UNREAD_RETRY: Duration = Duration::from_secs(5);
 const UNREAD_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How long a peer the registry doesn't list yet stays turned away, at first and at most, before it is asked again
 /// while still connected. A node meets others before its metadata lands (its network starts first), so "not listed"
-/// is often "not listed yet": it stands seconds, rising to minutes, never as long as a refusal the registry made.
+/// is often "not listed yet": it stands seconds, rising to minutes, never as long as a refusal the registry made. The
+/// first wait is `Config::unlisted_retry`, this unless a test on one machine passes a shorter one.
 const UNLISTED_RETRY: Duration = Duration::from_secs(3);
 const UNLISTED_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How soon after a peer is first admitted the node announces again what it provides, so admissions that come
@@ -208,8 +209,13 @@ pub struct Config {
     pub admission_ttl: Duration,
     /// How long a refusal the registry made stands (a peer placed where its identity's node can't sit, an index past
     /// the identity's nodes, a release too old). A peer the registry doesn't list under its identity is refused only
-    /// seconds to minutes (`UNLISTED_RETRY`): its metadata may not have landed yet.
+    /// seconds to minutes (`unlisted_retry`): its metadata may not have landed yet.
     pub refusal_ttl: Duration,
+    /// How long a peer the registry doesn't list yet stays turned away the first time, before it is asked again while
+    /// still connected; the wait doubles each time it is still unlisted, to five minutes at most.
+    pub unlisted_retry: Duration,
+    /// How long the registry's answer about one identity stands before it is read again.
+    pub registry_fresh: Duration,
     /// How long reading a peer's identity from the registry may take. Past it the peer isn't judged, and is asked
     /// again soon: a read that hangs never keeps a peer out for good.
     pub registry_timeout: Duration,
@@ -256,6 +262,8 @@ impl Config {
             goodbye_within: Duration::from_secs(2),
             admission_ttl: day,
             refusal_ttl: Duration::from_secs(600),
+            unlisted_retry: UNLISTED_RETRY,
+            registry_fresh: REGISTRY_FRESH,
             registry_timeout: Duration::from_secs(30),
             saved: None,
             version: env!("CARGO_PKG_VERSION").into(),
@@ -1389,7 +1397,8 @@ impl Lookups {
 
 /// How long the registry's answer about one identity stands before it is read again: short, so a node its identity
 /// has just added is admitted soon after, and long enough that peers naming one identity again and again (retries,
-/// several nodes, fresh keys) cost one read.
+/// several nodes, fresh keys) cost one read. `Config::registry_fresh`, this unless a test on one machine passes a
+/// shorter one.
 const REGISTRY_FRESH: Duration = Duration::from_secs(10);
 /// Identities whose answers are remembered, at most.
 const REGISTRY_REMEMBERED: usize = 4096;
@@ -1412,6 +1421,8 @@ struct Reads {
     tokens: f64,
     at: Instant,
     sources: HashMap<Source, (f64, Instant)>,
+    /// How long an answer stands (`Config::registry_fresh`).
+    fresh: Duration,
 }
 
 #[derive(Debug)]
@@ -1425,13 +1436,13 @@ enum Answer {
 }
 
 impl Reads {
-    fn new(now: Instant) -> Reads {
-        Reads { answers: HashMap::new(), tokens: REGISTRY_READ_BURST, at: now, sources: HashMap::new() }
+    fn new(now: Instant, fresh: Duration) -> Reads {
+        Reads { answers: HashMap::new(), tokens: REGISTRY_READ_BURST, at: now, sources: HashMap::new(), fresh }
     }
 
     fn known(&self, id: &str, now: Instant) -> Option<Option<Identity>> {
         let (at, answer) = self.answers.get(id)?;
-        (now.saturating_duration_since(*at) < REGISTRY_FRESH).then(|| answer.clone())
+        (now.saturating_duration_since(*at) < self.fresh).then(|| answer.clone())
     }
 
     /// The node's allowance and `source`'s at `now`.
@@ -1471,7 +1482,8 @@ impl Reads {
     /// Keeps what the registry answered for `id`. A failed read is never kept: it said nothing.
     fn answered(&mut self, id: String, answer: Option<Identity>, now: Instant) {
         if !self.answers.contains_key(&id) && self.answers.len() >= REGISTRY_REMEMBERED {
-            self.answers.retain(|_, (at, _)| now.saturating_duration_since(*at) < REGISTRY_FRESH);
+            let fresh = self.fresh;
+            self.answers.retain(|_, (at, _)| now.saturating_duration_since(*at) < fresh);
             if self.answers.len() >= REGISTRY_REMEMBERED {
                 return;
             }
@@ -1568,6 +1580,7 @@ struct State {
     rules: Rules,
     admission_ttl: Duration,
     refusal_ttl: Duration,
+    unlisted_retry: Duration,
     registry_timeout: Duration,
     /// The registry reads for hellos, running and waiting (`Lookups`).
     lookups: Lookups,
@@ -1592,7 +1605,7 @@ struct State {
     /// Peers turned away, when, and for how long.
     refused: HashMap<PeerId, (Instant, Duration)>,
     /// Peers the registry didn't list under the identity they named, and how many times in a row: each is asked again
-    /// while connected, later each time (`UNLISTED_RETRY`).
+    /// while connected, later each time (`Config::unlisted_retry`, doubling).
     unlisted: HashMap<PeerId, u32>,
     /// Peers per bucket: a table holding fewer is small, and re-announces on admissions and on `REANNOUNCE_EVERY`.
     k: usize,
@@ -1668,9 +1681,10 @@ impl State {
             rules: cfg.rules,
             admission_ttl: cfg.admission_ttl,
             refusal_ttl: cfg.refusal_ttl,
+            unlisted_retry: cfg.unlisted_retry,
             registry_timeout: cfg.registry_timeout,
             lookups: Lookups::default(),
-            reads: Arc::new(std::sync::Mutex::new(Reads::new(Instant::now()))),
+            reads: Arc::new(std::sync::Mutex::new(Reads::new(Instant::now(), cfg.registry_fresh))),
             reads_wake: false,
             sources: HashMap::new(),
             announce_listen: cfg.announce_listen,
@@ -2395,7 +2409,7 @@ fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::UnboundedSen
         Err(Refusal::Unregistered | Refusal::NotItsNode) => {
             let tries = st.unlisted.entry(peer).or_insert(0);
             *tries += 1;
-            let wait = UNLISTED_RETRY.saturating_mul(1 << (*tries - 1).min(16)).min(UNLISTED_RETRY_MAX);
+            let wait = st.unlisted_retry.saturating_mul(1 << (*tries - 1).min(16)).min(UNLISTED_RETRY_MAX);
             st.refused.insert(peer, (Instant::now(), wait));
             st.admitted.remove(&peer);
             recount(swarm, st, &peer);
@@ -2948,7 +2962,7 @@ mod tests {
     #[test]
     fn peers_cannot_make_the_node_read_the_registry_past_its_rate() {
         let t = Instant::now();
-        let mut reads = Reads::new(t);
+        let mut reads = Reads::new(t, REGISTRY_FRESH);
         let fresh_ids: Vec<Answer> = (0..1000).map(|n| reads.ask(&n.to_string(), alone(PeerId::random()), t)).collect();
         assert_eq!(fresh_ids.iter().filter(|r| matches!(r, Answer::Read)).count(), REGISTRY_READ_BURST as usize, "a burst, then nothing");
         assert!(matches!(reads.ask("7", alone(PeerId::random()), t + Duration::from_millis(500)), Answer::Later));
@@ -2979,7 +2993,7 @@ mod tests {
     fn churn(machines: u8, arrives: Duration, secs: u64) -> (Option<Duration>, usize, usize) {
         let t0 = Instant::now();
         let mut lookups = Lookups::default();
-        let mut reads = Reads::new(t0);
+        let mut reads = Reads::new(t0, REGISTRY_FRESH);
         let attackers: Vec<(PeerId, Source)> = (0..machines).map(|m| (PeerId::random(), Source::Ip(std::net::Ipv4Addr::new(203, 0, 113, m).into()))).collect();
         let honest = PeerId::random();
         let honest_from = Source::Ip(std::net::Ipv4Addr::new(198, 51, 100, 1).into());

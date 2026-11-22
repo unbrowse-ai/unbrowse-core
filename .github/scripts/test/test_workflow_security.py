@@ -6,6 +6,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 PR_AGENT_CHECKS = ROOT / ".github/workflows/pr-agent-checks.yml"
+# The pull request check with no credential (UNB-235): every pull request, draft or ready, with nothing to steal.
+PR_CHECK = ROOT / ".github/workflows/pr-check.yml"
 # Every job of pr-agent-checks.yml but its verdict opens its `if` with this: a draft or a fork's pull request is false.
 PR_GUARD = "github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository"
 
@@ -46,7 +48,9 @@ def _evaluate(expr, draft, same_repo):
 SAME_REPO_GUARD = "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
 # A job reaches the pool only through its workflow's `place` job (.github/scripts/place_jobs.py), which hands out a free
 # local runner and otherwise a Blacksmith machine. Such a job can be on the pool, so it is held to every pool rule.
-PLACED = re.compile(r"^\$\{\{ fromJSON\(needs\.place\.outputs\.(\w+)\) \}\}$")
+# A placed job reads its place job's output, by name, or (a matrix of shards, UNB-235) by a name made of a prefix and
+# each matrix row's value: `needs.place.outputs[format('qa{0}', matrix.shard)]` reads qa1, qa2, ...
+PLACED = re.compile(r"^\$\{\{ fromJSON\(needs\.place\.outputs(?:\.(\w+)|\[format\('(\w+)\{0\}', matrix\.(\w+)\)\])\) \}\}$")
 # Hosted machines: Blacksmith's and GitHub's. Every other job (build, unit, lint, coverage) runs on one of these.
 HOSTED = re.compile(r"^(blacksmith-\d+vcpu-(ubuntu-\d{4}(-arm)?|macos-[\w.]+|windows-\d{4})|ubuntu-[\d.]+(-arm)?|macos-[\d.]+|windows-\d{4})$")
 # Environments holding the keys that sign what users install, or publish it.
@@ -64,6 +68,17 @@ def _runners(job):
         rows = ((job.get("strategy") or {}).get("matrix") or {}).get("include") or []
         return [row.get("runner") for row in rows]
     return [runs_on]
+
+
+def _placed_outputs(job):
+    """The place job outputs a placed job reads: one name, or one per matrix row. None when it isn't placed."""
+    m = PLACED.match(str(job.get("runs-on")))
+    if not m:
+        return None
+    if m.group(1):
+        return [m.group(1)]
+    rows = ((job.get("strategy") or {}).get("matrix") or {}).get("include") or []
+    return [f"{m.group(2)}{row.get(m.group(3))}" for row in rows] or [None]
 
 
 def _on_the_pool(runner):
@@ -96,6 +111,41 @@ def _runs_for_a_fork(cond):
     cond = cond.replace("github.event_name != 'pull_request'", "false").replace("github.event_name == 'pull_request'", "true")
     cond = re.sub(r"\b(?:startsWith|endsWith|contains)\([^()]*\)", "true", cond)
     return _evaluate(cond, False, False)
+
+
+def _credential_free_problems(doc, text):
+    """What lets pr-check.yml's code reach anything worth taking: a secret, an environment, a write permission, a saved
+    cache, a talk with GitHub, a ref other than the merge commit, a read of the pull request's head, one of Lewis's
+    machines. Empty when there is none."""
+    problems = []
+    if re.search(r"\$\{\{\s*secrets\.", text):
+        problems.append("names a secret")
+    if re.search(r"pull_request\.head|refs/pull/|github\.head_ref", text):
+        problems.append("reads the pull request's head")
+    if doc.get("permissions") != {}:
+        problems.append("workflow permissions are not {}")
+    for name, job in (doc.get("jobs") or {}).items():
+        if "environment" in job:
+            problems.append(f"{name}: names an environment")
+        if "secrets" in job:
+            problems.append(f"{name}: passes secrets")
+        permissions = job.get("permissions", {})
+        if not isinstance(permissions, dict) or set(permissions.items()) - {("contents", "read")}:
+            problems.append(f"{name}: permissions beyond contents: read")
+        for runner in _runners(job):
+            if _on_the_pool(runner) or not HOSTED.match(str(runner)):
+                problems.append(f"{name}: runs on {runner}, not a hosted machine")
+        if re.search(r"\bgh\s+(?:pr|api|issue)\b|pull-requests:", str(job)):
+            problems.append(f"{name}: talks to GitHub")
+        for step in job.get("steps", []):
+            uses = str(step.get("uses", ""))
+            if uses.startswith(("actions/cache/save@", "actions/cache@")):
+                problems.append(f"{name}: saves a cache")
+            if uses.startswith("actions/checkout@") and "ref" in (step.get("with") or {}):
+                problems.append(f"{name}: checks out a ref other than the merge commit")
+            if uses.startswith("actions/checkout@") and (step.get("with") or {}).get("persist-credentials") is not False:
+                problems.append(f"{name}: keeps the token on disk")
+    return problems
 
 
 class WorkflowSecurityTest(unittest.TestCase):
@@ -580,10 +630,11 @@ class WorkflowSecurityTest(unittest.TestCase):
                 for runner in _runners(job):
                     if runner is None and "uses" in job:
                         continue
-                    m = PLACED.match(str(runner))
-                    if m:
+                    names = _placed_outputs(job) if PLACED.match(str(runner)) else None
+                    if names:
                         placed += 1
-                        self.assertIn(m.group(1), outputs, f"{where}: its workflow's place job has no output for it")
+                        for out in names:
+                            self.assertIn(out, outputs, f"{where}: its workflow's place job has no output for it")
                         needs = job.get("needs") or []
                         self.assertIn("place", [needs] if isinstance(needs, str) else needs, f"{where}: needs place")
                     else:
@@ -643,6 +694,67 @@ class WorkflowSecurityTest(unittest.TestCase):
                         if runner is None and "uses" in job:
                             continue
                         self.assertFalse(_on_the_pool(runner), f"{path.name}:{name} runs on {runner}")
+
+    # pr-check.yml (UNB-235): the checks that need no model, on every pull request into staging or main, draft or ready.
+    # Its point is that it holds nothing: each rule below fails when it starts to.
+
+    def test_pr_check_runs_on_every_pull_request_into_staging_or_main_draft_or_ready(self):
+        doc = yaml.safe_load(PR_CHECK.read_text())
+        triggers = _triggers(doc)
+        self.assertEqual(set(triggers), {"pull_request"}, "no push, dispatch, schedule or comment starts it")
+        pr = triggers["pull_request"] or {}
+        self.assertEqual(pr.get("branches"), ["staging", "main"])
+        self.assertEqual(set(pr.get("types") or []), {"opened", "reopened", "synchronize", "ready_for_review"})
+        self.assertTrue(doc["concurrency"]["cancel-in-progress"])
+        self.assertIn("github.event.pull_request.number", doc["concurrency"]["group"])
+        jobs = doc["jobs"]
+        self.assertEqual(set(jobs), {"check", "coverage", "verdict"})
+        # A draft is the point: no job waits for ready, so nothing is held back for want of a credential.
+        for name in ("check", "coverage"):
+            self.assertNotIn("if", jobs[name], f"job {name} is skipped for some pull requests")
+        self.assertEqual(jobs["verdict"]["if"], "always()")
+        self.assertEqual(jobs["verdict"]["needs"], ["check", "coverage"])
+        run = jobs["verdict"]["steps"][-1]["run"]
+        self.assertIn("length == 2", run)
+        self.assertIn('all(.value.result == "success")', run)
+        self.assertIn("PR_CHECK_OK", run.splitlines()[-1], "the marker prints last, after both results were read")
+
+    def test_pr_check_holds_no_credential(self):
+        text = PR_CHECK.read_text()
+        self.assertEqual(_credential_free_problems(yaml.safe_load(text), text), [])
+
+    def test_the_credential_free_checker_can_fail(self):
+        text = PR_CHECK.read_text()
+        planted = {
+            "a secret": text.replace("SHA: ${{ github.sha }}", "SHA: ${{ secrets.ANTHROPIC_API_KEY }}"),
+            "an environment": text.replace("    name: Journey coverage\n", "    name: Journey coverage\n    environment: pr-agent-checks\n", 1),
+            "a write permission": text.replace("permissions:\n      contents: read", "permissions:\n      contents: write", 1),
+            "a saved cache": text.replace("actions/cache/restore@", "actions/cache@", 1),
+            "Lewis's machine": text.replace("runs-on: blacksmith-2vcpu-ubuntu-2404", "runs-on: [self-hosted, linux, x64]", 1),
+            "the head": text.replace("DRAFT: ${{ github.event.pull_request.draft }}", "DRAFT: ${{ github.event.pull_request.head.ref }}"),
+            "a kept token": text.replace("persist-credentials: false", "persist-credentials: true", 1),
+        }
+        for what, bad in planted.items():
+            self.assertNotEqual(bad, text, f"the {what} plant changed nothing")
+            self.assertTrue(_credential_free_problems(yaml.safe_load(bad), bad), f"{what} went unnoticed")
+
+    def test_pr_check_runs_the_same_steps_as_the_checks_it_stands_for(self):
+        # Copies drift; these can't. The MCP check is pr-agent-checks.yml's `check` (its build, then its steps from the
+        # checks' own tests on), the coverage is qa.yml's `coverage`, step for step.
+        mine = yaml.safe_load(PR_CHECK.read_text())["jobs"]
+        agent = yaml.safe_load(PR_AGENT_CHECKS.read_text())["jobs"]
+        qa = yaml.safe_load((ROOT / ".github/workflows/qa.yml").read_text())["jobs"]
+        steps = mine["check"]["steps"]
+        names = [s.get("name") for s in steps]
+        split = names.index("Name the browser this job built")
+        build = agent["build"]["steps"]
+        built = [s.get("name") for s in build].index("Build the window") + 1
+        self.assertEqual(steps[:split], build[:built])
+        tests = names.index("Test the checks")
+        theirs = agent["check"]["steps"]
+        self.assertEqual(steps[tests:], theirs[[s.get("name") for s in theirs].index("Test the checks"):])
+        self.assertEqual(mine["coverage"]["steps"], qa["coverage"]["steps"])
+        self.assertEqual(mine["coverage"]["runs-on"], qa["coverage"]["runs-on"])
 
     def test_the_guard_evaluator_can_fail(self):
         # Positive controls: an `if` that lets a fork or a draft through is caught.
