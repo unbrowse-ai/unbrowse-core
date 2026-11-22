@@ -414,9 +414,6 @@ jobs:
       - name: Build the browser
         working-directory: unbrowse-browser/cli
         run: cargo build --locked && ./target/debug/agent-browser install
-      # Clippy's defaults, less the lints `[workspace.lints.clippy]` in unbrowse-node/Cargo.toml turns off with its reasons.
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       # The owner's live view of a page, in a real browser (UNB-208 W03): it follows the page to another site.
       - name: Test the live view, in a real browser
@@ -440,6 +437,40 @@ jobs:
       # sign-in is left byte-identical (scripts/legacy-mcp-e2e.sh).
       - name: Old MCP entries, end to end
         run: (cd ../unbrowse-sdk/typescript && npm ci --ignore-scripts && npm run build) && sh scripts/legacy-mcp-e2e.sh target/debug/unbrowse-node target/debug/unb ../unbrowse-sdk/typescript/dist/cli.js
+
+  # The node's lint, beside its tests rather than before them (UNB-235: 71 s off the Node job of push 44917313656).
+  # Clippy's defaults, less the lints `[workspace.lints.clippy]` in unbrowse-node/Cargo.toml turns off with its reasons.
+  lint:
+    permissions:
+      contents: read
+    name: Node lint (clippy)
+    needs: scope
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: unbrowse-node
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        run: sh scripts/apply-tls-patch.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: unbrowse-node -> target
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   # The node, the browser and the window build on Linux and Windows as they are released there, and the node finds
   # the machine's browsers the way that system keeps them.
@@ -583,7 +614,9 @@ jobs:
     name: Settlement contracts
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true')) }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    # forge test is CPU-bound (fuzz and invariant runs, one contract per core): 478 s on staging push 44914154818 and
+    # 888 s on dispatch 44948604489 with 2 cores, the longest job of a push that reaches the contracts (UNB-235).
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     env:
       FOUNDRY_VERSION: v1.8.5
     defaults:
