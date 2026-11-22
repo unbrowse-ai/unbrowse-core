@@ -112,3 +112,135 @@ fn a_stale_route_is_one_the_site_answered_otherwise_than_it_did() {
     assert!(ReplayError::MissingMinted("sid".into()).is_stale());
     assert!(!ReplayError::MissingInput("q".into()).is_stale());
 }
+
+use crate::replay::fake_wire::Answer;
+
+/// A site whose first page is answered with the site's check for a person.
+struct Checking {
+    page: &'static str,
+    asked: Vec<String>,
+}
+
+const VENDORS: &str = "<html><head><title>Just a moment...</title><script src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\"></script></head><body><p>Checking your browser before accessing the site.</p></body></html>";
+const OWN: &str = "<html><head><title>One moment</title><script src=/check.js></script></head><body><p>Checking your browser.</p></body></html>";
+
+impl Answer for Checking {
+    fn answer(&mut self, req: &Request) -> Result<crate::trace::Exchange, ReplayError> {
+        self.asked.push(req.url.path().to_string());
+        Ok(crate::trace::Exchange {
+            method: req.method.clone(),
+            url: req.url.clone(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(self.page.into()),
+            response_mime: "text/html".into(),
+            resource_type: None,
+            main_frame: None,
+        })
+    }
+}
+
+fn a_route_reading_its_first_page(feeds: bool) -> Graph {
+    let mut list = a_step("GET", None);
+    list.exchange = 1;
+    list.url = "https://shop.example/api/list".into();
+    if feeds {
+        let origin = crate::provenance::Origin { exchange: 0, url: "https://shop.example/".into(), at: crate::provenance::At::Json { pointer: "/token".into() }, wrap: None };
+        list.fields.push(crate::graph::Field { loc: Loc::Query("t".into()), class: Class::Derived { origin } });
+    }
+    let mut first = a_step("GET", None);
+    first.exchange = 0;
+    first.url = "https://shop.example/".into();
+    Graph { steps: vec![first, list], provisional: false, page_origin: None, ..Graph::default() }
+}
+
+/// A page the route reads a value from that comes back as the site's check for a person holds none of the value: the
+/// call fails at that step, as the site's door where the page is a vendor's, else as a plain failure, and the
+/// step after is never asked. A step nothing reads is skipped, as a browser that never loaded it would.
+#[test]
+fn a_page_that_comes_back_as_the_sites_check_ends_the_call_at_that_step() {
+    let mut fetch = Checking { page: VENDORS, asked: vec![] };
+    let e = replay(&a_route_reading_its_first_page(true), &HashMap::new(), &mut fetch).unwrap_err();
+    assert!(matches!(e, ReplayError::Door { step: 1, status: 200, .. }), "{e:?}");
+    assert_eq!(fetch.asked, ["/"], "the step after was never asked");
+
+    let mut plain = Checking { page: OWN, asked: vec![] };
+    let e = replay(&a_route_reading_its_first_page(true), &HashMap::new(), &mut plain).unwrap_err();
+    assert!(matches!(e, ReplayError::Failed { step: 1, status: 200, .. }), "no vendor marks the answer: {e:?}");
+    assert_eq!(plain.asked, ["/"]);
+
+    let mut unread = Checking { page: OWN, asked: vec![] };
+    let _ = replay(&a_route_reading_its_first_page(false), &HashMap::new(), &mut unread);
+    assert_eq!(unread.asked, ["/", "/api/list"], "a page nothing reads is skipped, and the call goes on");
+}
+
+/// A site that holds one session value, and answers nothing.
+struct Holding(Option<&'static str>);
+
+impl Answer for Holding {
+    fn answer(&mut self, _req: &Request) -> Result<crate::trace::Exchange, ReplayError> {
+        Err(ReplayError::Transport("nothing is sent here".into()))
+    }
+    fn minted(&self, _name: &str) -> Option<String> {
+        self.0.map(String::from)
+    }
+}
+
+fn with_fields(fields: Vec<(Loc, Class)>) -> Step {
+    let mut step = a_step("GET", None);
+    step.fields = fields.into_iter().map(|(loc, class)| crate::graph::Field { loc, class }).collect();
+    step
+}
+
+fn realized(step: &Step, inputs: &[(&str, &str)], fetch: &Holding) -> Result<Vec<(Loc, String)>, ReplayError> {
+    let inputs: HashMap<String, String> = inputs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    realize(&Graph::default(), 1, step, &inputs, fetch, &HashMap::new(), &HashMap::new(), false)
+}
+
+/// A field's value is the caller's, else the walk's default; an optional input nobody gave is left out, and one that is
+/// not optional is the call's missing input.
+#[test]
+fn an_input_nobody_gave_is_left_out_when_optional_and_missing_when_not() {
+    let input = |optional: bool, default: Option<&str>| Class::Input { name: "q".into(), secret: false, default: default.map(String::from), optional };
+    let q = || Loc::Query("q".into());
+    assert_eq!(realized(&with_fields(vec![(q(), input(true, None))]), &[], &Holding(None)).unwrap(), vec![]);
+    assert!(matches!(realized(&with_fields(vec![(q(), input(false, None))]), &[], &Holding(None)), Err(ReplayError::MissingInput(name)) if name == "q"));
+    assert_eq!(realized(&with_fields(vec![(q(), input(false, Some("walked")))]), &[], &Holding(None)).unwrap(), vec![(q(), "walked".to_string())]);
+    assert_eq!(realized(&with_fields(vec![(q(), input(false, Some("walked")))]), &[("q", "lamps")], &Holding(None)).unwrap(), vec![(q(), "lamps".to_string())]);
+}
+
+/// A session value the store lacks is not sent, as a browser omits a cookie it does not hold; one it holds is.
+#[test]
+fn a_session_value_the_store_lacks_is_not_sent() {
+    let step = with_fields(vec![(Loc::Header("x-session".into()), Class::Minted { name: "sid".into() })]);
+    assert_eq!(realized(&step, &[], &Holding(None)).unwrap(), vec![]);
+    assert_eq!(realized(&step, &[], &Holding(Some("s-1"))).unwrap(), vec![(Loc::Header("x-session".into()), "s-1".to_string())]);
+}
+
+/// A piece of what the caller sent is the same piece of what they send now; a value too short to hold it, or none at all,
+/// ends the call at that step.
+#[test]
+fn a_piece_of_the_callers_value_is_cut_where_the_walk_cut_it() {
+    let step = with_fields(vec![(Loc::Query("day".into()), Class::Piece { input: "when".into(), from: 0, len: 10 })]);
+    assert_eq!(realized(&step, &[("when", "2026-11-12T19:00:00")], &Holding(None)).unwrap(), vec![(Loc::Query("day".into()), "2026-11-12".to_string())]);
+    assert!(matches!(realized(&step, &[("when", "2026-11")], &Holding(None)), Err(ReplayError::SourceMissing { step: 1, .. })));
+    assert!(matches!(realized(&step, &[], &Holding(None)), Err(ReplayError::MissingInput(name)) if name == "when"));
+}
+
+/// A step of a route this node didn't learn that puts a credential text of its own around a value the site gave is
+/// refused whole; the scheme and a space (`Bearer `) alone is a credential as the site gave it.
+#[test]
+fn a_strangers_step_may_not_wrap_a_credential_in_text_of_its_own() {
+    let wrapped = |before: &str, after: &str| {
+        let origin = crate::provenance::Origin { exchange: 0, url: "https://shop.example/".into(), at: crate::provenance::At::Json { pointer: "/token".into() }, wrap: Some((before.into(), after.into())) };
+        let mut step = with_fields(vec![(Loc::Header("authorization".into()), Class::Derived { origin })]);
+        step.foreign = true;
+        step
+    };
+    assert!(matches!(realized(&wrapped("steal=", ""), &[], &Holding(None)), Err(ReplayError::Refused(why)) if why.contains("didn't learn")));
+    assert!(matches!(realized(&wrapped("Bearer ", "; evil=1"), &[], &Holding(None)), Err(ReplayError::Refused(_))));
+    // The scheme alone passes the refusal, and the value, which no answer gave here, is then the step's missing source.
+    assert!(matches!(realized(&wrapped("Bearer ", ""), &[], &Holding(None)), Err(ReplayError::SourceMissing { .. })));
+}
