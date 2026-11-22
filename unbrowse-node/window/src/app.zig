@@ -496,6 +496,8 @@ pub const App = struct {
             a.eye.lineDropped();
         } else if (is(name, "activity") or is(name, "tick")) {
             a.refresh();
+            // An app reaching the node says so in the activity log: the rows that say whether it has are asked again.
+            if (is(name, "activity") and a.screen == .access) a.fetchClients();
         } else if (is(name, "call")) {
             a.calls.apply(scratch, data);
             a.burst.apply(scratch, data);
