@@ -4,17 +4,12 @@
 
 use super::*;
 
-/// Runs a test's body again, up to three times, when it fails: the node's background sweep (`browse::sweep_idle`, which
-/// another test calls) looks for every site's door in its own home, finds none of ours, and forgets the browsers this
-/// test had open, mid-step. A body that is wrong fails every time, and is reported at the last.
+/// Runs a test's body while no other test sweeps every browser: the sweep (`browse::sweep_idle`, which one test
+/// calls) looks for every site's door in its own home, finds none of ours, and would forget the browsers this test
+/// had open, mid-step.
 fn stable(body: impl Fn()) {
-    for attempt in 0..3 {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&body)) {
-            Ok(()) => return,
-            Err(p) if attempt == 2 => std::panic::resume_unwind(p),
-            Err(_) => {}
-        }
-    }
+    let _browsing = crate::browse::SWEEPING.read().unwrap_or_else(|e| e.into_inner());
+    body()
 }
 
 thread_local! {
@@ -804,4 +799,12 @@ fn every_role_an_observed_page_names_says_what_it_takes() {
         drop(rt);
         let _ = std::fs::remove_dir_all(&home);
     });
+}
+
+/// A name the browser wrote with a quote inside it (`"A \"q\" one"`) is the whole name, its quotes unescaped: the
+/// escaped quote does not end it.
+#[test]
+fn a_name_with_a_quote_inside_is_read_whole() {
+    let els = parse_snapshot("- radio \"A \\\"q\\\" one\" [ref=e7]\n- button \"Go\" [ref=e8]");
+    assert_eq!(els.iter().map(|e| e["name"].as_str().unwrap_or_default()).collect::<Vec<_>>(), ["A \"q\" one", "Go"]);
 }

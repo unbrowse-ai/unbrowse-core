@@ -41,7 +41,13 @@ pub(crate) fn parse_snapshot(text: &str) -> Vec<Value> {
         let role = first.trim_end_matches(':');
         let name = {
             let after = line.find('"').map(|i| &line[i + 1..]).unwrap_or_default();
-            after.find('"').map(|i| after[..i].replace("\\\"", "\"")).unwrap_or_default()
+            // The name ends at the first quote not escaped by a backslash before it.
+            let end = after.char_indices().scan(false, |escaped, (i, c)| {
+                let ends = c == '"' && !*escaped;
+                *escaped = c == '\\' && !*escaped;
+                Some((i, ends))
+            });
+            end.filter(|&(_, ends)| ends).map(|(i, _)| after[..i].replace("\\\"", "\"")).next().unwrap_or_default()
         };
         // The first bracket group is the element's own: a later one describes what it does (`clickable [cursor:pointer]`).
         let attrs = line.find('[').and_then(|open| line[open..].find(']').map(|close| &line[open + 1..open + close])).map(parse_attrs).unwrap_or_default();
