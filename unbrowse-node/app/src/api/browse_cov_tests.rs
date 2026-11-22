@@ -117,11 +117,10 @@ fn an_observed_page_comes_back_as_the_actions_the_browser_named() {
     });
 }
 
-/// A browser answering at `site`'s door until dropped: every command it is sent is kept, and answered by `reply`.
+/// A browser answering at `site`'s door until dropped: every command it is sent is answered by `reply`.
 #[cfg(unix)]
 struct Door {
     stop: Arc<std::sync::atomic::AtomicBool>,
-    seen: Arc<std::sync::Mutex<Vec<Value>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -153,7 +152,7 @@ fn door_up(home: &std::path::Path, site: &str, reply: impl Fn(&Value) -> Value +
             let _ = stream.write_all(format!("{answer}\n").as_bytes());
         }
     });
-    Door { stop, seen, thread: Some(thread) }
+    Door { stop, thread: Some(thread) }
 }
 
 #[cfg(unix)]

@@ -3,12 +3,6 @@
 
 use super::*;
 
-/// The Chrome this run is given (`AGENT_BROWSER_EXECUTABLE_PATH`), when it is there: a test that walks a page needs
-/// one, and ends quietly on a machine with none.
-fn chrome() -> Option<String> {
-    std::env::var("AGENT_BROWSER_EXECUTABLE_PATH").ok().filter(|p| std::path::Path::new(p).exists())
-}
-
 fn agent_node(home: &std::path::Path) -> (tokio::runtime::Runtime, Arc<Node>, Agent) {
     agent_node_with(home, None)
 }
