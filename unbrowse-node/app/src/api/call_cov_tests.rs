@@ -525,9 +525,11 @@ async fn a_journal_the_node_cannot_read_back_refuses_what_was_signed_before_it_s
         let home = store::scratch_home(&format!("cov-journal-{name}"));
         let node = crate::testchain::node("cov-journal");
         std::fs::write(home.join("nonces-taken"), format!("horizon 1\n{bad}")).unwrap();
+        // Signed before the journal is read: "before it started" holds even when the clock ticks over meanwhile.
+        let before = store::now();
         signed::restore_nonces();
         let port = serving(node, OWNER).await;
-        let (status, said) = get(port, "/v1/health", &signed_headers(OWNER, port, "/v1/health", store::now(), &now_nonce())).await;
+        let (status, said) = get(port, "/v1/health", &signed_headers(OWNER, port, "/v1/health", before, &now_nonce())).await;
         assert_eq!(status, 401, "{name}: {said}");
         assert!(said["error"].as_str().is_some_and(|e| e.contains("clock has already been")), "{name}: {said}");
         let aside = std::fs::read_dir(&home).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("nonces-taken.unreadable-"));
@@ -539,9 +541,10 @@ async fn a_journal_the_node_cannot_read_back_refuses_what_was_signed_before_it_s
     let home = store::scratch_home("cov-journal-folder");
     let node = crate::testchain::node("cov-journal-folder");
     std::fs::create_dir(home.join("nonces-taken")).unwrap();
+    let before = store::now();
     signed::restore_nonces();
     let port = serving(node, OWNER).await;
-    let (status, _) = get(port, "/v1/health", &signed_headers(OWNER, port, "/v1/health", store::now(), &now_nonce())).await;
+    let (status, _) = get(port, "/v1/health", &signed_headers(OWNER, port, "/v1/health", before, &now_nonce())).await;
     assert_eq!(status, 401);
     let _ = std::fs::remove_dir_all(&home);
 }
