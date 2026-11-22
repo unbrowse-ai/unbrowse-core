@@ -145,3 +145,88 @@ fn a_capture_that_cannot_be_read_or_holds_no_such_call_is_said_before_anything_i
     assert!(!said(&out).1.contains("no captured API request"), "{:?}", said(&out));
 }
 
+
+/// Two captures of one flow, a token then a search with it: the probe reads which values it can re-fetch, makes
+/// the calls itself, and the search answers for the word it was handed (an input given on the command line outranks
+/// the one the capture typed).
+#[test]
+fn a_probe_over_two_captures_makes_the_calls_itself_with_the_word_it_is_given() {
+    let dir = Dir::new("direct");
+    let shop = Shop::start("tok_live");
+    let one = write(&dir, "one.jsonl", &shop.log("lamp", "tok_old1"));
+    let two = write(&dir, "two.jsonl", &shop.log("sofa", "tok_old2"));
+    let out = probe(&[&one, &two, "--target", "/api/search", "--input", "q=chair"], &dir.0);
+    let (stdout, stderr) = said(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("== route: /api/search (from "), "{stdout}");
+    assert!(stdout.contains("second sighting: "), "{stdout}");
+    assert!(stdout.contains("== direct call works"), "{stdout}");
+    assert!(stdout.contains("target answered ") && stdout.contains("bytes"), "{stdout}");
+    let seen = shop.seen.lock().unwrap().join("\n");
+    assert!(seen.contains("GET /api/token"), "the token is fetched again: {seen}");
+    assert!(seen.contains("GET /api/search?q=chair"), "the word given is the word asked: {seen}");
+    assert!(seen.to_ascii_lowercase().contains("x-token: tok_live"), "the search carries the token the shop just gave: {seen}");
+    assert!(seen.contains("unbrowse-node/"), "the call says who it is: {seen}");
+}
+
+/// A search the shop refuses (it is sent no token the shop knows) is a direct call that failed, said with the
+/// status; a session kept in `--jar` is loaded the next time and written back after a run.
+#[test]
+fn a_probe_whose_call_the_shop_refuses_says_so_and_keeps_the_session_it_was_handed() {
+    let dir = Dir::new("refused");
+    let shop = Shop::start("tok_live");
+    // The capture's search carries a header the replay will not rebuild from the token's call, because the walk
+    // saw the same value twice on both captures: it stays a fixed value, which this shop refuses.
+    let bad = |word: &str| {
+        let text = shop.log(word, "tok_same");
+        text.replace("\"x-token\"", "\"x-other\"")
+    };
+    let one = write(&dir, "one.jsonl", &bad("lamp"));
+    let two = write(&dir, "two.jsonl", &bad("sofa"));
+    let jar = dir.0.join("jar");
+    std::fs::create_dir_all(&jar).unwrap();
+    let host_file = jar.join(format!("127.0.0.1:{}.json", shop.port));
+    std::fs::write(&host_file, r#"{"session":"abc"}"#).unwrap();
+    let out = probe(&[&one, &two, "--target", "/api/search", "--jar", jar.to_str().unwrap()], &dir.0);
+    let (stdout, stderr) = said(&out);
+    assert!(!out.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("== minted session loaded from "), "{stdout}");
+    assert!(stdout.contains("== direct call failed: ") || stdout.contains("== direct call refused: "), "{stdout}");
+    assert!(stdout.contains("== minted session saved to ") || stdout.contains("== direct call refused: "), "{stdout}");
+    let written = std::fs::read_to_string(&host_file).unwrap();
+    assert!(written.contains("session"), "the jar kept what it held: {written}");
+}
+
+/// A step marked for the browser is read from what the browser's capture holds for its address, and the live
+/// jar's cookies are the minted values: the probe drives the browser it is handed (here a script) and never the
+/// plain transport for that step.
+#[test]
+fn a_step_marked_for_the_browser_is_read_from_the_browsers_own_capture() {
+    let dir = Dir::new("browser");
+    let shop = Shop::start("tok_live");
+    let one = write(&dir, "one.jsonl", &shop.log("lamp", "tok_old1"));
+    let two = write(&dir, "two.jsonl", &shop.log("sofa", "tok_old2"));
+    let token_url = shop.url("/api/token");
+    let entry = serde_json::json!({"type": "exchange", "t": 1.0, "entry": {
+        "request": {"method": "GET", "url": token_url, "headers": []},
+        "response": {"status": 200, "headers": [{"name": "set-cookie", "value": "sid=browser1; Path=/"}], "content": {"mimeType": "application/json", "text": r#"{"token":"tok_live"}"#}}}});
+    let script = write(
+        &dir,
+        "browser.sh",
+        &format!(
+            "#!/bin/sh\nsess=$2\ncmd=$3\ncase \"$cmd\" in\n  open) mkdir -p \"$UNBROWSE_CAPTURE_DIR\"; printf '%s\\n' '{entry}' >> \"$UNBROWSE_CAPTURE_DIR/$sess.jsonl\" ;;\n  get) [ \"$4\" = url ] && echo 'https://shop.example/landed' ;;\nesac\nexit 0\n"
+        ),
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = probe(&[&one, &two, "--target", "/api/search", "--browser", &script, "--browser-step", "1"], &dir.0);
+    let (stdout, stderr) = said(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("[browser] landed on https://shop.example/landed"), "{stdout}");
+    assert!(stdout.contains("(browser, cached)") || stdout.contains("== direct call works"), "{stdout}");
+    let seen = shop.seen.lock().unwrap().join("\n");
+    assert!(!seen.contains("GET /api/token"), "the token's call was the browser's, not the plain transport's: {seen}");
+    assert!(seen.contains("GET /api/search"), "{seen}");
+}
