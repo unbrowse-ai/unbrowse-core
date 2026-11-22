@@ -967,6 +967,16 @@ pub(super) fn signed_in(url: &str, inputs: &HashMap<String, String>) -> bool {
     })
 }
 
+/// The goal's reply for an entry whose use didn't fail: `how: network` with its result, or, for a route that changes
+/// something, `how: preview` (UNB-280). The goal stops at a preview and tries no other entry; its outcome and `next`
+/// (the call that runs that entry's body) lead the reply.
+pub(super) fn network_reply(entry: Value, result: Value) -> Value {
+    if !super::call::previewed(&result) {
+        return json!({ "how": "network", "entry": entry, "result": result });
+    }
+    json!({ "how": "preview", "outcome": result["outcome"], "outcome_from": result["outcome_from"], "next": result["next"], "entry": entry, "result": result })
+}
+
 pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: &DoBody, tried: &[String]) -> Result<(Option<Value>, Vec<Value>, Skipped), Fail> {
     let mut found = match tokio::time::timeout(NETWORK_WAIT_ALONE, crate::peers::find_signed(node, url)).await {
         Ok(Some((found, _))) => found,
@@ -1044,14 +1054,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         match call_entry(node, a, &entry, body.inputs.clone(), url, held_to, body.fields.clone()).await {
             Ok(r) if !use_failed(&r) => {
                 let reputation = reputation_json(&ranking, &entry);
-                // A route that changes something is shown first (UNB-280): the goal stops at its preview, whose `next`
-                // runs that entry, and tries no other.
-                let how = if super::call::previewed(&r) { "preview" } else { "network" };
-                let said = super::call::previewed(&r).then(|| (r["outcome"].clone(), r["outcome_from"].clone(), r["next"].clone()));
-                let mut reply = json!({ "how": how, "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "credited": v.credited, "listed_as": listed_as, "reputation": reputation }, "result": r });
-                if let Some((outcome, from, next)) = said {
-                    (reply["outcome"], reply["outcome_from"], reply["next"]) = (outcome, from, next);
-                }
+                let mut reply = network_reply(json!({ "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "credited": v.credited, "listed_as": listed_as, "reputation": reputation }), r);
                 if pick.explored == Some(id) {
                     reply["explored"] = json!(true);
                 }
