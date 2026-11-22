@@ -315,6 +315,12 @@ the node's own snake-case dicts, typed as TypedDicts in `unbrowse.wire`, so a re
 `owner.save_settings(dict(owner.settings(), paused=True))`. On top: `command(name, args)` (any command by name),
 `address()`, `set_max_fetch(usdc)`, `frame(walk)` (a walk's latest picture, as JPEG bytes) and `events()`.
 
+MCP clients: `agent_clients()` lists the MCP clients on this machine (Claude Code, Claude Desktop, Cursor, Codex), whether
+each is found and connected to this node, and its config file. `agent_connect(["claude_code", "cursor"])` connects the
+named clients (`claude_code`, `claude_desktop`, `cursor`, `codex`) as the node's first agent, with no token in their
+config, and answers each one's `ok`, `restart_needed` and `error`; `agent_connect_undo()` puts back the configs the last
+`agent_connect` changed.
+
 Route coins: `coin_holdings()` reads what the wallet holds, per coin (its entry, unstaked coins, each staked lot by exit
 delay, what its stake earned to claim, its price). `coin_launch(entry, unb)` launches the coin of an entry the wallet is
 credited with; `coin_buy(entry, unb)` and `coin_sell(entry, coins)` trade it; `coin_stake(entry, coins, delay=None)`
