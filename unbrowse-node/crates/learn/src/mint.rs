@@ -609,7 +609,8 @@ impl BrowserMint {
     pub(crate) fn close(&self) {
         if let Ok(mut cmd) = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref()) {
             cmd.arg("close");
-            let _ = ran(cmd, most_for(&["close"]));
+            // A close is cleanup a stopped ask still owes: the stop must not cut it.
+            let _ = unstopped(|| ran(cmd, most_for(&["close"])));
         }
     }
 
@@ -803,7 +804,7 @@ impl BrowserMint {
         // ends the route's call, so this session's browser goes here — what a later step would have reused is not
         // coming, and a browser left up holds the site's profile against the next walk.
         if outcome.is_err() {
-            let _ = ab(&["close"]);
+            let _ = unstopped(|| ab(&["close"]));
         }
         outcome
     }
