@@ -33,6 +33,8 @@ pub const Settings = struct {
     private_network: bool = false,
     /// The version of the terms the owner acknowledged.
     terms_accepted: ?[]const u8 = null,
+    /// The window shows its advanced screens. Null: never chosen, as on a node from before the choice.
+    advanced: ?bool = null,
     /// The owner lets the node join the peer network.
     peer_network: bool = true,
     /// The node fetches newer releases and restarts into them.
