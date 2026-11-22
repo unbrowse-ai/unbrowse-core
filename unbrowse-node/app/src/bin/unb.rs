@@ -30,15 +30,18 @@
 //!   unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,path>] [--writes|--reads] [--bounty <id> --entry <entry>]
 //!                                           say what a route's answer was: wrong for a page (the next `unb do` for it
 //!                                           learns it afresh), what it really is, or which fields are the answer
-//!   unb connect [agent index] [--dry-run] [--yes] [--client claude-code|claude-desktop|cursor|codex|all]
+//!   unb connect [agent index] [--dry-run] [--yes] [--client <client>[,<client>…]|all]
 //!                                           register this node with Claude Code as agent `index` (default: the key the
 //!                                           node made itself), starting the node first if it isn't running. An older
 //!                                           Unbrowse's entries are shown first, backed up, and replaced once the new
 //!                                           one answers (`migrate`); without a terminal it only shows them unless
 //!                                           `--yes`. `--client` (again, or a comma list) names the clients instead:
-//!                                           Claude Desktop, Cursor and Codex get `unb mcp --agent first` in their own
-//!                                           config (`connect.rs`, as the app's Connect button does); `all` is every
-//!                                           client found here
+//!                                           the others (claude-desktop, cursor, codex, vscode, windsurf, devin,
+//!                                           gemini-cli, antigravity, qwen-code, copilot-cli, factory-droid, kiro, warp,
+//!                                           amp, opencode, kilo-code, augment, junie, cline, roo-code, lm-studio,
+//!                                           hermes, openclaw) get `unb mcp --agent first` in their own config
+//!                                           (`connect.rs`, as the app's Connect button does), each only if installed;
+//!                                           `all` is every client installed here
 //!   unb connect --undo [<time>] [--purge]   put back what connect replaced; --purge then deletes the backup. With
 //!                                           `--client` (any), what the app's Connect or `connect --client` changed
 //!   unb grant [<n> | first]                 let agent `n` (else the node's first key) be used by a client on this
@@ -841,7 +844,7 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
 
 /// `--client <id>[,<id>…]` (again for more, `all` for every client found here) taken out of connect's arguments.
 fn client_args(args: &[String]) -> Result<(Vec<String>, Vec<connect::Client>), String> {
-    let usage = || format!("--client takes claude-code, claude-desktop, cursor, codex or all\n{}", migrate::USAGE);
+    let usage = || format!("--client takes {} or all\n{}", connect::ALL.map(|c| c.id().replace('_', "-")).join(", "), migrate::USAGE);
     let (mut rest, mut clients) = (Vec::new(), Vec::new());
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -862,7 +865,7 @@ fn client_args(args: &[String]) -> Result<(Vec<String>, Vec<connect::Client>), S
             }
         }
         if clients.is_empty() {
-            return Err("--client all: no MCP client (Claude Code, Claude Desktop, Cursor, Codex) is set up on this machine".into());
+            return Err("--client all: none of the MCP clients Unbrowse connects is set up on this machine".into());
         }
     }
     let mut seen = Vec::new();

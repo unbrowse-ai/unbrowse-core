@@ -1,6 +1,7 @@
 //! Connect your agents: the agent apps the node found on this Mac, each ticked, and one button that writes the node's
-//! `unbrowse` entry into every ticked one. It stands in front of the normal screens once, after the terms, while no
-//! agent is connected, and its list is the Agent access screen's too (`list`, `buttons`).
+//! `unbrowse` entry into every ticked one; then, as a second step, ChatGPT and Claude on the web (screens/cloud.zig).
+//! It stands in front of the normal screens once, after the terms, while no agent is connected, and its list is the
+//! Agents screen's too (`list`, `buttons`).
 //! The node does the writing (`agent_connect`) and keeps the originals aside (`agent_connect_undo`); this screen only
 //! says what it found and what it did, in words an owner who has never opened a terminal can follow.
 const std = @import("std");
@@ -10,6 +11,7 @@ const look = @import("../look.zig");
 const art = @import("../art.zig");
 const types = @import("../types.zig");
 const App = @import("../app.zig").App;
+const cloud = @import("cloud.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
     const x = look.x(c);
@@ -23,6 +25,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         art.mark(c, 24);
         ui.text(c, "Unbrowse", .{ .size = 17, .weight = .semibold });
     }
+    if (a.connect_step > 0) return webStep(a, c);
     {
         const words = ui.div(c).column().wFull().gap(6);
         defer words.end();
@@ -34,31 +37,44 @@ pub fn view(a: *App, c: *ui.Context) void {
         defer sheet.end();
         list(a, c);
     }
-    remoteRow(a, c);
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
         const r = ui.div(c).row().wFull().gap(12).itemsCenter();
         defer r.end();
         const done = anyConnected(a);
         if (found_n(a) == 0) {
-            // Nothing to connect, and nothing to hold the owner here.
-            if (look.secondary(c, "Skip", .{})) a.dismissConnect();
+            // Nothing to connect here: ChatGPT and Claude on the web may still be what the owner uses.
+            if (look.secondary(c, "Next", .{})) a.nextConnectStep();
         } else if (done) {
-            if (look.primary(c, "Done", .{ .size = .md })) a.dismissConnect();
+            if (look.primary(c, "Next", .{ .size = .md })) a.nextConnectStep();
         } else {
             if (connectButton(a, c)) a.sendConnect();
-            // Leaving without connecting is allowed: it can be done later on the Agent access screen.
-            if (look.secondary(c, "Skip", .{})) a.dismissConnect();
-            look.small(c, "You can connect them later on the Agent access screen.");
+            // Leaving without connecting is allowed: it can be done later on the Agents screen.
+            if (look.secondary(c, "Skip", .{})) a.nextConnectStep();
+            look.small(c, "You can connect them later on the Agents screen.");
         }
     }
 }
 
-/// Where a later step adds the row "Use from another machine: remote MCP URL". It sits under the list on this screen,
-/// and the Agent access screen's panel may call it too.
-pub fn remoteRow(a: *App, c: *ui.Context) void {
-    _ = a;
-    _ = c;
+/// The first run's second step: ChatGPT and Claude on the web, for an owner who chats in a browser or on a phone.
+fn webStep(a: *App, c: *ui.Context) void {
+    const x = look.x(c);
+    look.title(c, "Use ChatGPT or Claude on the web?");
+    {
+        const sheet = ui.div(c).column().wFull().minW(0).bg(c.theme.surface).border(x.frame).rounded(16).shadowMd().clip();
+        defer sheet.end();
+        const b = ui.div(c).column().wFull().p(16).gap(10);
+        defer b.end();
+        cloud.view(a, c);
+    }
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    const r = ui.div(c).row().wFull().gap(12).itemsCenter();
+    defer r.end();
+    const on = if (a.store.get(.remote_status)) |s| s.on else false;
+    if (on) {
+        if (look.primary(c, "Done", .{ .size = .md })) a.dismissConnect();
+    } else if (look.secondary(c, "Not now", .{})) a.dismissConnect();
+    look.small(c, "It stays on the Agents screen for later.");
 }
 
 /// Whether the last answer connected something, or something already was.
@@ -85,7 +101,7 @@ pub fn connectButton(a: *App, c: *ui.Context) bool {
     return look.primary(c, "Connect", .{ .size = .md, .disabled = !any, .loading = a.store.isBusy("agent_connect") });
 }
 
-/// The Connect and Undo buttons of the Agent access screen.
+/// The Connect and Undo buttons of the Agents screen.
 pub fn buttons(a: *App, c: *ui.Context) void {
     const r = ui.div(c).row().wFull().gap(8).itemsCenter();
     defer r.end();

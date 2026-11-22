@@ -15,8 +15,10 @@ const hands_mod = @import("hands.zig");
 const move_to_apps = @import("screens/move_to_apps.zig");
 const Res = types.Res;
 
-pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
-pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes", "Money", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
+/// The window opens on Agents (screens/access.zig): connecting an agent, on this Mac or on the web, is the first thing an
+/// owner does and the thing they come back to.
+pub const Screen = enum { access, node, live, hands, routes, wallet, vault, activity, board, settings };
+pub const screen_labels = [_][]const u8{ "Agents", "Node", "Live", "Browser", "My routes", "Money", "Vault", "Activity", "Leaderboard", "Settings" };
 
 pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, rotate_login, forget_session, open_link, card_limit, add_card, remove_card, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw };
@@ -38,7 +40,7 @@ pub const App = struct {
     io: ?std.Io,
     store: store_mod.Store,
     window: ?*nanoui.Window = null,
-    screen: Screen = .node,
+    screen: Screen = .access,
     /// The city's width last frame, in points: it is drawn to it (screens/city.zig).
     city_width: f32 = 720,
     /// Wall-clock seconds, read at the top of each frame.
@@ -149,7 +151,7 @@ pub const App = struct {
     sign_in_page: ?[]u8 = null,
 
     /// Connect your agents (screens/connect.zig). The clients the owner has unticked, by their place in the node's list.
-    connect_off: [16]bool = @splat(false),
+    connect_off: [32]bool = @splat(false),
     /// What the last `agent_connect` and `agent_connect_undo` answered, kept in an arena of their own so the rows can
     /// keep saying it after the answer's buffer is gone.
     connect_arena: ?std.heap.ArenaAllocator = null,
@@ -157,6 +159,10 @@ pub const App = struct {
     connect_undone: []const types.UndoneClient = &.{},
     /// The owner has been through the Connect screen (Done or Skip). Remembered in a file of the node's folder, read once.
     connect_dismissed: bool = false,
+    /// Which step of the first-run Connect screen is open: 0, the agents on this Mac; 1, ChatGPT and Claude on the web.
+    connect_step: u8 = 0,
+    /// The app whose steps the ChatGPT and Claude panel shows (screens/cloud.zig): 0 Claude, 1 ChatGPT.
+    cloud_tab: usize = 0,
     connect_checked: bool = false,
     /// The agent apps the node found (`agent_clients`), in an arena of their own, and whether it has answered yet.
     clients_arena: ?std.heap.ArenaAllocator = null,
@@ -217,7 +223,7 @@ pub const App = struct {
             .hands => &.{.hands},
             .routes => &.{ .routes, .routes_on_chain, .agents_list, .wallet, .share_status },
             .activity => &.{.activity},
-            .access => &.{ .agents_list, .money },
+            .access => &.{ .agents_list, .money, .remote_status },
             .wallet => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .coin_holdings, .owner_nodes, .listings_to_sign },
             .vault => &.{ .sessions, .vault_list, .vault_cards, .card_limits },
             .board => &.{ .board, .entries, .wallet },
@@ -668,14 +674,14 @@ pub const App = struct {
 
     /// A client the owner can connect now: installed, not connected, and not done by the last answer.
     pub fn connectable(a: *App, cl: types.AgentClient) bool {
-        if (!cl.found or cl.connected) return false;
+        if (!cl.found or cl.connected or cl.manual) return false;
         if (a.connectResult(cl.id)) |r| if (r.ok) return false;
         return true;
     }
 
     /// Sends the ticked clients to `agent_connect`.
     pub fn sendConnect(a: *App) void {
-        var ids: [16][]const u8 = undefined;
+        var ids: [32][]const u8 = undefined;
         var n: usize = 0;
         for (a.client_list, 0..) |cl, i| {
             if (n < ids.len and a.connectable(cl) and a.connectTicked(i)) {
@@ -699,6 +705,7 @@ pub const App = struct {
     pub fn connectDue(a: *App) bool {
         const cs = a.clients() orelse return false;
         if (a.connectWasDismissed()) return false;
+        if (a.connect_step > 0) return true;
         // What the button just did stays on screen until the owner says Done, though the client now counts as connected.
         if (a.connect_results.len > 0) return true;
         for (cs) |cl| if (cl.connected) return false;
@@ -723,8 +730,16 @@ pub const App = struct {
         return a.connect_dismissed;
     }
 
+    /// Past the agents on this Mac, on the first run: ChatGPT and Claude on the web come next.
+    pub fn nextConnectStep(a: *App) void {
+        a.connect_step = 1;
+        a.err.len = 0;
+        a.store.fetch(.remote_status);
+    }
+
     /// The owner is done with the Connect screen: it doesn't come back, whether or not they connected anything.
     pub fn dismissConnect(a: *App) void {
+        a.connect_step = 0;
         a.connect_checked = true;
         a.connect_dismissed = true;
         a.connect_results = &.{};
@@ -938,7 +953,7 @@ pub const App = struct {
         a.sign_in_due = false;
         a.wipe(&a.sign_in_page);
         a.err.len = 0;
-        a.screen = .node;
+        a.screen = .access;
         a.refresh();
     }
 

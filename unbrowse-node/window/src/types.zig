@@ -355,6 +355,8 @@ pub const AgentClient = struct {
     connected: bool = false,
     path: []const u8 = "",
     note: ?[]const u8 = null,
+    /// Set up per project (ElizaOS): named with how, never ticked or written.
+    manual: bool = false,
 };
 pub const AgentClients = struct { clients: []const AgentClient = &.{} };
 
