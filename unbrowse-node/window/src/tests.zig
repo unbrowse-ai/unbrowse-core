@@ -207,7 +207,7 @@ test "skipping the first-run sign-in lands on the window with no wallet linked, 
     a.money_advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("None, and none is needed: your node uses its own wallet"));
-    try t.clickText("Link a wallet");
+    try t.clickText("Sign in");
     try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
 }
 
@@ -1712,7 +1712,7 @@ test "a node with no linked wallet says it is on the network with its own, and o
     t.settle(1);
     // No sign-in step on the overview: the node joins on its own wallet (spec §86).
     try std.testing.expect(!t.hasText("Sign in with email or Google"));
-    try std.testing.expect(!t.hasText("Link a wallet"));
+    try std.testing.expect(!t.hasText("Sign in"));
     // Money's Advanced names the node's own wallet, says no link is needed, and offers one.
     a.go(.wallet);
     a.money_advanced = true;
@@ -1720,8 +1720,8 @@ test "a node with no linked wallet says it is on the network with its own, and o
     try std.testing.expect(t.hasText("This node's wallet"));
     try std.testing.expect(t.hasText("None, and none is needed: your node uses its own wallet"));
     // Before linking, it says plainly that a linked wallet signs every listing, and nothing is shared until it does.
-    try std.testing.expect(t.containsText("every listing waits until your wallet signs it"));
-    try t.clickText("Link a wallet");
+    try std.testing.expect(t.containsText("every listing waits for you to approve it"));
+    try t.clickText("Sign in");
     try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
     // Waiting on the browser, with why the last one failed: the owner can start again.
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":true,\"error\":\"the sign-in wasn't finished in 15 minutes; start it again\"}");
@@ -1733,11 +1733,11 @@ test "a node with no linked wallet says it is on the network with its own, and o
     // Linked: the wallet shows, with a way to unlink, on Settings too.
     a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
     t.settle(1);
-    try std.testing.expect(!t.hasText("Link a wallet"));
+    try std.testing.expect(!t.hasText("Sign in"));
     try std.testing.expect(t.hasText("0xfeedfacefeedfacefeedfacefeedfacefeedface"));
     a.go(.settings);
     t.settle(1);
-    try t.clickText("Unlink");
+    try t.clickText("Sign out");
     try std.testing.expectEqualStrings("unlink {}", a.store.lastLog());
 }
 
@@ -1826,9 +1826,13 @@ test "earnings show staking and contributing apart, paid whole, and Cash out tak
     a.go(.wallet);
     a.store.put(.earnings, earnings_some);
     t.settle(1);
-    // On the main path, without opening Advanced: what is ready to take, and nothing on hold.
+    // On the main path, without opening Advanced: what is ready to cash out, and nothing on hold.
     try std.testing.expect(!a.money_advanced);
-    try std.testing.expect(t.hasText("Ready to take"));
+    try std.testing.expect(t.hasText("Ready to cash out"));
+    // An owner who holds no route coins sees no coin and no UNB on the main path: earnings are their routes' share.
+    try std.testing.expect(!t.hasText("Route coins"));
+    try std.testing.expect(!t.containsText("UNB"));
+    try std.testing.expect(t.hasText("Cash out adds all of it to your balance."));
     try std.testing.expect(t.hasText("$0.02"));
     try std.testing.expect(!t.hasText("On hold"));
     try std.testing.expect(!t.hasText("Security hold"));
@@ -1954,13 +1958,13 @@ test "Money shows the listings waiting for the owner's wallet, in plain words, a
     a.go(.wallet);
     a.store.put(.listings_to_sign, "[]");
     t.settle(1);
-    try std.testing.expect(!t.containsText("for your wallet to sign"));
+    try std.testing.expect(!t.containsText("A listing to approve"));
     a.store.put(.listings_to_sign, "[{\"id\":\"0x01\",\"route_id\":\"r1\",\"site\":\"shop.example\",\"description\":\"Search items\",\"version\":1,\"price_usdc\":0.01,\"wallet\":\"0xfeed\",\"what\":\"Share your route on shop.example, \\\"Search items\\\", under your wallet's identity.\",\"typed_data\":{}}]");
     t.settle(1);
-    try std.testing.expect(t.containsText("A listing for your wallet to sign"));
+    try std.testing.expect(t.containsText("A listing to approve"));
     try std.testing.expect(t.containsText("Share your route on shop.example"));
     try std.testing.expect(t.containsText("no agent key can"));
-    try t.clickText("Sign in my browser");
+    try t.clickText("Approve in my browser");
     try std.testing.expectEqualStrings("listings_sign {}", a.store.lastLog());
 }
 
@@ -2273,11 +2277,11 @@ test "the sign-in screens in every state, at the window's size (snapped with UNB
     try signInShotAt("money-addresses", false, W, H, S.moneyAdvanced, "Addresses");
     // The whole of Money's Advanced at once, so counts compare the same content.
     try signInShot("money-advanced-full", false, W, 3600, S.moneyAdvanced);
-    try signInShotAt("settings-link", false, W, H, S.settingsLink, "Linked wallet");
-    try signInShotAt("settings-link", true, W, H, S.settingsLink, "Linked wallet");
-    try signInShotAt("settings-link-waiting", false, W, H, S.settingsWaiting, "Linked wallet");
-    try signInShotAt("settings-link-failed", false, W, H, S.settingsFailed, "Linked wallet");
-    try signInShotAt("settings-linked", false, W, H, S.settingsLinked, "Linked wallet");
+    try signInShotAt("settings-link", false, W, H, S.settingsLink, "Your account");
+    try signInShotAt("settings-link", true, W, H, S.settingsLink, "Your account");
+    try signInShotAt("settings-link-waiting", false, W, H, S.settingsWaiting, "Your account");
+    try signInShotAt("settings-link-failed", false, W, H, S.settingsFailed, "Your account");
+    try signInShotAt("settings-linked", false, W, H, S.settingsLinked, "Your account");
 }
 
 /// `n` logins as the node lists them: "site-00.example" on, the even ones for "ann", the odd ones for "bob".
