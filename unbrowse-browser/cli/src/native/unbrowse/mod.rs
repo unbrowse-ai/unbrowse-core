@@ -21,6 +21,8 @@ pub mod fill;
 pub mod tab;
 pub mod world;
 #[cfg(test)]
+mod contract;
+#[cfg(test)]
 mod world_e2e;
 
 /// What the fork keeps for a daemon, as one field of upstream's `DaemonState`.
