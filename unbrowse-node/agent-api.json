@@ -3569,6 +3569,12 @@
             "null"
           ]
         },
+        "account_link": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "peer": {
           "type": [
             "string",
@@ -3587,6 +3593,7 @@
         "public",
         "gateway",
         "url",
+        "account_link",
         "peer",
         "keys"
       ],
