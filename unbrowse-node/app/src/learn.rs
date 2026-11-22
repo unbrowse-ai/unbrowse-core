@@ -13569,3 +13569,8 @@ mod own_ask_tests {
         assert!(!started && said.is_empty(), "a try that was not due is not counted as held");
     }
 }
+
+// UNB-208 step 6 (A2): a second climb over what no test reached.
+#[cfg(test)]
+#[path = "learn_a2_tests.rs"]
+mod a2_tests;
