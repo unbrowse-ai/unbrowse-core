@@ -36,6 +36,14 @@ pub fn cashedOut(answer: []const u8) []const u8 {
     return if (none) "Nothing was waiting to cash out." else "Sent.";
 }
 
+/// How long an agent's ask stays in a note: until it stops waiting (`expires_at`, seconds since the epoch), at least
+/// ten seconds and at most fifteen minutes (a clock not read yet, or an ask that says no end).
+pub fn askNoteSeconds(ask: ?types.HandsAsk, now: f64) f32 {
+    const k = ask orelse return 10;
+    if (now <= 0 or k.expires_at <= now) return 10;
+    return @floatCast(@min(@max(k.expires_at - now, 10), 15 * 60));
+}
+
 pub const App = struct {
     gpa: std.mem.Allocator,
     io: ?std.Io,
@@ -487,6 +495,15 @@ pub const App = struct {
         a.event(name, data, scratch);
     }
 
+    /// Lets go of the notes of an agent's ask on `site` ("… needs you on `site`"): the ask is over.
+    fn askOver(a: *App, site: []const u8) void {
+        for (a.toaster.items.items) |*e| {
+            const t = e.toast.title;
+            const on = " needs you on ";
+            if (t.len > on.len + site.len and std.mem.endsWith(u8, t, site) and std.mem.endsWith(u8, t[0 .. t.len - site.len], on)) e.leaving = true;
+        }
+    }
+
     pub fn event(a: *App, name: []const u8, data: []const u8, scratch: std.mem.Allocator) void {
         const is = struct {
             fn f(x: []const u8, y: []const u8) bool {
@@ -518,9 +535,14 @@ pub const App = struct {
             if (is(ev.kind, "ask")) {
                 const why = if (ev.ask) |k| k.why else "";
                 const who = if (ev.ask) |k| k.agent else "An agent";
-                a.toaster.push(.{ .status = .info, .title = std.fmt.allocPrint(scratch, "{s} needs you on {s}", .{ who, ev.site }) catch "An agent needs you", .message = why, .duration = 10 });
+                // The note stays as long as the ask waits (`expires_at`), never under ten seconds: an owner who looks
+                // away for a moment still finds the agent waiting on them, on any screen, the first-run one included.
+                a.toaster.push(.{ .status = .info, .title = std.fmt.allocPrint(scratch, "{s} needs you on {s}", .{ who, ev.site }) catch "An agent needs you", .message = why, .duration = askNoteSeconds(ev.ask, a.now) });
                 if (a.screen == .hands) a.watch(ev.site) else a.choose(ev.site);
                 a.forward();
+            } else if (is(ev.kind, "lapsed") or is(ev.kind, "held")) {
+                // The ask is over (no one answered, or the owner took the page): its note goes.
+                a.askOver(ev.site);
             }
         } else if (is(name, "browser")) {
             a.store.fetch(.browsers);
