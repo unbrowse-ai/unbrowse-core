@@ -449,6 +449,8 @@ class DoResult:
     - ``"called"``: a route the node had does the goal; ``result`` is the call's.
     - ``"network"``: another contributor's route for the page's site does it: the node fetched it, paid its fee itself
       (up to the owner's per-fetch maximum) and ran it here; ``entry`` says whose, ``result`` is the call's.
+    - ``"preview"`` (UNB-280): such a route changes something, so it was shown, not run, and nothing was paid: read
+      ``result.digest``, then ``call(entry.id, inputs, seen=result.seen)`` runs that body.
     - ``"learned"``: the node learned the route from the page just now (``picked_by`` says how) and called it.
     - ``"browse"``: the page needs clicks or typing, and is open in the node's browser. Carry on with
       ``browser(site=...)``; ``page`` is a snapshot of its interactive elements and ``why`` says why loading it wasn't
@@ -497,7 +499,7 @@ class DoResult:
             return cls(how="working", ask=str(d.get("ask") or ""), phase=str(d.get("phase") or ""))
         if d.get("how") == "browse":
             return cls(how="browse", site=d.get("site") or "", page=d.get("page") or "", why=d.get("why") or "", route_failed=failed, network_skipped=skipped, network_offers=offers, payment_refused=refused)
-        if d.get("how") == "network":
+        if d.get("how") in ("network", "preview"):
             e = d.get("entry") or {}
             listed = e.get("listed_as") or {}
             entry = NetworkEntry(
@@ -508,7 +510,7 @@ class DoResult:
                 listed_what=listed.get("what") or "",
                 reputation=Reputation.of(e.get("reputation")),
             )
-            return cls(how="network", entry=entry, result=CallResult.of(d.get("result") or {}), route_failed=failed, explored=d.get("explored") is True)
+            return cls(how=str(d.get("how")), entry=entry, result=CallResult.of(d.get("result") or {}), route_failed=failed, explored=d.get("explored") is True)
         return cls(
             how="learned" if d.get("how") == "learned" else "called",
             route=Route.of(d["route"]),
