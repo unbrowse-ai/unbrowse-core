@@ -1193,6 +1193,7 @@ class Remote(TypedDict):
     public: bool
     gateway: str
     url: Optional[str]
+    account_link: Optional[str]
     peer: Optional[str]
     keys: List[Agent]
 
