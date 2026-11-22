@@ -204,7 +204,8 @@ fn sidebar(a: *App, c: *ui.Context) void {
         w.end();
     } else ui.text(c, a.stateWord(), .{ .size = 13, .weight = .medium });
     look.mono(c, a.nodeName(), null);
-    wallet.shortAddress(a, c);
+    // The wallet's address is the advanced screens'; Money names it.
+    if (a.advanced()) wallet.shortAddress(a, c);
     const version = if (a.store.get(.node_info)) |i| i.version else "";
     if (version.len > 0) ui.text(c, c.print("Version {s}", .{version}), .{ .size = 11.5, .color = x.text3 });
 }
@@ -233,7 +234,7 @@ fn banners(a: *App, c: *ui.Context) void {
     if (a.store.conn == .down) {
         const found = if (a.store.net) |n| n.found.load(.acquire) else false;
         const how = if (found) "This window found the node already running, so it waits for it to come back rather than start a second one" else "The window started unbrowse-node and keeps trying";
-        _ = kit.alert(c, .{ .status = .warning, .title = "Can't reach the node", .description = c.print("Nothing answers on 127.0.0.1:{d}. {s}; agents need it running.", .{ a.port(), how }) });
+        _ = kit.alert(c, .{ .status = .warning, .title = "Unbrowse isn't answering on this Mac", .description = c.print("Nothing answers on 127.0.0.1:{d}. {s}; agents need it running.", .{ a.port(), how }) });
     } else if (a.store.keychain) {
         _ = kit.alert(c, .{ .status = .info, .title = "Waiting for Keychain access: allow Unbrowse in the macOS dialog.", .description = "The node needs its key for the wallet, agent keys and passwords. Routes, activity and settings work meanwhile." });
     }
