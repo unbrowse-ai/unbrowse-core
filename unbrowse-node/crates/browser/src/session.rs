@@ -3938,22 +3938,23 @@ pub fn walk_page(capture_dir: &Path, session: &str) -> Option<(u16, String, Stri
 mod replacement_failures {
     use super::*;
 
-    /// A replacement that can't be finished (the folder it would finish in is closed to this user) leaves its record:
-    /// the record is all that says where the profile went.
+    /// A replacement that can't be finished (the folder the clean browser sits in is closed to this user, so it can't
+    /// be moved out) leaves its record: the record is all that says where the profile went.
     #[cfg(unix)]
     #[test]
     fn a_replacement_that_cannot_be_finished_keeps_the_record_that_says_where_the_profile_went() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let remembered = dir.path().join("site.example");
-        let accepted = dir.path().join("clean");
+        let closed = dir.path().join("closed");
+        let accepted = closed.join("clean");
         std::fs::create_dir_all(&accepted).unwrap();
         let aside = dir.path().join("refused-aside");
         let moves = serde_json::json!({ "aside": aside, "accepted": accepted }).to_string();
         std::fs::write(replacing_record(&remembered), &moves).unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o555)).unwrap();
         finish_replacing(&remembered);
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(replacing_record(&remembered).exists(), "the record stays while the move can't be made");
         assert!(!remembered.exists() && accepted.exists());
         // Opened up, the next launch finishes it.

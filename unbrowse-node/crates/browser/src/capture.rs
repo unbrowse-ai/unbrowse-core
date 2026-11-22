@@ -1441,6 +1441,7 @@ mod tests {
         std::fs::remove_file(dir.path().join("s.named")).unwrap();
         let again = CaptureLog::open_in(dir.path(), "s");
         assert!(again.is_some());
+        assert!(dir.path().join("s.named").exists(), "a log with nothing to settle is marked settled, and isn't read again");
         assert!(std::fs::read_to_string(dir.path().join("s.jsonl")).unwrap().contains("https://shop.example/"));
     }
 }

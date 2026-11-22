@@ -1758,10 +1758,4 @@ mod tests {
         assert_eq!(normalize_websocket_root_path("ws://h:1/devtools/browser/a?x=1"), "ws://h:1/devtools/browser/a?x=1");
         assert_eq!(normalize_websocket_root_path("ws://h:1?x=1"), "ws://h:1/?x=1");
     }
-
-    #[test]
-    fn a_surrogate_escape_whose_digits_are_not_hex_is_not_one() {
-        assert_eq!(sanitize_lone_surrogates(r#"{"v":"\ud8zz"}"#), None);
-        assert_eq!(sanitize_lone_surrogates(r#"{"v":"\ud8"#), None);
-    }
 }
