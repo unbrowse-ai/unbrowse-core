@@ -564,7 +564,9 @@ jobs:
         run: |
           chrome="/c/Program Files/Google/Chrome/Application/chrome.exe"
           [ -f "$chrome" ] || choco install googlechrome -y --no-progress --ignore-checksums
-          "$chrome" --version || powershell -NoProfile -Command "(Get-Item '$chrome').VersionInfo.ProductVersion"
+          # The version is read from the file: on Windows `chrome.exe --version` prints nothing and starts Chrome, which
+          # never exits, so the step waited out its 15 minutes on staging cfb2625f (run 45042377439) before any test ran.
+          powershell -NoProfile -Command "(Get-Item '$(cygpath -w "$chrome")').VersionInfo.ProductVersion"
           cargo test --locked --test system_chrome_debugger -- --ignored --nocapture
           cargo test --locked --lib -- --ignored --nocapture a_real_chrome_on_a_port
       # Agents as an OS user of their own, for real: the user is made, reads none of the owner's secrets, runs a
