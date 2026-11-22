@@ -1,0 +1,842 @@
+{
+ "graph": {
+  "provisional": true,
+  "steps": [
+   {
+    "exchange": 9,
+    "fields": [
+     {
+      "class": "constant",
+      "loc": {
+       "in": "path",
+       "key": 0
+      },
+      "origin": null,
+      "value": "config.json"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "accept"
+      },
+      "origin": null,
+      "value": "xxxxxxxxxxx/xxxx, xxxx/xxxxx, */*"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "accept-language"
+      },
+      "origin": null,
+      "value": "xx-XX,xx;x=7.7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "priority"
+      },
+      "origin": null,
+      "value": "x=7, x"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "referer"
+      },
+      "origin": null,
+      "value": "xxxxx://xxx.xxxxxx.xx/xx/xxxxxx/xxxxxx?xxxxx=xxxxxx"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua"
+      },
+      "origin": null,
+      "value": "\"Xxxxxxxx\";x=\"777\", \"Xxx-X.Xxxxx\";x=\"77\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-mobile"
+      },
+      "origin": null,
+      "value": "?7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-platform"
+      },
+      "origin": null,
+      "value": "\"Xxxxx\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-dest"
+      },
+      "origin": null,
+      "value": "empty"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-mode"
+      },
+      "origin": null,
+      "value": "cors"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-site"
+      },
+      "origin": null,
+      "value": "same-origin"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "aws-waf-token"
+      },
+      "name": "aws-waf-token"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "JSESSIONID"
+      },
+      "name": "JSESSIONID"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "cookie",
+       "key": "GUEST_LANGUAGE_ID"
+      },
+      "origin": null,
+      "value": "xx_XX"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "cookie",
+       "key": "COOKIE_SUPPORT"
+      },
+      "origin": null,
+      "value": "true"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "route"
+      },
+      "name": "route"
+     }
+    ],
+    "method": "GET",
+    "needs_browser": true,
+    "page_signed": true,
+    "response_shape": {
+     "BROWSER": "string",
+     "REACT_APP_ADVANCED_SEARCH": "string",
+     "REACT_APP_ADVANCED_SEARCHES": "string",
+     "REACT_APP_BROWSE_BY_BUSINESS_OPPORTUNITY": "string",
+     "REACT_APP_BROWSE_BY_BUSINESS_SECTOR": "string",
+     "REACT_APP_BROWSE_BY_PLACE_OF_PERFORMANCE": "string",
+     "REACT_APP_CPV": "string",
+     "REACT_APP_DASHBOARD": "string",
+     "REACT_APP_EXPERT_SEARCH": "string",
+     "REACT_APP_EXPERT_SEARCHES": "string",
+     "REACT_APP_HELP_PAGE": "string",
+     "REACT_APP_HOME": "string",
+     "REACT_APP_INSERT": "string",
+     "REACT_APP_LABEL_API": "string",
+     "REACT_APP_NOTICE": "string",
+     "REACT_APP_NOTICE_NOT_FOUND": "string",
+     "REACT_APP_NOTICE_PROCESSING_API": "string",
+     "REACT_APP_NOTICE_VIEW": "string",
+     "REACT_APP_NOTICE_VIEW_RELATED": "string",
+     "REACT_APP_NUTS": "string",
+     "REACT_APP_REGISTER": "string",
+     "REACT_APP_SEARCH_PROFILE_API": "string",
+     "REACT_APP_SEARCH_RESULTS": "string",
+     "REACT_APP_SEM_API": "string",
+     "REACT_APP_USERS_API": "string",
+     "REACT_APP_USE_TRANSLATION_FALLBACK": "string"
+    },
+    "sets_cookie": false,
+    "status": 200,
+    "url": "https://ted.europa.eu/config.json"
+   },
+   {
+    "body": {
+     "kind": "json",
+     "template": {
+      "data": {
+       "FDD": {
+        "date": null,
+        "value": ""
+       },
+       "FDT": {
+        "date": null,
+        "value": ""
+       },
+       "FPD": {
+        "date": null,
+        "value": ""
+       },
+       "FT": {
+        "labels": null
+       },
+       "MAX": {
+        "labels": ""
+       },
+       "MIN": {
+        "labels": ""
+       },
+       "SDD": {
+        "date": null,
+        "value": ""
+       },
+       "SDT": {
+        "date": null,
+        "value": ""
+       },
+       "SPD": {
+        "date": null,
+        "value": ""
+       },
+       "TDD": {
+        "date": null,
+        "value": ""
+       },
+       "TDT": {
+        "date": null,
+        "value": ""
+       },
+       "TPD": {
+        "date": null,
+        "value": ""
+       },
+       "business-opportunity": {
+        "codes": [],
+        "labels": []
+       },
+       "buyer-city": {
+        "labels": ""
+       },
+       "buyer-country": {
+        "codes": [],
+        "labels": []
+       },
+       "buyer-identifier": {
+        "labels": ""
+       },
+       "buyer-legal-type": {
+        "codes": [],
+        "labels": []
+       },
+       "buyer-name": {
+        "labels": ""
+       },
+       "classification-cpv": {
+        "codes": [],
+        "labels": []
+       },
+       "contract-nature": {
+        "codes": [],
+        "labels": []
+       },
+       "funding": {
+        "codes": [],
+        "labels": []
+       },
+       "legal-basis": {
+        "codes": [],
+        "labels": []
+       },
+       "legal-basis-text": {
+        "labels": ""
+       },
+       "main-activity": {
+        "codes": [],
+        "labels": []
+       },
+       "notice-type": {
+        "codes": [],
+        "labels": []
+       },
+       "ojs-number": {
+        "labels": ""
+       },
+       "place-of-performance": {
+        "codes": [],
+        "labels": []
+       },
+       "procedure-type": {
+        "codes": [],
+        "labels": []
+       },
+       "publication-number": {
+        "labels": ""
+       },
+       "search-scope": "XXX",
+       "submission-language": {
+        "codes": [],
+        "labels": []
+       },
+       "total-value-cur": {
+        "codes": [],
+        "labels": []
+       }
+      },
+      "isRecentlyView": true,
+      "onlyLatestVersions": false,
+      "overWrite": false,
+      "priodicity": 5,
+      "query": null,
+      "scope": "XXX",
+      "searchName": null,
+      "searchType": "advanced"
+     },
+     "types": {
+      "/data/FT/labels": "string",
+      "/query": "string",
+      "/searchName": "string"
+     }
+    },
+    "exchange": 79,
+    "fields": [
+     {
+      "class": "constant",
+      "loc": {
+       "in": "path",
+       "key": 0
+      },
+      "origin": null,
+      "value": "view"
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "query",
+       "key": "p_p_id"
+      },
+      "origin": {
+       "at": {
+        "after": "&",
+        "before": "://xxx.xxxxxx.xx/xx/xxxx?x_x_xx=",
+        "from": "text",
+        "nth": 0
+       },
+       "exchange": 9,
+       "url": "https://ted.europa.eu/config.json"
+      }
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "query",
+       "key": "p_p_lifecycle"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "query",
+       "key": "p_p_state"
+      },
+      "origin": null,
+      "value": "normal"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "query",
+       "key": "p_p_mode"
+      },
+      "origin": null,
+      "value": "view"
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "query",
+       "key": "p_p_cacheability"
+      },
+      "origin": {
+       "at": {
+        "after": "\"",
+        "before": "&x_x_xxxx=xxxx&x_x_xxxxxxxxxxxx=",
+        "from": "text",
+        "nth": 0
+       },
+       "exchange": 9,
+       "url": "https://ted.europa.eu/config.json"
+      }
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "accept"
+      },
+      "origin": null,
+      "value": "*/*"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "accept-language"
+      },
+      "origin": null,
+      "value": "xx-XX,xx;x=7.7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "content-type"
+      },
+      "origin": null,
+      "value": "xxxxxxxxxxx/xxxx"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "origin"
+      },
+      "origin": null,
+      "value": "xxxxx://xxx.xxxxxx.xx"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "priority"
+      },
+      "origin": null,
+      "value": "x=7, x"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "referer"
+      },
+      "origin": null,
+      "value": "xxxxx://xxx.xxxxxx.xx/xx/xxxxxx/xxxxxx?xxxxxx-xxxxx=XXX&xxxxx=XXX&xxxxXxxxxxXxxxxxxx=xxxxx&xxxxXxxxxx=xxxxxxxxxxx-xxxxxx&xxxxXxxxx=XXXX&xxxx=7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua"
+      },
+      "origin": null,
+      "value": "\"Xxxxxxxx\";x=\"777\", \"Xxx-X.Xxxxx\";x=\"77\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-mobile"
+      },
+      "origin": null,
+      "value": "?7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-platform"
+      },
+      "origin": null,
+      "value": "\"Xxxxx\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-dest"
+      },
+      "origin": null,
+      "value": "empty"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-mode"
+      },
+      "origin": null,
+      "value": "cors"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-site"
+      },
+      "origin": null,
+      "value": "same-origin"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "aws-waf-token"
+      },
+      "name": "aws-waf-token"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "JSESSIONID"
+      },
+      "name": "JSESSIONID"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "cookie",
+       "key": "GUEST_LANGUAGE_ID"
+      },
+      "origin": null,
+      "value": "xx_XX"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "cookie",
+       "key": "COOKIE_SUPPORT"
+      },
+      "origin": null,
+      "value": "true"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "route"
+      },
+      "name": "route"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "cck1"
+      },
+      "name": "cck1"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "ppms_privacy_685c666a-925b-46f5-a13e-2da64e945110"
+      },
+      "name": "ppms_privacy_685c666a-925b-46f5-a13e-2da64e945110"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_pk_id.685c666a-925b-46f5-a13e-2da64e945110.46f9"
+      },
+      "name": "_pk_id.685c666a-925b-46f5-a13e-2da64e945110.46f9"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "cookie",
+       "key": "_pk_ses.685c666a-925b-46f5-a13e-2da64e945110.46f9"
+      },
+      "origin": null,
+      "value": "*"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "x-csrf-token"
+      },
+      "name": "x-csrf-token"
+     },
+     {
+      "class": "unconfirmed",
+      "loc": {
+       "in": "json",
+       "key": "/searchName"
+      },
+      "value": "Xxxx xxxxxx (77/77/7777 77:77:77)"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/searchType"
+      },
+      "origin": null,
+      "value": "advanced"
+     },
+     {
+      "class": "unconfirmed",
+      "loc": {
+       "in": "json",
+       "key": "/query"
+      },
+      "value": "(XX ~ (xxxxxx))"
+     },
+     {
+      "class": "input",
+      "default": "drones",
+      "loc": {
+       "in": "json",
+       "key": "/data/FT/labels"
+      },
+      "name": "ted-search-input-text",
+      "secret": false
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/SPD/value"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/FPD/value"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/TPD/value"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/SDT/value"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/FDT/value"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/TDT/value"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/SDD/value"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/FDD/value"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/TDD/value"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/MIN/labels"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/MAX/labels"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/ojs-number/labels"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/publication-number/labels"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/buyer-name/labels"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/buyer-identifier/labels"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/buyer-city/labels"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/legal-basis-text/labels"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/data/search-scope"
+      },
+      "origin": null,
+      "value": "XXX"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/isRecentlyView"
+      },
+      "origin": null,
+      "value": "true"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/priodicity"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/overWrite"
+      },
+      "origin": null,
+      "value": "false"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/scope"
+      },
+      "origin": null,
+      "value": "XXX"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/onlyLatestVersions"
+      },
+      "origin": null,
+      "value": "false"
+     }
+    ],
+    "method": "POST",
+    "needs_browser": true,
+    "page_signed": true,
+    "sets_cookie": false,
+    "status": 200,
+    "url": "https://ted.europa.eu/view?p_p_id={p_p_id}&p_p_lifecycle=7&p_p_state=normal&p_p_mode=view&p_p_cacheability={p_p_cacheability}"
+   }
+  ]
+ },
+ "inputs": [
+  "ted-search-input-text"
+ ],
+ "site": "ted.europa.eu",
+ "write": true
+}

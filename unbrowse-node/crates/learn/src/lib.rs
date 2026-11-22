@@ -10,6 +10,7 @@ pub mod challenge;
 pub mod client;
 pub mod controls;
 pub mod decision;
+pub mod digest;
 pub mod egress;
 pub mod fields;
 pub mod files;

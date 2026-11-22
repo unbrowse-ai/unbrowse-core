@@ -1,0 +1,291 @@
+{
+ "graph": {
+  "provisional": true,
+  "steps": [
+   {
+    "body": {
+     "fields": [
+      [
+       "ted-search-input-text",
+       null
+      ]
+     ],
+     "kind": "form"
+    },
+    "exchange": 23,
+    "fields": [
+     {
+      "class": "input",
+      "default": "drones",
+      "loc": {
+       "in": "query",
+       "key": "FT"
+      },
+      "name": "ted-search-input-text",
+      "secret": false
+     },
+     {
+      "class": "unconfirmed",
+      "loc": {
+       "in": "query",
+       "key": "scope"
+      },
+      "value": "XXX"
+     },
+     {
+      "class": "unconfirmed",
+      "loc": {
+       "in": "query",
+       "key": "simpleSearchRef"
+      },
+      "value": "true"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "accept"
+      },
+      "origin": null,
+      "value": "xxxx/xxxx,xxxxxxxxxxx/xxxxx+xxx,xxxxxxxxxxx/xxx;x=7.7,xxxxx/xxx,xxxxx/xxxx,xxxxx/xxxx,xxxxx/xxxx,*/*;x=7.7,xxxxxxxxxxx/xxxxxx-xxxxxxxx;x=x7;x=7.7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "accept-language"
+      },
+      "origin": null,
+      "value": "xx-XX,xx;x=7.7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "cache-control"
+      },
+      "origin": null,
+      "value": "xxx-xxx=7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "content-type"
+      },
+      "origin": null,
+      "value": "xxxxxxxxxxx/x-xxx-xxxx-xxxxxxxxxx"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "origin"
+      },
+      "origin": null,
+      "value": "xxxxx://xxx.xxxxxx.xx"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "priority"
+      },
+      "origin": null,
+      "value": "x=7, x"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "referer"
+      },
+      "origin": null,
+      "value": "xxxxx://xxx.xxxxxx.xx/xx/xxxxxx/xxxxxx?xxxxxx-xxxxx=XXX&xxxxx=XXX&xxxxXxxxxxXxxxxxxx=xxxxx&xxxxXxxxxx=xxxxxxxxxxx-xxxxxx&xxxxXxxxx=XXXX&xxxx=7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua"
+      },
+      "origin": null,
+      "value": "\"Xxxxxxxx\";x=\"777\", \"Xxx-X.Xxxxx\";x=\"77\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-mobile"
+      },
+      "origin": null,
+      "value": "?7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-platform"
+      },
+      "origin": null,
+      "value": "\"Xxxxx\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-dest"
+      },
+      "origin": null,
+      "value": "document"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-mode"
+      },
+      "origin": null,
+      "value": "navigate"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-site"
+      },
+      "origin": null,
+      "value": "same-origin"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-user"
+      },
+      "origin": null,
+      "value": "?7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "upgrade-insecure-requests"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "GUEST_LANGUAGE_ID"
+      },
+      "name": "GUEST_LANGUAGE_ID"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "COOKIE_SUPPORT"
+      },
+      "name": "COOKIE_SUPPORT"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "route"
+      },
+      "name": "route"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "cck1"
+      },
+      "name": "cck1"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "ppms_privacy_685c666a-925b-46f5-a13e-2da64e945110"
+      },
+      "name": "ppms_privacy_685c666a-925b-46f5-a13e-2da64e945110"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "x-csrf-token"
+      },
+      "name": "x-csrf-token"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "aws-waf-token"
+      },
+      "name": "aws-waf-token"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "JSESSIONID"
+      },
+      "name": "JSESSIONID"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_pk_id.685c666a-925b-46f5-a13e-2da64e945110.46f9"
+      },
+      "name": "_pk_id.685c666a-925b-46f5-a13e-2da64e945110.46f9"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_pk_ses.685c666a-925b-46f5-a13e-2da64e945110.46f9"
+      },
+      "name": "_pk_ses.685c666a-925b-46f5-a13e-2da64e945110.46f9"
+     },
+     {
+      "class": "input",
+      "default": "drones",
+      "loc": {
+       "in": "form",
+       "key": "ted-search-input-text"
+      },
+      "name": "ted-search-input-text",
+      "secret": false
+     }
+    ],
+    "method": "POST",
+    "needs_browser": false,
+    "reads_page": true,
+    "response_shape": {
+     "link": "bool",
+     "logo": "bool",
+     "mode": "bool",
+     "theme": "string",
+     "utility": "string",
+     "zindex": "number"
+    },
+    "sets_cookie": false,
+    "status": 200,
+    "url": "https://ted.europa.eu/en/search/result?FT={FT}&scope=XXX&simpleSearchRef=true"
+   }
+  ]
+ },
+ "inputs": [
+  "ted-search-input-text"
+ ],
+ "site": "ted.europa.eu",
+ "write": true
+}

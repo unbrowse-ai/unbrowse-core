@@ -1044,7 +1044,14 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         match call_entry(node, a, &entry, body.inputs.clone(), url, held_to, body.fields.clone()).await {
             Ok(r) if !use_failed(&r) => {
                 let reputation = reputation_json(&ranking, &entry);
-                let mut reply = json!({ "how": "network", "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "credited": v.credited, "listed_as": listed_as, "reputation": reputation }, "result": r });
+                // A route that changes something is shown first (UNB-280): the goal stops at its preview, whose `next`
+                // runs that entry, and tries no other.
+                let how = if super::call::previewed(&r) { "preview" } else { "network" };
+                let said = super::call::previewed(&r).then(|| (r["outcome"].clone(), r["outcome_from"].clone(), r["next"].clone()));
+                let mut reply = json!({ "how": how, "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "credited": v.credited, "listed_as": listed_as, "reputation": reputation }, "result": r });
+                if let Some((outcome, from, next)) = said {
+                    (reply["outcome"], reply["outcome_from"], reply["next"]) = (outcome, from, next);
+                }
                 if pick.explored == Some(id) {
                     reply["explored"] = json!(true);
                 }

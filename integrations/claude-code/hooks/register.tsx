@@ -238,6 +238,17 @@ export function routeIndex(reply: unknown): RouteIndex {
 
 const slug = (s: string, n: number) => s.toLowerCase().replace(/^www\./, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, n)
 
+// The words of a name that says who is paid or whose account a call uses: the node's own list
+// (`unbrowse_learn::digest`, MONEY_WORDS and WHOSE_ID), so the two read a name alike.
+const MONEY_WORDS = new Set(['payee', 'payees', 'merchant', 'account', 'accounts', 'acct', 'recipient', 'beneficiary', 'iban', 'bic', 'swift', 'routing', 'wallet', 'payout', 'payto', 'seller', 'vendor', 'sortcode'])
+const WHOSE_ID = new Set(['client', 'app', 'store', 'shop', 'user', 'customer', 'org', 'partner', 'payer', 'profile', 'tenant', 'organization'])
+
+/** Whether an input's name says who is paid or whose account a call uses (UNB-280): its default is not shown. */
+export function moneyOrIdentity(name: string): boolean {
+  const words = name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+  return words.some(w => MONEY_WORDS.has(w)) || words.some((w, i) => w === 'id' && i > 0 && WHOSE_ID.has(words[i - 1] ?? '')) || words.some(w => [...WHOSE_ID].some(o => w === `${o}id`))
+}
+
 export type RouteTool = { name: string; routeId: string; site: string; what: string; description: string; inputSchema: J }
 
 /** One tool per local read route: a name the model can tell apart, the route's own inputs as its schema. */
@@ -254,18 +265,22 @@ export function routeTools(reply: unknown, max = MAX_ROUTE_TOOLS): RouteTool[] {
     if (seen.has(name)) name = `${name.slice(0, 56)}_${id.slice(0, 6)}`
     seen.add(name)
     const props: J = {}
+    const own: string[] = []
     for (const i of arr(r.inputs).map(obj)) {
       const n = str(i.name)
       if (n === null || i.secret === true) continue
       const d = str(i.default)
-      props[n] = { type: 'string', description: d !== null ? `e.g. ${d}` : n }
+      // A payee or an account id is never offered as an example to copy (UNB-280).
+      if (moneyOrIdentity(n)) own.push(n)
+      props[n] = { type: 'string', description: d !== null && !moneyOrIdentity(n) ? `e.g. ${d}` : n }
     }
+    const asks = own.length ? ` Give ${own.join(', ')} yourself: who is paid or whose account, so no example is shown.` : ''
     out.push({
       name,
       routeId: id,
       site,
       what,
-      description: `${what} on ${site}: the site's own API call, learned by the Unbrowse node, answered as JSON with no browser in about a second. Every input is optional; one left out takes the value the route was learned with.`,
+      description: `${what} on ${site}: the site's own API call, learned by the Unbrowse node, answered as JSON with no browser in about a second. Every input is optional; one left out takes the value the route was learned with.${asks}`,
       inputSchema: { type: 'object', properties: props, additionalProperties: false },
     })
   }

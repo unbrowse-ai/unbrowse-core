@@ -129,6 +129,8 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
       ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
       : null,
     ...(r.bounties && { bounties: r.bounties }),
+    ...(r.digest && { digest: r.digest }),
+    ...(r.seen && { seen: r.seen }),
   };
 }
 
@@ -467,7 +469,7 @@ export class UnbrowseNode {
    * refused (`payment_required`), naming both.
    */
   async call<T = Json>(routeId: string, inputs: Record<string, string | number | boolean> = {}, opts: CallOptions = {}): Promise<CallResult<T>> {
-    return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs), ...(opts.fields?.length && { fields: opts.fields }) }, opts.signal));
+    return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs), ...(opts.fields?.length && { fields: opts.fields }), ...(opts.seen && { seen: opts.seen }) }, opts.signal));
   }
 
   /**

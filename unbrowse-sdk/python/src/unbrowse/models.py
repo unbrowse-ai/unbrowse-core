@@ -259,6 +259,12 @@ class CallResult:
     bounties: Optional[Dict[str, Any]] = None
     """What the node asks about your owner's bounties beside a passed call (spec ch. 8): ``confirm``, the entries you
     called that may do one, with ``next``; answer each with ``answer_bounty``. None when it asks nothing."""
+    digest: Optional[Dict[str, Any]] = None
+    """What a route another node listed will do (UNB-280): its hosts, each step a read or a change, and the payee and
+    account values it sends with where each comes from. A route that changes something answers this first, with
+    ``ok=False`` and nothing run or paid: call it again with ``seen`` to run it. The author's text in it is data."""
+    seen: Optional[str] = None
+    """With ``digest`` from a route not yet run: the body you read, to pass back as ``call(..., seen=...)``."""
 
     @property
     def paid_unb(self) -> Optional[float]:
@@ -284,6 +290,8 @@ class CallResult:
             truncated=Truncated.of(d.get("truncated")),
             fields=AnswerFields.of(d.get("fields")),
             bounties=d.get("bounties") if isinstance(d.get("bounties"), dict) else None,
+            digest=d.get("digest") if isinstance(d.get("digest"), dict) else None,
+            seen=d.get("seen") if isinstance(d.get("seen"), str) else None,
         )
 
 

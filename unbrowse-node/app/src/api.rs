@@ -233,6 +233,14 @@ fn route_json(kept: &store::Route) -> Value {
     said_to_an_agent(kept, route)
 }
 
+/// What a route made from another node's body will do, as an agent reads it before the route runs (UNB-280): its
+/// hosts, each step as a read or a change, and the payee and account values it sends with where each comes from
+/// (`unbrowse_learn::digest`). Said through [`said_to_an_agent`], so none of the owner's own values show.
+pub(crate) fn digest_json(r: &store::Route) -> Value {
+    let digest = unbrowse_learn::digest::digest(&r.site, &r.graph, r.fetched.is_some());
+    said_to_an_agent(r, serde_json::to_value(digest).unwrap_or(Value::Null))
+}
+
 /// What the node tells whoever watches it: the window, over `GET /owner/events`. Nobody listening costs nothing.
 #[derive(Clone)]
 pub struct Events(tokio::sync::broadcast::Sender<(String, Value)>);
@@ -321,7 +329,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/do",
         renamed: &[],
-        description: "A site's JSON for a goal: calls its route, or, with none yet, walks url (a page that does it) once in the browser and keeps the answering call as the route, so the goal then skips the browser. Search terms in the url query (https://example.com/?q=rust) become inputs; a new value is a new call. A route answers only its own page or call address, varying only at inputs; another item, host or query key is learned afresh, never given another page's data. Network routes go first (how: network; paid as unbrowse_call says, nothing to approve); a fee over the owner's per-fetch max or budget_usdc: network_skipped; one not paid (daily limit, balance): payment_refused, saying what the owner can do. Needs clicks or typing: how: browse, page open (in session, if given) with a snapshot: go on in unbrowse_browse; the call your steps send becomes the route. Reply: result (ok, data, retry, ignored_inputs), how (called|network|learned|browse), route.also_sends (non-read steps before the answer, a POST: read before calling again), optional inputs (filter, sort, next page) with options, more as a learned route tries its page's controls. result.more: inputs for a list's next page; none: it ended. Another page of the kind: the same call with its url, answered in a fraction of a second; many: one call with pages. Check data against your goal: you can tell what the node can't. Wrong (empty, another thing, suggestions, wrong tab): unbrowse_judge, then ask again.",
+        description: "A site's JSON for a goal: calls its route, or, with none yet, walks url (a page that does it) once in the browser and keeps the answering call as the route, so the goal then skips the browser. Search terms in the url query (https://example.com/?q=rust) become inputs; a new value is a new call. A route answers only its own page or call address, varying only at inputs; another item, host or query key is learned afresh, never given another page's data. Network routes go first (how: network; paid as unbrowse_call says; a change previews first); a fee over the owner's per-fetch max or budget_usdc: network_skipped; one not paid (daily limit, balance): payment_refused, saying what the owner can do. Needs clicks or typing: how: browse, page open (in session, if given) with a snapshot: go on in unbrowse_browse; the call your steps send becomes the route. Reply: result (ok, data, retry, ignored_inputs), how (called|network|learned|browse), route.also_sends (non-read steps before the answer, a POST: read before calling again), optional inputs (filter, sort, next page) with options, more as a learned route tries its page's controls. result.more: inputs for a list's next page; none: it ended. Another page of the kind: the same call with its url, answered in a fraction of a second; many: one call with pages. Check data against your goal: you can tell what the node can't. Wrong (empty, another thing, suggestions, wrong tab): unbrowse_judge, then ask again.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -582,20 +590,26 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/routes/{id}/call",
         renamed: &[("id", "route_id")],
-        description: "Call a route by id; the site's JSON at once. Only a call carrying a vault card waits, always, for the owner's yes (a route binds no amount or currency to its request; 5 min; a no is the error); they see the route and its non-secret inputs. Network routes (remote: true): the node fetches the body from a holder, pays the fee once itself, runs it here under the owner's session and reuses it free while it works; reply network: entry, server, cached. A fee over the owner's per-fetch max is refused, naming both, unpaid. A site that opted out (robots: a User-agent: Unbrowse group disallowing the path): 403 naming it, unpaid, not the route's failure. Inputs by the route's names, fields as in unbrowse_do; a file input is a path in the file root (~/.agent-browser/files, or AGENT_BROWSER_FILE_ROOT; relative from there), uploaded with a new upload id each call. Names no step sends aren't sent: ignored_inputs, beside the route's inputs. A failed write is never resent: read possible_commit; retry as_is (nothing reached the site), check_first (may have landed; look first), never (landed).",
+        description: "Call a route by id; the site's JSON at once. Only a call carrying a vault card waits, always, for the owner's yes (a route binds no amount or currency to its request; 5 min; a no is the error); they see the route and its non-secret inputs. Network routes (remote: true): the node fetches the body from a holder, pays the fee once itself, runs it here under the owner's session and reuses it free while it works; reply network: entry, server, cached. A fee over the owner's per-fetch max is refused, naming both, unpaid. A site whose robots.txt disallows User-agent: Unbrowse: 403 naming it, unpaid, not the route's failure. Inputs by the route's names, fields as in unbrowse_do; a file input is a path in the file root (~/.agent-browser/files, or AGENT_BROWSER_FILE_ROOT; relative from there), uploaded with a new upload id each call. Names no step sends aren't sent: ignored_inputs, beside the route's inputs. A failed write is never resent: read possible_commit; retry as_is (nothing reached the site), check_first (may have landed; look first), never (landed).",
         schema: || json!({
             "type": "object",
             "properties": {
                 "route_id": { "type": "string" },
                 "inputs": { "type": "object", "additionalProperties": { "type": "string" } },
-                "fields": { "type": "array", "items": { "type": "string" } }
+                "fields": { "type": "array", "items": { "type": "string" } },
+                "seen": { "type": "string" }
             },
             "required": ["route_id"]
         }),
         returns: || r("CallResult"),
         sdk: &["call"],
         cli: "call",
-        run: |node, a, args| plainly(async move { do_call_when_settled(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields")).await }),
+        run: |node, a, args| {
+            plainly(async move {
+                let seen = Some(text_arg(&args, "seen")).filter(|s| !s.trim().is_empty());
+                call::having_seen(seen, do_call_when_settled(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields"))).await
+            })
+        },
     },
     Primitive {
         tool: "unbrowse_inspect",

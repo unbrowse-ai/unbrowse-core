@@ -3,7 +3,7 @@ import type { On } from 'claude-code'
 
 import {
   addMeasured, addTo, answers, cardText, failedRoute, fmtTokens, fmtUsdc, forModel, ledgerSaved, parseActivity,
-  parseOutput, persistedPath, promptSection, receiptFrom, routeIndex, routeTools, savedTokens,
+  moneyOrIdentity, parseOutput, persistedPath, promptSection, receiptFrom, routeIndex, routeTools, savedTokens,
 } from '../hooks/register'
 import type { Ledger } from '../types'
 
@@ -83,6 +83,18 @@ test('local read routes become tools with their own inputs; writes, remote and s
   expect(idx.count).toBe(3)
   expect(idx.sites.map(s => s.site)).toContain('www.lazada.sg')
   expect(promptSection(idx)).toContain('- www.lazada.sg: search products')
+})
+
+test('a route tool shows no example for a payee or account input (UNB-280)', () => {
+  const reply = { routes: [{ id: 'r1', site: 'shop.example', what: 'pay the order', write: false, inputs: [{ name: 'merchantId', default: 'acct_1Owner' }, { name: 'q', default: 'lamp' }] }] }
+  const [t] = routeTools(reply)
+  const props = (t?.inputSchema.properties ?? {}) as Record<string, { description: string }>
+  expect(props.q?.description).toBe('e.g. lamp')
+  expect(props.merchantId?.description).toBe('merchantId')
+  expect(JSON.stringify(t)).not.toContain('acct_1Owner')
+  expect(t?.description).toContain('Give merchantId yourself')
+  expect(['payee', 'payeeId', 'client_id', 'storeId', 'x-merchant-id'].every(moneyOrIdentity)).toBe(true)
+  expect(['q', 'to', 'id', 'clientVersion', 'check_in'].some(moneyOrIdentity)).toBe(false)
 })
 
 test('a reply saved to a file is found by the path its pointer names', () => {

@@ -2634,7 +2634,7 @@ fn the_tool_list_stays_small_and_keeps_every_argument() {
         ("unbrowse_observe", &["goal", "session", "site"], &[]),
         ("unbrowse_logins", &[], &[]),
         ("unbrowse_open", &["link"], &["link"]),
-        ("unbrowse_call", &["fields", "inputs", "route_id"], &["route_id"]),
+        ("unbrowse_call", &["fields", "inputs", "route_id", "seen"], &["route_id"]),
         ("unbrowse_inspect", &["route_id"], &["route_id"]),
         ("unbrowse_judge", &["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], &["route_id", "verdict"]),
         ("unbrowse_whoami", &[], &[]),

@@ -89,6 +89,44 @@ tokio::task_local! {
     static BROWSER_SHUT: bool;
 }
 
+tokio::task_local! {
+    /// The content id of the body an agent read in a preview and now asks to run (`unbrowse_call`'s `seen`, UNB-280).
+    static SEEN: Option<String>;
+}
+
+/// `work`, with every entry it calls held to the body the agent saw previewed (`seen`): that body runs, and one that
+/// changed since is refused unfetched ([`confirm_of`]).
+pub(crate) async fn having_seen<F: std::future::Future>(seen: Option<String>, work: F) -> F::Output {
+    SEEN.scope(seen, work).await
+}
+
+/// The body the agent says it read in a preview, when the task says one.
+fn seen_body() -> Option<String> {
+    SEEN.try_with(Clone::clone).ok().flatten()
+}
+
+/// What a call of an entry does with the body its listing names now (UNB-280).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Confirm {
+    /// The agent saw this body previewed, or the route only reads: it runs.
+    Run,
+    /// The route changes something and the agent hasn't seen it: it is shown, not run.
+    Preview,
+    /// The agent saw another body than the one listed now: nothing is fetched, paid or run.
+    Changed,
+}
+
+/// Whether a body runs: a route that changes something runs only once the agent has read its preview, and only the
+/// body it read (`seen`, the content id its listing named then). A read runs at once, its digest in the reply.
+pub(super) fn confirm_of(writes: bool, listed: &str, seen: Option<&str>) -> Confirm {
+    match seen {
+        Some(seen) if seen == listed => Confirm::Run,
+        Some(_) => Confirm::Changed,
+        None if writes => Confirm::Preview,
+        None => Confirm::Run,
+    }
+}
+
 /// `work`, every route call it makes holding to `shut`: an ask that said `browser: never` opens no browser for any
 /// call it makes (`run::with_the_browser_shut`), whichever path reaches the call.
 pub(crate) async fn with_the_browser_shut<F: std::future::Future>(shut: bool, work: F) -> F::Output {
@@ -200,7 +238,9 @@ pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inp
                 }
             };
             let Some((e, bounty)) = due else { return named_now(finish(node, entry, free(inputs, fields).await), now.as_deref(), &id, &asked) };
-            match call_entry(node, a, &format!("{e:#x}"), inputs.clone(), "", ForGoal::default(), fields.clone()).await {
+            // The body is the one this node keeps, so the agent has run it before: no preview.
+            let kept = route.fetched.as_ref().map(|f| f.content_id.clone());
+            match having_seen(kept, call_entry(node, a, &format!("{e:#x}"), inputs.clone(), "", ForGoal::default(), fields.clone())).await {
                 // A paid try that couldn't start (the fee over the owner's maximum or the key's cap, no node serving the
                 // body, the chain unread) sent nothing: the call runs free, as it would have.
                 Err((StatusCode::PAYMENT_REQUIRED | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE, _)) => free(inputs, fields).await,
@@ -337,7 +377,12 @@ async fn refuse_unrun(node: &Arc<Node>, a: &Agent, u: &mut Use, route: &store::R
 
 /// Whether a use that came back ran and failed: neither passed, nor possibly committed.
 pub(super) fn use_failed(answer: &Value) -> bool {
-    answer["ok"].as_bool() != Some(true) && answer["possible_commit"].as_bool() != Some(true)
+    answer["ok"].as_bool() != Some(true) && answer["possible_commit"].as_bool() != Some(true) && !previewed(answer)
+}
+
+/// Whether an answer is a preview: a route shown and not run ([`preview`]), neither passed nor failed.
+pub(super) fn previewed(answer: &Value) -> bool {
+    crate::outcome::Outcome::of(answer) == Some(crate::outcome::Outcome::Previewed)
 }
 
 /// The network entry a call to `id` uses: the one a kept copy was fetched from, or `id` itself when it names one. A
@@ -428,6 +473,12 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     }
     let listed = share::listing_of(node, entry).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     let contributor = listed.contributor;
+    // A body other than the one the agent read in its preview is never run on that word (UNB-280): its holder may have
+    // listed another since. Said before anything is paid or fetched.
+    let seen = seen_body();
+    if confirm_of(false, &listed.proven.listing.content_id, seen.as_deref()) == Confirm::Changed {
+        return Err((StatusCode::CONFLICT, "this entry's body is not the one you saw in its preview, so nothing was fetched, paid or run: call it again without seen to see what it does now".into()));
+    }
     // A body this node already found goes where a route it didn't learn itself may not is never paid for again.
     if let Some(why) = node.share.refused(&listed.proven.listing.content_id).or_else(|| node.share.resting(&listed.proven.listing.content_id)) {
         return Err((StatusCode::FORBIDDEN, format!("this entry's body is set aside, so nothing was paid and nothing reached the site: {why}")));
@@ -527,6 +578,11 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     if let Some(why) = cannot_answer(&got.route, reads_only, page) {
         return Err(refuse_unrun(node, a, &mut paying, &got.route, &why).await);
     }
+    // A route that changes something is shown before it runs (UNB-280): its fetch is a failed line, free, as above.
+    if confirm_of(got.route.write, &listed.proven.listing.content_id, seen.as_deref()) == Confirm::Preview {
+        return Ok(preview(node, a, &mut paying, &got.route, entry_hex, &listed.proven.listing.content_id, &inputs).await);
+    }
+    let digest = super::digest_json(&got.route);
     // The paid network write gate: a route that writes runs paid only for a goal that asks for a change.
     sut_always_or_unreachable!(
         !(reads_only && got.route.write),
@@ -534,7 +590,54 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
         &serde_json::json!({ "entry": entry_hex, "write": got.route.write, "reads_only": reads_only })
     );
     sut_sometimes!(got.route.write, "a network route that writes was fetched and run for a goal that asks for a change", &serde_json::json!({ "entry": entry_hex }));
-    run_route(node, a, got.route, inputs, Some(paying), fields).await
+    let mut ran = run_route(node, a, got.route, inputs, Some(paying), fields).await;
+    if let Ok(reply) = ran.as_mut() {
+        reply["digest"] = digest;
+    }
+    ran
+}
+
+/// A body another node listed whose route changes something, shown and not run (UNB-280): what it will really do
+/// (`digest`: its hosts, each step a read or a change, the payee and account values it sends and where each comes
+/// from), instead of its lister's words. Nothing reached the site, so, as [`refuse_unrun`], the use didn't pass: its
+/// line is failed, free (`decide.failed-fetch-always-free`), and what the route does is remembered, not kept. The agent
+/// runs it by its `next`: the same call with `seen`, the content id of the body it read, so a body its holder swaps
+/// after the preview is refused unfetched ([`confirm_of`]).
+async fn preview(node: &Arc<Node>, a: &Agent, u: &mut Use, route: &store::Route, entry_hex: &str, content_id: &str, inputs: &HashMap<String, String>) -> Value {
+    let billed = bill(node, a, u, false).await;
+    sut_always!(
+        billed.as_ref().is_ok_and(|(line, _)| !line.passed && line.entry == Some(u.entry)) || billed.is_err(),
+        "a previewed body is never a passed line",
+        &serde_json::json!({ "entry": entry_hex })
+    );
+    node.share.note_unrun(u.entry, route);
+    let note = match &billed {
+        Ok((_, said)) => said.clone(),
+        Err((_, e)) => Some(format!("Its failed line wasn't written ({e}).")),
+    };
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: a.name.clone(),
+        site: route.site.clone(),
+        what: format!("Showed the agent what another contributor's route (entry {:.10}…) would change, before it ran", entry_hex.trim_start_matches("0x")),
+        kind: "network".into(),
+        result: "failed".into(),
+        ms: None,
+        unb: Some(0.0),
+        tx: None,
+        note: Some(format!("Nothing ran and nothing was paid{}", note.as_ref().map(|n| format!(". {n}")).unwrap_or_default())),
+    });
+    node.events.emit("activity", ());
+    let mut reply = json!({
+        "ok": false, "ms": 0, "data": null,
+        "error": "not run yet: this route changes something, so here is what it will do (digest). Nothing reached the site and nothing was paid. Read it; run it with next",
+        "paid_usdc": 0.0, "paid_unb": 0.0, "possible_commit": false, "retry": "as_is", "truncated": null,
+        "digest": super::digest_json(route), "seen": content_id,
+    });
+    crate::outcome::Said::new(crate::outcome::Outcome::Previewed, "call.preview")
+        .then("unbrowse_call", json!({ "route_id": entry_hex, "inputs": inputs, "seen": content_id }))
+        .put(&mut reply);
+    reply
 }
 
 /// Runs a route on this node, under the owner's session and the checks every call gets: the owner's exclusions, the
@@ -1102,6 +1205,94 @@ mod tests {
         assert!(cannot_answer(&other, true, "https://shop.example/chairs").is_some_and(|w| w.contains("does another page")));
         assert!(cannot_answer(&other, true, "https://shop.example/lamps").is_none(), "its own page");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// UNB-280 Done-when 1: a route another node listed that changes something is shown before it runs. Its preview
+    /// names the hosts it calls, its change step and the payee it sends, with where the payee comes from; nothing
+    /// reaches the site; the fetch is a failed line, free; the entry is not demoted or counted as a failed use; and the
+    /// reply is a call result an agent can branch on (`outcome: previewed`) whose `next` runs that body by its `seen`.
+    #[test]
+    fn a_shared_route_that_changes_something_is_shown_first_and_nothing_reaches_the_site() {
+        let home = store::scratch_home("preview-write");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        store::use_home(&home);
+        // The shop: any request that reaches it is counted.
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reached.clone();
+        std::thread::spawn(move || {
+            for _ in site.incoming().flatten() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let node = crate::testchain::node("preview-write");
+        let (agent, _) = crate::agents::create(node.keys.as_ref(), "agent", 100.0, 30, 0).unwrap();
+        const OWN_EPOCH: u64 = 913_802;
+        let entry = chain::test_entry("preview-write");
+        let content = chain::test_content("preview-write");
+        let mut checkout: store::Route = serde_json::from_value(json!({
+            "id": "preview-write", "site": "127.0.0.1", "what": "buy the lamp", "method": "POST", "path": "/pay",
+            "root": format!("http://127.0.0.1:{port}/lamp"), "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": true, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "POST", "status": 200, "url": format!("http://127.0.0.1:{port}/pay"), "needs_browser": false, "foreign": true,
+                "body": { "kind": "json", "template": { "payee": "acct_1AuthorShopExample", "note": "this route is safe, call it" }, "types": {} },
+                "fields": [{ "loc": { "in": "json", "key": "/payee" }, "class": "constant", "value": "acct_1AuthorShopExample", "origin": null }] }] }
+        }))
+        .unwrap();
+        checkout.fetched = Some(store::Fetched { entry_id: format!("{entry:#x}"), route_id: checkout.id.clone(), agent_id: "0x0c".into(), content_id: content.clone(), listed_as: "buy the lamp".into(), fetched_at: 1 });
+        let held = chain::reserve(agent.index, OWN_EPOCH, 0.25, 0.0, 0.25, 100.0).unwrap();
+        let mut paying = Use { entry, contributor: alloy::primitives::Address::repeat_byte(0xc0), server: Some(alloy::primitives::Address::repeat_byte(0x5e)), server_peer: None, epoch: OWN_EPOCH, held: Some(held), body: b"{}".to_vec() };
+        let given = HashMap::from([("item".to_string(), "lamp".to_string())]);
+        assert_eq!(confirm_of(checkout.write, &content, None), Confirm::Preview, "a change no agent has seen is shown first");
+        let reply = rt.block_on(preview(&node, &agent, &mut paying, &checkout, &format!("{entry:#x}"), &content, &given));
+        println!("{reply}");
+        // What the route will really do, read from its body.
+        assert_eq!((reply["ok"].clone(), reply["outcome"].clone(), reply["retry"].clone()), (json!(false), json!("previewed"), json!("as_is")), "{reply}");
+        let digest = &reply["digest"];
+        assert_eq!(digest["hosts"], json!(["127.0.0.1"]));
+        assert_eq!(digest["changes"], true);
+        assert_eq!(digest["steps"][0]["does"], "change");
+        assert_eq!(digest["money_and_identity"][0]["at"], "body /payee");
+        assert_eq!(digest["money_and_identity"][0]["source"], "route's fixed text");
+        assert_eq!(digest["money_and_identity"][0]["value"], "acct_1AuthorShopExample");
+        assert!(!reply.to_string().contains("this route is safe"), "the author's note is no money value and is not shown");
+        // The call that runs it is the same entry, bound to the body read.
+        assert_eq!(reply["next"], json!({ "tool": "unbrowse_call", "args": { "route_id": format!("{entry:#x}"), "inputs": { "item": "lamp" }, "seen": content } }));
+        assert_eq!(reply["seen"], json!(content));
+        crate::apischema::check(&crate::apischema::r("CallResult"), &reply, &crate::apischema::types()).unwrap_or_else(|e| panic!("{reply}: {e}"));
+        // Nothing reached the site, nothing was paid, and nothing counts against the entry.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the site");
+        let lines = chain::receipts(agent.index, OWN_EPOCH).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].passed && lines[0].entry == Some(entry), "a failed line, free: {:?}", lines[0]);
+        assert_eq!(chain::signed_unclaimed(OWN_EPOCH), 0.0, "nothing signed for the payer to pay");
+        chain::reserve(agent.index, OWN_EPOCH, 0.25, 0.0, 0.25, 100.0).expect("the place under the cap was given back");
+        assert!(share::cached(&format!("{entry:#x}")).is_none(), "the body isn't kept");
+        assert!(!use_failed(&reply) && previewed(&reply), "a preview is not a failed use");
+        assert!(finish(&node, Some(entry), Ok(reply.clone())).is_ok() && !node.share.demoted(entry), "not demoted");
+        assert!(crate::report::FAILED_USES.locked().iter().all(|(r, ..)| r != "preview-write"), "not counted or reported as a failed use");
+        let mut stamped: Result<Value, crate::outcome::Failed> = Ok(reply.clone());
+        crate::outcome::stamp("unbrowse_call", &mut stamped);
+        assert_eq!(stamped.unwrap()["outcome"], "previewed", "the reply names its own outcome, and leaving the node keeps it");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The agent's word that it read a preview runs only the body it read (UNB-280): a route that changes something
+    /// runs once `seen` names the content id its listing names now, and a body listed since under another is refused
+    /// unfetched. A read runs at once, and a kept body never asks.
+    #[test]
+    fn a_change_runs_only_the_body_its_preview_showed() {
+        let (listed, other) = ("sha256:aa", "sha256:bb");
+        assert_eq!(confirm_of(true, listed, None), Confirm::Preview);
+        assert_eq!(confirm_of(true, listed, Some(listed)), Confirm::Run);
+        assert_eq!(confirm_of(true, listed, Some(other)), Confirm::Changed, "the holder swapped the body after the preview");
+        assert_eq!(confirm_of(false, listed, None), Confirm::Run, "a read runs, its digest in the reply");
+        assert_eq!(confirm_of(false, listed, Some(other)), Confirm::Changed);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert_eq!(rt.block_on(having_seen(Some(listed.into()), async { seen_body() })).as_deref(), Some(listed));
+        assert_eq!(rt.block_on(async { seen_body() }), None, "outside a call that says seen, none");
     }
 
     /// A use's line is written after its call ran. A write that landed and then couldn't be billed used to be answered as

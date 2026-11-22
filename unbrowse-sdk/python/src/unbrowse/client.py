@@ -498,6 +498,7 @@ class UnbrowseNode:
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         fields: Optional[Sequence[str]] = None,
+        seen: Optional[str] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
     ) -> CallResult:
@@ -509,12 +510,15 @@ class UnbrowseNode:
 
         A call that doesn't pass returns ``ok=False`` rather than raising: read ``retry`` before running a write
         again. ``data`` holds the fields the route's goal names and each record's name; ``fields`` adds others by the
-        paths ``result.fields.more`` lists, or ``["*"]`` for the whole answer.
+        paths ``result.fields.more`` lists, or ``["*"]`` for the whole answer. A network route that changes something
+        answers its ``digest`` first, run nothing; ``seen`` (that result's ``seen``) runs the body you read.
         """
         _ignored(pays_usd, pays)
         args: wire.CallArgs = {"route_id": route_id, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
         if fields:
             args["fields"] = list(fields)
+        if seen:
+            args["seen"] = seen
         return CallResult.of(self._primitive("unbrowse_call", dict(args)))
 
     def open(self, link: str) -> LinkPreview:

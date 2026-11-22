@@ -252,6 +252,7 @@ class _CallArgsRequired(TypedDict):
 class CallArgs(_CallArgsRequired, total=False):
     inputs: Dict[str, str]
     fields: List[str]
+    seen: str
 
 
 class _CallResultRequired(TypedDict):
@@ -282,6 +283,8 @@ class CallResult(_CallResultRequired, total=False):
     outcome_from: str
     next: Next
     ask: str
+    digest: RouteDigest
+    seen: str
     network: CallResultNetwork
 
 
@@ -517,7 +520,7 @@ class DoResultCalled(_DoResultCalledRequired, total=False):
 
 
 class _DoResultNetworkRequired(TypedDict):
-    how: Literal["network"]
+    how: Literal["network", "preview"]
     entry: NetworkEntry
     result: CallResult
 
@@ -1367,6 +1370,44 @@ class RouteChain(TypedDict):
     rank: float
 
 
+class _RouteDigestRequired(TypedDict):
+    hosts: List[str]
+    changes: bool
+    steps: List[RouteDigestStepsItem]
+    money_and_identity: List[RouteDigestMoneyAndIdentityItem]
+    author_text_note: str
+    chars: int
+
+
+class RouteDigest(_RouteDigestRequired, total=False):
+    off_site: List[str]
+    left_out: RouteDigestLeftOut
+
+
+class RouteDigestLeftOut(TypedDict):
+    reads: int
+    changes: int
+
+
+class _RouteDigestMoneyAndIdentityItemRequired(TypedDict):
+    step: int
+    at: str
+    name: str
+    source: Literal["your input", "your input, else the route's default", "route's fixed text", "your own session", "from the site's page at run time"]
+
+
+class RouteDigestMoneyAndIdentityItem(_RouteDigestMoneyAndIdentityItemRequired, total=False):
+    value: str
+
+
+class RouteDigestStepsItem(TypedDict):
+    n: int
+    method: str
+    host: str
+    path: str
+    does: Literal["read", "change"]
+
+
 class RouteEntries(TypedDict):
     site: str
     what: str
@@ -1822,7 +1863,7 @@ DoResult = Union[DoResultCalled, DoResultNetwork, DoResultBrowse, DoResultWorkin
 HandsInput = Union[HandsInputClick, HandsInputScroll, HandsInputText, HandsInputKey]
 
 
-Outcome = Literal["answered", "answered_empty", "answered_cut", "still_working", "needs_hands", "needs_person", "challenge", "refused", "gone", "not_allowed", "no_route", "call_failed", "browser_declined", "browser_missing", "owner_unavailable", "budget_spent", "paused", "bad_request", "stopped"]
+Outcome = Literal["answered", "answered_empty", "answered_cut", "still_working", "needs_hands", "needs_person", "challenge", "refused", "gone", "not_allowed", "no_route", "call_failed", "browser_declined", "browser_missing", "owner_unavailable", "budget_spent", "paused", "bad_request", "stopped", "previewed"]
 
 
 OwnerReach = Literal["watching", "can_open", "off"]
@@ -1858,7 +1899,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_observe": {"tool": "unbrowse_observe", "method": "POST", "path": "/v1/observe", "renamed": [], "args": ["goal", "session", "site"], "required": [], "sdk": ["observe"], "cli": "observe"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
-    "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
+    "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id", "seen"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
     "unbrowse_inspect": {"tool": "unbrowse_inspect", "method": "GET", "path": "/v1/routes/{id}/inspect", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["route_id"], "required": ["route_id"], "sdk": ["inspect"], "cli": "inspect"},
     "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_whoami": {"tool": "unbrowse_whoami", "method": "GET", "path": "/v1/whoami", "renamed": [], "args": [], "required": [], "sdk": ["whoami"], "cli": "whoami"},

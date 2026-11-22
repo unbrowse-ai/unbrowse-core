@@ -1,0 +1,558 @@
+{
+ "graph": {
+  "provisional": false,
+  "steps": [
+   {
+    "exchange": 37,
+    "fields": [
+     {
+      "class": "input",
+      "default": "77xx_xxxx",
+      "loc": {
+       "in": "path",
+       "key": 2
+      },
+      "name": "area",
+      "secret": false
+     },
+     {
+      "class": "input",
+      "default": "7777",
+      "loc": {
+       "in": "path",
+       "key": 3
+      },
+      "name": "id",
+      "secret": false
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "accept"
+      },
+      "origin": null,
+      "value": "xxxx/xxxx,xxxxxxxxxxx/xxxxx+xxx,xxxxxxxxxxx/xxx;x=7.7,xxxxx/xxx,xxxxx/xxxx,xxxxx/xxxx,xxxxx/xxxx,*/*;x=7.7,xxxxxxxxxxx/xxxxxx-xxxxxxxx;x=x7;x=7.7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "accept-language"
+      },
+      "origin": null,
+      "value": "xx-XX,xx;x=7.7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "cache-control"
+      },
+      "origin": null,
+      "value": "xxx-xxx=7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "priority"
+      },
+      "origin": null,
+      "value": "x=7, x"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "referer"
+      },
+      "origin": null,
+      "value": "xxxxx://xxxxxxxxxxxx.xx/xxxxxx/xxxx/77xx_xxxx/7777"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua"
+      },
+      "origin": null,
+      "value": "\"Xxxxxxxx\";x=\"777\", \"Xxx-X.Xxxxx\";x=\"77\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-mobile"
+      },
+      "origin": null,
+      "value": "?7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-platform"
+      },
+      "origin": null,
+      "value": "\"Xxxxx\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-dest"
+      },
+      "origin": null,
+      "value": "document"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-mode"
+      },
+      "origin": null,
+      "value": "navigate"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-site"
+      },
+      "origin": null,
+      "value": "same-origin"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-user"
+      },
+      "origin": null,
+      "value": "?7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "upgrade-insecure-requests"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_swb"
+      },
+      "name": "_swb"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_ketch_consent_v1_"
+      },
+      "name": "_ketch_consent_v1_"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "eps_sid"
+      },
+      "name": "eps_sid"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "tmpt"
+      },
+      "name": "tmpt"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "BID"
+      },
+      "name": "BID"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_fbp"
+      },
+      "name": "_fbp"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "__spdt"
+      },
+      "name": "__spdt"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "TIXPUISID"
+      },
+      "name": "TIXPUISID"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_csrf"
+      },
+      "name": "_csrf"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_swb_consent_"
+      },
+      "name": "_swb_consent_"
+     }
+    ],
+    "method": "GET",
+    "needs_browser": false,
+    "sets_cookie": false,
+    "status": 200,
+    "url": "https://ticketmaster.sg/ticket/check-captcha/{path[2]}/{path[3]}/7/77"
+   },
+   {
+    "body": {
+     "fields": [
+      [
+       "_xxxx",
+       null
+      ],
+      [
+       "XxxxxxXxxx[xxxxxxXxxx]",
+       null
+      ],
+      [
+       "XxxxxxXxxx[xxxxx]",
+       null
+      ]
+     ],
+     "kind": "form"
+    },
+    "exchange": 49,
+    "fields": [
+     {
+      "class": "derived",
+      "loc": {
+       "in": "path",
+       "key": 1
+      },
+      "origin": {
+       "at": {
+        "after": "\"",
+        "before": "          <xxxx xx=\"xxxx-xxxxxx-",
+        "from": "text",
+        "nth": 0
+       },
+       "exchange": 37,
+       "url": "https://ticketmaster.sg/ticket/check-captcha/{path[2]}/{path[3]}/7/77"
+      }
+     },
+     {
+      "class": "input",
+      "default": "77xx_xxxx",
+      "loc": {
+       "in": "path",
+       "key": 2
+      },
+      "name": "area",
+      "secret": false
+     },
+     {
+      "class": "input",
+      "default": "7777",
+      "loc": {
+       "in": "path",
+       "key": 3
+      },
+      "name": "id",
+      "secret": false
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "accept"
+      },
+      "origin": null,
+      "value": "xxxx/xxxx,xxxxxxxxxxx/xxxxx+xxx,xxxxxxxxxxx/xxx;x=7.7,xxxxx/xxx,xxxxx/xxxx,xxxxx/xxxx,xxxxx/xxxx,*/*;x=7.7,xxxxxxxxxxx/xxxxxx-xxxxxxxx;x=x7;x=7.7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "accept-language"
+      },
+      "origin": null,
+      "value": "xx-XX,xx;x=7.7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "cache-control"
+      },
+      "origin": null,
+      "value": "xxx-xxx=7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "content-type"
+      },
+      "origin": null,
+      "value": "xxxxxxxxxxx/x-xxx-xxxx-xxxxxxxxxx"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "origin"
+      },
+      "origin": null,
+      "value": "xxxxx://xxxxxxxxxxxx.xx"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "priority"
+      },
+      "origin": null,
+      "value": "x=7, x"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "referer"
+      },
+      "origin": null,
+      "value": "xxxxx://xxxxxxxxxxxx.xx/xxxxxx/xxxxx-xxxxxxx/77xx_xxxx/7777/7/77"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua"
+      },
+      "origin": null,
+      "value": "\"Xxxxxxxx\";x=\"777\", \"Xxx-X.Xxxxx\";x=\"77\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-mobile"
+      },
+      "origin": null,
+      "value": "?7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-platform"
+      },
+      "origin": null,
+      "value": "\"Xxxxx\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-dest"
+      },
+      "origin": null,
+      "value": "document"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-mode"
+      },
+      "origin": null,
+      "value": "navigate"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-site"
+      },
+      "origin": null,
+      "value": "same-origin"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-user"
+      },
+      "origin": null,
+      "value": "?7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "upgrade-insecure-requests"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_swb"
+      },
+      "name": "_swb"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "eps_sid"
+      },
+      "name": "eps_sid"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "tmpt"
+      },
+      "name": "tmpt"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "BID"
+      },
+      "name": "BID"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_fbp"
+      },
+      "name": "_fbp"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "__spdt"
+      },
+      "name": "__spdt"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "TIXPUISID"
+      },
+      "name": "TIXPUISID"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_csrf"
+      },
+      "name": "_csrf"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_ketch_consent_v1_"
+      },
+      "name": "_ketch_consent_v1_"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_swb_consent_"
+      },
+      "name": "_swb_consent_"
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "form",
+       "key": "_csrf"
+      },
+      "origin": {
+       "at": {
+        "after": "\"",
+        "before": "xxxx xxxx=\"xxxx-xxxxx\" xxxxxxx=\"",
+        "from": "text",
+        "nth": 0
+       },
+       "exchange": 37,
+       "url": "https://ticketmaster.sg/ticket/check-captcha/{path[2]}/{path[3]}/7/77"
+      }
+     },
+     {
+      "class": "input",
+      "default": null,
+      "loc": {
+       "in": "form",
+       "key": "TicketForm[verifyCode]"
+      },
+      "name": "TicketForm[verifyCode]",
+      "secret": true
+     },
+     {
+      "class": "input",
+      "default": null,
+      "loc": {
+       "in": "form",
+       "key": "TicketForm[agree]"
+      },
+      "name": "TicketForm[agree]",
+      "secret": true
+     }
+    ],
+    "method": "POST",
+    "needs_browser": false,
+    "sets_cookie": false,
+    "status": 302,
+    "url": "https://ticketmaster.sg/ticket/{path[1]}/{path[2]}/{path[3]}/7/77"
+   }
+  ]
+ },
+ "inputs": [
+  "area",
+  "id",
+  "TicketForm[verifyCode]",
+  "TicketForm[agree]"
+ ],
+ "site": "ticketmaster.sg",
+ "write": true
+}

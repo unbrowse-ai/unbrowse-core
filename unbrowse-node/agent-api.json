@@ -797,6 +797,12 @@
         "ask": {
           "type": "string"
         },
+        "digest": {
+          "$ref": "#/types/RouteDigest"
+        },
+        "seen": {
+          "type": "string"
+        },
         "network": {
           "type": "object",
           "properties": {
@@ -1313,7 +1319,8 @@
             "how": {
               "type": "string",
               "enum": [
-                "network"
+                "network",
+                "preview"
               ]
             },
             "entry": {
@@ -3185,7 +3192,8 @@
         "budget_spent",
         "paused",
         "bad_request",
-        "stopped"
+        "stopped",
+        "previewed"
       ]
     },
     "OwnerCallResult": {
@@ -4066,6 +4074,130 @@
         "staked",
         "held_coins",
         "rank"
+      ],
+      "additionalProperties": false
+    },
+    "RouteDigest": {
+      "title": "RouteDigest",
+      "type": "object",
+      "properties": {
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "off_site": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "changes": {
+          "type": "boolean"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "n": {
+                "type": "integer"
+              },
+              "method": {
+                "type": "string"
+              },
+              "host": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "does": {
+                "type": "string",
+                "enum": [
+                  "read",
+                  "change"
+                ]
+              }
+            },
+            "required": [
+              "n",
+              "method",
+              "host",
+              "path",
+              "does"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "left_out": {
+          "type": "object",
+          "properties": {
+            "reads": {
+              "type": "integer"
+            },
+            "changes": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "reads",
+            "changes"
+          ],
+          "additionalProperties": false
+        },
+        "money_and_identity": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "step": {
+                "type": "integer"
+              },
+              "at": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string",
+                "enum": [
+                  "your input",
+                  "your input, else the route's default",
+                  "route's fixed text",
+                  "your own session",
+                  "from the site's page at run time"
+                ]
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "at",
+              "name",
+              "source"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "author_text_note": {
+          "type": "string"
+        },
+        "chars": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "hosts",
+        "changes",
+        "steps",
+        "money_and_identity",
+        "author_text_note",
+        "chars"
       ],
       "additionalProperties": false
     },
@@ -5481,7 +5613,7 @@
     },
     {
       "tool": "unbrowse_do",
-      "description": "A site's JSON for a goal: calls its route, or, with none yet, walks url (a page that does it) once in the browser and keeps the answering call as the route, so the goal then skips the browser. Search terms in the url query (https://example.com/?q=rust) become inputs; a new value is a new call. A route answers only its own page or call address, varying only at inputs; another item, host or query key is learned afresh, never given another page's data. Network routes go first (how: network; paid as unbrowse_call says, nothing to approve); a fee over the owner's per-fetch max or budget_usdc: network_skipped; one not paid (daily limit, balance): payment_refused, saying what the owner can do. Needs clicks or typing: how: browse, page open (in session, if given) with a snapshot: go on in unbrowse_browse; the call your steps send becomes the route. Reply: result (ok, data, retry, ignored_inputs), how (called|network|learned|browse), route.also_sends (non-read steps before the answer, a POST: read before calling again), optional inputs (filter, sort, next page) with options, more as a learned route tries its page's controls. result.more: inputs for a list's next page; none: it ended. Another page of the kind: the same call with its url, answered in a fraction of a second; many: one call with pages. Check data against your goal: you can tell what the node can't. Wrong (empty, another thing, suggestions, wrong tab): unbrowse_judge, then ask again.",
+      "description": "A site's JSON for a goal: calls its route, or, with none yet, walks url (a page that does it) once in the browser and keeps the answering call as the route, so the goal then skips the browser. Search terms in the url query (https://example.com/?q=rust) become inputs; a new value is a new call. A route answers only its own page or call address, varying only at inputs; another item, host or query key is learned afresh, never given another page's data. Network routes go first (how: network; paid as unbrowse_call says; a change previews first); a fee over the owner's per-fetch max or budget_usdc: network_skipped; one not paid (daily limit, balance): payment_refused, saying what the owner can do. Needs clicks or typing: how: browse, page open (in session, if given) with a snapshot: go on in unbrowse_browse; the call your steps send becomes the route. Reply: result (ok, data, retry, ignored_inputs), how (called|network|learned|browse), route.also_sends (non-read steps before the answer, a POST: read before calling again), optional inputs (filter, sort, next page) with options, more as a learned route tries its page's controls. result.more: inputs for a list's next page; none: it ended. Another page of the kind: the same call with its url, answered in a fraction of a second; many: one call with pages. Check data against your goal: you can tell what the node can't. Wrong (empty, another thing, suggestions, wrong tab): unbrowse_judge, then ask again.",
       "method": "POST",
       "path": "/v1/do",
       "renamed": [],
@@ -6039,7 +6171,7 @@
     },
     {
       "tool": "unbrowse_call",
-      "description": "Call a route by id; the site's JSON at once. Only a call carrying a vault card waits, always, for the owner's yes (a route binds no amount or currency to its request; 5 min; a no is the error); they see the route and its non-secret inputs. Network routes (remote: true): the node fetches the body from a holder, pays the fee once itself, runs it here under the owner's session and reuses it free while it works; reply network: entry, server, cached. A fee over the owner's per-fetch max is refused, naming both, unpaid. A site that opted out (robots: a User-agent: Unbrowse group disallowing the path): 403 naming it, unpaid, not the route's failure. Inputs by the route's names, fields as in unbrowse_do; a file input is a path in the file root (~/.agent-browser/files, or AGENT_BROWSER_FILE_ROOT; relative from there), uploaded with a new upload id each call. Names no step sends aren't sent: ignored_inputs, beside the route's inputs. A failed write is never resent: read possible_commit; retry as_is (nothing reached the site), check_first (may have landed; look first), never (landed).",
+      "description": "Call a route by id; the site's JSON at once. Only a call carrying a vault card waits, always, for the owner's yes (a route binds no amount or currency to its request; 5 min; a no is the error); they see the route and its non-secret inputs. Network routes (remote: true): the node fetches the body from a holder, pays the fee once itself, runs it here under the owner's session and reuses it free while it works; reply network: entry, server, cached. A fee over the owner's per-fetch max is refused, naming both, unpaid. A site whose robots.txt disallows User-agent: Unbrowse: 403 naming it, unpaid, not the route's failure. Inputs by the route's names, fields as in unbrowse_do; a file input is a path in the file root (~/.agent-browser/files, or AGENT_BROWSER_FILE_ROOT; relative from there), uploaded with a new upload id each call. Names no step sends aren't sent: ignored_inputs, beside the route's inputs. A failed write is never resent: read possible_commit; retry as_is (nothing reached the site), check_first (may have landed; look first), never (landed).",
       "method": "POST",
       "path": "/v1/routes/{id}/call",
       "renamed": [
@@ -6051,7 +6183,8 @@
       "args": [
         "fields",
         "inputs",
-        "route_id"
+        "route_id",
+        "seen"
       ],
       "required": [
         "route_id"
@@ -6077,6 +6210,9 @@
             "items": {
               "type": "string"
             }
+          },
+          "seen": {
+            "type": "string"
           }
         },
         "required": [
