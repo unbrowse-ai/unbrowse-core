@@ -119,28 +119,16 @@ pub fn reap_left_by_the_dead(dir: &Path) -> usize {
             let _ = std::fs::remove_file(&path);
             continue;
         };
-        if record.owner != me && alive(record.owner) {
+        if record.owner != me && crate::process::alive(record.owner) {
             continue;
         }
-        if alive(record.browser) && names_profile(record.browser, &record.profile) {
+        if crate::process::alive(record.browser) && names_profile(record.browser, &record.profile) {
             kill_group(record.browser);
             reaped += 1;
         }
         let _ = std::fs::remove_file(&path);
     }
     reaped
-}
-
-fn alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        i32::try_from(pid).is_ok_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
 }
 
 /// Whether the process at `pid` is still the browser launched in `profile`: its command line names it.
