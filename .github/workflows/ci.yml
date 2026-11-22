@@ -154,6 +154,10 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install --quiet jsonschema==4.23.0
           "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s .github/qa -p 'test_*.py'
           python3 -I -m unittest discover -s test-banks/attack -p 'test_*.py'
+      # The live-site benchmarks' own code (the 30 hardest sites, the top 1,000: UNB-249, UNB-260), offline: their
+      # inventory, cases, shards and report, on tables, no network.
+      - name: The site benchmarks' own tests
+        run: python3 -m unittest discover -s test-banks/popular-sites -p 'test_*_sites.py' -v
       - run: python3 -I papers/sync.py check
       # Every number core hard-codes equals papers/params.toml (papers/params-map.json says where each one lives).
       # Report-only until the contracts follow spec §84 and §85: it fails today on the retired priced bond, the domain
