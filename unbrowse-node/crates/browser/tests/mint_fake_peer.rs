@@ -191,36 +191,114 @@ fn loads_the_shop_page() -> Vec<Value> {
 /// A fake browser whose one page loads `https://shop.example/` and lets the walk read it. `state` is what the page
 /// says of itself (`ready`, `challenge`, `refused`); `events` is what the browser says as the walk navigates.
 async fn a_page_that(state: &'static str, events: Vec<Value>) -> Peer {
-    peer_saying(move |method, command| {
-        let nothing = Vec::new;
-        match method {
-            "Target.createTarget" => (Ok(json!({ "targetId": "T1" })), nothing()),
-            "Target.attachToTarget" => (Ok(json!({ "sessionId": "S1" })), nothing()),
-            "Browser.getVersion" => (Ok(json!({ "userAgent": "Mozilla/5.0 Chrome/150.0.0.0" })), nothing()),
-            "Network.getAllCookies" => (
-                Ok(json!({ "cookies": [
-                    { "name": "sid", "value": "abc", "domain": ".shop.example" },
-                    { "name": "host", "value": "h", "domain": "shop.example" },
-                    { "name": "elsewhere", "value": "x", "domain": "tracker.example" },
-                ] })),
-                nothing(),
-            ),
-            "Page.navigate" => (Ok(json!({ "frameId": "F1" })), events.clone()),
-            "Network.getResponseBody" => (Ok(json!({ "body": "<html><body>shop</body></html>", "base64Encoded": false })), nothing()),
-            "Debugger.getScriptSource" => (Ok(json!({ "scriptSource": "var a = 1;" })), nothing()),
-            "Page.getFrameTree" => (
-                Ok(json!({ "frameTree": { "frame": { "id": "F1", "url": "https://shop.example/", "securityOrigin": "https://shop.example" },
-                    "childFrames": [{ "frame": { "id": "FF", "url": "https://shop.example/frame", "securityOrigin": "https://shop.example" } }] } })),
-                nothing(),
-            ),
-            "Storage.getStorageKeyForFrame" => (Ok(json!({ "storageKey": "key" })), nothing()),
-            "DOMStorage.getDOMStorageItems" => (Ok(json!({ "entries": [["a", "b"], ["n", 1]] })), nothing()),
-            "Page.enable" if command["sessionId"] == "NOFR" => (Err("no such domain here".into()), nothing()),
-            "Runtime.evaluate" => (page_reads(command, state), nothing()),
-            _ => (Ok(json!({})), nothing()),
+    peer_saying(move |method, command| browser_says(state, &events, method, command)).await
+}
+
+/// What a browser showing the shop page answers to a command, and says after it.
+fn browser_says(state: &str, events: &[Value], method: &str, command: &Value) -> (Reply, Vec<Value>) {
+    let nothing = Vec::new;
+    match method {
+        "Target.createTarget" => (Ok(json!({ "targetId": "T1" })), nothing()),
+        "Target.attachToTarget" => (Ok(json!({ "sessionId": "S1" })), nothing()),
+        "Target.getTargetInfo" => (Ok(json!({ "targetInfo": { "targetId": "T1" } })), nothing()),
+        "Browser.getVersion" => (Ok(json!({ "userAgent": "Mozilla/5.0 Chrome/150.0.0.0" })), nothing()),
+        "Network.getAllCookies" => (
+            Ok(json!({ "cookies": [
+                { "name": "sid", "value": "abc", "domain": ".shop.example" },
+                { "name": "host", "value": "h", "domain": "shop.example" },
+                { "name": "elsewhere", "value": "x", "domain": "tracker.example" },
+            ] })),
+            nothing(),
+        ),
+        "Page.navigate" => (Ok(json!({ "frameId": "F1" })), events.to_vec()),
+        "Network.getResponseBody" => (Ok(json!({ "body": "<html><body>shop</body></html>", "base64Encoded": false })), nothing()),
+        "Debugger.getScriptSource" => (Ok(json!({ "scriptSource": "var a = 1;" })), nothing()),
+        "Page.getFrameTree" => (
+            Ok(json!({ "frameTree": { "frame": { "id": "F1", "url": "https://shop.example/", "securityOrigin": "https://shop.example" },
+                "childFrames": [{ "frame": { "id": "FF", "url": "https://shop.example/frame", "securityOrigin": "https://shop.example" } }] } })),
+            nothing(),
+        ),
+        "Storage.getStorageKeyForFrame" => (Ok(json!({ "storageKey": "key" })), nothing()),
+        "DOMStorage.getDOMStorageItems" => (Ok(json!({ "entries": [["a", "b"], ["n", 1]] })), nothing()),
+        "Page.enable" if command["sessionId"] == "NOFR" => (Err("no such domain here".into()), nothing()),
+        "Runtime.evaluate" => (page_reads(command, state), nothing()),
+        _ => (Ok(json!({})), nothing()),
+    }
+}
+
+/// The fake browser as a process: a walk that launches a browser launches this test binary again, which speaks the
+/// debugger's pipe (fd 3 in, fd 4 out, one JSON message and a NUL at a time) as the shop page's browser would, and
+/// goes when told to close. Run as an ordinary test it has nothing to serve and passes at once.
+#[cfg(unix)]
+#[test]
+fn a_fake_browser_process_serves_its_pipe_only_when_it_was_launched_as_one() {
+    use std::io::{BufRead, Write};
+    use std::os::fd::FromRawFd;
+    let Ok(state) = std::env::var("FAKE_CHROME_STATE") else { return };
+    // SAFETY: the walk's launch hands this process its debugger's pipe as descriptors 3 and 4, and nothing else holds them.
+    let (input, mut output) = unsafe { (std::fs::File::from_raw_fd(3), std::fs::File::from_raw_fd(4)) };
+    let mut input = std::io::BufReader::new(input);
+    let mut message = Vec::new();
+    loop {
+        message.clear();
+        if input.read_until(0, &mut message).unwrap_or(0) == 0 {
+            return;
         }
-    })
-    .await
+        message.pop();
+        let Ok(command) = serde_json::from_slice::<Value>(&message) else { continue };
+        let method = command["method"].as_str().unwrap_or_default().to_string();
+        let (reply, events) = match method.as_str() {
+            "Target.attachToBrowserTarget" => (Ok(json!({ "sessionId": "B-fake" })), Vec::new()),
+            _ => browser_says(&state, &loads_the_shop_page(), &method, &command),
+        };
+        let mut reply = match reply {
+            Ok(result) => json!({ "id": command["id"], "result": result }),
+            Err(message) => json!({ "id": command["id"], "error": { "code": -32000, "message": message } }),
+        };
+        if let Some(session) = command.get("sessionId") {
+            reply["sessionId"] = session.clone();
+        }
+        // The browser announces a page it attached a client to, before it answers.
+        let mut said = Vec::new();
+        if method == "Target.attachToTarget" {
+            said.push(json!({ "method": "Target.attachedToTarget", "sessionId": command["sessionId"], "params": { "sessionId": "S1", "targetInfo": { "type": "page", "url": "about:blank" } } }));
+        }
+        said.push(reply);
+        for mut event in events {
+            if event.get("sessionId").is_none() {
+                if let Some(session) = command["sessionId"].as_str() {
+                    event["sessionId"] = json!(session);
+                }
+            }
+            said.push(event);
+        }
+        for line in said {
+            let _ = output.write_all(line.to_string().as_bytes());
+            let _ = output.write_all(&[0]);
+        }
+        let _ = output.flush();
+        if method == "Browser.close" {
+            std::process::exit(0);
+        }
+    }
+}
+
+/// A browser to launch: a script that becomes this binary's fake browser showing the page in `state`.
+#[cfg(unix)]
+fn fake_browser(dir: &std::path::Path, state: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-browser");
+    let exe = std::env::current_exe().unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nFAKE_CHROME_STATE={state} exec {} --exact a_fake_browser_process_serves_its_pipe_only_when_it_was_launched_as_one --nocapture --test-threads=1 >/dev/null 2>&1\n",
+            exe.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script.to_string_lossy().into_owned()
 }
 
 fn with_capture(url: &str, endpoint: &str) -> (MintOptions, tempfile::TempDir) {
@@ -433,4 +511,78 @@ async fn a_walk_whose_caller_gave_up_ends_at_its_next_look() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let walked = tokio::time::timeout(Duration::from_secs(5), walk).await.expect("the walk went on after it was stopped").unwrap();
     assert_eq!(walked.err().as_deref(), Some(agent_browser_core::session::STOPPED));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_walk_that_launches_its_browser_closes_it_through_the_browser_and_moves_a_clean_profile_into_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let remembered = dir.path().join("site.example");
+    let clean = dir.path().join("clean");
+    std::fs::create_dir_all(&remembered).unwrap();
+    std::fs::write(remembered.join("marker"), "refused").unwrap();
+    std::fs::create_dir_all(&clean).unwrap();
+    std::fs::write(clean.join("marker"), "accepted").unwrap();
+    let options = MintOptions {
+        url: "https://shop.example/".into(),
+        session: "launched".into(),
+        executable_path: Some(fake_browser(dir.path(), "ready")),
+        profile: Some(clean.to_string_lossy().into_owned()),
+        adopt: Some(remembered.to_string_lossy().into_owned()),
+        settle_ms: 0,
+        waits: quick("", "").waits,
+        ..Default::default()
+    };
+    let session = mint(options).await.unwrap();
+    assert_eq!(session.cookies.get("sid").map(String::as_str), Some("abc"));
+    // What the site accepted took the refused profile's place; the refused one was set aside, not deleted.
+    assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "accepted");
+    assert!(!clean.exists());
+}
+
+/// A walk of the shop in a launched browser that shows `state`, in `profile` (no window unless `headed`).
+#[cfg(unix)]
+fn launched(dir: &std::path::Path, state: &str, headed: bool) -> MintOptions {
+    let profile = dir.join("site.example");
+    std::fs::create_dir_all(&profile).unwrap();
+    MintOptions {
+        url: "https://shop.example/".into(),
+        session: "launched".into(),
+        executable_path: Some(fake_browser(dir, state)),
+        profile: Some(profile.to_string_lossy().into_owned()),
+        headed,
+        windowless: true,
+        settle_ms: 0,
+        waits: quick("", "").waits,
+        ..Default::default()
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_profile_the_site_refused_is_asked_again_in_a_clean_browser_that_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = mint(launched(dir.path(), "refused", false)).await.unwrap_err();
+    assert_eq!(error, "mint unresolved (refused); the browser is closed: only a window could ask again, and the owner keeps windows off");
+    let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["fake-browser", "site.example"], "the clean browser's profile went with the question");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_door_in_a_window_is_left_open_for_a_person_until_the_browser_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = mint(launched(dir.path(), "challenge", true)).await.unwrap_err();
+    let endpoint = error.strip_prefix("mint unresolved (challenge); browser left open for verification; reconnect at ").expect(&error);
+    // The person's window is still there to be reached, and is theirs to close.
+    let person = agent_browser_core::cdp::client::CdpClient::connect(endpoint).await.expect("the browser is left open");
+    person.send_command_no_params("Browser.getVersion", None).await.unwrap();
+    let _ = person.send_command_no_params("Browser.close", None).await;
+    person.close().await;
+    // Its watcher sees the browser gone and lets its place go: a window for the same site is admitted again.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let other = tempfile::tempdir().unwrap();
+    let again = mint(launched(other.path(), "challenge", true)).await.unwrap_err();
+    assert!(again.contains("browser left open for verification"), "{again}");
 }
