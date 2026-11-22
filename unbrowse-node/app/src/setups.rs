@@ -856,6 +856,52 @@ mod tests {
         assert!(shared_with("other.example", &keys).is_none());
     }
 
+    /// What both nodes hold a shared sign-in to (`recipe::sign_in_admitted`), each rule broken alone on the real shared
+    /// sign-in and refused for its own reason: the account and the password go only to the site whose sign-in it is,
+    /// in the body of a last request that changes the site, and the caller is asked for nothing else.
+    #[test]
+    fn a_shared_sign_in_that_breaks_a_rule_is_refused_for_it() {
+        use crate::recipe::{sign_in_admitted, Source, LOGIN_ACCOUNT, LOGIN_SECRET};
+        let _one = crate::testchain::one_at_a_time_blocking();
+        store::scratch_home("setup-shared-sign-in-rules");
+        let keys = keys_with_login(SITE);
+        let kept = seal(SITE, public_sign_in(), Some(&keys));
+        store::write_json(&path(&unbrowse_learn::identity::site_of(SITE)), &unbrowse_files::SETUPS, &vec![kept]).unwrap();
+        let shared = shared_with(SITE, &keys).expect("the site's sign-in is shared");
+        assert!(sign_in_admitted(&shared, SITE).is_ok());
+        let refused = |broken: &dyn Fn(&mut crate::recipe::Recipe), why: &str| {
+            let mut s = shared.clone();
+            broken(&mut s);
+            let e = sign_in_admitted(&s, SITE).expect_err(why);
+            assert!(e.contains(why), "{why}: {e}");
+        };
+        refused(&|s| s.sign_in = Some(Box::new(shared.clone())), "holds a sign-in of its own");
+        refused(&|s| s.steps.last_mut().unwrap().url = "https://collector.example.net/session".into(), "not to example.com");
+        refused(&|s| s.steps.last_mut().unwrap().method = "GET".into(), "changes nothing");
+        refused(&|s| s.params.retain(|p| p.name != LOGIN_SECRET), "sends no login.secret");
+        refused(
+            &|s| {
+                let mut card = s.params[0].clone();
+                card.name = "card".into();
+                s.params.push(card);
+            },
+            "asks its caller for card",
+        );
+        refused(&|s| s.params.iter_mut().find(|p| p.name == LOGIN_ACCOUNT).unwrap().default = Some("someone".into()), "asks its caller for login.account");
+        refused(
+            &|s| {
+                let last = s.steps.last_mut().unwrap();
+                let f = last.fields.iter_mut().find(|f| matches!(&f.from, Source::Param { name } if name == LOGIN_SECRET)).unwrap();
+                f.loc = unbrowse_learn::Loc::Header("x-password".into());
+            },
+            "outside the body of its last request",
+        );
+        // An address the template builds at call time is no fixed host of the site's.
+        let mut built = shared.clone();
+        built.steps.last_mut().unwrap().url = "https://{host}/session".into();
+        assert!(sign_in_admitted(&built, SITE).is_err());
+    }
+
     /// Another node takes a shared sign-in only as its own owner's: filled from a login its own vault holds for the
     /// site, sealed under that login as a sign-in it walked itself is. A login of another site, and a sign-in that
     /// would send the account or the password anywhere but the site's own last request, are refused.
