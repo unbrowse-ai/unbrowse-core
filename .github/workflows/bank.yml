@@ -6,7 +6,11 @@
 # 17 to 21 Nov were cancelled by the next push after a median 17.5 minutes, 1,350 runner-minutes for 6 reads that
 # finished (the CI audit of 21 Nov 2026, U6). The nightly run reads the same 30 sites on staging's head.
 #
-# The node is built once (`build`: one archive the jobs below check by its SHA-256 and unpack).
+# The node is built once per platform the jobs run on (`build` for the Mac's writes, `build-linux` for the hard sites:
+# one archive each, which the jobs below check by its SHA-256 and unpack).
+# The hard sites are read from Lewis's Steam Machine (the Linux pool) while a slot is free: a home connection, the one a
+# user has. Every read of 20 to 21 Nov ran on Blacksmith's data-centre Macs, and 16 of the 30 sites came back walled
+# (Etsy, eBay, Stack Overflow and Reddit refuse data-centre addresses on sight), which says nothing about a user's.
 # Reads: ten jobs side by side, three sites each, through the agent API (run_bank.py, one site per call so each site's
 # time is measured); the report job sorts every site into right, wrong, needs a browser, walled or unknown
 # (hard_sites.py) and puts the table in the run's summary. A site that answers wrong is a finding, not a red run: the
@@ -56,14 +60,15 @@ jobs:
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-        run: python3 -I .github/scripts/place_jobs.py hard_sites=mac writes=mac
+        run: python3 -I .github/scripts/place_jobs.py hard_sites=linux writes=mac
 
   # The node and its browser, built once with no secret and no write permission, and packed into one archive whose
   # SHA-256 every job below checks before it unpacks it (as pr-agent-checks.yml's build job does). Before this each of
   # the ten shards and the writes job built the same commit: a median 88 s a shard, 17 to 21 Nov 2026 (the CI audit of
   # 21 Nov, U8).
   build:
-    if: github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch'
+    # For the writes job only, which runs on staging only.
+    if: github.ref == 'refs/heads/staging'
     name: Build the node once
     # A plain build, no agent: on Blacksmith (#787), so the one Mac slot stays for an agent job. Lewis's Mac and
     # Blacksmith's are both Apple-silicon macOS, so the archive runs on whichever the place job picks.
@@ -136,8 +141,80 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+  # The same build for Linux, for the hard sites: the Steam Machine's slots, or Blacksmith's Ubuntu when none is free.
+  # On Blacksmith, not the pool: a cold build there fills the Steam Machine's data drive, the pool's scarce thing (the
+  # slots stop taking jobs under 8 GB free, 21 Nov 2026). Ubuntu 24.04 on both, as the pool's image is.
+  build-linux:
+    if: github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch'
+    name: Build the node once (Linux)
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build tools
+        run: dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl > /dev/null; }
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: build-cache
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            unbrowse-node/target
+            unbrowse-browser/cli/target
+          key: bank-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}
+          restore-keys: bank-${{ runner.os }}-rust-1.99.1-
+      - name: Build the node and its browser
+        run: |
+          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
+      - name: Save the build's folders before anything else runs
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            unbrowse-node/target
+            unbrowse-browser/cli/target
+          key: bank-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}
+      - name: Pack the build
+        id: pack
+        run: |
+          tar -cf "$RUNNER_TEMP/node-build.tar" \
+            unbrowse-node/target/debug/unbrowse-node unbrowse-node/target/debug/unb \
+            unbrowse-browser/cli/target/debug/agent-browser
+          digest=$(shasum -a 256 "$RUNNER_TEMP/node-build.tar" | cut -d' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          ls -l "$RUNNER_TEMP/node-build.tar"
+          echo "sha256 $digest"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bank-node-build-linux
+          path: ${{ runner.temp }}/node-build.tar
+          retention-days: 3
+          if-no-files-found: error
+
   hard-sites:
-    needs: [place, build]
+    needs: [place, build-linux]
     # By hand on any branch too (gh workflow run bank.yml --ref <branch>), as QA is: these jobs hold no secret and
     # write nothing. The writes job, which holds the model credential, stays on staging.
     if: github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch'
@@ -161,21 +238,19 @@ jobs:
           node-version: 26
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: bank-node-build
+          name: bank-node-build-linux
           path: ${{ runner.temp }}/node-build
       - name: Unpack the build this run made
         env:
-          DIGEST: ${{ needs.build.outputs.digest }}
+          DIGEST: ${{ needs.build-linux.outputs.digest }}
         run: |
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
-          # A debug node looks for its browser where it was built (browse.rs binary()); this build may come from another
-          # runner (Blacksmith's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
-          # checks come back "blocked: browser_missing" and its verdict still passes (staging QA 44917313753).
+          # A debug node looks for its browser where it was built (browse.rs binary()); name the one unpacked here.
           browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
           test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
           echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
-      # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
+      # A person's machine keeps what an earlier job left running (a node on the port this job wants): stop it.
       - name: Stop what an earlier job left running
         run: sh .github/qa/stop-left-nodes.sh
       - name: Start a scratch node

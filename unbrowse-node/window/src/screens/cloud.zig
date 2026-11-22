@@ -55,8 +55,9 @@ pub fn view(a: *App, c: *ui.Context) void {
             a.toaster.push(.{ .status = .success, .title = "Copied", .duration = 2 });
             a.cheer();
         }
-        // A sign-in may ask the owner only for a while after they turn the address on: this opens that while again.
-        if (look.ghost(c, "Adding it now? Let a sign-in ask", .{ .size = .sm })) a.store.actWith(.generic, "remote_set", "remote_set", .{ .on = true });
+        // Link this node to the owner's Unbrowse account: ChatGPT and Claude signed in to Unbrowse then reach it with no
+        // address to paste. It also lets a sign-in ask, for an app being added by the address now.
+        if (look.secondary(c, "Link to my Unbrowse account", .{ .loading = a.store.isBusy("remote_link") })) a.store.actWith(.remote_link, "remote_link", "remote_link", struct {}{});
     }
     _ = kit.tabs(c, &apps, &a.cloud_tab, .{ .variant = .segmented, .size = .sm });
     const steps: []const []const u8 = if (a.cloud_tab == 1) &chatgpt_steps else &claude_steps;

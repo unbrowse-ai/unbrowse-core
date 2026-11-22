@@ -22,21 +22,21 @@ const settings = @import("screens/settings.zig");
 const board = @import("screens/board.zig");
 const live_screen = @import("screens/live.zig");
 const hands_screen = @import("screens/hands.zig");
-const first_run = @import("screens/first_run.zig");
-const connect = @import("screens/connect.zig");
+const onboarding = @import("screens/onboarding.zig");
 const move_to_apps = @import("screens/move_to_apps.zig");
-const sign_in = @import("screens/sign_in.zig");
 
 /// What stands in front of the normal screens, in the order it is asked: the move to Applications while the window runs
-/// from a disk image, then the terms, then signing in (a new node only, skippable), then Connect your agents until it
-/// has been through.
-pub const Front = enum { none, move, terms, sign_in, connect };
+/// from a disk image, then setting up (screens/onboarding.zig): Welcome (a new node only), the terms, signing in (a new
+/// node only, skippable), the AI apps and ChatGPT and Claude until they have been through, and You're set.
+pub const Front = enum { none, move, welcome, terms, sign_in, connect, done };
 
 pub fn front(a: *App) Front {
     if (a.mustMove() != null) return .move;
-    if (a.termsDue()) return .terms;
+    a.noteNewNode();
+    if (a.termsDue()) return if (a.welcomeDue()) .welcome else .terms;
     if (a.signInDue()) return .sign_in;
     if (a.connectDue()) return .connect;
+    if (a.finish_due) return .done;
     return .none;
 }
 
@@ -52,9 +52,11 @@ pub fn view(a: *App, c: *ui.Context) void {
     if (stands != .none) {
         switch (stands) {
             .move => move_to_apps.view(a, c),
-            .terms => first_run.view(a, c),
-            .sign_in => sign_in.view(a, c),
-            .connect => connect.view(a, c),
+            .welcome => onboarding.view(a, c, .welcome),
+            .terms => onboarding.view(a, c, .terms),
+            .sign_in => onboarding.view(a, c, .sign_in),
+            .connect => onboarding.view(a, c, if (a.connect_step > 0) .web else .apps),
+            .done => onboarding.view(a, c, .done),
             .none => {},
         }
         a.toaster.view(c);
@@ -78,6 +80,9 @@ pub fn view(a: *App, c: *ui.Context) void {
             banners(a, c);
             if (a.screen == .activity) activity.view(a, c) else hands_screen.view(a, c);
         } else {
+            // Keyed by the screen, so each screen's boxes are its own: a screen opened rises in whole, never taking the
+            // place of one the screen before had at the same spot in its layout (`look.rise`).
+            ui.key(c, @tagName(a.screen));
             const sc = ui.div(c).column().sizeFull().scrollY().px(28).py(24).gap(18);
             defer sc.end();
             banners(a, c);

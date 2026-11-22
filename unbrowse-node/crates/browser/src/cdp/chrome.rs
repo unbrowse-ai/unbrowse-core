@@ -1171,7 +1171,7 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
     let chrome_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
         None => find_chrome().ok_or_else(|| {
-            let cache_dir = crate::paths::get_browsers_dir();
+            let cache_dir = crate::paths::browsers_dirs_here().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ");
             format!(
                 "Chrome not found. Checked:\n  \
                  - agent-browser cache: {}\n  \
@@ -1179,7 +1179,7 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
                  - Puppeteer browser cache\n  \
                  - Playwright browser cache\n\
                  Run `agent-browser install` to download Chrome, or use --executable-path.",
-                cache_dir.display()
+                cache_dir
             )
         })?,
     };
@@ -1304,12 +1304,75 @@ fn profile_held(_user_data_dir: &Path) -> bool {
     false
 }
 
+/// How the launched browser's debugger is reached: on its pipe (`pipe`), or on a loopback port it picks and names in
+/// `DevToolsActivePort`, as the agent-browser CLI reaches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Debugger {
+    Pipe,
+    Port,
+}
+
+/// Set once a browser on this machine has stayed silent on its pipe: later launches go straight to the port.
+static PIPE_SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a launch on the pipe that went unanswered falls back to. Windows, 22 Nov 2026 (c772f210): the system Chrome
+/// 157.0.8103.79 never answered the engine's pipe, three launches of 30 s each, while the CLI drove the same Chrome on
+/// a port in about a second. A browser that left early, or whose launch failed for another reason, is not retried:
+/// the port would fail it the same way.
+fn fallback_after(debugger: Debugger, error: &str, windows: bool) -> Option<Debugger> {
+    (windows && debugger == Debugger::Pipe && error.starts_with(PIPE_TIMEOUT)).then_some(Debugger::Port)
+}
+
+/// The start of the error a launch whose browser never answered on its pipe ends with.
+const PIPE_TIMEOUT: &str = "Timeout waiting for Chrome's debugger to answer";
+
+/// How long a launch waits for the browser's first answer on its pipe. Shorter on Windows, where a silent pipe falls
+/// back to the port rather than failing.
+fn pipe_wait(windows: bool) -> Duration {
+    Duration::from_secs(if windows { 10 } else { 30 })
+}
+
 fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<ChromeProcess, String> {
+    let windows = cfg!(windows);
+    let first = if windows && PIPE_SILENT.load(std::sync::atomic::Ordering::Relaxed) { Debugger::Port } else { Debugger::Pipe };
+    match try_launch_chrome_on(chrome_path, options, first) {
+        Err(e) => match fallback_after(first, &e, windows) {
+            Some(next) => {
+                PIPE_SILENT.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = writeln!(std::io::stderr(), "[chrome] {e}; trying its debugger on a port instead");
+                try_launch_chrome_on(chrome_path, options, next).map_err(|port| format!("{e}; on a port: {port}"))
+            }
+            None => Err(e),
+        },
+        ok => ok,
+    }
+}
+
+/// The launch's arguments with the debugger placed as `debugger` says.
+fn debugger_args(mut args: Vec<String>, debugger: Debugger) -> Vec<String> {
+    if debugger == Debugger::Port {
+        for arg in args.iter_mut().filter(|a| *a == "--remote-debugging-pipe") {
+            *arg = "--remote-debugging-port=0".to_string();
+        }
+    }
+    args
+}
+
+/// The browser's DevTools address from its `DevToolsActivePort` file (port, then path), once Chrome has written both.
+fn devtools_address(content: &str) -> Option<String> {
+    let mut lines = content.lines();
+    let port: u16 = lines.next()?.trim().parse().ok().filter(|p| *p != 0)?;
+    let path = lines.next()?.trim();
+    path.starts_with("/devtools/browser/").then(|| format!("ws://127.0.0.1:{port}{path}"))
+}
+
+fn try_launch_chrome_on(chrome_path: &Path, options: &LaunchOptions, debugger: Debugger) -> Result<ChromeProcess, String> {
     let ChromeArgs {
         args,
         user_data_dir,
         temp_user_data_dir,
     } = build_chrome_args(options)?;
+    let args = debugger_args(args, debugger);
 
     let cleanup_temp_dir = |dir: &Option<PathBuf>| {
         if let Some(ref d) = dir {
@@ -1348,10 +1411,13 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     let xvfb = maybe_start_xvfb(options);
 
     // The debugger's pipe: Chrome reads fd 3 and writes fd 4, and nothing else in the system holds them.
-    let pipes = super::pipe::pipes().map_err(|e| {
-        cleanup_temp_dir(&temp_user_data_dir);
-        format!("no pipe for the browser's debugger: {e}")
-    })?;
+    let pipes = match debugger {
+        Debugger::Pipe => Some(super::pipe::pipes().map_err(|e| {
+            cleanup_temp_dir(&temp_user_data_dir);
+            format!("no pipe for the browser's debugger: {e}")
+        })?),
+        Debugger::Port => None,
+    };
 
     #[cfg(not(windows))]
     let mut cmd = Command::new(chrome_path);
@@ -1377,7 +1443,7 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     // The child's pipe ends, copied above the numbers they go to so placing one can't close the other. They close on
     // exec except where `dup2` puts them, at 3 and 4.
     #[cfg(unix)]
-    let child_fds = {
+    let child_fds = if let Some(pipes) = pipes.as_ref() {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let above = |fd: i32| -> Result<OwnedFd, String> {
             // SAFETY: fcntl on a descriptor this process owns; the copy is owned by the OwnedFd.
@@ -1388,12 +1454,14 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
             Ok(unsafe { OwnedFd::from_raw_fd(copy) })
         };
         match (above(pipes.child_reads.as_raw_fd()), above(pipes.child_writes.as_raw_fd())) {
-            (Ok(r), Ok(w)) => (r, w),
+            (Ok(r), Ok(w)) => Some((r, w)),
             (Err(e), _) | (_, Err(e)) => {
                 cleanup_temp_dir(&temp_user_data_dir);
                 return Err(e);
             }
         }
+    } else {
+        None
     };
 
     // Place Chrome in its own process group so we can kill the entire tree
@@ -1408,14 +1476,16 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
-        let (read_fd, write_fd) = (child_fds.0.as_raw_fd(), child_fds.1.as_raw_fd());
+        let fds = child_fds.as_ref().map(|(r, w)| (r.as_raw_fd(), w.as_raw_fd()));
         // SAFETY: pre_exec runs between fork() and exec() in the child.
         // setpgid and dup2 are async-signal-safe.
         unsafe {
             cmd.pre_exec(move || {
                 libc::setpgid(0, 0);
-                if libc::dup2(read_fd, 3) < 0 || libc::dup2(write_fd, 4) < 0 {
-                    return Err(std::io::Error::last_os_error());
+                if let Some((read_fd, write_fd)) = fds {
+                    if libc::dup2(read_fd, 3) < 0 || libc::dup2(write_fd, 4) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });
@@ -1429,13 +1499,15 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
         chrome_path,
         &args,
         options.effectively_headless(),
-        Some((&pipes.child_reads, &pipes.child_writes)),
+        pipes.as_ref().map(|p| (&p.child_reads, &p.child_writes)),
     );
     // This process's copies of the child's ends go now: the pipe closes when the browser does.
     #[cfg(unix)]
     drop(child_fds);
-    let super::pipe::Pipes { child_reads, child_writes, to_browser, from_browser } = pipes;
-    drop((child_reads, child_writes));
+    let pipes = pipes.map(|super::pipe::Pipes { child_reads, child_writes, to_browser, from_browser }| {
+        drop((child_reads, child_writes));
+        (to_browser, from_browser)
+    });
     let mut child = spawned.map_err(|e| {
         cleanup_temp_dir(&temp_user_data_dir);
         format!("Failed to launch Chrome at {:?}: {}", chrome_path, e)
@@ -1454,24 +1526,45 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     // its own. Only a browser with this record, alive as this same process, is ever reused (`proven_profile_endpoint`).
     record_browser(&user_data_dir, child.id());
 
-    let relay = match super::pipe::Relay::start(to_browser, from_browser) {
-        Ok(relay) => relay,
-        Err(e) => {
-            terminate_launched_chrome(&mut child);
-            cleanup_temp_dir(&temp_user_data_dir);
-            return Err(format!("the browser's debugger couldn't be served: {e}"));
+    let deadline = |wait: Duration| std::time::Instant::now() + wait;
+    let (ws_url, relay) = match pipes {
+        Some((to_browser, from_browser)) => {
+            let relay = match super::pipe::Relay::start(to_browser, from_browser) {
+                Ok(relay) => relay,
+                Err(e) => {
+                    terminate_launched_chrome(&mut child);
+                    cleanup_temp_dir(&temp_user_data_dir);
+                    return Err(format!("the browser's debugger couldn't be served: {e}"));
+                }
+            };
+            if let Err(e) = wait_for_debugger(&mut child, || relay.wait_ready(Duration::from_millis(50)).then(|| relay.ws_url()), || relay.is_closed(), deadline(pipe_wait(cfg!(windows)))) {
+                terminate_launched_chrome(&mut child);
+                // A profile another browser holds is said as its folder and who holds it, read before the folder goes.
+                let e = said_of_lock(&user_data_dir, e);
+                cleanup_temp_dir(&temp_user_data_dir);
+                return Err(e);
+            }
+            let ws_url = relay.ws_url();
+            remember_devtools(&user_data_dir, &ws_url);
+            (ws_url, Some(relay))
+        }
+        None => {
+            let port_file = user_data_dir.join("DevToolsActivePort");
+            let answered = || {
+                std::thread::sleep(Duration::from_millis(50));
+                std::fs::read_to_string(&port_file).ok().and_then(|c| devtools_address(&c))
+            };
+            match wait_for_debugger(&mut child, answered, || false, deadline(Duration::from_secs(30))) {
+                Ok(ws_url) => (ws_url, None),
+                Err(e) => {
+                    terminate_launched_chrome(&mut child);
+                    let e = said_of_lock(&user_data_dir, e.replace(PIPE_TIMEOUT, "Timeout waiting for Chrome to name its debugger's port"));
+                    cleanup_temp_dir(&temp_user_data_dir);
+                    return Err(e);
+                }
+            }
         }
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    if let Err(e) = wait_for_pipe(&mut child, &relay, deadline) {
-        terminate_launched_chrome(&mut child);
-        // A profile another browser holds is said as its folder and who holds it, read before the folder goes.
-        let e = said_of_lock(&user_data_dir, e);
-        cleanup_temp_dir(&temp_user_data_dir);
-        return Err(e);
-    }
-    let ws_url = relay.ws_url();
-    remember_devtools(&user_data_dir, &ws_url);
 
     #[cfg(unix)]
     let pgid = {
@@ -1491,13 +1584,19 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
         #[cfg(target_os = "linux")]
         xvfb,
         hold: None,
-        relay: Some(relay),
+        relay,
     })
 }
 
-/// Waits for the browser's first answer on its pipe. Chrome's stderr is drained for the life of the browser (it blocks
-/// on a full pipe), and what it said before an early exit is the launch's error.
-fn wait_for_pipe(child: &mut Child, relay: &super::pipe::Relay, deadline: std::time::Instant) -> Result<(), String> {
+/// Waits for the browser's debugger: `answered` gives its address once it is up (each call waits a moment), and
+/// `closed` says its pipe has closed. Chrome's stderr is drained for the life of the browser (it blocks on a full pipe),
+/// and what it said before an early exit is the launch's error.
+fn wait_for_debugger(
+    child: &mut Child,
+    mut answered: impl FnMut() -> Option<String>,
+    closed: impl Fn() -> bool,
+    deadline: std::time::Instant,
+) -> Result<String, String> {
     let said: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     if let Some(stderr) = child.stderr.take() {
         let said = said.clone();
@@ -1517,19 +1616,19 @@ fn wait_for_pipe(child: &mut Child, relay: &super::pipe::Relay, deadline: std::t
         chrome_launch_error(message, &said.lock().unwrap_or_else(|e| e.into_inner()))
     };
     while std::time::Instant::now() <= deadline {
-        if relay.wait_ready(Duration::from_millis(50)) {
+        if let Some(address) = answered() {
             said.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            return Ok(());
+            return Ok(address);
         }
         if let Ok(Some(status)) = child.try_wait() {
             let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "unknown".to_string());
             return Err(last_words(&format!("Chrome exited early (exit code: {code}) before its debugger answered")));
         }
-        if relay.is_closed() {
+        if closed() {
             return Err(last_words("Chrome closed its debugger's pipe before answering"));
         }
     }
-    Err("Timeout waiting for Chrome's debugger to answer".to_string())
+    Err(PIPE_TIMEOUT.to_string())
 }
 
 /// Write `DevToolsActivePort` in Chrome's own shape (port, then path), so the browser can be found again while its
@@ -1722,8 +1821,7 @@ pub fn find_chrome() -> Option<PathBuf> {
 
     // If the cache directory exists but no Chrome was found, warn -- this
     // likely means the cache is corrupted or the directory layout is unexpected.
-    let cache_dir = crate::paths::get_browsers_dir();
-    if cache_dir.exists() {
+    if let Some(cache_dir) = crate::paths::browsers_dirs_here().into_iter().find(|d| d.exists()) {
         let _ = writeln!(
             std::io::stderr(),
             "Warning: Chrome cache directory exists ({}) but no Chrome binary found inside. \
@@ -2801,6 +2899,76 @@ mod reattach_tests {
         let options = LaunchOptions { profile: Some(profile.path().to_string_lossy().into_owned()), ..Default::default() };
         let err = try_launch_chrome(&executable, &options).err().unwrap();
         assert!(err.contains("exit code: 3") && err.contains("FATAL: cannot start"), "{err}");
+    }
+
+    /// The CLI's way to the debugger, which drove Chrome 157 on Windows in about a second (22 Nov 2026): Chrome picks a
+    /// port and names it, with the browser's path, in the profile's `DevToolsActivePort`.
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_on_a_port_is_reached_at_the_address_it_names() {
+        let fixture = tempfile::tempdir().unwrap();
+        let executable = fixture.path().join("chrome");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\nfor arg do case \"$arg\" in --user-data-dir=*) profile=\"${arg#*=}\" ;; esac; done\nprintf '%s\\n' \"$@\" > \"$profile/args\"\nsleep 0.3\nprintf '41234\\n/devtools/browser/abc\\n' > \"$profile/DevToolsActivePort\"\nexec sleep 60\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let profile = tempfile::tempdir().unwrap();
+        let options = LaunchOptions { profile: Some(profile.path().to_string_lossy().into_owned()), ..Default::default() };
+        let mut chrome = try_launch_chrome_on(&executable, &options, Debugger::Port).unwrap();
+        assert_eq!(chrome.ws_url, "ws://127.0.0.1:41234/devtools/browser/abc");
+        let args = std::fs::read_to_string(profile.path().join("args")).unwrap();
+        assert!(args.lines().any(|a| a == "--remote-debugging-port=0") && !args.contains("--remote-debugging-pipe"), "{args}");
+        chrome.kill();
+    }
+
+    /// The port path against a real Chrome: what a Windows launch falls back to when the pipe stays silent.
+    #[test]
+    #[ignore = "requires installed Chrome"]
+    fn a_real_chrome_on_a_port_is_reached_and_goes_with_its_launch() {
+        let executable = find_chrome().expect("a Chrome on this machine");
+        let profile = tempfile::tempdir().unwrap();
+        let options = LaunchOptions { headless: true, profile: Some(profile.path().to_string_lossy().into_owned()), ..Default::default() };
+        let started = std::time::Instant::now();
+        let chrome = try_launch_chrome_on(&executable, &options, Debugger::Port).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(25), "{:?}", started.elapsed());
+        assert!(chrome.ws_url.starts_with("ws://127.0.0.1:") && chrome.ws_url.contains("/devtools/browser/"), "{}", chrome.ws_url);
+        let port: u16 = chrome.ws_url.split(':').nth(2).unwrap().split('/').next().unwrap().parse().unwrap();
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(), "Chrome listens where it said");
+        let pid = chrome.id();
+        drop(chrome);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!runtime_pid_alive(pid), "the browser outlived its launch");
+    }
+
+    /// Windows: a browser that stays silent on its pipe is tried once more on a port, and every launch after it goes
+    /// there first. One that left early, or failed another way, is not: the port would fail it the same way.
+    #[test]
+    fn only_a_silent_pipe_on_windows_falls_back_to_the_port() {
+        let silent = PIPE_TIMEOUT.to_string();
+        assert_eq!(fallback_after(Debugger::Pipe, &silent, true), Some(Debugger::Port));
+        assert_eq!(fallback_after(Debugger::Pipe, &silent, false), None, "elsewhere the pipe is the only way");
+        assert_eq!(fallback_after(Debugger::Port, &silent, true), None, "the port is the last try");
+        assert_eq!(fallback_after(Debugger::Pipe, "Chrome exited early (exit code: 21) before its debugger answered", true), None);
+        assert!(pipe_wait(true) < pipe_wait(false), "a silent pipe on Windows is given up on sooner: {:?}", pipe_wait(true));
+        let args = debugger_args(vec!["--remote-debugging-pipe".into(), "--no-first-run".into()], Debugger::Port);
+        assert_eq!(args, ["--remote-debugging-port=0", "--no-first-run"]);
+        let args = debugger_args(vec!["--remote-debugging-pipe".into()], Debugger::Pipe);
+        assert_eq!(args, ["--remote-debugging-pipe"]);
+    }
+
+    /// A port file is read only once Chrome has written both its lines; a half-written one, or a port of 0, is not yet.
+    #[test]
+    fn the_port_file_names_the_address_once_it_is_whole() {
+        assert_eq!(devtools_address("9222\n/devtools/browser/x-1\n").as_deref(), Some("ws://127.0.0.1:9222/devtools/browser/x-1"));
+        assert_eq!(devtools_address("9222\r\n/devtools/browser/x-1\r\n").as_deref(), Some("ws://127.0.0.1:9222/devtools/browser/x-1"));
+        assert_eq!(devtools_address("9222\n"), None);
+        assert_eq!(devtools_address("0\n/devtools/browser/x\n"), None);
+        assert_eq!(devtools_address(""), None);
     }
 
     /// A profile given by name runs in a temp copy that goes with its browser: there is nothing to find again.

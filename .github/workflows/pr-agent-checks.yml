@@ -6,7 +6,8 @@
 #   Build the node once   a node, its CLI, its browser and the window, built from the pull request's merge commit with
 #                         no secret and no write permission, packed into one archive whose SHA-256 every job below
 #                         checks before it unpacks it. Built once; every job below runs that build.
-#   MCP check             no model: qa.yml's MCP contract, journey, skills and window checks, on that build
+#   (MCP check)           not here: pr-check.yml runs it on every pull request, draft or ready, with no credential;
+#                         this workflow ran the same steps a second time until 22 Nov 2026 (3.4 macOS minutes a push)
 #   Claude QA             qa.yml's Claude QA and tool choice, on that build, a screenshot per check, in the same
 #                         four shards side by side (each a machine and a node of its own), merged in the report
 #   Skill triggers        qa.yml's skill trigger evals (needs no build)
@@ -63,7 +64,6 @@ jobs:
       qa3: ${{ steps.place.outputs.qa3 }}
       qa4: ${{ steps.place.outputs.qa4 }}
       slice: ${{ steps.place.outputs.slice }}
-      check: ${{ steps.place.outputs.check }}
       skills: ${{ steps.place.outputs.skills }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,9 +78,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-        # One Mac takes one job, the slice (as before sharding); the Claude QA shards and the MCP check go to Blacksmith
+        # One Mac takes one job, the slice (as before sharding); the Claude QA shards go to Blacksmith
         # at once, side by side, rather than queueing behind each other on it.
-        run: python3 -I .github/scripts/place_jobs.py slice=mac qa4=mac qa1=mac qa2=mac qa3=mac check=mac skills=linux
+        run: python3 -I .github/scripts/place_jobs.py slice=mac qa4=mac qa1=mac qa2=mac qa3=mac skills=linux
 
   # The credential's rules, checked on this pull request's own workflows before any job that holds it starts: a pull
   # request that breaks them never reaches the credential here (its change to the test is in the diff for review).
@@ -134,16 +134,21 @@ jobs:
           restore-keys: |
             qa-${{ runner.os }}-rust-1.99.1-${{ hashFiles('unbrowse-node/Cargo.lock', 'unbrowse-browser/cli/Cargo.lock') }}-
             qa-${{ runner.os }}-rust-1.99.1-
-      - name: Build the node and its browser
-        run: |
-          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
-          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.0
+      # The window (zig) builds beside the node and its browser (cargo) instead of after them: 41 s off this job, which
+      # every check waits for (PR 822's run). "Build the window" waits for it and fails with its log.
+      - name: Build the node and its browser
+        run: |
+          (cd unbrowse-node/window && zig build > "$RUNNER_TEMP/window-build.log" 2>&1; echo $? > "$RUNNER_TEMP/window-build.exit") &
+          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
       - name: Build the window
-        working-directory: unbrowse-node/window
-        run: zig build
+        run: |
+          for _ in $(seq 600); do [ -s "$RUNNER_TEMP/window-build.exit" ] && break; sleep 1; done
+          cat "$RUNNER_TEMP/window-build.log"
+          [ "$(cat "$RUNNER_TEMP/window-build.exit" 2>/dev/null)" = 0 ] || { echo "::error::the window didn't build"; exit 1; }
       # One archive, at the paths the build left them: a debug node finds its browser program by the path it was built
       # at, which is the same work folder on every runner of this label. tar keeps the programs executable.
       - name: Pack the build
@@ -163,134 +168,6 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-  check:
-    name: MCP check (no model)
-    needs: [place, build]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ fromJSON(needs.place.outputs.check) }}
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 26
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: pr-node-build
-          path: ${{ runner.temp }}/node-build
-      - name: Unpack the build this run made
-        env:
-          DIGEST: ${{ needs.build.outputs.digest }}
-        run: |
-          echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
-          tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
-          # A debug node looks for its browser where it was built (browse.rs binary()); this build may come from another
-          # runner (Blacksmith's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
-          # checks come back "blocked: browser_missing" and its verdict still passes (staging QA 44917313753).
-          browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
-          test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
-          echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
-      # The checks' own tests first: a checker that can't fail proves nothing (fake server, fake browser, no node).
-      - name: Test the checks
-        run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet jsonschema==4.23.0
-          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s .github/qa -p 'test_*.py'
-      # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
-      - name: Stop what an earlier job left running
-        run: sh .github/qa/stop-left-nodes.sh
-      - name: Start the node
-        run: sh .github/qa/start-node.sh unbrowse-node/target/debug/unbrowse-node "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unbrowse"
-      - name: MCP contract and journey
-        id: mcp
-        continue-on-error: true
-        run: |
-          UNBROWSE_AGENT_TOKEN="$(cat "$UNBROWSE_HOME/token")" "$RUNNER_TEMP/venv/bin/python" .github/qa/mcp_check.py \
-            --unb "$UNB" --out "$RUNNER_TEMP/check" --chrome "$QA_CHROME"
-      - name: Skills against the node's tools
-        id: skills
-        continue-on-error: true
-        run: python3 .github/qa/skill_check.py --tools "$RUNNER_TEMP/check/tools.json" --out "$RUNNER_TEMP/check"
-      - name: The window, on this node
-        id: window
-        continue-on-error: true
-        # The window draws itself (qa_tools.py --picture: nanoui's offscreen snapshot) on this node: no screen is read
-        # and nothing comes in front of anyone, so a person's own Mac needs no screen permission. A home whose
-        # .unbrowse is this node's points it here.
-        env:
-          QA_WINDOW: ${{ github.workspace }}/unbrowse-node/window/zig-out/bin/unbrowse-window
-          QA_WORK: ${{ runner.temp }}/window
-          QA_SHOTS: ${{ runner.temp }}/window
-          QA_WINDOW_WAIT: "8"
-        run: |
-          shots="$RUNNER_TEMP/check/shots"
-          mkdir -p "$shots"
-          drew=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window.png" > "$RUNNER_TEMP/check/window.log" 2>&1 && drew=pass
-          # A new node opens on its terms; Open my node, and the same window asks its owner to sign in (Skip for now).
-          opened=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window-open-my-node.png" "click:Open my node;live:4" >> "$RUNNER_TEMP/check/window.log" 2>&1 && opened=pass
-          # The sign-in shows only in the window that pressed Open my node (window/src/app.zig acceptTerms), so a window
-          # opened after it goes on to Connect your agents when it finds agent apps here (Skip, which the node
-          # remembers), else to the node. Skip on Connect goes on to ChatGPT and Claude on the web, whose Not now ends it
-          # (screens/connect.zig webStep).
-          # With no agent installed here the sheet's button is Next, not Skip.
-          clicked=fail
-          for script in "click:Skip;live:2;click:Not now;live:2;click:Vault;live:2" "click:Next;live:2;click:Not now;live:2;click:Vault;live:2" "click:Skip;live:2;click:Vault;live:2" "click:Vault;live:2"; do
-            python3 -I .github/qa/qa_tools.py --picture "$shots/window-vault.png" "$script" >> "$RUNNER_TEMP/check/window.log" 2>&1 && { clicked=pass; break; }
-          done
-          size=$(wc -c < "$shots/window.png" 2>/dev/null || echo 0)
-          {
-            echo "#### The window"
-            echo
-            echo "| Step | Result | Note |"
-            echo "| --- | --- | --- |"
-            echo "| opens on this node and draws | $drew | window.png, $size bytes |"
-            echo "| its terms, then Open my node opens the node | $opened | window-open-my-node.png |"
-            echo "| opened again: Skip on Connect your agents if it shows, then Vault shows the Vault screen | $clicked | window-vault.png |"
-          } > "$RUNNER_TEMP/check/window.md"
-          cat "$RUNNER_TEMP/check/window.md" "$RUNNER_TEMP/check/window.log"
-          [ "$drew" = pass ] && [ "$opened" = pass ] && [ "$clicked" = pass ]
-      - name: Collect the node's log
-        if: always()
-        run: cp "$UNBROWSE_HOME/node.log" "$RUNNER_TEMP/check/node.log" 2>/dev/null || true
-      - id: upload
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-mcp-check
-          path: ${{ runner.temp }}/check/
-          if-no-files-found: warn
-      - name: Summary
-        if: always()
-        env:
-          SHOTS_URL: ${{ steps.upload.outputs.artifact-url }}
-        run: |
-          {
-            echo "## MCP check (no model)"
-            echo
-            echo "Every step's picture is in the artifact [qa-mcp-check]($SHOTS_URL) (shots/, named by step)."
-            echo
-            cat "$RUNNER_TEMP/check/mcp-check.md" 2>/dev/null || echo "**MCP check: didn't finish.** See its step's log."
-            echo
-            cat "$RUNNER_TEMP/check/skill-check.md" 2>/dev/null || echo "**Skill check: didn't finish.** See its step's log."
-            echo
-            cat "$RUNNER_TEMP/check/window.md" 2>/dev/null || echo "**The window: didn't finish.** See its step's log."
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Verdict
-        if: always()
-        env:
-          MCP: ${{ steps.mcp.outcome }}
-          SKILLS: ${{ steps.skills.outcome }}
-          WINDOW: ${{ steps.window.outcome }}
-        run: |
-          echo "MCP check: $MCP, skills: $SKILLS, window: $WINDOW"
-          [ "$MCP" = success ] && [ "$SKILLS" = success ] && [ "$WINDOW" = success ]
-      - if: always()
-        run: kill "$(cat "$UNBROWSE_HOME/node.pid")" 2>/dev/null || true
-
   # Claude QA as qa.yml runs it, on the build above. A required check that passes with no credential would prove
   # nothing, so a missing one fails here where qa.yml warns.
   # In qa.yml's shards (test_merge_shards.py holds the two to the same rows).
@@ -307,11 +184,11 @@ jobs:
             checks: "1,2,3,8,9,12,13,17"
             choice: true
           - shard: 2
-            checks: "4,5,6,7,10,11,18"
+            checks: "4,5,6,7,10,11,18,27"
           - shard: 3
             checks: "14,15,16,19,20,21,22,23,24"
           - shard: 4
-            checks: "25,26,27"
+            checks: "25,26"
     runs-on: ${{ fromJSON(needs.place.outputs[format('qa{0}', matrix.shard)]) }}
     timeout-minutes: 40
     permissions:
@@ -854,7 +731,7 @@ jobs:
   # ready pull request from a branch of this repository. It holds no secret and no permission.
   verdict:
     name: PR agent checks
-    needs: [place, security, build, check, qa, skills, slice, report]
+    needs: [place, security, build, qa, skills, slice, report]
     if: always()
     # It runs for a fork's pull request too (to be red), so it runs on a hosted machine, never one of Lewis's (UNB-166).
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -870,4 +747,4 @@ jobs:
           if [ "$DRAFT" != false ]; then echo "::error::A draft: the agent checks run when it is marked ready for review"; exit 1; fi
           if [ "$SAME_REPO" != true ]; then echo "::error::From a fork: the agent checks run only on a branch of this repository; push its commits to one"; exit 1; fi
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$RESULTS" | jq -e 'length == 8 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
+          echo "$RESULTS" | jq -e 'length == 7 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
