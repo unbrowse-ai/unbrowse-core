@@ -960,6 +960,8 @@ pub const App = struct {
         if (a.new_node != null) return;
         const s = a.store.get(.settings) orelse return;
         a.new_node = s.terms_accepted == null;
+        // A new node's setting up always closes on You're set, whichever steps it had to take.
+        if (a.new_node.?) a.finish_due = true;
     }
 
     /// Whether the Welcome step stands before the terms: a new node's owner who hasn't pressed Get started yet.

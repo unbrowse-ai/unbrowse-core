@@ -185,6 +185,10 @@ test "a new node's owner is asked to sign in once the terms are answered, and si
     a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
     t.settle(2);
     try std.testing.expect(!t.hasText("Skip for now"));
+    // A new node's setting up closes on You're set; Open Unbrowse goes on to the window.
+    try std.testing.expect(t.hasText("You're set"));
+    try t.clickText("Open Unbrowse");
+    t.settle(1);
     try std.testing.expect(t.hasText("Online"));
     try std.testing.expect(t.hasText("Signed in"));
     try std.testing.expect(a.screen == .access);
@@ -207,6 +211,9 @@ test "skipping the first-run sign-in lands on the window with no wallet linked, 
     // Skipping asks the node for nothing: it is as it was, on its own wallet.
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
     try std.testing.expect(!t.hasText("Skip for now"));
+    try std.testing.expect(t.hasText("You're set"));
+    try t.clickText("Open Unbrowse");
+    t.settle(1);
     try std.testing.expect(t.hasText("Online"));
     try std.testing.expect(t.hasText("My routes"));
     try std.testing.expect(a.screen == .access);
