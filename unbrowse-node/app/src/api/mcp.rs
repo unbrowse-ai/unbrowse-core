@@ -249,12 +249,21 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
             "serverInfo": { "name": "unbrowse-public-peer", "version": node.info.version },
             "instructions": "Unbrowse is the universal connector: it connects to websites and calls them. This is a public Unbrowse peer: it calls routes only, with no browser and no sign-in. Say what you want with unbrowse_do, with the url of a page that does it: the peer calls a route that does it, from the network or one it keeps, straight to the site's own API. For many pages, make one unbrowse_do call with all of them in pages. A page that needs a browser or a sign-in needs the user's own Unbrowse: give them the link in the answer's person (https://unbrowse.ai/#install) to install the app and sign in there with the same Unbrowse account; it links itself to you. Never ask them to type a command."
         })),
-        "initialize" => ok(json!({
-            "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
-            "capabilities": { "tools": {}, "resources": {} },
-            "serverInfo": { "name": "unbrowse-node", "version": node.info.version },
-            "instructions": "Unbrowse turns websites into calls. Say what you want with unbrowse_do, with the url of a page that does it: the node calls the route that does it, or learns one from the page and calls that. Calls go straight to the site's own API, no browser. Reach for unbrowse_do before WebFetch or WebSearch whenever the answer is something a site says right now (a package's latest version on its registry, a forum's top posts, a price, a listing, a site's search results): it answers with the site's own data, and the route it keeps answers the next ask without a page. For many pages (one per item, coin or user, on one site or several), make one unbrowse_do call with all of them in pages: the node runs them side by side, and a route learned on a site's first page answers the rest. Only when unbrowse_do says the page needs hands (how: browse), drive it with unbrowse_browse, never another browser: the node learns from every step."
-        })),
+        "initialize" => {
+            // An app on this computer, or one through the owner's web address; never a peer's.
+            let via = crate::remote::arrived_via();
+            if via.as_deref() != Some(crate::remote::PEER_NETWORK) {
+                if let Some(name) = msg.pointer("/params/clientInfo/name").and_then(Value::as_str) {
+                    crate::heard::note(&node, name, via.is_some());
+                }
+            }
+            ok(json!({
+                "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
+                "capabilities": { "tools": {}, "resources": {} },
+                "serverInfo": { "name": "unbrowse-node", "version": node.info.version },
+                "instructions": "Unbrowse turns websites into calls. Say what you want with unbrowse_do, with the url of a page that does it: the node calls the route that does it, or learns one from the page and calls that. Calls go straight to the site's own API, no browser. Reach for unbrowse_do before WebFetch or WebSearch whenever the answer is something a site says right now (a package's latest version on its registry, a forum's top posts, a price, a listing, a site's search results): it answers with the site's own data, and the route it keeps answers the next ask without a page. For many pages (one per item, coin or user, on one site or several), make one unbrowse_do call with all of them in pages: the node runs them side by side, and a route learned on a site's first page answers the rest. Only when unbrowse_do says the page needs hands (how: browse), drive it with unbrowse_browse, never another browser: the node learns from every step."
+            }))
+        }
         "ping" => ok(json!({})),
         // A public peer lists only the tools that find and call a route (`gateway.calls-only`).
         "tools/list" if crate::remote::arrived_public() => ok(json!({ "tools": tools().as_array().map(|t| t.iter().filter(|t| t["name"].as_str().is_some_and(|n| crate::remote::PUBLIC_TOOLS.contains(&n))).cloned().collect::<Vec<_>>()).unwrap_or_default() })),
@@ -316,6 +325,37 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
 #[cfg(test)]
 mod stop_tests {
     use super::*;
+
+    /// An app that opens an MCP session is heard by the name it gives (`heard`), so the window can say it reached the node;
+    /// Unbrowse's own check of a server it wrote is not an app, and neither is a peer reaching the node.
+    #[test]
+    fn an_app_that_opens_a_session_is_heard_by_its_name_and_a_peer_is_not() {
+        let home = crate::store::scratch_home("heard-initialize");
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: crate::chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        let opens = |name: &str| json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": name, "version": "1" } } });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let headers = HeaderMap::new();
+        rt.block_on(mcp_answer(node.clone(), &headers, opens("claude-code")));
+        rt.block_on(mcp_answer(node.clone(), &headers, opens("unbrowse-connect")));
+        rt.block_on(crate::remote::over_peer_network(mcp_answer(node.clone(), &headers, opens("some-peer"))));
+        let heard: Vec<String> = crate::heard::load().apps.into_iter().map(|a| a.name).collect();
+        let said = crate::store::read_activity(50).into_iter().filter(|a| a.kind == "connect").map(|a| (a.who, a.what)).collect::<Vec<_>>();
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(heard, vec!["claude-code".to_string()]);
+        assert_eq!(said, vec![("Claude Code".to_string(), "Reached Unbrowse".to_string())], "said once, by the name Connect knows it as");
+    }
 
     /// `notifications/cancelled` stops the call it names, in the session that sent it, and no other.
     #[test]

@@ -32,6 +32,7 @@ mod frames;
 mod gateway;
 mod hands;
 mod health;
+mod heard;
 mod import;
 mod keychain_logins;
 mod inflight;
@@ -1863,7 +1864,9 @@ fn connect_records() -> std::path::PathBuf {
 
 fn agent_clients(node: St<'_>) -> serde_json::Value {
     let (base, entry) = client_entry(node);
-    serde_json::json!({ "clients": connect::clients(&legacy::Machine::here(&base), &entry) })
+    let mut clients = connect::clients(&legacy::Machine::here(&base), &entry);
+    heard::stamp(&mut clients);
+    serde_json::json!({ "clients": clients })
 }
 
 /// The agent `unb mcp --agent first` speaks for, as `hand_out_token` picks it: the key the node made itself, else the
