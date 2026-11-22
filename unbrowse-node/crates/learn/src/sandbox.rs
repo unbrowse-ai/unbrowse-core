@@ -4689,3 +4689,7 @@ mod tests {
         assert!(runtime, "the runtime itself may be started");
     }
 }
+
+#[cfg(test)]
+#[path = "sandbox_cov_tests.rs"]
+mod sandbox_cov_tests;
