@@ -412,6 +412,9 @@ jobs:
         run: |
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
+          # The pool's data drive is the scarce thing (its slots stop a job under 1.5 GB free): the archive goes once
+          # it is unpacked.
+          rm -f "$RUNNER_TEMP/node-build/node-build.tar"
           browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
           test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
           echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
