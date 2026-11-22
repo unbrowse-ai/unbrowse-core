@@ -39,8 +39,11 @@ pub(crate) struct Ask {
     /// Set, with the reader that says why, when the work knows it can't answer within its caller's wait (a profile
     /// another walk holds): the caller is answered still working at once.
     hurry: tokio::sync::watch::Sender<Option<&'static str>>,
-    /// Set when the work behind its reply ran `WALL` and its stop flag was set for it.
+    /// Set when the work behind its reply ran its wall and its stop flag was set for it.
     walled: AtomicBool,
+    /// How long the work behind its reply may go on before its stop flag is set: `WALL`, or longer for work bounded
+    /// by a wait of its own (`goes_on_for`).
+    wall: Mutex<std::time::Duration>,
     /// The asks of the pages a batch's work asked for (`enlist`): each said to have replied when the batch replies, so
     /// its work behind the reply is bounded as the batch's own is.
     children: Mutex<Vec<Arc<Ask>>>,
@@ -95,6 +98,7 @@ impl Ask {
             phase: Mutex::new("started"),
             hurry: tokio::sync::watch::Sender::new(None),
             walled: AtomicBool::new(false),
+            wall: Mutex::new(WALL),
             children: Mutex::default(),
             so_far: Mutex::default(),
         });
@@ -143,14 +147,17 @@ impl Ask {
         self.write(json!({ "event": "behind", "work": work }));
         drop(st);
         let ask = Arc::downgrade(self);
-        let until = std::time::Instant::now() + WALL;
+        let replied_at = std::time::Instant::now();
         std::thread::spawn(move || loop {
             let Some(ask) = ask.upgrade() else { return };
             if ask.has_ended() {
                 return;
             }
-            let Some(left) = until.checked_duration_since(std::time::Instant::now()).filter(|l| !l.is_zero()) else {
-                eprintln!("asks: {}'s work ran {} s behind its reply: its stop flag is set (param.ask.wall)", ask.id, WALL.as_secs());
+            // The wall is read again each turn: work that learns its own wait after the reply went (`goes_on_for`, set
+            // by work that started late) is held to that, not to the wall it had when the reply went.
+            let wall = *ask.wall.locked();
+            let Some(left) = (replied_at + wall).checked_duration_since(std::time::Instant::now()).filter(|l| !l.is_zero()) else {
+                eprintln!("asks: {}'s work ran {} s behind its reply: its stop flag is set (param.ask.wall)", ask.id, wall.as_secs());
                 ask.walled.store(true, Ordering::Relaxed);
                 ask.stop.store(true, Ordering::Relaxed);
                 return;
@@ -195,6 +202,14 @@ impl Ask {
     /// Its caller is to be answered now, still working, for the reason `from` names.
     pub(crate) fn hurry(&self, from: &'static str) {
         self.hurry.send_replace(Some(from));
+    }
+
+    /// The work behind its reply may go on `wall` before its stop flag is set, not `WALL`: work that ends by a wait of
+    /// its own, which its caller set (the owner's answer to `ask_owner`, waited for as long as the agent asked). Never
+    /// shorter than `WALL`; set before or after the reply, so long as the wall has not yet been met.
+    pub(crate) fn goes_on_for(&self, wall: std::time::Duration) {
+        let mut w = self.wall.locked();
+        *w = wall.max(*w);
     }
 
     /// Whether the ask and all its work have ended.
@@ -397,7 +412,10 @@ impl Starter {
         tokio::spawn(async move {
             // Its own task, so a panic in the work is an answer too, not a wait for ever.
             let ran = tokio::spawn(setting.carry(within(a.clone(), work))).await;
-            let r = ran.unwrap_or_else(|e| Err(crate::outcome::Failed::from((axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("the work stopped: {e}")))));
+            let mut r = ran.unwrap_or_else(|e| Err(crate::outcome::Failed::from((axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("the work stopped: {e}")))));
+            // What it came to, read as the tool that did the work reads it: an answer collected later by
+            // `unbrowse_do`'s ask is still an `unbrowse_browse` answer (the owner's done), never read as a do's call.
+            crate::outcome::stamp(a.tool, &mut r);
             answered(&a, r);
             drop(behind);
         });
@@ -424,7 +442,7 @@ fn answered(ask: &Arc<Ask>, mut r: Result<Value, crate::outcome::Failed>) {
     if ask.walled() {
         if let Err(f) = &mut r {
             let said = crate::outcome::Said::new(crate::outcome::Outcome::BudgetSpent, "param.ask.wall");
-            *f = crate::outcome::Failed::new(axum::http::StatusCode::GATEWAY_TIMEOUT, format!("the work went on {} s behind its reply and was ended there: {}", WALL.as_secs(), f.error), said);
+            *f = crate::outcome::Failed::new(axum::http::StatusCode::GATEWAY_TIMEOUT, format!("the work went on {} s behind its reply and was ended there: {}", ask.wall.locked().as_secs(), f.error), said);
         }
     }
     let mut doing = DOING.locked();
@@ -628,6 +646,51 @@ pub(crate) mod tests {
             .unwrap();
         assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
         assert_eq!((r["how"].as_str(), r["outcome"].as_str(), r["outcome_from"].as_str()), (Some("working"), Some("still_working"), Some("ask.profile")), "{r}");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Work that ends by a wait of its own, longer than a client waits (the owner's answer to `ask_owner`), is answered
+    /// still working within its caller's wait and goes on behind the reply past the wall other work meets, its stop
+    /// flag unset, until its ask collects what it came to, though it learned its own wait only after the reply went.
+    /// The same work not given its own wait is stopped at the wall.
+    #[test]
+    fn work_given_its_own_wait_goes_on_past_the_wall_and_is_collected() {
+        let home = crate::store::scratch_home("asks-own-wait");
+        crate::store::use_home(&home);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let run = |agent: &'static str, own: Option<std::time::Duration>| {
+            rt.block_on(async move {
+                let ask = Ask::begin("unbrowse_browse");
+                let r = within(ask.clone(), answer_within(agent, "ask_owner|shop.example|s".into(), std::time::Duration::from_millis(200), move || async move {
+                    let me = current().expect("the work is its ask's");
+                    if let Some(own) = own {
+                        // Learned after the reply went (its caller waited 200 ms), as `ask_owner` learns it once the
+                        // browser is ready: the wall already running is held to it.
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        me.goes_on_for(own);
+                    }
+                    // As the owner's wait does (`hands::waits_on_owner`): it ends early, unanswered, on its stop flag.
+                    for _ in 0..20 {
+                        if me.stop.load(Ordering::Relaxed) {
+                            return Ok(json!({ "owner": "no_answer" }));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    Ok(json!({ "owner": "done" }))
+                }))
+                .await
+                .unwrap();
+                ask.replied(Some("still_working"));
+                assert_eq!((r["outcome"].as_str(), r["next"]["tool"].as_str()), (Some("still_working"), Some("unbrowse_do")), "{r}");
+                collect(agent, r["ask"].as_str().unwrap(), std::time::Duration::from_secs(60)).await.unwrap()
+            })
+        };
+        let own = run("agent-own-wait", Some(std::time::Duration::from_secs(60)));
+        assert_eq!(own["owner"], "done", "its own wait outlasts the wall: {own}");
+        // Collected by unbrowse_do's ask, it is still the browse tool's answer: the owner did it.
+        assert_eq!((own["outcome"].as_str(), own["outcome_from"].as_str()), (Some("answered"), Some("owner")), "{own}");
+        assert_eq!(run("agent-walled", None)["owner"], "no_answer", "work not given its own wait meets the wall ({} ms here)", WALL.as_millis());
         drop(rt);
         let _ = std::fs::remove_dir_all(&home);
     }

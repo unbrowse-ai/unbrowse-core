@@ -8,6 +8,11 @@ built from this commit) and pictures the terminal, and `window`, which opens the
 and types in it as its owner does, and pictures it (the window draws its own picture; no screen is read). Work through the checks below with those tools, then write the report. Use only those tools to
 reach websites; never fetch a site any other way.
 
+This run does only the checks the prompt names as `CHECKS` (for example `1,2,3`), in that order, and reports only
+those: other runs, each with a node and a machine of its own, do the rest at the same time. A check that leans on an
+earlier one is always in the same run. Where a check says "No window is open yet", none is: the window opens only in
+the run given checks 25 to 27.
+
 Each check walks one or more of the journeys in `.github/qa/journeys.json` (its `Journeys:` line): what the product
 promises a person. Judge whether the promise held, as that person would.
 
@@ -188,12 +193,13 @@ picture every call themselves and say where: put the last picture a check made i
 
 Write two files in the folder you started in, the repository root (not `WORK`: the job reads them from the root):
 
-- `qa-report.md`: a short report for the pull request. One line per check, `pass`, `fail`, `blocked` or `not run`,
+- `qa-report.md`: a short report for the pull request. One line per check of this run's `CHECKS`, `pass`, `fail`, `blocked` or `not run`,
   and for anything but `pass` the reply that shows why (trimmed). End with one line: what an owner should look at
   first, or "Nothing to look at".
 - `qa-verdict.json`: `{"pass": true|false, "checks": [{"n": 1, "result": "pass", "note": "...", "url": "https://...", "shot": "/path/check-01.png"}]}`.
-  `pass` is false when any check is `fail`; `blocked` and `not run` don't fail it. `shot` only where you took one.
+  `checks` holds this run's `CHECKS` only, each once. `pass` is false when any check is `fail`; `blocked` and
+  `not run` don't fail it. `shot` only where you took one.
 
-Keep going after a failure: every check gets a result.
+Keep going after a failure: every check of `CHECKS` gets a result.
 
-`SHOTS`, `WORK` and `FIXTURES` are given in the prompt that started you.
+`CHECKS`, `SHOTS`, `WORK` and `FIXTURES` are given in the prompt that started you.

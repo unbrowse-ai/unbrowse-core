@@ -2655,7 +2655,7 @@ fn the_tool_list_stays_small_and_keeps_every_argument() {
         ("unbrowse_search", &["query"], &[]),
         ("unbrowse_do", &["ask", "browser", "budget_usdc", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], &[]),
         ("unbrowse_walk", &["goal", "pick", "session", "url", "what"], &["url"]),
-        ("unbrowse_browse", &["do", "goal", "session", "site"], &["do"]),
+        ("unbrowse_browse", &["do", "goal", "session", "site", "wait_ms"], &["do"]),
         ("unbrowse_challenge", &["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], &["action"]),
         ("unbrowse_observe", &["goal", "session", "site"], &[]),
         ("unbrowse_logins", &[], &[]),
@@ -5447,6 +5447,66 @@ fn a_browser_step_on_a_node_with_no_browser_says_what_it_lacks_and_asks_nobody()
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(!said.is_empty());
     assert!(!crate::hands::asks().iter().any(|x| x.site.contains("shop.example")), "nothing waits on the owner");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An agent's ask of the owner, which may wait minutes on a person, is answered within the caller's wait (`wait_ms`):
+/// still working, with the ask `unbrowse_do` collects, since an MCP client hangs up after about a minute. The owner's
+/// wait goes on behind that reply for as long as the agent asked, past the wall other work meets; the owner answering
+/// then is still heard, collected as the browse tool's answer (the owner did it), and `waited_s` is the time the owner
+/// took, not the wait allowed.
+#[cfg(unix)]
+#[test]
+fn an_ask_of_the_owner_answers_within_the_callers_wait_and_is_collected() {
+    let _ = store::scratch_home("ask-owner-within");
+    // A short home: a browser door's path has a length limit the temp folder's own path would pass.
+    let home = std::path::PathBuf::from(format!("/tmp/ubaow{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    store::use_home(&home);
+    let (rt, node, agent) = agent_node(&home);
+    // The browser is the one there is: none is fetched while the caller waits.
+    store::save_settings(&store::Settings { fetch_browser: false, ..store::Settings::default() }).unwrap();
+    let site = "owner-waits.example";
+    let _door = fake_browser(&home, &crate::browse::session_of(site), json!({ "cookies": [] }));
+    let _window = node.events.subscribe_for_test();
+    let owner_answers = |after: std::time::Duration| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !crate::hands::asks().iter().any(|x| x.site == site) {
+            assert!(std::time::Instant::now() < until, "the owner was never asked");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(after);
+        assert_eq!(crate::hands::answer(site, crate::hands::Answer::Done), 1);
+    };
+    // The ask itself, as an ask's work runs it: the owner's wait is the ask's to go on for, and waited_s is what it took.
+    let ask = asks::Ask::begin("unbrowse_browse");
+    let (n, a, at) = (node.clone(), agent.clone(), ask.clone());
+    let asking = rt.spawn(asks::within(at, async move {
+        let args: Vec<String> = ["ask_owner", "press and hold the check", "--timeout", "600"].iter().map(|s| s.to_string()).collect();
+        super::browse::ask_owner(&n, &a, &args, site, "s").await
+    }));
+    owner_answers(std::time::Duration::from_millis(1100));
+    let got = rt.block_on(asking).unwrap().unwrap();
+    assert_eq!(got["owner"], "done", "{got}");
+    assert!((1..60).contains(&got["waited_s"].as_u64().unwrap()), "the time the owner took, not the 600 s allowed: {got}");
+    // Through the tool: the caller is answered within its wait. Where the node has its browser program, still working
+    // with the ask, which collects the owner's answer as the browse tool's; where it hasn't, the missing browser.
+    let browse = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_browse").unwrap();
+    let args = json!({ "do": ["ask_owner", "press and hold the check"], "site": site, "wait_ms": 300 });
+    let started = std::time::Instant::now();
+    let r = rt.block_on(run_as_ask(browse, &node, &agent, args, "unbrowse_browse", asks::Ask::begin(browse.tool)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    match r {
+        Ok(r) => {
+            assert_eq!((r["outcome"].as_str(), r["next"]["tool"].as_str()), (Some("still_working"), Some("unbrowse_do")), "{r}");
+            owner_answers(std::time::Duration::from_millis(500));
+            let got = rt.block_on(asks::collect(&agent.name, r["ask"].as_str().unwrap(), std::time::Duration::from_secs(10))).unwrap();
+            assert_eq!((got["owner"].as_str(), got["outcome"].as_str(), got["outcome_from"].as_str()), (Some("done"), Some("answered"), Some("owner")), "{got}");
+        }
+        Err(f) => assert_eq!(f.said.as_ref().map(|s| s.outcome), Some(crate::outcome::Outcome::BrowserMissing), "{}", f.error),
+    }
+    drop(rt);
     let _ = std::fs::remove_dir_all(&home);
 }
 
