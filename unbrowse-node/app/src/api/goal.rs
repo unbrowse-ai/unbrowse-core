@@ -112,6 +112,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     }
     // A read route whose answer was not taken comes back once, `browsed`, to be served by the browser beside it.
     let mut queue: std::collections::VecDeque<(store::Route, bool)> = tries.into_iter().map(|r| (r, false)).collect();
+    // What the first route the goal called said when its call failed: told with the browser's refusal, should the goal
+    // end there (`tried_first`). A route passed over without a call (a value the ask doesn't give) is not one: for it
+    // the agent gets the page.
+    let mut refused_first: Option<String> = None;
     let mut n = 0;
     while let Some((route, browsed)) = queue.pop_front() {
         if !browsed {
@@ -340,7 +344,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             // So does a kept copy whose call its rule refused: it was set aside, and nothing was sent.
             Err((StatusCode::FORBIDDEN, e)) if route.fetched.is_some() => fail(json!(e)),
             Err(e) if ends_the_goal(&route, &url) => return Err(Failed::of_call(e)),
-            Err((_, e)) => fail(json!(e)),
+            Err((_, e)) => {
+                refused_first = refused_first.or(Some(e.clone()));
+                fail(json!(e))
+            }
         };
         failed = failed.or(this);
     }
@@ -391,8 +398,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     let learned = match plain {
         Some(learned) => learned,
         None => {
-            // Past here the page is walked: the browser, or `browser_missing` saying what it lacks.
-            ready(node, crate::browsers::Need::Walk, browser).await?;
+            // Past here the page is walked: the browser, or `browser_missing` saying what it lacks. A route called before it
+            // whose call failed is said with that, so an agent that can't let the browser in still hears why the route
+            // didn't answer (a route from the network that signs in, on a node whose vault holds no login for the site).
+            ready(node, crate::browsers::Need::Walk, browser).await.map_err(|(status, e)| (status, tried_first(e, refused_first.as_deref())))?;
             learn_page(node, &a.name, &url, &goal).await.map(|(route, by, walk)| {
                 walked = Some(walk);
                 (route, by)
@@ -814,6 +823,14 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
         return Some(json!("it answered with no values for this page"));
     }
     (!ok && page).then(|| r["error"].clone())
+}
+
+/// `said`, with what a route called before it said when its call failed (`refused`) said after it.
+fn tried_first(said: String, refused: Option<&str>) -> String {
+    match refused.filter(|w| !w.is_empty()) {
+        Some(why) => format!("{}. A route for it was tried first and didn't answer: {why}", said.trim_end_matches('.')),
+        None => said,
+    }
 }
 
 /// Whether a call of `route` that came back an error ends the goal, for the route that was first as for the one after
