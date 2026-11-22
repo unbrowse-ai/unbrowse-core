@@ -85,6 +85,69 @@ class Plan(unittest.TestCase):
         self.assertEqual(autofix.plan(1, "/nonexistent", "o/r", gh=gh), {"act": False, "why": "no failed job"})
 
 
+PR_JOBS = [
+    {"name": "Node lint (clippy)", "conclusion": "failure", "steps": [{"name": "Clippy", "conclusion": "failure"}]},
+    {"name": "Builds on Windows", "conclusion": "failure", "steps": [{"name": "The engine drives the runner's Chrome", "conclusion": "failure"}]},
+]
+
+
+class PlanPr(unittest.TestCase):
+    """The fixer on a pull request's branch: only where it is wanted, and only on what is the pull request's own."""
+
+    def fake(self, pr=None, staging_last=("failure", JOBS), head="abc123"):
+        base = {"number": 829, "state": "OPEN", "isDraft": False, "baseRefName": "staging", "headRefName": "feat/x", "headRefOid": head,
+                "headRepository": {"name": "r"}, "headRepositoryOwner": {"login": "o"}, "labels": [], "commits": [{"messageBody": "feat: x"}]}
+        base.update(pr or {})
+
+        def gh(args):
+            if args[:2] == ["run", "view"] and "--log-failed" in args:
+                return "Node lint (clippy)\tClippy\terror: unused `axum::Json` that must be used\n"
+            if args[:3] == ["run", "view", "7"]:
+                return json.dumps({"workflowName": "CI", "headSha": "abc123", "headBranch": "feat/x", "event": "pull_request", "url": "https://example.invalid/r/7", "jobs": PR_JOBS})
+            if args[:2] == ["pr", "view"]:
+                return json.dumps(base)
+            if args[:2] == ["run", "list"]:
+                return json.dumps([{"databaseId": 99, "conclusion": staging_last[0]}])
+            if args[:3] == ["run", "view", "99"]:
+                return json.dumps({"jobs": staging_last[1]})
+            raise AssertionError(args)
+
+        return gh
+
+    def test_its_own_failure_is_handed_over_and_staging_s_is_left_to_staging(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = autofix.plan_pr(7, 829, d, "o/r", gh=self.fake())
+            self.assertTrue(r["act"], r)
+            # The Windows step fails on staging too (JOBS): only clippy is this pull request's.
+            self.assertEqual(r["signatures"], ["CI / Node lint (clippy) :: Clippy"])
+            self.assertEqual((r["branch"], r["pr"]), ("feat/x", 829))
+            run_md = pathlib.Path(d, "run.md").read_text()
+            self.assertIn("Also failing on staging", run_md)
+            self.assertIn("that must be used", pathlib.Path(d, "failed.log").read_text())
+
+    def test_a_failure_staging_shares_is_not_the_pull_request_s(self):
+        r = autofix.plan_pr(7, 829, "/nonexistent", "o/r", gh=self.fake(staging_last=("failure", PR_JOBS)))
+        self.assertFalse(r["act"])
+        self.assertIn("staging fails the same way", r["why"])
+
+    def test_it_stays_out_where_it_isn_t_wanted(self):
+        cases = {
+            "a draft": {"isDraft": True},
+            "from another repository": {"headRepositoryOwner": {"login": "someone-else"}},
+            "not into staging": {"baseRefName": "main"},
+            "labelled no-autofix": {"labels": [{"name": "no-autofix"}]},
+            "the pull request isn't open": {"state": "MERGED"},
+            "a newer commit is on the branch": {"headRefOid": "def456"},
+            "the last commit is the fixer's own": {"commits": [{"messageBody": "feat: x"}, {"messageBody": "fix\n\nAutofix-Run: 6"}]},
+            "commits here already": {"commits": [{"messageBody": "Autofix-Run: 1"}, {"messageBody": "feat: y"}, {"messageBody": "Autofix-Run: 2"}, {"messageBody": "feat: z"}]},
+        }
+        for why, pr in cases.items():
+            with self.subTest(why):
+                r = autofix.plan_pr(7, 829, "/nonexistent", "o/r", gh=self.fake(pr))
+                self.assertFalse(r["act"], why)
+                self.assertIn(why, r["why"])
+
+
 class Guard(unittest.TestCase):
     def test_the_fixes_made_by_hand_on_22_november_go_through(self):
         # #832: the format check for heard.json, and a test that reads the answers it used to drop.
