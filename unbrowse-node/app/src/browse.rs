@@ -634,7 +634,7 @@ fn unnamed_pages(site: &str) -> Option<usize> {
 /// authenticator sign a challenge of its own and carry the assertion off the node.
 pub(crate) fn no_script_near_a_passkey(site: &str, args: &[String]) -> Result<(), String> {
     if runs_script(args) && crate::passkey::holds_scripts(site) {
-        return Err("the node keeps a passkey for this site (or the owner is enrolling one), so no agent script runs on its pages: a script could use the passkey outside the site's own sign-in. Use snapshot, get and click instead; the owner can keep passkeys off this site with `unbrowse-node passkey never <site>`".into());
+        return Err("the node keeps a passkey for this site (or the owner is enrolling one), so no agent script runs on its pages: a script could use the passkey outside the site's own sign-in. Use snapshot, get and click instead".into());
     }
     Ok(())
 }
@@ -1483,7 +1483,7 @@ pub(crate) fn binary() -> Result<PathBuf, String> {
         .chain(built)
         .flatten()
         .find(|p| p.is_file())
-        .ok_or_else(|| format!("the node's browser program isn't installed: run `{}`, or set UNBROWSE_BROWSER to it", crate::browsers::INSTALL))
+        .ok_or_else(|| "the node's browser program isn't installed: its owner downloads it in the Unbrowse app (Settings, Browser, Download Chrome for Testing)".to_string())
 }
 
 /// A command the node's browser doesn't take, ending with the door that does what it was for (UNB-148). The site's
@@ -1494,7 +1494,7 @@ fn not_taken(verb: &str, host: Option<&str>) -> String {
         "cookies" | "storage" | "state" | "session" => {
             let host = host.filter(|h| !h.is_empty()).unwrap_or("<host>");
             format!(
-                "the node's browser doesn't take {verb}: a site's cookies are the node's session for it, which the owner sets. To sign the node in as the owner, the owner runs `unbrowse-node session import {host}` (or `session forget {host}` to drop it); to sign in here, open the site's sign-in page and fill it"
+                "the node's browser doesn't take {verb}: a site's cookies are the node's session for it, which the owner sets. To sign the node in as its owner, ask them: in the Unbrowse app, Vault, \"Import a site's session\" takes their own sign-in for {host} (and Forget on its row drops it); to sign in here, open the site's sign-in page and fill it"
             )
         }
         _ => format!("the node's browser doesn't take {verb}; it takes {}", COMMANDS.join(", ")),
@@ -5372,10 +5372,10 @@ mod tests {
     #[test]
     fn a_refused_command_or_flag_names_the_door_that_works() {
         let err = site_for(&args(&["cookies", "clear"]), Some("https://www.shop.co.uk/cart"), "").unwrap_err();
-        assert!(err.contains("`unbrowse-node session import shop.co.uk`"), "{err}");
-        assert!(err.contains("session forget shop.co.uk"), "{err}");
+        assert!(err.contains("\"Import a site's session\" takes their own sign-in for shop.co.uk"), "{err}");
+        assert!(err.contains("Forget on its row drops it"), "{err}");
         let err = site_for(&args(&["cookies", "get"]), None, "").unwrap_err();
-        assert!(err.contains("`unbrowse-node session import <host>`"), "{err}");
+        assert!(err.contains("their own sign-in for <host>"), "{err}");
         let err = site_for(&args(&["auth", "login"]), Some("a.example"), "").unwrap_err();
         assert!(err.ends_with(&COMMANDS.join(", ")), "another verb still lists what the browser takes: {err}");
         let err = site_for(&args(&["open", "https://example.com", "--executable-path", "/bin/sh"]), None, "").unwrap_err();

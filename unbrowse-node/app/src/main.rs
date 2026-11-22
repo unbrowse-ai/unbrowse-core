@@ -65,6 +65,7 @@ mod proof;
 mod rpc;
 mod run;
 mod setups;
+mod setup;
 mod share;
 mod session_held;
 mod socket;
@@ -74,6 +75,8 @@ mod outcome;
 mod store;
 mod telemetry;
 mod terms;
+#[cfg(test)]
+mod said_to_agents;
 #[cfg(test)]
 mod testchain;
 #[cfg(test)]
@@ -1953,7 +1956,7 @@ fn hand_out_token(keys: &dyn unbrowse_core::KeyStore, key_in_file: bool, index: 
         None => live.iter().find(|a| a.auto).or_else(|| live.first()),
     }) else {
         return Err(Handout::NoKey(match index {
-            Some(i) => format!("no live agent key {i}: add an agent in the Unbrowse app (Money, Agents) or with `unbrowse agent new <name>`"),
+            Some(i) => format!("no live agent key {i}: add an agent in the Unbrowse app (Agents, Add agent)"),
             None => "no live agent key yet: the node makes its first one once it has started".into(),
         }));
     };

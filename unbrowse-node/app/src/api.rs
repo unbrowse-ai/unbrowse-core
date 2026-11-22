@@ -123,7 +123,7 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or((StatusCode::UNAUTHORIZED, "sign the request with your agent token (the SDKs and `unb` do): the token itself is never sent".into()))?;
+        .ok_or((StatusCode::UNAUTHORIZED, "sign the request with your agent token (the SDKs and the unb program do): the token itself is never sent".into()))?;
     if !node.unlocked() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, node.locked_because()));
     }
@@ -141,7 +141,7 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
 /// What an agent whose key no longer opens the node hears: a key is made from the owner's root key, so one made before
 /// the root key changed (a restore, a new machine) is unknown here, as a revoked or expired one is. It says how to get
 /// a key that works, not only that this one doesn't.
-pub(crate) const STALE_KEY: &str = "unknown, revoked or expired agent key: a key made before the node's root key changed, or revoked, no longer opens it. Get a fresh one: run `unbrowse connect` on the node's machine, or make a new key in the node's window under Agent access and give the agent its token.";
+pub(crate) const STALE_KEY: &str = "unknown, revoked or expired agent key: a key made before the node's root key changed, or revoked, no longer opens it. Get a fresh one: its person connects this agent again from the Unbrowse app (Agents, Connect), or adds it there as a new agent (Agents, Add agent).";
 
 /// An input as a route listing says it: what a caller needs to set it, and what the page offers for it. One whose walked
 /// value the owner's own session gave (`Route::owners_own`) says no default and that the caller supplies it (`supply`).
@@ -675,6 +675,24 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 let browser = tokio::task::spawn_blocking(crate::browsers::state).await.unwrap_or("missing");
                 let owner = crate::hands::owner_reach(node.events.watchers(), crate::browsers::headless_only());
                 Ok(json!({ "agent": a.name, "address": a.address, "node": node.info.name, "browser": browser, "browser_fetch": crate::browsers::fetch_allowed(), "owner": owner }))
+            })
+        },
+    },
+    Primitive {
+        tool: "unbrowse_setup",
+        method: "POST",
+        path: "/v1/setup",
+        renamed: &[],
+        description: "This node's setup, step by step (next). do: one step; the person says yes on their screen first. Hand them person, never a command.",
+        schema: || json!({ "type": "object", "properties": { "do": { "type": "string", "enum": crate::setup::DOES }, "host": { "type": "string" } } }),
+        returns: || r("Setup"),
+        sdk: &["setup"],
+        cli: "setup",
+        run: |node, a, args| {
+            plainly(async move {
+                let what = args.get("do").and_then(Value::as_str).unwrap_or("status").to_string();
+                let host = args.get("host").and_then(Value::as_str).map(str::to_string);
+                crate::setup::act(node, &a.name, &what, host.as_deref()).await.map_err(|e| (StatusCode::BAD_REQUEST, e))
             })
         },
     },
