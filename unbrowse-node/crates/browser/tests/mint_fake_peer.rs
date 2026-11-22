@@ -581,8 +581,15 @@ async fn a_door_in_a_window_is_left_open_for_a_person_until_the_browser_goes() {
     let _ = person.send_command_no_params("Browser.close", None).await;
     person.close().await;
     // Its watcher sees the browser gone and lets its place go: a window for the same site is admitted again.
-    tokio::time::sleep(Duration::from_millis(600)).await;
     let other = tempfile::tempdir().unwrap();
-    let again = mint(launched(other.path(), "challenge", true)).await.unwrap_err();
-    assert!(again.contains("browser left open for verification"), "{again}");
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let again = mint(launched(other.path(), "challenge", true)).await.unwrap_err();
+        if again.contains("browser left open for verification") {
+            break;
+        }
+        assert!(again.contains("a window is already open for a person at this site"), "{again}");
+        assert!(std::time::Instant::now() < until, "the closed window never gave up its place");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
