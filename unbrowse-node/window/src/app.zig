@@ -4,6 +4,7 @@
 //! thread, and each asks for one frame.
 const std = @import("std");
 const nanoui = @import("nanoui");
+const handoff = @import("handoff.zig");
 const ui = nanoui.ui;
 const kit = nanoui.kit;
 const types = @import("types.zig");
@@ -825,7 +826,7 @@ pub const App = struct {
 
         fn run(job: *MoveJob) void {
             job.failed = !job.copyAndOpen();
-            nanoui.App.onMain(job, finish);
+            handoff.toMain(job, finish);
         }
 
         fn copyAndOpen(job: *MoveJob) bool {
