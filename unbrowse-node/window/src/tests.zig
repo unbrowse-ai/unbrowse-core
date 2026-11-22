@@ -54,6 +54,57 @@ const terms_text = "{\"version\":\"2026-11-01\",\"terms\":\"# Terms of Service\\
 const settings_due = "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":\"2026-10-29\",\"peer_network\":true}";
 const settings_off = "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":null,\"peer_network\":false}";
 
+const settings_basic = "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":\"2026-11-01\",\"advanced\":false}";
+
+test "a newcomer's sidebar lists the basic screens, and the advanced ones come with the owner's switch" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, settings_basic);
+    a.finish_due = false;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    a.go(.access);
+    t.settle(1);
+    for ([_][]const u8{ "Agents", "Money", "Vault", "Settings" }) |shown| try std.testing.expect(t.hasText(shown));
+    for ([_][]const u8{ "Node", "Live", "My routes", "Activity", "Leaderboard", "Browser" }) |hidden| try std.testing.expect(!t.hasText(hidden));
+    snap(&t, "test-sidebar-basic");
+    // A screen's shortcut still opens it, and it is listed while it shows.
+    a.go(.routes);
+    t.settle(1);
+    try std.testing.expect(t.hasText("My routes"));
+    // More screens, under the basic ones, turns the rest on; the switch in Settings is the same choice.
+    try t.clickText("More screens");
+    try std.testing.expect(std.mem.containsAtLeast(u8, a.store.lastLog(), 1, "\"advanced\":true"));
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Show advanced screens"));
+    a.store.put(.settings, canned[1][1]);
+    t.settle(1);
+    for ([_][]const u8{ "Node", "Live", "My routes", "Activity", "Leaderboard" }) |shown| try std.testing.expect(t.hasText(shown));
+    try std.testing.expect(!t.hasText("More screens"));
+}
+
+test "a new node's window chooses the basic screens once, and a node from before keeps them all" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    // From before the choice: every screen, and nothing saved.
+    try std.testing.expect(a.advanced());
+    a.noteNewNode();
+    try std.testing.expect(!std.mem.containsAtLeast(u8, a.store.lastLog(), 1, "advanced"));
+    // A new node: the basic screens, kept by the node.
+    a.new_node = null;
+    a.store.put(.settings, settings_new);
+    a.noteNewNode();
+    try std.testing.expect(std.mem.containsAtLeast(u8, a.store.lastLog(), 1, "\"advanced\":false"));
+}
+
 test "the first-run screen stands before everything until the owner answers, and seeing it answers nothing" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);

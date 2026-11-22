@@ -159,6 +159,7 @@ fn sidebar(a: *App, c: *ui.Context) void {
     }
     for (app_mod.screen_labels, 0..) |label, i| {
         const s: app_mod.Screen = @enumFromInt(i);
+        if (!a.listed(s)) continue;
         const on = a.screen == s;
         ui.key(c, label);
         var item = ui.div(c).row().wFull().h(32).px(8).gap(8).itemsCenter().rounded(7).control();
@@ -175,6 +176,11 @@ fn sidebar(a: *App, c: *ui.Context) void {
             const dot = ui.div(c).w(7).h(7).roundedFull().bg(x.run);
             dot.end();
         }
+    }
+    // The basic screens: the rest one click away, and Settings turns them off again.
+    if (!a.advanced()) {
+        ui.key(c, "more-screens");
+        if (look.ghost(c, "More screens", .{ .size = .sm })) a.saveSetting("advanced", .{ .bool = true });
     }
     ui.spacer(c);
     // The node's card: Uni showing what the node is doing, then the state in a word, its name, its version.
