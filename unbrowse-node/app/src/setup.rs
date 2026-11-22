@@ -220,14 +220,16 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
             if let Err(why) = owner_says_yes(node, q).await {
                 return Ok(answered(node, what, false, why, None));
             }
-            let on = tokio::task::spawn_blocking(|| crate::remote::set(true, None)).await.map_err(|e| e.to_string())??;
-            let url = on["url"].as_str().unwrap_or_default().to_string();
+            tokio::task::spawn_blocking(|| crate::remote::set(true, None)).await.map_err(|e| e.to_string())??;
+            // The account link: one sign-in with the account the person uses Unbrowse with in ChatGPT or Claude, and the
+            // Unbrowse connector there reaches this node, with no address to paste. The node asks before it is linked.
+            let link = crate::remote::Remote::load().account_link().unwrap_or_default();
             let person = json!({
-                "kind": "app",
-                "url": url,
-                "say": "In ChatGPT or Claude, add this address as a custom connector named Unbrowse, then allow its sign-in when Unbrowse asks on your computer.",
+                "kind": "link",
+                "url": link,
+                "say": "Open this page and sign in with the Unbrowse account you use in ChatGPT or Claude, then say yes when Unbrowse asks on your computer. The Unbrowse connector there then reaches this computer.",
             });
-            Ok(answered(node, what, true, "the address is on".into(), Some(person)))
+            Ok(answered(node, what, true, "the address is on; the person links it to their account on the page in person".into(), Some(person)))
         }
         "connect_site" => {
             let host = host.map(str::trim).filter(|h| !h.is_empty()).ok_or("connect_site needs host: the site to connect, such as github.com")?;
