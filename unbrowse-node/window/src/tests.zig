@@ -64,11 +64,13 @@ test "the first-run screen stands before everything until the owner answers, and
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
     defer t.deinit();
     t.settle(1);
-    try std.testing.expect(t.hasText("Before your node joins the network"));
+    try std.testing.expect(t.hasText("The short version"));
     try std.testing.expect(!t.hasText("Online"));
-    // The terms can't be answered before they can be read.
+    // The full terms are a click away; they can't be answered before they can be read.
+    try t.clickText("Read the full terms and privacy notice");
+    t.settle(1);
     try std.testing.expect(t.hasText("Reading the terms…"));
-    try t.clickText("Open my node");
+    try t.clickText("Agree and continue");
     try std.testing.expectEqualStrings("", a.store.lastLog());
     a.store.put(.terms_text, terms_text);
     t.settle(1);
@@ -79,12 +81,12 @@ test "the first-run screen stands before everything until the owner answers, and
     try std.testing.expect(t.hasText("What leaves this machine."));
     snap(&t, "test-first-run");
     try std.testing.expectEqualStrings("", a.store.lastLog());
-    try t.clickText("Open my node");
+    try t.clickText("Agree and continue");
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
     // The node's answer lifts it.
     a.store.put(.settings, canned[1][1]);
     t.settle(1);
-    try std.testing.expect(!t.hasText("Before your node joins the network"));
+    try std.testing.expect(!t.hasText("The short version"));
     try std.testing.expect(t.hasText("Online"));
 }
 
@@ -100,10 +102,10 @@ test "keeping the node off on the first-run screen is the answer the node gets" 
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
     defer t.deinit();
     t.settle(1);
-    try t.clickText("Keep my node off the network");
+    try t.clickText("Share what my Unbrowse learns with other Unbrowse users");
     t.settle(1);
-    try std.testing.expect(t.containsText("Routes stay on this computer"));
-    try t.clickText("Open my node");
+    try std.testing.expect(t.containsText("Everything stays on this computer"));
+    try t.clickText("Agree and continue");
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":true}", a.store.lastLog());
 }
 
@@ -119,7 +121,10 @@ test "an owner already off the network stays off when asked about new terms" {
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
     defer t.deinit();
     t.settle(1);
-    try t.clickText("Open my node");
+    // Never answered: a new node, welcomed first.
+    try t.clickText("Get started");
+    t.settle(1);
+    try t.clickText("Agree and continue");
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":true}", a.store.lastLog());
 }
 
@@ -134,7 +139,10 @@ fn answeredNew(a: *App, t: *ui.Tester, height: f32) !void {
     a.store.put(.link_status, unlinked);
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = height });
     t.settle(1);
-    try t.clickText("Open my node");
+    // A new node is welcomed first.
+    try t.clickText("Get started");
+    t.settle(1);
+    try t.clickText("Agree and continue");
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
     a.store.put(.settings, canned[1][1]);
     t.settle(1);
@@ -148,7 +156,7 @@ test "a new node's owner is asked to sign in once the terms are answered, and si
     var t: ui.Tester = undefined;
     try answeredNew(a, &t, 780);
     defer t.deinit();
-    try std.testing.expect(!t.hasText("Before your node joins the network"));
+    try std.testing.expect(!t.hasText("The short version"));
     try std.testing.expect(t.hasText("Sign in"));
     try std.testing.expect(t.hasText("Skip for now"));
     // Nothing behind it yet: no sidebar, no node card.
@@ -177,6 +185,10 @@ test "a new node's owner is asked to sign in once the terms are answered, and si
     a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
     t.settle(2);
     try std.testing.expect(!t.hasText("Skip for now"));
+    // A new node's setting up closes on You're set; Open Unbrowse goes on to the window.
+    try std.testing.expect(t.hasText("You're set"));
+    try t.clickText("Open Unbrowse");
+    t.settle(1);
     try std.testing.expect(t.hasText("Online"));
     try std.testing.expect(t.hasText("Signed in"));
     try std.testing.expect(a.screen == .access);
@@ -199,6 +211,9 @@ test "skipping the first-run sign-in lands on the window with no wallet linked, 
     // Skipping asks the node for nothing: it is as it was, on its own wallet.
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
     try std.testing.expect(!t.hasText("Skip for now"));
+    try std.testing.expect(t.hasText("You're set"));
+    try t.clickText("Open Unbrowse");
+    t.settle(1);
     try std.testing.expect(t.hasText("Online"));
     try std.testing.expect(t.hasText("My routes"));
     try std.testing.expect(a.screen == .access);
@@ -2645,7 +2660,7 @@ test "the connect screen lists the clients found, each ticked, and sends the tic
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
     defer t.deinit();
     t.settle(1);
-    try std.testing.expect(t.hasText("Connect your agents"));
+    try std.testing.expect(t.hasText("Connect your AI apps"));
     try std.testing.expect(t.hasText("Claude Code"));
     try std.testing.expect(t.hasText("Claude Desktop"));
     try std.testing.expect(t.hasText("Cursor"));
@@ -2684,7 +2699,7 @@ test "after the node answers, each row says what happened in plain words" {
     // The node now says Claude Code is connected: the screen stays for the owner to read the rows.
     putClients(a, "{\"clients\":[{\"id\":\"claude_code\",\"name\":\"Claude Code\",\"found\":true,\"connected\":true,\"path\":\"p\"},{\"id\":\"claude_desktop\",\"name\":\"Claude Desktop\",\"found\":true,\"connected\":true,\"path\":\"q\"},{\"id\":\"cursor\",\"name\":\"Cursor\",\"found\":true,\"connected\":false,\"path\":\"r\"}]}");
     t.settle(1);
-    try std.testing.expect(t.hasText("Connect your agents"));
+    try std.testing.expect(t.hasText("Connect your AI apps"));
     try std.testing.expect(t.hasText("Connected"));
     try std.testing.expect(t.hasText("Connected: quit and reopen Claude Desktop"));
     try std.testing.expect(t.hasText("Cursor's config file isn't valid JSON, so nothing was changed."));
@@ -2694,10 +2709,14 @@ test "after the node answers, each row says what happened in plain words" {
     try t.clickText("Next");
     t.settle(1);
     try std.testing.expect(t.hasText("Use ChatGPT or Claude on the web?"));
-    try std.testing.expect(!t.hasText("Connect your agents"));
+    try std.testing.expect(!t.hasText("Connect your AI apps"));
     try t.clickText("Not now");
     t.settle(1);
     try std.testing.expect(!t.hasText("Use ChatGPT or Claude on the web?"));
+    // Setting up closes on You're set, with the first thing to try, and Open Unbrowse goes to the window.
+    try std.testing.expect(t.hasText("You're set"));
+    try t.clickText("Open Unbrowse");
+    t.settle(1);
     try std.testing.expect(t.hasText("Online"));
     try std.testing.expect(!a.connectDue());
 }
@@ -2718,7 +2737,7 @@ test "a connect the node refuses shows its words on the screen and leaves the ro
     answer(a, .agent_connect, false, "You said no to changing your agents' files.", arena.allocator());
     t.settle(1);
     try std.testing.expect(t.hasText("You said no to changing your agents' files."));
-    try std.testing.expect(t.hasText("Connect your agents"));
+    try std.testing.expect(t.hasText("Connect your AI apps"));
     // Still there to press again.
     try t.clickText("Connect");
     try std.testing.expectEqualStrings("agent_connect {\"clients\":[\"claude_code\",\"claude_desktop\",\"cursor\"]}", a.store.lastLog());
@@ -2735,14 +2754,17 @@ test "with no agent found the connect screen says so in a line and goes on to Ch
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
     defer t.deinit();
     t.settle(1);
-    try std.testing.expect(t.hasText("No agent found on this Mac yet."));
+    try std.testing.expect(t.containsText("No AI app was found on this computer"));
     try std.testing.expect(!t.hasText("Connect"));
     try t.clickText("Next");
     t.settle(1);
     try std.testing.expect(t.hasText("Use ChatGPT or Claude on the web?"));
     try t.clickText("Not now");
     t.settle(1);
-    try std.testing.expect(!t.hasText("Connect your agents") and !t.hasText("Use ChatGPT or Claude on the web?"));
+    try std.testing.expect(!t.hasText("Connect your AI apps") and !t.hasText("Use ChatGPT or Claude on the web?"));
+    try std.testing.expect(t.hasText("You're set"));
+    try t.clickText("Open Unbrowse");
+    t.settle(1);
     try std.testing.expect(t.hasText("Online"));
 }
 
@@ -2806,13 +2828,18 @@ test "the first run's web step turns the address on, then gives it with Claude's
     try std.testing.expect(t.containsText("Business, Enterprise and Edu"));
     try std.testing.expect(!t.hasText("Click +, then Add custom connector."));
     snap(&t, "test-connect-web-chatgpt");
-    // A sign-in can be let ask again, for an owner who comes back to it later.
-    try t.clickText("Adding it now? Let a sign-in ask");
-    try std.testing.expectEqualStrings("remote_set {\"on\":true}", a.store.lastLog());
-    try t.clickText("Done");
+    // The node can be linked to the owner's Unbrowse account instead, so ChatGPT and Claude signed in to Unbrowse reach
+    // it with no address to paste; it lets a sign-in ask too, for an owner who comes back to it later.
+    try t.clickText("Link to my Unbrowse account");
+    try std.testing.expectEqualStrings("remote_link {}", a.store.lastLog());
+    try t.clickText("Next");
     t.settle(1);
     try std.testing.expect(!a.connectDue());
-    // Done lands on the home screen, Agents, which holds the same panel.
+    try std.testing.expect(t.hasText("You're set"));
+    try std.testing.expect(t.hasText(@import("screens/onboarding.zig").try_this));
+    try t.clickText("Open Unbrowse");
+    t.settle(1);
+    // Open Unbrowse lands on the home screen, Agents, which holds the same panel.
     try std.testing.expectEqual(@import("app.zig").Screen.access, a.screen);
     try std.testing.expect(t.hasText("ChatGPT and Claude on the web"));
     try std.testing.expect(t.hasText("Address on"));
@@ -2891,6 +2918,9 @@ test "the window stands the move, the terms, signing in and Connect in that orde
     putClients(a, clients_found);
     try std.testing.expectEqual(Front.connect, shell.front(a));
     a.dismissConnect();
+    // Setting up closes on You're set; past it, the normal screens.
+    try std.testing.expectEqual(Front.done, shell.front(a));
+    a.onboardFinish();
     try std.testing.expectEqual(Front.none, shell.front(a));
 }
 
@@ -2936,4 +2966,130 @@ test "the agent access screen lists the same clients with Connect and Undo, and 
     answer(a, .agent_undo, true, "{\"restored\":[{\"id\":\"cursor\",\"name\":\"Cursor\",\"path\":\"/Users/x/.cursor/mcp.json\"}]}", arena.allocator());
     t.settle(1);
     try std.testing.expect(t.hasText("Put back Cursor."));
+}
+
+const setup_left = "{\"steps\":[{\"id\":\"terms\",\"done\":false,\"optional\":false,\"said\":\"this node stays off the peer network until its owner acknowledges terms 2026-11-01, which the Unbrowse app asks for when it opens\",\"next\":{\"tool\":\"unbrowse_setup\",\"args\":{\"do\":\"accept_terms\"}}}," ++
+    "{\"id\":\"apps\",\"done\":true,\"optional\":true,\"said\":\"connected: Claude Code and Codex\",\"next\":null}," ++
+    "{\"id\":\"sites\",\"done\":false,\"optional\":true,\"said\":\"no site's sign-in kept yet\",\"next\":{\"tool\":\"unbrowse_setup\",\"args\":{\"do\":\"connect_site\"}}}],\"left\":[\"terms\"]}";
+const setup_done = "{\"steps\":[{\"id\":\"terms\",\"done\":true,\"optional\":false,\"said\":\"terms 2026-11-01 acknowledged\",\"next\":null}],\"left\":[]}";
+
+test "the Agents screen shows the node's own setup list while anything is left, and nothing once all is done" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.setup_status, setup_left);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1500 });
+    defer t.deinit();
+    a.go(.access);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Your setup"));
+    try std.testing.expect(t.hasText("1 step left"));
+    try std.testing.expect(t.hasText("Terms") and t.hasText("Agent apps") and t.hasText("Sites"));
+    try std.testing.expect(t.containsText("which the Unbrowse app asks for when it opens"));
+    try std.testing.expect(t.containsText("never ask you to type a command"));
+    snap(&t, "test-agents-setup");
+    a.store.put(.setup_status, setup_done);
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Your setup"));
+}
+
+test "a site is connected from the Agents screen by its host, its sign-in taken from the owner's own browser" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.sessions, "[{\"host\":\"news.ycombinator.com\",\"cookies\":3,\"updated\":1}]");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1800 });
+    defer t.deinit();
+    a.go(.access);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Sites your agents can use"));
+    try std.testing.expect(t.containsText("Connected: news.ycombinator.com"));
+    try t.clickText("github.com"); // the field's placeholder
+    t.typeText("https://GitHub.com/settings");
+    try t.clickText("Connect site");
+    // The host alone, as a site is named: the node reads only that site's cookies.
+    try std.testing.expectEqualStrings("import_session {\"host\":\"github.com\"}", a.store.lastLog());
+    // A site that didn't connect says why under its own field, and nowhere else.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    a.done(.{ .tag = .site_connect, .label = "site_connect", .ok = false, .text = "no cookies for github.com in your browsers", .arena = arena.allocator() });
+    t.settle(1);
+    try std.testing.expect(t.containsText("no cookies for github.com in your browsers"));
+    try std.testing.expectEqual(@as(usize, 0), a.err.len);
+    snap(&t, "test-agents-sites");
+}
+
+test "setting up a new node goes step by step, its stepper filling and each step sliding in from the way it goes" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, settings_new);
+    a.store.put(.terms_text, terms_text);
+    a.store.put(.link_status, unlinked);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
+    defer t.deinit();
+    t.settle(1);
+    // Welcome first: what Unbrowse does for the owner and how long setting up takes, with the steps ahead.
+    try std.testing.expect(t.hasText("Let your AI use any website"));
+    try std.testing.expect(t.containsText("about two minutes"));
+    for ([_][]const u8{ "Welcome", "Terms", "Sign in", "Your AI apps", "ChatGPT and Claude", "Done" }) |step| try std.testing.expect(t.hasText(step));
+    snap(&t, "test-onboard-welcome");
+    try t.clickText("Get started");
+    t.frame();
+    // The terms arrive moving, from the right, and come to rest still: nothing animates once settled.
+    try std.testing.expect(t.ctx.animating);
+    const early = t.findText("The short version").?.x;
+    t.settle(2);
+    try std.testing.expect(early > t.findText("The short version").?.x + 4);
+    try std.testing.expect(!t.ctx.animating);
+    try std.testing.expect(t.hasText("\u{2713}"));
+    snap(&t, "test-onboard-terms");
+    // Back goes back to Welcome, from the left.
+    try t.clickText("Back");
+    t.settle(2);
+    try std.testing.expect(t.hasText("Let your AI use any website"));
+    try std.testing.expectEqual(@as(f32, -1), a.onboard_dir);
+    try t.clickText("Get started");
+    t.settle(2);
+    try t.clickText("Agree and continue");
+    try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
+    a.store.put(.settings, canned[1][1]);
+    t.settle(2);
+    // Signing in is a step of its own, with an ordinary way past it.
+    try std.testing.expect(t.hasText("Sign in to Unbrowse"));
+    snap(&t, "test-onboard-sign-in");
+    try t.clickText("Skip for now");
+    t.settle(2);
+    try std.testing.expect(!a.signInDue());
+}
+
+test "the last step of setting up gives the first thing to try, ready to copy" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.new_node = true;
+    a.finish_due = true;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    t.settle(2);
+    try std.testing.expect(t.hasText("You're set"));
+    try std.testing.expect(t.hasText(@import("screens/onboarding.zig").try_this));
+    snap(&t, "test-onboard-done");
+    try t.clickText("Copy");
+    try std.testing.expectEqualStrings(@import("screens/onboarding.zig").try_this, t.clipboard.items);
+    try t.clickText("Open Unbrowse");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Online"));
 }

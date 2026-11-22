@@ -11,7 +11,7 @@ export type InputSchema = { type: "object"; properties: Record<string, Record<st
 export type ToolSpec = { name: string; description: string; inputSchema: InputSchema; needsOneOf: string[][] };
 
 /** The agent primitives, each by the name the adapters' `include` takes: its tool's without `unbrowse_`. */
-export type ToolName = "search" | "do" | "walk" | "browse" | "challenge" | "observe" | "logins" | "open" | "call" | "inspect" | "judge" | "whoami" | "report";
+export type ToolName = "search" | "do" | "walk" | "browse" | "challenge" | "observe" | "logins" | "open" | "call" | "inspect" | "judge" | "whoami" | "setup" | "report";
 
 /** Every agent primitive as a tool, in the node's order. */
 export const TOOLS: Record<ToolName, ToolSpec> = {
@@ -85,6 +85,12 @@ export const TOOLS: Record<ToolName, ToolSpec> = {
     name: "unbrowse_whoami",
     description: "This key's name, address and node; the node's browser (present|missing|installing; browser_fetch: fetched when a goal needs it); owner, can unbrowse_browse's ask_owner reach them: watching (a window open), can_open (the node opens one), off (kept off this node: refused). Call first to check you reach the node you mean.",
     inputSchema: { type: "object", properties: {}, required: [] },
+    needsOneOf: [],
+  },
+  setup: {
+    name: "unbrowse_setup",
+    description: "This node's setup, step by step (next). do: one step; the person says yes on their screen first. Hand them person, never a command.",
+    inputSchema: { type: "object", properties: { do: { type: "string", enum: ["accept_terms", "sign_in", "connect_apps", "web", "connect_site"] }, host: { type: "string" } }, required: [] },
     needsOneOf: [],
   },
   report: {

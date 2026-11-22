@@ -577,6 +577,7 @@ class ClientTest(unittest.TestCase):
             "cards": node.cards,
             "call": lambda: node.call("hn-search", {"q": "x"}),
             "whoami": node.whoami,
+            "setup": lambda: node.setup("connect_site", "github.com"),
             "report": lambda: node.report("wrong_data", "x", "x", "y"),
             "judge": lambda: node.judge("hn-search", "right"),
         }
