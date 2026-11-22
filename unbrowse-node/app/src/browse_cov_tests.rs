@@ -653,8 +653,13 @@ mod more {
         crate::browsers::for_this_test(None);
         let said = act(&args(&["snapshot"]), Some(site), "agent", session).unwrap_err();
         assert_eq!(said, crate::browsers::missing());
-        crate::browsers::for_this_test(Some("/bin/true".into()));
         let _ = home;
+        if crate::browse::binary().is_ok() {
+            // A machine with the browser program installed (CI's macOS runner): there is no missing program to say.
+            return;
+        }
+        // A browser named by a file that exists on every machine: this test's own program.
+        crate::browsers::for_this_test(Some(std::env::current_exe().unwrap().to_string_lossy().into_owned()));
         let said = act(&args(&["snapshot"]), Some(site), "agent", session).unwrap_err();
         assert!(said.contains("the node's browser program isn't installed"), "{said}");
     }
