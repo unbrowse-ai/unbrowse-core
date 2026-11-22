@@ -501,6 +501,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
