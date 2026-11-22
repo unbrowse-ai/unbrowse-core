@@ -1215,6 +1215,11 @@ class RemoteAnswersResult(_RemoteAnswersResultRequired, total=False):
     since: int
 
 
+class RemoteLinkResult(TypedDict):
+    url: str
+    opened: bool
+
+
 class _ReportArgsRequired(TypedDict):
     kind: Literal["wrong_data", "false_success", "failed", "slow", "confusing", "other"]
     summary: str
@@ -2240,6 +2245,10 @@ class OwnerCommands:
     def remote_key_create(self, name: Optional[str] = None) -> NewRemoteKey:
         """Makes a remote key for the gateway, which opens this node only through it, and answers its token once with how an MCP client uses it."""
         return self.command("remote_key_create", _args({}, name=name))
+
+    def remote_link(self) -> RemoteLinkResult:
+        """Links this node to the owner's Unbrowse account, so ChatGPT and Claude signed in to Unbrowse reach it with no address to paste: turns the address on if it is off, lets a sign-in ask, and opens the gateway's link page in the owner's browser (url, opened). The node asks the owner before it is linked."""
+        return self.command("remote_link")
 
     def remote_revoke(self) -> Remote:
         """Revokes every remote key for the gateway."""

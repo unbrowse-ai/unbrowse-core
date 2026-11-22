@@ -772,7 +772,7 @@ async fn keep_once_confirmed(keys: Option<&(dyn unbrowse_core::KeyStore + Send +
 }
 
 /// Opens `url` in the owner's default browser. A test's node opens nothing: the test is the browser.
-fn open(url: &str) -> std::io::Result<()> {
+pub(crate) fn open(url: &str) -> std::io::Result<()> {
     if cfg!(test) {
         return Err(std::io::Error::other("a test opens no browser"));
     }

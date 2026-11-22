@@ -128,6 +128,11 @@ pub const App = struct {
     /// settings (`seed`).
     dev_buy_field: ui.TextBuffer = .{},
     dev_buy_seen: Text = .{},
+    /// Agents: the site the owner types to connect (its sign-in taken from their own browser), and the one last sent.
+    site_field: ui.TextBuffer = .{},
+    site_sent: Text = .{},
+    /// Why the last site didn't connect, shown under the field that asked, never in another panel.
+    site_err: Text = .{},
     /// The Money screen's Advanced fold, and Settings' Security fold: closed until the owner opens them.
     money_advanced: bool = false,
     security_open: bool = false,
@@ -223,7 +228,7 @@ pub const App = struct {
             .hands => &.{.hands},
             .routes => &.{ .routes, .routes_on_chain, .agents_list, .wallet, .share_status },
             .activity => &.{.activity},
-            .access => &.{ .agents_list, .money, .remote_status },
+            .access => &.{ .agents_list, .money, .remote_status, .setup_status, .sessions },
             .wallet => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .coin_holdings, .owner_nodes, .listings_to_sign },
             .vault => &.{ .sessions, .vault_list, .vault_cards, .card_limits },
             .board => &.{ .board, .entries, .wallet },
@@ -525,6 +530,10 @@ pub const App = struct {
         const mine = a.answersDialog(d);
         // A node that can't list its agents (an older one) simply has no Connect screen: that is no error to show.
         if (!d.ok and d.tag == .agent_clients) return;
+        if (!d.ok and d.tag == .site_connect) {
+            a.site_err.set(d.text);
+            return;
+        }
         if (!d.ok) {
             // A dialog that took its place isn't told of a failure that isn't its own; the owner still is.
             if (mine or !a.dialog_open) a.fail(d.text) else a.toaster.push(.{ .status = .danger, .title = "That didn't go through", .message = d.text, .duration = 10 });
@@ -533,6 +542,18 @@ pub const App = struct {
         if (mine) a.err.len = 0;
         switch (d.tag) {
             .generic, .settings => {},
+            .site_connect => {
+                a.site_err.len = 0;
+                // The toast holds only what outlives this answer: a fixed title, and the site kept in the window's own state.
+                a.toaster.push(.{ .status = .success, .title = "Site connected: your agents are signed in there as you", .message = a.site_sent.get(), .duration = 6 });
+                a.site_field.clear();
+                a.store.fetch(.sessions);
+                a.store.fetch(.setup_status);
+            },
+            .remote_link => {
+                a.toaster.push(.{ .status = .info, .title = "Sign in on the page that opened", .message = "Use the account you use with Unbrowse in ChatGPT or Claude. Unbrowse asks you here before it links.", .duration = 10 });
+                a.store.fetch(.remote_status);
+            },
             .cash_out => a.toaster.push(.{ .status = .success, .title = cashedOut(d.text), .duration = 4 }),
             .close => if (mine) a.close(),
             .card_limit => {

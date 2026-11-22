@@ -78,6 +78,9 @@ pub fn view(a: *App, c: *ui.Context) void {
             banners(a, c);
             if (a.screen == .activity) activity.view(a, c) else hands_screen.view(a, c);
         } else {
+            // Keyed by the screen, so each screen's boxes are its own: a screen opened rises in whole, never taking the
+            // place of one the screen before had at the same spot in its layout (`look.rise`).
+            ui.key(c, @tagName(a.screen));
             const sc = ui.div(c).column().sizeFull().scrollY().px(28).py(24).gap(18);
             defer sc.end();
             banners(a, c);

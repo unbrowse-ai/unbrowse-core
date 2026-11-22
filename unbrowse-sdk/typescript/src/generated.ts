@@ -1439,6 +1439,10 @@ export interface OwnerCommandTypes {
     args: { name?: string };
     result: NewRemoteKey;
   };
+  remote_link: {
+    args: Record<string, never>;
+    result: { url: string; opened: boolean };
+  };
   remote_revoke: {
     args: Record<string, never>;
     result: Remote;
@@ -2108,6 +2112,11 @@ export abstract class OwnerCommands {
   /** Makes a remote key for the gateway, which opens this node only through it, and answers its token once with how an MCP client uses it. */
   createRemoteKey(name?: string): Promise<NewRemoteKey> {
     return this.command<OwnerResult<"remote_key_create">>("remote_key_create", { name });
+  }
+
+  /** Links this node to the owner's Unbrowse account, so ChatGPT and Claude signed in to Unbrowse reach it with no address to paste: turns the address on if it is off, lets a sign-in ask, and opens the gateway's link page in the owner's browser (url, opened). The node asks the owner before it is linked. */
+  linkAccount(): Promise<{ url: string; opened: boolean }> {
+    return this.command<OwnerResult<"remote_link">>("remote_link");
   }
 
   /** Revokes every remote key for the gateway. */

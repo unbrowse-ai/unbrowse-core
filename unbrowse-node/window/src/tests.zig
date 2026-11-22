@@ -2806,9 +2806,10 @@ test "the first run's web step turns the address on, then gives it with Claude's
     try std.testing.expect(t.containsText("Business, Enterprise and Edu"));
     try std.testing.expect(!t.hasText("Click +, then Add custom connector."));
     snap(&t, "test-connect-web-chatgpt");
-    // A sign-in can be let ask again, for an owner who comes back to it later.
-    try t.clickText("Adding it now? Let a sign-in ask");
-    try std.testing.expectEqualStrings("remote_set {\"on\":true}", a.store.lastLog());
+    // The node can be linked to the owner's Unbrowse account instead, so ChatGPT and Claude signed in to Unbrowse reach
+    // it with no address to paste; it lets a sign-in ask too, for an owner who comes back to it later.
+    try t.clickText("Link to my Unbrowse account");
+    try std.testing.expectEqualStrings("remote_link {}", a.store.lastLog());
     try t.clickText("Done");
     t.settle(1);
     try std.testing.expect(!a.connectDue());
@@ -2936,4 +2937,61 @@ test "the agent access screen lists the same clients with Connect and Undo, and 
     answer(a, .agent_undo, true, "{\"restored\":[{\"id\":\"cursor\",\"name\":\"Cursor\",\"path\":\"/Users/x/.cursor/mcp.json\"}]}", arena.allocator());
     t.settle(1);
     try std.testing.expect(t.hasText("Put back Cursor."));
+}
+
+const setup_left = "{\"steps\":[{\"id\":\"terms\",\"done\":false,\"optional\":false,\"said\":\"this node stays off the peer network until its owner acknowledges terms 2026-11-01, which the Unbrowse app asks for when it opens\",\"next\":{\"tool\":\"unbrowse_setup\",\"args\":{\"do\":\"accept_terms\"}}}," ++
+    "{\"id\":\"apps\",\"done\":true,\"optional\":true,\"said\":\"connected: Claude Code and Codex\",\"next\":null}," ++
+    "{\"id\":\"sites\",\"done\":false,\"optional\":true,\"said\":\"no site's sign-in kept yet\",\"next\":{\"tool\":\"unbrowse_setup\",\"args\":{\"do\":\"connect_site\"}}}],\"left\":[\"terms\"]}";
+const setup_done = "{\"steps\":[{\"id\":\"terms\",\"done\":true,\"optional\":false,\"said\":\"terms 2026-11-01 acknowledged\",\"next\":null}],\"left\":[]}";
+
+test "the Agents screen shows the node's own setup list while anything is left, and nothing once all is done" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.setup_status, setup_left);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1500 });
+    defer t.deinit();
+    a.go(.access);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Your setup"));
+    try std.testing.expect(t.hasText("1 step left"));
+    try std.testing.expect(t.hasText("Terms") and t.hasText("Agent apps") and t.hasText("Sites"));
+    try std.testing.expect(t.containsText("which the Unbrowse app asks for when it opens"));
+    try std.testing.expect(t.containsText("never ask you to type a command"));
+    snap(&t, "test-agents-setup");
+    a.store.put(.setup_status, setup_done);
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Your setup"));
+}
+
+test "a site is connected from the Agents screen by its host, its sign-in taken from the owner's own browser" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.sessions, "[{\"host\":\"news.ycombinator.com\",\"cookies\":3,\"updated\":1}]");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1800 });
+    defer t.deinit();
+    a.go(.access);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Sites your agents can use"));
+    try std.testing.expect(t.containsText("Connected: news.ycombinator.com"));
+    try t.clickText("github.com"); // the field's placeholder
+    t.typeText("https://GitHub.com/settings");
+    try t.clickText("Connect site");
+    // The host alone, as a site is named: the node reads only that site's cookies.
+    try std.testing.expectEqualStrings("import_session {\"host\":\"github.com\"}", a.store.lastLog());
+    // A site that didn't connect says why under its own field, and nowhere else.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    a.done(.{ .tag = .site_connect, .label = "site_connect", .ok = false, .text = "no cookies for github.com in your browsers", .arena = arena.allocator() });
+    t.settle(1);
+    try std.testing.expect(t.containsText("no cookies for github.com in your browsers"));
+    try std.testing.expectEqual(@as(usize, 0), a.err.len);
+    snap(&t, "test-agents-sites");
 }

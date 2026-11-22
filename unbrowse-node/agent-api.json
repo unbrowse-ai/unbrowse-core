@@ -8678,6 +8678,34 @@
       }
     },
     {
+      "command": "remote_link",
+      "description": "Links this node to the owner's Unbrowse account, so ChatGPT and Claude signed in to Unbrowse reach it with no address to paste: turns the address on if it is off, lets a sign-in ask, and opens the gateway's link page in the owner's browser (url, opened). The node asks the owner before it is linked.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "opened": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "url",
+          "opened"
+        ]
+      },
+      "sdk": {
+        "ts": "linkAccount",
+        "py": "remote_link"
+      }
+    },
+    {
       "command": "remote_revoke",
       "description": "Revokes every remote key for the gateway.",
       "input": {
