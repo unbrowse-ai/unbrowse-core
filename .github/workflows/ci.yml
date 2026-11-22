@@ -367,6 +367,19 @@ jobs:
         env:
           RUST_MIN_STACK: "16777216"
         run: cargo test --locked
+      # The CLI's tests that need a browser, in the runner's Chrome, one at a time: upstream's e2e suite, the fork's
+      # tests in Chrome and the node's contract with this browser. coverage.yml runs the same pass measured; a test
+      # in `src/native/unbrowse/tests-not-run.tsv` is skipped there and here, each with why (UNB-208).
+      - name: ffmpeg for the CLI's recording tests
+        run: command -v ffmpeg || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null; }
+      - name: Test the CLI in a real browser
+        working-directory: unbrowse-browser/cli
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: |
+          skips=$(grep -v '^#' src/native/unbrowse/tests-not-run.tsv | cut -f1 | sed 's/^/--skip /' | tr '\n' ' ')
+          # shellcheck disable=SC2086 # one word per skip
+          cargo test --locked --no-fail-fast -- --ignored --test-threads=1 --exact $skips
 
   node:
     permissions:
