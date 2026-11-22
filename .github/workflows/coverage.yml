@@ -485,6 +485,24 @@ jobs:
           name: coverage-summary-${{ steps.tree.outputs.tree }}
           path: ${{ runner.temp }}/summary/
           retention-days: 90
+      # Every gated part this change reaches has a measurement: one with no line run is a job that failed, not a number.
+      - name: Every gated part was measured
+        env:
+          NODE: ${{ needs.scope.outputs.node }}
+          ENGINE: ${{ needs.scope.outputs.engine }}
+        run: |
+          python3 -c '
+          import json, os, sys
+          sys.path.insert(0, ".github/scripts")
+          import promotion_gate as g
+          s = json.load(open(sys.argv[1]))
+          out = {"rust:unbrowse-node"} if os.environ["NODE"] == "false" else set()
+          out |= {"rust:browser-core", "rust:browser-cli"} if os.environ["ENGINE"] == "false" else set()
+          missing = [p for p in g.GATED_PARTS if p not in out and not g._measured(s["parts"].get(p))]
+          for p in missing:
+              print(f"::error::coverage: {p} UNMEASURED")
+          sys.exit(1 if missing else 0)
+          ' "$RUNNER_TEMP/summary/coverage-summary.json"
 
   ratchet:
     # The check that blocks a pull request (UNB-208; Lewis, 18 Nov 2026: a hard block, not a report). It refuses when a
@@ -561,6 +579,30 @@ jobs:
           name: coverage-ratchet
           path: ${{ runner.temp }}/ratchet/
           retention-days: 14
+
+  # The one line a person or an agent watching the run looks for (UNB-235): every coverage job passed or was left out by
+  # the scope job, the report measured every gated part it reached, and on a pull request the ratchet passed.
+  verdict:
+    needs: [scope, rust-node, rust-browser, sdk-typescript, sdk-python, settlement, window, report, ratchet, behaviour]
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled()) }}
+    permissions: {}
+    name: Coverage verdict
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Every coverage job passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          bad=$(jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key' <<< "$RESULTS")
+          [ -z "$bad" ] || { echo "::error::coverage jobs that did not pass: $bad"; exit 1; }
+          [ "$(jq -r .report.result <<< "$RESULTS")" = success ] || { echo "::error::the report did not run"; exit 1; }
+          if [ "$EVENT" = pull_request ]; then
+            [ "$(jq -r .ratchet.result <<< "$RESULTS")" = success ] || { echo "::error::the ratchet did not run"; exit 1; }
+          fi
+          echo "COVERAGE_OK event=$EVENT sha=${GITHUB_SHA::8}"
 
   behaviour:
     # Behaviour coverage (.github/scripts/behaviour_coverage.py): of the lines this pull request adds or changes on the

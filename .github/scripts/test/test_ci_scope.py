@@ -82,7 +82,9 @@ class ScopeTest(unittest.TestCase):
         outputs = jobs["scope"]["outputs"]
         self.assertEqual(set(outputs), set(module.JOBS) | {f"{job}-key" for job in module.READS})
         gated = {name: job for name, job in jobs.items() if "needs.scope" in str(job.get("if", ""))}
-        self.assertEqual(set(gated), {"settlement", "coins-spec", "engine", "node", "elsewhere", "window"})
+        self.assertEqual(set(gated), {"settlement", "coins-spec", "engine", "node", "lint", "elsewhere", "window"})
+        # The node's lint runs exactly when its tests do (UNB-235: beside them, not before them).
+        self.assertEqual(gated["lint"]["if"], gated["node"]["if"])
         for name, job in gated.items():
             self.assertEqual(job["needs"], "scope", name)
             # A scope job that failed runs the long job rather than leaving it out.
