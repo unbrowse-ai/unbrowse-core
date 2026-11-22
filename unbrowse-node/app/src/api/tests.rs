@@ -109,7 +109,8 @@ fn a_node_without_its_browser_says_so() {
     assert_eq!(r["browser"], "missing", "{r}");
     assert!(r["missing"].as_array().unwrap().contains(&json!("program")), "{r}");
     assert_eq!((r["install"].clone(), r["fetch"].clone()), (json!("unbrowse browser install"), json!(false)), "{r}");
-    assert!(r["error"].as_str().unwrap().contains("unbrowse browser install"), "{r}");
+    // The words name the app's way to get it; `install` still names the command, for a script that runs it itself.
+    assert!(r["error"].as_str().unwrap().contains("Download Chrome for Testing") && !r["error"].as_str().unwrap().contains("unbrowse browser install"), "{r}");
 
     let (n, h) = (node.clone(), headers.clone());
     let (_, Json(m)) = rt.block_on(async move {
@@ -2545,7 +2546,7 @@ fn every_primitive_answers_alike_over_http_and_mcp() {
     let (status, Json(said)) = rt.block_on(answer_http(&PRIMITIVES[0], node.clone(), stale, HashMap::new(), HashMap::new(), b""));
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let said = said["error"].as_str().unwrap();
-    assert!(said.starts_with("unknown, revoked or expired agent key") && said.contains("unbrowse connect") && said.contains("Agent access"), "{said}");
+    assert!(said.starts_with("unknown, revoked or expired agent key") && said.contains("Agents, Connect") && said.contains("Agents, Add agent"), "{said}");
 }
 
 /// Each MCP client gets its own session at initialize, and its tools run in it: two clients on one key browse in
@@ -2616,9 +2617,11 @@ fn an_evals_reply_says_its_own_requests_are_never_learned() {
 /// argument away: each tool keeps every property it takes, each with its type, and the same required list.
 /// 21 Nov 2026: the list was 20 932 bytes against 18 000, red on staging; cut to 20 209 (the checkout's hold is told in
 /// the card fill's reply and each refusal, not here) and the ceiling set just above it, so it can only shrink again.
+/// 22 Nov 2026: raised to 20 900 for one new tool, unbrowse_setup (an agent sets the node up without a terminal), in
+/// the fewest words it takes; a loosened gate, so its PR asks the owner to countersign it.
 #[test]
 fn the_tool_list_stays_small_and_keeps_every_argument() {
-    const TOOLS_LIST_MAX: usize = 20_500;
+    const TOOLS_LIST_MAX: usize = 20_900;
     let reply = json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": tools() } });
     let bytes = serde_json::to_string(&reply).unwrap().len();
     assert!(bytes <= TOOLS_LIST_MAX, "tools/list is {bytes} bytes, over {TOOLS_LIST_MAX}: say the same in fewer words");
@@ -2635,6 +2638,7 @@ fn the_tool_list_stays_small_and_keeps_every_argument() {
         ("unbrowse_inspect", &["route_id"], &["route_id"]),
         ("unbrowse_judge", &["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], &["route_id", "verdict"]),
         ("unbrowse_whoami", &[], &[]),
+        ("unbrowse_setup", &["do", "host"], &[]),
         ("unbrowse_report", &["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], &["kind", "summary", "expected", "got"]),
     ];
     let listed = tools();
