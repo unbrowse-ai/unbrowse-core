@@ -7664,14 +7664,31 @@ fn unnamed(values: impl Iterator<Item = String>) -> Vec<String> {
 /// does: a site says back what it was given to use (the search it ran, the message it posted, the price it set), in
 /// the answer to the call that sent it or on the socket after, and never what it was given to check. A value nothing
 /// says back whole is kept secret, so no default of it is kept; a field the page itself marks secret already is.
+/// The account a vault login was sent with is not: the site checks it with the password, but it names who signs in,
+/// the vault keeps the password and not it, and a sign-in can't be typed again without it (`setup::read`). This only
+/// reads a field the page shows as typed: a PIN or a code box beside the password is one the page hides, and stays secret.
 fn kept_secret(session: &unbrowse_learn::session::Session, value: &str, after: f64, until: f64) -> bool {
     use unbrowse_learn::trace::carries_whole;
+    if sent_beside_a_login(session, value, after, until) {
+        return false;
+    }
     let sent_and_answered = (0..session.trace.exchanges.len()).any(|i| {
         let (e, t) = (&session.trace.exchanges[i], session.time_of(i));
         t >= after && t <= until && carries(e, &[value.to_string()]) && e.response_body.as_deref().is_some_and(|b| carries_whole(b, value))
     });
     let framed = session.sockets.iter().any(|f| f.kind == "received" && f.t >= after && f.t <= until && f.data.as_deref().is_some_and(|d| carries_whole(d, value)));
     !sent_and_answered && !framed
+}
+
+/// Whether `value`, typed at `after`, went out in the same request as a login the vault typed: the record writes the
+/// login's vault name where its password went, so the request carries both.
+fn sent_beside_a_login(session: &unbrowse_learn::session::Session, value: &str, after: f64, until: f64) -> bool {
+    let logins: Vec<String> = session.actions.iter().filter(|a| a.secret).filter_map(|a| a.value.clone()).filter(|v| crate::vault::is_ref(v) && *v != value).collect();
+    !logins.is_empty()
+        && (0..session.trace.exchanges.len()).any(|i| {
+            let (e, t) = (&session.trace.exchanges[i], session.time_of(i));
+            t >= after && t <= until && carries(e, &[value.to_string()]) && carries(e, &logins)
+        })
 }
 
 /// Routes that match an agent's words, best first (`rank`): by what they do, their site, their path and the fields their
@@ -12659,6 +12676,30 @@ $(document).ready(function() {
         let session = unbrowse_learn::session::Session::from_log(&log).unwrap();
         assert!(kept_secret(&session, "553201", 1.0, f64::INFINITY), "a code the site only checked");
         assert!(!kept_secret(&session, "699", 2.0, f64::INFINITY), "a price the site set and said back");
+    }
+
+    /// A sign-in's answer says back neither the username nor the password, but the username went out with the vault's
+    /// login: it is the account that signs in, and the sign-in read from the walk types it again.
+    #[test]
+    fn the_account_sent_with_a_vault_login_is_no_secret() {
+        let ex = |t: f64, post: &str| {
+            format!(
+                r#"{{"type":"exchange","t":{t},"resourceType":"XHR","entry":{{"request":{{"method":"POST","url":"https://id.shop.example/login","headers":[{{"name":"Content-Type","value":"application/json"}}],"postData":{{"mimeType":"application/json","text":{}}}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"application/json","text":"{{\"session\":{{\"active\":true}}}}"}}}}}}}}"#,
+                serde_json::to_string(post).unwrap()
+            )
+        };
+        let fill = |t: f64, field: &str, value: &str, secret: bool| format!(r#"{{"type":"action","t":{t},"action":"fill","selector":"@e1","field":"{field}","value":"{value}","secret":{secret}}}"#);
+        let log = [
+            fill(1.0, "identifier", "QuietOtter42", false),
+            fill(1.1, "password", "vault:shop.example:me@mail.example", true),
+            ex(1.5, r#"{"identifier":"QuietOtter42","password":"vault:shop.example:me@mail.example"}"#),
+            fill(2.0, "code", "553201", false),
+            ex(2.5, r#"{"code":"553201"}"#),
+        ]
+        .join("\n");
+        let session = unbrowse_learn::session::Session::from_log(&log).unwrap();
+        assert!(!kept_secret(&session, "QuietOtter42", 1.0, f64::INFINITY), "the account sent with the login");
+        assert!(kept_secret(&session, "553201", 2.0, f64::INFINITY), "a code sent on its own is still one the site only checked");
     }
 
     /// SISTIC's walk: an ad conversion carried the page's address and title, and outscored the site's own search.
