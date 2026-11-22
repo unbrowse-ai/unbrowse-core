@@ -971,10 +971,12 @@ pub(super) fn signed_in(url: &str, inputs: &HashMap<String, String>) -> bool {
 /// something, `how: preview` (UNB-280). The goal stops at a preview and tries no other entry; its outcome and `next`
 /// (the call that runs that entry's body) lead the reply.
 pub(super) fn network_reply(entry: Value, result: Value) -> Value {
-    if !super::call::previewed(&result) {
-        return json!({ "how": "network", "entry": entry, "result": result });
-    }
-    let mut said = json!({ "how": "preview", "outcome": result["outcome"], "outcome_from": result["outcome_from"], "next": result["next"], "entry": entry });
+    let mut said = if super::call::previewed(&result) {
+        json!({ "how": "preview", "outcome": result["outcome"], "outcome_from": result["outcome_from"], "next": result["next"], "entry": entry })
+    } else {
+        json!({ "how": "network", "entry": entry })
+    };
+    // A flagged route's warning leads the reply, previewed or run (UNB-280).
     if result["warning"].is_string() {
         said["warning"] = result["warning"].clone();
     }
