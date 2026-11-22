@@ -128,6 +128,10 @@ def main(argv):
     for a, b in zip(frames, frames[1:]):
         if a["s"] == 8 and b["s"] in (9, 10, 15):
             stop = next_ev_t(b["t"])
+            # Live, the next keys go through the panel (no "ev" mark): the result's measure ends where its state does.
+            left = first(frames, b["t"], lambda f: f["s"] != b["s"], stop)
+            if left:
+                stop = min(stop, left["t"] - 0.001)
             seg = [f for f in frames if b["t"] <= f["t"] <= stop]
             h_end = settled_at(frames, a["t"], stop)
             fade_end = first(seg, b["t"], lambda f: f["fade"] >= 0.999)

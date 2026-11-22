@@ -13,4 +13,5 @@ test {
     _ = @import("panel_tests.zig");
     _ = @import("focus.zig");
     _ = @import("linux.zig");
+    _ = @import("node_tests.zig");
 }
