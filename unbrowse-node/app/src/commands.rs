@@ -606,6 +606,15 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         },
     },
     OwnerCommand {
+        name: "remote_link",
+        description: "Links this node to the owner's Unbrowse account, so ChatGPT and Claude signed in to Unbrowse reach it with no address to paste: turns the address on if it is off, lets a sign-in ask, and opens the gateway's link page in the owner's browser (url, opened). The node asks the owner before it is linked.",
+        input: none,
+        returns: || json!({ "type": "object", "properties": { "url": s(), "opened": yes() }, "required": ["url", "opened"] }),
+        sdk_ts: "linkAccount",
+        sdk_py: "remote_link",
+        run: |_, _| Box::pin(async move { out(tokio::task::spawn_blocking(crate::remote::link_account).await.map_err(|e| e.to_string())??) }),
+    },
+    OwnerCommand {
         name: "setup_status",
         description: "This node's setup as one list, the same an agent reads with unbrowse_setup: the terms, signing in, the agent apps on this machine, the address for ChatGPT and Claude on the web, the sites it holds a sign-in for, and whether an agent has called it. Each step: done, optional, a line saying where it stands, and the unbrowse_setup call that does it; left names the steps setup still needs.",
         input: none,
@@ -1885,6 +1894,7 @@ mod tests {
         // `hands_stop` below would stop the picture `hands::tests` keeps running.
         let _one = crate::hands::WATCH_FOR_TEST.locked();
         const UNEXERCISED: &[(&str, &str)] = &[
+            ("remote_link", "turns the remote on and opens the owner's browser at the gateway's link page: remote.rs tests what it is made of (own_for_sign_in, account_link, expect_sign_in)"),
             ("agent_clients", "reads the owner's real MCP client configs: connect.rs tests it on a made-up home, scripts/install-e2e.sh against a running node"),
             ("agent_connect", "starts `unb mcp` and writes client configs: connect.rs tests (connect_writes_each_client_and_keeps_everything_else) and scripts/install-e2e.sh"),
             ("agent_connect_undo", "puts back what agent_connect wrote: connect.rs tests (undo_puts_every_file_back) and scripts/install-e2e.sh"),

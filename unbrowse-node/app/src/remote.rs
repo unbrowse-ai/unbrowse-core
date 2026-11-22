@@ -59,7 +59,7 @@ pub const PUBLIC_TOOLS: [&str; 5] = ["unbrowse_do", "unbrowse_search", "unbrowse
 pub const GET_UNBROWSE: &str = "https://unbrowse.ai/#install";
 /// What a public peer answers for anything it doesn't do. It names the page to install from, never a command: the
 /// agent asking may have no terminal (ChatGPT or Claude on the web), and its person needs none (`said_to_agents`).
-pub const NEEDS_OWN_NODE: &str = "needs the person's own Unbrowse: this is a public Unbrowse peer, which only calls routes, with no browser and no sign-in. Give the person https://unbrowse.ai/#install: they install the Unbrowse app on their computer, and its Agents screen connects it to this app, browser and logins included. Then ask again";
+pub const NEEDS_OWN_NODE: &str = "needs the person's own Unbrowse: this is a public Unbrowse peer, which only calls routes, with no browser and no sign-in. Give the person https://unbrowse.ai/#install: they install the Unbrowse app on their computer and sign in there with the same Unbrowse account, and it links itself to this app, browser and logins included. Then ask again";
 
 /// What an agent hands its person when what it asked needs their own node (`person` beside `NEEDS_OWN_NODE`, type
 /// `ForPerson`): a link to open, and the words to say with it.
@@ -67,7 +67,7 @@ pub fn needs_own_node_person() -> serde_json::Value {
     serde_json::json!({
         "kind": "link",
         "url": GET_UNBROWSE,
-        "say": "Install Unbrowse on your computer from this link. Its Agents screen connects it to this app, and then I can use your browser and the sites you're signed in to.",
+        "say": "Install Unbrowse on your computer from this link and sign in there with the same Unbrowse account. It links itself, and then I can use your browser and the sites you're signed in to.",
     })
 }
 /// What a public peer's key may spend a day for all of its callers together (graph `param.gateway.spend_per_day`).
@@ -550,6 +550,23 @@ pub fn own_for_sign_in(site: &str) -> Option<String> {
     let r = if r.on { r } else { turn_on_as(site, false).ok()? };
     expect_sign_in().ok()?;
     r.peer()
+}
+
+/// `remote_link`: links this node to the owner's Unbrowse account for apps signed in to the gateway's shared /mcp
+/// (ChatGPT, Claude), for a node signed in already or one whose first sign-in didn't link it: the address turned on if it
+/// is off, a sign-in let ask, and the gateway's link page (`account_link`) opened in the owner's browser, where they sign
+/// in with that account. The node asks them in its own dialog before it is linked.
+pub fn link_account() -> Result<Value, String> {
+    if Remote::load().public {
+        return Err("a public peer is no one's to link".into());
+    }
+    if !Remote::load().on {
+        set(true, None)?;
+    }
+    expect_sign_in()?;
+    let url = Remote::load().account_link().ok_or("this node has no address at a gateway yet")?;
+    let opened = crate::link::open(&url).is_ok();
+    Ok(json!({ "url": url, "opened": opened }))
 }
 
 /// Lets a sign-in through the gateway ask the owner for the next `SIGN_IN_OPEN`, until one is allowed. Only the owner

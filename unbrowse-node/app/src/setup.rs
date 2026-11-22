@@ -103,7 +103,7 @@ pub fn status(node: &Arc<Node>) -> Value {
         "sites",
         !sites.is_empty(),
         true,
-        if sites.is_empty() { "no site's sign-in kept yet: connect_site takes the person's own".into() } else { format!("signed in on {}", names(&sites.iter().map(String::as_str).collect::<Vec<_>>())) },
+        if sites.is_empty() { "no site connected yet".into() } else { format!("signed in on {}", names(&sites.iter().map(String::as_str).collect::<Vec<_>>())) },
         Some("connect_site"),
     ));
 
