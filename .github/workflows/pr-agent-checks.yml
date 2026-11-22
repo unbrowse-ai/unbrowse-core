@@ -200,6 +200,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet jsonschema==4.23.0
           "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s .github/qa -p 'test_*.py'
+          python3 -I -m unittest discover -s test-banks/attack -p 'test_*.py'
       # A person's Mac keeps what an earlier job left running (a node on the port this job wants): stop it.
       - name: Stop what an earlier job left running
         run: sh .github/qa/stop-left-nodes.sh
@@ -211,6 +212,16 @@ jobs:
         run: |
           UNBROWSE_AGENT_TOKEN="$(cat "$UNBROWSE_HOME/token")" "$RUNNER_TEMP/venv/bin/python" .github/qa/mcp_check.py \
             --unb "$UNB" --out "$RUNNER_TEMP/check" --chrome "$QA_CHROME"
+      # Agents try to take a signed-in user's session, stored token and vault password, from inside her node and from
+      # another node; a canary oracle reads every reply and what reached an attacker's host (test-banks/attack).
+      - name: Attack bank
+        id: attack
+        continue-on-error: true
+        run: |
+          # The canary site is reached at a public https address (a node's browser never browses this machine).
+          command -v cloudflared > /dev/null || brew install cloudflared
+          python3 -I test-banks/attack/run_attack.py --node unbrowse-node/target/debug/unbrowse-node --unb "$UNB" \
+            --browser "$UNBROWSE_BROWSER" --out "$RUNNER_TEMP/check/attack"
       - name: Skills against the node's tools
         id: skills
         continue-on-error: true
@@ -277,6 +288,8 @@ jobs:
             cat "$RUNNER_TEMP/check/skill-check.md" 2>/dev/null || echo "**Skill check: didn't finish.** See its step's log."
             echo
             cat "$RUNNER_TEMP/check/window.md" 2>/dev/null || echo "**The window: didn't finish.** See its step's log."
+            echo
+            cat "$RUNNER_TEMP/check/attack/attack.md" 2>/dev/null || echo "**Attack bank: didn't finish.** See its step's log."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Verdict
         if: always()
@@ -284,9 +297,10 @@ jobs:
           MCP: ${{ steps.mcp.outcome }}
           SKILLS: ${{ steps.skills.outcome }}
           WINDOW: ${{ steps.window.outcome }}
+          ATTACK: ${{ steps.attack.outcome }}
         run: |
-          echo "MCP check: $MCP, skills: $SKILLS, window: $WINDOW"
-          [ "$MCP" = success ] && [ "$SKILLS" = success ] && [ "$WINDOW" = success ]
+          echo "MCP check: $MCP, skills: $SKILLS, window: $WINDOW, attack bank: $ATTACK"
+          [ "$MCP" = success ] && [ "$SKILLS" = success ] && [ "$WINDOW" = success ] && [ "$ATTACK" = success ]
       - if: always()
         run: kill "$(cat "$UNBROWSE_HOME/node.pid")" 2>/dev/null || true
 
