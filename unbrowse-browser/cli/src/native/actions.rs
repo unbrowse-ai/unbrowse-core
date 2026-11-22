@@ -12063,6 +12063,8 @@ async fn handle_responsebody(cmd: &Value, state: &DaemonState) -> Result<Value, 
                                 .cloned()
                                 .unwrap_or(json!({}));
 
+                            // Unbrowse fork: the body is read once the request has finished loading.
+                            super::unbrowse::network::loaded(&mut rx, &session_id, request_id, deadline).await;
                             let body_result = mgr
                                 .client
                                 .send_command(
