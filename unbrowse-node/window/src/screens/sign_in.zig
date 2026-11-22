@@ -1,7 +1,7 @@
 //! The sign-in step of setting up a new node (screens/onboarding.zig). It drives the website way of the node's one
 //! sign-in flow (`login::Way::Website` in the node): `link_start` opens the sign-in page in the owner's browser and the
 //! node waits on it; `link_status` says when the wallet is linked, and the node's `identity` event reads it again then.
-//! Signing in is optional: Skip for now leaves the node as it is with no wallet linked, and Settings links one later.
+//! Signing in is optional: Skip for now leaves the node as it is with no wallet linked, and Money links one later.
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const look = @import("../look.zig");
@@ -24,7 +24,7 @@ pub fn body(a: *App, c: *ui.Context) void {
         const words = ui.div(c).column().wFull().gap(8);
         defer words.end();
         look.title(c, "Sign in to Unbrowse");
-        look.body(c, "Optional. Signing in links this computer to your Unbrowse account, so what it learns can earn for you. You sign in with email or Google in your browser, and can do it later in Settings.");
+        look.body(c, "Optional. Signing in links this computer to your Unbrowse account, so what it learns can earn for you. You sign in with email or Google in your browser, or later from the Money screen.");
     }
     // The node couldn't open the browser: the page to open by hand.
     if (a.sign_in_page) |url| if (waiting) {
