@@ -102,6 +102,13 @@ Toolchain, the versions CI pins ([.github/workflows/ci.yml](.github/workflows/ci
 | Zig | 0.17.0 | the window |
 | Bun | 1.4.3 | the browser dashboard's tests |
 | Node | 22 | the TypeScript SDK and skill |
+| CMake, and NASM on Windows | a recent CMake | BoringSSL, the node's TLS stack (`apply-tls-patch.sh` vendors it; the build compiles it) |
+| Python | 3.8 or later | `apply-tls-patch.sh`. On Windows, Python from python.org: the Store's `python3` is only a stub |
+
+On Windows, install CMake (cmake.org) and NASM (nasm.us) and put both on `PATH` before the first build.
+A Windows machine with no desktop session (a service, SSH, a hub) may not reach Credential Manager, and the node then
+can't make or read its root key. Run it in a folder of its own with the key in a file there:
+`UNBROWSE_HOME=C:\unbrowse-node UNBROWSE_ROOT_KEY_FILE=1`. The file is a weaker place for the key than the keystore.
 
 ```bash
 # The browser the node drives (its own build and tests: unbrowse-browser/)
