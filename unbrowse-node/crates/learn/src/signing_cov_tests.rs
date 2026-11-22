@@ -90,5 +90,5 @@ fn a_route_carries_only_the_pages_own_json_answers_within_its_bounds() {
     let big = "[".to_string() + &"1,".repeat(100 * 1024) + "1]";
     let heavy = crate::trace::Trace { exchanges: (0..4).map(|n| an_answer(&format!("https://shop.example/api/{n}"), 200, "application/json", &big, Some("XHR"))).collect(), inputs: vec![] };
     let kept = answers(&heavy, "shop.example");
-    assert!(kept.len() >= 1 && kept.iter().map(|a| a.body.len()).sum::<usize>() <= ANSWERS_CAP && kept.len() < 4, "the answers' bytes are bounded: {}", kept.len());
+    assert!(!kept.is_empty() && kept.iter().map(|a| a.body.len()).sum::<usize>() <= ANSWERS_CAP && kept.len() < 4, "the answers' bytes are bounded: {}", kept.len());
 }

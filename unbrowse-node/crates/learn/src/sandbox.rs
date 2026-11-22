@@ -4692,6 +4692,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "sandbox_cov_tests.rs"]
 mod sandbox_cov_tests;

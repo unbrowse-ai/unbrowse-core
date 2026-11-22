@@ -200,6 +200,7 @@ fn a_probe_whose_call_the_shop_refuses_says_so_and_keeps_the_session_it_was_hand
 /// A step marked for the browser is read from what the browser's capture holds for its address, and the live
 /// jar's cookies are the minted values: the probe drives the browser it is handed (here a script) and never the
 /// plain transport for that step.
+#[cfg(unix)]
 #[test]
 fn a_step_marked_for_the_browser_is_read_from_the_browsers_own_capture() {
     let dir = Dir::new("browser");

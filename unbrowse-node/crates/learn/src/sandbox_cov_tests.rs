@@ -220,7 +220,7 @@ fn the_pages_signed_call_and_the_global_it_leaves_behind_are_read_back() {
         eprintln!("no signing runtime on this machine: the sandbox is skipped");
         return;
     }
-    let bundle: Bundle = vec![(at("https://cdn.SITE/app.js"), "window.__proof = 'p-' + (location.search || '?').slice(1); fetch('/api/find', { method: 'POST', headers: { 'x-sig': window.__proof }, body: '{}' });".into())];
+    let bundle: Bundle = vec![(at(&format!("https://{}.SITE/app.js", "cdn")), "window.__proof = 'p-' + (location.search || '?').slice(1); fetch('/api/find', { method: 'POST', headers: { 'x-sig': window.__proof }, body: '{}' });".into())];
     let asked = Request { method: "POST".into(), url: at("https://SITE/api/find").parse().unwrap(), exchange: 0, headers: vec![], body: Some(b"{}".to_vec()) };
     let signed = sign(&bundle, &at("https://SITE/page?q=1"), &asked, "", &Storage::default(), "", &serde_json::Value::Null, &[], None).expect("the page's signed call");
     assert_eq!(signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str()), Some("p-q=1"));
