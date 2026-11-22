@@ -1470,6 +1470,11 @@ pub struct Settings {
     /// joins the network only with the current one here (`terms::standing`).
     #[serde(default)]
     pub terms_accepted: Option<String>,
+    /// Whether the window shows its advanced screens (the node's map, the live walks, routes, activity, the
+    /// leaderboard), a view of the owner's, kept here so every window on the machine agrees. None: never chosen, which
+    /// a node from before the choice reads as on; a new node's window sets it off as it first opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced: Option<bool>,
     /// Whether the owner lets the node advertise itself and join the peer network, once the terms are acknowledged. On
     /// unless they turn it off (in the window, or `unbrowse-node network off`); a settings file from before this setting
     /// reads as on.
@@ -1835,6 +1840,7 @@ impl Default for Settings {
             list_per_day: None,
             private_network: false,
             terms_accepted: None,
+            advanced: None,
             peer_network: true,
             light: false,
             serve_kept: false,
