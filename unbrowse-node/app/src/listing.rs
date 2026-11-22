@@ -942,7 +942,7 @@ fn said(l: &SignedListing, price_usdc: Option<f64>, wallet: Address) -> String {
     let site: String = crate::owner_dialog::plain(&l.site).replace('\n', " ").chars().take(80).collect();
     let price = price_usdc.map(|p| format!(", at {p} USDC or more a use")).unwrap_or_default();
     format!(
-        "Share your route on {site}, \"{words}\"{price}, under your wallet's identity. Other agents can then find it, and each use pays {wallet:#x}. Signing sends no transaction and costs nothing; your wallet signs it, and no agent key can."
+        "Share your route on {site}, \"{words}\"{price}, under your account. Other agents can then find it, and each use pays {wallet:#x}. Approving sends nothing and costs nothing; only you can approve it, never an agent key."
     )
 }
 
