@@ -4307,6 +4307,12 @@
             "null"
           ]
         },
+        "advanced": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "peer_network": {
           "type": "boolean"
         },
@@ -4404,6 +4410,7 @@
         "share_preview_told",
         "private_network",
         "terms_accepted",
+        "advanced",
         "peer_network",
         "light",
         "serve_kept",
@@ -9013,6 +9020,12 @@
               "terms_accepted": {
                 "type": [
                   "string",
+                  "null"
+                ]
+              },
+              "advanced": {
+                "type": [
+                  "boolean",
                   "null"
                 ]
               },

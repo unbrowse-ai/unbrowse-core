@@ -684,6 +684,7 @@ export type Settings = {
   list_per_day?: number;
   private_network: boolean;
   terms_accepted: string | null;
+  advanced: boolean | null;
   peer_network: boolean;
   light: boolean;
   serve_kept: boolean;
@@ -1503,6 +1504,7 @@ export interface OwnerCommandTypes {
         list_per_day?: number | null;
         private_network?: boolean;
         terms_accepted?: string | null;
+        advanced?: boolean | null;
         peer_network?: boolean;
         light?: boolean;
         serve_kept?: boolean;

@@ -965,6 +965,29 @@ pub const App = struct {
         a.new_node = s.terms_accepted == null;
         // A new node's setting up always closes on You're set, whichever steps it had to take.
         if (a.new_node.?) a.finish_due = true;
+        // And its owner starts on the basic screens, chosen once and kept by the node (`advanced`), so the next window
+        // opens the same. A node from before the choice keeps every screen it had.
+        if (a.new_node.? and s.advanced == null) a.saveSetting("advanced", .{ .bool = false });
+    }
+
+    /// Whether the window shows its advanced screens: the owner's choice in Settings; never chosen, as on a node from
+    /// before the choice, it does.
+    pub fn advanced(a: *App) bool {
+        const s = a.store.get(.settings) orelse return true;
+        return s.advanced orelse true;
+    }
+
+    /// Whether the sidebar lists screen `s`. The basic screens are the ones a newcomer comes back to: Agents (the apps
+    /// and the web address), Money, the Vault (logins and the sites connected) and Settings; the Browser comes and goes
+    /// with what it holds, an agent waiting on the owner or a page the owner has. With the advanced screens on, all of
+    /// them. Every screen still opens by its shortcut.
+    pub fn listed(a: *App, s: Screen) bool {
+        if (a.advanced()) return true;
+        return switch (s) {
+            .access, .wallet, .vault, .settings => true,
+            .hands => a.asks().len > 0 or a.holding() != null or a.screen == .hands,
+            else => a.screen == s,
+        };
     }
 
     /// Whether the Welcome step stands before the terms: a new node's owner who hasn't pressed Get started yet.
