@@ -290,3 +290,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod every_system_tests {
+    use super::*;
+
+    /// A launcher that is still running keeps its record, on every system: the reaper leaves it to its owner.
+    #[test]
+    fn a_live_launchers_record_is_kept_on_every_system() {
+        let dir = std::env::temp_dir().join(format!("launched-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(windows)]
+        let mut owner = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        #[cfg(not(windows))]
+        let mut owner = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let r = Record { owner: owner.id(), browser: u32::MAX - 1, profile: dir.join("p").display().to_string() };
+        let file = dir.join(format!("{}.launch", r.browser));
+        std::fs::write(&file, serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(reap_left_by_the_dead(&dir), 0);
+        let kept = file.exists();
+        let _ = owner.kill();
+        let _ = owner.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(kept, "the record of a launcher still running was removed");
+    }
+}
