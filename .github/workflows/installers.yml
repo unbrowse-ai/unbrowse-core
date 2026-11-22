@@ -1,6 +1,6 @@
 # The installers, in one run, attached to a draft GitHub release that nobody sees until a person publishes it:
 #
-#   macOS    Unbrowse-<version>-macos-arm64.dmg and -macos-x64.dmg, the app to drag onto Applications (package-macos.sh)
+#   macOS    Unbrowse-<version>-macos-arm64.dmg (Apple silicon; no Intel build), the app to drag onto Applications (package-macos.sh)
 #   Windows  Unbrowse-<version>-windows-x64-setup.exe, a per-user installer with a Start menu entry and an uninstaller
 #            (package-windows-installer.sh, .github/installers/windows/unbrowse.nsi)
 #   Linux    unbrowse_<version>_amd64.deb and _arm64.deb, for Debian, Ubuntu and their family (package-linux-deb.sh)
@@ -64,7 +64,6 @@ jobs:
       matrix:
         include:
           - { platform: darwin-arm64, runner: blacksmith-6vcpu-macos-15 }
-          - { platform: darwin-x64, runner: macos-15-intel }
           # Ubuntu 22.04's glibc (2.35) is the oldest a Linux machine needs; the .deb depends on it.
           - { platform: linux-x64, runner: blacksmith-4vcpu-ubuntu-2204 }
           - { platform: linux-arm64, runner: blacksmith-4vcpu-ubuntu-2204-arm }
@@ -177,7 +176,7 @@ jobs:
       - name: Pack the installers
         run: |
           mkdir -p installers
-          for arch in arm64 x64; do cp "programs/Unbrowse-$VERSION-macos-$arch.dmg" installers/; done
+          cp "programs/Unbrowse-$VERSION-macos-arm64.dmg" installers/
           sh .github/scripts/package-windows-installer.sh "$VERSION" "programs/unbrowse-$VERSION-windows-x64.zip" installers
           for arch in x64 arm64; do
             sh .github/scripts/package-linux-deb.sh "$VERSION" "programs/unbrowse-$VERSION-linux-$arch.tar.gz" installers
@@ -241,7 +240,7 @@ jobs:
           {
             echo "Draft installers for Unbrowse $VERSION, built from $SHA. Not published."
             echo
-            echo "- **macOS:** \`Unbrowse-$VERSION-macos-arm64.dmg\` (Apple silicon) or \`Unbrowse-$VERSION-macos-x64.dmg\` (Intel). Open it and drag Unbrowse onto Applications. Signed ad hoc, not notarized: the first launch needs right-click, Open (or System Settings > Privacy & Security > Open Anyway)."
+            echo "- **macOS:** \`Unbrowse-$VERSION-macos-arm64.dmg\` (Apple silicon; there is no Intel Mac build). Open it and drag Unbrowse onto Applications. Signed ad hoc, not notarized: the first launch needs right-click, Open (or System Settings > Privacy & Security > Open Anyway)."
             echo "- **Windows:** \`Unbrowse-$VERSION-windows-x64-setup.exe\`. Installs for your user alone (no administrator prompt) and opens Unbrowse when it finishes. Not code-signed: SmartScreen asks once (More info, Run anyway)."
             echo "- **Linux:** \`unbrowse_${VERSION}_amd64.deb\` or \`_arm64.deb\`: \`sudo apt install ./unbrowse_${VERSION}_amd64.deb\`, then Unbrowse in the app menu or \`unbrowse-node\`. The window needs GTK 4."
             echo
