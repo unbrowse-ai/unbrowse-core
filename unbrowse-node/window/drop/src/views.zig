@@ -38,6 +38,9 @@ pub const View = enum {
     reading,
     answer,
     fact_sheet,
+    /// No view fits the result (a bare number, a list of words, records with nothing to show): its values as plain
+    /// text lines, labels from their paths.
+    plain,
     empty,
 
     pub fn name(v: View) []const u8 {
@@ -51,12 +54,13 @@ pub const View = enum {
             .reading => "Reading",
             .answer => "Answer",
             .fact_sheet => "Fact sheet",
+            .plain => "Text",
             .empty => "Empty",
         };
     }
 };
 
-pub const Shape = enum { list, single, text, empty };
+pub const Shape = enum { list, single, text, plain, empty };
 
 /// Up to this many fields a view looks at.
 pub const max_fields = 16;
@@ -73,6 +77,8 @@ pub const Picked = struct {
     n_fields: usize = 0,
     /// Where the records are, as in the field paths: "items[]" (or "[]" when `data` is the list).
     records_path: []const u8 = "",
+    /// The whole of `data`, for the plain view (`plainText`).
+    data: json.Value = .null,
 
     pub fn fieldList(p: *const Picked) []const Field {
         return p.fields[0..p.n_fields];
@@ -144,6 +150,7 @@ pub fn pick(data: json.Value, fields: []const Field) Picked {
         }
         const fl = p.fieldList();
         const n = fl.len;
+        if (n == 0) return plain(data);
         p.view = if (count(fl, &.{.link}) >= 1 and count(fl, &.{ .text, .long_text }) >= 1)
             .link_list
         else if (count(fl, &.{ .money, .number }) >= 1 and n <= 6)
@@ -169,6 +176,7 @@ pub fn pick(data: json.Value, fields: []const Field) Picked {
             }
             const fl = p.fieldList();
             const n = fl.len;
+            if (count(fl, &.{ .text, .long_text, .number, .boolean, .money, .link, .date, .address }) == 0) return plain(data);
             p.view = if (count(fl, &.{ .money, .number }) == 1 and n <= 3)
                 .figure
             else if (count(fl, &.{.long_text}) >= 1)
@@ -184,9 +192,183 @@ pub fn pick(data: json.Value, fields: []const Field) Picked {
             p.text = s;
             p.view = .reading;
         },
+        .integer, .float, .number_string, .bool => return plain(data),
+        .array => |a| if (a.items.len > 0) return plain(data),
         else => {},
     }
     return p;
+}
+
+/// The plain view: a result no other view fits, shown as its values (§6's "no rule" fallback).
+fn plain(data: json.Value) Picked {
+    return .{ .view = .plain, .shape = .plain, .data = data };
+}
+
+/// At most this many lines of plain text.
+pub const plain_lines = 40;
+
+/// `data` as plain text, one line per value: "Label: value" for an object's leaves (labels from their paths), a list's
+/// words one a line, each record of a list as its values joined by " · ". Never JSON. At most `plain_lines` lines.
+pub fn plainText(data: json.Value, now: i64, w: *std.Io.Writer) void {
+    var lines: usize = 0;
+    plainLine(data, "", now, w, &lines, 0);
+}
+
+fn plainLine(v: json.Value, path: []const u8, now: i64, w: *std.Io.Writer, lines: *usize, depth: usize) void {
+    if (lines.* >= plain_lines or depth > 6) return;
+    var buf: [256]u8 = undefined;
+    var lb: [64]u8 = undefined;
+    switch (v) {
+        .object => |o| {
+            var it = o.iterator();
+            while (it.next()) |e| {
+                var pb: [128]u8 = undefined;
+                const p = if (path.len == 0) e.key_ptr.* else std.fmt.bufPrint(&pb, "{s}.{s}", .{ path, e.key_ptr.* }) catch e.key_ptr.*;
+                plainLine(e.value_ptr.*, p, now, w, lines, depth + 1);
+            }
+        },
+        .array => |a| for (a.items) |it| {
+            if (lines.* >= plain_lines) return;
+            if (it == .object) {
+                var first = true;
+                var oi = it.object.iterator();
+                while (oi.next()) |e| {
+                    const s = format(e.value_ptr.*, kindOf(e.key_ptr.*, e.value_ptr.*), now, &buf) orelse continue;
+                    w.print("{s}{s}", .{ if (first) "" else " · ", s }) catch return;
+                    first = false;
+                }
+                if (!first) {
+                    w.writeAll("\n") catch return;
+                    lines.* += 1;
+                }
+            } else plainLine(it, path, now, w, lines, depth + 1);
+        },
+        else => {
+            // Numbers as the node sent them: plain text doesn't know an id from an amount.
+            const s = switch (v) {
+                .integer => |x| std.fmt.bufPrint(&buf, "{d}", .{x}) catch return,
+                .float => |x| std.fmt.bufPrint(&buf, "{d}", .{x}) catch return,
+                .number_string => |x| x,
+                else => format(v, kindOf(path, v), now, &buf) orelse return,
+            };
+            if (path.len > 0) w.print("{s}: ", .{label(path, &lb)}) catch return;
+            w.print("{s}\n", .{s}) catch return;
+            lines.* += 1;
+        },
+    }
+}
+
+/// How many lines `plainText` writes for `data`.
+pub fn plainCount(data: json.Value) usize {
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    plainText(data, 0, &w);
+    return std.mem.count(u8, w.buffered(), "\n");
+}
+
+// ---- typing a result the node sent without kinds ----
+
+/// A text longer than this is a body (the node's `LONG_TEXT`).
+const long_text = 160;
+/// The longest a money value is (the node's `SHORT_MONEY`).
+const short_money = 24;
+
+fn isMoney(s: []const u8) bool {
+    if (s.len == 0 or s.len > short_money) return false;
+    var digits = false;
+    for (s) |ch| digits = digits or std.ascii.isDigit(ch);
+    if (!digits) return false;
+    const marks = [_][]const u8{ "$", "€", "£", "¥", "₹", "₩" };
+    for (marks) |m| if (std.mem.startsWith(u8, s, m) or std.mem.endsWith(u8, s, m)) return true;
+    // "S$12", "US$12", "SGD 12", "12 USD"
+    if (std.mem.indexOf(u8, s, "$") != null) return true;
+    const t = std.mem.trim(u8, s, " ");
+    if (t.len > 4 and isCode(t[0..3]) and t[3] == ' ') return true;
+    if (t.len > 4 and isCode(t[t.len - 3 ..]) and t[t.len - 4] == ' ') return true;
+    return false;
+}
+
+fn isCode(c: []const u8) bool {
+    return c.len == 3 and std.ascii.isUpper(c[0]) and std.ascii.isUpper(c[1]) and std.ascii.isUpper(c[2]);
+}
+
+/// The kind of one value, as the node names kinds: from the value, and from its field's name only for an address.
+pub fn kindOf(path: []const u8, v: json.Value) Kind {
+    return switch (v) {
+        .null => .empty,
+        .bool => .boolean,
+        .integer, .float, .number_string => .number,
+        .array => |a| if (a.items.len == 0) .empty else .list,
+        .object => .object,
+        .string => |s| blk: {
+            if (std.mem.trim(u8, s, " \t\r\n").len == 0) break :blk .empty;
+            if (std.mem.startsWith(u8, s, "http://") or std.mem.startsWith(u8, s, "https://")) break :blk .link;
+            if (s.len <= 30 and parseDate(s) != null) break :blk .date;
+            if (isMoney(s)) break :blk .money;
+            const leaf = if (std.mem.lastIndexOfScalar(u8, path, '.')) |i| path[i + 1 ..] else path;
+            if (std.ascii.findIgnoreCase(leaf, "address") != null and s.len <= long_text) break :blk .address;
+            if (s.len > long_text) break :blk .long_text;
+            break :blk .text;
+        },
+    };
+}
+
+/// Fields for a result the node sent without kinds (the owner's `call_route` answers `fields.returned: ["*"]`): each
+/// field of the records (or of the one object), typed from its values. A record's object field gives its own fields
+/// one level down ("links.home"). Paths as the node writes them: "items[].title", "[].title" for a bare list.
+pub fn typeData(data: json.Value, out: []Field, names: []u8) []Field {
+    var n: usize = 0;
+    var used: usize = 0;
+    var found: Found = .{ .list = &.{} };
+    if (isRecordList(data)) {
+        found.list = data.array.items;
+    } else longest(data, "", &found);
+    if (found.list.len > 0) {
+        var pre_buf: [140]u8 = undefined;
+        const pre = std.fmt.bufPrint(&pre_buf, "{s}[].", .{found.path_buf[0..found.path_len]}) catch return out[0..0];
+        for (found.list[0..@min(found.list.len, 5)]) |rec| {
+            if (rec != .object) continue;
+            addFields(rec.object, pre, "", found.list, out, &n, names, &used, 0);
+        }
+        return shown(out[0..n]);
+    }
+    if (data == .object) addFields(data.object, "", "", &.{}, out, &n, names, &used, 0);
+    return shown(out[0..n]);
+}
+
+/// The fields with something to show: one every record left empty is hidden (§6 step 3), so it counts for no view.
+fn shown(fields: []Field) []Field {
+    var n: usize = 0;
+    for (fields) |f| if (f.kind != .empty) {
+        fields[n] = f;
+        n += 1;
+    };
+    return fields[0..n];
+}
+
+fn addFields(o: json.ObjectMap, pre: []const u8, inner: []const u8, recs: []const json.Value, out: []Field, n: *usize, names: []u8, used: *usize, depth: usize) void {
+    var it = o.iterator();
+    while (it.next()) |e| {
+        if (n.* == out.len) return;
+        var ib: [128]u8 = undefined;
+        const rel = if (inner.len == 0) e.key_ptr.* else std.fmt.bufPrint(&ib, "{s}.{s}", .{ inner, e.key_ptr.* }) catch continue;
+        const v = e.value_ptr.*;
+        if (v == .object and depth == 0) {
+            addFields(v.object, pre, rel, recs, out, n, names, used, depth + 1);
+            continue;
+        }
+        const path = std.fmt.bufPrint(names[used.*..], "{s}{s}", .{ pre, rel }) catch return;
+        var seen = false;
+        for (out[0..n.*]) |*f| if (std.mem.eql(u8, f.path, path)) {
+            seen = true;
+            // A record that left it empty said nothing of its kind: a later one may.
+            if (f.kind == .empty) f.kind = kindOf(rel, v);
+        };
+        if (seen) continue;
+        used.* += path.len;
+        out[n.*] = .{ .path = path, .kind = kindOf(rel, v) };
+        n.* += 1;
+    }
 }
 
 /// The views that fit a result (for ⌘⇧V, §6 step 5): the picked one first.

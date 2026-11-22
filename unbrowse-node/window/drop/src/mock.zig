@@ -1,10 +1,9 @@
 //! Mocked routes and route results, shaped like the node's (`Route`, `CallResult`), so every state in the spec
-//! can be reached without a node. Step 5 replaces this file with calls to the node's routes; nothing else in the
-//! prototype reads a route except through these types.
+//! can be reached without a node: `--demo`, `--mock` and the tests run on these. A live Drop reads the node's own
+//! routes instead (`node.zig`); `Route` is the one shape both fill.
 //!
 //! Each result is a CallResult as JSON, with `fields.returned` as the spec's §6 model: `{path, kind, example}`.
-//! (The node's wire type today carries kinds under `fields.more` and plain paths under `fields.returned`; step 5
-//! maps one to the other. NOTES.md.)
+//! (The node's own answers carry no kinds for what they return: Drop types those itself, `views.typeData`.)
 
 pub const Input = struct {
     name: []const u8,
@@ -55,6 +54,8 @@ pub const Route = struct {
     result: []const u8 = empty_result,
     /// Goal mode only: the route was just learned (`how: learned`), so the header offers Keep.
     learned: bool = false,
+    /// A network route's `unbrowse://` link (opens it in the node window).
+    link: []const u8 = "",
 };
 
 /// The owner's per-call maximum (Settings): network rows above it are not offered.

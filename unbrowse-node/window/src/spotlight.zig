@@ -25,7 +25,7 @@ pub fn start(io: std.Io, exe_dir: []const u8, dir: []const u8, no_drop: ?[]const
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
-        .pgid = 0,
+        .pgid = if (builtin.os.tag == .windows) null else 0,
     }) catch return;
     _ = child.wait(io) catch {};
 }

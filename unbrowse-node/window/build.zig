@@ -24,11 +24,14 @@ pub fn build(b: *std.Build) void {
     const drop_on = target.result.os.tag == .linux;
     const drop_nanoui = if (drop_on) dropNanoui(b, nanoui, target, optimize) else nanoui;
     if (drop_on) {
+        // The window's own line to the node (signed owner commands, the node started when it's down): Drop uses it
+        // as is, so both sign requests the same way.
+        const node_api = b.createModule(.{ .root_source_file = b.path("src/api.zig"), .target = target, .optimize = optimize });
         const drop = b.addExecutable(.{ .name = "unbrowse-drop", .root_module = b.createModule(.{
             .root_source_file = b.path("drop/src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "nanoui", .module = drop_nanoui }},
+            .imports = &.{ .{ .name = "nanoui", .module = drop_nanoui }, .{ .name = "node_api", .module = node_api } },
         }) });
         b.installArtifact(drop);
         const run_drop = b.addRunArtifact(drop);
