@@ -753,6 +753,12 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
         return r;
     }
     let started = std::time::Instant::now();
+    // The words the caller asked with, kept by the ask before its work starts: a page's ask a batch's work enlists takes
+    // them (`asks::Ask::adopt`), and an answer collected later leaves them as they are.
+    let mut words = crate::session_held::callers_words(&args);
+    if let Some(ask) = asks::current() {
+        ask.hear(&words);
+    }
     // What a failure came to rides beside it, past what reads only the status.
     let (mut r, said, why, ask) = match (p.run)(node, a, args.clone()).await {
         Ok(v) => (Ok(v), None, None, None),
@@ -767,7 +773,12 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
     // What the node holds as a site's session is never said to an agent, whatever the answer is made of: a page, a
     // script's result, a walk's calls, a route's answer, an error (`session_held`). Read now, and the answer not given
     // when it can't be read. Nothing touches the answer after this.
-    let r = unsaid_session(r).await;
+    // A held value the caller asked with is its own (`session_held::callers_words`): the words of this call, and of
+    // the call that started the ask it collects.
+    if let Some(id) = args.get("ask").and_then(Value::as_str) {
+        words.extend(asks::words_of(&a.name, id.trim()));
+    }
+    let r = unsaid_session(r, &words).await;
     if let Some(t) = telemetry::tool(counted_as) {
         telemetry::tool_call(t, started.elapsed(), &r);
     }
@@ -804,21 +815,17 @@ async fn run_as_ask(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Va
     r
 }
 
-/// `r` with every value the node holds as a site's session said as `{session}` ([`crate::session_held`]): the last
-/// pass every answer to an agent crosses, over HTTP or MCP. When what the node holds can't be read, no answer is given.
-async fn unsaid_session(r: Result<Value, Fail>) -> Result<Value, Fail> {
+/// `r` with every credential the node holds said as `{session}` ([`crate::session_held`]), but the caller's own `words`:
+/// the last pass every answer to an agent crosses, over HTTP or MCP. When what the node holds can't be read, no answer
+/// is given.
+async fn unsaid_session(r: Result<Value, Fail>, words: &[String]) -> Result<Value, Fail> {
     // A test's scratch home is the thread's own: the read runs on another thread, which is handed it, so a test never
     // reads the owner's real jars or asks the owner's running browsers.
     #[cfg(test)]
     let home = crate::store::home();
-    // What a walk was handed and the answer says is first asked of its page again, plainly
-    // (`session_held::ask_again`): what the site says to a request with no session is the page's own, and is not masked.
     let read = move || {
         #[cfg(test)]
         crate::store::use_home(&home);
-        if let Ok(v) = &r {
-            crate::session_held::ask_again(v);
-        }
         (crate::session_held::read(), r)
     };
     let (held, r) = match tokio::task::spawn_blocking(read).await {
@@ -826,6 +833,7 @@ async fn unsaid_session(r: Result<Value, Fail>) -> Result<Value, Fail> {
         Ok((Err(why), _)) => return Err((StatusCode::SERVICE_UNAVAILABLE, why)),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     };
+    let held = held.sparing(words);
     match r {
         Ok(v) => Ok(held.value(v)),
         Err((code, e)) => Err((code, held.text(&e))),
