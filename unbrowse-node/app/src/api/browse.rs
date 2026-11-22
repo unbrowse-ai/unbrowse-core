@@ -1058,3 +1058,7 @@ mod observe_tests {
         assert_eq!(nested[0]["name"], "Stories");
     }
 }
+
+#[cfg(test)]
+#[path = "browse_cov_tests.rs"]
+mod browse_cov_tests;
