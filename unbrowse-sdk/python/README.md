@@ -384,6 +384,7 @@ Each method is one request to the node's agent API, signed with the token (above
 | Method | Route |
 |---|---|
 | `whoami()` | `GET /v1/whoami` |
+| `setup(do=None, host=None)` | `POST /v1/setup` (the node's setup as steps, each done or not with the call that does it; `do` acts on one after the owner says yes on their screen; `person` is what to hand them, never a command) |
 | `search(query)` | `GET /v1/routes?q=` |
 | `do(goal, url=None, inputs=None, pays_usd=None, pays=False)` | `POST /v1/do` |
 | `call(id, inputs, pays_usd=None, pays=False)` | `POST /v1/routes/:id/call` |
