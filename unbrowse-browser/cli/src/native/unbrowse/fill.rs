@@ -123,24 +123,68 @@ async fn write_beside(client: &CdpClient, session: &str, object_id: &str, find: 
 /// How long a submitted form is given to take the page somewhere before what it still holds is cleared.
 const SUBMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// The origins of the frames shown in the document of the element `object_id` (each with room on screen). Empty when
-/// that document is gone (the form's answer replaced it).
-const SHOWN_FRAMES: &str = "function() { const d = this.ownerDocument; return [...d.querySelectorAll('iframe')] \
-    .filter((f) => { const r = f.getBoundingClientRect(); return r.width > 1 && r.height > 1; }) \
-    .map((f) => { try { return new URL(f.src, d.baseURI).origin; } catch (e) { return ''; } }).filter(Boolean); }";
-
 /// Whether the secret's own field is still in the page, still holds a value (what was written into it), and is a
 /// password box (masked). No secret is handed to the page's code to compare: the field was written with it.
 const HELD_MASKED: &str = "function() { return this.isConnected && String(this.type || '').toLowerCase() === 'password' && this.value.length > 0; }";
 
-async fn shown_frames(client: &CdpClient, session: &str, object_id: &str) -> Vec<String> {
-    let params = json!({ "objectId": object_id, "functionDeclaration": SHOWN_FRAMES, "returnByValue": true });
-    client.send_command("Runtime.callFunctionOn", Some(params), Some(session)).await.ok().and_then(|r| r.pointer("/result/value").cloned()).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+/// The origins of the frames the page shows now, below its own document: each frame the browser knows of (its frame tree,
+/// and every frame target in a process of its own) whose owning element in this page has a box on screen, by the frame's
+/// own address, else its owner's `src`. A frame put in a shadow root (a check's widget
+/// usually is) or in another process is found this way, where the page's own `querySelectorAll` finds neither; and a
+/// widget the page built at load but keeps hidden until the form is sent counts only once it is shown.
+async fn page_frames(client: &CdpClient, page_session: &str) -> Vec<String> {
+    fn ids(node: &Value, out: &mut Vec<String>) {
+        for child in node["childFrames"].as_array().into_iter().flatten() {
+            if let Some(id) = child["frame"]["id"].as_str() {
+                out.push(id.to_string());
+            }
+            ids(child, out);
+        }
+    }
+    // A frame in its own process is a target of the browser's, by the frame's own id and with its own address; the
+    // page's frame tree may not list it at all.
+    let mut frames: Vec<(String, Option<String>)> = Vec::new();
+    if let Ok(tree) = client.send_command_no_params("Page.getFrameTree", Some(page_session)).await {
+        let mut tree_ids = Vec::new();
+        ids(&tree["frameTree"], &mut tree_ids);
+        frames.extend(tree_ids.into_iter().map(|id| (id, None)));
+    }
+    if let Ok(targets) = client.send_command_no_params("Target.getTargets", None).await {
+        for t in targets["targetInfos"].as_array().into_iter().flatten().filter(|t| t["type"] == "iframe") {
+            if let Some(id) = t["targetId"].as_str() {
+                frames.retain(|(f, _)| f != id);
+                frames.push((id.to_string(), t["url"].as_str().map(String::from)));
+            }
+        }
+    }
+    let _ = client.send_command_no_params("DOM.getDocument", Some(page_session)).await;
+    let origin_of = |u: &str| url::Url::parse(u).ok().map(|u| u.origin().ascii_serialization()).filter(|o| o != "null");
+    let mut shown = Vec::new();
+    for (frame, address) in frames {
+        // Only a frame this page owns has an owner here: another tab's frames are skipped.
+        let Ok(owner) = client.send_command("DOM.getFrameOwner", Some(json!({ "frameId": frame })), Some(page_session)).await else { continue };
+        let Some(node) = owner["backendNodeId"].as_i64() else { continue };
+        let boxed = client.send_command("DOM.getBoxModel", Some(json!({ "backendNodeId": node })), Some(page_session)).await;
+        let on_screen = boxed.ok().is_some_and(|b| b["model"]["width"].as_f64().unwrap_or(0.0) > 1.0 && b["model"]["height"].as_f64().unwrap_or(0.0) > 1.0);
+        if !on_screen {
+            continue;
+        }
+        let origin = match address.as_deref().and_then(origin_of) {
+            Some(o) => Some(o),
+            None => {
+                let described = client.send_command("DOM.describeNode", Some(json!({ "backendNodeId": node })), Some(page_session)).await;
+                let attrs: Vec<String> = described.ok().and_then(|d| serde_json::from_value(d["node"]["attributes"].clone()).ok()).unwrap_or_default();
+                attrs.chunks(2).find(|kv| kv.first().map(String::as_str) == Some("src")).and_then(|kv| kv.get(1)).and_then(|s| origin_of(s))
+            }
+        };
+        shown.extend(origin);
+    }
+    shown
 }
 
 /// Whether a sign-in the form sent waits on a person check the submit itself put up, so the secret stays where it is:
 /// the page didn't go on (`held_masked`: the field is still there, a masked password box holding the secret), and a
-/// frame of another site (`site` is the login's) is shown now that wasn't before the submit. A check's widget is that:
+/// frame of another site (`site` is the login's) is shown now that wasn't shown before the submit. A check's widget is that:
 /// the form shows it when it is sent, and goes on with what its fields hold once the check is met. Cleared, the form
 /// would go on with an empty field and the check would be met for nothing. A field that paints its value, a page that
 /// went on, or no new frame of another site, and the secret is cleared as before.
@@ -153,7 +197,7 @@ fn waits_on_a_check(before: &[String], after: &[String], held_masked: bool, site
 /// the agent goes on driving. Answers whether the form was submitted, how many fields were cleared, and whether the
 /// sign-in waits on a person check the submit put up ([`waits_on_a_check`]), when nothing is cleared.
 async fn submit_and_clear(client: &CdpClient, page_session: &str, session: &str, object_id: &str, secrets: &[&str], site: &str) -> (bool, u64, bool) {
-    let before = shown_frames(client, session, object_id).await;
+    let before = page_frames(client, page_session).await;
     // As a person pressing the form's own button would: its handlers and its checks run. A field in no form takes Enter.
     let submit = "function() { const f = this.form || this.closest('form'); if (!f) return 'none'; \
         const b = f.querySelector('button[type=submit], input[type=submit], button:not([type])'); \
@@ -186,7 +230,7 @@ async fn submit_and_clear(client: &CdpClient, page_session: &str, session: &str,
     }
     let held = client.send_command("Runtime.callFunctionOn", Some(json!({ "objectId": object_id, "functionDeclaration": HELD_MASKED, "returnByValue": true })), Some(session)).await;
     let held_masked = held.ok().and_then(|r| r.pointer("/result/value")?.as_bool()) == Some(true);
-    if held_masked && waits_on_a_check(&before, &shown_frames(client, session, object_id).await, held_masked, site) {
+    if held_masked && waits_on_a_check(&before, &page_frames(client, page_session).await, held_masked, site) {
         return (submitted, 0, true);
     }
     // Whatever document each session shows now, read in a world the page's script can't reach.
@@ -457,10 +501,10 @@ mod check_tests {
     fn a_sign_in_waiting_on_a_check_the_submit_put_up_keeps_its_password() {
         let shop = "https://shop.example".to_string();
         let check = "https://check.example".to_string();
-        assert!(waits_on_a_check(&[], &[check.clone()], true, "shop.example"), "a check's frame came with the submit");
-        assert!(!waits_on_a_check(&[check.clone()], &[check.clone()], true, "shop.example"), "a frame there before the submit is no answer to it");
+        assert!(waits_on_a_check(&[], std::slice::from_ref(&check), true, "shop.example"), "a check's frame came with the submit");
+        assert!(!waits_on_a_check(std::slice::from_ref(&check), std::slice::from_ref(&check), true, "shop.example"), "a frame there before the submit is no answer to it");
         assert!(!waits_on_a_check(&[], &[shop.clone(), "https://login.shop.example".into()], true, "shop.example"), "a frame of the login's own site is no check of another");
-        assert!(!waits_on_a_check(&[], &[check.clone()], false, "shop.example"), "a field that shows its value, or a page that went on, is cleared");
+        assert!(!waits_on_a_check(&[], std::slice::from_ref(&check), false, "shop.example"), "a field that shows its value, or a page that went on, is cleared");
         assert!(!waits_on_a_check(&[], &[], true, "shop.example"), "a sign-in that simply didn't go through is cleared");
     }
 }
