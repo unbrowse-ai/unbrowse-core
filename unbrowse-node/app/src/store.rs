@@ -1473,7 +1473,7 @@ pub struct Settings {
     /// Whether the window shows its advanced screens (the node's map, the live walks, routes, activity, the
     /// leaderboard), a view of the owner's, kept here so every window on the machine agrees. None: never chosen, which
     /// a node from before the choice reads as on; a new node's window sets it off as it first opens.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub advanced: Option<bool>,
     /// Whether the owner lets the node advertise itself and join the peer network, once the terms are acknowledged. On
     /// unless they turn it off (in the window, or `unbrowse-node network off`); a settings file from before this setting
