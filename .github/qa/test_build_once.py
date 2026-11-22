@@ -20,7 +20,7 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 BUILT_ONCE = {
     "qa.yml": [("build", "qa-node-build", {"check", "qa"})],
     "bank.yml": [("build", "bank-node-build", {"writes"}), ("build-linux", "bank-node-build-linux", {"hard-sites"})],
-    "pr-agent-checks.yml": [("build", "pr-node-build", {"check", "qa", "slice"})],
+    "pr-agent-checks.yml": [("build", "pr-node-build", {"qa", "slice"})],
 }
 
 

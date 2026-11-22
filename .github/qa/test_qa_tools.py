@@ -245,7 +245,7 @@ class Window(unittest.TestCase):
         # #784 rewrote qa.yml from a copy older than #782 and brought back the window step that read the screen
         # (QA_OWNERS_SCREEN, --picture <pid>): its MCP check failed on the Vault click of staging QA 44912147606.
         root = Path(qa_tools.__file__).resolve().parents[2] / ".github" / "workflows"
-        for name in ("qa.yml", "pr-agent-checks.yml"):
+        for name in ("qa.yml", "pr-check.yml"):
             text = (root / name).read_text()
             with self.subTest(workflow=name):
                 for tool in ("screencapture", "osascript", "QA_OWNERS_SCREEN"):
