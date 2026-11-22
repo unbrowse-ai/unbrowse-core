@@ -1321,4 +1321,126 @@ mod tests {
         log.write(serde_json::json!({ "type": "action", "value": "page 12" }));
         assert!(std::fs::read_to_string(&path).unwrap().contains("page 12"));
     }
+
+    /// Capture is on where the environment names a folder, and nowhere else.
+    #[test]
+    fn capture_is_on_only_where_the_environment_names_a_folder() {
+        let guard = crate::test_utils::EnvGuard::new(&[CAPTURE_DIR_ENV]);
+        guard.remove(CAPTURE_DIR_ENV);
+        assert!(CaptureLog::open("site").is_none());
+        assert!(CaptureLog::open_sealed("site", Some(Box::new(Keyed(0x5a)))).is_none());
+        assert_eq!(CaptureLog::configured_dir(), None);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set(CAPTURE_DIR_ENV, &dir.path().to_string_lossy());
+        assert_eq!(CaptureLog::configured_dir(), Some(dir.path().to_path_buf()));
+        let mut log = CaptureLog::open("site").expect("a folder is named");
+        log.write(serde_json::json!({ "type": "mint" }));
+        drop(log);
+        let mut sealed = CaptureLog::open_sealed("site", Some(Box::new(Keyed(0x5a)))).expect("sealed too");
+        sealed.keep_secret("pw-123456", None);
+        assert!(std::fs::read_to_string(dir.path().join("site.jsonl")).unwrap().contains("\"type\":\"mint\""));
+        assert!(dir.path().join("site.secrets").exists(), "the sealed list sits beside the log");
+    }
+
+    /// A finished request waits out the settle time before it is written: cookies are reported after the response.
+    #[test]
+    fn a_finished_request_is_written_only_once_it_has_settled_and_only_once() {
+        let (mut log, _) = log();
+        assert!(!log.has_pending());
+        log.queue("r1");
+        log.queue("r1");
+        assert!(log.has_pending());
+        assert!(log.settled().is_empty(), "not settled yet");
+        std::thread::sleep(SETTLE + Duration::from_millis(50));
+        log.queue("r2");
+        assert_eq!(log.settled(), ["r1"], "queued twice, settled once; r2 is too new");
+        assert!(log.has_pending());
+        assert_eq!(log.drain_pending(), ["r2"], "a final flush takes what is left whatever its age");
+        assert!(!log.has_pending());
+    }
+
+    /// Records carry lists too: a secret in an array of a request is named wherever it stands, and an answer the
+    /// vault's value came back in says its name, in a list as in an object.
+    #[test]
+    fn a_secret_inside_a_list_is_named_in_a_request_and_in_an_answer() {
+        let (mut log, path) = log();
+        log.keep_secret("pw-123456", Some("vault:shop.example:me"));
+        log.keep_secret("Long-Vault-Secret", Some("vault:shop.example:other"));
+        log.write(serde_json::json!({ "type": "request", "fields": [["user", "pw-123456"], 7, true, null] }));
+        log.write(serde_json::json!({ "type": "exchange", "entry": { "response": { "headers": [{ "name": "x-echo", "value": "Long-Vault-Secret" }] } } }));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("pw-123456") && !text.contains("Long-Vault-Secret"), "{text}");
+        assert!(text.contains(r#"["user","vault:shop.example:me"],7,true,null"#), "{text}");
+        assert!(text.contains(r#""value":"vault:shop.example:other""#), "{text}");
+    }
+
+    /// A card whose digits are grouped by more than one kind of separator is found by its digits alone, and only where
+    /// the run of digits stands on its own.
+    #[test]
+    fn a_card_said_with_mixed_separators_is_named_and_one_inside_a_longer_number_is_not() {
+        let card = "4242424242424242";
+        assert!(holds_digits_of("pan 4242 4242-4242.4242 end", card));
+        assert!(holds_digits_of("4242424242424242", card));
+        assert!(!holds_digits_of("order 14242 4242 4242 4242", card), "a digit before it makes it another number");
+        assert!(!holds_digits_of("4242 4242 4242 42421", card), "a digit after it too");
+        assert!(!holds_digits_of("4242 4242 4242", card), "a part of it is not it");
+        assert_eq!(replace_digit_runs("a 4242 4242-4242.4242 b, 4242424242424242", card, "vault:card"), "a vault:card b, vault:card");
+        assert_eq!(replace_digit_runs("14242 4242 4242 4242 x", card, "vault:card"), "14242 4242 4242 4242 x");
+        assert_eq!(replace_digit_runs("\u{ff14}242 4242", card, "n"), "\u{ff14}242 4242", "only ASCII runs are cut here");
+    }
+
+    /// Which characters write a digit: ASCII, full-width, and the mathematical styles; no other script's.
+    #[test]
+    fn the_characters_that_write_a_digit_are_ascii_full_width_and_mathematical_ones() {
+        assert_eq!(digits_in("a4b"), "4");
+        assert_eq!(digits_in("\u{ff14}\u{ff12}"), "42");
+        assert_eq!(digits_in("\u{1d7d0}\u{1d7ec}\u{1d7ff}"), "209", "bold 2, sans-serif 0, monospace 9");
+        assert_eq!(digits_in("\u{0664}x\u{4e00}"), "", "Arabic-Indic and CJK numerals are not read");
+    }
+
+    #[test]
+    fn a_percent_sign_that_is_no_escape_stays_and_a_decimal_entity_is_its_character() {
+        assert_eq!(percent_decoded("100%zz and %4"), "100%zz and %4");
+        assert_eq!(percent_decoded("%34%32"), "42");
+        assert_eq!(unescape("&#52;&#x32; &#999999999; &#;"), "42 &#999999999; &#;");
+    }
+
+    /// A list of a log's own secrets that can't be sealed (its file's place is taken) or read back stops short
+    /// without losing the log: the secrets are still named in memory.
+    #[test]
+    fn a_sealed_list_that_cannot_be_written_or_read_leaves_the_log_naming_its_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        // The place the list is staged in is taken by a folder: nothing can be written there.
+        std::fs::create_dir(dir.path().join("s.secrets.sealing")).unwrap();
+        let mut log = sealed(dir.path());
+        log.keep_secret("pw-123456", None);
+        log.write(serde_json::json!({ "type": "request", "body": "pw-123456" }));
+        assert!(!dir.path().join("s.secrets").exists(), "no half-written list is left");
+        assert!(!std::fs::read_to_string(dir.path().join("s.jsonl")).unwrap().contains("pw-123456"));
+        drop(log);
+        // The list's own place taken by a folder: it can't be read, and a log that names secrets is not resumed
+        // without the list that names them.
+        let other = tempfile::tempdir().unwrap();
+        let mut first = sealed(other.path());
+        first.forget("Owner-Typed-77");
+        first.write(serde_json::json!({ "type": "request", "body": "pw=Owner-Typed-77" }));
+        drop(first);
+        std::fs::remove_file(other.path().join("s.secrets")).unwrap();
+        std::fs::create_dir(other.path().join("s.secrets")).unwrap();
+        assert!(CaptureLog::open_in_sealed(other.path(), "s", Some(Box::new(Keyed(0x5a)))).is_none());
+    }
+
+    /// A log with nothing a secret could be in is opened as it is, and again, without a list to settle.
+    #[test]
+    fn a_log_that_names_no_secret_opens_again_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = CaptureLog::open_in(dir.path(), "s").unwrap();
+        first.write(serde_json::json!({ "type": "action", "action": "click", "value": "short" }));
+        first.write(serde_json::json!({ "type": "request", "url": "https://shop.example/" }));
+        drop(first);
+        std::fs::remove_file(dir.path().join("s.named")).unwrap();
+        let again = CaptureLog::open_in(dir.path(), "s");
+        assert!(again.is_some());
+        assert!(std::fs::read_to_string(dir.path().join("s.jsonl")).unwrap().contains("https://shop.example/"));
+    }
 }

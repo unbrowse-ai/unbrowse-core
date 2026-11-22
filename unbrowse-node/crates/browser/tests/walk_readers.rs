@@ -114,3 +114,52 @@ fn profiles_set_aside_are_sized_through_their_folders_and_aged_from_their_stamp_
     assert_eq!((unstamped.bytes, unstamped.age_secs), (0, 0));
     assert_eq!(kept[0].path, stamped.path, "oldest first");
 }
+
+#[test]
+fn a_session_lists_every_value_it_carries_and_takes_another_walks_over_its_own_with_that_walks_reach() {
+    use agent_browser_core::session::{CookieFacts, MintedSession};
+    let mut old = MintedSession::default();
+    old.cookies.insert("sid".into(), "old".into());
+    old.cookies.insert("keep".into(), "kept".into());
+    old.tokens.insert("csrf".into(), "t0".into());
+    old.domains.insert("sid".into(), ".a.example".into());
+    old.facts.insert("sid".into(), CookieFacts { path: "/old".into(), http_only: true, expires: None });
+    old.local_storage.insert("l".into(), "0".into());
+
+    let mut new = MintedSession::default();
+    new.cookies.insert("sid".into(), "new".into());
+    new.cookies.insert("fresh".into(), "f".into());
+    new.domains.insert("fresh".into(), ".b.example".into());
+    new.facts.insert("fresh".into(), CookieFacts { path: "/".into(), http_only: false, expires: Some(5.0) });
+    new.tokens.insert("csrf".into(), "t1".into());
+    new.session_storage.insert("s".into(), "1".into());
+
+    old.absorb(new);
+    let mut values: Vec<(String, String)> = old.values().map(|(k, v)| (k.clone(), v.clone())).collect();
+    values.sort();
+    assert_eq!(
+        values,
+        [("csrf".into(), "t1".into()), ("fresh".into(), "f".into()), ("keep".into(), "kept".into()), ("sid".into(), "new".into())]
+    );
+    // A value never keeps what an older value of its name had: `sid` came with no reach and no facts this time.
+    assert_eq!(old.domains.get("sid"), None);
+    assert_eq!(old.facts.get("sid"), None);
+    assert_eq!(old.domains.get("fresh").map(String::as_str), Some(".b.example"));
+    assert_eq!(old.facts["fresh"].expires, Some(5.0));
+    assert_eq!((old.local_storage.len(), old.session_storage.len()), (1, 1));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_inside_a_profile_set_aside_adds_no_bytes_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = dir.path().join("refused/site.example.7");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("real"), vec![0u8; 40]).unwrap();
+    std::os::unix::fs::symlink(kept.join("real"), kept.join("link")).unwrap();
+    let index = dir.path().join("set-aside");
+    std::fs::write(&index, format!("{}\n", dir.path().join("refused").display())).unwrap();
+    let listed = set_aside_profiles(&index, std::time::UNIX_EPOCH + std::time::Duration::from_secs(10));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].bytes, 40, "the link is not followed");
+}
