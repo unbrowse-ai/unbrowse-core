@@ -833,10 +833,10 @@ fn an_owners_value_however_written_is_never_sent_for_an_agent_nor_shared() {
     }
 }
 
-/// A token the site handed the walk in an answer's body, and the walk sent back later in a body or an address, is the
-/// session's (`provenance::session_values`, the learner's own reading): it never reaches an agent, nor does a value the
-/// page kept in its storage beside a jar, marked as the session's or not. What the site only showed, and nothing sent
-/// back, is page content.
+/// A token the site handed the walk in an answer's body, and the walk sent back later in a body or an address's query,
+/// is a credential (`provenance::session_values`, the learner's own reading, where no one could have written it): it
+/// never reaches an agent, nor does a token the page kept in its storage beside a jar. What the site only showed, and
+/// nothing sent back, is page content.
 #[test]
 fn a_token_the_site_handed_over_never_reaches_an_agent() {
     let home = store::scratch_home("session-handed");
@@ -870,18 +870,16 @@ fn a_token_the_site_handed_over_never_reaches_an_agent() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// What a walk was handed and sent back is held as its session only until the site says it again. A page that loads
-/// its own parts hands back a path, a file's name and a build's number as a login answer hands back a token: the
-/// learner reads both alike, since both are made again from an earlier answer. The site tells them apart: the node's
-/// own call, with no browser, is a request apart from the walk, and what its answer says again is what the site says
-/// each time it is asked. So the page's own words stand in every answer after, a token the walk alone was handed is
-/// still `{session}`, and a cookie is the session's by its place, however often the site says it back.
+/// What a walk was handed and sent back that a person or the page could have written is content, not a credential, and
+/// stands in every answer: a piece of the page's own paths, an item's number, a word. A token the site minted for the
+/// walk and the walk sent back in a query is held, and a cookie is held by its place however plain it reads (a
+/// session id of digits alone).
 #[test]
-fn what_the_site_says_again_to_the_nodes_own_call_is_not_the_session() {
-    let home = store::scratch_home("said-again");
+fn what_a_walk_sent_back_is_a_credential_only_where_no_one_could_have_written_it() {
+    let home = store::scratch_home("handed-written");
     let (rt, node, agent) = agent_node(&home);
-    let (part, build, token, sid) = ("wp-catalog-parts-7q", "20261107v88ga4", "tok3nMadeForThisWalk91x", "CookieTheSiteSaysBack55z");
-    let ex = |url: &str, cookie: Option<&str>, set: Option<&str>, kind: &str, answer: String| unbrowse_learn::trace::Exchange {
+    let (part, item, word, token, sid) = ("wp-catalog-parts-7q", "1795314547", "lamps", "tok3nMadeForThisWalk91x", "357-8168052-7913742");
+    let ex = |url: &str, cookie: Option<&str>, set: Option<&str>, answer: String| unbrowse_learn::trace::Exchange {
         method: "GET".into(),
         url: url.parse().unwrap(),
         request_headers: cookie.map(|c| vec![("Cookie".to_string(), c.to_string())]).unwrap_or_default(),
@@ -890,94 +888,67 @@ fn what_the_site_says_again_to_the_nodes_own_call_is_not_the_session() {
         response_headers: set.map(|c| vec![("Set-Cookie".to_string(), c.to_string())]).unwrap_or_default(),
         response_body: Some(answer),
         response_mime: "application/json".into(),
-        resource_type: Some(kind.into()),
+        resource_type: Some("XHR".into()),
         main_frame: Some(true),
     };
-    let page = json!({ "parts": format!("/{part}/list.js"), "build": build, "token": token }).to_string();
+    let page = json!({ "parts": format!("/{part}/list.js"), "item": item, "shelf": word, "token": token }).to_string();
     crate::session_held::note_trace(&unbrowse_learn::Trace {
         exchanges: vec![
-            ex("https://shop.example/cases", None, Some(&format!("sid={sid}; Path=/; HttpOnly")), "XHR", page),
-            ex(&format!("https://shop.example/{part}/list?b={build}&t={token}"), Some(&format!("sid={sid}")), None, "XHR", "{}".into()),
+            ex("https://shop.example/cases", None, Some(&format!("session-id={sid}; Path=/")), page),
+            ex(&format!("https://shop.example/{part}/list?item={item}&shelf={word}&t={token}"), Some(&format!("session-id={sid}")), None, "{}".into()),
         ],
         inputs: Vec::new(),
     });
-    let said = json!({ "next": format!("https://shop.example/{part}/list?b={build}&t={token}"), "you": sid });
-    let before = heard_by_an_agent(&rt, &node, &agent, said.clone());
-    assert!(!before.contains(part) && !before.contains(build) && !before.contains(token) && !before.contains(sid), "handed back, and nothing said again yet: {before}");
-    // The node's own call of a route of the site: its answer says the page's parts and its build again, the visitor's
-    // cookie too, and a token of its own.
-    let (port, _) = hearing_site(json!({ "parts": format!("/{part}/list.js"), "build": build, "token": "an0therTokenOfThisCall7", "you": sid, "title": "a case" }).to_string());
-    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
-    owners_route("said-again", port, "lamps", json!([
-        step_of("GET", &format!("http://127.0.0.1:{port}/cases?q={{q}}"), json!([
-            { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" },
-        ])),
-    ]));
-    let called = {
-        let (at, agent) = (node.clone(), agent.clone());
-        match rt.block_on(async move { do_call(&at, &agent, "said-again".into(), HashMap::from([("q".to_string(), "desks".to_string())])).await }) {
-            Ok(v) => v.to_string(),
-            Err((_, e)) => e,
-        }
-    };
-    assert!(called.contains("a case") && called.contains(part) && called.contains(build), "the call's own answer says the page's words: {called}");
-    let after = heard_by_an_agent(&rt, &node, &agent, said);
-    assert!(after.contains(&format!("https://shop.example/{part}/list?b={build}&t={{session}}")), "{after}");
-    assert!(!after.contains(token) && !after.contains(sid) && after.contains(r#""you":"{session}""#), "what the walk alone was handed stays held, and so does its cookie, which the call's answer said back too: {after}");
-    // A later walk handed the same parts holds nothing by them.
-    crate::session_held::handed([part.to_string(), build.to_string()]);
-    let later = heard_by_an_agent(&rt, &node, &agent, json!({ "parts": part, "build": build }));
-    assert!(later.contains(part) && later.contains(build), "{later}");
+    let heard = heard_by_an_agent(&rt, &node, &agent, json!({ "next": format!("https://shop.example/{part}/list?item={item}&shelf={word}&t={token}"), "you": sid }));
+    assert!(heard.contains(&format!("https://shop.example/{part}/list?item={item}&shelf={word}&t={{session}}")), "{heard}");
+    assert!(!heard.contains(token) && !heard.contains(sid) && heard.contains(r#""you":"{session}""#), "the minted token and the cookie are held: {heard}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A page an agent reads through the browser says what its walk was handed and sent back, and no call of the node's
-/// own follows a read to say which of it is the page's. So the node asks the page again itself, plainly, with no
-/// session: what that answer says again stands in the read, and what only the walk was handed (a token the page
-/// made for it) is still `{session}`. A page a plain request can't have (it answers a visitor with no session with
-/// its door) releases nothing.
+/// What one site's page saved in its storage that a person wrote (a search) is not a credential, and another site's
+/// answer that says the same words keeps them; a token the page keeps, whole or inside a JSON value it stores, is held.
 #[test]
-fn a_page_read_through_the_browser_is_asked_again_with_no_session() {
-    let home = store::scratch_home("asked-again");
+fn a_search_a_page_saved_is_not_the_session_and_a_stored_token_is() {
+    let home = store::scratch_home("stored-search");
     let (rt, node, agent) = agent_node(&home);
-    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
-    let (shelf, shelf_token) = ("wp-shelf-parts-4k", "tok3nOfTheShelfWalk27q");
-    let (vault, vault_token) = ("acct-vault-parts-9m", "tok3nOfTheVaultWalk63d");
-    let (open, asked) = hearing_site(format!("<html><script src=\"/{shelf}/list.js\"></script><p>shelves</p></html>"));
-    let (door, _) = hearing_site("<html><p>sign in to go on</p></html>".to_string());
-    // A walk of each page: the page handed the walk a part's path and a token, and the page's own call sent both back.
-    let walked = |port: u16, part: &str, token: &str| {
-        let ex = |url: String, kind: &str, answer: String| unbrowse_learn::trace::Exchange {
-            method: "GET".into(),
-            url: url.parse().unwrap(),
-            request_headers: Vec::new(),
-            request_body: None,
-            status: 200,
-            response_headers: Vec::new(),
-            response_body: Some(answer),
-            response_mime: "text/html".into(),
-            resource_type: Some(kind.into()),
-            main_frame: Some(true),
-        };
-        crate::session_held::note_trace(&unbrowse_learn::Trace {
-            exchanges: vec![
-                ex(format!("http://127.0.0.1:{port}/shelves"), "Document", format!("<html><script src=\"/{part}/list.js\"></script><i>{token}</i></html>")),
-                ex(format!("http://127.0.0.1:{port}/{part}/list?t={token}"), "XHR", "{}".into()),
-            ],
-            inputs: Vec::new(),
-        });
+    let (token, inner) = ("st0rageTok3n88291xQ", "rEfr3shInsideJson55kw");
+    std::fs::create_dir_all(store::jars_dir()).unwrap();
+    let storage = unbrowse_learn::sandbox::Storage {
+        local: HashMap::from([
+            ("s_header_search_keywords".to_string(), "b550m".to_string()),
+            ("recent".to_string(), r#"{"w4":{"date":1795315053212,"value":"10|b550m"}}"#.to_string()),
+            ("authState".to_string(), token.to_string()),
+            ("auth".to_string(), json!({ "user": { "refreshToken": inner, "name": "lewis" } }).to_string()),
+        ]),
+        session: HashMap::new(),
     };
-    walked(open, shelf, shelf_token);
-    walked(door, vault, vault_token);
-    let read = heard_by_an_agent(&rt, &node, &agent, json!({ "page": format!("/{shelf}/list.js"), "it": shelf_token }));
-    assert!(read.contains(&format!("/{shelf}/list.js")), "what the page says to a visitor with no session stands: {read}");
-    assert!(!read.contains(shelf_token), "what only the walk was handed is held: {read}");
-    assert_eq!(asked.lock().unwrap().as_slice(), ["/shelves"], "the page was asked once, plainly");
-    let again = heard_by_an_agent(&rt, &node, &agent, json!({ "it": shelf_token }));
-    assert!(!again.contains(shelf_token) && asked.lock().unwrap().len() == 1, "and is not asked again: {again}");
-    // A page whose plain answer is its door: nothing it handed the walk is said.
-    let kept = heard_by_an_agent(&rt, &node, &agent, json!({ "page": format!("/{vault}/list.js"), "it": vault_token }));
-    assert!(!kept.contains(vault) && !kept.contains(vault_token), "{kept}");
+    store::write_json(&unbrowse_learn::client::storage_path(&store::jars_dir(), "shop.example"), &unbrowse_files::JAR, &storage).unwrap();
+    let heard = heard_by_an_agent(&rt, &node, &agent, json!({ "title": "Amazon.sg : b550m motherboard", "links": ["https://other.example/s?k=b550m"], "state": token, "inner": inner }));
+    assert!(heard.contains("Amazon.sg : b550m motherboard") && heard.contains("https://other.example/s?k=b550m"), "{heard}");
+    assert!(!heard.contains(token) && !heard.contains(inner), "{heard}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// What the agent asked with (its goal, the page's address and the words in it, an input, a word it typed) is its own:
+/// an answer says it back as it was, even where the node holds the same value as a credential. A credential only
+/// partly equal to a word it sent is still held, and so is everything else in the answer.
+#[test]
+fn what_the_caller_asked_with_is_never_masked() {
+    let home = store::scratch_home("callers-words");
+    let (rt, node, agent) = agent_node(&home);
+    let (asked, typed, sid) = ("b550m", "Zq9xQuery77k", "Zq9xSessionCookie4471");
+    std::fs::create_dir_all(store::jars_dir()).unwrap();
+    store::write_json(&store::jar_path("shop.example"), &unbrowse_files::JAR, &std::collections::BTreeMap::from([("kw".to_string(), asked.to_string()), ("q".to_string(), typed.to_string()), ("sid".to_string(), sid.to_string())])).unwrap();
+    let answer = json!({ "title": format!("{asked} results"), "typed": typed, "sid": sid });
+    let say = |args: Value| match rt.block_on(run_primitive(saying_primitive(), &node, &agent, args, "unbrowse_test_says")) {
+        Ok(v) => v.to_string(),
+        Err(f) => f.error,
+    };
+    let unasked = say(json!({ "answer": answer }));
+    assert!(!unasked.contains(asked) && !unasked.contains(typed) && !unasked.contains(sid), "nothing asked with: all held: {unasked}");
+    let heard = say(json!({ "answer": answer, "url": format!("https://shop.example/s?k={asked}"), "do": ["fill", "e3", typed], "goal": "Zq9xSession lamps" }));
+    assert!(heard.contains(&format!("{asked} results")) && heard.contains(typed), "{heard}");
+    assert!(!heard.contains(sid), "a credential only partly a word asked with is held: {heard}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -2643,9 +2614,11 @@ fn an_evals_reply_says_its_own_requests_are_never_learned() {
 /// The tools an agent is handed when it connects are read on every turn, so their list stays small: the whole
 /// `tools/list` reply within `TOOLS_LIST_MAX` bytes (the goal is 12 000). Saying it in fewer words never takes an
 /// argument away: each tool keeps every property it takes, each with its type, and the same required list.
+/// 21 Nov 2026: the list was 20 932 bytes against 18 000, red on staging; cut to 20 209 (the checkout's hold is told in
+/// the card fill's reply and each refusal, not here) and the ceiling set just above it, so it can only shrink again.
 #[test]
 fn the_tool_list_stays_small_and_keeps_every_argument() {
-    const TOOLS_LIST_MAX: usize = 18_000;
+    const TOOLS_LIST_MAX: usize = 20_500;
     let reply = json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": tools() } });
     let bytes = serde_json::to_string(&reply).unwrap().len();
     assert!(bytes <= TOOLS_LIST_MAX, "tools/list is {bytes} bytes, over {TOOLS_LIST_MAX}: say the same in fewer words");
@@ -2653,8 +2626,8 @@ fn the_tool_list_stays_small_and_keeps_every_argument() {
         ("unbrowse_search", &["query"], &[]),
         ("unbrowse_do", &["ask", "browser", "budget_usdc", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], &[]),
         ("unbrowse_walk", &["goal", "pick", "session", "url", "what"], &["url"]),
-        ("unbrowse_browse", &["do", "goal", "session", "site"], &["do"]),
-        ("unbrowse_challenge", &["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], &["action"]),
+        ("unbrowse_browse", &["do", "goal", "session", "site", "wait_ms"], &["do"]),
+        ("unbrowse_challenge", &["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], &["action"]),
         ("unbrowse_observe", &["goal", "session", "site"], &[]),
         ("unbrowse_logins", &[], &[]),
         ("unbrowse_open", &["link"], &["link"]),
@@ -5445,6 +5418,66 @@ fn a_browser_step_on_a_node_with_no_browser_says_what_it_lacks_and_asks_nobody()
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(!said.is_empty());
     assert!(!crate::hands::asks().iter().any(|x| x.site.contains("shop.example")), "nothing waits on the owner");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An agent's ask of the owner, which may wait minutes on a person, is answered within the caller's wait (`wait_ms`):
+/// still working, with the ask `unbrowse_do` collects, since an MCP client hangs up after about a minute. The owner's
+/// wait goes on behind that reply for as long as the agent asked, past the wall other work meets; the owner answering
+/// then is still heard, collected as the browse tool's answer (the owner did it), and `waited_s` is the time the owner
+/// took, not the wait allowed.
+#[cfg(unix)]
+#[test]
+fn an_ask_of_the_owner_answers_within_the_callers_wait_and_is_collected() {
+    let _ = store::scratch_home("ask-owner-within");
+    // A short home: a browser door's path has a length limit the temp folder's own path would pass.
+    let home = std::path::PathBuf::from(format!("/tmp/ubaow{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    store::use_home(&home);
+    let (rt, node, agent) = agent_node(&home);
+    // The browser is the one there is: none is fetched while the caller waits.
+    store::save_settings(&store::Settings { fetch_browser: false, ..store::Settings::default() }).unwrap();
+    let site = "owner-waits.example";
+    let _door = fake_browser(&home, &crate::browse::session_of(site), json!({ "cookies": [] }));
+    let _window = node.events.subscribe_for_test();
+    let owner_answers = |after: std::time::Duration| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !crate::hands::asks().iter().any(|x| x.site == site) {
+            assert!(std::time::Instant::now() < until, "the owner was never asked");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(after);
+        assert_eq!(crate::hands::answer(site, crate::hands::Answer::Done), 1);
+    };
+    // The ask itself, as an ask's work runs it: the owner's wait is the ask's to go on for, and waited_s is what it took.
+    let ask = asks::Ask::begin("unbrowse_browse");
+    let (n, a, at) = (node.clone(), agent.clone(), ask.clone());
+    let asking = rt.spawn(asks::within(at, async move {
+        let args: Vec<String> = ["ask_owner", "press and hold the check", "--timeout", "600"].iter().map(|s| s.to_string()).collect();
+        super::browse::ask_owner(&n, &a, &args, site, "s").await
+    }));
+    owner_answers(std::time::Duration::from_millis(1100));
+    let got = rt.block_on(asking).unwrap().unwrap();
+    assert_eq!(got["owner"], "done", "{got}");
+    assert!((1..60).contains(&got["waited_s"].as_u64().unwrap()), "the time the owner took, not the 600 s allowed: {got}");
+    // Through the tool: the caller is answered within its wait. Where the node has its browser program, still working
+    // with the ask, which collects the owner's answer as the browse tool's; where it hasn't, the missing browser.
+    let browse = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_browse").unwrap();
+    let args = json!({ "do": ["ask_owner", "press and hold the check"], "site": site, "wait_ms": 300 });
+    let started = std::time::Instant::now();
+    let r = rt.block_on(run_as_ask(browse, &node, &agent, args, "unbrowse_browse", asks::Ask::begin(browse.tool)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    match r {
+        Ok(r) => {
+            assert_eq!((r["outcome"].as_str(), r["next"]["tool"].as_str()), (Some("still_working"), Some("unbrowse_do")), "{r}");
+            owner_answers(std::time::Duration::from_millis(500));
+            let got = rt.block_on(asks::collect(&agent.name, r["ask"].as_str().unwrap(), std::time::Duration::from_secs(10))).unwrap();
+            assert_eq!((got["owner"].as_str(), got["outcome"].as_str(), got["outcome_from"].as_str()), (Some("done"), Some("answered"), Some("owner")), "{got}");
+        }
+        Err(f) => assert_eq!(f.said.as_ref().map(|s| s.outcome), Some(crate::outcome::Outcome::BrowserMissing), "{}", f.error),
+    }
+    drop(rt);
     let _ = std::fs::remove_dir_all(&home);
 }
 

@@ -204,19 +204,26 @@ fn browsing_that_made_a_choice_is_noted_and_the_page_that_asks_it_again_is_known
 }
 
 /// A walk the site sent on to the page the owner signs in on is told so, but a walk of that page itself is not.
+/// The login is in the vault before it is typed, as a sign-in's is: one typed before the vault holds it is a sign-up
+/// (`setups::a_sign_up`), and no sign-in is kept from it.
 #[test]
 fn a_walk_sent_to_the_sign_in_the_node_knows_is_told_so() {
+    let _one = crate::testchain::one_at_a_time_blocking();
     store::scratch_home("pick-sign-in");
     std::fs::create_dir_all(crate::browse::capture_dir()).unwrap();
     let site = "signin.example";
+    let keys = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&keys).unwrap();
+    crate::vault::add(&crate::vault_keep(Ok(&keys)).unwrap(), site, "me", "stored", Some("hunter2-pass"), "You").unwrap();
+    let t = store::now() as f64 + 10.0;
     let log = [
-        action_line(1.0, "navigate", None, Some(&format!("https://{site}/login"))),
-        action_line(2.0, "fill", Some("#email"), Some("me@mail.example")),
-        action_line(3.0, "click", Some("button[type=\"submit\"]"), None),
-        action_line(4.0, "fill", Some("#password"), Some(&format!("vault:{site}:me"))),
-        action_line(5.0, "fill", Some("#code"), Some(&format!("vault:code:{site}:me"))),
-        action_line(6.0, "press", None, Some("Enter")),
-        action_line(7.0, "click", Some("a.orders"), None),
+        action_line(t + 1.0, "navigate", None, Some(&format!("https://{site}/login"))),
+        action_line(t + 2.0, "fill", Some("#email"), Some("me@mail.example")),
+        action_line(t + 3.0, "click", Some("button[type=\"submit\"]"), None),
+        action_line(t + 4.0, "fill", Some("#password"), Some(&format!("vault:{site}:me"))),
+        action_line(t + 5.0, "fill", Some("#code"), Some(&format!("vault:code:{site}:me"))),
+        action_line(t + 6.0, "press", None, Some("Enter")),
+        action_line(t + 7.0, "click", Some("a.orders"), None),
     ]
     .join("\n")
         + "\n";

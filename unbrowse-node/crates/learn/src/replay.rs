@@ -584,6 +584,20 @@ pub fn page_reads(graph: &Graph) -> &'static str {
     if live { "live" } else if any { "text" } else { "none" }
 }
 
+/// Whether `step` answered the walk with a redirect that a later step reads: a value taken from the address its
+/// `location` header hands over, or the header itself.
+fn hands_over_its_redirect(graph: &Graph, step: &crate::graph::Step) -> bool {
+    use crate::provenance::At;
+    (300..400).contains(&step.status)
+        && graph.steps.iter().flat_map(|s| &s.fields).any(|f| match &f.class {
+            crate::graph::Class::Derived { origin } if origin.exchange == step.exchange => match &origin.at {
+                At::HeaderQuery { name, .. } | At::Header { name } => name.eq_ignore_ascii_case("location"),
+                _ => false,
+            },
+            _ => false,
+        })
+}
+
 fn carried_page(graph: &Graph, step: &crate::graph::Step, n: usize) -> Option<String> {
     // The first step (1-based in the replay loop) is the page the walk started on; a single-step route's page is its
     // target and is fetched live.
@@ -996,7 +1010,9 @@ fn run(
                 fetch.allows(&req)?;
                 // From here the request may reach the site, whatever the transport answers or fails with.
                 ledger.sending(n);
-                let ex = fetch.fetch(&req)?;
+                // A step whose answer was a redirect, and whose redirect a later step reads (the address it hands over,
+                // a sign-in's one-time flow id in it), is sent without following it: the redirect is its answer.
+                let ex = if hands_over_its_redirect(graph, step) { fetch.fetch_unredirected(&req)? } else { fetch.fetch(&req)? };
                 // A gateway that signs with a token it issues itself hands the token over on the first call that
                 // lacks it: the call is signed again with it and sent once more. A write is never sent twice.
                 let ex = match resigned(step, &req, &ex, reading.now).filter(|_| !crate::ledger::writes(step)) {
@@ -2139,6 +2155,73 @@ mod tests {
         let r = replay(&signed("GET"), &HashMap::new(), &mut silent);
         assert_eq!(silent.calls, 1, "nothing handed over, nothing sent again");
         assert!(r.as_ref().map_or(true, |r| r.target.response_body.as_deref().is_some_and(|b| b.contains("TOKEN_EMPTY"))), "{:?}", r.map(|r| r.target.response_body));
+    }
+
+    /// A sign-in service hands its one-time flow id over in the address its redirect sends the browser to (Fandom's
+    /// Ory Kratos: `GET /self-service/login/browser` answers 303 to `/signin?flow=…`), and the page and the login send
+    /// that id back. Learned from the walk, the id is read from the redirect's `location`; replayed, that step is sent
+    /// without following its redirect, so a fresh flow's id is what the later steps send, never the walked one.
+    #[test]
+    fn a_flow_id_a_redirect_hands_over_is_read_from_its_location() {
+        let ex = |method: &str, url: &str, status: u16, headers: Vec<(String, String)>, body: &str, kind: &str| Exchange {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            request_headers: if method == "POST" { vec![("content-type".into(), "application/x-www-form-urlencoded".into())] } else { vec![] },
+            request_body: (method == "POST").then(|| "csrf=t0k3n-77aa91&identifier=me".to_string()),
+            status,
+            response_headers: headers,
+            response_body: Some(body.into()),
+            response_mime: if kind == "Document" { "text/html".into() } else { "application/json".into() },
+            resource_type: Some(kind.into()),
+            main_frame: Some(true),
+        };
+        let walked = "4b553b2d-d6ae-46ea-948b-3f8a46b12c44";
+        let trace = crate::trace::Trace {
+            exchanges: vec![
+                ex("GET", "https://id.shop.example/login/browser", 303, vec![("location".into(), format!("https://auth.shop.example/signin?flow={walked}"))], "", "Document"),
+                ex("GET", &format!("https://auth.shop.example/signin?flow={walked}"), 200, vec![], r#"<input name="csrf" value="t0k3n-77aa91">"#, "Document"),
+                ex("POST", &format!("https://id.shop.example/login?flow={walked}"), 200, vec![], r#"{"session":{"active":true}}"#, "XHR"),
+            ],
+            inputs: vec![crate::trace::Input::new("identifier", "me")],
+        };
+        let graph = build(&[trace], |e| e.method == "POST").unwrap();
+        let flow_of = |n: usize| graph.steps[n].fields.iter().find(|f| f.loc == Loc::Query("flow".into())).map(|f| f.class.clone());
+        assert!(
+            matches!(flow_of(graph.steps.len() - 1), Some(crate::graph::Class::Derived { origin }) if matches!(&origin.at, crate::provenance::At::HeaderQuery { name, key } if name == "location" && key == "flow")),
+            "{:?}",
+            graph.steps.iter().map(|s| (s.url.clone(), s.fields.iter().filter(|f| f.loc == Loc::Query("flow".into())).map(|f| f.class.clone()).collect::<Vec<_>>())).collect::<Vec<_>>()
+        );
+        struct Kratos {
+            sent: Vec<String>,
+        }
+        impl Fetch for Kratos {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                // A runner that follows redirects: the first step's answer would be the page it leads to.
+                let at = self.fetch_unredirected(req)?;
+                match at.response_header("location") {
+                    Some(to) => self.fetch_unredirected(&Request { url: to.parse().unwrap(), method: "GET".into(), body: None, ..req.clone() }),
+                    None => Ok(at),
+                }
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.sent.push(req.url.to_string());
+                let fresh = "9c0ffee0-0000-4000-8000-000000000001";
+                let answer = |status: u16, headers: Vec<(String, String)>, body: &str, mime: &str| Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status,
+                    response_headers: headers, response_body: Some(body.into()), response_mime: mime.into(), resource_type: None, main_frame: None,
+                };
+                Ok(match req.url.path() {
+                    "/login/browser" => answer(303, vec![("location".into(), format!("https://auth.shop.example/signin?flow={fresh}"))], "", "text/html"),
+                    "/signin" => answer(200, vec![], r#"<input name="csrf" value="n3w-t0k3n-88"> "#, "text/html"),
+                    _ => answer(200, vec![], r#"{"session":{"active":true}}"#, "application/json"),
+                })
+            }
+        }
+        let mut site = Kratos { sent: Vec::new() };
+        let r = replay(&graph, &HashMap::from([("identifier".to_string(), "me".to_string())]), &mut site);
+        assert!(r.is_ok(), "{:?} sent {:?}", r.err(), site.sent);
+        assert!(site.sent.iter().any(|u| u == "https://id.shop.example/login?flow=9c0ffee0-0000-4000-8000-000000000001"), "the fresh flow is sent: {:?}", site.sent);
+        assert!(!site.sent.iter().any(|u| u.contains(walked)), "never the walked one: {:?}", site.sent);
     }
 
     /// A server-rendered page as the target: its answer is the state embedded in its HTML, read the same way the

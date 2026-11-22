@@ -179,7 +179,7 @@ test "a new node's owner is asked to sign in once the terms are answered, and si
     try std.testing.expect(!t.hasText("Skip for now"));
     try std.testing.expect(t.hasText("Online"));
     try std.testing.expect(t.hasText("Signed in"));
-    try std.testing.expect(a.screen == .node);
+    try std.testing.expect(a.screen == .access);
     // It doesn't come back, linked or not.
     a.store.put(.link_status, unlinked);
     t.settle(1);
@@ -201,13 +201,13 @@ test "skipping the first-run sign-in lands on the window with no wallet linked, 
     try std.testing.expect(!t.hasText("Skip for now"));
     try std.testing.expect(t.hasText("Online"));
     try std.testing.expect(t.hasText("My routes"));
-    try std.testing.expect(a.screen == .node);
+    try std.testing.expect(a.screen == .access);
     try std.testing.expect(!a.signInDue());
     a.go(.wallet);
     a.money_advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("None, and none is needed: your node uses its own wallet"));
-    try t.clickText("Link a wallet");
+    try t.clickText("Sign in");
     try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
 }
 
@@ -250,6 +250,7 @@ test "overview shows the node, its routes and what needs a look" {
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
     defer t.deinit();
+    a.go(.node);
     t.settle(1);
     try std.testing.expect(t.hasText("studio-mac"));
     try std.testing.expect(t.containsText("2 routes learned."));
@@ -426,6 +427,7 @@ test "a walk under way when the line drops stops saying Walking, until it is hea
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
     defer t.deinit();
+    a.go(.node);
     a.event("eye", "{\"kind\":\"started\",\"walk\":\"w1\",\"url\":\"https://shop.example/\",\"goal\":\"Search\",\"agent\":\"Claude Code\"}", s);
     t.settle(1);
     try std.testing.expect(t.hasText("Walking"));
@@ -566,6 +568,7 @@ test "the agent's eye follows a walk and the calls" {
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
     defer t.deinit();
+    a.go(.node);
     a.event("eye", "{\"kind\":\"started\",\"walk\":\"w1\",\"url\":\"https://hn.algolia.com/?q=rust\",\"goal\":\"Search Hacker News stories\",\"agent\":\"Claude Code\"}", s);
     a.event("eye", "{\"kind\":\"seen\",\"walk\":\"w1\",\"n\":1,\"method\":\"GET\",\"host\":\"hn.algolia.com\",\"path\":\"/\",\"status\":200,\"bytes\":30000,\"sort\":\"page\"}", s);
     a.event("eye", "{\"kind\":\"seen\",\"walk\":\"w1\",\"n\":2,\"method\":\"POST\",\"host\":\"uj5wyc0l7x-dsn.algolia.net\",\"path\":\"/1/indexes/Item_dev/query\",\"status\":200,\"bytes\":48000,\"sort\":\"data\"}", s);
@@ -607,7 +610,7 @@ test "nothing waits on the owner: an older node's approval event brings no sheet
     try std.testing.expect(t.hasText("Online"));
     a.go(.access);
     t.settle(1);
-    try std.testing.expect(t.containsText("never wait for you"));
+    try std.testing.expect(t.containsText("never waits for you"));
     try std.testing.expect(t.containsText("up to $0.05 a fetch"));
     try std.testing.expect(!t.containsText("Waiting on you"));
 }
@@ -1384,6 +1387,7 @@ test "a node that can't start yet says the one amount that starts it; sharing is
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
     defer t.deinit();
+    a.go(.node);
     t.settle(1);
     try std.testing.expect(t.hasText("Sharing is on"));
     try std.testing.expect(t.hasText("Add $0.80 to start"));
@@ -1413,6 +1417,7 @@ test "the node's address shows and copies with no Settlement deployed, from Mone
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
     defer t.deinit();
+    a.go(.node);
     t.settle(1);
     // "Already have USDC?" on the overview's start step names the address to send it to, and the sidebar shows it
     // shortened.
@@ -1707,7 +1712,7 @@ test "a node with no linked wallet says it is on the network with its own, and o
     t.settle(1);
     // No sign-in step on the overview: the node joins on its own wallet (spec §86).
     try std.testing.expect(!t.hasText("Sign in with email or Google"));
-    try std.testing.expect(!t.hasText("Link a wallet"));
+    try std.testing.expect(!t.hasText("Sign in"));
     // Money's Advanced names the node's own wallet, says no link is needed, and offers one.
     a.go(.wallet);
     a.money_advanced = true;
@@ -1715,8 +1720,8 @@ test "a node with no linked wallet says it is on the network with its own, and o
     try std.testing.expect(t.hasText("This node's wallet"));
     try std.testing.expect(t.hasText("None, and none is needed: your node uses its own wallet"));
     // Before linking, it says plainly that a linked wallet signs every listing, and nothing is shared until it does.
-    try std.testing.expect(t.containsText("every listing waits until your wallet signs it"));
-    try t.clickText("Link a wallet");
+    try std.testing.expect(t.containsText("every listing waits for you to approve it"));
+    try t.clickText("Sign in");
     try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
     // Waiting on the browser, with why the last one failed: the owner can start again.
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":true,\"error\":\"the sign-in wasn't finished in 15 minutes; start it again\"}");
@@ -1728,11 +1733,11 @@ test "a node with no linked wallet says it is on the network with its own, and o
     // Linked: the wallet shows, with a way to unlink, on Settings too.
     a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
     t.settle(1);
-    try std.testing.expect(!t.hasText("Link a wallet"));
+    try std.testing.expect(!t.hasText("Sign in"));
     try std.testing.expect(t.hasText("0xfeedfacefeedfacefeedfacefeedfacefeedface"));
     a.go(.settings);
     t.settle(1);
-    try t.clickText("Unlink");
+    try t.clickText("Sign out");
     try std.testing.expectEqualStrings("unlink {}", a.store.lastLog());
 }
 
@@ -1821,9 +1826,13 @@ test "earnings show staking and contributing apart, paid whole, and Cash out tak
     a.go(.wallet);
     a.store.put(.earnings, earnings_some);
     t.settle(1);
-    // On the main path, without opening Advanced: what is ready to take, and nothing on hold.
+    // On the main path, without opening Advanced: what is ready to cash out, and nothing on hold.
     try std.testing.expect(!a.money_advanced);
-    try std.testing.expect(t.hasText("Ready to take"));
+    try std.testing.expect(t.hasText("Ready to cash out"));
+    // An owner who holds no route coins sees no coin and no UNB on the main path: earnings are their routes' share.
+    try std.testing.expect(!t.hasText("Route coins"));
+    try std.testing.expect(!t.containsText("UNB"));
+    try std.testing.expect(t.hasText("Cash out adds all of it to your balance."));
     try std.testing.expect(t.hasText("$0.02"));
     try std.testing.expect(!t.hasText("On hold"));
     try std.testing.expect(!t.hasText("Security hold"));
@@ -1949,13 +1958,13 @@ test "Money shows the listings waiting for the owner's wallet, in plain words, a
     a.go(.wallet);
     a.store.put(.listings_to_sign, "[]");
     t.settle(1);
-    try std.testing.expect(!t.containsText("for your wallet to sign"));
+    try std.testing.expect(!t.containsText("A listing to approve"));
     a.store.put(.listings_to_sign, "[{\"id\":\"0x01\",\"route_id\":\"r1\",\"site\":\"shop.example\",\"description\":\"Search items\",\"version\":1,\"price_usdc\":0.01,\"wallet\":\"0xfeed\",\"what\":\"Share your route on shop.example, \\\"Search items\\\", under your wallet's identity.\",\"typed_data\":{}}]");
     t.settle(1);
-    try std.testing.expect(t.containsText("A listing for your wallet to sign"));
+    try std.testing.expect(t.containsText("A listing to approve"));
     try std.testing.expect(t.containsText("Share your route on shop.example"));
     try std.testing.expect(t.containsText("no agent key can"));
-    try t.clickText("Sign in my browser");
+    try t.clickText("Approve in my browser");
     try std.testing.expectEqualStrings("listings_sign {}", a.store.lastLog());
 }
 
@@ -2074,7 +2083,7 @@ test "Command with a digit opens that screen, Command-F finds a route, and a dia
     defer t.deinit();
     const Screen = @import("app.zig").Screen;
     t.settle(1);
-    try std.testing.expect(t.shortcut(.{ .key = '5', .cmd = true }));
+    try std.testing.expect(t.shortcut(.{ .key = '6', .cmd = true }));
     try std.testing.expectEqual(Screen.wallet, a.screen);
     try std.testing.expect(t.shortcut(.{ .key = '0', .cmd = true }));
     try std.testing.expectEqual(Screen.settings, a.screen);
@@ -2139,9 +2148,9 @@ test "a screen arrives as the landing's do: rising into place, then still; with 
     t.ctx.reduced_motion = true;
     a.go(.access);
     t.frame();
-    const first = t.findText("How an agent connects").?.y;
+    const first = t.findText("On this Mac").?.y;
     t.settle(2);
-    try std.testing.expectEqual(first, t.findText("How an agent connects").?.y);
+    try std.testing.expectEqual(first, t.findText("On this Mac").?.y);
 }
 
 /// One sign-in state, drawn at `w` by `h` and snapped as `name` (with UNB_SNAP_DIR), light or dark.
@@ -2268,11 +2277,11 @@ test "the sign-in screens in every state, at the window's size (snapped with UNB
     try signInShotAt("money-addresses", false, W, H, S.moneyAdvanced, "Addresses");
     // The whole of Money's Advanced at once, so counts compare the same content.
     try signInShot("money-advanced-full", false, W, 3600, S.moneyAdvanced);
-    try signInShotAt("settings-link", false, W, H, S.settingsLink, "Linked wallet");
-    try signInShotAt("settings-link", true, W, H, S.settingsLink, "Linked wallet");
-    try signInShotAt("settings-link-waiting", false, W, H, S.settingsWaiting, "Linked wallet");
-    try signInShotAt("settings-link-failed", false, W, H, S.settingsFailed, "Linked wallet");
-    try signInShotAt("settings-linked", false, W, H, S.settingsLinked, "Linked wallet");
+    try signInShotAt("settings-link", false, W, H, S.settingsLink, "Your account");
+    try signInShotAt("settings-link", true, W, H, S.settingsLink, "Your account");
+    try signInShotAt("settings-link-waiting", false, W, H, S.settingsWaiting, "Your account");
+    try signInShotAt("settings-link-failed", false, W, H, S.settingsFailed, "Your account");
+    try signInShotAt("settings-linked", false, W, H, S.settingsLinked, "Your account");
 }
 
 /// `n` logins as the node lists them: "site-00.example" on, the even ones for "ann", the odd ones for "bob".
@@ -2680,11 +2689,15 @@ test "after the node answers, each row says what happened in plain words" {
     try std.testing.expect(t.hasText("Connected: quit and reopen Claude Desktop"));
     try std.testing.expect(t.hasText("Cursor's config file isn't valid JSON, so nothing was changed."));
     snap(&t, "test-connect-results");
-    // Something connected: Done leaves, and the screen doesn't come back.
-    try std.testing.expect(t.hasText("Done"));
-    try t.clickText("Done");
+    // Something connected: Next goes on to ChatGPT and Claude on the web, Not now leaves, and the screen doesn't come
+    // back.
+    try t.clickText("Next");
     t.settle(1);
+    try std.testing.expect(t.hasText("Use ChatGPT or Claude on the web?"));
     try std.testing.expect(!t.hasText("Connect your agents"));
+    try t.clickText("Not now");
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Use ChatGPT or Claude on the web?"));
     try std.testing.expect(t.hasText("Online"));
     try std.testing.expect(!a.connectDue());
 }
@@ -2711,7 +2724,7 @@ test "a connect the node refuses shows its words on the screen and leaves the ro
     try std.testing.expectEqualStrings("agent_connect {\"clients\":[\"claude_code\",\"claude_desktop\",\"cursor\"]}", a.store.lastLog());
 }
 
-test "with no agent found the connect screen says so in a line and offers Skip" {
+test "with no agent found the connect screen says so in a line and goes on to ChatGPT and Claude on the web" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -2724,10 +2737,118 @@ test "with no agent found the connect screen says so in a line and offers Skip" 
     t.settle(1);
     try std.testing.expect(t.hasText("No agent found on this Mac yet."));
     try std.testing.expect(!t.hasText("Connect"));
+    try t.clickText("Next");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Use ChatGPT or Claude on the web?"));
+    try t.clickText("Not now");
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Connect your agents") and !t.hasText("Use ChatGPT or Claude on the web?"));
+    try std.testing.expect(t.hasText("Online"));
+}
+
+test "an agent set up per project is named with how, never ticked or sent" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    putClients(a, "{\"clients\":[{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"found\":true,\"connected\":false,\"path\":\"/Users/x/.hermes/config.yaml\"}," ++
+        "{\"id\":\"elizaos\",\"name\":\"ElizaOS\",\"found\":true,\"connected\":false,\"path\":\"\",\"manual\":true,\"note\":\"set up in each project: add @unbrowse/plugin-unbrowse to your character's plugins (integrations/elizaos)\"}]}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    t.settle(1);
+    try std.testing.expect(t.hasText("Hermes Agent") and t.hasText("ElizaOS"));
+    try std.testing.expect(t.containsText("add @unbrowse/plugin-unbrowse to your character's plugins"));
+    try std.testing.expect(!a.connectable(a.client_list[1]));
+    snap(&t, "test-connect-manual");
+    try t.clickText("Connect");
+    try std.testing.expectEqualStrings("agent_connect {\"clients\":[\"hermes\"]}", a.store.lastLog());
+}
+
+const remote_off = "{\"on\":false,\"public\":false,\"gateway\":\"https://unbrowse.ai\",\"url\":\"https://unbrowse.ai/p/12D3KooWExampleNodePeer/mcp\",\"peer\":\"12D3KooWExampleNodePeer\",\"keys\":[]}";
+const remote_on = "{\"on\":true,\"public\":false,\"gateway\":\"https://unbrowse.ai\",\"url\":\"https://unbrowse.ai/p/12D3KooWExampleNodePeer/mcp\",\"peer\":\"12D3KooWExampleNodePeer\",\"keys\":[]}";
+
+test "the first run's web step turns the address on, then gives it with Claude's and ChatGPT's steps" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    putClients(a, clients_found);
+    a.store.put(.remote_status, remote_off);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
+    defer t.deinit();
+    t.settle(1);
+    // Skipping the agents on this Mac goes on to the web, not out.
     try t.clickText("Skip");
     t.settle(1);
-    try std.testing.expect(!t.hasText("Connect your agents"));
-    try std.testing.expect(t.hasText("Online"));
+    try std.testing.expect(t.hasText("Use ChatGPT or Claude on the web?"));
+    try std.testing.expect(t.containsText("If you chat with ChatGPT or Claude in a browser or on your phone"));
+    // Off: one button, and the address isn't shown until it is on.
+    try std.testing.expect(!t.containsText("12D3KooWExampleNodePeer"));
+    snap(&t, "test-connect-web-off");
+    try t.clickText("Turn on the address");
+    try std.testing.expectEqualStrings("remote_set {\"on\":true}", a.store.lastLog());
+    a.store.put(.remote_status, remote_on);
+    t.settle(1);
+    try std.testing.expect(t.hasText("https://unbrowse.ai/p/12D3KooWExampleNodePeer/mcp"));
+    try std.testing.expect(t.hasText("Copy address"));
+    // Claude's steps first, then ChatGPT's, each with what its plan allows.
+    try std.testing.expect(t.hasText("Click +, then Add custom connector."));
+    try std.testing.expect(t.containsText("A free plan can add one custom connector."));
+    snap(&t, "test-connect-web-claude");
+    try t.clickText("ChatGPT");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Click +, then Add custom MCP server."));
+    try std.testing.expect(t.hasText("In a new chat, type @ and pick Unbrowse."));
+    try std.testing.expect(t.containsText("Business, Enterprise and Edu"));
+    try std.testing.expect(!t.hasText("Click +, then Add custom connector."));
+    snap(&t, "test-connect-web-chatgpt");
+    // A sign-in can be let ask again, for an owner who comes back to it later.
+    try t.clickText("Adding it now? Let a sign-in ask");
+    try std.testing.expectEqualStrings("remote_set {\"on\":true}", a.store.lastLog());
+    try t.clickText("Done");
+    t.settle(1);
+    try std.testing.expect(!a.connectDue());
+    // Done lands on the home screen, Agents, which holds the same panel.
+    try std.testing.expectEqual(@import("app.zig").Screen.access, a.screen);
+    try std.testing.expect(t.hasText("ChatGPT and Claude on the web"));
+    try std.testing.expect(t.hasText("Address on"));
+}
+
+test "the window opens on Agents: the agents on this Mac, ChatGPT and Claude on the web, then the keys" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    putClients(a, clients_one_connected);
+    a.store.put(.remote_status, remote_off);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
+    defer t.deinit();
+    t.settle(1);
+    try std.testing.expectEqual(@import("app.zig").Screen.access, a.screen);
+    try std.testing.expect(t.hasText("Agents"));
+    try std.testing.expect(t.hasText("On this Mac"));
+    try std.testing.expect(t.hasText("1 agent found"));
+    try std.testing.expect(t.hasText("ChatGPT and Claude on the web"));
+    try std.testing.expect(t.hasText("Address off"));
+    try std.testing.expect(t.hasText("Turn on the address"));
+    try std.testing.expect(t.hasText("Any other agent"));
+    // The panels come in that order, top to bottom.
+    const mac = t.findText("On this Mac").?.y;
+    const web = t.findText("ChatGPT and Claude on the web").?.y;
+    const other = t.findText("Any other agent").?.y;
+    try std.testing.expect(mac < web and web < other);
+    snap(&t, "test-home-agents");
+    // Command-1 is Agents, Command-2 the Node screen.
+    try std.testing.expect(t.shortcut(.{ .key = '2', .cmd = true }));
+    try std.testing.expectEqual(@import("app.zig").Screen.node, a.screen);
+    try std.testing.expect(t.shortcut(.{ .key = '1', .cmd = true }));
+    try std.testing.expectEqual(@import("app.zig").Screen.access, a.screen);
 }
 
 test "the window stands the move, the terms, signing in and Connect in that order, then the normal screens" {

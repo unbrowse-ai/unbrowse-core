@@ -363,7 +363,7 @@ pub fn types() -> Map<String, Value> {
         ),
         ("NewAgent", all(json!({ "agent": r("Agent"), "setup": s(), "token": s() }))),
         // This node's own remote MCP address at a gateway (`remote.rs`, graph `gateway.relay-to-own`).
-        ("Remote", all(json!({ "on": yes(), "public": yes(), "gateway": s(), "url": s_null(), "peer": s_null(), "keys": list(r("Agent")) }))),
+        ("Remote", all(json!({ "on": yes(), "public": yes(), "gateway": s(), "url": s_null(), "account_link": s_null(), "peer": s_null(), "keys": list(r("Agent")) }))),
         ("NewRemoteKey", all(json!({ "agent": r("Agent"), "token": s(), "url": s(), "claude": s() }))),
         ("AgentSpend", all(json!({ "index": int(), "spent": num(), "cap": num() }))),
         (

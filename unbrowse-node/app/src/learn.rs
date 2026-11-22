@@ -4516,7 +4516,20 @@ fn page_unreached(trace: &Trace, url: &str) -> Option<Unlearned> {
     page_gone(trace)
         .map(Unlearned::Gone)
         .or_else(|| page_detoured(trace, url).map(|why| stood_in_the_way(trace, url, Unlearned::Hands(why))))
-        .or_else(|| page_turned_away(trace, url).map(Unlearned::Elsewhere))
+        .or_else(|| page_turned_away(trace, url).map(|why| turned_to_a_check(trace).unwrap_or(Unlearned::Elsewhere(why))))
+}
+
+/// A walk the site sent to another page that asks for a person (`challenge::asks_a_person`, the reading
+/// `browse::came_to_page` gives the same landing): a check stood in the way, and nothing was asked of the site. Never
+/// a value the site has nothing for, which an agent reads as an answer and stops on.
+fn turned_to_a_check(trace: &Trace) -> Option<Unlearned> {
+    let last = main_pages(trace).into_iter().rfind(|e| (200..300).contains(&e.status))?;
+    unbrowse_learn::challenge::asks_a_person(last.response_body.as_deref().unwrap_or_default(), &last.url).then(|| {
+        Unlearned::Check(
+            format!("the site sent the browser to {} instead of the page asked for: a check that asks for a person, so nothing was read for this value. Meet it with unbrowse_challenge, then ask again", last.url.path()),
+            "challenge.asks_a_person",
+        )
+    })
 }
 
 /// The page a walk landed on, when the site answered its address with another (a redirect): the first page it loaded.
@@ -7651,14 +7664,31 @@ fn unnamed(values: impl Iterator<Item = String>) -> Vec<String> {
 /// does: a site says back what it was given to use (the search it ran, the message it posted, the price it set), in
 /// the answer to the call that sent it or on the socket after, and never what it was given to check. A value nothing
 /// says back whole is kept secret, so no default of it is kept; a field the page itself marks secret already is.
+/// The account a vault login was sent with is not: the site checks it with the password, but it names who signs in,
+/// the vault keeps the password and not it, and a sign-in can't be typed again without it (`setup::read`). This only
+/// reads a field the page shows as typed: a PIN or a code box beside the password is one the page hides, and stays secret.
 fn kept_secret(session: &unbrowse_learn::session::Session, value: &str, after: f64, until: f64) -> bool {
     use unbrowse_learn::trace::carries_whole;
+    if sent_beside_a_login(session, value, after, until) {
+        return false;
+    }
     let sent_and_answered = (0..session.trace.exchanges.len()).any(|i| {
         let (e, t) = (&session.trace.exchanges[i], session.time_of(i));
         t >= after && t <= until && carries(e, &[value.to_string()]) && e.response_body.as_deref().is_some_and(|b| carries_whole(b, value))
     });
     let framed = session.sockets.iter().any(|f| f.kind == "received" && f.t >= after && f.t <= until && f.data.as_deref().is_some_and(|d| carries_whole(d, value)));
     !sent_and_answered && !framed
+}
+
+/// Whether `value`, typed at `after`, went out in the same request as a login the vault typed: the record writes the
+/// login's vault name where its password went, so the request carries both.
+fn sent_beside_a_login(session: &unbrowse_learn::session::Session, value: &str, after: f64, until: f64) -> bool {
+    let logins: Vec<String> = session.actions.iter().filter(|a| a.secret).filter_map(|a| a.value.clone()).filter(|v| crate::vault::is_ref(v) && *v != value).collect();
+    !logins.is_empty()
+        && (0..session.trace.exchanges.len()).any(|i| {
+            let (e, t) = (&session.trace.exchanges[i], session.time_of(i));
+            t >= after && t <= until && carries(e, &[value.to_string()]) && carries(e, &logins)
+        })
 }
 
 /// Routes that match an agent's words, best first (`rank`): by what they do, their site, their path and the fields their
@@ -9178,6 +9208,29 @@ mod tests {
         let said = "<html><body><h1>Stays in Lisbon</h1><ul><li>Lisbon Old Town flat</li><li>Alfama, Lisbon house</li></ul></body></html>";
         let by_id = Trace { exchanges: vec![main_page(302, "https://stay.example/results?city=lisbon", ""), main_page(200, "https://stay.example/r/88120", said)], inputs: vec![] };
         assert_eq!(not_the_page(&by_id, "https://stay.example/results?city=lisbon"), None);
+    }
+
+    /// A walk the site redirected to a page that asks for a person (only a script and a few words: a check's shell)
+    /// met a check; it never asked the site for the value. Said as a challenge, from the reader browse uses for the same
+    /// landing, never as "the site has nothing for that value": an agent stops on that, believing no flights exist,
+    /// while the check stands. From the walk that showed it: skyscanner.com.sg's search sent to its `/sttc/px/`
+    /// check, its return address in base64 so no detour reads it.
+    #[test]
+    fn a_value_sent_to_a_check_is_a_check_not_nothing() {
+        let url = "https://www.skyscanner.com.sg/transport/flights/sin/tyoa/261201/?adultsv2=1&cabinclass=economy&rtn=0";
+        let check = "https://www.skyscanner.com.sg/sttc/px/captcha-v2/index.html?url=L3RyYW5zcG9ydC9mbGlnaHRzL3Npbi90eW9hLzI2MTIwMS8/cnRuPTAmYWR1bHRzdjI9MSZjYWJpbmNsYXNzPWVjb25vbXk=&uuid=67c42140&vid=1dfb5815";
+        let shell = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,shrink-to-fit=no"><link rel="manifest" href="./manifest.json"><title>Skyscanner</title><script type="text/javascript">window.__pageLoadedTime=Date.now()</script><script defer="defer" src="./static/js/main.81dbcf5a.js"></script><link href="./static/css/main.7fb0b9a7.css" rel="stylesheet"></head><body><noscript>You need to enable JavaScript to run this app.</noscript><div id="root"></div></body></html>"#;
+        let met = Trace { exchanges: vec![main_page(307, url, ""), main_page(200, check, shell)], inputs: walk_inputs(url, &[], &[]) };
+        let unreached = page_unreached(&met, url).expect("a check is not the page");
+        assert!(matches!(unreached, Unlearned::Check(_, "challenge.asks_a_person")), "{unreached:?}");
+        assert_eq!(unreached.outcome().0, crate::outcome::Outcome::Challenge);
+        assert!(!unreached.to_string().contains("nothing for that value"), "{unreached}");
+        // A page it was sent to that is a page of the site, saying none of the value, is still a value turned away.
+        let front = Trace {
+            exchanges: vec![main_page(302, url, ""), main_page(200, "https://www.skyscanner.com.sg/?error=1", "<html><head><title>Flights</title><script src=\"/a.js\"></script></head><body><h1>Find cheap flights</h1><a href=\"/hotels\">Hotels</a></body></html>")],
+            inputs: walk_inputs(url, &[], &[]),
+        };
+        assert!(matches!(page_unreached(&front, url), Some(Unlearned::Elsewhere(_))));
     }
 
     /// A walk whose answer is a reply only the page's own code reads (ciphered, sent and read by a script of the page)
@@ -12623,6 +12676,30 @@ $(document).ready(function() {
         let session = unbrowse_learn::session::Session::from_log(&log).unwrap();
         assert!(kept_secret(&session, "553201", 1.0, f64::INFINITY), "a code the site only checked");
         assert!(!kept_secret(&session, "699", 2.0, f64::INFINITY), "a price the site set and said back");
+    }
+
+    /// A sign-in's answer says back neither the username nor the password, but the username went out with the vault's
+    /// login: it is the account that signs in, and the sign-in read from the walk types it again.
+    #[test]
+    fn the_account_sent_with_a_vault_login_is_no_secret() {
+        let ex = |t: f64, post: &str| {
+            format!(
+                r#"{{"type":"exchange","t":{t},"resourceType":"XHR","entry":{{"request":{{"method":"POST","url":"https://id.shop.example/login","headers":[{{"name":"Content-Type","value":"application/json"}}],"postData":{{"mimeType":"application/json","text":{}}}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"application/json","text":"{{\"session\":{{\"active\":true}}}}"}}}}}}}}"#,
+                serde_json::to_string(post).unwrap()
+            )
+        };
+        let fill = |t: f64, field: &str, value: &str, secret: bool| format!(r#"{{"type":"action","t":{t},"action":"fill","selector":"@e1","field":"{field}","value":"{value}","secret":{secret}}}"#);
+        let log = [
+            fill(1.0, "identifier", "QuietOtter42", false),
+            fill(1.1, "password", "vault:shop.example:me@mail.example", true),
+            ex(1.5, r#"{"identifier":"QuietOtter42","password":"vault:shop.example:me@mail.example"}"#),
+            fill(2.0, "code", "553201", false),
+            ex(2.5, r#"{"code":"553201"}"#),
+        ]
+        .join("\n");
+        let session = unbrowse_learn::session::Session::from_log(&log).unwrap();
+        assert!(!kept_secret(&session, "QuietOtter42", 1.0, f64::INFINITY), "the account sent with the login");
+        assert!(kept_secret(&session, "553201", 2.0, f64::INFINITY), "a code sent on its own is still one the site only checked");
     }
 
     /// SISTIC's walk: an ad conversion carried the page's address and title, and outscored the site's own search.
