@@ -477,20 +477,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     .and_then(|w| learn::walks_answer(&node.walks, w, &route, &inputs))
                     .and_then(|whole| take_the_walks_answer(&route, &inputs, &body.fields, &whole, &ask, ask_began.elapsed().as_millis() as u64));
                 if let Some(r) = from_the_walk {
-                    let first = first_call_behind(node, a, &route, &inputs, &body.fields, &url, &subject);
-                    // The walk's own answer says what the walk was handed and sent back: a page's own paths, names and
-                    // addresses, as a token would be, held as the session's until the site says them again to a request
-                    // apart (`session_held::said_again`). The route's first call is that request, and it is on its way:
-                    // a reply the mask would otherwise take those words out of waits for it, and no other reply does.
-                    if crate::session_held::says_handed(&r) {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let asked = std::time::Instant::now();
-                            while !first.is_finished() && asked.elapsed() < SAID_AGAIN_WAIT {
-                                std::thread::sleep(std::time::Duration::from_millis(50));
-                            }
-                        })
-                        .await;
-                    }
+                    first_call_behind(node, a, &route, &inputs, &body.fields, &url, &subject);
                     break Ok((route, BY_THE_WALK, r));
                 }
                 let mut called = do_call_as_seen(node, a, route.id.clone(), inputs.clone(), body.fields.clone(), Some(route.write)).await;
@@ -1898,11 +1885,6 @@ fn first_call_behind(node: &Arc<Node>, a: &Agent, route: &store::Route, inputs: 
         first_call_judged(&route.id, &url, why.as_deref());
     })
 }
-
-/// How long a learn's first reply waits for the route's first call when the walk's own answer says what the walk was
-/// handed (`session_held::says_handed`): the call says which of it the site says again. Past it the reply goes as it
-/// is, those words held.
-const SAID_AGAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Writes what the route's first call behind the reply came to where the next ask of the page reads it: a call that
 /// didn't answer on its own (`why`) judges the route wrong for the page (`store::WrongPage`, by the node), so the

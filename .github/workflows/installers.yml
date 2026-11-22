@@ -1,12 +1,12 @@
 # The installers, in one run, attached to a draft GitHub release that nobody sees until a person publishes it:
 #
-#   macOS    Unbrowse-<version>-macos-arm64.dmg and -macos-x64.dmg, the app to drag onto Applications (package-macos.sh)
+#   macOS    Unbrowse-<version>-macos-arm64.dmg (Apple silicon; no Intel build), the app to drag onto Applications (package-macos.sh)
 #   Windows  Unbrowse-<version>-windows-x64-setup.exe, a per-user installer with a Start menu entry and an uninstaller
 #            (package-windows-installer.sh, .github/installers/windows/unbrowse.nsi)
 #   Linux    unbrowse_<version>_amd64.deb and _arm64.deb, for Debian, Ubuntu and their family (package-linux-deb.sh)
 #
 # with SHA256SUMS and every file's SHA-256 in the release notes. It builds what release.yml builds, from the same
-# commit, on the same fresh GitHub-hosted machines, and holds no key: the Mac app is signed ad hoc and nothing is
+# commit, on the same fresh machines, and holds no key: the Mac app is signed ad hoc and nothing is
 # notarized, nothing goes to npm or PyPI, and no update metadata is written. A build here doesn't update itself
 # (UNBROWSE_RELEASE is unset), so a tester's copy stays the one they installed. The draft's tag is v<X.Y.Z>-installers.<run>,
 # which release.yml's tag trigger (vX.Y.Z alone) never matches, so publishing the draft releases nothing else.
@@ -31,7 +31,7 @@ jobs:
     permissions:
       contents: read
     name: Version
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
       version: ${{ steps.next.outputs.version }}
       sha: ${{ steps.next.outputs.sha }}
@@ -63,12 +63,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: darwin-arm64, runner: macos-15 }
-          - { platform: darwin-x64, runner: macos-15-intel }
+          - { platform: darwin-arm64, runner: blacksmith-6vcpu-macos-15 }
           # Ubuntu 22.04's glibc (2.35) is the oldest a Linux machine needs; the .deb depends on it.
-          - { platform: linux-x64, runner: ubuntu-22.04 }
-          - { platform: linux-arm64, runner: ubuntu-22.04-arm }
-          - { platform: win32-x64, runner: windows-2025 }
+          - { platform: linux-x64, runner: blacksmith-4vcpu-ubuntu-2204 }
+          - { platform: linux-arm64, runner: blacksmith-4vcpu-ubuntu-2204-arm }
+          - { platform: win32-x64, runner: blacksmith-4vcpu-windows-2025 }
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -157,7 +156,7 @@ jobs:
       contents: read
     name: Installers
     needs: [version, programs]
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
       sums: ${{ steps.sums.outputs.sums }}
     env:
@@ -177,7 +176,7 @@ jobs:
       - name: Pack the installers
         run: |
           mkdir -p installers
-          for arch in arm64 x64; do cp "programs/Unbrowse-$VERSION-macos-$arch.dmg" installers/; done
+          cp "programs/Unbrowse-$VERSION-macos-arm64.dmg" installers/
           sh .github/scripts/package-windows-installer.sh "$VERSION" "programs/unbrowse-$VERSION-windows-x64.zip" installers
           for arch in x64 arm64; do
             sh .github/scripts/package-linux-deb.sh "$VERSION" "programs/unbrowse-$VERSION-linux-$arch.tar.gz" installers
@@ -215,7 +214,7 @@ jobs:
   draft:
     name: Draft release
     needs: [version, installers, device-test]
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
     env:
@@ -241,7 +240,7 @@ jobs:
           {
             echo "Draft installers for Unbrowse $VERSION, built from $SHA. Not published."
             echo
-            echo "- **macOS:** \`Unbrowse-$VERSION-macos-arm64.dmg\` (Apple silicon) or \`Unbrowse-$VERSION-macos-x64.dmg\` (Intel). Open it and drag Unbrowse onto Applications. Signed ad hoc, not notarized: the first launch needs right-click, Open (or System Settings > Privacy & Security > Open Anyway)."
+            echo "- **macOS:** \`Unbrowse-$VERSION-macos-arm64.dmg\` (Apple silicon; there is no Intel Mac build). Open it and drag Unbrowse onto Applications. Signed ad hoc, not notarized: the first launch needs right-click, Open (or System Settings > Privacy & Security > Open Anyway)."
             echo "- **Windows:** \`Unbrowse-$VERSION-windows-x64-setup.exe\`. Installs for your user alone (no administrator prompt) and opens Unbrowse when it finishes. Not code-signed: SmartScreen asks once (More info, Run anyway)."
             echo "- **Linux:** \`unbrowse_${VERSION}_amd64.deb\` or \`_arm64.deb\`: \`sudo apt install ./unbrowse_${VERSION}_amd64.deb\`, then Unbrowse in the app menu or \`unbrowse-node\`. The window needs GTK 4."
             echo
