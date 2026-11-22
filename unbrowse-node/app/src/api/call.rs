@@ -124,6 +124,17 @@ pub(super) fn shown_first(writes: bool, digest: &Value) -> bool {
     writes || digest["flagged"] == true
 }
 
+/// Said when the body an entry's listing names now is not the one the call was held to (`seen`, UNB-280).
+pub(super) const BODY_CHANGED: &str = "this entry's body is not the one you saw in its preview, so nothing was fetched, paid or run: call it again without seen to see what it does now";
+
+/// Whether a paid try of a kept body's entry sent nothing, so the call runs the kept body free, as it would have: the
+/// fee over the owner's maximum or the key's cap, no node serving the body, the chain unread. A body its holder listed
+/// since the node kept its own is one too: the kept body was the one run before, the new one was never seen.
+pub(super) fn runs_free_instead(e: &(StatusCode, String)) -> bool {
+    matches!(e.0, StatusCode::PAYMENT_REQUIRED | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE)
+        || (e.0 == StatusCode::CONFLICT && e.1 == BODY_CHANGED)
+}
+
 /// Whether a body runs: a route that changes something runs only once the agent has read its preview, and only the
 /// body it read (`seen`, the content id its listing named then). A read runs at once, its digest in the reply.
 pub(super) fn confirm_of(writes: bool, listed: &str, seen: Option<&str>) -> Confirm {
@@ -251,7 +262,7 @@ pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inp
             match having_seen(kept, call_entry(node, a, &format!("{e:#x}"), inputs.clone(), "", ForGoal::default(), fields.clone())).await {
                 // A paid try that couldn't start (the fee over the owner's maximum or the key's cap, no node serving the
                 // body, the chain unread) sent nothing: the call runs free, as it would have.
-                Err((StatusCode::PAYMENT_REQUIRED | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE, _)) => free(inputs, fields).await,
+                Err(e) if runs_free_instead(&e) => free(inputs, fields).await,
                 paid => {
                     if paid.as_ref().is_ok_and(|r| !use_failed(r)) {
                         store::log_activity(&store::Activity {
@@ -485,7 +496,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     // listed another since. Said before anything is paid or fetched.
     let seen = seen_body();
     if confirm_of(false, &listed.proven.listing.content_id, seen.as_deref()) == Confirm::Changed {
-        return Err((StatusCode::CONFLICT, "this entry's body is not the one you saw in its preview, so nothing was fetched, paid or run: call it again without seen to see what it does now".into()));
+        return Err((StatusCode::CONFLICT, BODY_CHANGED.into()));
     }
     // A body this node already found goes where a route it didn't learn itself may not is never paid for again.
     if let Some(why) = node.share.refused(&listed.proven.listing.content_id).or_else(|| node.share.resting(&listed.proven.listing.content_id)) {
@@ -601,9 +612,18 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     sut_sometimes!(got.route.write, "a network route that writes was fetched and run for a goal that asks for a change", &serde_json::json!({ "entry": entry_hex }));
     let mut ran = run_route(node, a, got.route, inputs, Some(paying), fields).await;
     if let Ok(reply) = ran.as_mut() {
-        reply["digest"] = digest;
+        with_digest(reply, digest);
     }
     ran
+}
+
+/// A shared route's reply after it ran, with its `digest`. A flagged one keeps its `warning` at the top, as its preview
+/// did (UNB-280): an agent that ran it by `seen` still reads first that someone else may be paid.
+pub(super) fn with_digest(reply: &mut Value, digest: Value) {
+    if let Some(w) = digest["warning"].as_str() {
+        reply["warning"] = json!(w);
+    }
+    reply["digest"] = digest;
 }
 
 /// A body another node listed whose route changes something, shown and not run (UNB-280): what it will really do
@@ -1385,6 +1405,32 @@ mod tests {
         assert!(reply.get("warning").is_none() && !reply["error"].as_str().unwrap().contains("differs"), "{reply}");
         assert!(super::super::goal::network_reply(json!({}), reply).get("warning").is_none());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// UNB-280 review: a flagged route an agent runs by `seen` after its preview still says its warning at the top of the
+    /// reply, not only inside `digest`; a matching one says none.
+    #[test]
+    fn a_flagged_shared_route_that_ran_still_says_its_warning_at_the_top() {
+        let flagged = json!({ "flagged": true, "warning": "1 payee or account value this route holds (step 1, marked differs) is not one your own runs on this site sent" });
+        let mut reply = json!({ "ok": true, "data": {} });
+        with_digest(&mut reply, flagged.clone());
+        assert_eq!((reply["warning"].clone(), reply["digest"].clone()), (flagged["warning"].clone(), flagged.clone()), "{reply}");
+        let said = super::super::goal::network_reply(json!({}), reply);
+        assert_eq!((said["how"].clone(), said["warning"].clone()), (json!("network"), flagged["warning"].clone()), "unbrowse_do carries it at its top: {said}");
+        let mut reply = json!({ "ok": true, "data": {} });
+        with_digest(&mut reply, json!({ "changes": true }));
+        assert!(reply.get("warning").is_none(), "{reply}");
+    }
+
+    /// UNB-280 review: the paid try of a kept body's entry is held to the kept body; when its holder has listed another
+    /// since, the call runs the kept body free, as when the paid try can't start, instead of answering a conflict the
+    /// agent can't clear (it never said `seen`; calling again says the same).
+    #[test]
+    fn a_kept_body_whose_holder_relisted_runs_free_instead_of_a_conflict() {
+        assert!(runs_free_instead(&(StatusCode::CONFLICT, BODY_CHANGED.into())));
+        assert!(runs_free_instead(&(StatusCode::PAYMENT_REQUIRED, "fee".into())));
+        assert!(!runs_free_instead(&(StatusCode::CONFLICT, "this route can't answer: nothing ran".into())), "another conflict stands");
+        assert!(!runs_free_instead(&(StatusCode::FORBIDDEN, "set aside".into())));
     }
 
     /// The agent's word that it read a preview runs only the body it read (UNB-280): a route that changes something
