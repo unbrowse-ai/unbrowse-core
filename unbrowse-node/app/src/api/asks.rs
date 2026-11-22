@@ -147,14 +147,16 @@ impl Ask {
         self.write(json!({ "event": "behind", "work": work }));
         drop(st);
         let ask = Arc::downgrade(self);
-        let wall = *self.wall.locked();
-        let until = std::time::Instant::now() + wall;
+        let replied_at = std::time::Instant::now();
         std::thread::spawn(move || loop {
             let Some(ask) = ask.upgrade() else { return };
             if ask.has_ended() {
                 return;
             }
-            let Some(left) = until.checked_duration_since(std::time::Instant::now()).filter(|l| !l.is_zero()) else {
+            // The wall is read again each turn: work that learns its own wait after the reply went (`goes_on_for`, set
+            // by work that started late) is held to that, not to the wall it had when the reply went.
+            let wall = *ask.wall.locked();
+            let Some(left) = (replied_at + wall).checked_duration_since(std::time::Instant::now()).filter(|l| !l.is_zero()) else {
                 eprintln!("asks: {}'s work ran {} s behind its reply: its stop flag is set (param.ask.wall)", ask.id, wall.as_secs());
                 ask.walled.store(true, Ordering::Relaxed);
                 ask.stop.store(true, Ordering::Relaxed);
@@ -204,7 +206,7 @@ impl Ask {
 
     /// The work behind its reply may go on `wall` before its stop flag is set, not `WALL`: work that ends by a wait of
     /// its own, which its caller set (the owner's answer to `ask_owner`, waited for as long as the agent asked). Never
-    /// shorter than `WALL`, and set before the reply.
+    /// shorter than `WALL`; set before or after the reply, so long as the wall has not yet been met.
     pub(crate) fn goes_on_for(&self, wall: std::time::Duration) {
         let mut w = self.wall.locked();
         *w = wall.max(*w);
@@ -650,7 +652,8 @@ pub(crate) mod tests {
 
     /// Work that ends by a wait of its own, longer than a client waits (the owner's answer to `ask_owner`), is answered
     /// still working within its caller's wait and goes on behind the reply past the wall other work meets, its stop
-    /// flag unset, until its ask collects what it came to. The same work not given its own wait is stopped at the wall.
+    /// flag unset, until its ask collects what it came to, though it learned its own wait only after the reply went.
+    /// The same work not given its own wait is stopped at the wall.
     #[test]
     fn work_given_its_own_wait_goes_on_past_the_wall_and_is_collected() {
         let home = crate::store::scratch_home("asks-own-wait");
@@ -662,6 +665,9 @@ pub(crate) mod tests {
                 let r = within(ask.clone(), answer_within(agent, "ask_owner|shop.example|s".into(), std::time::Duration::from_millis(200), move || async move {
                     let me = current().expect("the work is its ask's");
                     if let Some(own) = own {
+                        // Learned after the reply went (its caller waited 200 ms), as `ask_owner` learns it once the
+                        // browser is ready: the wall already running is held to it.
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                         me.goes_on_for(own);
                     }
                     // As the owner's wait does (`hands::waits_on_owner`): it ends early, unanswered, on its stop flag.
