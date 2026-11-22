@@ -26,6 +26,9 @@ pub struct Action {
     pub value: Option<String>,
     /// Typed into a password or one-time-code field.
     pub secret: bool,
+    /// A fill that submitted its field's form itself (a vault login's one step, `fill` with `submit`): the fill is the
+    /// step that sent it, with no click or key after it.
+    pub submit: bool,
 }
 
 /// The requests one action set off, until the next action.
@@ -70,7 +73,7 @@ pub struct Session {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Line {
-    Action { t: f64, action: String, selector: Option<String>, #[serde(default)] field: Option<String>, #[serde(default)] locator: Option<String>, value: Option<Value>, #[serde(default)] secret: bool },
+    Action { t: f64, action: String, selector: Option<String>, #[serde(default)] field: Option<String>, #[serde(default)] locator: Option<String>, value: Option<Value>, #[serde(default)] secret: bool, #[serde(default)] submit: bool },
     Exchange { t: f64, #[serde(rename = "resourceType", default)] resource_type: String, entry: HarEntry },
     SignProbe {
         #[serde(default)]
@@ -128,14 +131,14 @@ impl Session {
                 continue;
             }
             match serde_json::from_str::<Line>(line)? {
-                Line::Action { t, action, selector, field, locator, value, secret } => {
+                Line::Action { t, action, selector, field, locator, value, secret, submit } => {
                     let value = value.and_then(|v| match v {
                         Value::String(s) => Some(s),
                         Value::Null => None,
                         Value::Array(items) => Some(items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")),
                         other => Some(other.to_string()),
                     });
-                    actions.push(Action { t, kind: action, selector, field, locator, value, secret });
+                    actions.push(Action { t, kind: action, selector, field, locator, value, secret, submit });
                 }
                 Line::Exchange { t, resource_type, entry } => {
                     if let Some(ex) = entry.into_exchange() {
