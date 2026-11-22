@@ -85,3 +85,58 @@ fn a_spot_in_no_function_is_carried_as_its_statement_or_its_line() {
     assert_eq!(&src[from..to], text);
     assert!(text.starts_with("function enc(a){") && text.contains("'}'"), "{text}");
 }
+
+/// A definition is found where the name is bound, by the likeliest spelling first: a declaration, a property written as
+/// a function, a quoted key, an assignment on the page's global; failing those, the name read without its underscores
+/// and case.
+#[test]
+fn a_name_is_found_where_the_code_binds_it() {
+    assert_eq!(defines("x; function enc(a){}", "enc"), Some(3), "a function declaration");
+    assert_eq!(defines("x; var enc = 1", "enc"), Some(3), "a variable");
+    assert_eq!(defines("({ enc: function(a){} })", "enc"), Some(3), "a property that is a function");
+    assert_eq!(defines("y = {'enc': 2}", "enc"), Some(5), "a quoted key");
+    assert_eq!(defines("a.enc = 5", "enc"), Some(1), "a property assigned");
+    assert_eq!(defines("x; window.enc = 5", "enc"), Some(3), "an assignment on the global");
+    assert_eq!(defines("x; self.enc=5", "enc"), Some(3));
+    assert_eq!(defines("enc = 5", "enc"), Some(0), "a bare assignment");
+    assert_eq!(defines("call(cSignValue)", "c_sign_value"), Some(5), "spelled without its underscores and case");
+    assert_eq!(defines("nothing here", "enc"), None);
+    assert_eq!(defines("function ab(){}", "ab"), Some(0), "a short name is found by its declaration");
+    assert_eq!(defines("xx", "x_"), None, "a folded name too short to look for");
+    // The earliest of one kind wins over a later one of the same kind.
+    assert_eq!(defines("function enc(){} var enc = 1", "enc"), Some(0));
+}
+
+/// The names a piece of code uses are its words of three letters or more that are not the language's or the page's
+/// common ones, each once.
+#[test]
+fn the_names_a_piece_of_code_uses_are_its_own_words_once_each() {
+    let mut out = Vec::new();
+    names("function sign(req) { return encode(req.query) + encode(sk) + window.cSign; }", &mut out);
+    let found: Vec<&str> = out.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(found, ["sign", "req", "query", "cSign"], "short words, the language's and the common ones left out, once each");
+    assert!(out.iter().all(|(_, depth)| *depth == 0));
+}
+
+/// A producer whose script the parser can't read is sliced by the scanner: the function around the write site first, then
+/// what it calls, each from the script that defines it.
+#[test]
+fn a_script_the_parser_cannot_read_is_sliced_by_the_scanner() {
+    let script = "function enc(t){ return 'e:' + t; }\nfunction sign(req){ req.headers['x-sig'] = enc(req.q); }\n ))) not javascript";
+    let at = script.find("x-sig").unwrap();
+    let scripts = [("https://shop.example/app.js", script)];
+    let producer = crate::signing::Producer { script: "https://shop.example/app.js".into(), at, frame: false };
+    let slice = of(&scripts, &producer);
+    assert_eq!(slice.pieces.len(), 2, "{:?}", slice.pieces);
+    assert_eq!(slice.pieces[0].name, "write site");
+    assert!(slice.pieces[0].src.starts_with("function sign(req)") && slice.pieces[0].src.contains("x-sig"), "{}", slice.pieces[0].src);
+    assert!(slice.pieces[1].src.starts_with("function enc(t)"), "{}", slice.pieces[1].src);
+    assert!(slice.text().contains("(write site)"));
+    // Another script that does not hold the producer's, or a place outside any script, yields nothing.
+    assert!(of(&[("https://shop.example/other.js", script)], &producer).pieces.is_empty());
+    // A program is lifted from it: the definitions first, then the write site as the producer.
+    let program = assemble(&scripts, &producer, "x-sig").expect("a program");
+    assert!(program.find("function enc").unwrap() < program.find("__unbrowse_producer").unwrap(), "{program}");
+    assert!(assemble(&scripts, &producer, "x-other").is_none(), "the write site never mentions that header");
+    assert!(assemble(&[], &producer, "x-sig").is_none());
+}

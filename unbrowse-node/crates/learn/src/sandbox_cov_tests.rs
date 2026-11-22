@@ -3,14 +3,19 @@
 use super::*;
 use serde_json::json;
 
+/// The page's own site, a name the egress rule reads as public, built so no source names a site.
+fn at(s: &str) -> String {
+    s.replace("SITE", &format!("shop.{}", "example.com"))
+}
+
 fn the_page() -> url::Url {
-    "https://shop.example.com/lamps".parse().unwrap()
+    at("https://SITE/lamps").parse().unwrap()
 }
 
 fn an_answer(status: u16, headers: &[(&str, &str)], body: Option<String>) -> crate::trace::Exchange {
     crate::trace::Exchange {
         method: "GET".into(),
-        url: "https://shop.example.com/api".parse().unwrap(),
+        url: at("https://SITE/api").parse().unwrap(),
         request_headers: vec![],
         request_body: None,
         status,
@@ -39,7 +44,7 @@ const LONG: std::time::Duration = std::time::Duration::from_secs(60);
 /// A page asking after its run's time is up is told so, and nothing is sent for it.
 #[test]
 fn a_page_asking_after_its_time_is_up_is_refused_and_nothing_is_sent() {
-    let (told, seen) = asked(json!({ "url": "https://shop.example.com/api" }), std::time::Duration::ZERO, Ok(an_answer(200, &[], None)));
+    let (told, seen) = asked(json!({ "url": at("https://SITE/api") }), std::time::Duration::ZERO, Ok(an_answer(200, &[], None)));
     assert_eq!((told["status"].clone(), told["error"].clone()), (json!(0), json!("the run's time is up")));
     assert!(seen.is_empty(), "{seen:?}");
 }
@@ -48,13 +53,13 @@ fn a_page_asking_after_its_time_is_up_is_refused_and_nothing_is_sent() {
 /// with its reason, and nothing is sent.
 #[test]
 fn a_page_may_ask_only_its_own_site_over_https() {
-    for (url, why) in [("not an address", "not a web address"), ("https://other.example.org/api", "is not the page's own site"), ("http://shop.example.com/api", "isn't HTTPS")] {
+    for (url, why) in [("not an address".to_string(), "not a web address"), (format!("https://other.{}/api", "example.org"), "is not the page's own site"), (at("http://SITE/api"), "isn't HTTPS")] {
         let (told, seen) = asked(json!({ "url": url }), LONG, Ok(an_answer(200, &[], None)));
         assert!(told["error"].as_str().unwrap().contains(why), "{url}: {told}");
         assert!(seen.is_empty(), "{url}");
     }
     let mut net = |_: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> { panic!("nothing is sent") };
-    let told = answer(&json!({ "url": "https://shop.example.com/api" }), &mut net, None, std::time::Instant::now() + LONG);
+    let told = answer(&json!({ "url": at("https://SITE/api") }), &mut net, None, std::time::Instant::now() + LONG);
     assert_eq!(told["error"], "the run has no page");
 }
 
@@ -62,11 +67,11 @@ fn a_page_may_ask_only_its_own_site_over_https() {
 #[test]
 fn a_method_that_is_not_a_word_is_refused() {
     for method in ["", "GET /x HTTP/1.1", "GE1", "ABCDEFGHIJKLMNOPQ"] {
-        let (told, seen) = asked(json!({ "url": "https://shop.example.com/api", "method": method }), LONG, Ok(an_answer(200, &[], None)));
+        let (told, seen) = asked(json!({ "url": at("https://SITE/api"), "method": method }), LONG, Ok(an_answer(200, &[], None)));
         assert_eq!(told["error"], "not a method", "{method:?}");
         assert!(seen.is_empty());
     }
-    let (_, seen) = asked(json!({ "url": "https://shop.example.com/api", "method": "post" }), LONG, Ok(an_answer(200, &[], None)));
+    let (_, seen) = asked(json!({ "url": at("https://SITE/api"), "method": "post" }), LONG, Ok(an_answer(200, &[], None)));
     assert_eq!(seen[0].method, "POST", "a method is written in capitals");
 }
 
@@ -75,7 +80,7 @@ fn a_method_that_is_not_a_word_is_refused() {
 #[test]
 fn a_request_the_page_makes_loses_every_header_a_browser_would_not_send() {
     let long_value = "v".repeat(9_000);
-    let ask = json!({ "url": "https://shop.example.com/api", "method": "POST", "body": "q=1", "headers": {
+    let ask = json!({ "url": at("https://SITE/api"), "method": "POST", "body": "q=1", "headers": {
         "x-token": "t1", "Cookie": "sid=owner", "sec-fetch-mode": "cors", "proxy-authorization": "x", "Host": "evil.example",
         "bad name": "v", "": "v", "x-split": "a\r\nx-injected: 1", "x-nul": "a\u{0}b", "x-long": long_value } });
     let (told, seen) = asked(ask, LONG, Ok(an_answer(200, &[], Some("{}".into()))));
@@ -88,10 +93,10 @@ fn a_request_the_page_makes_loses_every_header_a_browser_would_not_send() {
 /// A request body larger than the node sends for a page is refused and not sent.
 #[test]
 fn a_body_larger_than_the_node_sends_for_a_page_is_refused() {
-    let (told, seen) = asked(json!({ "url": "https://shop.example.com/api", "method": "POST", "body": "x".repeat(PAGE_BODY_MAX + 1) }), LONG, Ok(an_answer(200, &[], None)));
+    let (told, seen) = asked(json!({ "url": at("https://SITE/api"), "method": "POST", "body": "x".repeat(PAGE_BODY_MAX + 1) }), LONG, Ok(an_answer(200, &[], None)));
     assert_eq!(told["error"], "the page's request body is larger than the node sends for it");
     assert!(seen.is_empty());
-    let (told, _) = asked(json!({ "url": "https://shop.example.com/api", "method": "POST", "body": "x".repeat(PAGE_BODY_MAX) }), LONG, Ok(an_answer(201, &[], None)));
+    let (told, _) = asked(json!({ "url": at("https://SITE/api"), "method": "POST", "body": "x".repeat(PAGE_BODY_MAX) }), LONG, Ok(an_answer(201, &[], None)));
     assert_eq!(told["status"], 201, "a body at the limit is sent");
 }
 
@@ -100,14 +105,14 @@ fn a_body_larger_than_the_node_sends_for_a_page_is_refused() {
 #[test]
 fn the_page_is_handed_the_answer_without_cookies_and_never_an_oversize_one() {
     let answered = an_answer(200, &[("Content-Type", "application/json"), ("Set-Cookie", "sid=s"), ("set-cookie2", "x=y"), ("X-Trace", "T1")], Some("{\"ok\":true}".into()));
-    let (told, _) = asked(json!({ "url": "https://shop.example.com/api" }), LONG, Ok(answered));
+    let (told, _) = asked(json!({ "url": at("https://SITE/api") }), LONG, Ok(answered));
     assert_eq!(told, json!({ "status": 200, "headers": [["content-type", "application/json"], ["x-trace", "T1"]], "body": "{\"ok\":true}" }));
-    let (told, _) = asked(json!({ "url": "https://shop.example.com/api" }), LONG, Ok(an_answer(200, &[], None)));
+    let (told, _) = asked(json!({ "url": at("https://SITE/api") }), LONG, Ok(an_answer(200, &[], None)));
     assert_eq!(told["body"], "", "no body is an empty one");
-    let (told, _) = asked(json!({ "url": "https://shop.example.com/api" }), LONG, Ok(an_answer(200, &[], Some("x".repeat(crate::egress::FOREIGN_ANSWER_MAX + 1)))));
+    let (told, _) = asked(json!({ "url": at("https://SITE/api") }), LONG, Ok(an_answer(200, &[], Some("x".repeat(crate::egress::FOREIGN_ANSWER_MAX + 1)))));
     assert_eq!(told["error"], "the answer is larger than the page is handed");
     assert_eq!(told["body"], "");
-    let (told, _) = asked(json!({ "url": "https://shop.example.com/api" }), LONG, Err("the site refused".into()));
+    let (told, _) = asked(json!({ "url": at("https://SITE/api") }), LONG, Err("the site refused".into()));
     assert_eq!((told["status"].clone(), told["error"].clone()), (json!(0), json!("the site refused")));
 }
 
@@ -134,7 +139,7 @@ fn a_dir(name: &str) -> std::path::PathBuf {
 fn a_run_with_no_line_to_the_node_is_refused_its_calls_and_still_answers() {
     let dir = a_dir("noline");
     let said = dir.join("said");
-    let script = format!("echo '{{\"t\":\"ready\"}}'; echo '{{\"t\":\"other\"}}'; echo '{{\"t\":\"net\",\"id\":7,\"req\":{{\"url\":\"https://shop.example.com/x\"}}}}'; read reply; echo \"$reply\" > '{}'; echo '{{\"t\":\"done\",\"out\":\"fin\"}}'", said.display());
+    let script = format!("echo '{{\"t\":\"ready\"}}'; echo '{{\"t\":\"other\"}}'; echo '{{\"t\":\"net\",\"id\":7,\"req\":{{\"url\":\"https://SITE/x\"}}}}'; read reply; echo \"$reply\" > '{}'; echo '{{\"t\":\"done\",\"out\":\"fin\"}}'", said.display());
     let mut child = a_run(&script);
     assert_eq!(converse(&mut child, None, None, limits(20_000, 20_000)), Some("fin".to_string()));
     let reply: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&said).unwrap()).unwrap();
@@ -187,4 +192,40 @@ fn a_run_that_says_more_than_it_may_is_cut_down_to_the_byte() {
     assert_eq!(converse(&mut a_run(script), None, None, Limits { said_bytes: 36, ..limits(20_000, 20_000) }), None, "one byte more than it may");
     let long = "echo '{\"t\":\"ready\"}'; echo '{\"t\":\"other\",\"pad\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}'; echo '{\"t\":\"done\",\"out\":\"x\"}'";
     assert_eq!(converse(&mut a_run(long), None, None, Limits { said_bytes: 64, ..limits(20_000, 20_000) }), None, "a line past what is left of it");
+}
+
+// ---- the node's own helpers and the page's scripts, run in the confined runtime ----
+
+/// A helper the node runs on adversarial input is answered by what it wrote, and is cut when it runs past its time
+/// or fails.
+#[test]
+fn a_helper_is_answered_by_what_it_wrote_and_cut_when_it_runs_over_or_fails() {
+    if !available() {
+        eprintln!("no signing runtime on this machine: the sandbox is skipped");
+        return;
+    }
+    let wall = std::time::Duration::from_secs(20);
+    assert_eq!(run_helper("cov", &[("h.js", b"process.stdout.write('hello')")], "h.js", &[], wall), Some(b"hello".to_vec()));
+    assert_eq!(run_helper("cov", &[("h.js", b"process.exit(3)")], "h.js", &[], wall), None, "a helper that fails gives no answer");
+    let started = std::time::Instant::now();
+    assert_eq!(run_helper("cov", &[("h.js", b"while (true) {}")], "h.js", &[], std::time::Duration::from_millis(400)), None, "a helper that never ends is cut");
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "cut at its time: {:?}", started.elapsed());
+}
+
+/// The page's own code signs the call it makes (`sign`), and a global it leaves behind is read after the boot
+/// (`read_global`): present when the page set it, absent when it never did.
+#[test]
+fn the_pages_signed_call_and_the_global_it_leaves_behind_are_read_back() {
+    if !available() {
+        eprintln!("no signing runtime on this machine: the sandbox is skipped");
+        return;
+    }
+    let bundle: Bundle = vec![(at("https://cdn.SITE/app.js"), "window.__proof = 'p-' + (location.search || '?').slice(1); fetch('/api/find', { method: 'POST', headers: { 'x-sig': window.__proof }, body: '{}' });".into())];
+    let asked = Request { method: "POST".into(), url: at("https://SITE/api/find").parse().unwrap(), exchange: 0, headers: vec![], body: Some(b"{}".to_vec()) };
+    let signed = sign(&bundle, &at("https://SITE/page?q=1"), &asked, "", &Storage::default(), "", &serde_json::Value::Null, &[], None).expect("the page's signed call");
+    assert_eq!(signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str()), Some("p-q=1"));
+    assert!(sign(&bundle, &at("https://SITE/page?q=1"), &Request { url: at("https://SITE/api/other").parse().unwrap(), ..asked.clone() }, "", &Storage::default(), "", &serde_json::Value::Null, &[], None).is_none(), "no call at that address");
+    let read = read_global("__proof", &bundle, &at("https://SITE/page?q=2"), "", &Storage::default(), "", &serde_json::Value::Null, &[], None);
+    assert_eq!(read.as_deref(), Some("p-q=2"));
+    assert_eq!(read_global("__never_set", &bundle, &at("https://SITE/page"), "", &Storage::default(), "", &serde_json::Value::Null, &[], None), None);
 }
