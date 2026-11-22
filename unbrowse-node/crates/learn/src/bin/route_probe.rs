@@ -90,8 +90,11 @@ fn main() -> ExitCode {
         return fail(&format!("no captured API request (Fetch/XHR) matches {target}"));
     };
     let traces: Vec<Trace> = sessions.iter().map(|s| s.trace.clone()).collect();
+    // By what the request is, not where it sits in memory: `graph::build` reads copies of the traces.
     let target_ex = &traces[0].exchanges[target_idx];
-    let is_target = |ex: &Exchange| std::ptr::eq(ex, target_ex);
+    let is_target = |ex: &Exchange| {
+        ex.method == target_ex.method && ex.url == target_ex.url && ex.request_body == target_ex.request_body && ex.resource_type == target_ex.resource_type
+    };
     let g = match graph::build(&traces, is_target) {
         Ok(g) => g,
         Err(e) => return fail(&format!("building the graph: {e}")),
