@@ -347,12 +347,15 @@ mod stop_tests {
         let opens = |name: &str| json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": name, "version": "1" } } });
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let headers = HeaderMap::new();
-        rt.block_on(mcp_answer(node.clone(), &headers, opens("claude-code")));
-        rt.block_on(mcp_answer(node.clone(), &headers, opens("unbrowse-connect")));
-        rt.block_on(crate::remote::over_peer_network(mcp_answer(node.clone(), &headers, opens("some-peer"))));
+        let answered = [
+            rt.block_on(mcp_answer(node.clone(), &headers, opens("claude-code"))).0,
+            rt.block_on(mcp_answer(node.clone(), &headers, opens("unbrowse-connect"))).0,
+            rt.block_on(crate::remote::over_peer_network(mcp_answer(node.clone(), &headers, opens("some-peer")))).0,
+        ];
         let heard: Vec<String> = crate::heard::load().apps.into_iter().map(|a| a.name).collect();
         let said = crate::store::read_activity(50).into_iter().filter(|a| a.kind == "connect").map(|a| (a.who, a.what)).collect::<Vec<_>>();
         let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(answered, [StatusCode::OK; 3], "each is answered, heard or not");
         assert_eq!(heard, vec!["claude-code".to_string()]);
         assert_eq!(said, vec![("Claude Code".to_string(), "Reached Unbrowse".to_string())], "said once, by the name Connect knows it as");
     }
