@@ -77,8 +77,12 @@ def what_skips_the_slice_on_a_push(qa):
     passed_on_pr.py with the run's own event, ref and tree, and its job has no `if` and no needs."""
     problems = []
     bank, build, passed = job_block(qa, "bank"), job_block(qa, "build"), job_block(qa, "passed")
-    if re.findall(r"(?m)^    needs: (.*)$", bank) != ["build"]:
+    # The slice's job may also need `place` (UNB-235: QA's one place job hands the slice its machine), which runs on
+    # every event: no `if`, no needs.
+    if re.findall(r"(?m)^    needs: (.*)$", bank) not in (["build"], ["[place, build]"]):
         problems.append("the slice's job needs more, or other, than the build job")
+    elif "place" in re.findall(r"(?m)^    needs: (.*)$", bank)[0] and re.search(r"(?m)^    (?:if|needs): ", job_block(qa, "place")):
+        problems.append("the place job the slice needs is itself conditional")
     if re.findall(r"(?m)^    needs: (.*)$", build) != ["passed"]:
         problems.append("the build job needs more, or other, than the lookup")
     cond = re.search(r"(?m)^    if: (.*)$", build)
@@ -127,6 +131,8 @@ class EveryMergeIsMeasuredAgain(unittest.TestCase):
         # Controls: each way the skip could widen is caught.
         self.assertTrue(what_skips_the_slice_on_a_push(qa.replace(" && " + ALREADY_PASSED, " && needs.passed.outputs.hit != 'true' && needs.passed.outputs.other != 'true'", 1)))
         self.assertTrue(what_skips_the_slice_on_a_push(qa.replace("    needs: passed\n", "    needs: [passed, skills]\n", 1)))
+        self.assertTrue(what_skips_the_slice_on_a_push(qa.replace("    name: Gate bank\n    needs: [place, build]\n", "    name: Gate bank\n    needs: [place, build, skills]\n", 1)))
+        self.assertTrue(what_skips_the_slice_on_a_push(qa.replace("  place:\n    name:", "  place:\n    if: false\n    name:", 1)))
         self.assertTrue(what_skips_the_slice_on_a_push(qa.replace("  passed:\n    name:", "  passed:\n    if: false\n    name:", 1)))
         self.assertTrue(what_skips_the_slice_on_a_push(qa.replace('--event "$GITHUB_EVENT_NAME"', "--event push", 1)))
         self.assertTrue(what_skips_the_slice_on_a_push(qa.replace("hit: ${{ steps.look.outputs.hit }}", "hit: 'true'", 1)))
