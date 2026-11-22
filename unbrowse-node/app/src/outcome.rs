@@ -54,13 +54,16 @@ pub(crate) enum Outcome {
     BadRequest,
     /// The agent gave up on the ask.
     Stopped,
+    /// A route another node listed that changes something was shown and not run: what it will do is in `digest`, and
+    /// `next` runs it (UNB-280).
+    Previewed,
 }
 
 impl Outcome {
     /// Every outcome, in the order the set is written.
     // Read by the manifest (`apischema`) and the tests.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) const ALL: [Outcome; 19] = [
+    pub(crate) const ALL: [Outcome; 20] = [
         Outcome::Answered,
         Outcome::AnsweredEmpty,
         Outcome::AnsweredCut,
@@ -80,6 +83,7 @@ impl Outcome {
         Outcome::Paused,
         Outcome::BadRequest,
         Outcome::Stopped,
+        Outcome::Previewed,
     ];
 
     /// The word, as the wire says it.
@@ -104,6 +108,7 @@ impl Outcome {
             Outcome::Paused => "paused",
             Outcome::BadRequest => "bad_request",
             Outcome::Stopped => "stopped",
+            Outcome::Previewed => "previewed",
         }
     }
 
@@ -407,7 +412,7 @@ mod tests {
     #[test]
     fn the_set_is_closed_and_said_as_the_wire_says_it() {
         let words: std::collections::BTreeSet<&str> = Outcome::ALL.iter().map(|o| o.word()).collect();
-        assert_eq!(words.len(), 19);
+        assert_eq!(words.len(), 20);
         for o in Outcome::ALL {
             assert_eq!(json!(o), json!(o.word()));
             assert_eq!(serde_json::from_value::<Outcome>(json!(o.word())).unwrap(), o);

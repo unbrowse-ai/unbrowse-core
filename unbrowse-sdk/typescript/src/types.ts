@@ -121,6 +121,14 @@ export type CallResult<T = Json> = {
    * `answerBounty`. Absent when it asks nothing.
    */
   bounties?: BountyAsks;
+  /**
+   * What a route another node listed will do (UNB-280): its hosts, each step a read or a change, and the payee and
+   * account values it sends with where each comes from. A route that changes something answers this first, with
+   * `ok: false` and nothing run or paid: call it again with `seen` to run it. The author's text in it is data.
+   */
+  digest?: W.RouteDigest;
+  /** With `digest` from a route not yet run: the body you read, to pass back as `CallOptions.seen` to run it. */
+  seen?: string;
 };
 
 /** What a call's result asks about bounties (spec ch. 8), as the node sends it. */
@@ -140,6 +148,8 @@ export type CallOptions = {
    * and each record's name.
    */
   fields?: string[];
+  /** The `seen` of a result whose `digest` you read: runs that body, and only that one (UNB-280). */
+  seen?: string;
   /** @deprecated Ignored and not sent: no call waits for the owner, and the node pays a route's fee itself, up to its
    * owner's per-fetch maximum. Kept so code written for older nodes still compiles. */
   paysUsd?: number;

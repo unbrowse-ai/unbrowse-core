@@ -136,7 +136,7 @@ fn main() -> ExitCode {
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|web|connect_site <host>] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] [--seen <id>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|web|connect_site <host>] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = client(WAIT);
@@ -623,8 +623,13 @@ fn request_with(args: &[String], stdin: &mut dyn FnMut() -> Option<String>) -> O
             Req::Post(format!("/v1/routes/{}/judge", args[1]), Value::Object(body))
         }
         Some("call") if args.len() >= 2 => {
-            let (_, _, inputs, fields) = parts(&args[2..]);
-            Req::Post(format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs, "fields": fields }))
+            let (rest, seen) = seen_flag(&args[2..]);
+            let (_, _, inputs, fields) = parts(&rest);
+            let mut body = json!({ "inputs": inputs, "fields": fields });
+            if let Some(seen) = seen {
+                body["seen"] = json!(seen);
+            }
+            Req::Post(format!("/v1/routes/{}/call", args[1]), body)
         }
         _ => return None,
     })
@@ -655,6 +660,21 @@ fn proven(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(
 /// the same site at once each keep their own page. None names the key's own.
 fn env_session() -> String {
     std::env::var("UNB_SESSION").unwrap_or_default()
+}
+
+/// A call's `--seen <id>`, taken out of its words: the body a preview showed, which the call then runs (UNB-280).
+fn seen_flag(args: &[String]) -> (Vec<String>, Option<String>) {
+    let mut rest = Vec::new();
+    let mut seen = None;
+    let mut words = args.iter();
+    while let Some(a) = words.next() {
+        if a == "--seen" {
+            seen = words.next().cloned();
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    (rest, seen)
 }
 
 fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<String, Value>, Vec<String>) {
@@ -1163,6 +1183,17 @@ mod tests {
                 None => panic!("unb has no command {cli} for {}", p["tool"]),
             }
         }
+    }
+
+    /// A call runs the body its preview showed by `--seen` (UNB-280), and sends no seen without it.
+    #[test]
+    fn a_call_sends_the_body_its_preview_showed() {
+        let args: Vec<String> = ["call", "0xab", "q=1", "--seen", "sha256:cd", "--fields", "a"].iter().map(|s| s.to_string()).collect();
+        let Some(Req::Post(path, body)) = request(&args) else { panic!("a call posts") };
+        assert_eq!(path, "/v1/routes/0xab/call");
+        assert_eq!(body, json!({ "inputs": { "q": "1" }, "fields": ["a"], "seen": "sha256:cd" }));
+        let Some(Req::Post(_, body)) = request(&args[..3]) else { panic!("a call posts") };
+        assert!(body.get("seen").is_none(), "{body}");
     }
 
     /// What a challenge types comes from stdin: `--text -` sends what stdin held, and words given on the command line

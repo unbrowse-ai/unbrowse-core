@@ -1,0 +1,2458 @@
+{
+ "graph": {
+  "provisional": true,
+  "steps": [
+   {
+    "exchange": 1,
+    "fields": [
+     {
+      "class": "constant",
+      "loc": {
+       "in": "path",
+       "key": 0
+      },
+      "origin": null,
+      "value": "rooms"
+     },
+     {
+      "class": "input",
+      "default": "777777777777777777",
+      "loc": {
+       "in": "path",
+       "key": 1
+      },
+      "name": "rooms",
+      "secret": false
+     },
+     {
+      "class": "input",
+      "default": "7777-77-77",
+      "loc": {
+       "in": "query",
+       "key": "check_in"
+      },
+      "name": "check_in",
+      "secret": false
+     },
+     {
+      "class": "input",
+      "default": "7777-77-77",
+      "loc": {
+       "in": "query",
+       "key": "check_out"
+      },
+      "name": "check_out",
+      "secret": false
+     },
+     {
+      "class": "input",
+      "default": "7",
+      "loc": {
+       "in": "query",
+       "key": "adults"
+      },
+      "name": "adults",
+      "secret": false
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "content-type"
+      },
+      "origin": null,
+      "value": "xxxxxxxxxxx/x-xxx-xxxx-xxxxxxxxxx"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "origin"
+      },
+      "origin": null,
+      "value": "xxxxx://xxx.xxxxxx.xxx"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "upgrade-insecure-requests"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "ect"
+      },
+      "origin": null,
+      "value": "7x"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-device-memory"
+      },
+      "origin": null,
+      "value": "77"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-dpr"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua"
+      },
+      "origin": null,
+      "value": "\"Xxxxxxxx\";x=\"777\", \"Xxx-X.Xxxxx\";x=\"77\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-mobile"
+      },
+      "origin": null,
+      "value": "?7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-platform"
+      },
+      "origin": null,
+      "value": "\"Xxxxx\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-platform-version"
+      },
+      "origin": null,
+      "value": "\"\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-viewport-width"
+      },
+      "origin": null,
+      "value": "7777"
+     }
+    ],
+    "method": "GET",
+    "needs_browser": false,
+    "on_load": true,
+    "response_shape": {
+     "niobeClientData": [
+      [
+       "string"
+      ]
+     ]
+    },
+    "sets_cookie": false,
+    "status": 200,
+    "url": "https://www.airbnb.com.sg/rooms/{path[1]}?check_in={check_in}&check_out={check_out}&adults={adults}"
+   },
+   {
+    "body": {
+     "kind": "json",
+     "template": {
+      "extensions": {
+       "persistedQuery": {
+        "sha256Hash": "77777777777xxx77777777xx7x77x77x7x77777xx7x7x7xxxxx7x7xx77xxx7x7",
+        "version": 1
+       }
+      },
+      "operationName": null,
+      "variables": {
+       "amenityIds": null,
+       "categoryTag": null,
+       "causeId": null,
+       "dateRange": {
+        "endDate": null,
+        "startDate": null
+       },
+       "demandStayListingId": null,
+       "federatedSearchId": null,
+       "federatedSearchSessionId": null,
+       "guestCounts": {
+        "numberOfAdults": 2
+       },
+       "id": null,
+       "includeGpBookItFragment": true,
+       "includeGpPropertyAvailableRoomsFragment": false,
+       "includePdpLayoutPipelineInputs": false,
+       "includePdpMigrationBookItCalendarSheetFragment": true,
+       "includePdpMigrationBookItFloatingFooterFragment": true,
+       "includePdpMigrationBookItNavFragment": true,
+       "includePdpMigrationBookItSidebarFragment": true,
+       "includePdpMigrationPropertyAvailableRoomsFragment": false,
+       "includePdpOffers": false,
+       "numberOfChildren": null,
+       "numberOfInfants": null,
+       "numberOfPets": null,
+       "p3ImpressionId": null,
+       "pdpSectionsRequest": {
+        "adults": null,
+        "amenityFilters": null,
+        "bypassTargetings": false,
+        "categoryTag": null,
+        "causeId": null,
+        "checkIn": null,
+        "checkOut": null,
+        "children": null,
+        "directBookingParams": null,
+        "disasterId": null,
+        "discountedGuestFeeVersion": null,
+        "federatedSearchId": null,
+        "forceBoostPriorityMessageType": null,
+        "guestAges": null,
+        "hostPreview": false,
+        "infants": null,
+        "interactionType": null,
+        "layouts": [
+         "XXXXXXX",
+         null
+        ],
+        "logPricingViewEvent": true,
+        "p3ImpressionId": null,
+        "partner": null,
+        "partnerProgram": null,
+        "pdpTypeOverride": null,
+        "pets": 0,
+        "photoId": null,
+        "preview": false,
+        "previousStateCheckIn": null,
+        "previousStateCheckOut": null,
+        "priceDropSource": null,
+        "privateBooking": false,
+        "promotionUuid": null,
+        "relaxedAmenityIds": null,
+        "searchId": null,
+        "sectionIds": [
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ],
+        "selectedCancellationPolicyId": null,
+        "selectedRatePlanId": null,
+        "splitStays": null,
+        "staysBookingMigrationEnabled": false,
+        "targetPromotion": null,
+        "translateUgc": null,
+        "useNewSectionWrapperApi": false
+       },
+       "photoId": null,
+       "targetPromotion": null
+      }
+     },
+     "types": {
+      "/operationName": "string",
+      "/variables/dateRange/endDate": "string",
+      "/variables/dateRange/startDate": "string",
+      "/variables/demandStayListingId": "string",
+      "/variables/id": "string",
+      "/variables/p3ImpressionId": "string",
+      "/variables/pdpSectionsRequest/adults": "string",
+      "/variables/pdpSectionsRequest/checkIn": "string",
+      "/variables/pdpSectionsRequest/checkOut": "string",
+      "/variables/pdpSectionsRequest/layouts/1": "string",
+      "/variables/pdpSectionsRequest/p3ImpressionId": "string",
+      "/variables/pdpSectionsRequest/sectionIds/0": "string",
+      "/variables/pdpSectionsRequest/sectionIds/1": "string",
+      "/variables/pdpSectionsRequest/sectionIds/2": "string",
+      "/variables/pdpSectionsRequest/sectionIds/3": "string",
+      "/variables/pdpSectionsRequest/sectionIds/4": "string",
+      "/variables/pdpSectionsRequest/sectionIds/5": "string"
+     }
+    },
+    "exchange": 22,
+    "fields": [
+     {
+      "class": "constant",
+      "loc": {
+       "in": "path",
+       "key": 0
+      },
+      "origin": null,
+      "value": "api"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "path",
+       "key": 1
+      },
+      "origin": null,
+      "value": "x7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "path",
+       "key": 2
+      },
+      "origin": {
+       "at": {
+        "after": ":",
+        "before": "\",xxxxx],[\"XxxxxXxxxxxXxxxx\",[[\"",
+        "from": "text",
+        "nth": 0
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      },
+      "value": "XxxxxXxxXxxxxxxx"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "path",
+       "key": 3
+      },
+      "origin": null,
+      "value": "77777777777xxx77777777xx7x77x77x7x77777xx7x7x7xxxxx7x7xx77xxx7x7"
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "query",
+       "key": "operationName"
+      },
+      "origin": {
+       "at": {
+        "after": ":",
+        "before": "\",xxxxx],[\"XxxxxXxxxxxXxxxx\",[[\"",
+        "from": "text",
+        "nth": 0
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "query",
+       "key": "locale"
+      },
+      "origin": null,
+      "value": "xx-XX"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "query",
+       "key": "currency"
+      },
+      "origin": null,
+      "value": "XXX"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "accept"
+      },
+      "origin": null,
+      "value": "*/*"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "accept-language"
+      },
+      "origin": null,
+      "value": "xx-XX,xx;x=7.7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "content-type"
+      },
+      "origin": null,
+      "value": "xxxxxxxxxxx/xxxx"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "ect"
+      },
+      "origin": null,
+      "value": "7x"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "origin"
+      },
+      "origin": null,
+      "value": "xxxxx://xxx.xxxxxx.xxx.xx"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "priority"
+      },
+      "origin": null,
+      "value": "x=7, x"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "referer"
+      },
+      "origin": null,
+      "value": "xxxxx://xxx.xxxxxx.xxx.xx/xxxxx/777777777777777777?xxxxx_xx=7777-77-77&xxxxx_xxx=7777-77-77&xxxxxx=7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-device-memory"
+      },
+      "origin": null,
+      "value": "77"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-dpr"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua"
+      },
+      "origin": null,
+      "value": "\"Xxxxxxxx\";x=\"777\", \"Xxx-X.Xxxxx\";x=\"77\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-mobile"
+      },
+      "origin": null,
+      "value": "?7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-platform"
+      },
+      "origin": null,
+      "value": "\"Xxxxx\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-ua-platform-version"
+      },
+      "origin": null,
+      "value": "\"\""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-ch-viewport-width"
+      },
+      "origin": null,
+      "value": "7777"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-dest"
+      },
+      "origin": null,
+      "value": "empty"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-mode"
+      },
+      "origin": null,
+      "value": "cors"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "sec-fetch-site"
+      },
+      "origin": null,
+      "value": "same-origin"
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "header",
+       "key": "x-airbnb-api-key"
+      },
+      "origin": {
+       "at": {
+        "after": "\"",
+        "before": "x\":\"xx-XX\",\"xxx_xxxxxx\":{\"xxx\":\"",
+        "from": "text",
+        "nth": 0
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "header",
+       "key": "x-airbnb-client-action-id"
+      },
+      "origin": {
+       "at": {
+        "after": "\"",
+        "before": "x\":xxxxx},7],[\"XxxxxxxXxXxxxx\",\"",
+        "from": "text",
+        "nth": 0
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "x-airbnb-graphql-platform"
+      },
+      "origin": null,
+      "value": "web"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "x-airbnb-graphql-platform-client"
+      },
+      "origin": {
+       "at": {
+        "after": "'",
+        "before": "xxxxx-XxxxxXX-Xxxxxxxx-Xxxxxx':'",
+        "from": "text",
+        "nth": 0
+       },
+       "exchange": 11,
+       "url": "https://a0.muscache.com/airbnb/static/packages/web/common/777x.x7xx777x77.xx"
+      },
+      "value": "minimalist-niobe"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "x-airbnb-supports-airlock-v2"
+      },
+      "origin": null,
+      "value": "true"
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "header",
+       "key": "x-client-version"
+      },
+      "origin": {
+       "at": {
+        "after": "\"",
+        "before": ":\"xxxx-xxx\",\"xxx_xxxx_xxxxxxx\":\"",
+        "from": "text",
+        "nth": 0
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "x-csrf-token"
+      },
+      "origin": null,
+      "value": ""
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "header",
+       "key": "x-csrf-without-token"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "bev"
+      },
+      "name": "bev"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "everest_cookie"
+      },
+      "name": "everest_cookie"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "cookie",
+       "key": "cdn_exp_7c70f21947e0396b3"
+      },
+      "origin": null,
+      "value": "treatment"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "cookie",
+       "key": "cdn_exp_1b22e00ef0d6e8269"
+      },
+      "origin": null,
+      "value": "control"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_user_attributes"
+      },
+      "name": "_user_attributes"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "cookie",
+       "key": "cfrmfctr"
+      },
+      "origin": null,
+      "value": "XXXXXXX"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "cookie",
+       "key": "frmfctr"
+      },
+      "origin": null,
+      "value": "wide"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_ccv"
+      },
+      "name": "_ccv"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_cci"
+      },
+      "name": "_cci"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "cookie",
+       "key": "tzo"
+      },
+      "origin": null,
+      "value": "777"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "cookie",
+       "key": "cbkp"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_ga"
+      },
+      "name": "_ga"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "FPID"
+      },
+      "name": "FPID"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "FPAU"
+      },
+      "name": "FPAU"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "FPLC"
+      },
+      "name": "FPLC"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "jitney_client_session_id"
+      },
+      "name": "jitney_client_session_id"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "jitney_client_session_created_at"
+      },
+      "name": "jitney_client_session_created_at"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "ak_bmsc"
+      },
+      "name": "ak_bmsc"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "previousTab"
+      },
+      "name": "previousTab"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "jitney_client_session_updated_at"
+      },
+      "name": "jitney_client_session_updated_at"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "_ga_2P6Q8PGG16"
+      },
+      "name": "_ga_2P6Q8PGG16"
+     },
+     {
+      "class": "minted",
+      "loc": {
+       "in": "cookie",
+       "key": "datadome"
+      },
+      "name": "datadome"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "cookie",
+       "key": "isLowEndDevice"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "json",
+       "key": "/operationName"
+      },
+      "origin": {
+       "at": {
+        "after": ":",
+        "before": "\",xxxxx],[\"XxxxxXxxxxxXxxxx\",[[\"",
+        "from": "text",
+        "nth": 0
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "json",
+       "key": "/variables/id"
+      },
+      "origin": {
+       "at": {
+        "from": "json",
+        "pointer": "/xxxxxXxxxxxXxxx/7/7/xxxx/xxxxxxxxxxxx/xxxxXxxxxxxXxxxxxXxxx/xxxxxxxx/xxxxxxxx/7/xxxxxxxXxxx/xxxxxXxxx/xxxxxxxXx"
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "json",
+       "key": "/variables/demandStayListingId"
+      },
+      "origin": {
+       "at": {
+        "from": "json",
+        "pointer": "/xxxxxXxxxxxXxxx/7/7/xxxx/xxxx/xx"
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "input",
+      "default": "7",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/adults"
+      },
+      "name": "adults",
+      "secret": false
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/bypassTargetings"
+      },
+      "origin": null,
+      "value": "false"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/hostPreview"
+      },
+      "origin": null,
+      "value": "false"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/layouts/0"
+      },
+      "origin": null,
+      "value": "XXXXXXX"
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/layouts/1"
+      },
+      "origin": {
+       "at": {
+        "from": "json",
+        "pointer": "/xxxxxXxxxxxXxxx/7/7/xxxx/xxxxxxxxxxxx/xxxxXxxxxxxXxxxxxXxxx/xxxxxxxx/xxxxxxx/7/xxxxxxxXxxxxxxxxx/7/xxxxxx"
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/pets"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/preview"
+      },
+      "origin": null,
+      "value": "false"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/privateBooking"
+      },
+      "origin": null,
+      "value": "false"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/staysBookingMigrationEnabled"
+      },
+      "origin": null,
+      "value": "false"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/useNewSectionWrapperApi"
+      },
+      "origin": null,
+      "value": "false"
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/sectionIds/0"
+      },
+      "origin": {
+       "at": {
+        "from": "json",
+        "pointer": "/xxxxxXxxxxxXxxx/7/7/xxxx/xxxxxxxxxxxx/xxxxXxxxxxxXxxxxxXxxx/xxxxxxxx/xxxxxxxx/7/xxxxxxxXxxxxxxxxXxxx"
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/sectionIds/1"
+      },
+      "origin": {
+       "at": {
+        "from": "json",
+        "pointer": "/xxxxxXxxxxxXxxx/7/7/xxxx/xxxxxxxxxxxx/xxxxXxxxxxxXxxxxxXxxx/xxxxxxxx/xxxxxxxx/7/xxxxxxxXxxxxxxxxXxxx"
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/sectionIds/2"
+      },
+      "origin": {
+       "at": {
+        "from": "json",
+        "pointer": "/xxxxxXxxxxxXxxx/7/7/xxxx/xxxxxxxxxxxx/xxxxXxxxxxxXxxxxxXxxx/xxxxxxxx/xxxxxxxx/7/xxxxxxxXxxxxxxxxXxxx"
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/sectionIds/3"
+      },
+      "origin": {
+       "at": {
+        "from": "json",
+        "pointer": "/xxxxxXxxxxxXxxx/7/7/xxxx/xxxxxxxxxxxx/xxxxXxxxxxxXxxxxxXxxx/xxxxxxxx/xxxxxxxx/7/xxxxxxxXxxxxxxxxXxxx"
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/sectionIds/4"
+      },
+      "origin": {
+       "at": {
+        "from": "json",
+        "pointer": "/xxxxxXxxxxxXxxx/7/7/xxxx/xxxxxxxxxxxx/xxxxXxxxxxxXxxxxxXxxx/xxxxxxxx/xxxxxxxx/77/xxxxxxxXxxxxxxxxXxxx"
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/sectionIds/5"
+      },
+      "origin": {
+       "at": {
+        "from": "json",
+        "pointer": "/xxxxxXxxxxxXxxx/7/7/xxxx/xxxxxxxxxxxx/xxxxXxxxxxxXxxxxxXxxx/xxxxxxxx/xxxxxxxx/77/xxxxxxxXxxxxxxxxXxxx"
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "input",
+      "default": "7777-77-77",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/checkIn"
+      },
+      "name": "check_in",
+      "secret": false
+     },
+     {
+      "class": "input",
+      "default": "7777-77-77",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/checkOut"
+      },
+      "name": "check_out",
+      "secret": false
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/p3ImpressionId"
+      },
+      "origin": {
+       "at": {
+        "from": "json",
+        "pointer": "/xxxxxXxxxxxXxxx/7/7/xxxx/xxxxxxxxxxxx/xxxxXxxxxxxXxxxxxXxxx/xxxxxxxx/xxxxxxxx/7/xxxxxxxXxxx/xxxxxXxxx/xxxXxxxxxxxxxXx"
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/pdpSectionsRequest/logPricingViewEvent"
+      },
+      "origin": null,
+      "value": "true"
+     },
+     {
+      "class": "derived",
+      "loc": {
+       "in": "json",
+       "key": "/variables/p3ImpressionId"
+      },
+      "origin": {
+       "at": {
+        "from": "json",
+        "pointer": "/xxxxxXxxxxxXxxx/7/7/xxxx/xxxxxxxxxxxx/xxxxXxxxxxxXxxxxxXxxx/xxxxxxxx/xxxxxxxx/7/xxxxxxxXxxx/xxxxxXxxx/xxxXxxxxxxxxxXx"
+       },
+       "exchange": 1,
+       "url": "https://www.airbnb.com.sg/rooms/777777777777777777"
+      }
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/includePdpLayoutPipelineInputs"
+      },
+      "origin": null,
+      "value": "false"
+     },
+     {
+      "class": "input",
+      "default": "7777-77-77",
+      "loc": {
+       "in": "json",
+       "key": "/variables/dateRange/startDate"
+      },
+      "name": "check_in",
+      "secret": false
+     },
+     {
+      "class": "input",
+      "default": "7777-77-77",
+      "loc": {
+       "in": "json",
+       "key": "/variables/dateRange/endDate"
+      },
+      "name": "check_out",
+      "secret": false
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/guestCounts/numberOfAdults"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/includePdpMigrationBookItNavFragment"
+      },
+      "origin": null,
+      "value": "true"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/includeGpBookItFragment"
+      },
+      "origin": null,
+      "value": "true"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/includePdpMigrationBookItFloatingFooterFragment"
+      },
+      "origin": null,
+      "value": "true"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/includePdpMigrationBookItSidebarFragment"
+      },
+      "origin": null,
+      "value": "true"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/includePdpMigrationBookItCalendarSheetFragment"
+      },
+      "origin": null,
+      "value": "true"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/includePdpMigrationPropertyAvailableRoomsFragment"
+      },
+      "origin": null,
+      "value": "false"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/includeGpPropertyAvailableRoomsFragment"
+      },
+      "origin": null,
+      "value": "false"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/variables/includePdpOffers"
+      },
+      "origin": null,
+      "value": "false"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/extensions/persistedQuery/version"
+      },
+      "origin": null,
+      "value": "7"
+     },
+     {
+      "class": "constant",
+      "loc": {
+       "in": "json",
+       "key": "/extensions/persistedQuery/sha256Hash"
+      },
+      "origin": {
+       "at": {
+        "after": "'",
+        "before": "xxxx',xxxx:'xxxxx',xxxxxxxxxXx:'",
+        "from": "text",
+        "nth": 0
+       },
+       "exchange": 9,
+       "url": "https://a0.muscache.com/airbnb/static/packages/web/xx-XX/frontend/gp-stays-pdp-route/routes/XxxXxxxxxxxXxxxx.7777x7x77x.xx"
+      },
+      "value": "77777777777xxx77777777xx7x77x77x7x77777xx7x7x7xxxxx7x7xx77xxx7x7"
+     }
+    ],
+    "method": "POST",
+    "needs_browser": true,
+    "on_load": true,
+    "page_signed": true,
+    "response_shape": {
+     "data": {
+      "node": {
+       "__typename": "string",
+       "bnbProperty": "null",
+       "cohosts": [
+        {
+         "__typename": "string",
+         "displayFirstName": "string",
+         "id": "string",
+         "isSuperHost": "bool",
+         "userRepresentationUrl": {
+          "__typename": "string",
+          "profilePictureUrl": "string"
+         }
+        }
+       ],
+       "contextualPrimaryHost": {
+        "__typename": "string",
+        "id": "string",
+        "userRatingStats": {
+         "__typename": "string",
+         "ratingStats": {
+          "__typename": "string",
+          "ratingCount": "string"
+         }
+        }
+       },
+       "contextualizedGuestFavorites": {
+        "__typename": "string",
+        "isGuestFavorite": "bool"
+       },
+       "contextualizedMedia": {
+        "__typename": "string",
+        "edges": [
+         {
+          "__typename": "string",
+          "node": {
+           "__typename": "string",
+           "moderatedUri": "null",
+           "uri": "string"
+          }
+         }
+        ]
+       },
+       "description": {
+        "__typename": "string",
+        "name": {
+         "__typename": "string",
+         "localizedString": "string",
+         "localizedStringWithTranslationPreference": "string",
+         "source": "string"
+        }
+       },
+       "floorPlan3D": "null",
+       "hasMembershipAccessForViewer": "bool",
+       "id": "string",
+       "isElvisListing": "bool",
+       "isHotelPropertyEnabled": "bool",
+       "isLuxe": "bool",
+       "isNewListing": "bool",
+       "isPrivateUrlEnabled": "null",
+       "listingRatingStats": {
+        "__typename": "string",
+        "categoryRatingStats": [
+         {
+          "__typename": "string",
+          "categoryTypeA": "string",
+          "value": {
+           "__typename": "string",
+           "ratingAverage": "number"
+          }
+         }
+        ],
+        "overallRatingStats": {
+         "__typename": "string",
+         "ratingAverage": "number",
+         "ratingCount": "string"
+        }
+       },
+       "listingStatus": {
+        "__typename": "string",
+        "capabilitiesV2": {
+         "__typename": "string",
+         "checkHasLimitedBookability": {
+          "__typename": "string",
+          "restrictionCodes": []
+         }
+        }
+       },
+       "location": {
+        "__typename": "string",
+        "coordinate": {
+         "__typename": "string",
+         "latitude": "number",
+         "longitude": "number"
+        },
+        "countryCode": "string"
+       },
+       "metadataDescription": {
+        "__typename": "string",
+        "summary": {
+         "__typename": "string",
+         "sourceLocale": "string"
+        }
+       },
+       "navPropertyRooms": "null",
+       "pdpPresentation": {
+        "__typename": "string",
+        "accessibilityFeatures": {
+         "__typename": "string",
+         "name": "string",
+         "stops": [],
+         "translationDisclaimer": "string"
+        },
+        "addOnServices": [],
+        "aircoverMerchandising": "null",
+        "amenities": {
+         "__typename": "string",
+         "amenitiesBanner": "null",
+         "featuredAmenities": "null",
+         "overridePreviewTitle": "null",
+         "previewAmenitiesGroups": [
+          {
+           "__typename": "string",
+           "additionalAmenityCountLabel": "null",
+           "amenities": [
+            {
+             "__typename": "string",
+             "available": "bool",
+             "icon": "string",
+             "id": "string",
+             "title": "string"
+            }
+           ],
+           "id": "string",
+           "title": "null"
+          }
+         ],
+         "prioritizeShowingAllPreviewAmenities": "bool",
+         "seeAllAmenitiesGroups": [
+          {
+           "__typename": "string",
+           "amenities": [
+            {
+             "__typename": "string",
+             "available": "bool",
+             "icon": "string",
+             "id": "string",
+             "subtitle": {
+              "__typename": "string",
+              "text": "string"
+             },
+             "title": "string"
+            }
+           ],
+           "id": "string",
+           "title": "string"
+          }
+         ],
+         "subtitle": "null",
+         "title": "string"
+        },
+        "availabilityCalendarDescriptionItems": [
+         "string"
+        ],
+        "bathroomsTour": {
+         "__typename": "string",
+         "name": "string",
+         "stops": []
+        },
+        "bookIt": {
+         "__typename": "string",
+         "availability": {
+          "__typename": "string",
+          "eligibility": "null"
+         }
+        },
+        "bookingRequirements": "null",
+        "businessDetails": "null",
+        "descriptions": {
+         "__typename": "string",
+         "isVetted": "bool",
+         "longDescriptionHtml": {
+          "__typename": "string",
+          "localizedString": "string",
+          "localizedStringWithTranslationPreference": "string",
+          "source": "string"
+         },
+         "modalTitle": "string",
+         "shortDescriptionHtml": {
+          "__typename": "string",
+          "content": {
+           "__typename": "string",
+           "localizedString": "string",
+           "localizedStringWithTranslationPreference": "string",
+           "source": "string"
+          }
+         },
+         "title": "null"
+        },
+        "disclaimers": {
+         "__typename": "string",
+         "highlights": {
+          "__typename": "string",
+          "linkIcon": "null",
+          "linkText": "string",
+          "tooltipText": "string"
+         }
+        },
+        "heroMedia": {
+         "__typename": "string",
+         "edges": [
+          {
+           "__typename": "string",
+           "node": {
+            "__typename": "string",
+            "image": {
+             "__typename": "string",
+             "altText": "null",
+             "assetMetadata": {
+              "__typename": "string",
+              "aspectRatio": "number",
+              "orientation": "string",
+              "originalHeight": "number",
+              "originalWidth": "number"
+             },
+             "caption": "null",
+             "enrichmentData": {
+              "__typename": "string",
+              "blurHash": "string"
+             },
+             "id": "string",
+             "moderatedUri": "string",
+             "tags": [
+              {
+               "__typename": "string",
+               "name": "string"
+              }
+             ],
+             "uri": "string"
+            }
+           }
+          }
+         ]
+        },
+        "highlights": [
+         {
+          "__typename": "string",
+          "body": {
+           "__typename": "string",
+           "localizedContent": "string",
+           "ugcContent": {
+            "__typename": "string",
+            "localizedString": "string",
+            "localizedStringWithTranslationPreference": "string",
+            "source": "string"
+           }
+          },
+          "headline": {
+           "__typename": "string",
+           "localizedContent": "string",
+           "ugcContent": {
+            "__typename": "string",
+            "localizedString": "string",
+            "localizedStringWithTranslationPreference": "string",
+            "source": "string"
+           }
+          },
+          "hostInteraction": "null",
+          "icon": {
+           "__typename": "string",
+           "imageContent": "string"
+          },
+          "iconPresentation": {
+           "__typename": "string",
+           "decoration": "string",
+           "size": "number"
+          },
+          "interaction": "null",
+          "type": "string"
+         }
+        ],
+        "hostInfo": {
+         "__typename": "string",
+         "about": {
+          "__typename": "string",
+          "localizedString": "string",
+          "localizedStringWithTranslationPreference": "string",
+          "source": "string"
+         },
+         "canBeMessaged": "bool",
+         "highlights": [
+          {
+           "__typename": "string",
+           "icon": "string",
+           "text": {
+            "__typename": "string",
+            "content": {
+             "__typename": "string",
+             "localizedString": "string",
+             "localizedStringWithTranslationPreference": "string",
+             "source": "string"
+            },
+            "text": "string"
+           }
+          }
+         ],
+         "isAirbnbManaged": "bool",
+         "overview": {
+          "__typename": "string",
+          "items": [
+           {
+            "__typename": "string",
+            "text": "string"
+           }
+          ],
+          "title": {
+           "__typename": "string",
+           "text": "string"
+          }
+         },
+         "passportData": {
+          "__typename": "string",
+          "contextualUserId": "string",
+          "isSuperhost": "bool",
+          "isVerified": "bool",
+          "name": "string",
+          "profileA11yLabel": "string",
+          "profileLoggingId": "null",
+          "profilePictureUrl": "string",
+          "ratingAverage": "number",
+          "ratingCount": "null",
+          "stats": [],
+          "timeAsHost": {
+           "__typename": "string",
+           "months": "number",
+           "years": "number"
+          },
+          "titleText": "string",
+          "userId": "string"
+         },
+         "propertyContactHostContent": "null",
+         "responseRateText": "null",
+         "responseTimeText": "null"
+        },
+        "isBnbPropertyEnabled": "bool",
+        "localizedLocation": "string",
+        "location": {
+         "__typename": "string",
+         "categoryConfigs": [
+          {
+           "__typename": "string",
+           "categoryId": "string",
+           "defaultSearchRadiusMeters": "null",
+           "icon": "string",
+           "pinColorOverride": "string",
+           "searchConfig": {
+            "__typename": "string",
+            "excludedPrimaryTypes": [
+             "string"
+            ],
+            "excludedTypes": "null",
+            "includedPrimaryTypes": [
+             "string"
+            ],
+            "includedTypes": "null"
+           },
+           "textFillColorOverride": "string",
+           "title": "string",
+           "zoomMultiplier": "number"
+          }
+         ],
+         "defaultZoomLevel": "number",
+         "exactAddress": "null",
+         "experiments": [
+          {
+           "__typename": "string",
+           "dontLogOnFormFactor": "null",
+           "experiment": "string",
+           "treatment": "string"
+          }
+         ],
+         "homeIconIdentifier": "string",
+         "isExactLocation": "bool",
+         "latitude": "number",
+         "locationName": "null",
+         "locationSummary": "null",
+         "longitude": "number",
+         "nearbyPlacesData": "null",
+         "previewLocationDetails": [],
+         "seeAllLocationDetails": [],
+         "subtitle": "string",
+         "verificationDetails": {
+          "__typename": "string",
+          "isVerified": "bool",
+          "verifiedHelpHtml": "null",
+          "verifiedHelpLinkText": "null",
+          "verifiedHelpModalContent": "null",
+          "verifiedListingText": "null"
+         }
+        },
+        "luxeBannerDescription": "string",
+        "mediaTour": {
+         "__typename": "string",
+         "name": "string",
+         "stops": [
+          {
+           "__typename": "string",
+           "description": "null",
+           "id": "string",
+           "items": [
+            {
+             "__typename": "string",
+             "image": {
+              "__typename": "string",
+              "altText": "null",
+              "assetMetadata": {
+               "__typename": "string",
+               "aspectRatio": "number",
+               "orientation": "string",
+               "originalHeight": "number",
+               "originalWidth": "number"
+              },
+              "caption": "null",
+              "enrichmentData": {
+               "__typename": "string",
+               "blurHash": "string"
+              },
+              "id": "string",
+              "imageId": "string",
+              "tags": "null",
+              "uri": "string"
+             }
+            }
+           ],
+           "name": "string"
+          }
+         ]
+        },
+        "messageBanner": "null",
+        "originalsHowItWorks": "null",
+        "overview": {
+         "__typename": "string",
+         "items": [
+          "string"
+         ],
+         "reviewsInfoLayout": "string",
+         "title": "string"
+        },
+        "pdpEducation": "null",
+        "pdpGuestPickerConfig": {
+         "__typename": "string",
+         "childAgesRequired": "bool",
+         "childrenAllowed": "bool",
+         "childrenAndInfantsWarning": "null",
+         "childrenMaxAge": "number",
+         "childrenMinAge": "number",
+         "guestCountSummary": "string",
+         "guestMaxCount": "number",
+         "includeInfantsInGuestCount": "bool",
+         "infantsAllowed": "bool"
+        },
+        "pdpType": "string",
+        "personCapacity": "number",
+        "quality": {
+         "__typename": "string",
+         "allowsDisplayBottomQualityInformation": "bool",
+         "categoryRatings": [
+          {
+           "__typename": "string",
+           "accessibilityLabel": "string",
+           "categoryType": "string",
+           "label": "string",
+           "localizedRating": "string",
+           "percentage": "number"
+          }
+         ],
+         "disclaimerLocation": "string",
+         "guestFavoriteDescription": "string",
+         "hasFewReviews": "bool",
+         "hostRatingCount": "string",
+         "isGuestFavorite": "bool",
+         "isNewListing": "bool",
+         "isViewedByHost": "bool",
+         "listingRatingStats": {
+          "__typename": "string",
+          "overallRatingStats": {
+           "__typename": "string",
+           "ratingAverage": "number",
+           "ratingCount": "string"
+          }
+         },
+         "qualityScorePercentileBucket": "null",
+         "ratingDistribution": [
+          {
+           "__typename": "string",
+           "accessibilityLabel": "string",
+           "label": "string",
+           "localizedRating": "string",
+           "percentage": "number"
+          }
+         ],
+         "reviewSortSelectOptions": [
+          {
+           "__typename": "string",
+           "reviewsSortType": "string",
+           "title": "string"
+          }
+         ],
+         "reviewTags": [
+          {
+           "__typename": "string",
+           "count": "number",
+           "icon": {
+            "__typename": "string",
+            "baseUrl": "string"
+           },
+           "localizedName": "string",
+           "name": "string",
+           "summary": "null",
+           "summaryDebugInfo": "null"
+          }
+         ],
+         "reviewsCountUnit": "null",
+         "specialTreatmentCountry": "string",
+         "supportsCategoryRatings": "bool"
+        },
+        "reportTermsDisclaimer": "null",
+        "reviewedByAirbnbReview": "null",
+        "rules": {
+         "__typename": "string",
+         "description": "string",
+         "groupItems": [
+          {
+           "__typename": "string",
+           "items": [
+            {
+             "__typename": "string",
+             "description": "null",
+             "icon": "string",
+             "title": "string",
+             "type": "string"
+            }
+           ],
+           "title": "string",
+           "type": "string"
+          }
+         ],
+         "title": "string"
+        },
+        "safetyAndProperty": {
+         "__typename": "string",
+         "description": "string",
+         "groupItems": [
+          {
+           "__typename": "string",
+           "items": [
+            {
+             "__typename": "string",
+             "description": {
+              "__typename": "string",
+              "text": "string"
+             },
+             "icon": "string",
+             "title": "string",
+             "type": "null"
+            }
+           ],
+           "title": "string",
+           "type": "null"
+          }
+         ],
+         "title": "string"
+        },
+        "seoFeatures": {
+         "__typename": "string",
+         "androidAlternateUrl": "string",
+         "androidDeeplink": "string",
+         "canonicalUrl": "string",
+         "indexInSearchEngines": "bool",
+         "iphoneDeeplink": "string",
+         "metaDescription": {
+          "__typename": "string",
+          "content": {
+           "__typename": "string",
+           "localizedString": "string",
+           "localizedStringWithTranslationPreference": "string",
+           "source": "string"
+          }
+         },
+         "ogTags": {
+          "__typename": "string",
+          "ogDescription": {
+           "__typename": "string",
+           "content": {
+            "__typename": "string",
+            "localizedString": "string",
+            "localizedStringWithTranslationPreference": "string",
+            "source": "string"
+           }
+          },
+          "ogImage": "string",
+          "ogTitle": {
+           "__typename": "string",
+           "content": {
+            "__typename": "string",
+            "localizedString": "string",
+            "localizedStringWithTranslationPreference": "string",
+            "source": "string"
+           }
+          },
+          "ogType": "string",
+          "ogUrl": "string"
+         },
+         "relImageSrc": "string",
+         "title": {
+          "__typename": "string",
+          "content": {
+           "__typename": "string",
+           "localizedString": "string",
+           "localizedStringWithTranslationPreference": "string",
+           "source": "string"
+          }
+         },
+         "twitterTags": {
+          "__typename": "string",
+          "twitterCard": "string",
+          "twitterImage": "string",
+          "twitterUrl": "string"
+         }
+        },
+        "seoLinks": {
+         "__typename": "string",
+         "breadcrumbs": [
+          {
+           "__typename": "string",
+           "path": "string",
+           "title": "string"
+          }
+         ],
+         "nearbyCityLinks": [
+          {
+           "__typename": "string",
+           "path": "string",
+           "subtitle": "string",
+           "title": "string"
+          }
+         ],
+         "otherStaysLinks": [
+          {
+           "__typename": "string",
+           "path": "string",
+           "title": "string"
+          }
+         ],
+         "title": "string"
+        },
+        "sharingConfig": {
+         "__typename": "string",
+         "imageUrl": "string",
+         "propertyType": "string",
+         "shareUrl": "string",
+         "ugcTitle": {
+          "__typename": "string",
+          "content": {
+           "__typename": "string",
+           "localizedString": "string",
+           "localizedStringWithTranslationPreference": "string",
+           "source": "string"
+          }
+         }
+        },
+        "sleepingArrangements": {
+         "__typename": "string",
+         "name": "string",
+         "stops": [
+          {
+           "__typename": "string",
+           "description": {
+            "__typename": "string",
+            "descriptions": [
+             {
+              "__typename": "string",
+              "text": "string"
+             }
+            ]
+           },
+           "id": "string",
+           "items": [
+            {
+             "__typename": "string",
+             "image": {
+              "__typename": "string",
+              "altText": "null",
+              "assetMetadata": {
+               "__typename": "string",
+               "aspectRatio": "number",
+               "orientation": "string",
+               "originalHeight": "number",
+               "originalWidth": "number"
+              },
+              "caption": "null",
+              "imageId": "string",
+              "uri": "string"
+             }
+            }
+           ],
+           "name": "string"
+          }
+         ]
+        },
+        "title": {
+         "__typename": "string",
+         "content": {
+          "__typename": "string",
+          "localizedString": "string",
+          "localizedStringWithTranslationPreference": "string",
+          "source": "string"
+         }
+        }
+       },
+       "personCapacity": "number",
+       "petPolicy": {
+        "__typename": "string",
+        "isAllowed": "bool",
+        "maxPetCount": "number"
+       },
+       "propertyType": "string",
+       "reportedStatusForViewer": "string",
+       "spaceType": "string",
+       "travelGuides": {
+        "__typename": "string",
+        "edges": [
+         {
+          "__typename": "string",
+          "node": {
+           "__typename": "string",
+           "viewUrl": "string"
+          }
+         }
+        ]
+       },
+       "wishlistItems": []
+      },
+      "presentation": {
+       "__typename": "string",
+       "stayProductDetailPage": {
+        "__typename": "string",
+        "sections": {
+         "__typename": "string",
+         "flows": [],
+         "metadata": {
+          "__typename": "string",
+          "clientLoggingContext": {
+           "__typename": "string",
+           "pdpType": "string",
+           "productId": "string"
+          },
+          "errorData": "null",
+          "isElvisListing": "bool",
+          "loggingContext": {
+           "__typename": "string",
+           "eventDataLogging": {
+            "__typename": "string",
+            "accuracyRating": "number",
+            "amenities": [],
+            "checkinRating": "number",
+            "cleanlinessRating": "number",
+            "communicationRating": "number",
+            "descriptionLanguage": "string",
+            "guestSatisfactionOverall": "number",
+            "homeTier": "number",
+            "isSuperhost": "bool",
+            "listingId": "string",
+            "listingLat": "number",
+            "listingLng": "number",
+            "locationRating": "number",
+            "page": "string",
+            "pdpPageType": "number",
+            "personCapacity": "number",
+            "propertyId": "null",
+            "roomType": "string",
+            "valueRating": "number",
+            "visibleReviewCount": "string"
+           }
+          },
+          "pageTitle": "null",
+          "pdpType": "string",
+          "seoFeatures": {
+           "__typename": "string",
+           "androidAlternateUrl": "string",
+           "androidDeeplink": "string",
+           "breadcrumbDetails": [],
+           "canonicalUrl": "string",
+           "indexInSearchEngines": "bool",
+           "iphoneDeeplink": "string",
+           "metaDescription": "string",
+           "ogTags": {
+            "__typename": "string",
+            "ogDescription": "string",
+            "ogImage": "string",
+            "ogTitle": "string",
+            "ogType": "string",
+            "ogUrl": "string"
+           },
+           "relImageSrc": "string",
+           "title": "string",
+           "twitterTags": {
+            "__typename": "string",
+            "twitterCard": "string",
+            "twitterImage": "string",
+            "twitterUrl": "string"
+           }
+          },
+          "sharingConfig": {
+           "__typename": "string",
+           "imageUrl": "string",
+           "personCapacity": "number",
+           "propertyType": "string",
+           "reviewCount": "number",
+           "shareUrl": "string",
+           "starRating": "number",
+           "title": "string"
+          },
+          "wishlistItems": []
+         },
+         "sbuiData": {
+          "__typename": "string",
+          "sectionConfiguration": {
+           "__typename": "string",
+           "root": {
+            "__typename": "string",
+            "sections": [
+             {
+              "__typename": "string",
+              "loggingData": {
+               "__typename": "string",
+               "component": "null",
+               "eventData": {
+                "pdpContext": {
+                 "hasListingSize": "string",
+                 "hostId": "string",
+                 "isGoldenLaurel": "string",
+                 "isGuestFavorite": "string",
+                 "isSuperHost": "string"
+                },
+                "pdpImpressionId": "string",
+                "productId": "string"
+               },
+               "eventDataSchemaName": "string",
+               "experiments": "null",
+               "loggingId": "string",
+               "section": "null"
+              },
+              "sectionData": {
+               "__typename": "string"
+              },
+              "sectionId": "string"
+             }
+            ]
+           }
+          }
+         },
+         "screens": [
+          {
+           "__typename": "string",
+           "e2eLoggingSessions": "null",
+           "onLoadScreenAction": "null",
+           "screenContentStatus": "string",
+           "screenContext": "null",
+           "screenId": "string",
+           "screenProperties": {
+            "__typename": "string",
+            "modalTitle": "string",
+            "modalType": "string",
+            "transitionType": "string",
+            "unstyled": "bool"
+           },
+           "sectionPlacements": [
+            {
+             "__typename": "string",
+             "formFactor": "string",
+             "layout": "string",
+             "mediaType": "null",
+             "placement": "string",
+             "sectionDetails": [
+              {
+               "__typename": "string",
+               "backgroundColorNew": "null",
+               "border": "null",
+               "bottomMarginPoints": "null",
+               "bottomPaddingPoints": "null",
+               "divider": "null",
+               "horizontalPadding": "string",
+               "maxWidth": "null",
+               "sectionId": "string",
+               "topMarginPoints": "null",
+               "topPaddingPoints": "null"
+              }
+             ],
+             "style": "null"
+            }
+           ]
+          }
+         ],
+         "screensV2": [],
+         "sections": [
+          {
+           "__typename": "string",
+           "disableDependencies": "null",
+           "e2eLoggingSession": "null",
+           "enableDependencies": "null",
+           "errors": "null",
+           "id": "string",
+           "loggingData": {
+            "__typename": "string",
+            "component": "null",
+            "eventData": {
+             "pdpContext": {},
+             "pdpImpressionId": "string",
+             "productId": "string"
+            },
+            "eventDataSchemaName": "string",
+            "experiments": [],
+            "loggingId": "string",
+            "section": "null"
+           },
+           "mutationMetadata": "null",
+           "pluginPointId": "string",
+           "section": {
+            "__typename": "string",
+            "adultsPicker": "null",
+            "availabilityPriceDetailEntry": {
+             "__typename": "string",
+             "button": {
+              "__typename": "string",
+              "title": "string"
+             },
+             "kicker": "string",
+             "loggingEventData": {
+              "__typename": "string",
+              "component": "null",
+              "eventData": "null",
+              "eventDataSchemaName": "null",
+              "experiments": "null",
+              "loggingId": "string",
+              "section": "null"
+             },
+             "subtitle": "string",
+             "title": "string"
+            },
+            "available": "bool",
+            "bookItButtonByPlacement": {
+             "__typename": "string",
+             "calendarFooterButton": {
+              "__typename": "string",
+              "action": "null",
+              "button": "null",
+              "loggingEventData": {
+               "__typename": "string",
+               "component": "string",
+               "eventData": "null",
+               "eventDataSchemaName": "null",
+               "experiments": "null",
+               "loggingId": "string",
+               "section": "string"
+              },
+              "title": "string"
+             },
+             "footerButton": {
+              "__typename": "string",
+              "action": "null",
+              "button": "null",
+              "loggingEventData": {
+               "__typename": "string",
+               "component": "string",
+               "eventData": "null",
+               "eventDataSchemaName": "null",
+               "experiments": "null",
+               "loggingId": "string",
+               "section": "string"
+              },
+              "title": "string"
+             },
+             "priceDetailFooterButton": {
+              "__typename": "string",
+              "action": "null",
+              "button": "null",
+              "loggingEventData": {
+               "__typename": "string",
+               "component": "string",
+               "eventData": "null",
+               "eventDataSchemaName": "null",
+               "experiments": "null",
+               "loggingId": "string",
+               "section": "string"
+              },
+              "title": "string"
+             },
+             "sideBarButton": {
+              "__typename": "string",
+              "action": "null",
+              "button": "null",
+              "loggingEventData": {
+               "__typename": "string",
+               "component": "string",
+               "eventData": {
+                "pdpContext": {},
+                "pdpImpressionId": "string",
+                "productId": "string"
+               },
+               "eventDataSchemaName": "string",
+               "experiments": [],
+               "loggingId": "string",
+               "section": "string"
+              },
+              "title": "string"
+             },
+             "stickyNavButton": {
+              "__typename": "string",
+              "action": "null",
+              "button": "null",
+              "loggingEventData": {
+               "__typename": "string",
+               "component": "string",
+               "eventData": "null",
+               "eventDataSchemaName": "null",
+               "experiments": "null",
+               "loggingId": "string",
+               "section": "string"
+              },
+              "title": "string"
+             }
+            },
+            "bookItButtonLayout": "string",
+            "bookItPlacement": "string",
+            "calendarSubtitle": "null",
+            "calendarTitle": "null",
+            "canInstantBook": "bool",
+            "cancellationPolicies": "null",
+            "cancellationPolicyForDisplay": "null",
+            "cancellationPolicyLoggingEventData": "null",
+            "childrenPicker": "null",
+            "descriptionItems": "null",
+            "discountCopy": "null",
+            "discountData": "null",
+            "guestDisclaimer": "null",
+            "highlightBanner": "null",
+            "infantsPicker": "null",
+            "initialPill": {
+             "__typename": "string",
+             "action": "null",
+             "animatedIcon": {
+              "__typename": "string",
+              "iconPrimaryRange": {
+               "__typename": "string",
+               "x": {
+                "__typename": "string",
+                "endValue": "number",
+                "startValue": "number"
+               },
+               "y": {
+                "__typename": "string",
+                "endValue": "number",
+                "startValue": "number"
+               }
+              },
+              "iconUrl": "string"
+             },
+             "icon": "null",
+             "lavaIconUrl": "null",
+             "loggingEventData": {
+              "__typename": "string",
+              "component": "null",
+              "eventData": {
+               "message_type": "string"
+              },
+              "eventDataSchemaName": "null",
+              "experiments": "null",
+              "loggingId": "string",
+              "section": "null"
+             },
+             "shortTitle": "null",
+             "subtitle": "null",
+             "title": "string"
+            },
+            "initialPillMessageType": "string",
+            "integratedPill": "null",
+            "integratedPillMessageType": "null",
+            "localizedUnavailabilityMessage": "null",
+            "localizedUnavailabilityMessagePositionString": "null",
+            "maxGuestCapacity": "null",
+            "maxPlusValue": "null",
+            "petDetails": "null",
+            "petsAllowed": "null",
+            "priceDetailLoggingEventData": {
+             "__typename": "string",
+             "component": "null",
+             "eventData": "null",
+             "eventDataSchemaName": "null",
+             "experiments": "null",
+             "loggingId": "string",
+             "section": "null"
+            },
+            "priceDetailPills": [],
+            "priceMerchandisingMessage": "null",
+            "productItemDetail": "null",
+            "promotionBanner": "null",
+            "ratePlanLoggingEventData": "null",
+            "ratePlanTitle": "null",
+            "reviewItem": "null",
+            "selectedDatesLink": {
+             "__typename": "string",
+             "action": {
+              "__typename": "string",
+              "loggingData": {
+               "__typename": "string",
+               "component": "null",
+               "eventData": "null",
+               "eventDataSchemaName": "null",
+               "loggingId": "string",
+               "section": "null"
+              }
+             },
+             "title": "string"
+            },
+            "selectedNights": "null",
+            "showPriceBreakdown": "bool",
+            "structuredDisplayPrice": {
+             "__typename": "string",
+             "displayPriceStyle": "string",
+             "explanationData": {
+              "__typename": "string",
+              "priceDetails": [
+               {
+                "__typename": "string",
+                "collapsable": "null",
+                "content": "string",
+                "items": [
+                 {
+                  "__typename": "string",
+                  "description": "string",
+                  "explanationData": "null",
+                  "originalPriceString": "string",
+                  "priceString": "string"
+                 }
+                ],
+                "renderBorderTop": "bool"
+               }
+              ],
+              "subtitle": "null",
+              "title": "string"
+             },
+             "explanationDataDisplayPosition": "string",
+             "loggingMetadata": {
+              "__typename": "string",
+              "loggingCorrelationId": "string"
+             },
+             "primaryLine": {
+              "__typename": "string",
+              "accessibilityLabel": "string",
+              "concatQualifierLeft": "bool",
+              "discountedPrice": "string",
+              "originalPrice": "string",
+              "qualifier": "string",
+              "trailing": "null"
+             },
+             "secondaryLine": "null"
+            },
+            "subpageIdToOpen": "null",
+            "tripDetailsLoggingEventData": "null",
+            "vPoint": "null"
+           },
+           "sectionComponentType": "string",
+           "sectionContentStatus": "string",
+           "sectionDependencies": [
+            "string"
+           ],
+           "sectionId": "string"
+          }
+         ],
+         "sectionsV2": []
+        }
+       }
+      }
+     },
+     "extensions": {
+      "traceId": "string"
+     }
+    },
+    "sets_cookie": true,
+    "status": 200,
+    "url": "https://www.airbnb.com.sg/api/x7/XxxxxXxxXxxxxxxx/77777777777xxx77777777xx7x77x77x7x77777xx7x7x7xxxxx7x7xx77xxx7x7?operationName={operationName}&locale=xx-XX&currency=XXX"
+   }
+  ]
+ },
+ "inputs": [
+  "rooms",
+  "check_in",
+  "check_out",
+  "adults"
+ ],
+ "site": "www.airbnb.com.sg",
+ "write": true
+}

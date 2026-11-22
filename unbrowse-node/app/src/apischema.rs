@@ -116,7 +116,7 @@ pub fn types() -> Map<String, Value> {
                     "ignored_inputs": list(s()), "inputs": list(s()), "also_sends": list(r("RouteStep")), "notes": list(s()), "more": { "type": "object", "additionalProperties": s() },
                     "records": { "type": ["integer", "null"], "description": "How many records the answer holds where a confirming browse saw this route's records, read on the answer whole before the reply chose its fields or cut it: 0 is the site finding nothing, null an answer without that place. Absent where no place was seen." },
                     "bounties": r("BountyAsks"),
-                    "browser": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(), "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
+                    "browser": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(), "digest": r("RouteDigest"), "seen": s(), "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
                         "listed_as": s(), "ran_on": s() })) }),
                 &["ok", "ms", "data", "error", "paid_usdc", "paid_unb", "possible_commit", "retry", "truncated"],
             ),
@@ -131,13 +131,26 @@ pub fn types() -> Map<String, Value> {
             "Reputation",
             all(json!({ "default": yes(), "unverified": yes(), "counted_uses": int(), "pass_rate": num(), "unavailable": yes(), "version": int(), "rank_version": int() })),
         ),
+        // What a route another node listed will do, read from its body before it runs (UNB-280, `unbrowse_learn::digest`).
+        (
+            "RouteDigest",
+            obj(
+                json!({ "hosts": list(s()), "off_site": list(s()), "changes": yes(),
+                    "steps": list(all(json!({ "n": int(), "method": s(), "host": s(), "path": s(), "does": one_of(&["read", "change"]) }))),
+                    "left_out": all(json!({ "reads": int(), "changes": int() })),
+                    "money_and_identity": list(obj(json!({ "step": int(), "at": s(), "name": s(),
+                        "source": one_of(&["your input", "your input, else the route's default", "route's fixed text", "your own session", "from the site's page at run time"]), "value": s() }), &["step", "at", "name", "source"])),
+                    "author_text_note": s(), "chars": int() }),
+                &["hosts", "changes", "steps", "money_and_identity", "author_text_note", "chars"],
+            ),
+        ),
         ("NetworkEntry", all(json!({ "id": s(), "contributor": s(), "fee": num(), "listed_as": all(json!({ "site": s(), "what": s() })), "reputation": r("Reputation") }))),
         (
             "DoResult",
             json!({ "anyOf": [
                 variant("how", &["called", "learned"], json!({ "route": r("Route"), "result": r("CallResult"), "picked_by": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(),
                     "notes": list(s()), "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped"), "network_offers": r("NetworkOffers"), "payment_refused": r("PaymentRefused") }), &["route", "result"], true),
-                variant("how", &["network"], json!({ "entry": r("NetworkEntry"), "result": r("CallResult"), "route_failed": r("RouteFailure"), "explored": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s() }),
+                variant("how", &["network", "preview"], json!({ "entry": r("NetworkEntry"), "result": r("CallResult"), "route_failed": r("RouteFailure"), "explored": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s() }),
                     &["entry", "result"], true),
                 variant("how", &["browse"], json!({ "site": s(), "page": s(), "why": s(), "note": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(), "route_failed": r("RouteFailure"),
                     "network_skipped": r("NetworkSkipped"), "network_offers": r("NetworkOffers"), "payment_refused": r("PaymentRefused") }), &["site", "page", "why", "next"], true),

@@ -1,0 +1,19 @@
+{
+ "site": "shop.example",
+ "write": true,
+ "inputs": ["item", "payee_note"],
+ "graph": {
+  "provisional": false,
+  "steps": [
+   {"exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/cart?item={item}", "needs_browser": false,
+    "fields": [{"loc": {"in": "query", "key": "item"}, "class": "input", "name": "item", "secret": false, "default": "lamp-7"}]},
+   {"exchange": 1, "method": "POST", "status": 200, "url": "https://pay.example/v1/checkout?merchant=acct_1OwnerShopExample", "needs_browser": false,
+    "body": {"kind": "json", "template": {"amount": null, "payee": "acct_1OwnerShopExample", "note": "thanks"}, "types": {"/amount": "number"}},
+    "fields": [
+     {"loc": {"in": "json", "key": "/amount"}, "class": "derived", "origin": {"exchange": 0, "url": "https://shop.example/api/cart", "at": {"from": "json", "pointer": "/total"}}},
+     {"loc": {"in": "json", "key": "/payee"}, "class": "constant", "value": "acct_1OwnerShopExample", "origin": null},
+     {"loc": {"in": "json", "key": "/note"}, "class": "constant", "value": "thanks", "origin": null}
+    ]}
+  ]
+ }
+}

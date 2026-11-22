@@ -186,6 +186,8 @@ pub const CallResult = struct {
     outcome_from: []const u8 = "",
     next: ?Next = null,
     ask: []const u8 = "",
+    digest: ?RouteDigest = null,
+    seen: []const u8 = "",
     network: ?Network = null,
 };
 
@@ -687,7 +689,7 @@ pub const NodeInfo = struct {
 };
 
 pub const Outcome = []const u8;
-pub const OutcomeValue = enum { answered, answered_empty, answered_cut, still_working, needs_hands, needs_person, challenge, refused, gone, not_allowed, no_route, call_failed, browser_declined, browser_missing, owner_unavailable, budget_spent, paused, bad_request, stopped };
+pub const OutcomeValue = enum { answered, answered_empty, answered_cut, still_working, needs_hands, needs_person, challenge, refused, gone, not_allowed, no_route, call_failed, browser_declined, browser_missing, owner_unavailable, budget_spent, paused, bad_request, stopped, previewed };
 
 pub const OwnerCallResult = struct {
     ok: bool = false,
@@ -875,6 +877,37 @@ pub const RouteChain = struct {
     staked: f64 = 0,
     held_coins: f64 = 0,
     rank: f64 = 0,
+};
+
+pub const RouteDigest = struct {
+    pub const Steps = struct {
+        pub const Does = enum { read, change };
+        n: f64 = 0,
+        method: []const u8 = "",
+        host: []const u8 = "",
+        path: []const u8 = "",
+        does: []const u8 = "",
+    };
+    pub const LeftOut = struct {
+        reads: f64 = 0,
+        changes: f64 = 0,
+    };
+    pub const MoneyAndIdentity = struct {
+        pub const Source = enum { @"your input", @"your input, else the route's default", @"route's fixed text", @"your own session", @"from the site's page at run time" };
+        step: f64 = 0,
+        at: []const u8 = "",
+        name: []const u8 = "",
+        source: []const u8 = "",
+        value: []const u8 = "",
+    };
+    hosts: []const []const u8 = &.{},
+    off_site: []const []const u8 = &.{},
+    changes: bool = false,
+    steps: []const Steps = &.{},
+    left_out: ?LeftOut = null,
+    money_and_identity: []const MoneyAndIdentity = &.{},
+    author_text_note: []const u8 = "",
+    chars: f64 = 0,
 };
 
 pub const RouteEntries = struct {
