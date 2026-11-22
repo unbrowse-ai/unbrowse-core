@@ -118,6 +118,8 @@ pub const AgentSpend = wire.AgentSpend;
 pub const NewAgent = wire.NewAgent;
 /// This node's own remote MCP address at a gateway, and a remote key made for it (`remote.rs`).
 pub const Remote = wire.Remote;
+/// The node's setup as one list (`setup_status`), the same an agent reads with unbrowse_setup.
+pub const SetupStatus = wire.SetupStatus;
 pub const NewRemoteKey = wire.NewRemoteKey;
 
 /// `code`: the Keychain keeps the login's one-time code key (two-step sign-in).
@@ -407,6 +409,7 @@ pub const Res = enum {
     money,
     terms_text,
     coin_holdings,
+    setup_status,
 
     pub fn Type(comptime r: Res) type {
         return switch (r) {
@@ -440,6 +443,7 @@ pub const Res = enum {
             .money => Money,
             .terms_text => TermsText,
             .coin_holdings => Holdings,
+            .setup_status => SetupStatus,
         };
     }
 

@@ -696,11 +696,9 @@ impl Missing {
             (true, false) => "the node's browser program isn't installed",
             _ => "the node has no Chromium browser to walk the page in",
         };
-        let how = if fetch_allowed() {
-            format!("run `{INSTALL}` on the node's machine, or set UNBROWSE_BROWSER to the browser program")
-        } else {
-            format!("run `{INSTALL}` on the node's machine (or set UNBROWSE_BROWSER to the browser program), or let the node fetch it when it needs it: `unbrowse browser fetch on`")
-        };
+        // Said in the app's words, never as a command (`said_to_agents`): the agent's person may have no terminal. The
+        // `install` field beside it still names the command, for a script that runs it itself.
+        let how = "its owner downloads it in the Unbrowse app (Settings, Browser, Download Chrome for Testing)";
         let message = match (running, error) {
             (true, _) => format!("this needs the node's browser, which it is fetching now: try again in a minute ({what})"),
             (false, Some(e)) => format!("this needs the node's browser: {what}, and fetching it failed ({e}). To get it, {how}"),

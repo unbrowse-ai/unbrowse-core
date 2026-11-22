@@ -278,6 +278,15 @@ export class UnbrowseNode {
   }
 
   /**
+   * The node's setup, step by step: each step done or not, a line saying where it stands, and the `setup` call that does
+   * it. `do` acts on one (`accept_terms`, `sign_in`, `connect_apps`, `web`, `connect_site` with `host`), asking the owner
+   * on their screen first. `person` in the answer is what to hand them (a link, a place in the app), never a command.
+   */
+  async setup(opts: { do?: "accept_terms" | "sign_in" | "connect_apps" | "web" | "connect_site"; host?: string } = {}) {
+    return this.primitive("unbrowse_setup", { ...(opts.do && { do: opts.do }), ...(opts.host && { host: opts.host }) });
+  }
+
+  /**
    * What the node can do now: whether it has its browser (`present`, `missing`, `installing`, or `unknown` for a node
    * from before the browser was optional), whether it fetches it itself when a goal needs it, and whether it takes
    * `do`'s `browser` option. Search and calls never need the browser; learning a page and driving one do.

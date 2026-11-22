@@ -352,7 +352,7 @@ fn same(a: ?[]const u8, b: []const u8) bool {
 }
 
 /// "https://www.ocbc.com/x" → "www.ocbc.com".
-fn hostOf(c: *ui.Context, v: []const u8) []const u8 {
+pub fn hostOf(c: *ui.Context, v: []const u8) []const u8 {
     var s = std.mem.trim(u8, v, " \t");
     for ([_][]const u8{ "https://", "http://" }) |p| if (std.ascii.startsWithIgnoreCase(s, p)) {
         s = s[p.len..];

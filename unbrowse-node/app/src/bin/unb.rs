@@ -136,7 +136,7 @@ fn main() -> ExitCode {
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|web|connect_site <host>] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = client(WAIT);
@@ -477,6 +477,8 @@ fn request(args: &[String]) -> Option<Req> {
 fn request_with(args: &[String], stdin: &mut dyn FnMut() -> Option<String>) -> Option<Req> {
     Some(match args.first().map(String::as_str) {
         Some("whoami") => Req::Get("/v1/whoami".into(), None),
+        // The node's setup, or one step of it (`unb setup connect_site github.com`): the owner is asked on their screen.
+        Some("setup") => Req::Post("/v1/setup".into(), json!({ "do": args.get(1), "host": args.get(2) })),
         Some("logins") => Req::Get("/v1/logins".into(), None),
         Some("browse") if args.len() >= 2 => {
             let (mut steps, mut site, mut goal, mut session) = (Vec::new(), String::new(), String::new(), env_session());
@@ -727,9 +729,19 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
     }
     let unb = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("unb"));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    // Claude Code goes the way it always has (`migrate`); the other clients named go through `connect.rs`.
+    // Claude Code goes the way it always has (`migrate`); the other clients go through `connect.rs`: those named with
+    // `--client`, or, with none named, every one found on this machine and not connected yet, as the app's Connect does.
     let claude_code = clients.is_empty() || clients.contains(&connect::Client::ClaudeCode);
-    let others: Vec<connect::Client> = clients.iter().copied().filter(|c| *c != connect::Client::ClaudeCode).collect();
+    let found_here = clients.is_empty() && opts.index.is_none() && opts.undo.is_none();
+    let others: Vec<connect::Client> = if found_here {
+        connect::clients(&machine, &connect::entry(&unb, base))
+            .into_iter()
+            .filter(|s| s.found && !s.connected && !s.manual && s.id != connect::Client::ClaudeCode.id())
+            .filter_map(|s| connect::Client::from_id(s.id))
+            .collect()
+    } else {
+        clients.iter().copied().filter(|c| *c != connect::Client::ClaudeCode).collect()
+    };
     if !others.is_empty() && opts.index.is_some() {
         eprintln!("--client {} connects the node's first agent: leave out the agent number", others.iter().map(|c| c.id()).collect::<Vec<_>>().join(","));
         return ExitCode::from(2);
@@ -741,8 +753,10 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
     for c in &others {
         println!("{}: `unbrowse` in {}", c.name(), c.config(&machine).display());
     }
-    // Clients named on the command line are the owner's yes for them; Claude Code's plan is asked about as before.
-    let next = if claude_code { migrate::next(&opts, plan.changes(), std::io::stdin().is_terminal()) } else if opts.dry_run { migrate::Next::OnlyShow } else { migrate::Next::Go };
+    // Clients named on the command line are the owner's yes for them; Claude Code's plan, and the clients found here
+    // that nobody named, are asked about (or `--yes`).
+    let changes = plan.changes() || (found_here && !others.is_empty());
+    let next = if claude_code { migrate::next(&opts, changes, std::io::stdin().is_terminal()) } else if opts.dry_run { migrate::Next::OnlyShow } else { migrate::Next::Go };
     match next {
         migrate::Next::OnlyShow if opts.dry_run => {
             println!("\nDry run: nothing was changed.");
@@ -833,11 +847,6 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
                 (None, false) => println!("{}: connected.", o.name),
             }
         }
-    } else if clients.is_empty() {
-        let found: Vec<&str> = connect::clients(&machine, &connect::entry(&unb, base)).into_iter().filter(|s| s.found && !s.connected && s.id != "claude_code").map(|s| s.name).collect();
-        if !found.is_empty() {
-            println!("Also on this machine: {}. `unbrowse connect --client all` connects them too.", found.join(", "));
-        }
     }
     if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
@@ -902,7 +911,7 @@ fn node_on_demand(base: &str) {
 /// owner hasn't let that agent's client in, and `unb mcp` won't ask the keystore itself.
 fn granted_token(home: &std::path::Path, which: Option<u32>) -> Result<String, String> {
     let dir = home.join("bridges");
-    let not_yet = |what: String| format!("the owner hasn't let {what} in on this machine yet: run `unbrowse grant {}` once (the owner is asked), or `unbrowse connect`", which.map(|i| i.to_string()).unwrap_or_else(|| "first".into()));
+    let not_yet = |what: String| format!("the owner hasn't let {what} in on this machine yet: they connect this agent from the Unbrowse app (Agents, Connect), which asks them once");
     let index = match which {
         Some(i) => i,
         None => std::fs::read_to_string(dir.join("first")).ok().and_then(|f| f.trim().parse().ok()).ok_or_else(|| not_yet("the node's first agent key".into()))?,
@@ -984,7 +993,7 @@ fn not_connected(why: &str) -> ExitCode {
 fn not_connected_answer(message: &Value, why: &str) -> Option<Value> {
     let id = message.get("id").cloned().filter(|i| !i.is_null())?;
     let say = format!(
-        "Unbrowse now runs on this machine, and this agent isn't connected to it yet: open the Unbrowse app and click Connect (or run `unbrowse connect` in a terminal once), then restart the agent. ({why})"
+        "Unbrowse now runs on this machine, and this agent isn't connected to it yet: open the Unbrowse app and click Connect on Agents, then restart the agent. ({why})"
     );
     let result = match message.get("method").and_then(Value::as_str) {
         Some("initialize") => json!({
@@ -1127,10 +1136,11 @@ mod tests {
         // With no grant the shim answers, naming the step: no grant file, no token.
         let h = crate::legacy::tests::home("m07");
         let said = granted_token(&h.0, None).unwrap_err();
-        assert!(said.contains("unbrowse grant first") && said.contains("unbrowse connect"), "{said}");
+        assert!(said.contains("the node's first agent key") && said.contains("Unbrowse app (Agents, Connect)"), "{said}");
         let reply = not_connected_answer(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {} }), &said).unwrap();
         assert_eq!(reply["result"]["isError"], true);
-        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("unbrowse connect"));
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("click Connect on Agents") && !text.contains("unbrowse connect"), "the app's step, never a command: {text}");
         // Once the owner has let the first agent in, the same entry speaks for it.
         std::fs::create_dir_all(h.0.join("bridges")).unwrap();
         std::fs::write(h.0.join("bridges/first"), "0").unwrap();
@@ -1226,7 +1236,7 @@ mod tests {
         std::fs::write(dir.join("agent-2.token"), "unb_granted\n").unwrap();
         assert_eq!(granted_token(&home, Some(2)).as_deref(), Ok("unb_granted"), "the agent the owner let in");
         let refused = granted_token(&home, Some(3)).unwrap_err();
-        assert!(refused.contains("unbrowse grant 3"), "another agent isn't, and nothing asks the keystore for it: {refused}");
+        assert!(refused.contains("agent 3") && refused.contains("Agents, Connect"), "another agent isn't, and nothing asks the keystore for it: {refused}");
         assert!(granted_token(&home, None).is_err(), "nor the node's first key, with no grant of its own");
         std::fs::write(dir.join("first"), "2").unwrap();
         assert_eq!(granted_token(&home, None).as_deref(), Ok("unb_granted"), "the first key, once the owner let it in");
@@ -1267,7 +1277,8 @@ mod tests {
     fn an_entry_with_no_agent_let_in_is_told_to_connect() {
         let init = not_connected_answer(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } }), "no grant").unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
-        assert!(init["result"]["instructions"].as_str().unwrap().contains("unbrowse connect"));
+        let said = init["result"]["instructions"].as_str().unwrap();
+        assert!(said.contains("click Connect on Agents") && !said.contains("unbrowse connect"), "the app's step, never a command: {said}");
         let list = not_connected_answer(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }), "no grant").unwrap();
         assert_eq!(list["result"]["tools"][0]["name"], "unbrowse_connect");
         let call = not_connected_answer(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "unbrowse_do" } }), "no grant").unwrap();

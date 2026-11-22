@@ -71,20 +71,20 @@ metadata:
 """
 
 # Where each copy goes, the front matter it adds, its Connect section, and the root skill's sections it leaves out:
-# OpenClaw and Hermes call the node through their own tools, so the install, shell and SDK sections aren't theirs.
+# OpenClaw and Hermes call the node through their own tools, so the shell and SDK sections aren't theirs.
 TARGETS = [
     (HERE / "codex" / "plugins" / "unbrowse" / "skills" / "unbrowse" / "SKILL.md", "", CODEX_CONNECT, ()),
     (
         HERE / "openclaw" / "skills" / "unbrowse" / "SKILL.md",
         OPENCLAW_META,
         OPENCLAW_CONNECT,
-        ("## Install (once)", "## CLI", "## TypeScript and Python"),
+        ("## CLI", "## TypeScript and Python"),
     ),
     (
         HERE / "hermes" / "skills" / "unbrowse" / "SKILL.md",
         HERMES_META,
         HERMES_CONNECT,
-        ("## Install (once)", "## CLI", "## TypeScript and Python"),
+        ("## CLI", "## TypeScript and Python"),
     ),
 ]
 
