@@ -19,7 +19,7 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 # writes run on the Mac and its hard sites on the Steam Machine (Linux), so Bank builds once for each.
 BUILT_ONCE = {
     "qa.yml": [("build", "qa-node-build", {"check", "qa"})],
-    "bank.yml": [("build", "bank-node-build", {"writes"}), ("build-linux", "bank-node-build-linux", {"hard-sites"})],
+    "bank.yml": [("build", "bank-node-build", {"writes"}), ("build-linux", "bank-node-build-linux", {"hard-sites", "top-sites"})],
     "pr-agent-checks.yml": [("build", "pr-node-build", {"qa", "slice"})],
 }
 
