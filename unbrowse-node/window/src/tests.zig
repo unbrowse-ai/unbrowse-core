@@ -11,6 +11,7 @@ const look = @import("look.zig");
 test {
     _ = @import("types.zig");
     _ = @import("links.zig");
+    _ = @import("spotlight.zig");
     _ = @import("fmt.zig");
     _ = @import("api.zig");
     _ = @import("store.zig");

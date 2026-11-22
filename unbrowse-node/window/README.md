@@ -7,6 +7,12 @@ without the window.
 Screens (`src/screens/`): first run (the terms and keeping the node off the network, before all else), sign-in (on a new node, after the terms; skippable), overview, routes, the live walk, the browser (a site's page to click and type on when it
 needs the owner, `hands.zig`), activity, access (agent keys), the vault (logins, card limits) and settings (the per-fetch maximum among them).
 
+## Drop, the spotlight
+
+On Linux the window starts `unbrowse-drop` beside itself: Ctrl+Space from any app drops a panel from the top of the
+screen, and closing it gives the keys back to that app. It keeps running after the window closes; `UNB_NO_DROP=1`
+keeps it off. Its own process, on GTK 3 (`drop/`, guide in `drop/MODULE.md`).
+
 ## The node's types
 
 `src/wire.zig` is generated from the node's API (`unbrowse-sdk/codegen/generate.py`, from `unbrowse-node/agent-api.json`):
@@ -22,7 +28,8 @@ Zig 0.17. The window builds and runs on macOS, Linux (GTK 4) and Windows.
 
 ```bash
 zig build run
-zig build test
+zig build test                                 # the window's tests and Drop's
+zig build drop                                 # Drop alone, open (Linux); drop/tools/spotlight.sh is its live gate
 zig build app                                  # zig-out/Unbrowse.app: the window with its icon, for the Dock and Finder (-Dversion=1.2.3 stamps it)
 zig build test-bin                             # zig-out/bin/window-tests, built by LLVM and not run: for kcov
 ```
