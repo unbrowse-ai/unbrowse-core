@@ -455,7 +455,74 @@ jobs:
         with:
           workspaces: unbrowse-node -> target
       - name: Clippy
+        id: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # A red lint on one of our own pull requests is fixed by CI when clippy can fix it, so nobody waits on a one-word
+      # change (`.last()` to `.next_back()` held #817). This job stays read-only: it hands clippy's fixes to `lint-fix`
+      # below as a patch, and that job commits them to the branch without building or running anything from it.
+      - name: Clippy's own fixes
+        id: fix
+        if: failure() && steps.clippy.outcome == 'failure' && github.event_name == 'pull_request'
+        run: |
+          cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --locked
+          git diff --binary --relative=unbrowse-node -- . > "$RUNNER_TEMP/clippy-fix.patch"
+          if [ -s "$RUNNER_TEMP/clippy-fix.patch" ]; then echo found=true >> "$GITHUB_OUTPUT"; fi
+          git diff --stat
+      - if: failure() && steps.fix.outputs.found == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clippy-fix
+          path: ${{ runner.temp }}/clippy-fix.patch
+          retention-days: 1
+
+  # Commits clippy's fixes to the pull request's branch, then runs CI on it again. It holds a write token, so it checks
+  # out nothing with actions/checkout and runs no file from the branch: it fetches the commit the lint ran on, applies
+  # the patch to unbrowse-node/ only, and pushes without force, so a push made since wins and gets its own run. A
+  # commit pushed with GitHub's own token starts no `push` or `pull_request` run, so CI is started by hand
+  # (workflow_dispatch is the one event that token may start). Clippy's lint on that run is not fixed again.
+  lint-fix:
+    permissions:
+      contents: write
+      actions: write
+    name: Lint fixed on the branch
+    needs: lint
+    if: ${{ always() && needs.lint.result == 'failure' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: clippy-fix
+          path: ${{ runner.temp }}/fix
+      - name: Commit the fixes and run CI again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          patch="$RUNNER_TEMP/fix/clippy-fix.patch"
+          say() { echo "$1"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; }
+          if [ ! -s "$patch" ]; then say "Clippy could fix none of it itself: the lint stays red for a person."; exit 0; fi
+          git init -q "$RUNNER_TEMP/branch" && cd "$RUNNER_TEMP/branch"
+          git remote add origin "https://github.com/$REPO.git"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" fetch -q --depth=1 origin "$HEAD_SHA"
+          git checkout -q --detach FETCH_HEAD
+          if ! git apply --index --directory=unbrowse-node "$patch"; then
+            say "Clippy's fixes no longer apply to the branch (staging moved under them): the lint stays red."; exit 0
+          fi
+          if git diff --cached --name-only | grep -qv '^unbrowse-node/'; then
+            say "The fix patch reaches outside unbrowse-node/: refused."; exit 1
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "style(node): clippy's own fixes, committed by CI"
+          if ! git -c http.extraheader="$auth" push -q origin "HEAD:refs/heads/$BRANCH"; then
+            say "The branch moved since this run started: its newer push has its own run."; exit 0
+          fi
+          gh workflow run ci.yml --repo "$REPO" --ref "$BRANCH"
+          say "Clippy's fixes are on $BRANCH as $(git rev-parse --short HEAD); CI runs on it again."
 
   # The node, the browser and the window build on Linux and Windows as they are released there, and the node finds
   # the machine's browsers the way that system keeps them.
