@@ -333,6 +333,41 @@ pub mod tests {
     }
 
     #[test]
+    fn with_nothing_from_chromium_the_first_other_browser_that_holds_the_site_is_kept_whole() {
+        let home = crate::store::scratch_home("other-chosen");
+        let garbled = home.join("garbled.binarycookies");
+        std::fs::write(&garbled, b"not a cookie file").unwrap();
+        let empty = home.join("empty.binarycookies");
+        std::fs::write(&empty, safari_file(&[(".elsewhere.com", "x", "/", "x-1", 0, 2_000_000_000.0)])).unwrap();
+        let holds = home.join("holds.binarycookies");
+        std::fs::write(&holds, safari_file(&[(".example.org", "sid", "/", "s-1", 5, 2_000_000_000.0)])).unwrap();
+        let later = home.join("later.binarycookies");
+        std::fs::write(&later, safari_file(&[(".example.org", "other", "/", "o-1", 0, 2_000_000_000.0)])).unwrap();
+        let store = |name: &str, path: &Path| Store { name: name.into(), kind: Kind::Safari, path: path.to_path_buf() };
+        let others = [store("Garbled", &garbled), store("Empty", &empty), store("Holds", &holds), store("Later", &later)];
+        let import = home.join("import");
+
+        // Chromium held a store but none of the site's cookies: the others, in turn, until one holds them.
+        let (mine, from) = super::super::chosen("example.org", &["Chrome"], &others, &import, vec![], vec!["Chrome".into()], vec![]).unwrap();
+        assert_eq!(from, "Holds");
+        assert_eq!(mine.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["sid"], "one browser's session, never mixed with a later one's");
+
+        // Chromium's own cookies win: no other browser is read.
+        let chromes = vec![Cookie { name: "c".into(), value: "v".into(), domain: "example.org".into(), host_only: true, path: "/".into(), secure: true, http_only: true, expires: None, same_site: None }];
+        let (mine, from) = super::super::chosen("example.org", &["Chrome"], &others, &import, chromes, vec!["Chrome".into()], vec![]).unwrap();
+        assert_eq!((mine.len(), from.as_str()), (1, "Chrome"));
+
+        // No browser with any cookies: where it looked, and what didn't read.
+        let none = super::super::chosen("example.org", &["Chrome"], &others[..1], &import, vec![], vec![], vec![]).unwrap_err();
+        assert!(none.contains("no browser here has cookies yet (looked in Chrome, Garbled)") && none.contains("Couldn't read: Garbled"), "{none}");
+
+        // Browsers with cookies, none of the site's: which were read.
+        let missing = super::super::chosen("example.org", &["Chrome"], &others[..2], &import, vec![], vec!["Chrome".into()], vec![]).unwrap_err();
+        assert!(missing.contains("no cookies for example.org in your browsers (Chrome, Empty)") && missing.contains("Couldn't read: Garbled"), "{missing}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn safari_is_found_by_its_file_and_reads_the_hosts_cookies() {
         let home = crate::store::scratch_home("safari-file");
         let dir = home.join("Library/Containers/com.apple.Safari/Data/Library/Cookies");
