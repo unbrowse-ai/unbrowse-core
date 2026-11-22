@@ -11,8 +11,38 @@ use std::os::unix::fs::PermissionsExt;
 /// Run the CLI with extra environment, retrying when a script another test just wrote is still open for
 /// writing in a forked child ("Text file busy").
 fn cli(d: &Daemon, envs: &[(&str, &str)], args: &[&str]) -> Output {
+    run_cli(|| d.command(), envs, args)
+}
+
+/// `cli` with a copy of the binary in the temp HOME. Without `AGENT_BROWSER_SKILLS_DIR`, `skills` looks for
+/// `skill-data/` in every folder above the binary first, and a build inside a checkout finds the repo's own skills.
+fn cli_outside_repo(d: &Daemon, envs: &[(&str, &str)], args: &[&str]) -> Output {
+    let bin = d.home().join("bin/agent-browser");
+    if !bin.exists() {
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_agent-browser"), &bin).unwrap();
+    }
+    run_cli(
+        || {
+            let base = d.command();
+            let mut command = Command::new(&bin);
+            command.env_clear();
+            for (k, v) in base.get_envs() {
+                if let Some(v) = v {
+                    command.env(k, v);
+                }
+            }
+            command.current_dir(base.get_current_dir().unwrap());
+            command
+        },
+        envs,
+        args,
+    )
+}
+
+fn run_cli(make: impl Fn() -> Command, envs: &[(&str, &str)], args: &[&str]) -> Output {
     for _ in 0..20 {
-        let mut command = d.command();
+        let mut command = make();
         for (k, v) in envs {
             command.env(k, v);
         }
@@ -96,6 +126,16 @@ fn skills_dir(d: &Daemon) -> PathBuf {
     dir
 }
 
+fn skills_outside_repo(d: &Daemon, dir: &Path, args: &[&str]) -> Output {
+    let mut full = vec!["skills"];
+    full.extend_from_slice(args);
+    cli_outside_repo(
+        d,
+        &[("AGENT_BROWSER_SKILLS_DIR", dir.to_str().unwrap())],
+        &full,
+    )
+}
+
 fn skills(d: &Daemon, dir: &Path, args: &[&str]) -> Output {
     let mut full = vec!["skills"];
     full.extend_from_slice(args);
@@ -159,14 +199,14 @@ fn skills_list_of_an_empty_directory_says_so() {
 #[test]
 fn skills_with_no_directory_anywhere_fails_telling_where_to_install_them() {
     let d = Daemon::start();
-    let out = cli(&d, &[], &["skills", "list"]);
+    let out = cli_outside_repo(&d, &[], &["skills", "list"]);
     assert_eq!(code(&out), 1);
     assert!(
         err_text(&out).contains("Skills directory not found. Install skills under ~/.agent-browser/ or set AGENT_BROWSER_SKILLS_DIR."),
         "{}",
         text(&out)
     );
-    let json = cli(&d, &[], &["skills", "list", "--json"]);
+    let json = cli_outside_repo(&d, &[], &["skills", "list", "--json"]);
     assert_eq!(code(&json), 1);
     assert_eq!(
         stdout_json(&json),
@@ -186,17 +226,17 @@ fn skills_env_dir_that_does_not_exist_is_ignored_for_the_home_install() {
         "---\nname: stubby\ndescription: A stub\nhidden: yes\n---\n",
     );
     let missing = d.home().join("nope");
-    let out = skills(&d, &missing, &["list"]);
+    let out = skills_outside_repo(&d, &missing, &["list"]);
     assert_eq!(code(&out), 0, "{}", text(&out));
     assert_eq!(out_text(&out), "  homed  From home\n");
     // Both directories of the install are searched, in order, and a hidden skill can still be fetched by name.
-    let paths = skills(&d, &missing, &["path"]);
+    let paths = skills_outside_repo(&d, &missing, &["path"]);
     let home = d.home().display();
     assert_eq!(
         out_text(&paths),
         format!("{home}/.agent-browser/skills\n{home}/.agent-browser/skill-data\n")
     );
-    let stub = skills(&d, &missing, &["get", "stubby"]);
+    let stub = skills_outside_repo(&d, &missing, &["get", "stubby"]);
     assert!(out_text(&stub).contains("name: stubby"), "{}", text(&stub));
 }
 
