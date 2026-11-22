@@ -48,8 +48,9 @@ Download the app for your computer:
 Every file with its SHA-256 is on [the release](https://github.com/unbrowse-ai/unbrowse/releases/tag/v13.21.0-installers.3); the step-by-step guide is at [unbrowse.ai/#install](https://unbrowse.ai/#install).
 
 Open the app. The Unbrowse window starts the node on your computer (its MCP server is `http://127.0.0.1:7788/mcp`),
-then its Connect screen adds Unbrowse to the agents it finds (Claude Code, Claude Desktop, Cursor, Codex) and gives you
-a remote MCP address for an agent on another machine. No terminal, Node or npm.
+then its Agents screen, the one it opens on, adds Unbrowse to the agents it finds (Claude Code, Claude Desktop, Cursor,
+Codex, VS Code, Gemini CLI, opencode, Hermes, OpenClaw and 15 more, whichever are installed: [the list](docs/guides/connect-your-agent.md#agents-the-app-connects))
+and gives ChatGPT and Claude on the web an address for this node, with the steps to add it. No terminal, Node or npm.
 
 - **Mac:** open the disk image and drag Unbrowse onto Applications. It is signed ad hoc, not notarized, so open it the
   first time by hand: right-click it and choose Open, or on macOS 15 and later, after the warning, System Settings >
@@ -76,7 +77,8 @@ default of a build from source, or a node whose `chain` setting is `devnet`.
   [Apple silicon](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-arm64.dmg) or
   [Intel](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-x64.dmg), open it and
   drag Unbrowse onto Applications, then open it. After the terms, its "Connect your agents" screen lists the MCP
-  clients on the Mac (Claude Code, Claude Desktop, Cursor, Codex) and Connect adds the node's server to each: no
+  clients on the Mac (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI and the rest connect.rs knows)
+  and Connect adds the node's server to each, then offers ChatGPT and Claude on the web: no
   terminal, Node or npm. Opened from the disk image itself, the app first offers to move itself to Applications. A
   build that isn't notarized is stopped by macOS on its first launch: right-click it and choose Open, or on macOS 15
   and later, after the warning, System Settings > Privacy & Security > Open Anyway (production releases are notarized).
