@@ -140,6 +140,9 @@ jobs:
       # 2026-11-04).
       - name: The signing keys sit in jobs of their own
         run: python3 .github/scripts/test/check_signing_jobs.py
+      # Root CLAUDE.md and AGENTS.md are one file, so every agent reads the same rules (UNB-235).
+      - name: Root CLAUDE.md is AGENTS.md
+        run: cmp CLAUDE.md AGENTS.md
       - name: Every test of the workflows' scripts
         run: python3 -m unittest discover -s .github/scripts/test -p 'test_*.py' -v
       - run: python3 -I papers/sync.py check
