@@ -262,7 +262,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             };
             (came, passed, status)
         };
-        let (mut came, mut passed, mut landed_status) = came_of(&done, mark);
+        let (mut came, mut passed, landed_status) = came_of(&done, mark);
         // A door that answered nothing, or refused while it decided, may be refusing a client with no window: the page
         // is opened once more in one, and the site says whether that was it. Once per site, never when the owner keeps
         // windows off, and the reply says which it was.
@@ -271,10 +271,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             crate::browse::relaunch_in_a_window(&on);
             let mark2 = crate::browse::log_mark(&on);
             let again = crate::browse::act(&args, named, &who2, &session);
-            let (c2, p2, s2) = came_of(&again, mark2);
+            let (c2, p2, _) = came_of(&again, mark2);
             came = c2;
             passed = p2;
-            landed_status = s2;
             shown = true;
         }
         // A check at the very address asked for may be the page itself, an app whose first HTML is only a shell with
@@ -308,7 +307,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                     eprintln!("   [browse] {on} sent the page to {at}; took in the owner's browser session ({} cookies) and opened it again", kept.cookies);
                     mark = crate::browse::log_mark(&on);
                     done = crate::browse::act(&args, named, &who2, &session);
-                    (came, passed, landed_status) = came_of(&done, mark);
+                    (came, passed, _) = came_of(&done, mark);
                 }
                 Some(Err(none)) => eprintln!("   [browse] {on} sent the page to {at}; the owner's browser holds no session for it: {none}"),
                 None => {}
