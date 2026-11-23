@@ -439,13 +439,11 @@ proven first on `lekt9/hoysan-ops` (#22, #23, #24 merged through it).
   threads, no review still requested); fresh (nothing landed on `staging` since it branched touches its files or which
   checks run); CI green on the head; a PASS from a fresh agent that did not write it and ran the change, for this
   exact patch (`git patch-id`; a swarm of three for new behaviour over 300 lines of code); the body's Verification
-  and Scorecard sections; no gate loosened without Lewis's countersign; and no new code comments where the policy
-  bans them.
-- **What needs Lewis's countersign:** workflows and anything under `.github/`, AGENTS.md and CLAUDE.md, lint and
-  coverage configs, settlement, chain and contract code, the vault, the root key's keystore, logins, the macOS
-  keychain, passkeys, cards and payment holds, `.deploy/`, the requirements ledger and the coverage exclusions, and any
-  added line that switches a check off (`#[ignore`, `.skip(`, `continue-on-error: true`, `#[allow(`, …). He runs the
-  countersign in his own shell (`!` prefix in Claude Code); an agent never does.
+  and Scorecard sections; and no new code comments where the policy bans them.
+- **No countersign.** Lewis, 24 November 2026: "remove the need for countersign". No path and no kind of change waits
+  for his signature: workflows, `.github/`, this guide, `.deploy/`, settlement, the vault and payment code go through
+  the same cells as everything else. A line that switches a check off is still never how a PR gets green ("Never
+  delete or loosen a regression test").
 - **The author runs:** `gh pr create` (ready, never draft), then `pr-gate contract`. The supervisor
   (`pr-gate tick`, under `/loop 1h`) verifies it with a fresh agent, reruns a red check once, reports what waits on
   Lewis, and names READY PRs; the agent judges each cell (`~/.claude/skills/contract/scripts/contract iterate`,
@@ -454,7 +452,7 @@ proven first on `lekt9/hoysan-ops` (#22, #23, #24 merged through it).
   browserless share, reply size, agent steps), measured by `scripts/goals/measure.py` on a scratch node built from
   the tree. `pr-gate goal measure` records them; each goal is a `/contract` loop that stays open until trunk meets
   its target, and a regression reopens it. A change for a goal lands only if its own baseline and treatment show
-  the number moving the right way. Changing a target is a policy change, so Lewis countersigns it.
+  the number moving the right way.
 - **A PR that asks for a person's decision waits for it.** Requesting steefpls' review (see below) holds the PR at
   merge-ready until he answers.
 

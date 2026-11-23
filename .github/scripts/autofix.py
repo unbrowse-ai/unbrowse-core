@@ -17,8 +17,8 @@ import re
 import subprocess
 import sys
 
-# What only a person changes (AGENTS.md, "Self-merging PRs": what needs Lewis's countersign; "Generated files are never
-# edited by hand"; "never change a fixture to pass").
+# What the fixer leaves to an author ("Generated files are never edited by hand"; "never change a fixture to pass";
+# workflows, the guide and deploy settings, which a fix of a red run has no reason to touch).
 PERSON_ONLY = [
     (re.compile(r"^\.github/"), "a workflow or CI script"),
     (re.compile(r"^(AGENTS|CLAUDE)\.md$"), "the agent guide"),
