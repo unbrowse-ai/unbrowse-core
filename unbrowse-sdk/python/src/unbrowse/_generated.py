@@ -2214,7 +2214,7 @@ class OwnerCommands:
         return self.command("identity")
 
     def import_session(self, host: str) -> ImportSessionResult:
-        """Takes a site's cookies from the browser the node uses into the node's session for it, answering how many it kept."""
+        """Takes a site's cookies from the owner's browsers on this machine (the Chromium browsers first, then Firefox and Safari, the first that holds the site's session kept whole) into the node's session for it, answering how many it kept."""
         return self.command("import_session", {"host": host})
 
     def keep_card_codes(self, on: Optional[bool] = None) -> CardCodes:

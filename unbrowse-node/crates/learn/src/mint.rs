@@ -3091,3 +3091,7 @@ mod tests {
         assert_eq!(sent, ["sid=s1", "wide=w1"], "the host's and the domain's cookie at the root, not another site's nor one for another path");
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "mint_cov_tests.rs"]
+mod mint_cov_tests;

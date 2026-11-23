@@ -1758,3 +1758,7 @@ mod tests {
         assert!(now_ms() > 1_700_000_000_000, "milliseconds since the epoch");
     }
 }
+
+#[cfg(test)]
+#[path = "http_cov_tests.rs"]
+mod http_cov_tests;
