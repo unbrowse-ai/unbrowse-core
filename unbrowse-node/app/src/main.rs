@@ -34,6 +34,8 @@ mod hands;
 mod health;
 mod heard;
 mod import;
+// What an install leaves on the machine besides the programs: the agent skill and the commands on the PATH.
+mod install;
 mod keychain_logins;
 mod inflight;
 mod leak;
@@ -4218,6 +4220,44 @@ fn few_heaps() {
     }
 }
 
+/// Whether the agent skill and the commands still have to be put in place: the terms are accepted (the owner's yes to
+/// Unbrowse running on this computer), and the skill this build carries isn't the one last installed here.
+fn install_due() -> bool {
+    let s = store::load_settings();
+    s.terms_accepted.as_deref() == Some(terms::TERMS_VERSION) && s.tools_skill.as_deref() != Some(install::skill_hash().as_str())
+}
+
+/// Puts the skill and the commands in place, says what it did in the node's output, and keeps the skill it installed in
+/// the settings so the next start doesn't do it again. A run that left something undone keeps no record: the next start
+/// tries again once the reason is gone (an app opened from the disk image, a folder only the owner can make).
+fn install_now() {
+    // The programs as they really are: started through a link (`~/.local/bin/unbrowse-node`), the folder beside this
+    // process is the folder the links go in, and the links would point at themselves.
+    let programs = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(&p).ok())
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default();
+    install_on(&legacy::Machine::here(""), &programs);
+}
+
+/// `install_now` on machine `m`, with the programs in `programs`.
+fn install_on(m: &legacy::Machine, programs: &std::path::Path) {
+    let done = install::run(m, programs, install::Parts::ALL, false);
+    eprintln!("unbrowse-node: {}", done.said());
+    if done.skipped.is_some() {
+        return;
+    }
+    if let Ok(_held) = store::settings_held() {
+        let mut s = store::load_settings();
+        s.tools_skill = Some(install::skill_hash());
+        s.tools_at = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+        if let Err(e) = store::save_settings(&s) {
+            eprintln!("unbrowse-node: the skill and the commands are in place, and the record of it didn't save: {e}");
+        }
+    }
+}
+
 fn main() {
     // Registers the harness's assertion catalog before anything can reach an assertion.
     #[cfg(feature = "antithesis")]
@@ -4379,6 +4419,12 @@ fn main() {
     passkey::announce();
     autolist::announce();
     terms::announce();
+    // The rest of an install: dragging the app into Applications runs no code of its own, so the agent skill and the
+    // commands on the PATH are put in place here, as the owner, once the terms are accepted and again when a newer
+    // version carries a different skill. Nothing the node serves waits on it.
+    if install_due() {
+        std::thread::spawn(install_now);
+    }
     // The browsers a node of this home launched itself (walks, tries, a bridge's visit) close with it. A node that died
     // never closed those it had open, and nothing else will: they go before this one launches any.
     let reaped = agent_browser_core::cdp::launched::keep_records_in(&store::home().join("browsers-launched"));
@@ -5408,3 +5454,10 @@ mod tests {
         store::delete_route(&route.id).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "main_cov_a_tests.rs"]
+mod main_cov_a_tests;
+#[cfg(test)]
+#[path = "main_cov_b_tests.rs"]
+mod main_cov_b_tests;

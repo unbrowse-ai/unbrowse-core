@@ -18,7 +18,7 @@ pub const TERMS_PAGE: &str = "https://unbrowse.ai/terms";
 
 /// What `unbrowse_setup` takes as `do`.
 /// With none, the list itself.
-pub const DOES: &[&str] = &["accept_terms", "sign_in", "connect_apps", "web", "connect_site"];
+pub const DOES: &[&str] = &["accept_terms", "sign_in", "connect_apps", "tools", "web", "connect_site"];
 
 /// One step of the list: its id, whether it is done, whether setup is complete without it, a line saying where it
 /// stands, and, while it isn't done, the call that does it (`next`, type `Next`).
@@ -101,6 +101,22 @@ pub fn status(node: &Arc<Node>) -> Value {
         true,
         said + &quiet_said(&quiet, connected.len()),
         Some("connect_apps"),
+    ));
+
+    // The skill an agent reads, and the commands, put in place by the app itself: a disk image runs no code when it is
+    // dragged in, so this is where that half of an install happens (`install.rs`).
+    let machine = legacy::Machine::here(&format!("http://127.0.0.1:{}", node.info.api_port));
+    let (holds, missing) = crate::install::found(&machine);
+    steps.push(step(
+        "tools",
+        missing.is_empty(),
+        true,
+        match (holds.is_empty(), missing.is_empty()) {
+            (true, _) => "no agent on this computer reads skills".into(),
+            (false, true) => format!("the Unbrowse skill is where {} read skills", names(&holds.iter().map(String::as_str).collect::<Vec<_>>())),
+            (false, false) => format!("the Unbrowse skill isn't where {} read skills yet", names(&missing.iter().map(String::as_str).collect::<Vec<_>>())),
+        },
+        Some("tools"),
     ));
 
     let remote = crate::remote::status();
@@ -225,6 +241,31 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
             let person = (!restart.is_empty()).then(|| json!({ "kind": "app", "say": format!("Quit and reopen {} to use Unbrowse there.", names(&restart)) }));
             Ok(answered(node, what, failed.is_empty(), said, person))
         }
+        "tools" => {
+            let m = legacy::Machine::here(&format!("http://127.0.0.1:{}", node.info.api_port));
+            let (_, missing) = crate::install::found(&m);
+            if missing.is_empty() {
+                return Ok(answered(node, what, true, "the Unbrowse skill is where this computer's agents read skills".into(), None));
+            }
+            let q = format!(
+                "{agent} asks to put the Unbrowse skill where {} read skills on this computer, and the Unbrowse commands on your PATH.\n\nWhat is there already that Unbrowse didn't write is kept beside it, never deleted.\n\nDo it?",
+                names(&missing.iter().map(String::as_str).collect::<Vec<_>>())
+            );
+            if let Err(why) = owner_says_yes(node, q).await {
+                return Ok(answered(node, what, false, why, None));
+            }
+            let programs = std::path::PathBuf::from(crate::agents::unb_program()).parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            let done = tokio::task::spawn_blocking(move || crate::install::run(&m, &programs, crate::install::Parts::ALL, false)).await.map_err(|e| e.to_string())?;
+            if done.skipped.is_none() {
+                if let Ok(_held) = store::settings_held() {
+                    let mut s = store::load_settings();
+                    s.tools_skill = Some(crate::install::skill_hash());
+                    s.tools_at = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+                    let _ = store::save_settings(&s);
+                }
+            }
+            Ok(answered(node, what, done.skipped.is_none(), done.said(), None))
+        }
         "web" => {
             if crate::remote::status()["on"] == true {
                 return Ok(answered(node, what, true, "the address is on already".into(), None));
@@ -319,17 +360,18 @@ mod tests {
         assert!(crate::said_to_agents::commands_in(&text).is_empty() && !text.contains("unbrowse-node "), "{text}");
     }
 
-    /// A new node's list: the terms first and the only step setup needs; signing in, the apps, the web address, a site
-    /// and a first call are each the owner's to do or not. Each step not done names the unbrowse_setup call that does it.
+    /// A new node's list: the terms first and the only step setup needs; signing in, the apps, the skill and the commands
+    /// where this computer's agents read them, the web address, a site and a first call are each the owner's to do or not.
+    /// Each step not done names the unbrowse_setup call that does it.
     #[test]
     fn a_new_nodes_list_names_every_step_and_needs_only_the_terms() {
         let (home, _rt, node) = fresh("setup-list");
         let list = status(&node);
-        assert_eq!(ids(&list), ["terms", "sign_in", "apps", "web", "sites", "first_call"]);
+        assert_eq!(ids(&list), ["terms", "sign_in", "apps", "tools", "web", "sites", "first_call"]);
         assert_eq!(list["left"], json!(["terms"]));
         let terms = &list["steps"][0];
         assert_eq!((terms["done"].clone(), terms["next"].clone()), (json!(false), json!({ "tool": "unbrowse_setup", "args": { "do": "accept_terms" } })));
-        assert_eq!(list["steps"][5]["next"], Value::Null, "a first call is the agent's own to make");
+        assert_eq!(list["steps"][6]["next"], Value::Null, "a first call is the agent's own to make");
         crate::apischema::check(&crate::apischema::r("SetupStatus"), &json!({ "steps": list["steps"], "left": list["left"] }), &crate::apischema::types()).unwrap();
         names_no_command(&list);
         let _ = std::fs::remove_dir_all(&home);

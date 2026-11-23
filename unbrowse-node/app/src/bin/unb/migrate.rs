@@ -1125,3 +1125,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "migrate_cov_tests.rs"]
+mod migrate_cov_tests;

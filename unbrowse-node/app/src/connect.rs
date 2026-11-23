@@ -1463,3 +1463,7 @@ mod tests {
         assert!(e.contains("couldn't start"), "{e}");
     }
 }
+
+#[cfg(test)]
+#[path = "connect_cov_tests.rs"]
+mod connect_cov_tests;
