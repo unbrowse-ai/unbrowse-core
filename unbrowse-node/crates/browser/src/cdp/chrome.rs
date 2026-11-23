@@ -1007,7 +1007,7 @@ impl ReattachedChrome {
     }
 
     pub fn has_exited(&self) -> bool {
-        !runtime_pid_alive(self.pid) || !crate::process::is_still(self.pid, self.started)
+        !crate::process::alive(self.pid) || !crate::process::is_still(self.pid, self.started)
     }
 
     /// Waits for a browser that answered `Browser.close` to go, and ends it if it doesn't. A browser that didn't answer
@@ -1036,38 +1036,6 @@ impl ReattachedChrome {
 
 /// Whether the process is alive and ours to signal. Elsewhere the endpoint's
 /// own report of its browser process is the whole check.
-fn runtime_pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        i32::try_from(pid).is_ok_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
-    }
-    // Windows: a process is alive while its exit code is STILL_ACTIVE (a handle can still be opened for one that has
-    // exited and whose handles are held). One the system won't open for this user is there. It used to say every pid
-    // was alive here, so a kept runtime never read as gone, a profile whose browser had exited was never cleaned up,
-    // and `a_real_chrome_on_a_port_is_reached_and_goes_with_its_launch` could never pass (CI run 45047370096).
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE};
-        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-        // SAFETY: a handle opened for querying only and closed before returning; the exit code is plain data.
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle == 0 {
-                return GetLastError() == ERROR_ACCESS_DENIED;
-            }
-            let mut code = 0u32;
-            let read = GetExitCodeProcess(handle, &mut code);
-            CloseHandle(handle);
-            read != 0 && code == STILL_ACTIVE as u32
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
 /// Reattaches to a surviving runtime Chrome, if one is alive: reads the
 /// `DevToolsActivePort` file the fixed runtime dir holds and checks that
 /// what answers there is the Chrome this runtime dir launched. A port any
@@ -1111,7 +1079,7 @@ async fn reattach_runtime_dir(dir: &Path, timeout: Duration) -> Option<(String, 
         .trim()
         .parse()
         .ok()?;
-    if !runtime_pid_alive(pid) {
+    if !crate::process::alive(pid) {
         return None;
     }
     let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
@@ -2279,7 +2247,7 @@ fn sweep_left_copies(dir: &Path) {
             .and_then(|n| n.strip_prefix(COPY_PREFIX))
             .and_then(|rest| rest.split('-').next())
             .and_then(|pid| pid.parse::<u32>().ok());
-        if maker.is_some_and(|pid| !runtime_pid_alive(pid)) && !profile_held(&entry.path()) {
+        if maker.is_some_and(|pid| !crate::process::alive(pid)) && !profile_held(&entry.path()) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -2910,13 +2878,13 @@ mod reattach_tests {
         assert!(chrome.others_remain());
         chrome.serve_while_others_remain_polling(Duration::from_millis(20));
         std::thread::sleep(Duration::from_millis(300));
-        assert!(runtime_pid_alive(pid), "the browser went from under the other process");
+        assert!(crate::process::alive(pid), "the browser went from under the other process");
         let port = ws_url.split(':').nth(2).unwrap().split('/').next().unwrap();
         assert!(std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok(), "its debugger is still served");
 
         drop(other);
         serve_kept_browsers();
-        assert!(!runtime_pid_alive(pid), "the last one out closed it");
+        assert!(!crate::process::alive(pid), "the last one out closed it");
     }
 
     /// A browser that exits before answering on its pipe is a failed launch, with what it said.
@@ -2996,7 +2964,7 @@ mod reattach_tests {
         let pid = chrome.id();
         drop(chrome);
         std::thread::sleep(Duration::from_millis(500));
-        assert!(!runtime_pid_alive(pid), "the browser outlived its launch");
+        assert!(!crate::process::alive(pid), "the browser outlived its launch");
     }
 
     /// Windows: a browser that stays silent on its pipe is tried once more on a port, and every launch after it goes
