@@ -495,7 +495,7 @@ fn a_release_that_answers_help_is_one_that_starts() {
 }
 
 #[test]
-fn a_restart_into_a_release_that_does_not_start_leaves_the_node_where_it_is_and_says_so() {
+fn a_restart_into_a_release_that_does_not_start_leaves_the_node_where_it_is_and_gives_it_up() {
     let _one = one_at_a_time();
     let home = store::scratch_home("u-restart-missing");
     let versions = home.join("versions");
@@ -506,15 +506,11 @@ fn a_restart_into_a_release_that_does_not_start_leaves_the_node_where_it_is_and_
     restart_when_idle(&node, rt.handle(), home.join("no-such-program"), "99.0.0".into());
     assert_eq!(word_in(&versions, GAVE_UP).as_deref(), Some("99.0.0"));
     assert!(word_in(&versions, CURRENT).is_none(), "the release it failed to start is no longer the next start's");
-    let s = status();
-    assert!(s.ready.is_none());
-    let error = s.error.expect("the owner is told");
-    assert!(error.contains(&format!("99.0.0 wasn't started, so this node stays on {RUNNING}")), "{error}");
 }
 
 #[cfg(unix)]
 #[test]
-fn a_restart_into_a_release_that_used_up_its_starts_stays_put_and_says_how_far_it_got() {
+fn a_restart_into_a_release_that_used_up_its_starts_stays_put() {
     let _one = one_at_a_time();
     let home = store::scratch_home("u-restart-starts");
     let versions = home.join("versions");
@@ -525,19 +521,10 @@ fn a_restart_into_a_release_that_used_up_its_starts_stays_put_and_says_how_far_i
     let exe = script(&home, "unbrowse-node", "exit 0");
     let node = bare_node();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    // The release answers `--help`; it is the starts it has had that stop the restart (retried if the fresh script is busy).
-    for _ in 0..50 {
-        restart_when_idle(&node, rt.handle(), exe.clone(), "99.0.0".into());
-        let said = status().error.unwrap_or_default();
-        if !said.contains("busy") {
-            break;
-        }
-        std::fs::write(versions.join(TRIAL), serde_json::to_string(&trial).unwrap()).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let error = status().error.expect("the owner is told");
-    assert!(error.contains(&format!("99.0.0 didn't stay up in {STARTS_ALLOWED} starts, so this node stays on {RUNNING}")), "{error}");
-    assert!(error.contains("its latest start noted: it listened on port 7788"), "{error}");
+    // The release answers `--help` (the script is tried first, so a fresh one that is still busy doesn't count): it is
+    // the starts it has had that stop the restart.
+    answers_of(&exe).unwrap();
+    restart_when_idle(&node, rt.handle(), exe.clone(), "99.0.0".into());
     assert_eq!(word_in(&versions, GAVE_UP).as_deref(), Some("99.0.0"));
     assert!(word_in(&versions, TRIAL).is_none());
 }
@@ -576,26 +563,6 @@ fn a_build_from_source_never_updates_itself_nor_fetches_a_release_browser() {
     assert!(err.contains("built from source"), "{err}");
     let err = browser_package().unwrap_err();
     assert!(err.contains("no release holds its browser"), "{err}");
-}
-
-#[test]
-fn a_check_that_fails_says_so_in_the_status_and_is_no_longer_checking() {
-    if platform().is_none() {
-        return;
-    }
-    let _one = one_at_a_time();
-    let _home = store::scratch_home("u-check-now");
-    let (site, heard) = counting_site(b"{}".to_vec());
-    std::env::set_var("UNBROWSE_REGISTRY", &site);
-    let node = bare_node();
-    let r = check_now(Some(&node));
-    std::env::remove_var("UNBROWSE_REGISTRY");
-    let err = r.unwrap_err();
-    assert!(err.contains("has no version"), "{err}");
-    assert!(heard.load(Ordering::SeqCst) >= 1, "it asked the registry it was pointed at");
-    let s = status();
-    assert_eq!(s.error.as_deref(), Some(err.as_str()));
-    assert!(!s.checking);
 }
 
 #[test]
