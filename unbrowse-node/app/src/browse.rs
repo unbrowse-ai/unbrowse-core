@@ -2824,6 +2824,41 @@ fn runs_in(sockets: &Path, site: &str, profile: &Path) {
 /// A closed browser is launched afresh by the next page opened.
 fn closed(sockets: &Path, site: &str) {
     let _ = std::fs::remove_file(profile_file(sockets, site));
+    // A fresh launch starts as it always does: a window is for the step that found a door refusing this client, and
+    // it is set again by that step after this (`open_in_a_window`).
+    WINDOWED.locked().retain(|s| s != site);
+}
+
+/// Sites whose browser this node opened with a window because a door refused a client with none: read by `cli` on
+/// every launch, and set by the one step that retried (`refused_a_client`, `api::browse`).
+static WINDOWED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether `site`'s browser runs with a window: a door refused a client with none here, and the step that found it
+/// retried once. The owner's `headless_only` beats it, read where it is used (`cli`).
+pub fn windowed(site: &str) -> bool {
+    WINDOWED.locked().iter().any(|s| s == site)
+}
+
+/// Has `site`'s browser run with a window from the next launch: the retry after a refusal.
+pub fn open_in_a_window(site: &str) {
+    let mut w = WINDOWED.locked();
+    if !w.iter().any(|s| s == site) {
+        w.push(site.to_string());
+    }
+}
+
+/// Launches `site`'s browser again with a window, for the step that found a door refusing a client with none: the
+/// running browser is closed, so the next command starts one that shows itself.
+pub fn relaunch_in_a_window(site: &str) {
+    closed(&sockets(), site);
+    open_in_a_window(site);
+}
+
+/// Whether a landing is one a door makes to a client it refuses before it looks at the page: no answer at all
+/// (`status` 0: the browser's own page for a site it couldn't reach), or a status a door uses while it decides
+/// (`trace::REFUSED`: 403, 429, 503). A site's own 404 is not one: that page is simply not there.
+pub fn refused_a_client(status: Option<u16>) -> bool {
+    status.is_some_and(|s| s == 0 || unbrowse_learn::trace::REFUSED.contains(&s))
 }
 
 /// How a site's browser is launched, given on every command alike: a command that names a launch the browser isn't
@@ -2878,6 +2913,11 @@ fn cli(site: &str, tab: Option<&str>) -> Result<Command, String> {
     in_tab(&mut cmd, tab);
     unbrowse_learn::mint::noted_program_session(&cmd.get_program().to_string_lossy(), &session_of(site), Some(&sockets));
     cmd.args(["--session", &session_of(site)]).args(launch(&sockets, &store::profiles_dir(), site)?);
+    // A door that refused a client with no window here is answered by one that shows itself: the step that found it
+    // asked for this (`relaunch_in_a_window`). The owner's `headless_only` keeps every browser headless.
+    if windowed(site) && !crate::browsers::headless_only() {
+        cmd.arg("--headed");
+    }
     Ok(cmd)
 }
 
@@ -3683,6 +3723,34 @@ pub fn last_site(session: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A door that refuses a client with no window is opened once in one. The decision is one reader (`refused_a_client`)
+    /// and the flag it sets is what the launch reads (`windowed`), so a page the site answered is never retried and a
+    /// retry never becomes a loop.
+    #[test]
+    fn a_client_a_door_refused_with_no_window_is_opened_once_in_one() {
+        // No answer at all, or a status a door uses while it decides: refused before it looked at the page.
+        for status in [0u16, 403, 429, 503] {
+            assert!(refused_a_client(Some(status)), "{status} is a door refusing a client");
+        }
+        // A page that is simply not there, or one that answered: not a refusal, and no window is opened for it.
+        for status in [200u16, 301, 404, 410, 500] {
+            assert!(!refused_a_client(Some(status)), "{status} is not a door refusing a client");
+        }
+        assert!(!refused_a_client(None), "no document read is not a refusal");
+
+        let site = "a-window.example";
+        assert!(!windowed(site), "a site starts headless, as it always did");
+        open_in_a_window(site);
+        assert!(windowed(site), "the retry's window is what the launch reads");
+        open_in_a_window(site);
+        assert_eq!(WINDOWED.locked().iter().filter(|s| *s == site).count(), 1, "asked for once, never twice");
+        // A closed browser is launched afresh by the next page opened: headless again until a door refuses it.
+        let dir = std::env::temp_dir().join(format!("a-window-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        closed(&dir, site);
+        assert!(!windowed(site), "a fresh launch starts headless again");
+    }
+
     /// External security review (round 4 follow-up, untangle 2026-11-06): every check of where a script ran fails
     /// closed the same way. A holds file that couldn't be read, or a page a scripted tab opened, counts for a tab the
     /// node fills a secret into, a tab it hands the owner, and the page the owner's window types into alike.
