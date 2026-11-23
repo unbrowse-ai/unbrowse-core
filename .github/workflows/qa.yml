@@ -220,7 +220,7 @@ jobs:
         run: if command -v python3 >/dev/null; then python3 -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"; else python -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"; fi
       - name: Build the window
         working-directory: unbrowse-node/window
-        run: zig build
+        run: zig build -Doptimize=ReleaseSafe
       # One archive, at the paths the build left them: a debug node finds its browser program by the path it was built
       # at, which is the same work folder on every runner of this label. tar keeps the programs executable.
       - name: Pack the build
