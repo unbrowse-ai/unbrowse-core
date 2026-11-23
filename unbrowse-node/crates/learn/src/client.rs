@@ -922,17 +922,30 @@ impl RouteClient {
     /// setting host is in and not a public suffix, and never a replacement of the owner's session ([`Sent::replaced_by`]),
     /// which earns nothing at all.
     fn compute_the_door(&mut self, transport: &mut dyn Fetch, door: &Exchange, rule: &DoorRule<'_>) -> bool {
+        // Every way out says what it did, on one line the x-ray reads: a fallback that is silent is a door nobody can
+        // diagnose. None of these says a value.
+        let says = |what: &str| eprintln!("   [door] {}: {what}", door.url.path());
         if !crate::sandbox::available() {
+            says("its page's scripts are not run: no sandbox on this machine (Node 25 or later)");
             return false;
         }
         // Before the page's scripts are asked for, not after: a door pass that is off sends the site nothing.
         if !crate::sandbox::door_pass_enabled() {
-            eprintln!("   [door] {}: its page's scripts are not run (UNBROWSE_DOOR_PASS=1 turns the door pass on)", door.url.path());
+            says("its page's scripts are not run (UNBROWSE_DOOR_PASS=1 turns the door pass on)");
             return false;
         }
-        let Some((scheme, home)) = self.home() else { return false };
-        let Some(html) = door.response_body.clone().filter(|b| b.contains("<script")) else { return false };
-        let Some(site) = door.url.host_str().map(str::to_ascii_lowercase) else { return false };
+        let Some((scheme, home)) = self.home() else {
+            says("its page is not run: this route names no page to run it on");
+            return false;
+        };
+        let Some(html) = door.response_body.clone().filter(|b| b.contains("<script")) else {
+            says("its page holds no script to run: the door is not one a page's code opens");
+            return false;
+        };
+        let Some(site) = door.url.host_str().map(str::to_ascii_lowercase) else {
+            says("its page is not run: the answer names no site");
+            return false;
+        };
         let alone = crate::trace::Trace { exchanges: vec![door.clone()], inputs: Vec::new() };
         if crate::mint::asks_a_person(&html, &alone, &door.url) {
             eprintln!("   [door] {} asks a person: its page is not run", door.url.path());
