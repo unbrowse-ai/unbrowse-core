@@ -75,6 +75,15 @@ class AgentGuide(unittest.TestCase):
         self.assertNotIn("Don't push to find out", flat)
         self.assertNotIn("On your own machine, when you can, build the node", flat)
 
+    def test_no_change_waits_for_a_countersign(self):
+        # Lewis, 24 Nov 2026: "remove the need for countersign" (docs/REQUIREMENTS.md).
+        import json
+        guide = (ROOT / "CLAUDE.md").read_text()
+        self.assertNotIn("needs Lewis's countersign", guide)
+        self.assertNotIn("countersigns it", guide)
+        policy = json.loads((ROOT / ".github/self-merge.json").read_text())
+        self.assertNotIn("countersign_paths_extra", policy)
+
 
 if __name__ == "__main__":
     unittest.main()
