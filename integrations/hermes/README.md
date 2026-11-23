@@ -46,7 +46,7 @@ Restart Hermes. `/plugins` lists `unbrowse` with its tools.
 ## Configure
 
 The node makes its first agent key itself on its first run, and `unbrowse agent token` prints that key's token. For a
-key of Hermes's own, `unbrowse agent new hermes` (or the window's Money, Add agent) makes one and prints its setup
+key of Hermes's own, `unbrowse agent new hermes` (or the window's Agents, Add agent) makes one and prints its setup
 once, with the node's address and the token. Put them in `~/.hermes/.env`:
 
 ```bash
