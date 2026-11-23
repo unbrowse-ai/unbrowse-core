@@ -152,7 +152,7 @@ fn confirm_with_nothing_waiting_looks_once_and_a_refusing_node_is_an_error() {
     let home = store::scratch_home("mb-confirm-refused");
     let _sent = fake_node(&home, |_, _| Reply::Signed(409, serde_json::json!({ "error": "no" })));
     assert_eq!(confirm_cli(&words(&["--wait", "0"])), 1);
-    assert_eq!(confirm_on_terminal(0, &|_, _| Ok(serde_json::json!({ "not": "a list" }))).is_err(), true);
+    assert!(confirm_on_terminal(0, &|_, _| Ok(serde_json::json!({ "not": "a list" }))).is_err());
 }
 
 /// Each waiting question is shown, the passphrase typed allows it, Enter refuses it, a wrong one is tried again, and
