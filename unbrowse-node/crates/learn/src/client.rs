@@ -4402,6 +4402,46 @@ mod tests {
         assert!(!door.0.iter().any(|p| p == "/door.js"), "the door's script was asked for: {:?}", door.0);
     }
 
+    /// A door the pass cannot run, with the pass on: a route that names no page to run it on, a page that holds no
+    /// script, an answer that names no site. Each gives up before the site is asked anything, and the jar gains nothing.
+    #[test]
+    fn a_door_the_pass_cannot_run_asks_the_site_nothing_and_earns_nothing() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
+        struct Asked(Vec<String>);
+        impl Fetch for Asked {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.push(req.url.to_string());
+                ScriptDoor.fetch(req)
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+        }
+        let rule = DoorRule { within: None, owner: None, material: true };
+        let scripted = ScriptDoor.fetch(&get("https://shop.example/search?q=lamp")).unwrap();
+        assert!(scripted.response_body.as_deref().is_some_and(|b| b.contains("<script")), "the door's page holds a script");
+        let plain = Same.fetch(&get("https://shop.example/search?q=lamp")).unwrap();
+        let nowhere = ScriptDoor.fetch(&get("data:text/html,door")).unwrap();
+        assert!(nowhere.url.host_str().is_none() && nowhere.response_body.as_deref().is_some_and(|b| b.contains("<script")));
+
+        let mut no_page = client_on_a_page();
+        no_page.graph.steps.clear();
+        assert!(no_page.home().is_none(), "a route with no step names no page");
+        let mut no_script = client_on_a_page();
+        let mut no_site = client_on_a_page();
+        for (client, door, why) in [(&mut no_page, &scripted, "no page to run it on"), (&mut no_script, &plain, "no script"), (&mut no_site, &nowhere, "no site")] {
+            let before = client.jar.clone();
+            let mut asked = Asked(Vec::new());
+            assert!(!client.compute_the_door(&mut asked, door, &rule), "{why}: the pass earned something");
+            assert!(asked.0.is_empty(), "{why}: the site was asked {:?}", asked.0);
+            assert_eq!(client.jar, before, "{why}: the jar changed");
+        }
+    }
+
     /// The same page, answering with the cookie it was sent: nothing new.
     struct Same;
     impl Fetch for Same {
