@@ -88,6 +88,46 @@ test "a newcomer's sidebar lists the basic screens, and the advanced ones come w
     try std.testing.expect(!t.hasText("More screens"));
 }
 
+test "a newcomer's home says what Unbrowse does in plain words, and keeps keys, fees and addresses for the advanced screens" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, settings_basic);
+    a.store.put(.identity, "{\"address\":\"0x1234567890abcdef1234567890abcdef12345678\",\"created\":false}");
+    a.store.put(.remote_status, "{\"on\":true,\"url\":\"https://unbrowse.ai/p/x/mcp\",\"public\":false,\"keys\":[]}");
+    a.finish_due = false;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1600 });
+    defer t.deinit();
+    a.go(.access);
+    a.clients_known = false;
+    t.settle(1);
+    // Still looking: no count that the list under it contradicts.
+    try std.testing.expect(!t.containsText("0 agents found"));
+    // No route fees, vouchers, MCP or shell for a newcomer: one line on what an answer can cost.
+    try std.testing.expect(t.containsText("Some sites charge for an answer"));
+    for ([_][]const u8{ "contributor", "voucher", "unb mcp", "Any other agent", "this node", "This node", "The node" }) |w| {
+        if (t.containsText(w)) {
+            std.debug.print("a newcomer's home still says {s}\n", .{w});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(t.hasText("Your Unbrowse address"));
+    // The wallet's address isn't in the sidebar.
+    try std.testing.expect(!t.containsText("0x1234"));
+    // Nothing connected (the owner passed the apps step by): Undo has nothing to put back, and a click sends nothing.
+    a.connect_checked = true;
+    a.connect_dismissed = true;
+    putClients(a, "{\"clients\":[{\"id\":\"cursor\",\"name\":\"Cursor\",\"found\":true,\"connected\":false,\"path\":\"p\"}]}");
+    t.settle(1);
+    const before = a.store.lastLog();
+    t.clickText("Undo") catch {};
+    try std.testing.expectEqualStrings(before, a.store.lastLog());
+    snap(&t, "test-home-basic-words");
+}
+
 test "a new node's window chooses the basic screens once, and a node from before keeps them all" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
