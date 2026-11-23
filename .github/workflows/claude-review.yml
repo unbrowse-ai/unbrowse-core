@@ -120,7 +120,7 @@ jobs:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           prompt='Review the change in .claude-review.diff (git diff HEAD^ HEAD of this repository) for correctness bugs it adds: wrong results, crashes, races, security holes, broken rules from CLAUDE.md and AGENTS.md. Read the files the diff touches for context. Report only findings you verified against the code, most severe first, each as: file:line, what is wrong, the input or state that breaks it. No style notes. If there is nothing, say "No bugs found." Answer in GitHub markdown, nothing else.'
-          .github/tools/claude-cli/node_modules/.bin/claude -p "$prompt" --output-format json --strict-mcp-config \
+          .github/scripts/agent_cli.py -p "$prompt" --output-format json --strict-mcp-config \
             --setting-sources project --tools Read,Grep,Glob --allowedTools Read,Grep,Glob \
             --max-turns 40 --max-budget-usd 3 --no-session-persistence \
             > "$RUNNER_TEMP/review/result.json" < /dev/null
