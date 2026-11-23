@@ -16,6 +16,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 
+mod chat_cli;
+mod dashboard_cli;
+mod doctor_cli;
+mod features_cli;
+mod help_pages;
+mod printed;
+
 const SESSION: &str = "surface";
 
 type Reply = dyn Fn(&Value) -> Value + Send + Sync;
