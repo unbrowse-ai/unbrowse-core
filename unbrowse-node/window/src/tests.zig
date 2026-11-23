@@ -2346,7 +2346,7 @@ fn count(t: *ui.Tester, name: []const u8, w: f32, h: f32) void {
     std.debug.print("UNB160-COUNT {s} words={d} blocks={d} controls={d}\n", .{ name, words, blocks, controls });
 }
 
-const money_funded = "{\"balance\":\"4.20\",\"available_to_spend\":\"4.20\",\"needed_to_start\":\"0.00\",\"payments\":\"open\"," ++
+const money_funded = "{\"balance\":\"4.20\",\"available_to_spend\":\"4.20\",\"needed_to_start\":\"0.00\",\"add_funds_url\":\"https://unbrowse.ai/fund/#node=0x1234567890abcdef1234567890abcdef12345678&chain=5042002&min=0.00&nonce=n2\",\"payments\":\"open\"," ++
     "\"parts\":{\"at_address\":\"0.40\",\"kept_for_fees\":\"0.05\",\"deposit\":\"3.80\",\"account_deposit\":null,\"signed\":\"0.12\"},\"agents\":[{\"index\":0,\"spent_today\":\"0.12\",\"pays_from\":\"node\"}],\"earnings\":{\"available\":\"0.00\",\"on_hold\":\"0.31\",\"security_hold\":\"0.00\"}}";
 
 const S = struct {
@@ -3239,4 +3239,64 @@ test "the last step of setting up gives the first thing to try, ready to copy" {
     try t.clickText("Open Unbrowse");
     t.settle(1);
     try std.testing.expect(t.hasText("Online"));
+}
+
+/// A balance with a top-up page: what a node on a live network or the devnet answers with while payments run.
+const money_top_up = "{\"balance\":\"4.20\",\"available_to_spend\":\"4.20\",\"needed_to_start\":\"0.00\",\"add_funds_url\":\"https://unbrowse.ai/fund/#node=0x1234567890abcdef1234567890abcdef12345678&chain=5042002&min=0.00&nonce=n3\",\"payments\":\"open\"," ++
+    "\"parts\":{\"at_address\":\"4.20\",\"kept_for_fees\":\"0.00\",\"deposit\":\"0.00\",\"account_deposit\":null,\"signed\":\"0.00\"},\"agents\":[],\"earnings\":{\"available\":\"0.00\"}}";
+
+/// The same after a top-up landed: the count the badge must show next.
+const money_topped = "{\"balance\":\"6.20\",\"available_to_spend\":\"6.20\",\"needed_to_start\":\"0.00\",\"add_funds_url\":\"https://unbrowse.ai/fund/#node=0x1234567890abcdef1234567890abcdef12345678&chain=5042002&min=0.00&nonce=n4\",\"payments\":\"open\"," ++
+    "\"parts\":{\"at_address\":\"6.20\",\"kept_for_fees\":\"0.00\",\"deposit\":\"0.00\",\"account_deposit\":null,\"signed\":\"0.00\"},\"agents\":[],\"earnings\":{\"available\":\"0.00\"}}";
+
+/// A live network whose Settlement isn't deployed: no payments, so no top-up page to link.
+const money_closed = "{\"balance\":\"0.00\",\"available_to_spend\":\"0.00\",\"needed_to_start\":\"0.00\",\"add_funds_url\":null,\"payments\":\"not_open\"," ++
+    "\"parts\":{\"at_address\":\"0.00\",\"kept_for_fees\":\"0.00\",\"deposit\":\"0.00\",\"account_deposit\":null,\"signed\":\"0.00\"},\"agents\":[],\"earnings\":{\"available\":\"0.00\"}}";
+
+test "the balance badge sits on every screen, tops up, and shows a top-up that lands" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.money, money_top_up);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    a.go(.node);
+    t.settle(1);
+    try std.testing.expect(t.hasText("$4.20  Top up"));
+    // Settings doesn't ask the node for money: the badge is there because the frame around every screen reads it.
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expect(t.hasText("$4.20  Top up"));
+    snap(&t, "test-credit-badge");
+    // One press is Money's Add funds, from wherever the owner stands.
+    try t.clickText("$4.20  Top up");
+    try std.testing.expectEqualStrings("add_funds {}", a.store.lastLog());
+    // A top-up that lands moves the badge without the owner leaving the screen.
+    a.store.put(.money, money_topped);
+    t.frame();
+    try std.testing.expect(t.hasText("$6.20  Top up"));
+    try std.testing.expect(!t.hasText("$4.20  Top up"));
+}
+
+test "with payments not open the badge shows the count and no dead top-up" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"https://rpc.testnet.arc.io\",\"deployment\":null,\"payments\":\"not_open\"}");
+    a.store.put(.money, money_closed);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    a.go(.routes);
+    t.settle(1);
+    try std.testing.expect(t.hasText("$0.00"));
+    try std.testing.expect(t.hasText("Payments not open yet"));
+    try std.testing.expect(!t.containsText("Top up"));
+    try std.testing.expectError(error.TextNotFound, t.clickText("$0.00  Top up"));
+    try std.testing.expectEqualStrings("", a.store.lastLog());
 }
