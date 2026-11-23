@@ -88,6 +88,46 @@ test "a newcomer's sidebar lists the basic screens, and the advanced ones come w
     try std.testing.expect(!t.hasText("More screens"));
 }
 
+test "a newcomer's home says what Unbrowse does in plain words, and keeps keys, fees and addresses for the advanced screens" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, settings_basic);
+    a.store.put(.identity, "{\"address\":\"0x1234567890abcdef1234567890abcdef12345678\",\"created\":false}");
+    a.store.put(.remote_status, "{\"on\":true,\"url\":\"https://unbrowse.ai/p/x/mcp\",\"public\":false,\"keys\":[]}");
+    a.finish_due = false;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1600 });
+    defer t.deinit();
+    a.go(.access);
+    a.clients_known = false;
+    t.settle(1);
+    // Still looking: no count that the list under it contradicts.
+    try std.testing.expect(!t.containsText("0 agents found"));
+    // No route fees, vouchers, MCP or shell for a newcomer: one line on what an answer can cost.
+    try std.testing.expect(t.containsText("Some sites charge for an answer"));
+    for ([_][]const u8{ "contributor", "voucher", "unb mcp", "Any other agent", "this node", "This node", "The node" }) |w| {
+        if (t.containsText(w)) {
+            std.debug.print("a newcomer's home still says {s}\n", .{w});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(t.hasText("Your Unbrowse address"));
+    // The wallet's address isn't in the sidebar.
+    try std.testing.expect(!t.containsText("0x1234"));
+    // Nothing connected (the owner passed the apps step by): Undo has nothing to put back, and a click sends nothing.
+    a.connect_checked = true;
+    a.connect_dismissed = true;
+    putClients(a, "{\"clients\":[{\"id\":\"cursor\",\"name\":\"Cursor\",\"found\":true,\"connected\":false,\"path\":\"p\"}]}");
+    t.settle(1);
+    const before = a.store.lastLog();
+    t.clickText("Undo") catch {};
+    try std.testing.expectEqualStrings(before, a.store.lastLog());
+    snap(&t, "test-home-basic-words");
+}
+
 test "a new node's window chooses the basic screens once, and a node from before keeps them all" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
@@ -1101,6 +1141,36 @@ test "an agent's ask brings the owner to the page: clicks and keys on its pictur
     a.close();
     a.go(.node);
     try std.testing.expectEqualStrings("hands_stop {}", a.store.lastLog());
+}
+
+test "an agent's ask stays in its note for as long as it waits, and goes when it lapses" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 860, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.now = 1000;
+    // The node's list of asks isn't read yet: only the note can say it.
+    a.store.put(.hands, "{\"browsers\":[],\"asks\":[],\"watching\":null}");
+    const ask = "{\"id\":\"ask-1\",\"site\":\"linkedin.com\",\"why\":\"sign in to LinkedIn\",\"agent\":\"Claude Code\",\"asked_at\":1000,\"expires_at\":1300}";
+    a.event("hands", "{\"kind\":\"ask\",\"site\":\"linkedin.com\",\"ask\":" ++ ask ++ "}", s);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Claude Code needs you on linkedin.com"));
+    // Twelve seconds on, the ask still waits, and its note is still there (it used to go after ten).
+    t.advance(12);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Claude Code needs you on linkedin.com"));
+    // No one answered: the node says it lapsed, and the note goes.
+    a.event("hands", "{\"kind\":\"lapsed\",\"site\":\"linkedin.com\"}", s);
+    t.advance(1);
+    t.settle(2);
+    try std.testing.expect(!t.hasText("Claude Code needs you on linkedin.com"));
+    // An ask whose end can't be read stays the ten seconds it always did.
+    try std.testing.expectEqual(@as(f32, 10), @import("app.zig").askNoteSeconds(null, 1000));
+    try std.testing.expectEqual(@as(f32, 10), @import("app.zig").askNoteSeconds(.{ .expires_at = 1300 }, 0));
+    try std.testing.expectEqual(@as(f32, 300), @import("app.zig").askNoteSeconds(.{ .expires_at = 1300 }, 1000));
 }
 
 test "an agent's ask for a login opens the vault's own form, never the agent's chat" {
