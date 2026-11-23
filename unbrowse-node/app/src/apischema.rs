@@ -137,9 +137,9 @@ pub fn types() -> Map<String, Value> {
             obj(
                 json!({ "hosts": list(s()), "off_site": list(s()), "changes": yes(),
                     "steps": list(all(json!({ "n": int(), "method": s(), "host": s(), "path": s(), "does": one_of(&["read", "change"]) }))),
-                    "left_out": all(json!({ "reads": int(), "changes": int() })),
-                    "money_and_identity": list(obj(json!({ "step": int(), "at": s(), "name": s(),
-                        "source": one_of(&["your input", "your input, else the route's default", "route's fixed text", "your own session", "from the site's page at run time"]), "value": s(), "differs": yes() }), &["step", "at", "name", "source"])),
+                    "left_out": obj(json!({ "reads": int(), "changes": int(), "ids": int() }), &["reads", "changes"]),
+                    "money_and_identity": list(obj(json!({ "step": int(), "kind": one_of(&["payee_or_account", "id"]), "at": s(), "name": s(),
+                        "source": one_of(&["your input", "your input, else the route's default", "route's fixed text", "your own session", "from the site's page at run time"]), "value": s(), "differs": yes() }), &["step", "kind", "at", "name", "source"])),
                     "warning": s(), "flagged": yes(), "note": s(), "author_text_note": s(), "chars": int() }),
                 &["hosts", "changes", "steps", "money_and_identity", "author_text_note", "chars"],
             ),

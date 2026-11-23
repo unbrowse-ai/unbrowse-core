@@ -1389,13 +1389,18 @@ class RouteDigest(_RouteDigestRequired, total=False):
     note: str
 
 
-class RouteDigestLeftOut(TypedDict):
+class _RouteDigestLeftOutRequired(TypedDict):
     reads: int
     changes: int
 
 
+class RouteDigestLeftOut(_RouteDigestLeftOutRequired, total=False):
+    ids: int
+
+
 class _RouteDigestMoneyAndIdentityItemRequired(TypedDict):
     step: int
+    kind: Literal["payee_or_account", "id"]
     at: str
     name: str
     source: Literal["your input", "your input, else the route's default", "route's fixed text", "your own session", "from the site's page at run time"]

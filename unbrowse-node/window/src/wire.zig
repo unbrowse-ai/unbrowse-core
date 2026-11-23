@@ -892,10 +892,13 @@ pub const RouteDigest = struct {
     pub const LeftOut = struct {
         reads: f64 = 0,
         changes: f64 = 0,
+        ids: f64 = 0,
     };
     pub const MoneyAndIdentity = struct {
+        pub const Kind = enum { payee_or_account, id };
         pub const Source = enum { @"your input", @"your input, else the route's default", @"route's fixed text", @"your own session", @"from the site's page at run time" };
         step: f64 = 0,
+        kind: []const u8 = "",
         at: []const u8 = "",
         name: []const u8 = "",
         source: []const u8 = "",

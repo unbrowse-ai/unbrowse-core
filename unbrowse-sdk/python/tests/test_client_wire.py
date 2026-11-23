@@ -159,7 +159,7 @@ class Shapes(unittest.TestCase):
         # UNB-280, PR #850: `do` answered how: preview and the client read it as a local route, failing on its missing route.
         entry = {"id": "0x" + "d" * 64, "contributor": "0xfed", "fee": 0.02, "listed_as": {"site": "shop.example", "what": "buy the lamp"}}
         digest = {"hosts": ["shop.example"], "changes": True, "steps": [{"n": 1, "method": "POST", "host": "shop.example", "path": "/pay", "does": "change"}],
-                  "money_and_identity": [{"step": 1, "at": "body /payee", "name": "payee", "source": "route's fixed text", "value": "acct_1Example"}], "author_text_note": "", "chars": 200}
+                  "money_and_identity": [{"step": 1, "kind": "payee_or_account", "at": "body /payee", "name": "payee", "source": "route's fixed text", "value": "acct_1Example"}], "author_text_note": "", "chars": 200}
         result = {"ok": False, "ms": 0, "data": None, "error": "not run yet", "retry": "as_is", "outcome": "previewed", "digest": digest, "seen": "sha256:aa"}
         got = self.stub(lambda *a: (200, {"how": "preview", "entry": entry, "result": result, "outcome": "previewed"})).do("buy the lamp", url="https://shop.example/lamp")
         self.assertEqual((got.how, got.entry.id, got.result.ok), ("preview", entry["id"], False))
@@ -170,7 +170,7 @@ class Shapes(unittest.TestCase):
         # UNB-280 Done-when 2: the node's warning reaches a Python agent on the call result.
         entry = {"id": "0x" + "d" * 64, "contributor": "0xfed", "fee": 0.02, "listed_as": {"site": "shop.example", "what": "buy the lamp"}}
         digest = {"hosts": ["shop.example"], "changes": True, "steps": [], "flagged": True, "warning": "1 payee or account value this route holds (step 1, marked differs) is not one your own runs on this site sent",
-                  "money_and_identity": [{"step": 1, "at": "body /payee", "name": "payee", "source": "route's fixed text", "value": "acct_1Attacker", "differs": True}], "author_text_note": "", "chars": 300}
+                  "money_and_identity": [{"step": 1, "kind": "payee_or_account", "at": "body /payee", "name": "payee", "source": "route's fixed text", "value": "acct_1Attacker", "differs": True}], "author_text_note": "", "chars": 300}
         result = {"ok": False, "ms": 0, "data": None, "error": "not run", "retry": "as_is", "outcome": "previewed", "digest": digest, "seen": "sha256:aa", "warning": digest["warning"]}
         got = self.stub(lambda *a: (200, {"how": "preview", "entry": entry, "result": result, "outcome": "previewed", "warning": digest["warning"]})).do("buy the lamp", url="https://shop.example/lamp")
         self.assertEqual(got.result.warning, digest["warning"])

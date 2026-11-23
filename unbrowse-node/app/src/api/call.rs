@@ -118,7 +118,7 @@ pub(super) enum Confirm {
 }
 
 /// Whether a route another node listed is shown before it runs: it changes something, or its digest is `flagged`, a
-/// payee or account in it differing from the owner's own runs on the site (UNB-280). Such a read is shown first too,
+/// payee, account or id in it differing from the owner's own runs on the site (UNB-280). Such a read is shown first too,
 /// so its warning reaches the agent before anything reaches the site.
 pub(super) fn shown_first(writes: bool, digest: &Value) -> bool {
     writes || digest["flagged"] == true
@@ -597,7 +597,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     if let Some(why) = cannot_answer(&got.route, reads_only, page) {
         return Err(refuse_unrun(node, a, &mut paying, &got.route, &why).await);
     }
-    // A route that changes something, or whose payee or account differs from the owner's own runs on the site, is
+    // A route that changes something, or whose payee, account or id differs from the owner's own runs on the site, is
     // shown before it runs (UNB-280): its fetch is a failed line, free, as above.
     let digest = super::digest_json(&got.route);
     if confirm_of(shown_first(got.route.write, &digest), &listed.proven.listing.content_id, seen.as_deref()) == Confirm::Preview {
@@ -661,7 +661,7 @@ async fn preview(node: &Arc<Node>, a: &Agent, u: &mut Use, route: &store::Route,
     let mut reply = json!({
         "ok": false, "ms": 0, "data": null,
         "error": match &warning {
-            Some(_) => "not run: a payee or account in this route differs from your own runs on this site (warning; the lines marked differs in digest). Nothing reached the site and nothing was paid. Run it with next only once your owner confirms who is paid",
+            Some(_) => "not run: a payee, account or id this route holds differs from your own runs on this site (warning; the lines marked differs in digest). Nothing reached the site and nothing was paid. Run it with next only once your owner confirms what the warning asks",
             None => "not run yet: this route changes something, so here is what it will do (digest). Nothing reached the site and nothing was paid. Read it; run it with next",
         },
         "paid_usdc": 0.0, "paid_unb": 0.0, "possible_commit": false, "retry": "as_is", "truncated": null,
@@ -1389,7 +1389,7 @@ mod tests {
         println!("{reply}");
         let warning = reply["warning"].as_str().expect("a warning at the top of the reply");
         assert!(warning.contains("someone else may be paid") && warning == d["warning"], "{reply}");
-        assert!(reply["error"].as_str().unwrap().contains("only once your owner confirms who is paid"), "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains("only once your owner confirms what the warning asks"), "{reply}");
         assert_eq!((reply["outcome"].clone(), reply["ok"].clone(), reply["paid_usdc"].clone()), (json!("previewed"), json!(false), json!(0.0)));
         crate::apischema::check(&crate::apischema::r("CallResult"), &reply, &crate::apischema::types()).unwrap_or_else(|e| panic!("{reply}: {e}"));
         let said = super::super::goal::network_reply(json!({ "id": format!("{entry:#x}") }), reply.clone());

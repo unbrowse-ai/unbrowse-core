@@ -4145,6 +4145,9 @@
             },
             "changes": {
               "type": "integer"
+            },
+            "ids": {
+              "type": "integer"
             }
           },
           "required": [
@@ -4160,6 +4163,13 @@
             "properties": {
               "step": {
                 "type": "integer"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "payee_or_account",
+                  "id"
+                ]
               },
               "at": {
                 "type": "string"
@@ -4186,6 +4196,7 @@
             },
             "required": [
               "step",
+              "kind",
               "at",
               "name",
               "source"

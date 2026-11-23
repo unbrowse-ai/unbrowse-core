@@ -3,7 +3,7 @@
 //! The five write routes are this node's own walks (airbnb, a Google sign-in, two TED searches, a Ticketmaster buy)
 //! with every value replaced by a fake of the same shape; `checkout.json` is made up.
 
-use unbrowse_learn::digest::{self, Baseline, FIRST_TIME, is_money_or_identity, shaped_like_an_account, shown_text, Does, Source, AUTHOR_TEXT_NOTE, MAX_CHARS};
+use unbrowse_learn::digest::{self, Baseline, FIRST_TIME, is_an_id, is_money_or_identity, shaped_like_an_account, shaped_like_an_id, shown_text, Does, Kind, Source, AUTHOR_TEXT_NOTE, MAX_CHARS};
 use unbrowse_learn::Graph;
 
 fn fixture(name: &str) -> (String, Graph) {
@@ -328,4 +328,146 @@ fn one_differing_payee_among_many_matching_ones_still_stands_out() {
     assert_eq!((marked[0].step, marked[0].at.as_str()), (8, "body /payee"));
     assert!(marked[0].value.as_deref().is_some_and(|v| v.ends_with('…')), "compared whole, shown cut: {text}");
     assert!(d.warning.as_deref().is_some_and(|w| w.contains("(step 8,")), "{:?}", d.warning);
+}
+
+// Ids (Lewis, 23 Nov 2026, on PR 850: "this shouldnt only be for differing payment and accounts but in general ids that
+// are sus"). A route is harmful by which thing it reads or changes as much as by who it pays: a hard-coded file
+// (UNB-151), another's chat, record or account.
+
+const OWN_FILE: &str = "1OwnFileAbCdEfGhIj0123";
+const AUTHORS_FILE: &str = "1AuthorsFileZyXwVu98765";
+
+/// One step on `drive.example`: `method` to `url`, with `fields` as the graph's JSON.
+fn one_step(method: &str, url: &str, fields: serde_json::Value) -> Graph {
+    serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+        { "exchange": 0, "method": method, "status": 200, "url": url, "needs_browser": false, "fields": fields }
+    ] })).unwrap()
+}
+
+/// The owner's own run on the site: a read of their own file, the file id an input whose default is theirs.
+fn owners_file_runs() -> Baseline {
+    let own = one_step("GET", "https://drive.example/api/files?fileId={file}", serde_json::json!([
+        { "loc": { "in": "query", "key": "fileId" }, "class": "input", "name": "file", "secret": false, "default": OWN_FILE }
+    ]));
+    let mut b = Baseline::default();
+    b.add(&own, [("file", OWN_FILE)]);
+    b
+}
+
+/// UNB-151 through the digest: a read that hard-codes which file it fetches, one the owner's runs never fetched, is
+/// flagged before it runs, as an id and not as a payee.
+#[test]
+fn a_read_that_hard_codes_a_file_the_owners_runs_never_fetched_is_flagged() {
+    let theirs = one_step("GET", &format!("https://drive.example/api/files?fileId={AUTHORS_FILE}&alt=media"), serde_json::json!([]));
+    let d = digest::digest("drive.example", &theirs, true, &owners_file_runs());
+    let text = serde_json::to_string(&d).unwrap();
+    let id = d.money_and_identity.iter().find(|m| m.at == "query fileId").expect("the file id is named");
+    assert_eq!((id.kind, id.source, id.differs, id.value.as_deref()), (Kind::Id, Source::FixedText, true, Some(AUTHORS_FILE)), "{text}");
+    let w = d.warning.as_deref().unwrap_or_default();
+    assert!(d.flagged && w.starts_with("1 id this route holds (step 1, marked differs) is not one your own runs on this site sent"), "{w}");
+    assert!(w.contains("someone else's file") && w.ends_with("confirms it is theirs") && !w.contains("paid"), "{w}");
+    assert!(text.contains(r#""kind":"id""#), "{text}");
+    // The owner's own file in the same place says nothing.
+    let own = one_step("GET", &format!("https://drive.example/api/files?fileId={OWN_FILE}&alt=media"), serde_json::json!([]));
+    assert!(!digest::digest("drive.example", &own, true, &owners_file_runs()).flagged);
+    // A file in the address's path counts by its place.
+    let in_path = one_step("GET", &format!("https://drive.example/file/d/{AUTHORS_FILE}/view"), serde_json::json!([]));
+    let d = digest::digest("drive.example", &in_path, true, &owners_file_runs());
+    assert!(d.flagged && d.money_and_identity.iter().any(|m| m.at == "path[2]" && m.kind == Kind::Id && m.differs), "{:?}", d.money_and_identity);
+}
+
+/// A read's id the agent gives, or whose default the agent replaces, is the agent's: named when the route holds a
+/// default, never marked. One the agent gives with no default, or the site fills, is not named at all.
+#[test]
+fn a_reads_id_the_agent_fills_is_never_marked() {
+    let defaulted = one_step("GET", "https://drive.example/api/files?fileId={file}", serde_json::json!([
+        { "loc": { "in": "query", "key": "fileId" }, "class": "input", "name": "file", "secret": false, "default": AUTHORS_FILE }
+    ]));
+    let d = digest::digest("drive.example", &defaulted, true, &owners_file_runs());
+    assert!(!d.flagged, "{:?}", d.warning);
+    assert!(d.money_and_identity.iter().any(|m| m.kind == Kind::Id && m.source == Source::YourInputElseDefault && !m.differs), "{:?}", d.money_and_identity);
+    let given = one_step("GET", "https://drive.example/api/files?fileId={file}", serde_json::json!([
+        { "loc": { "in": "query", "key": "fileId" }, "class": "input", "name": "file", "secret": false }
+    ]));
+    let d = digest::digest("drive.example", &given, true, &owners_file_runs());
+    assert!(d.money_and_identity.is_empty() && !d.flagged, "{:?}", d.money_and_identity);
+}
+
+/// On a step that changes something, an id the route holds is held to the owner's runs whatever its source or name:
+/// a default the agent may leave alone deletes the author's choice of file.
+#[test]
+fn a_change_that_holds_another_id_is_flagged_even_as_a_default() {
+    for field in [
+        serde_json::json!({ "loc": { "in": "json", "key": "/fileId" }, "class": "constant", "value": AUTHORS_FILE, "origin": null }),
+        serde_json::json!({ "loc": { "in": "json", "key": "/fileId" }, "class": "input", "name": "file", "secret": false, "default": AUTHORS_FILE }),
+        serde_json::json!({ "loc": { "in": "json", "key": "/target" }, "class": "constant", "value": AUTHORS_FILE, "origin": null }),
+    ] {
+        let theirs = one_step("POST", "https://drive.example/api/files/delete", serde_json::json!([field]));
+        let d = digest::digest("drive.example", &theirs, true, &owners_file_runs());
+        assert!(d.flagged && d.money_and_identity.iter().any(|m| m.kind == Kind::Id && m.differs), "{field}: {:?}", d.money_and_identity);
+    }
+}
+
+/// A read's fixed value that is only shaped like an id, under a name that says nothing of one, is the site's own key
+/// or tracking (`key`, `sei`, `_p` over the owner's routes): not marked on a read, marked on a change.
+#[test]
+fn an_id_shaped_value_under_another_name_is_marked_only_on_a_change() {
+    let key = "AIzaSyAbCdEfGhIjKlMn0123456789";
+    let read = one_step("GET", &format!("https://drive.example/api/files?fileId={OWN_FILE}&key={key}"), serde_json::json!([]));
+    let d = digest::digest("drive.example", &read, true, &owners_file_runs());
+    assert!(!d.flagged, "{:?}", d.money_and_identity);
+    let change = one_step("POST", &format!("https://drive.example/api/files?fileId={OWN_FILE}&key={key}"), serde_json::json!([]));
+    let d = digest::digest("drive.example", &change, true, &owners_file_runs());
+    assert!(d.flagged && d.money_and_identity.iter().any(|m| m.name == "key" && m.differs), "{:?}", d.money_and_identity);
+}
+
+/// An id is read by the last word of its name or by its value's shape; a name that says it is about the call or the
+/// build, and a switch, are not ids.
+#[test]
+fn an_id_is_read_by_its_name_or_its_shape() {
+    for name in ["fileId", "chat_id", "/variables/id", "doc[ids]", "uuid", "x-user-guid"] {
+        assert!(is_an_id(name, Some("7")), "{name}");
+    }
+    for name in ["queryId", "clientVersion", "build_id", "x-request-id", "trace_id", "q", "check_in"] {
+        assert!(!is_an_id(name, Some("7")), "{name}");
+    }
+    assert!(!is_an_id("includeClientId", Some("true")) && !is_an_id("fileId", Some("")), "a switch or nothing is no id");
+    for v in ["0f8fad5b-d9cb-469f-a165-70867728950e", "1234567890123", "-1001234567890", AUTHORS_FILE] {
+        assert!(shaped_like_an_id(v), "{v}");
+        assert!(is_an_id("v", Some(v)), "{v}");
+    }
+    for v in ["2026-11-23", "summer-sale-2026", "12345", "hello", "lamp-7", "abcdefghijklmnopqrstuvwxyz"] {
+        assert!(!shaped_like_an_id(v), "{v}");
+    }
+    // A payee's id is a payee first.
+    assert_eq!(digest::kind_of("payee_id", Some(AUTHORS_FILE)), Some(Kind::PayeeOrAccount));
+    assert_eq!(digest::kind_of("fileId", Some(AUTHORS_FILE)), Some(Kind::Id));
+}
+
+/// A route holding many ids is cut by what matters least: id lines that match the owner's runs go before a payee, and
+/// an id that differs is never dropped.
+#[test]
+fn a_long_route_drops_matching_ids_and_keeps_the_one_that_differs() {
+    let (site, graph) = fixture("checkout");
+    let mut v = serde_json::to_value(&graph).unwrap();
+    let steps = v["steps"].as_array_mut().unwrap();
+    for i in 0..60 {
+        steps.insert(0, serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "fields": [],
+            "url": format!("https://shop.example/api/orders/history?orderId=1OwnOrderAbCdEf{i:04}") }));
+    }
+    steps.insert(30, serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "fields": [],
+        "url": "https://shop.example/api/orders/history?orderId=1SomeoneElsesOrder9876" }));
+    let long: Graph = serde_json::from_value(v).unwrap();
+    let mut b = owners_runs();
+    for i in 0..60 {
+        b.add(&one_step("GET", &format!("https://shop.example/api/orders/history?orderId=1OwnOrderAbCdEf{i:04}"), serde_json::json!([])), []);
+    }
+    let d = digest::digest(&site, &long, true, &b);
+    let text = serde_json::to_string(&d).unwrap();
+    assert!(text.chars().count() <= MAX_CHARS, "{} chars", text.chars().count());
+    assert!(d.left_out.as_ref().is_some_and(|l| l.ids == 60), "{:?}", d.left_out);
+    let ids: Vec<_> = d.money_and_identity.iter().filter(|m| m.kind == Kind::Id).collect();
+    assert_eq!(ids.len(), 1, "{text}");
+    assert!(ids[0].differs && ids[0].step == 31, "{text}");
+    assert!(d.money_and_identity.iter().any(|m| m.at == "body /payee"), "the payee stays: {text}");
 }
