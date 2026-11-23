@@ -1099,6 +1099,8 @@ impl Trace {
         // gate — one that says something, or is more than a script-only stub. A gate-like document before it is part of
         // the door even when its status is not a refusal and no vendor's name is on it: a site may answer a navigation
         // `202` with a page that runs code and says nothing, the way Booking.com does, and the browser passes it.
+        // A walk that was let through to nothing — it ended on the gate — is stopped at its door, and that gate is
+        // the door.
         let gate = |e: &Exchange| crate::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url);
         let real = self
             .exchanges
@@ -1120,7 +1122,7 @@ impl Trace {
                 // Another site's document is a waiting room only when it is known to be the main frame's: in a log
                 // without frames it may be an ad's or a widget's frame.
                 if own || e.main_frame == Some(true) {
-                    inside = !own || e.is_refused() || (real.is_some_and(|r| i < r) && gate(e));
+                    inside = !own || e.is_refused() || (gate(e) && real.map_or(true, |r| i < r));
                 }
             }
             if inside {

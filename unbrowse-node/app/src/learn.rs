@@ -5257,6 +5257,30 @@ pub(crate) fn stood_in_the_way(trace: &Trace, url: &str, why: Unlearned) -> Unle
     if trace.exchanges.iter().any(|e| on_site(e) && e.own_json().as_ref().and_then(unbrowse_learn::answer::check_url).is_some()) {
         return Unlearned::Check(words(&why), "answer.check_url");
     }
+    // A page that only runs its own code stood in the walk's door stretch (`page::a_door`), and the walk ended without
+    // a page that answers what it was asked: a check that serves itself, whose pass a script earns. The check's own page
+    // may be the last document, or the site's "access denied" after it — the answer a failed check gives — so the
+    // ending is read too: a page that says what the walk was asked (a real page, empty results included) is a page.
+    let door = trace.door(&site);
+    let check_in_door = door.iter().any(|i| {
+        let e = &trace.exchanges[*i];
+        e.is_main_document()
+            && !e.is_refused()
+            && unbrowse_learn::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url)
+    });
+    // A page that called its own site answered with something: that is a page to drive, however little it draws.
+    let made_a_call = trace.exchanges.iter().any(|e| !e.is_main_document() && on_site(e) && e.own_json().is_some());
+    let ended = trace.exchanges.iter().rposition(|e| e.is_main_document() && (on_site(e) || e.main_frame == Some(true)));
+    let says_the_ask = url::Url::parse(url).ok().is_some_and(|asked| {
+        let asked: Vec<String> = unbrowse_learn::trace::asked_pairs(&asked).into_iter().map(|(_, v)| v.to_lowercase()).filter(|v| v.chars().count() > 2).collect();
+        ended.map(|i| &trace.exchanges[i]).is_some_and(|e| {
+            let said = e.response_body.as_deref().unwrap_or_default().to_lowercase();
+            !asked.is_empty() && asked.iter().any(|v| said.contains(v))
+        })
+    });
+    if check_in_door && !made_a_call && !says_the_ask {
+        return Unlearned::Check(words(&why), "trace.door");
+    }
     if matches!(why, Unlearned::Door(..)) {
         return why;
     }
@@ -8226,6 +8250,58 @@ mod tests {
         // A healthy answer with records is no check: it stays what it was.
         let ok = walked("GET", "https://www.shop.example/find/lamps/?data=true&q=lamps", r#"{"items":[{"name":"Lamp","price":"12.00"}]}"#, false);
         assert!(matches!(stood_in_the_way(&Trace { exchanges: vec![ok], inputs: vec![] }, url, Unlearned::Hands("x".into())), Unlearned::Hands(_)));
+    }
+
+    /// A walk stopped by a check that serves itself — a document that runs a script, asks nothing, links nowhere on its
+    /// site and says a few lines — is a check to pass (`Outcome::Challenge`), not a page that needs clicks. The check may
+    /// be the walk's last document, or an earlier one the walk ended on before the site answered "access denied": both
+    /// are in the walk's door stretch, and a walk let through to a page of the site is neither.
+    #[test]
+    fn a_walk_stopped_by_a_check_that_serves_itself_is_a_check() {
+        let url = "https://www.shop.example/find/lamps/?q=lamps";
+        let check = walked(
+            "GET",
+            url,
+            r#"<html><head><title>One moment</title><script src="/hold.js"></script></head><body><p>Please wait.</p></body></html>"#,
+            true,
+        );
+        // The check alone: the last document is the check, read by the one reader of a page that asks for something.
+        let got = stood_in_the_way(&Trace { exchanges: vec![check.clone()], inputs: vec![] }, url, Unlearned::Hands("x".into()));
+        assert!(matches!(&got, Unlearned::Check(_, "challenge.asks_a_person")), "{got}");
+        assert_eq!(got.outcome().0, crate::outcome::Outcome::Challenge);
+        // The check, then the site's "access denied" page: the check is still the door the walk was stopped at.
+        let denied = walked("GET", url, "<html><head><title>Access Denied</title></head><body><h1>Access Denied</h1><a href=\"/\">Go home</a></body></html>", true);
+        let stopped_trace = Trace { exchanges: vec![check, denied], inputs: vec![] };
+        assert_eq!(stopped_trace.door("shop.example"), vec![0], "the check is the walk's door");
+        let stopped = stood_in_the_way(&stopped_trace, url, Unlearned::Hands("x".into()));
+        assert!(matches!(&stopped, Unlearned::Check(_, "trace.door")), "{stopped}");
+        assert_eq!(stopped.outcome().0, crate::outcome::Outcome::Challenge);
+        // A walk let through to a page of the site is no check, whatever it passed on the way.
+        let through = walked("GET", url, "<html><body><a href=\"/lamps/1\">Brass lamp</a><p>Forty lamps, sorted by price.</p></body></html>", true);
+        let page = stood_in_the_way(&Trace { exchanges: vec![walked("GET", url, "<html><head><script src=\"/hold.js\"></script></head><body><p>Wait.</p></body></html>", true), through], inputs: vec![] }, url, Unlearned::Hands("x".into()));
+        assert!(matches!(page, Unlearned::Hands(_)), "{page}");
+        // A shell whose own code called its site answered with something: a page to drive, not a check.
+        let shell = walked("GET", url, "<html><head><script src=\"/app.js\"></script></head><body><div id=\"root\"></div></body></html>", true);
+        let called = walked("GET", "https://www.shop.example/api/lamps?q=lamps", r#"{"items":[]}"#, false);
+        let app = stood_in_the_way(&Trace { exchanges: vec![shell, called], inputs: vec![] }, url, Unlearned::Hands("x".into()));
+        assert!(matches!(app, Unlearned::Hands(_)), "{app}");
+    }
+
+    /// A check that serves itself is a door on the route, with no vendor's mark: `Unknown`, its pass earned by its own
+    /// code (`Earn::Recompute`, since nothing device-bound marks it), standing at the address the walk met it at.
+    #[test]
+    fn a_check_that_serves_itself_is_a_door_of_unknown_kind() {
+        let url = "https://www.shop.example/find/lamps/?q=lamps";
+        let check = walked("GET", url, r#"<html><head><title>One moment</title><script src="/hold.js"></script></head><body><p>Please wait.</p></body></html>"#, true);
+        let met = unbrowse_learn::graph::Door::met(&Trace { exchanges: vec![check], inputs: vec![] }, "shop.example").expect("a door");
+        assert_eq!(met.kind, unbrowse_learn::graph::DoorKind::Unknown);
+        assert_eq!(met.earn, unbrowse_learn::graph::Earn::Recompute);
+        assert_eq!(met.at.as_deref(), Some(url));
+        // A bare refusal names no page to run, and stays the site's own answer.
+        let refused_page = walked("GET", url, "<html><body><h1>Forbidden</h1></body></html>", true);
+        let mut refused = refused_page.clone();
+        refused.status = 403;
+        assert!(unbrowse_learn::graph::Door::met(&Trace { exchanges: vec![refused], inputs: vec![] }, "shop.example").is_none());
     }
 
     /// A walk whose own ask a check walled (an on-site call answered with a failure code naming its check page) takes
