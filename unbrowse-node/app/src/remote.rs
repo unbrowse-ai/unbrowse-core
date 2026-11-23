@@ -1383,3 +1383,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 }
+
+#[cfg(test)]
+#[path = "remote_cov_tests.rs"]
+mod remote_cov_tests;
