@@ -203,7 +203,9 @@ def _pr_autofix_problems(text):
                 problems.append(f"job {name}: a push that can overwrite the author's")
             env = st.get("env") or {}
             holds = any(re.search(r"secrets\.(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)", str(v)) for v in env.values())
-            if holds and re.search(r'\.bin/claude"?\s+-p\b', run_text):
+            # The model runs through the CLI itself or through `.github/scripts/agent_cli.py`, which passes the same
+            # argv on; the rules below are about what the model may do, so both forms are the agent.
+            if holds and re.search(r'(?:\.bin/claude|agent_cli\.py)"?\s+-p\b', run_text):
                 for need in ("--setting-sources user", "--strict-mcp-config", "--tools Read,Edit,Write,Glob,Grep"):
                     if need not in run_text:
                         problems.append(f"job {name}: the agent runs without {need}")
@@ -217,7 +219,10 @@ def _pr_autofix_problems(text):
             env = (st.get("env") or {}) if isinstance(st, dict) else {}
             run_text = str(st.get("run", "")) if isinstance(st, dict) else ""
             if any(re.search(r"secrets\.(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)", str(v)) for v in env.values()):
-                if not (re.search(r'\.bin/claude"?\s+-p\b', run_text) or "claude-credential.sh" in run_text or re.fullmatch(r"\s*if \[ -n \"\$API_KEY\$OAUTH_TOKEN\" \];.*", run_text, re.S)):
+                # The model may be asked through the CLI itself or through `.github/scripts/agent_cli.py`, which
+                # takes the same argv and execs that CLI unless AGENT_CLI=opencode: the credential still belongs only to
+                # the step that runs the model.
+                if not (re.search(r'(?:\.bin/claude|agent_cli\.py)"?\s+-p\b', run_text) or "claude-credential.sh" in run_text or re.fullmatch(r"\s*if \[ -n \"\$API_KEY\$OAUTH_TOKEN\" \];.*", run_text, re.S)):
                     problems.append(f"job {name}: step {st.get('name', st.get('id', '?'))} holds the model credential")
         names = [str(st.get("id") or st.get("name", "")) for st in steps if isinstance(st, dict)]
         pushes = [i for i, st in enumerate(steps) if isinstance(st, dict) and "git push" in str(st.get("run", ""))]
@@ -529,7 +534,7 @@ class WorkflowSecurityTest(unittest.TestCase):
             for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
                 steps = [s for s in job.get("steps", []) if isinstance(s, dict)]
                 # An agent runs through the action or the pinned CLI (Claude QA moved to the CLI: the action takes no push).
-                if not any(str(s.get("uses", "")).startswith("anthropics/claude-code-action@") or ".github/tools/claude-cli/node_modules/.bin/claude\" -p" in str(s.get("run", "")) or "\"$cli\" -p" in str(s.get("run", "")) for s in steps):
+                if not any(str(s.get("uses", "")).startswith("anthropics/claude-code-action@") or ".github/tools/claude-cli/node_modules/.bin/claude\" -p" in str(s.get("run", "")) or "agent_cli.py\" -p" in str(s.get("run", "")) or "\"$cli\" -p" in str(s.get("run", "")) for s in steps):
                     continue
                 where = f"{path.name}: job {name}"
                 agents += 1
