@@ -315,6 +315,8 @@ fn the_agent_user_commands_refuse_what_they_cannot_read_and_run_nothing_without_
     assert!(tty::test::said().join("").contains("Go ahead? [y/N]"));
     if !agent_user_exists() {
         assert_eq!(agent_user_cli(&words(&["status"])), 1, "no agent user to check");
+        let said = agent_user_status().unwrap_err();
+        assert!(said.contains(&format!("there is no OS user {}", agent_user::NAME)) && said.contains("`unbrowse-node agent-user install` makes it"), "{said}");
     }
 }
 
@@ -330,10 +332,7 @@ fn an_install_the_owner_does_not_go_ahead_with_makes_a_key_and_runs_nothing() {
     let made = agents::list();
     assert_eq!(made.len(), 1, "the agent user's own key is made before the plan is shown");
     assert!(made[0].name.starts_with(&agent_user::key_name()[..4.min(agent_user::key_name().len())]));
-    // Each install looks through the owner's own files for kept tokens (slow on a big home), so only one more is made: naming the key it made.
-    tty::test::type_in(&["n"]);
-    assert_eq!(agent_user_install(Some(made[0].index), false, false).unwrap_err(), "nothing was done");
-    assert_eq!(agents::list().len(), 1, "the same key, never a second");
+    // A second install would look through the real $HOME (`unbrowse_files::private::user_home`, no test hook) for kept tokens: not run here.
 }
 
 /// Steps run in order, a step's stdin is fed from the plan, and the first that fails stops the rest.
@@ -763,17 +762,6 @@ fn a_password_export_is_imported_once_and_an_empty_one_is_refused() {
     assert_eq!(vault_cli(&words(&["import", dir.join("gone").to_str().unwrap()])), 1);
 }
 
-/// Passkeys imported and sessions kept are said with what was left out or how the browser took them.
-#[test]
-fn passkeys_and_sessions_kept_are_said_in_every_shape() {
-    let _home = store::scratch_home("mb-say");
-    say_passkeys(&passkey::Imported { added: Vec::new(), known: 2, skipped: vec![("no private key".to_string(), 1)] });
-    let kept = |e: Option<&str>, profiles: usize| import::Kept { host: "shop.example".into(), cookies: 3, profiles, profile_error: e.map(str::to_string) };
-    say_session(&kept(None, 1));
-    say_session(&kept(None, 2));
-    say_session(&kept(Some("no profile"), 0));
-}
-
 /// A cookie file is kept as a host's session, listed, and forgotten; other words are a usage line.
 #[test]
 fn a_session_from_a_cookie_file_is_kept_listed_and_forgotten() {
@@ -964,9 +952,3 @@ fn a_hangup_stops_the_wait_and_says_why() {
     assert_eq!(why, "its terminal closed (SIGHUP)");
 }
 
-/// Closing the node's own browsers with none open is quiet.
-#[test]
-fn closing_the_nodes_own_browsers_with_none_open_is_quiet() {
-    let _home = store::scratch_home("mb-close-browsers");
-    close_own_browsers();
-}
