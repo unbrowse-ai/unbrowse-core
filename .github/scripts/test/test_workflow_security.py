@@ -58,10 +58,10 @@ PLACED = re.compile(r"^\$\{\{ fromJSON\(needs\.place\.outputs(?:\.(\w+)|\[format
 HOSTED = re.compile(r"^(blacksmith-\d+vcpu-(ubuntu-\d{4}(-arm)?|macos-[\w.]+|windows-\d{4})|ubuntu-[\d.]+(-arm)?|macos-[\d.]+|windows-\d{4})$")
 # Environments holding the keys that sign what users install, or publish it.
 SHIP_ENVIRONMENTS = {"release", "targets-cosign"}
-# Workflows whose builds users install (installers.yml: the draft release's installers; installers-device-test.yml:
-# installs them on fresh machines before the draft), held to the release rules: a
-# fresh GitHub-hosted machine for every job, never the pool, and no shared cache.
-SHIPS_TO_USERS = ("release.yml", "updates.yml", "installers.yml", "installers-device-test.yml")
+# Workflows whose builds users install (release.yml: the programs, the installers and the Mac app; updates.yml: the
+# metadata nodes update from; installers-device-test.yml: installs the installers on fresh machines before a release),
+# held to the release rules: a fresh GitHub-hosted machine for every job, never the pool, and no shared cache.
+SHIPS_TO_USERS = ("release.yml", "updates.yml", "installers-device-test.yml")
 
 
 def _runners(job):
@@ -506,12 +506,11 @@ class WorkflowSecurityTest(unittest.TestCase):
                 if re.search(r"\bzig build\b", line) and "test" not in line:
                     found += 1
                     self.assertIn("-Dcpu=baseline", line, f"{name}: {line.strip()}")
-        self.assertGreaterEqual(found, 4, "the shipped window builds were found")
+        self.assertGreaterEqual(found, 2, "the shipped window builds (release.yml's Mac app and window) were found")
 
     def test_release_builds_do_not_restore_shared_caches(self):
         release_workflows = [
             ROOT / ".github/workflows/release.yml",
-            ROOT / ".github/workflows/installers.yml",
         ]
         for path in release_workflows:
             text = path.read_text()

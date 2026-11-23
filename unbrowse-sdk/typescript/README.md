@@ -11,8 +11,8 @@ script talks to it.
 > This is the client for the **local node** (`http://127.0.0.1:7788`). For the hosted API at unbrowse.ai, use
 > [`@unbrowse/sdk`](https://www.npmjs.com/package/@unbrowse/sdk).
 
-**Install the app** (no Node or npm needed): [Mac](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.4/Unbrowse-13.21.0-installers.4-macos-arm64.dmg) · [Windows](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.4/Unbrowse-13.21.0-installers.4-windows-x64-setup.exe) ·
-[Linux](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.4/unbrowse_13.21.0-installers.4_amd64.deb) · [Linux ARM](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.4/unbrowse_13.21.0-installers.4_arm64.deb). Every file with its SHA-256 is on [the release](https://github.com/unbrowse-ai/unbrowse/releases/tag/v13.21.0-installers.4); the guide is at
+**Install the app** (no Node or npm needed): [Mac](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-macos-arm64.dmg) · [Windows](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-windows-x64-setup.exe) ·
+[Linux](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/unbrowse_amd64.deb) · [Linux ARM](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/unbrowse_arm64.deb). Every file with its SHA-256 is on [the release](https://github.com/unbrowse-ai/unbrowse/releases/latest); the guide is at
 [unbrowse.ai/#install](https://unbrowse.ai/#install). The window starts the node (MCP at `http://127.0.0.1:7788/mcp`) and connects your
 agents and a remote MCP address.
 
