@@ -235,7 +235,12 @@ fn kept_beside(to: &Path, dry: bool) -> Result<Option<PathBuf>, String> {
 /// The local time an install stamps what it kept, as `YYYYMMDDhhmmss`, the name the npm install writes: the machine's
 /// own `date`, and UTC worked out here when there is none (a bare container).
 fn stamp() -> String {
-    if let Ok(out) = std::process::Command::new("date").arg("+%Y%m%d%H%M%S").output() {
+    stamp_by("date")
+}
+
+/// `stamp`, asking the program `date` for the local time.
+fn stamp_by(date: &str) -> String {
+    if let Ok(out) = std::process::Command::new(date).arg("+%Y%m%d%H%M%S").output() {
         let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if said.len() == 14 && said.chars().all(|c| c.is_ascii_digit()) {
             return said;

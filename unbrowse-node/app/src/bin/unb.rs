@@ -1081,12 +1081,12 @@ fn own_named(program: &str, args: &[String]) -> Option<ExitCode> {
     if named(program) && matches!(word, "help" | "--help" | "-h") {
         return Some(own_usage());
     }
-    match word {
-        "app" => Some(open_app()),
-        "start" => Some(run_node(&args[1..])),
-        "where" => Some(where_it_is()),
-        "install" => Some(install(&args[1..])),
-        "skill" => Some(skill(&args[1..])),
+    match args.first().map(String::as_str) {
+        Some("app") => Some(open_app()),
+        Some("start") => Some(run_node(&args[1..])),
+        Some("where") => Some(where_it_is()),
+        Some("install") => Some(install(&args[1..])),
+        Some("skill") => Some(skill(&args[1..])),
         _ if named(program) && !OWN_WORDS.contains(&word) => Some(run_node(args)),
         _ => None,
     }
