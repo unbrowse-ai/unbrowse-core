@@ -35,30 +35,30 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 
 ## Install
 
-Download the app for your computer:
+Download the app for your computer. Each link is the newest release's file, at a name that stays
+(`releases/latest/download/…`), so it never points at an older build:
 
 | Your computer | Download |
 |---|---|
-| Mac with Apple silicon | [Unbrowse-13.21.0-installers.4-macos-arm64.dmg](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.4/Unbrowse-13.21.0-installers.4-macos-arm64.dmg) |
-| Windows (x64) | [Unbrowse-13.21.0-installers.4-windows-x64-setup.exe](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.4/Unbrowse-13.21.0-installers.4-windows-x64-setup.exe) |
-| Linux, Debian or Ubuntu (x64) | [unbrowse_13.21.0-installers.4_amd64.deb](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.4/unbrowse_13.21.0-installers.4_amd64.deb) |
-| Linux, Debian or Ubuntu (ARM) | [unbrowse_13.21.0-installers.4_arm64.deb](https://github.com/unbrowse-ai/unbrowse/releases/download/v13.21.0-installers.4/unbrowse_13.21.0-installers.4_arm64.deb) |
+| Mac with Apple silicon | [Unbrowse-macos-arm64.dmg](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-macos-arm64.dmg) |
+| Windows (x64) | [Unbrowse-windows-x64-setup.exe](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-windows-x64-setup.exe) |
+| Linux, Debian or Ubuntu (x64) | [unbrowse_amd64.deb](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/unbrowse_amd64.deb) |
+| Linux, Debian or Ubuntu (ARM) | [unbrowse_arm64.deb](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/unbrowse_arm64.deb) |
 
-Every file with its SHA-256 is on [the release](https://github.com/unbrowse-ai/unbrowse/releases/tag/v13.21.0-installers.4); the step-by-step guide is at [unbrowse.ai/#install](https://unbrowse.ai/#install).
+Every file with its SHA-256 is on [the release](https://github.com/unbrowse-ai/unbrowse/releases/latest); the step-by-step guide is at [unbrowse.ai/#install](https://unbrowse.ai/#install).
 
 Open the app. The Unbrowse window starts the node on your computer (its MCP server is `http://127.0.0.1:7788/mcp`),
 then its Agents screen, the one it opens on, adds Unbrowse to the agents it finds (Claude Code, Claude Desktop, Cursor,
 Codex, VS Code, Gemini CLI, opencode, Hermes, OpenClaw and 15 more, whichever are installed: [the list](docs/guides/connect-your-agent.md#agents-the-app-connects))
 and gives ChatGPT and Claude on the web an address for this node, with the steps to add it. No terminal, Node or npm.
 
-- **Mac:** open the disk image and drag Unbrowse onto Applications. It is signed ad hoc, not notarized, so open it the
-  first time by hand: right-click it and choose Open, or on macOS 15 and later, after the warning, System Settings >
-  Privacy & Security > Open Anyway.
+- **Mac:** open the disk image and drag Unbrowse onto Applications, then open it. It is signed with Unbrowse's
+  Developer ID and notarized by Apple, so it opens like any app.
 - **Windows:** run the setup. It installs for your user alone, with no administrator prompt, and opens Unbrowse when it
   finishes. It is not code-signed, so SmartScreen asks once: More info, then Run anyway.
-- **Linux:** `sudo apt install ./unbrowse_13.21.0-installers.4_amd64.deb`, then open Unbrowse from your apps menu. The window needs GTK 4.
+- **Linux:** `sudo apt install ./unbrowse_amd64.deb`, then open Unbrowse from your apps menu. The window needs GTK 4.
 
-These installers do not update themselves yet: download the newer one when it ships.
+All three are release builds, like the npm package: each keeps itself up to date from the release's signed metadata.
 
 ### Or from a release, with npm or archives
 
