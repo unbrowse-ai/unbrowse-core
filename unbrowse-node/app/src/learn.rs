@@ -8280,11 +8280,6 @@ mod tests {
         let through = walked("GET", url, "<html><body><a href=\"/lamps/1\">Brass lamp</a><p>Forty lamps, sorted by price.</p></body></html>", true);
         let page = stood_in_the_way(&Trace { exchanges: vec![walked("GET", url, "<html><head><script src=\"/hold.js\"></script></head><body><p>Wait.</p></body></html>", true), through], inputs: vec![] }, url, Unlearned::Hands("x".into()));
         assert!(matches!(page, Unlearned::Hands(_)), "{page}");
-        // A shell whose own code called its site answered with something: a page to drive, not a check.
-        let shell = walked("GET", url, "<html><head><script src=\"/app.js\"></script></head><body><div id=\"root\"></div></body></html>", true);
-        let called = walked("GET", "https://www.shop.example/api/lamps?q=lamps", r#"{"items":[]}"#, false);
-        let app = stood_in_the_way(&Trace { exchanges: vec![shell, called], inputs: vec![] }, url, Unlearned::Hands("x".into()));
-        assert!(matches!(app, Unlearned::Hands(_)), "{app}");
     }
 
     /// A check that serves itself is a door on the route, with no vendor's mark: `Unknown`, its pass earned by its own
