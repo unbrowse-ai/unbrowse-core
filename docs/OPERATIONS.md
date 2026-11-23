@@ -380,10 +380,10 @@ read instead from `~/.unbrowse/networks/<name>.json` when that exists (`chain::n
 |---|---|---|
 | `chain_id` | 5042002 | 5042 |
 | `registry_from` (the block ERC-8004 registrations are read from) | 69,700,000 | 28,500,000 |
-| `deployment` | the route-coin set, deployed 18 November 2026 from block 72,792,533 (Settlement `0x2043…1ca5`, test UNB `0x577e…c9d0`, stand-in pool `0xb680…5b13` seeded with 5 USDC and 370,000 UNB); the one before route coins (Settlement `0xdb93…272f`) is no longer read | `null` |
+| `deployment` | the route-coin set, deployed 18 November 2026 from block 72,792,533 (Settlement `0x2043…1ca5`, test UNB `0x577e…c9d0`, stand-in pool `0xb680…5b13` seeded with 5 USDC and 370,000 UNB); the one before route coins (Settlement `0xdb93…272f`) is no longer read | deployed 23 November 2026 in blocks 32,740,267 to 32,740,301 (Settlement `0xfcfd…8d4d` on UNB's v4 pool through the adapter `0xeeac…85db`); every address and deploy transaction is in [Arc mainnet's deployment](#arc-mainnets-deployment) |
 | `existing.usdc` | Arc's USDC, `0x3600…0000` | Arc's USDC, `0x3600…0000` |
-| `existing.unb` | `null`: the deploy makes a test UNB | `null`: named on the deploying machine with `UNBROWSE_ARC_MAINNET_UNB` |
-| `existing.pool` | `null`: the deploy makes a stand-in pool | `null`: the same |
+| `existing.unb` | `null`: the deploy makes a test UNB | UNB `0x1232…AE2C`, as the deploy wrote it (named on the deploying machine with `UNBROWSE_ARC_MAINNET_UNB`) |
+| `existing.pool` | `null`: the deploy makes a stand-in pool | `null`: UNB trades in a v4 pool, which has no address of its own |
 
 Until `deployment` is filled, a node on that network runs its identity and the peer network, and Settlement calls
 say it isn't deployed. A node also refuses a deployment whose code on the chain isn't its own ("update the node",
@@ -409,7 +409,7 @@ from a day is accepted, since nothing on chain corrects for it. The owner's numb
 | Network | `epoch_blocks` | From |
 |---|---|---|
 | arc-testnet | 170,000 | about 0.507 s a block, measured 1 to 6 November 2026 (issue #199) |
-| arc-mainnet | not set | measured for a week before its deploy, then set in `arc-mainnet.json` |
+| arc-mainnet | 170,400 | 170,448 blocks a day, measured over the 1.2 million blocks to 32,653,608 (16 to 23 November 2026) |
 
 Nothing can change it afterwards, and a node refuses a deployment whose `epochBlocks()` isn't the file's. If the chain's block time later moves, every epoch moves with it:
 blocks made faster shorten the escrow wait and the withdrawal and claim windows in proportion, until a new deployment.
@@ -427,7 +427,8 @@ needs no running node. It refuses:
   the key would take the nonce Settlement is to go at (`chain::key_is_quiet`);
 - when the RPC's chain id isn't the network's (`check_rpc`);
 - when the network file already names a Settlement with code on chain ("a second deployment would split the network");
-- when the key holds less gas than 16,000,000 at twice the gas price (0.80 USDC at 25 gwei);
+- when the key holds less gas than 45,000,000 at twice the gas price (`DEPLOY_GAS` in `chain/gas.rs`: 2.25 USDC at
+  25 gwei; the mainnet deploy then spent 0.47 USDC);
 - when a contract the file names has no code, a named pool's tokens differ from the named ones, or a named UNB isn't
   18 decimals;
 - when a stand-in pool would sit beside a token the network names and no `--pool` seed is given;
@@ -469,7 +470,7 @@ unbrowse-node chain arc-testnet       # or run the next line with UNBROWSE_CHAIN
 unbrowse-node chain deploy --pool 1000 1000
 ```
 
-The deployer needs the gas (0.80 USDC at 25 gwei) plus the pool's USDC seed. The test UNB is minted for the seed, and
+The deployer needs the gas (2.25 USDC at 25 gwei to pass the check above) plus the pool's USDC seed. The test UNB is minted for the seed, and
 the deployer owns its faucet.
 
 ### Arc mainnet
@@ -507,7 +508,32 @@ claim goes on without the swap and no USDC is lost, but no swap goes through unt
 against a buy on a fork right before deploying. For a pool that already speaks `IUnbPool`, name it with
 `UNBROWSE_ARC_MAINNET_POOL` instead.
 
-The deployer needs real USDC for the gas. Nothing is minted or seeded. Mainnet is not deployed yet.
+The deployer needs real USDC for the gas. Nothing is minted or seeded.
+
+#### Arc mainnet's deployment
+
+Deployed 23 November 2026 (about 14:00 UTC) by `0x9879A80c063eC4D0CEadA3225f865867b8462bEf` with the node built
+from staging `47a2c8a1` (its `unbrowse-settlement/` is the same as staging `c1262e86`), after a rehearsal on a fork
+of Arc mainnet with the same key and values. Values: UNB `0x12329F0D6E930CB6266B91E4A94a9b990E00AE2C`, v4 PoolManager
+`0x8366a39CC670B4001A1121B8F6A443A643e40951`, hook `0x05e803544851e2c9aB0157360173B047EB5820CC`, fee `0x800000`, tick
+spacing 200, buy fee 500 bps (the hook's 400 plus its base 100, read from the hook that day), LP fee 0, fee recipient
+the Safe `0x9F3b4e0bc5fA502F107b0274010f8BC998218E8c`, `epoch_blocks` 170,400, escrow wait 14 epochs. Seven
+transactions, all succeeded, 0.4697 USDC of gas in all:
+
+| Nonce | Contract | Address | Deploy transaction | Block |
+|---|---|---|---|---|
+| 0 | `V4UnbPool` (the adapter over UNB's v4 pool; `pool` in the file) | `0xeeac1d470b2ca72c7c5eeb539e03129bf98685db` | `0x5d60716e3751a0a579c200d0440c9dd5d71ea8a091f1c0a488e167db9d91ae8d` | 32,740,267 |
+| 1 | `Domains` (domain proofs) | `0x21d9788308222107aa35996a5e99f837a13ad39e` | `0x7fcd3c30074fe39f3de4a1b19a53bb8705331693ba54f8459fc09b31f64e9e02` | 32,740,274 |
+| 1 | DNSSEC verifier, made by `Domains`' constructor | `0xbd372b9c952fded4076e76003455ed9dc691901e` | the same as nonce 1 | 32,740,274 |
+| 2 | `RouteCoins` | `0xdb4573b4e0a046da2476cbd13fdd235218514b3c` | `0x4abb501aa49494510481932a953bf7f815c205c442a233f743989edbac5dcc4b` | 32,740,280 |
+| 2 | route-coin implementation, made by `RouteCoins`' constructor | `0x75b87ec8feb7d13feda95fc21f6f15b8429daec9` | the same as nonce 2 | 32,740,280 |
+| 3 | `CoinStakes` | `0x96a66af09501be6fe3cd609e02237864a8b2d6ce` | `0x8cec17d9e68c546bbf3286994aa1be31a0dfc07d1bd52ba5a7328af7df850950` | 32,740,285 |
+| 4 | `CoinFetch` | `0x401a3c751a930183e4a05f8fdd8bfb8169131c73` | `0xd69580bd2a4532784a259de7dc571f4877f6e57c52ffe7eb21fb6512c00bf2f4` | 32,740,290 |
+| 5 | `CoinBounties` | `0x464d60e167c4f6cf39476958e2ec4ccfb3d1bb7b` | `0x222d8f87355113174050f1c9c810bc06ce5d6c347acf64fab49f0f099950e9a1` | 32,740,295 |
+| 6 | `LeanSettlement` | `0xfcfd324306e96168d3d1273715580360166b8d4d` | `0x36b3015d7069f87cfba4f4f537be312cd10f681c4eb32a995613b7991bbe0037` | 32,740,301 |
+
+The deployment is in [`arc-mainnet.json`](../unbrowse-node/app/networks/arc-mainnet.json); nodes on mainnet use it
+from the first release that carries that file (§9).
 
 There is no account contract to deploy (spec §76). Settlement, the coin contracts and the domain proofs name each other
 in their constructors, so their addresses follow the deployer's nonce, not Arc's CREATE2 factory. The network file's
