@@ -6,6 +6,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 PR_AGENT_CHECKS = ROOT / ".github/workflows/pr-agent-checks.yml"
+# The fixer on a pull request's own branch (Lewis, 23 November 2026: "go on yes fix modify the rules"): the one workflow
+# where a model credential works on a pull request's files. Its own rules, `_pr_autofix_problems`.
+PR_AUTOFIX = ROOT / ".github/workflows/pr-autofix.yml"
 # The pull request check with no credential (UNB-235): every pull request, draft or ready, with nothing to steal.
 PR_CHECK = ROOT / ".github/workflows/pr-check.yml"
 # Every job of pr-agent-checks.yml but its verdict opens its `if` with this: a draft or a fork's pull request is false.
@@ -156,6 +159,73 @@ def _by_hand_on_the_pool(job, runner):
     return isinstance(runner, list) and "self-hosted" in runner and bool(BY_HAND.match(str(job.get("if", ""))))
 
 
+def _pr_autofix_problems(text):
+    """What lets pr-autofix.yml's model credential near anything the pull request controls, or lets its fix past a check:
+    each rule a line, none for the workflow as it should be."""
+    doc = yaml.safe_load(text) or {}
+    problems = []
+    triggers = _triggers(doc)
+    if set(triggers) != {"workflow_run"}:
+        problems.append(f"starts from {sorted(triggers)}, not workflow_run alone")
+    run = triggers.get("workflow_run") or {}
+    if not set(run.get("workflows") or []) <= {"CI", "Coverage", "PR check (no credential)"} or run.get("types") != ["completed"]:
+        problems.append("follows a workflow or event it shouldn't")
+    if doc.get("permissions") != {}:
+        problems.append("the workflow grants permissions to every job")
+    guard = ("github.event.workflow_run.conclusion == 'failure'", "github.event.workflow_run.event == 'pull_request'",
+             "github.event.workflow_run.head_repository.full_name == github.repository")
+    for name, job in (doc.get("jobs") or {}).items():
+        cond = " ".join(str(job.get("if", "")).split())
+        if any(g not in cond for g in guard) or "||" in cond:
+            problems.append(f"job {name}: its `if` doesn't hold it to a failed run of a pull request from this repository")
+        body = yaml.safe_dump(job)
+        model = re.search(r"secrets\.(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)", body)
+        if model and job.get("environment") != "pr-autofix":
+            problems.append(f"job {name}: a model credential outside the pr-autofix environment")
+        steps = job.get("steps") or []
+        checkouts = [st for st in steps if str(st.get("uses", "")).startswith("actions/checkout@")]
+        for st in checkouts:
+            w = st.get("with") or {}
+            if str(w.get("persist-credentials")).lower() != "false":
+                problems.append(f"job {name}: a checkout keeps its token")
+            if w.get("path") is None and w.get("ref") not in (None, "staging"):
+                problems.append(f"job {name}: the work tree at the root isn't staging's")
+            if w.get("path") is not None and (w.get("path") != "pr" or w.get("ref") != "${{ github.event.workflow_run.head_sha }}"):
+                problems.append(f"job {name}: the pull request is checked out somewhere other than pr/, or at another commit")
+        for st in steps:
+            if not isinstance(st, dict) or "run" not in st:
+                continue
+            run_text = str(st["run"])
+            where = str(st.get("working-directory", ""))
+            if re.search(r"(?:python3?|sh|bash|node)\s+(?:-\w+\s+)*(?:\.\./|\./)?pr/", run_text) or (where == "pr" and re.search(r"(?m)^\s*(?:python3?|sh|bash|node|npm|npx|make|cargo|zig)\b", run_text)):
+                problems.append(f"job {name}: step {st.get('name', st.get('id', '?'))} runs the pull request's code")
+            if re.search(r"git\s+push\b[^\n]*(?:\s--force|\s-f\b|\s\+)", run_text):
+                problems.append(f"job {name}: a push that can overwrite the author's")
+            env = st.get("env") or {}
+            holds = any(re.search(r"secrets\.(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)", str(v)) for v in env.values())
+            if holds and re.search(r'\.bin/claude"?\s+-p\b', run_text):
+                for need in ("--setting-sources user", "--strict-mcp-config", "--tools Read,Edit,Write,Glob,Grep"):
+                    if need not in run_text:
+                        problems.append(f"job {name}: the agent runs without {need}")
+                if not re.search(r"--disallowedTools \"[^\"]*Bash[^\"]*WebFetch[^\"]*WebSearch", run_text):
+                    problems.append(f"job {name}: the agent may use a shell or the web")
+                if "runner.temp" not in str(env.get("HOME", "")):
+                    problems.append(f"job {name}: the agent runs with a home that isn't its own")
+                if any("github.token" in str(v) for v in env.values()):
+                    problems.append(f"job {name}: the agent holds a GitHub token")
+        for st in steps:
+            env = (st.get("env") or {}) if isinstance(st, dict) else {}
+            run_text = str(st.get("run", "")) if isinstance(st, dict) else ""
+            if any(re.search(r"secrets\.(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)", str(v)) for v in env.values()):
+                if not (re.search(r'\.bin/claude"?\s+-p\b', run_text) or "claude-credential.sh" in run_text or re.fullmatch(r"\s*if \[ -n \"\$API_KEY\$OAUTH_TOKEN\" \];.*", run_text, re.S)):
+                    problems.append(f"job {name}: step {st.get('name', st.get('id', '?'))} holds the model credential")
+        names = [str(st.get("id") or st.get("name", "")) for st in steps if isinstance(st, dict)]
+        pushes = [i for i, st in enumerate(steps) if isinstance(st, dict) and "git push" in str(st.get("run", ""))]
+        if pushes and ("guard" not in names[: pushes[0]] or "steps.guard.outputs.ok == 'true'" not in str(steps[pushes[0]].get("if", ""))):
+            problems.append(f"job {name}: it pushes without the guard's yes")
+    return problems
+
+
 class WorkflowSecurityTest(unittest.TestCase):
     def test_no_job_with_id_token_or_a_secret_executes_a_file_from_an_artifact(self):
         workflows = [
@@ -236,7 +306,8 @@ class WorkflowSecurityTest(unittest.TestCase):
             # (test_pr_agent_checks_*): a ready pull request into staging from a branch of this repository (UNB-248).
             if workflow == PR_AGENT_CHECKS:
                 continue
-            # Secret-bearing automation is post-merge/manual on staging; reject PR triggers and explicit PR checkouts.
+            # Secret-bearing automation is post-merge/manual on staging, or pr-autofix.yml after a pull request's run
+            # (held to `_pr_autofix_problems`); reject PR triggers and explicit PR checkouts.
             self.assertNotRegex(text, r"(?m)^\s*pull_request(?:_[a-z_]+)?:", str(workflow))
             self.assertNotRegex(text, r"(?i)pull_request\.head|refs/pull/|github\.event\.pull_request\.head")
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
@@ -386,6 +457,38 @@ class WorkflowSecurityTest(unittest.TestCase):
         review = (ROOT / ".github/workflows/claude-review.yml").read_text()
         self.assertIn("branches: [staging]", review)
         self.assertIn("persist-credentials: false", review)
+
+    def test_pr_autofix_keeps_its_credential_off_the_pull_requests_code(self):
+        self.assertEqual(_pr_autofix_problems(PR_AUTOFIX.read_text()), [])
+        # No other workflow may use its environment.
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            if workflow == PR_AUTOFIX:
+                continue
+            for name, job in (yaml.safe_load(workflow.read_text()).get("jobs") or {}).items():
+                env = job.get("environment")
+                env = env.get("name") if isinstance(env, dict) else env
+                self.assertNotIn("pr-autofix", str(env or ""), f"{workflow.name}: job {name}")
+
+    def test_the_pr_autofix_checker_can_fail(self):
+        text = PR_AUTOFIX.read_text()
+        broken = {
+            "a pull_request trigger": text.replace("on:\n  workflow_run:", "on:\n  pull_request:\n  workflow_run:", 1),
+            "a fork let in": text.replace("github.event.workflow_run.head_repository.full_name == github.repository", "true", 1),
+            "the credential outside its environment": text.replace("    environment: pr-autofix\n", "", 1),
+            "the pull request's own settings": text.replace("--setting-sources user", "--setting-sources project", 1),
+            "a shell for the agent": text.replace("--tools Read,Edit,Write,Glob,Grep", "--tools Bash,Read,Edit,Write,Glob,Grep", 1),
+            "the agent in the runner's home": text.replace("          HOME: ${{ runner.temp }}/claude-home\n", "", 1),
+            "the root checked out at the pull request": text.replace("          ref: staging\n", "          ref: ${{ github.event.workflow_run.head_sha }}\n", 1),
+            "the pull request's script run": text.replace("python3 -I .github/scripts/autofix.py guard", "python3 -I pr/.github/scripts/autofix.py guard", 1),
+            "a forced push": text.replace('git push "https', 'git push --force "https', 1),
+            "a push without the guard": text.replace("steps.plan.outputs.act == 'true' && steps.guard.outputs.ok == 'true'", "steps.plan.outputs.act == 'true'", 1),
+            "the credential on the guard": text.replace("          BASE: ${{ github.event.workflow_run.head_sha }}\n        run: python3 -I .github/scripts/autofix.py guard", "          BASE: ${{ github.event.workflow_run.head_sha }}\n          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n        run: python3 -I .github/scripts/autofix.py guard", 1),
+            "a token kept": text.replace("          path: pr\n          persist-credentials: false", "          path: pr\n          persist-credentials: true", 1),
+        }
+        for what, t in broken.items():
+            with self.subTest(what):
+                self.assertNotEqual(t, text, f"{what}: the breakage didn't apply")
+                self.assertTrue(_pr_autofix_problems(t), f"{what} went unnoticed")
 
     def test_qa_does_not_run_secret_bearing_pr_code_from_untrusted_forks(self):
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
