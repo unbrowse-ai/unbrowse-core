@@ -3,7 +3,7 @@
 //! A disk image is a copy: dragging Unbrowse into Applications runs no code of its own, and a `.pkg`'s postinstall runs
 //! as root, outside the owner's session, where it can see neither their agent folders nor their keychain. So what an
 //! installer would do, the app does as its owner: the first time the terms are accepted, and again when a newer version
-//! carries a different skill (`install::pending`), from Settings, through `unbrowse_setup` (`do: "tools"`), or by
+//! carries a different skill (`main.rs` `install_due`), from Settings, through `unbrowse_setup` (`do: "tools"`), or by
 //! `unb install`. Two things a drag leaves undone, and this does both:
 //!
 //! - **The skill.** Written into the skills folder of every agent found on this machine (Claude Code's
@@ -108,8 +108,7 @@ impl Done {
         match (&self.commands[..], &self.path_file) {
             ([], _) => said.push("the commands are where the installer put them".to_string()),
             (list, Some(p)) if p.changed => said.push(format!("{} are on your PATH: one line added to {}", names(list), p.at.display())),
-            (list, Some(_)) => said.push(format!("{} are on your PATH", names(list))),
-            (list, None) => said.push(format!("{} are on your PATH", names(list))),
+            (list, _) => said.push(format!("{} are on your PATH", names(list))),
         }
         if let Some(s) = &self.skipped {
             said.push(s.clone());
