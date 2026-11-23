@@ -268,7 +268,7 @@ fn a_site_whose_browser_is_not_open_is_told_it_opens_when_an_agent_browses() {
 #[cfg(unix)]
 #[test]
 fn a_look_at_a_page_that_asks_keeps_its_picture_and_tells_what_it_said() {
-    let _home = crate::store::scratch_home("challenge-look-asks");
+    let _home = crate::store::scratch_home("c-asks");
     let (ws, heard) = devtools(Scene { top: doc("https://ask-look.example/gate", "Gate", "Please verify you are human", ASKING), ..Default::default() });
     browser_for("ask-look.example", "1:look", &ws);
     let reply = look("agent", "ask-look.example", "1:look", "").unwrap();
@@ -285,7 +285,7 @@ fn a_look_at_a_page_that_asks_keeps_its_picture_and_tells_what_it_said() {
 #[cfg(unix)]
 #[test]
 fn a_look_at_a_page_that_asks_nobody_takes_no_picture() {
-    let _home = crate::store::scratch_home("challenge-look-plain");
+    let _home = crate::store::scratch_home("c-plain");
     let (ws, heard) = devtools(Scene { top: doc("https://plain-look.example/", "Home", "Welcome home", "<html><body>Welcome home</body></html>"), ..Default::default() });
     browser_for("plain-look.example", "1:plain", &ws);
     let reply = look("agent", "plain-look.example", "1:plain", "").unwrap();
@@ -299,7 +299,7 @@ fn a_look_at_a_page_that_asks_nobody_takes_no_picture() {
 #[cfg(unix)]
 #[test]
 fn a_step_is_remembered_and_shown_back_and_done_on_a_passed_page_forgets_them() {
-    let _home = crate::store::scratch_home("challenge-steps");
+    let _home = crate::store::scratch_home("c-steps");
     let (ws, heard) = devtools(Scene { top: doc("https://steps.example/", "Home", "All clear", "<html><body>All clear</body></html>"), ..Default::default() });
     browser_for("steps.example", "1:steps", &ws);
     let reply = act("agent", "steps.example", "1:steps", Act::Click(30.0, 40.0)).unwrap();
@@ -322,7 +322,7 @@ fn said_after_done(site: &str, session: &str) -> bool {
 #[cfg(unix)]
 #[test]
 fn done_on_a_page_that_still_asks_keeps_the_steps() {
-    let _home = crate::store::scratch_home("challenge-done-asks");
+    let _home = crate::store::scratch_home("c-done");
     let (ws, _) = devtools(Scene { top: doc("https://still.example/gate", "Gate", "Please verify you are human", ASKING), ..Default::default() });
     browser_for("still.example", "1:still", &ws);
     act("agent", "still.example", "1:still", Act::Click(1.0, 2.0)).unwrap();
@@ -335,7 +335,7 @@ fn done_on_a_page_that_still_asks_keeps_the_steps() {
 #[cfg(unix)]
 #[test]
 fn a_quick_step_takes_no_picture_and_reads_no_page() {
-    let _home = crate::store::scratch_home("challenge-quick");
+    let _home = crate::store::scratch_home("c-quick");
     let (ws, heard) = devtools(Scene { top: doc("https://quick.example/gate", "Gate", "Please verify you are human", ASKING), ..Default::default() });
     browser_for("quick.example", "1:quick", &ws);
     let reply = act_quick("agent", "quick.example", "1:quick", Act::Click(7.0, 8.0)).unwrap();
@@ -351,7 +351,7 @@ fn a_quick_step_takes_no_picture_and_reads_no_page() {
 #[cfg(unix)]
 #[test]
 fn a_batch_lands_every_step_on_one_attachment_and_tells_each_one_that_failed() {
-    let _home = crate::store::scratch_home("challenge-batch");
+    let _home = crate::store::scratch_home("c-batch");
     let (ws, heard) = devtools(Scene { top: doc("https://batch.example/gate", "Gate", "grid", ASKING), ..Default::default() });
     browser_for("batch.example", "1:batch", &ws);
     let steps = vec![Act::Click(10.0, 10.0), Act::Press("Home".into()), Act::Click(20.0, 20.0)];
@@ -372,7 +372,7 @@ fn a_batch_lands_every_step_on_one_attachment_and_tells_each_one_that_failed() {
 #[cfg(unix)]
 #[test]
 fn a_challenge_on_a_site_with_no_open_tab_for_the_session_says_so() {
-    let _home = crate::store::scratch_home("challenge-notab");
+    let _home = crate::store::scratch_home("c-notab");
     let (ws, _) = devtools(Scene::default());
     browser_for("notab.example", "1:has-tab", &ws);
     let why = look("agent", "notab.example", "1:other-session", "").unwrap_err();
