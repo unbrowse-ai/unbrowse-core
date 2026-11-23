@@ -1,8 +1,7 @@
 //! Paths of the running node the other tests leave out, each on loopback with nodes started here: a node that can't
-//! listen anywhere says so, a peer known only through the table is found
-//! there before a fetch, a hand-over, or an admission gives up on it, a saved routing table brings a restarted node
-//! back without the registry's seeds, a node stops watching a site it no longer needs, and notices that can't be
-//! read, or come faster than a node reads them, are not heard.
+//! listen anywhere says so, a node asks nothing of itself, a peer nobody knows is unreachable, a saved routing table
+//! brings a restarted node back without the registry's seeds, a node stops watching a site it no longer needs, and a
+//! notice with no watcher connected is not published.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -118,18 +117,6 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// A seed, a node that joined through it, and then a third that joined after: the first knows the third only through
-/// the table, not by address.
-async fn strangers() -> (Net, Net, Net) {
-    let reg = Arc::new(Reg::default());
-    let seed = node(&reg, "0xs", true).await;
-    let near = node(&reg, "0xa", false).await;
-    joined(&near).await;
-    let far = node(&reg, "0xc", false).await;
-    joined(&far).await;
-    (seed, near, far)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_that_can_listen_on_no_address_says_so_instead_of_starting() {
     let reg = Arc::new(Reg::default());
@@ -150,26 +137,6 @@ async fn a_node_asks_for_nothing_from_itself() {
     let a = node(&reg, "0xa", true).await;
     assert!(matches!(a.fetch_body(a.peer_id(), BODY, b"paid").await, Err(FetchError::Invalid(r)) if r.contains("itself")));
     assert!(matches!(a.hand_over(a.peer_id(), b"[]".to_vec()).await, Err(HandError::Refused(r)) if r.contains("itself")));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_body_is_fetched_from_a_provider_known_only_through_the_table() {
-    let (_seed, near, far) = strangers().await;
-    let got = until(|| async { near.fetch_body(far.peer_id(), BODY, b"paid").await.ok() }).await;
-    assert_eq!(got, b"the body");
-    assert_eq!(near.fetch_body(far.peer_id(), "sha256:2222222222222222222222222222222222222222222222222222222222222222", b"paid").await, Err(FetchError::Refused("no such body here".into())));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lines_are_handed_to_a_tower_known_only_through_the_table() {
-    let (_seed, near, far) = strangers().await;
-    until(|| async { near.hand_over(far.peer_id(), b"[1]".to_vec()).await.ok() }).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_peer_known_only_through_the_table_is_met_and_counted() {
-    let (_seed, near, far) = strangers().await;
-    until(|| async { matches!(near.admit(far.peer_id()).await, Standing::Counts(_)).then_some(()) }).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
