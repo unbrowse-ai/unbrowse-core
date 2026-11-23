@@ -2008,3 +2008,7 @@ pub(crate) mod slow {
         Some(Ok(json!({ "how": "learned", "picked_by": "a test", "route": { "id": "slow" }, "result": { "ok": true, "data": { "items": [{ "name": "desk lamp" }] } } })))
     }
 }
+
+#[cfg(test)]
+#[path = "goal_cov_tests.rs"]
+mod goal_cov_tests;
