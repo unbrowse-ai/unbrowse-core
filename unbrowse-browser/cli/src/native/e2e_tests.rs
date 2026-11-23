@@ -11968,6 +11968,59 @@ async fn e2e_tab_new_inherits_user_agent_and_headers() {
     assert_success(&resp);
 }
 
+/// A headless launch is still Chrome: no tab names the launch mode, in the
+/// request it sends or to the page's own script, and the client hints stay the
+/// browser's own. A site that refuses `HeadlessChrome` cuts the connection
+/// before any page, which is how the node's hands browser lost a booking site
+/// its walk could read.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_headless_tab_names_chrome_not_its_launch_mode() {
+    let (base_url, _server) = start_echo_server().await;
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    for (n, action) in [("2", "navigate"), ("3", "tab_new")] {
+        let resp = execute_command(
+            &json!({ "id": n, "action": action, "url": format!("{}/{action}", base_url) }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+
+        let resp = execute_command(
+            &json!({
+                "id": format!("{n}-read"), "action": "evaluate",
+                "script": "({ sent: JSON.parse(document.body.innerText).headers['User-Agent'], said: navigator.userAgent, brands: navigator.userAgentData.brands.map(b => b.brand) })",
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        let read = &get_data(&resp)["result"];
+        for key in ["sent", "said"] {
+            let ua = read[key].as_str().unwrap_or_default();
+            assert!(
+                ua.contains("Chrome/") && !ua.contains("HeadlessChrome"),
+                "{action}: the {key} user agent names the launch mode: {read}"
+            );
+        }
+        assert!(
+            read["brands"].as_array().is_some_and(|b| !b.is_empty()),
+            "{action}: the client hints were dropped with the launch mode: {read}"
+        );
+    }
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 /// `set credentials` uses target-scoped extra headers, so a new tab must send
 /// the resulting Authorization header on its first document request.
 #[tokio::test]

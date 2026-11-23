@@ -2371,7 +2371,7 @@ async fn walk_tab(
     // The browser's own identity, before the page reads it: a launch mode is
     // not a product, and a page that can see the mode knows the session is
     // machine-driven before any script runs.
-    if let Err(e) = crate::fingerprint::apply_browser_identity(&client, &session_id).await {
+    if let Err(e) = crate::fingerprint::apply_browser_identity(client.as_ref(), &session_id).await {
         eprintln!("[identity] {e}");
     }
     // A window is bigger than its page and fits on a screen. Headless reports
