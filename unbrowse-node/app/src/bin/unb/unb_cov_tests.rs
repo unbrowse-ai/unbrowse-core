@@ -306,3 +306,58 @@ fn a_node_that_answers_with_an_error_instead_of_a_proof_says_it_could_not_prove_
     assert!(why.contains("couldn't prove who it is: key revoked"), "{why}");
     node.join().unwrap();
 }
+
+/// The words a person types at `unbrowse` are answered by the same binary: its own (the app, the node, where the
+/// programs are, the install, the skill) here, and every other word — a node command like `vault`, `update` — by the
+/// node. Run as `unb`, none of that happens: an agent's client keeps its own words and its own usage.
+#[test]
+fn unbrowse_answers_its_own_words_and_hands_the_nodes_commands_to_the_node() {
+    let browse = "/Applications/Unbrowse.app/Contents/MacOS/unbrowse";
+    let plain = "/Applications/Unbrowse.app/Contents/MacOS/unb";
+    assert_eq!(own_named(browse, &words(&["do", "prices"])), None, "an agent's own word stays this program's");
+    assert_eq!(own_named(plain, &words(&["do", "prices"])), None);
+    assert_eq!(own_named(browse, &words(&["vault"])), Some(ExitCode::FAILURE), "a node command goes to the node, which isn't beside this test's program");
+    assert_eq!(own_named(plain, &words(&["where"])), Some(ExitCode::SUCCESS), "unb answers these too");
+    assert_eq!(own_named(plain, &words(&["vault"])), None, "run as unb, a node command is not forwarded");
+    // Nothing at all, and help, is the list of words — only when it is `unbrowse` that was run.
+    for said in [words(&["help"]), words(&["--help"]), words(&["-h"])] {
+        assert_eq!(own_named(browse, &said), Some(ExitCode::SUCCESS), "{said:?}");
+        assert_eq!(own_named(plain, &said), None, "{said:?}");
+    }
+    assert_eq!(own_named(browse, &words(&[])), Some(ExitCode::SUCCESS));
+    assert_eq!(own_named(plain, &words(&[])), None);
+}
+
+/// The install's own words, from the command line: `where` names the folder the program runs from, `install --dry-run`
+/// writes nothing and says what it would do, a word it doesn't know is the usage, and `skill <dir>` puts the skill
+/// there, whole.
+#[test]
+fn where_the_install_and_the_skill_are_asked_for_from_the_command_line() {
+    assert_eq!(own_named("/x/unb", &words(&["where"])), Some(ExitCode::SUCCESS));
+    assert_eq!(own_named("/x/unb", &words(&["install", "--dry-run"])), Some(ExitCode::SUCCESS));
+    assert_eq!(own_named("/x/unb", &words(&["install", "--bogus"])), Some(ExitCode::from(2)));
+    assert_eq!(own_named("/x/unb", &words(&["skill", "--dry-run"])), Some(ExitCode::SUCCESS));
+    let dir = std::env::temp_dir().join(format!("unb-skill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let at = dir.to_string_lossy().to_string();
+    assert_eq!(own_named("/x/unb", &words(&["skill", &at])), Some(ExitCode::SUCCESS));
+    assert_eq!(std::fs::read_to_string(dir.join("SKILL.md")).unwrap(), install::SKILL);
+    let again = own_named("/x/unb", &words(&["skill", &at]));
+    assert_eq!(again, Some(ExitCode::SUCCESS), "a copy of ours is replaced, not kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window and the node are the programs beside this one: asked for where there are none, each says what it could not
+/// run rather than failing silently.
+#[test]
+fn the_window_and_the_node_are_run_beside_this_program_or_said_to_be_missing() {
+    let empty = std::env::temp_dir().join(format!("unb-nowindow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&empty);
+    std::fs::create_dir_all(&empty).unwrap();
+    assert_eq!(open_app_at(&empty), ExitCode::FAILURE, "no window beside the programs");
+    let none = empty.join("no-node-here");
+    assert_eq!(run_node_at(&none, &words(&["--help"])), ExitCode::FAILURE, "no node beside the programs");
+    #[cfg(unix)]
+    assert_eq!(run_node_at(std::path::Path::new("/usr/bin/true"), &words(&[])), ExitCode::SUCCESS);
+    let _ = std::fs::remove_dir_all(&empty);
+}

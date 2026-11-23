@@ -113,6 +113,7 @@ fn stepName(id: []const u8) []const u8 {
         .{ "terms", "Terms" },
         .{ "sign_in", "Signed in" },
         .{ "apps", "Agent apps" },
+        .{ "tools", "Skill and commands" },
         .{ "web", "ChatGPT and Claude" },
         .{ "sites", "Sites" },
         .{ "first_call", "First call" },
