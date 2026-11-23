@@ -230,6 +230,19 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: integrations/hermes
         run: python3 -m unittest discover -s tests -v
+      # The Claude Code plugin's hooks module (integrations/claude-code/tests): WebFetch through the node, the receipts,
+      # the band with the balance and Add funds, the /unb pane, route tools and watches, in the host's theme colours. Run
+      # by the locked CLI's own test kit (.github/tools/claude-cli, lifecycle scripts off) under an empty home: no
+      # credential, no model is asked, no node is started.
+      - name: Agent plugins, the Claude Code plugin
+        if: ${{ !cancelled() }}
+        run: |
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
+          .github/tools/claude-cli/node_modules/.bin/claude --version
+          home=$(mktemp -d)
+          HOME=$home .github/tools/claude-cli/node_modules/.bin/claude plugin validate integrations/claude-code
+          HOME=$home .github/tools/claude-cli/node_modules/.bin/claude plugin test integrations/claude-code
       # The route x-ray (scripts/xray): it reads a route by shape and writes no value, keeps its pages out of a
       # repository, and every function of the engine it names is still in the source. Standard library only; no site
       # is asked.
