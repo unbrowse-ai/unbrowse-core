@@ -591,16 +591,22 @@ pub fn body_json(body: &str) -> Option<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(body).ok().or_else(|| guarded_json(body)).or_else(|| event_stream_json(body))
 }
 
-/// The JSON behind a guard: a site may open a JSON answer with a few characters that stop it running as a script on
-/// another site's page (`)]}'` and a line break, `for(;;);`, `while(1);`), and its own code reads past them. The guard
-/// is short, ends where a statement or a line does, and everything after it is one JSON document; text that merely
-/// holds a bracket further in is not that.
+/// The JSON behind a guard: a site may open a JSON answer with characters that stop it running as a script on another
+/// site's page (`)]}'` and a line break, `for(;;);`, `while(1);`, a script-closing `</x>//`), and its own code reads
+/// past them. What makes a guard a guard, read from the text alone: it ends where a statement, a line or a comment
+/// ends, it carries no line of its own, and everything after it is one JSON document. Text that merely holds a bracket
+/// further in is not that.
 pub fn guarded_json(body: &str) -> Option<serde_json::Value> {
     let body = body.trim_start();
     let at = body.find(['{', '['])?;
     let (guard, rest) = body.split_at(at);
-    let ends = guard.ends_with('\n') || guard.trim_end().ends_with([';', '\'']);
-    if guard.is_empty() || guard.chars().count() > 16 || !ends {
+    // Where the site's own code stops reading the guard: the end of a line (a break, or the quote `)]}'` puts there),
+    // the end of a statement (`;`), or the end of a comment (`//` to the line's end, `*/`). The answer begins on the
+    // line the guard ends on, so a guard never spans a line and then carries on.
+    let bare = guard.trim_end();
+    let a_line_end = guard.ends_with('\n') && guard.matches('\n').count() == 1;
+    let an_ending = !guard.contains('\n') && (bare.ends_with([';', '\'']) || bare.ends_with("//") || bare.ends_with("*/"));
+    if guard.is_empty() || !(a_line_end || an_ending) {
         return None;
     }
     serde_json::from_str::<serde_json::Value>(rest.trim()).ok().filter(|v| v.is_object() || v.is_array())
@@ -1482,6 +1488,19 @@ mod tests {
         assert!(guarded_json("Hello [1,2]").is_none(), "a word before a bracket is no guard");
         assert!(guarded_json("{\"ok\":true}").is_none(), "nothing to read past");
         assert!(guarded_json(")]}'\n[1,2] and more").is_none(), "what follows is one document");
+    }
+
+    /// A guard is read past by where it ends, not by how short it is: a site's guard may close the script it would
+    /// have run in and comment the rest of the line out (`'")}while(1);</x>//`), or close a block comment. Both stop
+    /// the answer running as a script, which is what a guard is for; neither is data, and the JSON behind it is the
+    /// answer. What a guard still cannot be is text that carries on onto another line.
+    #[test]
+    fn a_guard_is_read_past_by_where_it_ends_not_by_how_long_it_is() {
+        assert!(guarded_json("'\" )}while(1);</x>//{\"ok\":true}").is_some(), "a guard that closes a script and comments the line out");
+        assert!(guarded_json("/* an anti-hijacking guard */{\"ok\":true}").is_some(), "a guard that ends a comment");
+        assert!(guarded_json("for(;;);\n[1,2]").is_some(), "a guard that ends a line");
+        assert!(guarded_json("first line\nsecond line [1,2]").is_none(), "a guard carries no line of its own");
+        assert!(guarded_json("see the note above\nand the table;{\"ok\":true}").is_none(), "text that spans lines is text");
     }
 
     /// A page asked through its fragment is asked as much as one asked through its query; a fragment that names a
