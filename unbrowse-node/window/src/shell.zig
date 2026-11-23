@@ -218,6 +218,10 @@ fn topbar(a: *App, c: *ui.Context) void {
     ui.text(c, "/", .{ .size = 13, .color = x.text3 });
     ui.text(c, app_mod.screen_labels[@intFromEnum(a.screen)], .{ .size = 13, .weight = .medium });
     ui.spacer(c);
+    // What the node can spend, on every screen, and the way to raise it: one control, as Money's Add funds.
+    if (a.store.get(.money)) |m| {
+        if (look.creditBadge(c, c.print("${s}", .{m.balance}), m.add_funds_url != null)) a.store.act(.generic, "add", "add_funds", "{}");
+    }
     if (a.paymentsWord()) |word| look.chip(c, word, a.chainError() != null);
     // An agent waits on the owner for a page, or the owner holds one: one click to it from anywhere.
     if (a.screen != .hands) {
