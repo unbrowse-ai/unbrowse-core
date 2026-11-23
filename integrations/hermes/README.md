@@ -17,13 +17,13 @@ The Unbrowse app runs the node. Install it and start it first (`npm install -g u
 
 The tools need the `unbrowse` Python SDK in the Python Hermes runs. It isn't on PyPI (the name there is another
 project's), so install the `unbrowse-<version>-py3-none-any.whl` a
-[release](https://github.com/unbrowse-ai/unbrowse-core/releases) carries, at the version of the app you run (or
+[release](https://github.com/unbrowse-ai/unbrowse/releases) carries, at the version of the app you run (or
 the newest release). A release's wheel is what that release built and signed; the
 repository's head is whatever was pushed last, so never install from it:
 
 ```bash
 VERSION=13.18.1   # the release, without its v
-pip install "https://github.com/unbrowse-ai/unbrowse-core/releases/download/v$VERSION/unbrowse-$VERSION-py3-none-any.whl"
+pip install "https://github.com/unbrowse-ai/unbrowse/releases/download/v$VERSION/unbrowse-$VERSION-py3-none-any.whl"
 ```
 
 Then install the plugin from this folder:
