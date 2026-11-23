@@ -236,7 +236,9 @@ pub const App = struct {
 
     // ---- what each screen reads ----
 
-    const always = [_]Res{ .node_info, .identity, .settings, .chain_status };
+    // `money` rides along: the top bar's balance badge is on every screen, and a top-up that lands must reach it
+    // without the owner opening Money.
+    const always = [_]Res{ .node_info, .identity, .settings, .chain_status, .money };
 
     fn wants(s: Screen) []const Res {
         return switch (s) {
