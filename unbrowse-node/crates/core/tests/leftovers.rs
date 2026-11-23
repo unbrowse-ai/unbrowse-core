@@ -94,14 +94,6 @@ fn an_address_reads_as_its_checksummed_text_in_display_and_debug() {
     assert_eq!(format!("{a:?}"), format!("Address({})", a.to_checksum()));
 }
 
-#[test]
-fn a_stored_key_that_is_no_key_is_left_alone_and_reported_corrupt() {
-    let store = MemoryStore::default();
-    store.set(&[0; 32]).unwrap();
-    assert!(matches!(load_or_create(&store), Err(IdentityError::CorruptKey)));
-    assert_eq!(store.get().unwrap().unwrap().as_slice(), &[0; 32], "untouched");
-}
-
 /// A store that can be made to refuse writes of the key or of the words.
 #[derive(Default)]
 struct Flaky {

@@ -125,7 +125,8 @@ fn a_folder_in_the_place_of_the_seed_file_is_an_error_to_read_and_to_clear() {
     let dir = scratch("seed-dir");
     std::fs::create_dir_all(dir.join("root.key.seed")).unwrap();
     let store = FileStore::new(dir.join("root.key"), None);
-    assert!(store.seed().is_err());
+    let read = store.seed().unwrap_err().to_string();
+    assert!(read.contains("root.key.seed") && read.contains("isn't a plain file"), "{read}");
     assert!(store.set_seed(&[]).unwrap_err().to_string().contains("root.key.seed"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -133,8 +134,8 @@ fn a_folder_in_the_place_of_the_seed_file_is_an_error_to_read_and_to_clear() {
 #[test]
 #[cfg(unix)]
 fn a_path_the_system_cannot_look_up_is_an_error_not_a_missing_key() {
-    let store = FileStore::new(std::path::PathBuf::from("bad\0name"), None);
-    assert!(store.get().is_err());
+    let said = unbrowse_core::keystore::keep_private(std::path::Path::new("bad\0name")).unwrap_err().to_string();
+    assert!(said.contains("bad"), "{said}");
 }
 
 #[test]
