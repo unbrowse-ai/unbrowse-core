@@ -4376,6 +4376,53 @@ mod tests {
         assert_eq!((c.jar.get("sid").map(String::as_str), c.jar.get("pass")), (Some("old"), None));
     }
 
+    /// Every way the call-side door pass declines says which way it declined — that line is what makes a wall
+    /// diagnosable — so each exit is held as the pass itself is. Nothing here reaches the site: every one of these
+    /// exits is a decision made before a page's first request.
+    #[test]
+    fn a_door_pass_that_declines_says_which_way_it_declined() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        struct Nowhere;
+        impl Fetch for Nowhere {
+            fn fetch(&mut self, _req: &Request) -> Result<Exchange, ReplayError> {
+                panic!("a door pass that declines must not send anything")
+            }
+            fn fetch_unredirected(&mut self, _req: &Request) -> Result<Exchange, ReplayError> {
+                panic!("a door pass that declines must not send anything")
+            }
+        }
+        let door = |url: &str, body: &str| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(body.into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let rule = DoorRule { within: None, owner: None, material: false };
+        // The pass is off: the page's scripts are not run, and the line says how to turn them on.
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(false));
+        let mut page = client_on_a_page();
+        assert!(!page.compute_the_door(&mut Nowhere, &door("https://shop.example/hold", "<html><script src='/h.js'></script></html>"), &rule));
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
+        // On: a route that names no page has none to run.
+        let mut bare = client_on_a_page();
+        bare.root = None;
+        bare.graph.steps.clear();
+        assert!(bare.home().is_none(), "a route with no step names no page to run the door's code on");
+        assert!(!bare.compute_the_door(&mut Nowhere, &door("https://shop.example/hold", "<html><script src='/h.js'></script></html>"), &rule));
+        // A page with nothing to run, and an answer that names no site.
+        assert!(!page.compute_the_door(&mut Nowhere, &door("https://shop.example/hold", "<html><body><p>no code here</p></body></html>"), &rule));
+        assert!(!page.compute_the_door(&mut Nowhere, &door("data:text/html,<script>1</script>", "<html><script>1</script></html>"), &rule));
+    }
+
     /// The same door with the door pass as a node has it unless its owner turned it on: the page is not run, the
     /// script it names is not even asked for, and the jar gains nothing.
     #[test]
