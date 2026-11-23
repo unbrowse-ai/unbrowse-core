@@ -158,11 +158,19 @@ def run_opencode(args: dict, workspace: str) -> int:
     turns = 0
     stopped = None
     try:
-        child = subprocess.Popen(argv, cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        # The child's own words are kept: a run that dies before it says anything in JSON — a missing provider, a
+        # flag this version doesn't know, a config it rejects — is exactly the run someone has to diagnose, and
+        # throwing its stderr away is how a switch like this fails silently. Anything that isn't one of its events
+        # goes to our stderr, which the workflow's log keeps.
+        child = subprocess.Popen(argv, cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        said = []
         for line in child.stdout:
             try:
                 event = json.loads(line)
             except ValueError:
+                if line.strip():
+                    said.append(line.rstrip())
+                    print(line.rstrip(), file=sys.stderr, flush=True)
                 continue
             if event.get("type") == "text":
                 texts.append(event.get("part", {}).get("text", ""))
@@ -185,7 +193,10 @@ def run_opencode(args: dict, workspace: str) -> int:
                     break
         if stopped:
             child.kill()
-        child.wait(timeout=60)
+        code = child.wait(timeout=60)
+        # A child that died without saying anything is not a run that succeeded: whatever it said goes with the answer.
+        if stopped is None and code != 0:
+            stopped = f"the model CLI exited {code}" + (f": {said[-1]}" if said else "")
     finally:
         if written:
             try:
@@ -202,7 +213,7 @@ def run_opencode(args: dict, workspace: str) -> int:
         "num_turns": turns,
         "duration_ms": int((time.time() - started) * 1000),
         "usage": usage,
-        "agent_cli": {"cli": "opencode", "model": model},
+        "agent_cli": {"cli": "opencode", "model": model, "said": said[-6:]},
     }
     if args["stream"]:
         for t in texts:
