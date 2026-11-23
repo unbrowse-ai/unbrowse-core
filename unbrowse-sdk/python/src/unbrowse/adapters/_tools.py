@@ -84,7 +84,7 @@ TOOLS: Dict[str, Dict[str, Any]] = {
     "setup": {
         "name": "unbrowse_setup",
         "description": "This node's setup, step by step (next). do: one step; the person says yes on their screen first. Hand them person, never a command.",
-        "input_schema": {"type": "object", "properties": {"do": {"type": "string", "enum": ["accept_terms", "sign_in", "connect_apps", "web", "connect_site"]}, "host": {"type": "string"}}, "required": []},
+        "input_schema": {"type": "object", "properties": {"do": {"type": "string", "enum": ["accept_terms", "sign_in", "connect_apps", "tools", "web", "connect_site"]}, "host": {"type": "string"}}, "required": []},
         "needs_one_of": [],
     },
     "report": {

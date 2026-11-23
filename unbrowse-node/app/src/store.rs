@@ -1475,6 +1475,13 @@ pub struct Settings {
     /// a node from before the choice reads as on; a new node's window sets it off as it first opens.
     #[serde(default)]
     pub advanced: Option<bool>,
+    /// The SHA-256 of the agent skill the install last put in place (`install::skill_hash`), and when it did: a version
+    /// carrying a different skill installs it again, once, and a machine whose owner has none installed says so. Written
+    /// by the node at start after the terms are accepted, by `unbrowse_setup`'s `tools` step, and by `unb install`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_at: Option<u64>,
     /// Whether the owner lets the node advertise itself and join the peer network, once the terms are acknowledged. On
     /// unless they turn it off (in the window, or `unbrowse-node network off`); a settings file from before this setting
     /// reads as on.
@@ -1841,6 +1848,8 @@ impl Default for Settings {
             private_network: false,
             terms_accepted: None,
             advanced: None,
+            tools_skill: None,
+            tools_at: None,
             peer_network: true,
             light: false,
             serve_kept: false,

@@ -1011,7 +1011,10 @@ export interface AgentPrimitives {
     result: Whoami;
   };
   unbrowse_setup: {
-    args: { do?: "accept_terms" | "sign_in" | "connect_apps" | "web" | "connect_site"; host?: string };
+    args: {
+      do?: "accept_terms" | "sign_in" | "connect_apps" | "tools" | "web" | "connect_site";
+      host?: string;
+    };
     result: Setup;
   };
   unbrowse_report: {
