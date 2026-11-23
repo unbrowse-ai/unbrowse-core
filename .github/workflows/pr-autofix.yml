@@ -158,7 +158,7 @@ jobs:
             cause, what you changed and why it fixes the cause, which test covers it, and anything you could not
             decide.
         run: |
-          "$GITHUB_WORKSPACE/.github/tools/claude-cli/node_modules/.bin/claude" -p "$PROMPT" --output-format stream-json --verbose \
+          "$GITHUB_WORKSPACE/.github/scripts/agent_cli.py" -p "$PROMPT" --output-format stream-json --verbose \
             --setting-sources user --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
             --tools Read,Edit,Write,Glob,Grep \
             --allowedTools "Read,Edit,Write,Glob,Grep" \
