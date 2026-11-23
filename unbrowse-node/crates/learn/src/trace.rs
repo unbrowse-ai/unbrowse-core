@@ -1122,7 +1122,7 @@ impl Trace {
                 // Another site's document is a waiting room only when it is known to be the main frame's: in a log
                 // without frames it may be an ad's or a widget's frame.
                 if own || e.main_frame == Some(true) {
-                    inside = !own || e.is_refused() || (gate(e) && real.map_or(true, |r| i < r));
+                    inside = !own || e.is_refused() || (gate(e) && real.is_none_or(|r| i < r));
                 }
             }
             if inside {
