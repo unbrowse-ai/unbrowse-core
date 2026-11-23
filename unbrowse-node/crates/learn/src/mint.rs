@@ -1451,6 +1451,25 @@ fn challenge_page<'a>(trace: &'a crate::trace::Trace, url: &url::Url) -> Option<
     })
 }
 
+/// Whether the walk landed on a check that serves itself: the document it was let through to runs its own code, asks
+/// nothing, links nowhere on its site and says a few lines (`page::a_door`), and it is not a page that asks a person.
+/// Read from the answer, by the same reader a call uses for the page it is answered with: no vendor's mark, no site's
+/// name. A page of the site — one that says something of what was asked — is a landing, whatever it runs.
+pub(crate) fn landing_is_a_check(trace: &crate::trace::Trace, url: &url::Url) -> bool {
+    let Some(page) = challenge_page(trace, url) else { return false };
+    let html = page.response_body.as_deref().unwrap_or_default();
+    if crate::challenge::shows_a_widget(html, &page.url) {
+        return false;
+    }
+    if crate::page::a_door(page.status, html, &page.url) {
+        return true;
+    }
+    // A check whose page links into its own machinery (its operator's pages, under the prefix its code is served from)
+    // is one a page's own code still earns: the same test, with the addresses the page itself fetched.
+    let loaded: Vec<url::Url> = trace.exchanges.iter().map(|e| e.url.clone()).collect();
+    crate::page::links_are_machinery(html, &page.url, &loaded)
+}
+
 /// The page's own code, as the walk captured it: inline scripts are in its HTML, and these are the external ones. A
 /// challenge page's proof lives in both. Bounded, so a page whose ads are huge cannot hold the door.
 fn door_scripts(trace: &crate::trace::Trace) -> Vec<(String, String)> {
@@ -1717,32 +1736,57 @@ impl BrowserMint {
     /// refuses is the answer.
     fn mint_or_clear(&mut self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
         match self.mint_in_process(url) {
+            // A check that serves itself is a page the mint lands on: the walk got through the site's front door and
+            // into a document whose own code is the check (`landing_is_a_check`). Asking that page again is what its
+            // code is for, so the door pass runs and the page is walked again; if it earns nothing, the landing stands
+            // as it was, and the walk reports what it met.
+            Ok(Some(landed)) if self.landed_on_a_check(url) => Ok(self.clear_and_mint(url).or(Some(landed))),
             Ok(landed) => Ok(landed),
-            Err(first) if unresolved(&first) => {
-                let Some(clearance) = self.door_clearance(url) else { return Err(first) };
-                let kept = self.seed.clone();
-                for (name, value) in &clearance.cookies {
-                    let facts = clearance.facts.get(name);
-                    self.seed.push(agent_browser_core::session::SeedCookie {
-                        name: name.clone(),
-                        value: value.clone(),
-                        domain: clearance.domains.get(name).cloned(),
-                        path: facts.map(|f| f.path.clone()),
-                        http_only: facts.map(|f| f.http_only),
-                    });
-                }
-                let retried = self.mint_in_process(url);
-                self.seed = kept;
-                match retried {
-                    Ok(Some(mut session)) => {
-                        session.absorb(clearance);
-                        Ok(Some(session))
-                    }
-                    // The clearance was not what the site wanted; keep the walk's own report of the door.
-                    _ => Err(first),
-                }
-            }
+            Err(first) if unresolved(&first) => match self.clear_and_mint(url) {
+                Some(session) => Ok(Some(session)),
+                // The clearance was not what the site wanted; keep the walk's own report of the door.
+                None => Err(first),
+            },
             Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the walk's capture says it landed on a check that serves itself. It says so in the log either way: a
+    /// check the reader did not name is the one thing that cannot be seen from outside.
+    fn landed_on_a_check(&self, url: &url::Url) -> bool {
+        let trace = crate::walk::trace_from_walk(&self.capture_dir, &self.session);
+        let check = trace.as_ref().is_some_and(|t| landing_is_a_check(t, url));
+        if std::env::var_os("UNBROWSE_REPLAY_DEBUG").is_some() {
+            let held = trace.as_ref().map_or(0, |t| t.exchanges.len());
+            let what = if check { "on a check" } else { "on a page" };
+            eprintln!("   [door] {url}: the walk landed {what}, the capture holding {held} exchange(s)");
+        }
+        check
+    }
+
+    /// The door pass and one more walk with what it earned: the clearance joins the seed, the page is asked again, and
+    /// the site's answer is the verdict. None when the pass earned nothing (or the retry did not land).
+    fn clear_and_mint(&mut self, url: &url::Url) -> Option<MintedSession> {
+        let clearance = self.door_clearance(url)?;
+        let kept = self.seed.clone();
+        for (name, value) in &clearance.cookies {
+            let facts = clearance.facts.get(name);
+            self.seed.push(agent_browser_core::session::SeedCookie {
+                name: name.clone(),
+                value: value.clone(),
+                domain: clearance.domains.get(name).cloned(),
+                path: facts.map(|f| f.path.clone()),
+                http_only: facts.map(|f| f.http_only),
+            });
+        }
+        let retried = self.mint_in_process(url);
+        self.seed = kept;
+        match retried {
+            Ok(Some(mut session)) => {
+                session.absorb(clearance);
+                Some(session)
+            }
+            _ => None,
         }
     }
 }
@@ -2222,6 +2266,34 @@ mod tests {
 
     /// A door's page is a site's code, and nobody asked for it to run here: unless the owner turned the door pass on,
     /// the page is not booted and nothing of it is sent. Turned on, the same page earns its cookie.
+    /// A walk that lands on a check that serves itself is read from the page it landed on: a document that runs its own
+    /// code, asks nothing, links nowhere on its site and says a few lines. A page that says what was asked is a landing,
+    /// and so is a page that asks a person (its own pass is not the kind this earns).
+    #[test]
+    fn a_landing_is_a_check_only_when_the_page_serves_itself() {
+        use crate::trace::Trace;
+        let url: url::Url = "https://www.shop.example/find?q=lamps".parse().unwrap();
+        let page = |body: &str| crate::trace::Exchange {
+            method: "GET".into(),
+            url: url.clone(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(body.into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let trace = |body: &str| Trace { exchanges: vec![page(body)], inputs: vec![] };
+        let check = r#"<html><head><title>One moment</title><script src="/hold.js"></script></head><body><p>Please wait.</p></body></html>"#;
+        assert!(landing_is_a_check(&trace(check), &url), "a page that only runs its own code");
+        let real = r#"<html><head><script src="/app.js"></script></head><body><a href="/lamps/1">Brass lamp</a><p>Forty lamps, sorted by price.</p></body></html>"#;
+        assert!(!landing_is_a_check(&trace(real), &url), "a page of the site that says what was asked");
+        let widget = r#"<html><head><script src="/w.js"></script></head><body><div data-sitekey="k1"></div></body></html>"#;
+        assert!(!landing_is_a_check(&trace(widget), &url), "a check that asks a person is not one a page's code earns");
+    }
+
     #[test]
     fn a_doors_page_is_not_run_unless_the_door_pass_is_turned_on() {
         if !crate::sandbox::available() {

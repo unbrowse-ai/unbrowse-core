@@ -389,6 +389,51 @@ pub fn a_door(status: u16, body: &str, at: &url::Url) -> bool {
     door
 }
 
+/// Whether a page that is otherwise a stub — it runs a script, asks for nothing, says a few lines — links only into its
+/// own machinery: every same-site link of it sits under a directory the page's own code loaded something from
+/// (`loaded`, the addresses the walk saw it fetch). A check that links to its own operator's pages is still a check; a
+/// page that links a reader somewhere on the site is a page, and the directory rule keeps the two apart without naming
+/// a vendor or a word: machinery lives under a prefix the page serves itself, navigation does not.
+pub fn links_are_machinery(body: &str, at: &url::Url, loaded: &[url::Url]) -> bool {
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
+    let sel = |s: &str| Selector::parse(s).expect("static selector");
+    let doc = Html::parse_document(body);
+    if doc.select(&sel("script")).next().is_none() {
+        return false;
+    }
+    if doc.select(&sel("input:not([type=hidden]):not([type=checkbox]), textarea, select")).next().is_some() {
+        return false;
+    }
+    let page = read(body, at);
+    if format!("{}\n{}", page["title"].as_str().unwrap_or_default(), page["text"].as_str().unwrap_or_default()).chars().count() > A_CHECK_SAYS_AT_MOST {
+        return false;
+    }
+    let here = at.host_str().unwrap_or_default();
+    let mine = |u: &url::Url| u.host_str().is_some_and(|h| crate::identity::same_site(h, here));
+    let under_machinery = |u: &url::Url| {
+        let segs: Vec<&str> = u.path().trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+        // The site's root is every page's prefix and says nothing: a machinery prefix is a directory below it.
+        (2..segs.len()).rev().any(|n| {
+            let prefix = format!("/{}/", segs[..n].join("/"));
+            loaded.iter().any(|l| mine(l) && l.path().starts_with(&prefix))
+        })
+    };
+    let mut links = 0;
+    for a in doc.select(&sel("a[href]")) {
+        let Some(href) = a.value().attr("href") else { continue };
+        let Ok(u) = at.join(href) else { continue };
+        if !mine(&u) {
+            continue;
+        }
+        links += 1;
+        if !under_machinery(&u) {
+            return false;
+        }
+    }
+    links > 0
+}
+
 fn an_html_door(body: &str, at: &url::Url) -> bool {
     #[cfg(test)]
     PARSES.with(|n| n.set(n.get() + 1));
@@ -894,6 +939,24 @@ mod tests {
         for (why, page) in pages {
             assert!(!a_door(200, page, &at), "{why}");
         }
+    }
+
+    /// A check that links into its own machinery is still a check (the page at `anubis.techaro.lol` links its imprint
+    /// under the prefix its own worker is served from); a page that links a reader somewhere on the site is a page. The
+    /// fixtures are the shapes, not the sites.
+    #[test]
+    fn a_stub_linking_only_into_its_machinery_is_a_check() {
+        let at = url::Url::parse("https://check.example/").unwrap();
+        let page = r#"<html><head><title>Making sure you're not a bot!</title></head><body><h1>Making sure you're not a bot!</h1><p>Protected by the check. Made with care.</p><script src="/.within.website/x/cmd/check/static/js/main.mjs"></script><a href="/.within.website/x/cmd/check/api/imprint">Imprint</a><a href="https://github.com/example/check">Source</a><a href="mailto:support@check.example">Mail</a></body></html>"#;
+        let loaded: Vec<url::Url> = ["https://check.example/.within.website/x/cmd/check/static/js/worker/sha256-webcrypto.mjs", "https://check.example/.within.website/x/cmd/check/static/css/app.css"]
+            .iter().map(|u| u.parse().unwrap()).collect();
+        assert!(links_are_machinery(page, &at, &loaded), "the check's own imprint sits under the prefix its code loads from");
+        // A page of the site that links a reader in is a page, whatever the machinery loads.
+        let real = r#"<html><head><title>Nothing found</title><script src="/.within.website/x/cmd/check/static/js/main.mjs"></script></head><body><p>Nothing found.</p><a href="/items">All items</a></body></html>"#;
+        assert!(!links_are_machinery(real, &at, &loaded), "a way into the site is not machinery");
+        // A page with no same-site link at all is `a_door`'s case, not this one.
+        let bare = r#"<html><head><title>One moment</title><script src="/hold.js"></script></head><body><p>Wait.</p></body></html>"#;
+        assert!(!links_are_machinery(bare, &at, &loaded));
     }
 
     /// A page whose whole body is a notice for a browser without scripts, an error kept hidden until its loader fails,
