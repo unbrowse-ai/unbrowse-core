@@ -372,7 +372,7 @@ from before fees were USDC (it is USDC).
 |---|---|
 | Node | `identity()`, `nodeInfo()`, `settings()`, `saveSettings(s)`, `setMaxFetch(usdc)`: the most the node pays to fetch one route (0: only free routes and its own), `activity(limit?)`, `updateStatus()` |
 | Browser | `browsers()`: the one in use and the Chromium browsers on this Mac; `chooseBrowser(path \| null)`; `downloadBrowser()`: Chrome for Testing, ending with a `browser` event |
-| Routes and sites | `routes()`, `deleteRoute(id)`, `callRoute(id, inputs)`, `sites()`, `sessions()`, `forgetSession(host)`, `importSession(host)`: the site's cookies from the node's browser |
+| Routes and sites | `routes()`, `deleteRoute(id)`, `callRoute(id, inputs)`, `sites()`, `sessions()`, `forgetSession(host)`, `importSession(host)`: the site's cookies from the owner's browsers on this machine (Chromium browsers first, then Firefox and Safari) |
 | Agents | `agents()`, `createAgent({ name, capUsdc, days })`, `revokeAgent(index)`, `agentsSpend()` |
 | Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)`, `vaultImport(csv)`: a browser's or password manager's CSV export |
 | Passkeys | `passkeys()`, `passkeyNever(site, never?)`, `passkeyRemove(id)`, `passkeyEnrol(site, { cdp?, minutes? })`, `passkeyUse(site, cdp)` |
