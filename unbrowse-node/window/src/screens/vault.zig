@@ -594,7 +594,7 @@ fn importSession(a: *App, c: *ui.Context) void {
         .cancel = "",
     }) orelse return;
     {
-        const f = look.field(c, "Site", .{ .hint = "The browser the node uses (change it in Settings) is the one read." });
+        const f = look.field(c, "Site", .{ .hint = "Read from your browsers on this computer: Chrome and the other Chromium browsers first, then Firefox and Safari." });
         _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .placeholder = "github.com" });
         f.end();
     }
