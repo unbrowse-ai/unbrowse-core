@@ -54,15 +54,33 @@ class ReleaseOrder(unittest.TestCase):
             return "\n".join(s.get("run", "") for s in steps[:publish])
 
         release = checks("release")
-        self.assertIn('verify-files dist --expected "$FILES" --expected "$PROGRAMS"', release)
+        self.assertIn('verify-files dist --expected "$FILES" --expected "$PROGRAMS" --expected "$INSTALLERS"', release)
         env = next(s["env"] for s in self.jobs["release"]["steps"] if "verify-files" in s.get("run", ""))
         self.assertEqual(env["PROGRAMS"], "${{ needs.platforms.outputs.programs }}")
         self.assertEqual(env["FILES"], "${{ needs.sdks.outputs.files }}")
+        self.assertEqual(env["INSTALLERS"], "${{ needs.installers.outputs.installers }}")
         npm = checks("npm")
         self.assertIn('verify-files dist --expected "$FILES"', npm)
         self.assertIn('verify-files updates --expected "$UPDATES"', npm)
         env = next(s["env"] for s in self.jobs["npm"]["steps"] if "verify-files" in s.get("run", ""))
         self.assertEqual(env["UPDATES"], "${{ needs.pack-updates.outputs.updates }}")
+
+    def test_one_release_carries_every_installer_and_waits_for_its_device_test(self):
+        # One release is the whole download page (Lewis, 2026-11-23: two families of releases, an installer one and a
+        # disk image one, and a site that pointed at an old one). The Windows setup and the Linux packages are packed
+        # into the release beside the Mac disk image, from the archives the machines made, and npm publishes nothing
+        # before all three installed on a fresh machine of their kind.
+        installers = self.jobs["installers"]
+        self.assertIn("platforms", needs(self.jobs, "installers"))
+        packs = "\n".join(s.get("run", "") for s in installers["steps"])
+        self.assertIn("package-windows-installer.sh", packs)
+        self.assertIn("package-linux-deb.sh", packs)
+        self.assertIn("record-files installers --key installers", next(s for s in installers["steps"] if s.get("id") == "files")["run"])
+        self.assertEqual(self.jobs["installer-device-test"]["uses"], "./.github/workflows/installers-device-test.yml")
+        self.assertIn("installers", needs(self.jobs, "installer-device-test"))
+        for job in ("npm", "release"):
+            self.assertIn("installer-device-test", needs(self.jobs, job), f"{job} publishes before the installers installed")
+        self.assertIn("installers", needs(self.jobs, "release"))
 
     def test_the_python_build_tools_install_only_from_hashes(self):
         # The wheels and sdist are built by `build` and the project's backend: installed from pinned hashes, with no

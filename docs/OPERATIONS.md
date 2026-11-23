@@ -150,16 +150,26 @@ the folder is absent.
 | `version` | `blacksmith-2vcpu-ubuntu-2404` | the ref's version and channel, and that npm has every package a release publishes and not yet this version (`npm-preflight.mjs`), so a missing package or a spent version stops the run before anything is built |
 | `programs` | darwin-arm64 `blacksmith-6vcpu-macos-15` (there is no Intel Mac build since 22 November 2026, UNB-224); linux-x64 `blacksmith-4vcpu-ubuntu-2204`; linux-arm64 `blacksmith-4vcpu-ubuntu-2204-arm`; win32-x64 `blacksmith-4vcpu-windows-2025` | `UNBROWSE_RELEASE=1 cargo build --release --locked --bin unbrowse-node --bin unb`, the UI (`bun run build`), the window (`zig build`), the Mac app and dmg, a smoke test |
 | `sdks` | `blacksmith-2vcpu-ubuntu-2404` | signs `manifest.json` (checked against `update.rs`'s key), packs the npm packages and Python wheels (a prerelease's in PEP 440's form, `13.19.0rc7`, `13.20.0.dev9`), and but for staging writes and signs the update metadata (`updates.mjs release`), checked against the root nodes trust |
+| `installers` | `blacksmith-2vcpu-ubuntu-2404` | a production release's, and a dry run's: the Windows setup and the Linux packages, packed from the archives `programs` made (`package-windows-installer.sh`, `package-linux-deb.sh`), and each file's hash recorded |
+| `installer-device-test` | a fresh Mac, Windows machine and Ubuntu (`installers-device-test.yml`) | each installer installed and opened as a person does, the node it starts answering MCP (`DEVICE_TEST_OK`); npm publishes nothing until all three pass |
 | `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>`, then `unbrowse`, under the ref's dist-tag, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has with the same bytes is skipped, so a rerun finishes the job, and one it has with other bytes fails the run |
-| `release` | `blacksmith-2vcpu-ubuntu-2404` | a tag's alone, last, once npm has everything: `gh release create v$VERSION --verify-tag --latest`, with `SHA256SUMS` and stable-named dmgs (`releases/latest/download/Unbrowse-macos-<arch>.dmg`) |
+| `release` | `blacksmith-2vcpu-ubuntu-2404` | a tag's alone, last, once npm has everything: `gh release create v$VERSION --verify-tag --latest`, with `SHA256SUMS` and every installer at a name that stays (`releases/latest/download/{Unbrowse-macos-arm64.dmg,Unbrowse-windows-x64-setup.exe,unbrowse_amd64.deb,unbrowse_arm64.deb}`) |
+
+**One release is the whole download page.** A production release carries the Mac disk image, the Windows setup and the
+Linux packages, and the site, the README and the SDKs link the names that stay (`releases/latest/download/…`), so a
+download link never names a build that stops being the newest one. There is no second, installer-only family of
+releases to keep in step with it, and no draft to publish by hand: a branch that needs the installers proven before a
+tag runs `release.yml` with `dry_run` on its release branch (`gh workflow run release.yml --ref release/X.Y -f
+dry_run=true`), which packs them, installs all three on fresh machines, and publishes nothing.
 
 **Every published file is the one its job made.** The job that makes a file records its SHA-256 as a job output, which
 no later job can change (`artifact-hashes.py record-files`): `platforms` records each program archive, disk image and
-browser program before `sdks` runs any third-party build code, `sdks` records every file it hands on (the sdist and the
-manifest too), and `pack-updates` records `@unbrowse/updates`. `npm` and `release` publish a folder only when its files
-are exactly those, byte for byte (`verify-files`); an artifact replaced in between, or a file nobody recorded, stops the
-run. Packages are also checked against the release-signed inventory (`verify-artifact-manifest.mjs`), and the Python
-build tools are installed from hashes (`.github/scripts/requirements-release.txt`, `pip --require-hashes`).
+browser program before `sdks` runs any third-party build code, `installers` records the Windows setup and the Linux
+packages, `sdks` records every file it hands on (the sdist and the manifest too), and `pack-updates` records
+`@unbrowse/updates`. `npm` and `release` publish a folder only when its files are exactly those, byte for byte
+(`verify-files`); an artifact replaced in between, or a file nobody recorded, stops the run. Packages are also checked
+against the release-signed inventory (`verify-artifact-manifest.mjs`), and the Python build tools are installed from
+hashes (`.github/scripts/requirements-release.txt`, `pip --require-hashes`).
 
 **When a run stops part way.** The GitHub release is the last thing a run makes, so it never names a release npm
 doesn't have, and the run is red.
