@@ -99,6 +99,21 @@ class OpencodeCarriesTheSameJob(unittest.TestCase):
             self.assertIn("token cap (1000 billed tokens)", result["result"])
             self.assertEqual(got.returncode, 1, "a capped run is not a success")
 
+    def test_what_the_child_says_when_it_dies_is_kept(self):
+        """A run that dies before it says anything in JSON — a missing provider, a flag it doesn't know — is exactly the
+        run someone has to diagnose, so its own words go to the log and into the answer, never to /dev/null."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            path = d / "opencode"
+            path.write_text("#!/bin/sh\necho 'provider opencode-go is not configured' >&2\nexit 3\n")
+            path.chmod(path.stat().st_mode | stat.S_IEXEC)
+            got = run({"AGENT_CLI": "opencode", "PATH": f"{d}:{os.environ['PATH']}", "GITHUB_WORKSPACE": str(d)},
+                      ["-p", "x", "--output-format", "json"])
+            self.assertIn("provider opencode-go is not configured", got.stderr, "the child's stderr reaches the log")
+            result = json.loads(got.stdout.strip().splitlines()[-1])
+            self.assertTrue(result["is_error"])
+            self.assertIn("provider opencode-go is not configured", " ".join(result["agent_cli"]["said"]))
+
     def test_a_flag_it_cannot_honour_is_refused_by_name(self):
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
