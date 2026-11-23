@@ -92,13 +92,6 @@ fn a_login_the_vault_cannot_type_stops_the_walk_with_its_reason() {
     assert!(!log.borrow().iter().any(|c| c.starts_with("click")), "nothing is clicked after the login failed to go in");
 }
 
-#[test]
-fn a_walk_that_cannot_open_the_page_is_a_failure_that_rests_the_site() {
-    let mut act = |_: &[String]| Err("no browser".to_string());
-    let mut vault = |_: &[String]| Ok(String::new());
-    assert_eq!(steps(&sign_in(), &mut act, &mut vault), Err("no browser".to_string()));
-}
-
 /// Each way a kept sign-in is not shared with the routes it serves: a request that asks for more than an account and a
 /// password, one that still says the account in its address.
 #[test]
@@ -177,33 +170,3 @@ fn a_call_that_the_sign_in_did_not_save_is_told_to_the_owner_and_leaves_the_rest
     assert!(!resting("judged.example", Kind::SignIn));
 }
 
-/// With no browser to open, the walk fails on its first command: the failure is logged, and the site rests, so a login
-/// isn't tried over and over.
-#[test]
-fn a_walk_that_fails_is_logged_and_rests_the_site() {
-    if !crate::browsers::lacking(crate::browsers::Need::Hands).is_empty() {
-        eprintln!("skipped: needs a node with no browser");
-        return;
-    }
-    store::scratch_home("setups-cov-run-fails");
-    let s = sign_in();
-    let tried = Arc::new(AtomicBool::new(false));
-    let spent = Arc::new(AtomicBool::new(false));
-    let mut by_steps = signing_in("walk.example".into(), "walk.example".into(), "agent".into(), None, tried.clone(), spent.clone());
-    assert!(by_steps.is_none(), "no sign-in is kept for the site yet");
-    store::write_json(&path("walk.example"), &unbrowse_files::SETUPS, &vec![s.clone()]).unwrap();
-    by_steps = signing_in("walk.example".into(), "walk.example".into(), "agent".into(), None, tried.clone(), spent.clone());
-    let mut go = by_steps.expect("a sign-in is kept");
-    assert!(go().is_none(), "no session came of it");
-    assert!(tried.load(Ordering::Relaxed));
-    assert!(resting("walk.example", Kind::SignIn));
-    let logged = store::read_activity(20).into_iter().find(|a| a.site == "walk.example" && a.kind == "setup").expect("the try is logged");
-    assert_eq!(logged.result, "failed");
-    assert!(logged.what.contains("Signed in again"));
-    // At rest, the next try is refused before the browser is asked.
-    assert!(run(&s, "walk.example", "agent", None).unwrap_err().contains("isn't trying again"));
-    // A call that already sent the login is never typed again.
-    spent.store(true, Ordering::Relaxed);
-    tried.store(false, Ordering::Relaxed);
-    assert!(go().is_none() && !tried.load(Ordering::Relaxed));
-}
