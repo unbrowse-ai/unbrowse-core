@@ -202,7 +202,7 @@ def _pr_autofix_problems(text):
             if re.search(r"git\s+push\b[^\n]*(?:\s--force|\s-f\b|\s\+)", run_text):
                 problems.append(f"job {name}: a push that can overwrite the author's")
             env = st.get("env") or {}
-            holds = any(re.search(r"secrets\.(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)", str(v)) for v in env.values())
+            holds = any(re.search(r"secrets\.(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|OPENCODE_API_KEY)", str(v)) for v in env.values())
             # The model runs through the CLI itself or through `.github/scripts/agent_cli.py`, which passes the same
             # argv on; the rules below are about what the model may do, so both forms are the agent.
             if holds and re.search(r'(?:\.bin/claude|agent_cli\.py)"?\s+-p\b', run_text):
@@ -218,7 +218,7 @@ def _pr_autofix_problems(text):
         for st in steps:
             env = (st.get("env") or {}) if isinstance(st, dict) else {}
             run_text = str(st.get("run", "")) if isinstance(st, dict) else ""
-            if any(re.search(r"secrets\.(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)", str(v)) for v in env.values()):
+            if any(re.search(r"secrets\.(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|OPENCODE_API_KEY)", str(v)) for v in env.values()):
                 # The model may be asked through the CLI itself or through `.github/scripts/agent_cli.py`, which
                 # takes the same argv and execs that CLI unless AGENT_CLI=opencode: the credential still belongs only to
                 # the step that runs the model.
