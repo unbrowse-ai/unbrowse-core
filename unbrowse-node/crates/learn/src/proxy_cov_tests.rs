@@ -13,7 +13,9 @@ fn browser_says(bytes: Vec<u8>) -> (Option<(String, u16)>, Vec<u8>) {
     let client = std::thread::spawn(move || {
         let mut s = std::net::TcpStream::connect(at).unwrap();
         s.write_all(&bytes).unwrap();
-        s.shutdown(std::net::Shutdown::Write).unwrap();
+        // The proxy may already have refused and closed with bytes unread (a reset): then there is no write side left
+        // to end (macOS says `NotConnected`), and what was answered is still read below.
+        let _ = s.shutdown(std::net::Shutdown::Write);
         let mut answered = Vec::new();
         let _ = s.read_to_end(&mut answered);
         answered
