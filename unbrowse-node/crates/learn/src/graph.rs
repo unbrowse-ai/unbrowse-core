@@ -641,9 +641,14 @@ impl Door {
         let gated = trace.exchanges.iter().find(|e| {
             let refused = e.is_refused() && e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site));
             let challenge = crate::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url);
-            (refused || challenge) && Door::kind_of(e).is_some()
+            (refused || challenge) && e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site))
         })?;
-        let kind = Door::kind_of(gated).or_else(|| trace.exchanges.iter().find_map(Door::kind_of))?;
+        // A check carries a vendor's mark or it doesn't. One that serves itself — a page that only runs its own code to
+        // let a caller in — has none, and is still a door: `Unknown`, earned by that code (`Earn::Recompute`, as the
+        // kind is not device-bound). A bare refusal carries no page to run, and stays the site's own answer.
+        let kind = Door::kind_of(gated)
+            .or_else(|| trace.exchanges.iter().find_map(Door::kind_of))
+            .or(if gated.is_refused() { None } else { Some(DoorKind::Unknown) })?;
         Some(Door { at: Some(gated.url.to_string()), ..Door::classified(trace, kind) })
     }
 
