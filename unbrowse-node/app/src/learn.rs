@@ -1185,14 +1185,22 @@ pub fn with_other_pages(url: &str, found: Vec<(String, String)>, others: &[Strin
 
 /// Clef, the decision model, when this machine has a key for it: `TYPESAFE_API_KEY`, else the Keychain item
 /// `network.unbrowse.clef` / `api-key` (add it with `security add-generic-password -s network.unbrowse.clef -a api-key -w`).
+/// A test reads only `TYPESAFE_API_KEY`, never the machine's Keychain: a Mac that holds the owner's key would otherwise
+/// put a remote model behind every pick a test checks, the way `store::test_home` keeps a test out of `~/.unbrowse`.
 fn clef() -> Option<unbrowse_learn::judge::TypesafeJudge> {
-    let key = std::env::var("TYPESAFE_API_KEY")
-        .ok()
-        .or_else(|| {
-            let item = keyring::Entry::new("network.unbrowse.clef", "api-key").ok()?;
-            unbrowse_core::keystore::retrying(|| item.get_password()).ok()
-        })?;
+    let key = std::env::var("TYPESAFE_API_KEY").ok().or_else(clef_from_keychain)?;
     Some(unbrowse_learn::judge::TypesafeJudge::new(key.trim()))
+}
+
+#[cfg(not(test))]
+fn clef_from_keychain() -> Option<String> {
+    let item = keyring::Entry::new("network.unbrowse.clef", "api-key").ok()?;
+    unbrowse_core::keystore::retrying(|| item.get_password()).ok()
+}
+
+#[cfg(test)]
+fn clef_from_keychain() -> Option<String> {
+    None
 }
 
 /// Keeps candidate `index` of a walk as a route named `what`.
@@ -12576,6 +12584,17 @@ $(document).ready(function() {
     /// A call that hands on the page's whole path as one value (`path=/search`: an ad slot saying where it shows) and
     /// answers with the same word reports the page's address: the site's route word stays a route word, never an input
     /// the page was asked for.
+    /// A test's decision model is only the one its environment names: the machine's Keychain item is the owner's, and a
+    /// Mac runner that held it put a remote model behind the picks four learn tests check (staging, 23 November 2026).
+    #[test]
+    fn a_test_never_takes_the_decision_model_from_the_machines_keychain() {
+        if std::env::var("TYPESAFE_API_KEY").is_ok() {
+            return;
+        }
+        assert!(clef_from_keychain().is_none());
+        assert!(clef().is_none(), "no TYPESAFE_API_KEY, so no decision model");
+    }
+
     #[test]
     fn the_page_path_handed_on_whole_is_no_input() {
         if std::env::var("TYPESAFE_API_KEY").is_ok() {
