@@ -7269,3 +7269,7 @@ mod client_state_tests {
         assert!(free.allows(&at("https://collector.example.net/x")).is_ok());
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "client_cov_tests.rs"]
+mod client_cov_tests;
