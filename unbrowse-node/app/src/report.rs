@@ -2374,3 +2374,7 @@ mod tests {
         assert_eq!((reply["report"].clone(), reply["why"].clone()), (json!("refused"), json!("field not allowed: cookie")));
     }
 }
+
+#[cfg(test)]
+#[path = "report_cov_tests.rs"]
+mod report_cov_tests;
