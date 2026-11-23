@@ -428,7 +428,7 @@ CONTRIBUTING.md ("Branches and releases") says how each branch releases.
 Lewis, 18 November 2026: port poteto's workflow (pstack's Autopilot-full) so agents merge their own PRs, with the rules
 held by `/contract`, not by prose. The gate is `~/.claude/skills/self-merge` (`pr-gate`, on PATH); setting it up on a
 repo is the `autopilot` skill. This repo's additions to the gate's policy are in `.github/self-merge.json`. It was
-proven first on `lekt9/client-b-ops` (#22, #23, #24 merged through it).
+proven first on a client operations repo (three PRs merged through it).
 
 - **Agents never run a merge, approve a PR, or edit branch rules here.** Standing `/contract` guards in every
   checkout's `.claude/contracts.jsonl` (worktrees inherit their main checkout's) refuse `gh pr merge`, the merge API,
