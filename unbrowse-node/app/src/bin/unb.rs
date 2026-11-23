@@ -46,6 +46,18 @@
 //!                                           `--client` (any), what the app's Connect or `connect --client` changed
 //!   unb grant [<n> | first]                 let agent `n` (else the node's first key) be used by a client on this
 //!                                           machine: the owner is asked once, and the yes is kept as its grant
+//!   unb install [--skill] [--commands] [--dry-run]
+//!                                           the agent skill, where the agent apps on this machine read skills, and the
+//!                                           commands on the PATH (`~/.local/bin`), as the app puts them in place on its
+//!                                           first run: dragging a disk image in runs no code of its own
+//!   unb skill [dir]                         the skill alone, into that folder (default: every agent found here); what
+//!                                           was there that Unbrowse didn't write is kept beside it, never deleted
+//!   unb where                               where the programs run from, and which are there
+//!   unb app                                 the window, which starts the node when none is running
+//!   unb start [<words>…]                    the node, with these words (`unbrowse start --from <tag>`)
+//!
+//! `unbrowse` is this same program under the name a person types, which the install links: the words above are its own,
+//! and any other word is one of the node's commands, run by the node (`unbrowse vault …`, `unbrowse update`).
 //!   unb mcp [--agent <index|first>]         the node's MCP server over stdio, for an agent host to start: the agent's
 //!                                           token is read from its grant (`unb grant`), never a command line or
 //!                                           config, and each message goes to the node signed with it. A node on this
@@ -75,10 +87,16 @@ mod legacy;
 mod migrate;
 #[path = "../connect.rs"]
 mod connect;
+#[path = "../install.rs"]
+#[allow(dead_code)]
+mod install;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let base = std::env::var("UNBROWSE_NODE").unwrap_or_else(|_| "http://127.0.0.1:7788".into());
+    if let Some(code) = own(&args) {
+        return code;
+    }
     if args.first().map(String::as_str) == Some("connect") {
         return connect(&base, &args[1..]);
     }
@@ -136,7 +154,7 @@ fn main() -> ExitCode {
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|web|connect_site <host>] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|tools|web|connect_site <host>] | unb install [--skill] [--commands] [--dry-run] | unb skill [dir] | unb where | unb app | unb start [<words>…] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = client(WAIT);
@@ -1020,14 +1038,173 @@ fn waiting_on_owner(health: &Value) -> Option<&str> {
     health["checks"]["network"]["detail"].as_str()?.strip_prefix("waiting: ")
 }
 
+/// The program as it really is on disk: through the links the install made (`~/.local/bin/unbrowse` is the app's `unb`),
+/// so the programs beside it are the ones of the install that made them, not the links pointing back at it.
+fn program_path() -> std::path::PathBuf {
+    std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(&p).ok()).unwrap_or_default()
+}
+
 /// `unbrowse-node`: beside this program (the app bundle and the npm platform package keep them together), else on PATH.
 fn node_program() -> std::path::PathBuf {
     let name = if cfg!(windows) { "unbrowse-node.exe" } else { "unbrowse-node" };
-    std::env::current_exe()
-        .ok()
-        .and_then(|me| me.parent().map(|d| d.join(name)))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| std::path::PathBuf::from(name))
+    let beside = program_path().parent().map(|d| d.join(name));
+    beside.filter(|p| p.exists()).unwrap_or_else(|| std::path::PathBuf::from(name))
+}
+
+/// The folder this program runs from: the app's `Contents/MacOS`, or the platform package's `bin`, where the node is
+/// beside it (the install links the commands at the programs there).
+fn programs_dir() -> std::path::PathBuf {
+    program_path().parent().map(|d| d.to_path_buf()).unwrap_or_default()
+}
+
+/// The words that are this program's own, which `unbrowse` passes on here rather than to the node. Everything else typed
+/// as `unbrowse` is one of the node's commands (`unbrowse vault …`, `unbrowse update`).
+const OWN_WORDS: &[&str] = &[
+    "do", "search", "call", "browse", "challenge", "open", "logins", "whoami", "report", "judge", "connect", "grant", "mcp", "setup", "install", "skill", "where", "app", "start",
+];
+
+/// Whether this program was run as `unbrowse`, the name a person types, rather than `unb`.
+fn named(program: &str) -> bool {
+    std::path::Path::new(program).file_name().map(|n| n == "unbrowse").unwrap_or(false)
+}
+
+/// The half of an install nobody types first: the app, the node, where the programs are, the skill, and the install
+/// itself. `install.rs` puts `unbrowse` on the PATH as this same program under that name, so one binary answers both.
+fn own(args: &[String]) -> Option<ExitCode> {
+    own_named(&std::env::args().next().unwrap_or_default(), args)
+}
+
+fn own_named(program: &str, args: &[String]) -> Option<ExitCode> {
+    let Some(word) = args.first().map(String::as_str) else {
+        return named(program).then(own_usage);
+    };
+    if named(program) && matches!(word, "help" | "--help" | "-h") {
+        return Some(own_usage());
+    }
+    match word {
+        "app" => Some(open_app()),
+        "start" => Some(run_node(&args[1..])),
+        "where" => Some(where_it_is()),
+        "install" => Some(install(&args[1..])),
+        "skill" => Some(skill(&args[1..])),
+        _ if named(program) && !OWN_WORDS.contains(&word) => Some(run_node(args)),
+        _ => None,
+    }
+}
+
+/// What `unbrowse` alone says: the words it answers itself, and where the rest go.
+fn own_usage() -> ExitCode {
+    println!(
+        "usage: unbrowse app | unbrowse start [--from <tag>] | unbrowse install [--skill] [--commands] [--dry-run] | unbrowse skill [dir] | unbrowse where\n\
+         \x20      unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words] | unbrowse call <id> [name=value …]\n\
+         \x20      unbrowse connect | unbrowse mcp [--agent <n|first>] | unbrowse agent new | unbrowse vault … | unbrowse session …\n\
+         \x20      unbrowse update [channel …] | unbrowse restart | unbrowse share … | unbrowse sign-in … | unbrowse browser …\n\
+         The node's own commands are read by the node, so every word the node takes is an unbrowse command too."
+    );
+    ExitCode::SUCCESS
+}
+
+/// Runs the node with these words, as it would be run by its own name.
+fn run_node(args: &[String]) -> ExitCode {
+    run_node_at(&node_program(), args)
+}
+
+fn run_node_at(program: &std::path::Path, args: &[String]) -> ExitCode {
+    match std::process::Command::new(program).args(args).status() {
+        Ok(s) => ExitCode::from(s.code().unwrap_or(1).clamp(0, 255) as u8),
+        Err(e) => {
+            eprintln!("unbrowse: can't run {}: {e}", program.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `unbrowse app`: the window, which starts the node when none is running. Inside an app bundle the bundle is opened (a
+/// running one comes to the front, rather than a second one failing to start a second node); elsewhere the window beside
+/// the programs is run.
+fn open_app() -> ExitCode {
+    open_app_at(&programs_dir())
+}
+
+fn open_app_at(dir: &std::path::Path) -> ExitCode {
+    let bundle = dir.parent().and_then(|contents| contents.parent()).filter(|p| p.extension().map(|e| e == "app").unwrap_or(false));
+    let mut cmd = match (&bundle, cfg!(target_os = "macos")) {
+        (Some(b), true) => {
+            let mut c = std::process::Command::new("open");
+            c.arg(b);
+            c
+        }
+        _ => {
+            let window = dir.join(if cfg!(windows) { "unbrowse-window.exe" } else { "unbrowse-window" });
+            std::process::Command::new(window)
+        }
+    };
+    match cmd.status() {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        Ok(s) => ExitCode::from(s.code().unwrap_or(1).clamp(0, 255) as u8),
+        Err(e) => {
+            eprintln!("unbrowse: can't open the app: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `unbrowse where`: where the programs run from, and which of them are there.
+fn where_it_is() -> ExitCode {
+    let dir = programs_dir();
+    println!("{}", dir.display());
+    for name in ["unbrowse-node", "unb", "unbrowse-window", "agent-browser"] {
+        let p = dir.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
+        println!("{} {}", if p.is_file() { "here " } else { "absent" }, p.display());
+    }
+    ExitCode::SUCCESS
+}
+
+/// `unb install [--skill] [--commands] [--dry-run]`: what the app does on first run, from a shell.
+fn install(args: &[String]) -> ExitCode {
+    let dry = args.iter().any(|a| a == "--dry-run");
+    let parts = install::Parts {
+        skill: !args.iter().any(|a| a == "--commands"),
+        commands: !args.iter().any(|a| a == "--skill"),
+    };
+    for a in args {
+        if !matches!(a.as_str(), "--skill" | "--commands" | "--dry-run") {
+            eprintln!("usage: unb install [--skill] [--commands] [--dry-run]");
+            return ExitCode::from(2);
+        }
+    }
+    let done = install::run(&legacy::Machine::here(""), &programs_dir(), parts, dry);
+    println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
+    println!("{}", done.said());
+    if done.skill.is_empty() && done.commands.is_empty() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+/// `unb skill [dir]`: the agent skill into that folder (default: every agent found on this machine), as `unbrowse skill`
+/// and the npm install's `postinstall` do.
+fn skill(args: &[String]) -> ExitCode {
+    let dry = args.iter().any(|a| a == "--dry-run");
+    match args.iter().find(|a| !a.starts_with("--")) {
+        Some(dir) => match install::install_into(std::path::Path::new(dir), dry) {
+            Ok(p) => {
+                println!("{}", serde_json::to_string_pretty(&p).unwrap_or_default());
+                if let Some(kept) = &p.kept {
+                    println!("kept what was at {} as {}, as it was", p.at.display(), kept.display());
+                }
+                println!("the unbrowse skill is in {}", p.at.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("unb: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        None => {
+            let done = install::run(&legacy::Machine::here(""), &programs_dir(), install::Parts { skill: true, commands: false }, dry);
+            println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
+            println!("{}", done.said());
+            ExitCode::SUCCESS
+        }
+    }
 }
 
 /// Where a node started from here writes its output: the same file the window's node writes.
