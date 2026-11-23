@@ -1432,19 +1432,27 @@ pub fn session_of(site: &str) -> String {
 /// The longest a Unix socket's path may be (`sun_path` less its terminating NUL, on macOS the shorter).
 const SOCKET_PATH_MAX: usize = 103;
 
-/// `name` cut to fit, with its socket, in a folder whose path is `dir` bytes long: its head, `-`, and 12 hex digits of
-/// the whole name's SHA-256. Unchanged when it fits, or when the folder leaves no room for even a cut one.
+/// `name` cut to fit, with its socket, in a folder whose path is `dir` bytes long: `-`, as many of 12 hex digits of
+/// the whole name's SHA-256 as the room allows, and as much of the name's head before it. Unchanged when it fits, or
+/// when the folder leaves no room for even a `-` and one hex digit.
 fn fitted(name: String, dir: usize) -> String {
     use sha2::Digest;
     let room = SOCKET_PATH_MAX.saturating_sub(dir + "/".len() + ".sock".len());
     const HASH: usize = 12;
-    let head = room.saturating_sub(HASH + 1);
-    if name.len() <= room || head < "browse_".len() + 1 {
+    // One byte for the `-` and one for the hash at the least: any less and two long names would share one session.
+    if name.len() <= room || room < 3 {
         return name;
     }
     let hash = sha2::Sha256::digest(name.as_bytes());
     let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{}-{}", &name[..head], &hex[..HASH])
+    // A short room keeps the hash as long as it can and takes the cut out of the head: the hash is what keeps two long
+    // names apart, and the head is there to be read.
+    let tail = HASH.min(room - 1);
+    let mut head = room - tail - 1;
+    while !name.is_char_boundary(head) {
+        head -= 1;
+    }
+    format!("{}-{}", &name[..head], &hex[..tail])
 }
 
 /// The site spelled out as a session name, before it is fitted to its socket.
@@ -2778,8 +2786,9 @@ fn sockets() -> PathBuf {
     store::home().join("browser")
 }
 
-/// Where a site's running browser answers: its socket, or on Windows the file holding its port on 127.0.0.1.
-fn door(site: &str) -> PathBuf {
+/// Where a site's running browser answers: its socket, or on Windows the file holding its port on 127.0.0.1. The one
+/// reader of that path, so a test that puts a browser behind it binds where the node looks.
+pub(crate) fn door(site: &str) -> PathBuf {
     sockets().join(format!("{}.{}", session_of(site), if cfg!(windows) { "port" } else { "sock" }))
 }
 
@@ -4535,6 +4544,29 @@ mod tests {
         assert_eq!(names[0], fitted(spelled(hosts[0]), long_home), "the same site, the same session");
         // A folder with no room even for a cut name leaves the name whole, for the browser to say why.
         assert_eq!(fitted(spelled(hosts[0]), 100), spelled(hosts[0]));
+    }
+
+    /// UNB-208: the room a socket gets can be smaller than the hash `fitted` would like, and a site still has to get a
+    /// browser. A home that leaves nine bytes (macOS's `/var/folders/…` temp folder under a scratch name did) binds,
+    /// and two long sites still get two sockets.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_that_leaves_a_socket_nine_bytes_still_binds_it() {
+        let stem = format!("/tmp/ub-fits-{}", std::process::id());
+        let home = PathBuf::from(format!("{stem}{}", "x".repeat(80 - stem.len())));
+        assert_eq!(home.as_os_str().len(), 80, "a home that leaves the socket nine bytes");
+        std::fs::create_dir_all(home.join("browser")).unwrap();
+        store::use_home(&home);
+        let site = "challenge-look-asks.example";
+        let name = session_of(site);
+        assert_eq!(name.len(), 9, "{name}");
+        assert!(home.join("browser").join(format!("{name}.sock")).as_os_str().len() <= SOCKET_PATH_MAX, "{name}");
+        let other = session_of("challenge-look-asks.example.co.uk");
+        assert_ne!(other, name, "two long sites, two sessions");
+        for site in [site, "challenge-look-asks.example.co.uk"] {
+            std::os::unix::net::UnixListener::bind(door(site)).expect("the socket fits the home");
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Two sites never share a browser: whatever separates their names separates their sessions, and so their

@@ -84,9 +84,9 @@ fn methods(heard: &Heard) -> Vec<String> {
 #[cfg(unix)]
 fn browser_for(site: &str, session: &str, ws: &str) {
     use std::io::{BufRead, Write};
-    let dir = crate::store::home().join("browser");
-    std::fs::create_dir_all(&dir).unwrap();
-    let listener = std::os::unix::net::UnixListener::bind(dir.join(format!("{}.sock", crate::browse::session_of(site)))).unwrap();
+    let path = crate::browse::door(site);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
     let (ws, tab) = (ws.to_string(), crate::browse::tab_of(session));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
