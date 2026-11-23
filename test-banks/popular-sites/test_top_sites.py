@@ -2,6 +2,10 @@
 run_bank.py makes of a site with no search. No network: every page and every node is a table here."""
 
 import json
+import os
+import shutil
+import socket
+import subprocess
 import tempfile
 import time
 import unittest
@@ -403,6 +407,98 @@ class Report(unittest.TestCase):
         self.assertEqual(got["counts"]["right"], 1)
         self.assertEqual(got["seconds"]["total"], 42)
         self.assertEqual(got["memory"]["0"]["peak_mb"], 1800)
+
+
+# A stand-in for a debug node with no browser, as on a runner with no Chrome installed: it answers health, says an agent
+# key, and fetches a browser only once asked to (`download_browser`), as a node does since the browser became an
+# add-on. It answers compact JSON, as the node (serde) does. MODE is "fetch" (the fetch ends with a browser at CHROME) or "fail" (it ends with the node's error).
+NO_BROWSER_NODE = r"""#!/bin/sh
+if [ "$1 $2" = "agent new" ]; then echo 'made agent 1: its key is `unbrowse-node agent token 1`'; exit 0; fi
+if [ "$1 $2 $3" = "agent token 1" ]; then echo "unb_fake_token_for_tests"; exit 0; fi
+if [ "$1" = agent ]; then exit 1; fi
+echo stand-in-owner > "$UNBROWSE_HOME/owner.token"
+exec /usr/bin/python3 -c '
+import http.server, json, os
+port = json.load(open(os.environ["UNBROWSE_HOME"] + "/settings.json"))["api_port"]
+asked = []
+class Node(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.reply(b"")
+    def do_POST(self):
+        cmd = self.path.rsplit("/", 1)[-1]
+        open("ASKED", "a").write(cmd + "\n")
+        if cmd == "download_browser":
+            asked.append(cmd)
+        fetching = len(asked) > 0 and cmd == "download_browser"
+        done = len(asked) > 0 and not fetching
+        using = "CHROME" if done and "MODE" == "fetch" else None
+        error = "downloading Chrome for Testing: no route to the download host" if done and "MODE" == "fail" else None
+        self.reply(json.dumps({"using": using, "chosen": None, "found": [], "downloading": fetching, "download_error": error,
+                               "program": "/x/guard-browser", "state": "present" if using else "missing", "fetch": True}, separators=(",", ":")).encode())
+    def reply(self, body):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *_):
+        pass
+http.server.HTTPServer(("127.0.0.1", port), Node).serve_forever()
+'
+"""
+
+
+@unittest.skipUnless(Path("/usr/bin/python3").exists(), "the stand-in node runs under /usr/bin/python3")
+@unittest.skipIf(Path("/Applications/Google Chrome.app").exists(), "scratch-node.sh takes the Chrome installed here")
+class ScratchNodeWithNoChrome(unittest.TestCase):
+    """scratch-node.sh on a machine with no Chrome, as Lewis's runners are: the node is asked to fetch one."""
+
+    def start(self, mode):
+        folder = Path(tempfile.mkdtemp(prefix="snc"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        chrome = folder / "fetched-chrome"
+        chrome.write_text("#!/bin/sh\n")
+        chrome.chmod(0o755)
+        node = folder / "target" / "debug" / "unbrowse-node"
+        node.parent.mkdir(parents=True)
+        node.write_text(NO_BROWSER_NODE.replace("ASKED", str(folder / "asked")).replace("CHROME", str(chrome)).replace("MODE", mode))
+        node.chmod(0o755)
+        signing = folder / "signing"
+        signing.write_text("#!/bin/sh\nexit 0\n")
+        signing.chmod(0o755)
+        # The caller's path holds the tools the script uses and no Chrome, whatever this machine has installed.
+        bin_dir = folder / "bin"
+        bin_dir.mkdir()
+        for tool in ("sh", "env", "curl", "sed", "cat", "mkdir", "chmod", "dirname", "sleep", "kill", "head", "grep", "nohup", "tail", "printf", "rm"):
+            found = shutil.which(tool)
+            if found:
+                (bin_dir / tool).symlink_to(found)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        run = folder / "run"
+        done = subprocess.run([str(bin_dir / "sh"), str(HERE / "scratch-node.sh"), str(run)], capture_output=True, text=True, timeout=120,
+                              env={"PATH": str(bin_dir), "PORT": str(port), "NODE": str(node), "BROWSER_PROGRAM": str(signing), "SIGNING_PROGRAM": str(signing)})
+        pid = run / "node.pid"
+        self.addCleanup(lambda: pid.exists() and subprocess.run(["kill", pid.read_text().strip()], check=False))
+        asked = (folder / "asked").read_text().split() if (folder / "asked").exists() else []
+        return done, run, chrome, asked
+
+    def test_a_node_with_no_browser_is_asked_to_fetch_one_and_browses_through_it(self):
+        # Regression (UNB-260 local pilot, 22 Nov 2026): the node fetches nothing when it starts, and the script only
+        # read the node's browser view, so every worker waited ten minutes and stopped with "the scratch node has no browser".
+        done, run, chrome, asked = self.start("fetch")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"browsing through {chrome}", done.stdout)
+        self.assertEqual(asked.count("download_browser"), 1, asked)
+        self.assertEqual(json.loads((run / "home" / "node" / "browser.json").read_text())["path"], str(run / "guard-chrome"))
+        self.assertIn(f'exec "{chrome}"', (run / "guard-chrome").read_text(), "the fetched Chrome runs behind the guard")
+
+    def test_a_fetch_that_fails_says_why_at_once(self):
+        started = time.monotonic()
+        done, _, _, _ = self.start("fail")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("no route to the download host", done.stderr)
+        self.assertLess(time.monotonic() - started, 60, "the node's own error ends the wait, not the ten-minute limit")
 
 
 if __name__ == "__main__":
