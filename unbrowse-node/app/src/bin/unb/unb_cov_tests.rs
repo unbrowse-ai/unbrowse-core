@@ -361,3 +361,40 @@ fn the_window_and_the_node_are_run_beside_this_program_or_said_to_be_missing() {
     assert_eq!(run_node_at(std::path::Path::new("/usr/bin/true"), &words(&[])), ExitCode::SUCCESS);
     let _ = std::fs::remove_dir_all(&empty);
 }
+
+/// The window beside the programs is run, and its exit is `unbrowse app`'s: a window that opens is success, one that
+/// fails passes its code on.
+#[cfg(unix)]
+#[test]
+fn the_window_beside_the_programs_is_run_and_its_exit_is_the_apps() {
+    let dir = std::env::temp_dir().join(format!("unb-window-{}", std::process::id()));
+    for (program, code) in [("/usr/bin/true", ExitCode::SUCCESS), ("/usr/bin/false", ExitCode::from(1))] {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(program, dir.join("unbrowse-window")).unwrap();
+        assert_eq!(open_app_at(&dir), code, "{program}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `skill <dir>` keeps what the owner had at that name beside the skills folder, as it was, and says where; a folder
+/// that can't be made is said, and the command fails.
+#[test]
+fn skill_into_a_folder_keeps_the_owners_copy_and_says_a_folder_it_cant_make() {
+    let base = std::env::temp_dir().join(format!("unb-skill-kept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let to = base.join("skills").join("unbrowse");
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(to.join("SKILL.md"), "the owner's own skill").unwrap();
+    assert_eq!(own_named("/x/unb", &words(&["skill", &to.to_string_lossy()])), Some(ExitCode::SUCCESS));
+    assert_eq!(std::fs::read_to_string(to.join("SKILL.md")).unwrap(), install::SKILL);
+    let kept: Vec<_> = std::fs::read_dir(base.join("unbrowse-kept")).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(std::fs::read_to_string(kept[0].join("SKILL.md")).unwrap(), "the owner's own skill");
+    let file = base.join("a-file");
+    std::fs::write(&file, "not a folder").unwrap();
+    let under = file.join("unbrowse");
+    assert_eq!(own_named("/x/unb", &words(&["skill", &under.to_string_lossy()])), Some(ExitCode::FAILURE));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "not a folder");
+    let _ = std::fs::remove_dir_all(&base);
+}

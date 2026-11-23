@@ -4238,7 +4238,12 @@ fn install_now() {
         .and_then(|p| std::fs::canonicalize(&p).ok())
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_default();
-    let done = install::run(&legacy::Machine::here(""), &programs, install::Parts::ALL, false);
+    install_on(&legacy::Machine::here(""), &programs);
+}
+
+/// `install_now` on machine `m`, with the programs in `programs`.
+fn install_on(m: &legacy::Machine, programs: &std::path::Path) {
+    let done = install::run(m, programs, install::Parts::ALL, false);
     eprintln!("unbrowse-node: {}", done.said());
     if done.skipped.is_some() {
         return;

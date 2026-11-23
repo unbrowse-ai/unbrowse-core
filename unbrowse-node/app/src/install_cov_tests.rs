@@ -203,3 +203,126 @@ fn a_program_of_its_own_at_a_commands_name_is_left_as_it_is() {
     assert_eq!(read_at(&here.home.join(".local/bin/unb")), "#!/bin/sh\n", "not taken away by a link to itself");
     assert!(placed.iter().find(|p| p.what == "unb").is_some_and(|p| !p.changed));
 }
+
+/// What a run says names each part as it stands: no agent that reads skills, commands already on the PATH (no line
+/// added), why a part was left undone, and the note on anything left as it was.
+#[test]
+fn what_a_run_says_names_what_it_left_and_why() {
+    let placed = |what: &str, note: Option<&str>| Placed { what: what.into(), at: PathBuf::from("/x"), kept: None, changed: false, note: note.map(String::from) };
+    let done = Done {
+        commands: vec![placed("unb", Some("a program of its own is there, so it is left as it is")), placed("unbrowse", None)],
+        path_file: Some(placed("PATH", None)),
+        skipped: Some("a folder only the owner can make".into()),
+        ..Done::default()
+    };
+    let said = done.said();
+    assert!(said.starts_with("no agent on this computer reads skills; "), "{said}");
+    assert!(said.contains("unb, unbrowse are on your PATH;") && !said.contains("one line added"), "{said}");
+    assert!(said.contains("; a folder only the owner can make"), "{said}");
+    assert!(said.contains("unb: a program of its own is there"), "{said}");
+    assert!(!said.contains("dry run"), "{said}");
+}
+
+/// The skill's hash is the SHA-256 of the skill this program carries, as hex: what the settings keep so a start knows
+/// the skill in place is this build's.
+#[test]
+fn the_skill_hash_is_the_sha256_of_the_skill_carried() {
+    let hash = skill_hash();
+    assert_eq!(hash, hex::encode(Sha256::digest(SKILL.as_bytes())));
+    assert_eq!(hash.len(), 64);
+}
+
+/// With no `date` to ask, the stamp is UTC worked out here: a unix time read as its calendar date and time, across a
+/// leap day and before 1970.
+#[test]
+fn a_stamp_without_a_date_program_is_utc_worked_out_here() {
+    assert_eq!(civil(0), (1970, 1, 1, 0, 0, 0));
+    assert_eq!(civil(951_782_400), (2000, 2, 29, 0, 0, 0));
+    assert_eq!(civil(1_000_000_000), (2001, 9, 9, 1, 46, 40));
+    assert_eq!(civil(-1), (1969, 12, 31, 23, 59, 59));
+    let said = stamp_by("no-such-date-program-unbrowse");
+    assert_eq!(said.len(), 14, "{said}");
+    assert!(said.chars().all(|c| c.is_ascii_digit()), "{said}");
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let (y, mo, d, ..) = civil(secs);
+    let today = format!("{y:04}{mo:02}{d:02}");
+    let (y, mo, d, ..) = civil(secs - 60);
+    let a_minute_ago = format!("{y:04}{mo:02}{d:02}");
+    assert!(said.starts_with(&today) || said.starts_with(&a_minute_ago), "{said} on {today}");
+}
+
+/// A second thing kept in the same second never takes the first one's name: it gets the next number after it.
+#[test]
+fn a_second_copy_kept_in_the_same_second_gets_a_name_of_its_own() {
+    let (_s, m) = machine("collide", &[]);
+    let to = m.home.join(".claude/skills/unbrowse");
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(to.join("SKILL.md"), "the owner's own skill").unwrap();
+    let kept = m.home.join(".claude").join(KEPT);
+    loop {
+        let s = stamp();
+        std::fs::create_dir_all(kept.join(format!("unbrowse.before-unbrowse-{s}"))).unwrap();
+        let got = kept_beside(&to, true).unwrap().expect("there is something to keep");
+        if stamp() == s {
+            assert_eq!(got, kept.join(format!("unbrowse.before-unbrowse-{s}-1")));
+            break;
+        }
+    }
+    assert_eq!(read_at(&to.join("SKILL.md")), "the owner's own skill", "a dry run moves nothing");
+}
+
+/// The PATH line added to a file whose last line has no line end starts on a line of its own, and what was there is
+/// left as it was.
+#[test]
+fn a_path_line_after_a_last_line_with_no_end_starts_on_its_own_line() {
+    let (_s, m) = machine("noend", &[]);
+    for f in [".zprofile", ".bash_profile", ".profile", ".config/fish/config.fish"] {
+        let at = m.home.join(f);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, "export X=1").unwrap();
+    }
+    let p = ensure_path(&m.home, false).unwrap();
+    assert!(p.changed);
+    let after = read_at(&p.at);
+    assert!(after.starts_with("export X=1\n\n# Unbrowse's commands\n"), "{after:?}");
+}
+
+/// A skills folder that can't be made (a file is at its name) leaves the skill undone and says why; the file is kept.
+#[test]
+fn a_skills_folder_that_cant_be_made_is_said_and_the_file_there_kept() {
+    let (_s, m) = machine("noskills", &["claude"]);
+    std::fs::create_dir_all(m.home.join(".claude")).unwrap();
+    std::fs::write(m.home.join(".claude/skills"), "a file of the owner's").unwrap();
+    let done = run(&m, &m.programs[0], Parts { skill: true, commands: false }, false);
+    assert!(done.skill.is_empty(), "{done:?}");
+    assert!(done.skipped.as_deref().unwrap_or_default().contains("skills"), "{done:?}");
+    assert_eq!(read_at(&m.home.join(".claude/skills")), "a file of the owner's");
+}
+
+/// Commands that can't be linked (a file is where their folder goes) are said, and no PATH line is added for them.
+#[cfg(unix)]
+#[test]
+fn commands_that_cant_be_linked_are_said_and_add_no_path_line() {
+    let (_s, m) = machine("nobin", &[]);
+    std::fs::create_dir_all(m.home.join(".local")).unwrap();
+    std::fs::write(m.home.join(".local/bin"), "a file of the owner's").unwrap();
+    let done = run(&m, &m.programs[0], Parts { skill: false, commands: true }, false);
+    assert!(done.commands.is_empty(), "{done:?}");
+    assert!(done.path_file.is_none(), "{done:?}");
+    assert!(done.skipped.is_some(), "{done:?}");
+    assert_eq!(read_at(&m.home.join(".local/bin")), "a file of the owner's");
+}
+
+/// A PATH line that can't be written (a folder is where the shell's file goes) is said; the commands are still linked.
+#[cfg(unix)]
+#[test]
+fn a_path_line_that_cant_be_written_is_said() {
+    let (_s, m) = machine("nopath", &[]);
+    for f in [".zprofile", ".bash_profile", ".profile", ".config/fish/config.fish"] {
+        std::fs::create_dir_all(m.home.join(f)).unwrap();
+    }
+    let done = run(&m, &m.programs[0], Parts { skill: false, commands: true }, false);
+    assert_eq!(done.commands.len(), 3, "{done:?}");
+    assert!(done.path_file.is_none(), "{done:?}");
+    assert!(done.skipped.is_some(), "{done:?}");
+}

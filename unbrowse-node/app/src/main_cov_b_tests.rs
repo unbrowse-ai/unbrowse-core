@@ -952,3 +952,35 @@ fn a_hangup_stops_the_wait_and_says_why() {
     assert_eq!(why, "its terminal closed (SIGHUP)");
 }
 
+/// The install a start does once the terms are accepted is recorded only when nothing was left undone: run from a disk
+/// image the commands wait, nothing is kept, and the next start tries again; run from where the app stays, the skill it
+/// put in place is kept in the settings and the next start has nothing to do.
+#[test]
+fn a_start_records_the_install_only_when_nothing_was_left_undone() {
+    let home = store::scratch_home("install-on");
+    store::save_settings(&store::Settings { terms_accepted: Some(terms::TERMS_VERSION.into()), ..store::Settings::default() }).unwrap();
+    assert!(install_due(), "the terms are accepted and no install is recorded");
+    let programs = home.join("programs");
+    std::fs::create_dir_all(&programs).unwrap();
+    std::fs::write(programs.join("claude"), "#!/bin/sh\n").unwrap();
+    let m = legacy::Machine {
+        home: home.join("owner"),
+        claude_config_dir: None,
+        codex_home: None,
+        unbrowse_config_dir: None,
+        xdg_config_home: None,
+        node: String::new(),
+        programs: vec![programs.clone()],
+    };
+    std::fs::create_dir_all(&m.home).unwrap();
+    install_on(&m, std::path::Path::new("/Volumes/Unbrowse/Unbrowse.app/Contents/MacOS"));
+    assert_eq!(store::load_settings().tools_skill, None, "the commands waited, so nothing is recorded");
+    assert!(install_due(), "the next start tries again");
+    install_on(&m, &programs);
+    assert_eq!(store::load_settings().tools_skill, Some(install::skill_hash()));
+    assert!(store::load_settings().tools_at.is_some());
+    assert!(!install_due(), "the skill this build carries is the one recorded");
+    assert_eq!(std::fs::read_to_string(m.home.join(".claude/skills/unbrowse/SKILL.md")).unwrap(), install::SKILL);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
