@@ -222,12 +222,12 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         }
         // What the step came to, and the words naming the page it returned on when it waited past a door, read from
         // the step's own lines (those after `mark`).
-        let came_of = |done: &Result<String, String>, mark: u64| -> (crate::browse::Came, Option<String>) {
+        let came_of = |done: &Result<String, String>, mark: u64| -> (crate::browse::Came, Option<String>, Option<u16>) {
             // A navigation the browser never got the page for (no address, nothing listening) is a page that isn't
             // there, said as one, not a step that failed.
             let unreached = leaves && matches!(done, Err(e) if crate::browse::never_reached(e));
             let mut passed: Option<String> = None;
-            let came = match done {
+            let (came, status) = match done {
                 Ok(_) if clicks || leaves => {
                     let asked = if leaves { args.get(1).map(String::as_str) } else { None };
                     // The document the tab shows, read from the step's lines; the page asked for when the tab shows
@@ -254,14 +254,29 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                     if looks > 0 {
                         passed = landed.as_ref().map(crate::browse::landed_said);
                     }
-                    crate::browse::came_to_page(&verb2, asked, before.as_ref(), after.as_ref(), landed.as_ref())
+                    let status = landed.as_ref().map(|d| d.status);
+                    (crate::browse::came_to_page(&verb2, asked, before.as_ref(), after.as_ref(), landed.as_ref()), status)
                 }
-                Err(_) if unreached => crate::browse::Came::Gone { status: 0 },
-                _ => crate::browse::Came::Done,
+                Err(_) if unreached => (crate::browse::Came::Gone { status: 0 }, Some(0)),
+                _ => (crate::browse::Came::Done, None),
             };
-            (came, passed)
+            (came, passed, status)
         };
-        let (mut came, mut passed) = came_of(&done, mark);
+        let (mut came, mut passed, mut landed_status) = came_of(&done, mark);
+        // A door that answered nothing, or refused while it decided, may be refusing a client with no window: the page
+        // is opened once more in one, and the site says whether that was it. Once per site, never when the owner keeps
+        // windows off, and the reply says which it was.
+        let mut shown = false;
+        if leaves && !closes && crate::browse::refused_a_client(landed_status) && !crate::browse::windowed(&on) && !crate::browsers::headless_only() {
+            crate::browse::relaunch_in_a_window(&on);
+            let mark2 = crate::browse::log_mark(&on);
+            let again = crate::browse::act(&args, named, &who2, &session);
+            let (c2, p2, s2) = came_of(&again, mark2);
+            came = c2;
+            passed = p2;
+            landed_status = s2;
+            shown = true;
+        }
         // A check at the very address asked for may be the page itself, an app whose first HTML is only a shell with
         // a check's widget in it (a help widget, a form further down): rendered, a working page shows its own
         // controls, where a check that stands in for the page shows little but its widget.
@@ -293,7 +308,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                     eprintln!("   [browse] {on} sent the page to {at}; took in the owner's browser session ({} cookies) and opened it again", kept.cookies);
                     mark = crate::browse::log_mark(&on);
                     done = crate::browse::act(&args, named, &who2, &session);
-                    (came, passed) = came_of(&done, mark);
+                    (came, passed, landed_status) = came_of(&done, mark);
                 }
                 Some(Err(none)) => eprintln!("   [browse] {on} sent the page to {at}; the owner's browser holds no session for it: {none}"),
                 None => {}
@@ -322,7 +337,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             Err(_) => Vec::new(),
         };
         let waiting = crate::browse::sign_ups_waiting(&on);
-        done.map(|text| (on, text, came, sent, unfillable, kept, waiting))
+        done.map(|text| (on, text, came, sent, unfillable, kept, waiting, shown))
     }))
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -377,7 +392,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         });
     }
     // A step the owner's pause stopped is the pause, not a step that failed.
-    let (on, output, came, sent, unfillable, kept, waiting) = out.map_err(|e| (if e == crate::outcome::PAUSED { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::UNPROCESSABLE_ENTITY }, e))?;
+    let (on, output, came, sent, unfillable, kept, waiting, shown) = out.map_err(|e| (if e == crate::outcome::PAUSED { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::UNPROCESSABLE_ENTITY }, e))?;
     let mut reply = json!({ "site": on, "output": output });
     // A step that landed elsewhere than asked, on a page that isn't there or asks for a person, or a click that
     // changed nothing, isn't done: the reply says where it landed, and what to do next.
@@ -388,6 +403,16 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             reply["needs_owner"] = json!(true);
         }
         landed.outcome.put(&mut reply);
+    }
+    // A fallback says so: the page was opened a second time in a window, and the reply names which it was.
+    if shown {
+        let note = match came {
+            crate::browse::Came::Done => " (opened again in a window: the site refused this client without one)",
+            _ => " (opened again in a window, and answered the same: a door refusing a client with no window is not what refused this one)",
+        };
+        if let Some(o) = reply["output"].as_str().map(str::to_string) {
+            reply["output"] = json!(format!("{o}{note}"));
+        }
     }
     // What this browsing has learned so far, and a route that already does what the page was opened for: from here the
     // agent calls the route, no more clicking through that flow.
