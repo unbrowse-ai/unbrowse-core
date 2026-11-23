@@ -28,9 +28,8 @@
   },
   "existing": {
     "usdc": "0x3600000000000000000000000000000000000000",
-    "unb": "0x12329f0d6e930cb6266b91e4a94a9b990e00ae2c",
-    "pool": null,
-    "fee_recipient": "0x9f3b4e0bc5fa502f107b0274010f8bc998218e8c"
+    "unb": null,
+    "pool": null
   },
   "epoch_blocks": 170400
 }
