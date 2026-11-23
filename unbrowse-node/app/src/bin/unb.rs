@@ -1691,3 +1691,7 @@ mod tests {
         assert_eq!(format!("{:?}", connect("http://127.0.0.1:1", &["--wat".to_string()])), two);
     }
 }
+
+#[cfg(test)]
+#[path = "unb/unb_cov_tests.rs"]
+mod unb_cov_tests;
