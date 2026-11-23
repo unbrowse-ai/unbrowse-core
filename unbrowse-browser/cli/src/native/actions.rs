@@ -4670,13 +4670,6 @@ async fn browser_use_setup_timeout(state: &mut DaemonState) -> String {
     }
 }
 
-/// True when [`apply_session_setup`] has anything to replay onto a new tab.
-async fn session_setup_pending(state: &DaemonState) -> bool {
-    !state.session_setup.is_empty()
-        || !state.routes.read().await.is_empty()
-        || !state.origin_headers.read().await.is_empty()
-}
-
 /// Replay the session-scoped setup the user configured on the active page
 /// (see [`SessionSetup`]) onto a tab the daemon just created, plus the
 /// `Fetch.enable` needed for `route` and origin-scoped `--headers` to reach
@@ -7210,14 +7203,10 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
 
         let domain_filter = state.domain_filter.read().await.clone();
         let has_proxy_creds = state.proxy_credentials.read().await.is_some();
-        let defer_url_until_controls = should_defer_url_until_network_controls(
-            domain_filter.as_ref(),
-            has_proxy_creds,
-            Some(&href),
-        )?;
+        should_defer_url_until_network_controls(domain_filter.as_ref(), has_proxy_creds, Some(&href))?;
         // `click --new-tab` creates the same kind of daemon-owned tab as
-        // `tab new`, so it must use the same pre-navigation setup path.
-        let defer_url = defer_url_until_controls || session_setup_pending(state).await;
+        // `tab new`, so it must use the same pre-navigation setup path, the
+        // browser's own identity included: blank, set up, then navigated.
 
         state.ref_map.begin_snapshot();
         state.active_iframe_sessions.clear();
@@ -7225,8 +7214,7 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         state.webmcp.clear_invocations();
         let new_session_id = {
             let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-            mgr.tab_new(if defer_url { None } else { Some(&href) }, None)
-                .await?;
+            mgr.tab_new(None, None).await?;
             mgr.active_session_id()?.to_string()
         };
 
@@ -7234,10 +7222,8 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         install_network_controls_or_close(state, has_proxy_creds).await?;
         state.drain_cdp_events_background().await?;
 
-        if defer_url {
-            let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-            mgr.navigate(&href, WaitUntil::Load).await?;
-        }
+        let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
+        mgr.navigate(&href, WaitUntil::Load).await?;
 
         state.refresh_active_iframe_sessions().await;
 
@@ -8539,13 +8525,13 @@ pub(super) async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Resu
     let label = cmd.get("label").and_then(|v| v.as_str());
     let domain_filter = state.domain_filter.read().await.clone();
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
-    let defer_url_until_controls =
-        should_defer_url_until_network_controls(domain_filter.as_ref(), has_proxy_creds, url)?;
-    // UA, init scripts, headers, and routes are per-session in CDP, so when
-    // any are configured the tab is created blank and navigated only after
-    // they are replayed onto it; otherwise the first document would miss them.
-    let defer_url =
-        defer_url_until_controls || (url.is_some() && session_setup_pending(state).await);
+    should_defer_url_until_network_controls(domain_filter.as_ref(), has_proxy_creds, url)?;
+    // UA, init scripts, headers, and routes are per-session in CDP, so the tab
+    // is created blank and navigated only after they are replayed onto it;
+    // otherwise the first document would miss them. Unbrowse fork: the
+    // browser's own identity (`prepare_domains`) is per-session setup on every
+    // tab, so a tab given a URL always waits for it, whatever else is set.
+    let defer_url = url.is_some();
 
     let (mut result, new_session_id) = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
