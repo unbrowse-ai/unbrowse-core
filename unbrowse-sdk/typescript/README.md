@@ -70,7 +70,7 @@ unbrowse browser fetch off # never fetch it by itself: a goal that needs it thro
 
 ## Connect
 
-The node's owner makes a key for each agent in the Unbrowse app (Wallet, New agent key). Its setup carries the
+The node's owner makes a key for each agent with `unbrowse agent new <name>`, or in the Unbrowse app (Agents, Add agent, shown once Settings has Show advanced screens on). Its setup carries the
 node's address and the agent's token:
 
 ```bash
@@ -404,7 +404,7 @@ import { Unbrowse, AuthenticationError, NodeConnectionError } from "unbrowse";
 try {
   await new Unbrowse().do("search Hacker News stories", { url: "https://hn.algolia.com/?q=rust" });
 } catch (e) {
-  if (e instanceof AuthenticationError) console.error("make an agent key: Unbrowse app, Wallet, New agent key");
+  if (e instanceof AuthenticationError) console.error("make an agent key: unbrowse agent new <name>");
   else if (e instanceof NodeConnectionError) console.error("start the node: open the Unbrowse app");
   else throw e;
 }
