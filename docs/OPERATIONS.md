@@ -62,13 +62,13 @@ and reads one more, `MACOS_NOTARIZED` (`true` changes the release notes' Mac tex
 
 | Variable | Set now (read 30 Oct 2026) | What it should be |
 |---|---|---|
-| `UNBROWSE_SITE` | `https://unbrowse-landing.lewis-6d8.workers.dev` | the landing site, until it serves at unbrowse.ai (§5) |
+| `UNBROWSE_SITE` | the landing Worker's `workers.dev` address | the landing site, until it serves at unbrowse.ai (§5) |
 | `UNBROWSE_DEFAULT_CHAIN` | unset: releases now start on `arc-testnet`, the workflow's fallback | unset or `arc-testnet` for the testnet launch, `arc-mainnet` for mainnet |
 | `UNBROWSE_SHARE_DEFAULT` | unset, so `used` | `used` unless decided otherwise |
 
 ```sh
 gh variable set UNBROWSE_DEFAULT_CHAIN --repo unbrowse-ai/unbrowse-core --body arc-testnet
-gh variable set UNBROWSE_SITE --repo unbrowse-ai/unbrowse-core --body https://unbrowse-landing.lewis-6d8.workers.dev
+gh variable set UNBROWSE_SITE --repo unbrowse-ai/unbrowse-core --body "https://unbrowse-landing.<account>.workers.dev"
 gh variable list --repo unbrowse-ai/unbrowse-core
 ```
 
@@ -567,7 +567,7 @@ fund it on each network and watch its balance (§8). Arc testnet's was first fun
 ## 5. The landing site
 
 The site (unbrowse-landing) is a Cloudflare Worker with static assets, served at
-`https://unbrowse-landing.lewis-6d8.workers.dev` (`workers_dev: true`, and no `routes`). unbrowse.ai is still the
+its `workers.dev` address (`workers_dev: true`, and no `routes`). unbrowse.ai is still the
 centralised app, another worker, so this site takes no route there, and a test checks it (`test/worker.test.mjs`).
 Deploy with `npm run deploy` (build, then `wrangler deploy`). The worker answers `/link/`'s relay, `/t` and `/e`; its
 README has each. It pays no one.
