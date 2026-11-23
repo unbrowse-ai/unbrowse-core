@@ -4381,19 +4381,6 @@ mod tests {
     /// exits is a decision made before a page's first request.
     #[test]
     fn a_door_pass_that_declines_says_which_way_it_declined() {
-        if !crate::sandbox::available() {
-            eprintln!("no signing runtime on this machine: the sandbox is skipped");
-            return;
-        }
-        struct Nowhere;
-        impl Fetch for Nowhere {
-            fn fetch(&mut self, _req: &Request) -> Result<Exchange, ReplayError> {
-                panic!("a door pass that declines must not send anything")
-            }
-            fn fetch_unredirected(&mut self, _req: &Request) -> Result<Exchange, ReplayError> {
-                panic!("a door pass that declines must not send anything")
-            }
-        }
         let door = |url: &str, body: &str| Exchange {
             method: "GET".into(),
             url: url.parse().unwrap(),
@@ -4407,20 +4394,44 @@ mod tests {
             main_frame: Some(true),
         };
         let rule = DoorRule { within: None, owner: None, material: false };
+        let mut nowhere = PathsAsked(Vec::new());
+        let mut page = client_on_a_page();
+        // A machine with no sandbox runs no page's code, whatever the owner turned on.
+        crate::sandbox::AVAILABLE_IN_TEST.set(Some(false));
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
+        assert!(!page.compute_the_door(&mut nowhere, &door("https://shop.example/hold", "<html><script src='/h.js'></script></html>"), &rule));
+        crate::sandbox::AVAILABLE_IN_TEST.set(None);
+        assert!(nowhere.0.is_empty(), "no sandbox: the site was asked {:?}", nowhere.0);
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
         // The pass is off: the page's scripts are not run, and the line says how to turn them on.
         crate::sandbox::DOOR_PASS_IN_TEST.set(Some(false));
-        let mut page = client_on_a_page();
-        assert!(!page.compute_the_door(&mut Nowhere, &door("https://shop.example/hold", "<html><script src='/h.js'></script></html>"), &rule));
+        assert!(!page.compute_the_door(&mut nowhere, &door("https://shop.example/hold", "<html><script src='/h.js'></script></html>"), &rule));
         crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
         // On: a route that names no page has none to run.
         let mut bare = client_on_a_page();
         bare.root = None;
         bare.graph.steps.clear();
         assert!(bare.home().is_none(), "a route with no step names no page to run the door's code on");
-        assert!(!bare.compute_the_door(&mut Nowhere, &door("https://shop.example/hold", "<html><script src='/h.js'></script></html>"), &rule));
+        assert!(!bare.compute_the_door(&mut nowhere, &door("https://shop.example/hold", "<html><script src='/h.js'></script></html>"), &rule));
         // A page with nothing to run, and an answer that names no site.
-        assert!(!page.compute_the_door(&mut Nowhere, &door("https://shop.example/hold", "<html><body><p>no code here</p></body></html>"), &rule));
-        assert!(!page.compute_the_door(&mut Nowhere, &door("data:text/html,<script>1</script>", "<html><script>1</script></html>"), &rule));
+        assert!(!page.compute_the_door(&mut nowhere, &door("https://shop.example/hold", "<html><body><p>no code here</p></body></html>"), &rule));
+        assert!(!page.compute_the_door(&mut nowhere, &door("data:text/html,<script>1</script>", "<html><script>1</script></html>"), &rule));
+        assert!(nowhere.0.is_empty(), "a door pass that declines must not send anything: {:?}", nowhere.0);
+    }
+
+    /// A transport that answers as [`ScriptDoor`] does and keeps the path of every request it was sent.
+    struct PathsAsked(Vec<String>);
+    impl Fetch for PathsAsked {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.0.push(req.url.path().to_string());
+            ScriptDoor.fetch(req)
+        }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
     }
 
     /// The same door with the door pass as a node has it unless its owner turned it on: the page is not run, the
@@ -4431,19 +4442,9 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        struct Asked(Vec<String>);
-        impl Fetch for Asked {
-            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-                self.0.push(req.url.path().to_string());
-                ScriptDoor.fetch(req)
-            }
-            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-                self.fetch(req)
-            }
-        }
         crate::sandbox::DOOR_PASS_IN_TEST.set(Some(crate::sandbox::door_pass_on(None)));
         let mut c = client_on_a_page();
-        let mut door = Asked(Vec::new());
+        let mut door = PathsAsked(Vec::new());
         assert!(!c.refresh_with(&mut door), "the door's page ran with the door pass off");
         assert_eq!(c.jar.get("pass"), None, "{:?}", c.jar);
         assert!(!door.0.iter().any(|p| p == "/door.js"), "the door's script was asked for: {:?}", door.0);
@@ -4458,16 +4459,6 @@ mod tests {
             return;
         }
         crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
-        struct Asked(Vec<String>);
-        impl Fetch for Asked {
-            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-                self.0.push(req.url.to_string());
-                ScriptDoor.fetch(req)
-            }
-            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-                self.fetch(req)
-            }
-        }
         let rule = DoorRule { within: None, owner: None, material: true };
         let scripted = ScriptDoor.fetch(&get("https://shop.example/search?q=lamp")).unwrap();
         assert!(scripted.response_body.as_deref().is_some_and(|b| b.contains("<script")), "the door's page holds a script");
@@ -4482,7 +4473,7 @@ mod tests {
         let mut no_site = client_on_a_page();
         for (client, door, why) in [(&mut no_page, &scripted, "no page to run it on"), (&mut no_script, &plain, "no script"), (&mut no_site, &nowhere, "no site")] {
             let before = client.jar.clone();
-            let mut asked = Asked(Vec::new());
+            let mut asked = PathsAsked(Vec::new());
             assert!(!client.compute_the_door(&mut asked, door, &rule), "{why}: the pass earned something");
             assert!(asked.0.is_empty(), "{why}: the site was asked {:?}", asked.0);
             assert_eq!(client.jar, before, "{why}: the jar changed");

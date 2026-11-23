@@ -1837,7 +1837,17 @@ fn node_on_path(path: &std::ffi::OsStr) -> Option<String> {
 
 /// Whether this machine can run a bundle at all: a runtime, and one it can confine.
 pub fn available() -> bool {
+    #[cfg(test)]
+    if let Some(here) = AVAILABLE_IN_TEST.with(|t| t.get()) {
+        return here;
+    }
     runtime().is_some_and(|p| confined(&p).is_some())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own answer to `available`, so a path taken only on a machine with no sandbox is held on one that has it.
+    pub(crate) static AVAILABLE_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Why this machine runs no page's code, where it runs none, as the confinement probe found it ([`confined`]): no
