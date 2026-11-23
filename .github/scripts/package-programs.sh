@@ -67,7 +67,7 @@ UNBROWSE_AGENT_TOKEN: it signs each request with the token, which never goes ove
 
 ## Updates
 
-A release build keeps itself up to date. Releases: https://github.com/unbrowse-ai/unbrowse-core/releases
+A release build keeps itself up to date. Releases: https://github.com/unbrowse-ai/unbrowse/releases
 README
 
 case $platform in
