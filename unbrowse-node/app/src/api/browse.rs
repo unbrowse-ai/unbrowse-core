@@ -624,7 +624,7 @@ pub(super) fn came_said(came: &crate::browse::Came, site: &str, can_ask: bool) -
             needs_owner: false,
         },
         Came::Gone { status: 0 } => Landed {
-            said: "The page didn't load: the browser got no answer from the site (offline, or an address that doesn't resolve), and shows its own error page. There is nothing on it to drive.".into(),
+            said: "The page didn't load: the browser's connection to the site failed, and it shows its own error page. That is the machine offline, an address that doesn't resolve, or the site cutting the connection, which is how some sites refuse a client they read as a robot (the other sites' pages still load). There is nothing on it to drive.".into(),
             outcome: Said::new(Outcome::Gone, "browse.landed.status"),
             needs_owner: false,
         },
