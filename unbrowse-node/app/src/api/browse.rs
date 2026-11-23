@@ -265,16 +265,16 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         let (mut came, mut passed, landed_status) = came_of(&done, mark);
         // A door that answered nothing, or refused while it decided, may be refusing a client with no window: the page
         // is opened once more in one, and the site says whether that was it. Once per site, never when the owner keeps
-        // windows off, and the reply says which it was.
-        let mut shown = false;
+        // windows off, and the reply says which it was, with the answer it gave each way.
+        let mut shown = None;
         if leaves && !closes && crate::browse::refused_a_client(landed_status) && !crate::browse::windowed(&on) && !crate::browsers::headless_only() {
             crate::browse::relaunch_in_a_window(&on);
             let mark2 = crate::browse::log_mark(&on);
             let again = crate::browse::act(&args, named, &who2, &session);
-            let (c2, p2, _) = came_of(&again, mark2);
+            let (c2, p2, s2) = came_of(&again, mark2);
             came = c2;
             passed = p2;
-            shown = true;
+            shown = Some((landed_status, s2));
         }
         // A check at the very address asked for may be the page itself, an app whose first HTML is only a shell with
         // a check's widget in it (a help widget, a form further down): rendered, a working page shows its own
@@ -403,11 +403,16 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         }
         landed.outcome.put(&mut reply);
     }
-    // A fallback says so: the page was opened a second time in a window, and the reply names which it was.
-    if shown {
-        let note = match came {
-            crate::browse::Came::Done => " (opened again in a window: the site refused this client without one)",
-            _ => " (opened again in a window, and answered the same: a door refusing a client with no window is not what refused this one)",
+    // A fallback says so: the page was opened a second time in a window, and the reply names what each answer was.
+    if let Some((before, after)) = shown {
+        let note = match (came == crate::browse::Came::Done, before == after) {
+            (true, _) => " (opened again in a window: the site refused this client without one)".to_string(),
+            (false, true) => " (opened again in a window, and answered the same: a door refusing a client with no window is not what refused this one)".to_string(),
+            (false, false) => format!(
+                " (opened again in a window: the site answered {} without one and {} with one, so a door was refusing a client that shows no window)",
+                before.map_or_else(|| "nothing".into(), |s| s.to_string()),
+                after.map_or_else(|| "nothing".into(), |s| s.to_string())
+            ),
         };
         if let Some(o) = reply["output"].as_str().map(str::to_string) {
             reply["output"] = json!(format!("{o}{note}"));
