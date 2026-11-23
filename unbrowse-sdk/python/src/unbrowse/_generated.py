@@ -1529,7 +1529,7 @@ class Setup(TypedDict):
 
 
 class SetupArgs(TypedDict, total=False):
-    do: Literal["accept_terms", "sign_in", "connect_apps", "web", "connect_site"]
+    do: Literal["accept_terms", "sign_in", "connect_apps", "tools", "web", "connect_site"]
     host: str
 
 

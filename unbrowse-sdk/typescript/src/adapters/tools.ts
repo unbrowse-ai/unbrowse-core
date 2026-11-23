@@ -90,7 +90,7 @@ export const TOOLS: Record<ToolName, ToolSpec> = {
   setup: {
     name: "unbrowse_setup",
     description: "This node's setup, step by step (next). do: one step; the person says yes on their screen first. Hand them person, never a command.",
-    inputSchema: { type: "object", properties: { do: { type: "string", enum: ["accept_terms", "sign_in", "connect_apps", "web", "connect_site"] }, host: { type: "string" } }, required: [] },
+    inputSchema: { type: "object", properties: { do: { type: "string", enum: ["accept_terms", "sign_in", "connect_apps", "tools", "web", "connect_site"] }, host: { type: "string" } }, required: [] },
     needsOneOf: [],
   },
   report: {
