@@ -193,6 +193,8 @@ STALE = {
     "Money, Add agent": f"Money has no Add agent: {KEY_PLACE}",
     "Money (Add agent": f"Money has no Add agent: {KEY_PLACE}",
     "window's New agent key": f"the window's button is Add agent, on Agents: {KEY_PLACE}",
+    # unbrowse-core is private: its releases answer 404 to everyone outside the org. Releases are public on unbrowse-ai/unbrowse.
+    "unbrowse-core/releases": "unbrowse-core is private, so outsiders get a 404: link https://github.com/unbrowse-ai/unbrowse/releases",
 }
 # The plugins only: the SDKs still accept pays_usd from older code, and ignore it with a warning.
 STALE_HERE = {"pays_usd": "the node pays a route's fee itself; no tool takes pays_usd"}
