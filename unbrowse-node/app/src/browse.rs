@@ -3871,6 +3871,7 @@ mod tests {
     /// the owner's window would show, and no hold on a page that no longer exists.
     #[test]
     fn what_the_node_held_of_a_browser_goes_with_it_however_it_went() {
+        let _sweeping = super::SWEEPING.write().unwrap_or_else(|e| e.into_inner());
         let home = short_home("went");
         std::fs::create_dir_all(sockets()).unwrap();
         let site = "went-away.example";
@@ -5737,3 +5738,12 @@ mod order_tests {
         assert!(!said.contains("4242 4242"), "{said}");
     }
 }
+
+/// Tests that hold a browser across steps take this to read; the one test that sweeps every browser (`sweep_idle`) takes
+/// it to write, so it never forgets a browser another test is using.
+#[cfg(test)]
+pub(crate) static SWEEPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
+#[path = "browse_cov_tests.rs"]
+mod browse_cov_tests;
