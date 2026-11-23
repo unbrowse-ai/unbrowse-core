@@ -146,7 +146,7 @@ On a Mac with the app, click Connect in its window (first run, or Agent access l
 `npm i -g unbrowse && unbrowse connect` is enough for Claude Code: `connect` starts the node if it isn't running and
 registers the agent the node made on its first run; `unbrowse connect --client all` also writes Claude Desktop, Cursor
 and Codex. `unb mcp` starts a node that isn't running, so a client opened after a reboot works without the window. For another agent, make a key (in the
-window: Money, Add agent; or `unbrowse agent new <name>`), then point an MCP client at the node with the key's
+window: Agents, Add agent; or `unbrowse agent new <name>`), then point an MCP client at the node with the key's
 token:
 
 ```bash
