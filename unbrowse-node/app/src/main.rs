@@ -5408,3 +5408,10 @@ mod tests {
         store::delete_route(&route.id).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "main_cov_a_tests.rs"]
+mod main_cov_a_tests;
+#[cfg(test)]
+#[path = "main_cov_b_tests.rs"]
+mod main_cov_b_tests;
