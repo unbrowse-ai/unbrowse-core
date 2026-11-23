@@ -180,17 +180,30 @@ chrome=${CHROME:-}
 done
 
 # No Chrome on this machine: the node fetches one, as it would for an owner, and the guard goes in front of that.
+# A node fetches nothing when it starts (app/src/browsers.rs): it is asked to (`download_browser`), and asked again
+# whenever it stands idle with no browser, until it has one or says why it can't.
+owner() {
+  curl -s -m 30 -X POST -H "Authorization: Bearer $(cat "$home/owner.token")" -H 'content-type: application/json' -d '{}' \
+    "http://127.0.0.1:$port/owner/$1" || true
+}
 if [ -z "$chrome" ]; then
   settings true
   start
   wait_for
   n=0
-  while [ -z "$chrome" ]; do
-    chrome=$(curl -s -X POST -H "Authorization: Bearer $(cat "$home/owner.token")" -H 'content-type: application/json' -d '{}' \
-      "http://127.0.0.1:$port/owner/browsers" | sed -n 's/.*"using":"\([^"]*\)".*/\1/p')
+  view=$(owner download_browser)
+  while :; do
+    chrome=$(printf '%s' "$view" | sed -n 's/.*"using":"\([^"]*\)".*/\1/p')
+    [ -z "$chrome" ] || break
+    why=$(printf '%s' "$view" | sed -n 's/.*"download_error":"\(.*\)","program":.*/\1/p')
+    [ -z "$why" ] || { echo "the scratch node has no browser: $why" >&2; tail -20 "$dir/node.log" >&2; exit 1; }
     n=$((n + 1))
-    [ "$n" -lt 120 ] || { echo "the scratch node has no browser" >&2; exit 1; }
-    [ -n "$chrome" ] || sleep 5
+    [ "$n" -lt 120 ] || { echo "the scratch node has no browser after 10 minutes of fetching one" >&2; tail -20 "$dir/node.log" >&2; exit 1; }
+    sleep 5
+    case "$view" in
+      *'"downloading":true'*) view=$(owner browsers) ;;
+      *) view=$(owner download_browser) ;;
+    esac
   done
   kill "$(cat "$dir/node.pid")"
   sleep 3
