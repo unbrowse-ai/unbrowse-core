@@ -234,7 +234,7 @@ fn route_json(kept: &store::Route) -> Value {
 }
 
 /// What a route made from another node's body will do, as an agent reads it before the route runs (UNB-280): its
-/// hosts, each step as a read or a change, and the payee and account values it sends with where each comes from
+/// hosts, each step as a read or a change, and the payee, account and id values it sends with where each comes from
 /// (`unbrowse_learn::digest`), each held to the owner's own runs on the site ([`own_baseline`]): one they never sent
 /// is marked `differs`, and the digest is `flagged` with a `warning`. Said through [`said_to_an_agent`], so none of the
 /// owner's own values show.
@@ -243,7 +243,7 @@ pub(crate) fn digest_json(r: &store::Route) -> Value {
     said_to_an_agent(r, serde_json::to_value(digest).unwrap_or(Value::Null))
 }
 
-/// The payee and account values the owner's own runs on `site` sent, out of `routes`: the routes this node learned
+/// The payee, account and id values the owner's own runs on `site` sent, out of `routes`: the routes this node learned
 /// from the owner's own browsing on that site (`yours`, not fetched from another node) that have passed at least once,
 /// with their fixed values and their inputs' defaults. None means the owner has never run anything there.
 pub(crate) fn own_baseline(site: &str, routes: &[std::sync::Arc<store::Route>]) -> unbrowse_learn::digest::Baseline {

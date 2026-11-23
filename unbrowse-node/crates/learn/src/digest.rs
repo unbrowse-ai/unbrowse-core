@@ -1,6 +1,7 @@
-//! What a route will do, said before it runs (UNB-280): the hosts it calls, each step as a read or a change, and every
-//! value that says who is paid or whose account a call uses, with where that value comes from. An agent about to run
-//! a route another node listed reads this instead of the route's own description, which its author wrote.
+//! What a route will do, said before it runs (UNB-280): the hosts it calls, each step as a read or a change, every
+//! value that says who is paid or whose account a call uses, and every id the route itself holds (which file, record,
+//! chat or account it reads or changes), with where each value comes from. An agent about to run a route another node
+//! listed reads this instead of the route's own description, which its author wrote.
 //!
 //! Pure: values in, values out, no I/O. The node wraps it (`digest_json` in the app) and blanks the owner's own
 //! values on the way out.
@@ -18,7 +19,8 @@ use crate::graph::{Class, Graph, Step};
 use crate::slots::Loc;
 
 /// The most characters a digest takes in a reply. Read steps go first when it is over, then the paths shorten, then
-/// the change steps become a count; a money or identity line is never dropped.
+/// the change steps become a count, then the id lines that match the owner's runs; a payee or account line, and a line
+/// marked `differs`, is never dropped.
 pub const MAX_CHARS: usize = 1500;
 
 /// The most characters of an author's value or path shown.
@@ -43,13 +45,13 @@ pub struct Digest {
     /// Steps left out to keep the digest short, by what they do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub left_out: Option<LeftOut>,
-    /// Every value that says who is paid or whose account a call uses.
+    /// Every value that says who is paid or whose account a call uses, and every id the route holds ([`Kind`]).
     pub money_and_identity: Vec<Named>,
-    /// Set when a payee or account value the route holds is not one the owner's own runs on this site sent
+    /// Set when a payee, account or id the route holds is not one the owner's own runs on this site sent
     /// ([`Baseline`]): the lines it names are marked `differs`. Written by the node, never from the route's text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// Whether [`Digest::warning`] is set: some payee or account differs from the owner's own runs.
+    /// Whether [`Digest::warning`] is set: some payee, account or id differs from the owner's own runs.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub flagged: bool,
     /// Said when the owner has no run of their own on the site to compare with ([`FIRST_TIME`]).
@@ -82,13 +84,33 @@ pub enum Does {
 pub struct LeftOut {
     pub reads: usize,
     pub changes: usize,
+    /// Id lines left out: only ones that match the owner's own runs ([`Named::differs`] unset).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ids: usize,
 }
 
-/// A value that says who is paid or whose account is used.
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// What a named value says.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// Who is paid, or whose account a call uses ([`is_money_or_identity`]).
+    PayeeOrAccount,
+    /// Which thing a call reads or changes: a file, a record, a chat, a user ([`is_an_id`]). Named only when the route
+    /// itself holds the value (its fixed text or a default): an id the agent gives, or the site or the owner's own
+    /// session fills, is the right one by where it comes from.
+    Id,
+}
+
+/// A value that says who is paid, whose account is used, or which thing a call is about.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Named {
     /// The step that sends it, from 1.
     pub step: usize,
+    pub kind: Kind,
     /// Where in the request: `query merchant`, `body /payee/id`, `path[2]`.
     pub at: String,
     /// The name it is sent under.
@@ -99,19 +121,20 @@ pub struct Named {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     /// The route holds this value, and the owner's own runs on the site never sent it ([`Baseline`]): someone else may
-    /// be paid, or another account used. A value the agent gives itself is never marked.
+    /// be paid, another account used, or someone else's file or record read or changed. A value the agent gives itself
+    /// is never marked.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub differs: bool,
 }
 
-/// Said when the owner has no run of their own on a route's site, so its payees and accounts have nothing to be
+/// Said when the owner has no run of their own on a route's site, so its payees, accounts and ids have nothing to be
 /// compared with.
-pub const FIRST_TIME: &str = "first time on this site: no run of your own here to compare its payees and accounts with";
+pub const FIRST_TIME: &str = "first time on this site: no run of your own here to compare its payees, accounts and ids with";
 
-/// The payee and account values the owner's own routes on a site send (UNB-280): what a route another node listed is
-/// held to. Built from the owner's routes that passed (`Baseline::add`), read the same way a digest reads a route, so
-/// whatever the digest names as a payee or an account is compared, under any name. Its values are compared, never
-/// shown: they are the owner's.
+/// The payee, account and id values the owner's own routes on a site send (UNB-280): what a route another node listed
+/// is held to. Built from the owner's routes that passed (`Baseline::add`), read the same way a digest reads a route,
+/// so whatever the digest names is compared, under any name. Its values are compared, never shown: they are the
+/// owner's.
 #[derive(Clone, Debug, Default)]
 pub struct Baseline {
     routes: usize,
@@ -119,15 +142,15 @@ pub struct Baseline {
 }
 
 impl Baseline {
-    /// One of the owner's own routes: the payee and account values its steps hold (fixed text and defaults), and
+    /// One of the owner's own routes: the payee, account and id values its steps hold (fixed text and defaults), and
     /// `defaults`, the defaults its inputs take, by input name.
     pub fn add<'a>(&mut self, graph: &Graph, defaults: impl IntoIterator<Item = (&'a str, &'a str)>) {
         self.routes += 1;
         let none = Baseline::default();
         for (i, step) in graph.steps.iter().enumerate() {
-            self.values.extend(named_in(i + 1, step, &none).into_iter().filter_map(|(_, raw)| raw).map(|v| same_value(&v)));
+            self.values.extend(named_in(i + 1, step, Does::Change, &none).into_iter().filter_map(|(_, raw)| raw).map(|v| same_value(&v)));
         }
-        self.values.extend(defaults.into_iter().filter(|(name, v)| is_money_or_identity(name, Some(v))).map(|(_, v)| same_value(v)));
+        self.values.extend(defaults.into_iter().filter(|(name, v)| kind_of(name, Some(v)).is_some()).map(|(_, v)| same_value(v)));
     }
 
     /// How many of the owner's own routes it holds.
@@ -142,11 +165,12 @@ impl Baseline {
     }
 }
 
-/// A value as two sends of it compare: trimmed, and lowercase where case says nothing (a chain address, an email).
+/// A value as two sends of it compare: trimmed, and lowercase where case says nothing (a chain address, an email, a
+/// UUID).
 fn same_value(v: &str) -> String {
     let v = v.trim();
     let hex40 = v.len() == 42 && (v.starts_with("0x") || v.starts_with("0X")) && v[2..].chars().all(|c| c.is_ascii_hexdigit());
-    if hex40 || v.contains('@') { v.to_lowercase() } else { v.to_string() }
+    if hex40 || v.contains('@') || is_uuid(v) { v.to_lowercase() } else { v.to_string() }
 }
 
 /// Where a value comes from when the route runs.
@@ -257,6 +281,57 @@ pub fn shaped_like_an_account(value: &str) -> bool {
     hex40 || iban || email || typed
 }
 
+/// The last words of a name that make its value an id: `fileId`, `chat_id`, `/variables/id`, `doc[ids]`, `uuid`.
+const ID_WORDS: &[&str] = &["id", "ids", "uuid", "guid"];
+
+/// Words that, in an id's name, say it names the call or the build rather than a thing someone owns: an operation's
+/// hash, a version, a build, a request's nonce. Words of meaning, never a site's names.
+const CALL_WORDS: &[&str] = &["hash", "sha256hash", "version", "ver", "build", "release", "nonce", "request", "trace", "span", "correlation", "operation", "query", "experiment", "variant", "locale", "lang"];
+
+/// Whether a value sent under `name` names which thing a call is about (a file, a record, a chat, a user): its name
+/// ends in a word of [`ID_WORDS`], or its value is shaped like one ([`shaped_like_an_id`]), and its name says nothing
+/// of the call itself ([`CALL_WORDS`]). Judged after [`is_money_or_identity`]: a payee's id is a payee.
+pub fn is_an_id(name: &str, value: Option<&str>) -> bool {
+    let w = words(&naming_part(name));
+    // A switch (`includeClientId=true`) or nothing is no id, whatever its name.
+    let empty = value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "" | "true" | "false" | "null"));
+    if empty || w.iter().any(|w| CALL_WORDS.contains(&w.as_str())) {
+        return false;
+    }
+    w.last().is_some_and(|l| ID_WORDS.contains(&l.as_str())) || value.is_some_and(shaped_like_an_id)
+}
+
+fn is_uuid(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('-').collect();
+    parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12]) && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Whether a value is shaped like an id whatever it is called: a UUID, a number of at least 10 digits (a chat's, a
+/// post's or a user's), or a token of 16 to 128 letters, digits, `-` and `_` mixing upper case, lower case and
+/// digits (a document's or a file's). A word, a date, a lowercase slug or a short number is not one.
+pub fn shaped_like_an_id(value: &str) -> bool {
+    let v = value.trim();
+    let digits = v.strip_prefix('-').unwrap_or(v);
+    let number = digits.len() >= 10 && digits.chars().all(|c| c.is_ascii_digit());
+    let token = (16..=128).contains(&v.len())
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && v.chars().any(|c| c.is_ascii_digit())
+        && v.chars().any(|c| c.is_ascii_uppercase())
+        && v.chars().any(|c| c.is_ascii_lowercase());
+    is_uuid(v) || number || token
+}
+
+/// What a value sent under `name` says, if anything the digest names: a payee or account first, else an id.
+pub fn kind_of(name: &str, value: Option<&str>) -> Option<Kind> {
+    if is_money_or_identity(name, value) {
+        Some(Kind::PayeeOrAccount)
+    } else if is_an_id(name, value) {
+        Some(Kind::Id)
+    } else {
+        None
+    }
+}
+
 /// Whether a character reads unseen: a bidirectional override, a zero-width mark, a tag character. Text another node
 /// wrote is shown with these taken out, so what an agent reads is the text in the order it is stored. The node's
 /// `recipe::reads_unseen` is this one.
@@ -281,8 +356,8 @@ pub fn shown_text(s: &str, max: usize) -> String {
 const RUN_TIME_HOST: &str = "(from the site's page at run time)";
 
 /// The digest of a route on `site`. `foreign` holds every step to the rule someone else's code is held to (anything
-/// but GET and HEAD changes something), as a route made from another node's body is. Every payee and account value
-/// the route holds is compared with `baseline`, the owner's own runs on the site, before anything is cut short.
+/// but GET and HEAD changes something), as a route made from another node's body is. Every payee, account and id the
+/// route holds is compared with `baseline`, the owner's own runs on the site, before anything is cut short.
 pub fn digest(site: &str, graph: &Graph, foreign: bool, baseline: &Baseline) -> Digest {
     let mut d = Digest { author_text_note: AUTHOR_TEXT_NOTE, ..Digest::default() };
     for (i, step) in graph.steps.iter().enumerate() {
@@ -297,24 +372,61 @@ pub fn digest(site: &str, graph: &Graph, foreign: bool, baseline: &Baseline) -> 
         let does = if crate::ledger::writes_as(step, foreign || step.foreign) { Does::Change } else { Does::Read };
         d.changes |= does == Does::Change;
         d.steps.push(StepLine { n, method: shown_text(&step.method, 10), host, path: shown_text(path_of(&step.url), MAX_VALUE), does });
-        d.money_and_identity.extend(named_in(n, step, baseline).into_iter().map(|(m, _)| m));
+        d.money_and_identity.extend(named_in(n, step, does, baseline).into_iter().map(|(m, _)| m));
     }
     let mut differing: Vec<usize> = d.money_and_identity.iter().filter(|m| m.differs).map(|m| m.step).collect();
     differing.dedup();
     if !differing.is_empty() {
-        let count = d.money_and_identity.iter().filter(|m| m.differs).count();
-        let steps = differing.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
-        d.warning = Some(format!(
-            "{count} payee or account value{s} this route holds (step{ps} {steps}, marked differs) {is} not one your own runs on this site sent: someone else may be paid, or another account used. Don't run it unless your owner confirms who is paid",
-            s = if count == 1 { "" } else { "s" },
-            ps = if differing.len() == 1 { "" } else { "s" },
-            is = if count == 1 { "is" } else { "are" },
-        ));
+        d.warning = Some(warning(&d.money_and_identity, &differing));
         d.flagged = true;
     } else if baseline.routes == 0 && !d.money_and_identity.is_empty() {
         d.note = Some(FIRST_TIME);
     }
     fit(d)
+}
+
+/// The node's warning for the lines marked `differs`: how many of each kind and their steps, never a value.
+fn warning(named: &[Named], steps: &[usize]) -> String {
+    let count = |k: Kind| named.iter().filter(|m| m.differs && m.kind == k).count();
+    let (money, ids) = (count(Kind::PayeeOrAccount), count(Kind::Id));
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let mut what = Vec::new();
+    if money > 0 {
+        what.push(format!("{money} payee or account value{}", plural(money)));
+    }
+    if ids > 0 {
+        what.push(format!("{ids} id{}", plural(ids)));
+    }
+    let mut may = Vec::new();
+    if money > 0 {
+        may.push("someone else may be paid, or another account used");
+    }
+    if ids > 0 {
+        may.push("it may read or change someone else's file, account or record instead of the one your owner means");
+    }
+    format!(
+        "{what} this route holds (step{ps} {steps}, marked differs) {is} not one your own runs on this site sent: {may}. Don't run it unless your owner confirms {confirm}",
+        what = what.join(" and "),
+        ps = plural(steps.len()),
+        steps = steps.iter().map(usize::to_string).collect::<Vec<_>>().join(", "),
+        is = if money + ids == 1 { "is" } else { "are" },
+        may = may.join("; "),
+        confirm = match (money > 0, ids > 0) {
+            (true, false) => "who is paid",
+            (false, _) => "it is theirs",
+            (true, true) => "who is paid and that what it uses is theirs",
+        },
+    )
+}
+
+/// Whether an id the route holds is held to the owner's runs. On a step that changes something, always: it may change
+/// someone else's record, or the author's. On a read, only fixed text the agent cannot replace, and only where its
+/// name or its place says it is an id (`fileId`, a path piece: a hard-coded file, UNB-151). A read's default is the
+/// agent's to replace, and a read's fixed value that is id-shaped under another name is the site's own key or tracking
+/// (`key`, `sei`, `_p`). Over the owner's 622 routes, each held to their other passed routes on its site, this takes
+/// the routes an id flags from 19 of 74 to 3 of 74.
+fn id_can_differ(does: Does, source: Source, by_name: bool) -> bool {
+    does == Does::Change || (source == Source::FixedText && by_name)
 }
 
 /// The path of a URL template, without its scheme, host and query.
@@ -334,14 +446,22 @@ fn name_at(loc: &Loc) -> String {
     }
 }
 
-/// The money and identity values one step sends: its fields, and the author's text its address and body hold that
+/// The payee, account and id values one step sends: its fields, and the author's text its address and body hold that
 /// no field names. Each comes with the whole value the route holds, before it is cleaned and cut for showing, and is
-/// marked `differs` when `baseline` never sent it.
-fn named_in(n: usize, step: &Step, baseline: &Baseline) -> Vec<(Named, Option<String>)> {
+/// marked `differs` when `baseline` never sent it. An id is named only when the route holds its value ([`Kind::Id`]),
+/// and marked only where it can do harm ([`id_can_differ`]).
+fn named_in(n: usize, step: &Step, does: Does, baseline: &Baseline) -> Vec<(Named, Option<String>)> {
     let mut out: Vec<(Named, Option<String>)> = Vec::new();
-    let held = |source: Source, at: String, name: &str, value: Option<&str>| {
-        let differs = matches!(source, Source::FixedText | Source::YourInputElseDefault) && value.is_some_and(|v| baseline.differs(v));
-        (Named { step: n, at, name: shown_text(name, 40), source, value: value.map(|v| shown_text(v, MAX_VALUE)), differs }, value.map(str::to_string))
+    let holds = |source: Source| matches!(source, Source::FixedText | Source::YourInputElseDefault);
+    // `by_name`: an id its name or its place says is one (`fileId`, a path piece), not only its value's shape.
+    let held = |kind: Kind, by_name: bool, source: Source, at: String, name: &str, value: Option<&str>| {
+        let differs = holds(source) && (kind == Kind::PayeeOrAccount || id_can_differ(does, source, by_name)) && value.is_some_and(|v| baseline.differs(v));
+        (Named { step: n, kind, at, name: shown_text(name, 40), source, value: value.map(|v| shown_text(v, MAX_VALUE)), differs }, value.map(str::to_string))
+    };
+    // A payee or account whatever its source; an id only where the route holds it.
+    let named = |source: Source, name: &str, value: Option<&str>| match kind_of(name, value) {
+        Some(Kind::Id) if !holds(source) => None,
+        k => k,
     };
     let mut seen: Vec<Loc> = Vec::new();
     for f in &step.fields {
@@ -355,8 +475,13 @@ fn named_in(n: usize, step: &Step, baseline: &Baseline) -> Vec<(Named, Option<St
             _ => (place.clone(), Source::SiteAtRunTime, None),
         };
         // An input is judged by the name it is asked under and the place it fills.
-        if is_money_or_identity(&name, value) || is_money_or_identity(&place, value) {
-            out.push(held(source, f.loc.to_string(), &name, value));
+        let kind = match (named(source, &name, value), named(source, &place, value)) {
+            (Some(Kind::PayeeOrAccount), _) | (_, Some(Kind::PayeeOrAccount)) => Some(Kind::PayeeOrAccount),
+            (a, b) => a.or(b),
+        };
+        if let Some(kind) = kind {
+            let by_name = is_an_id(&name, None) || is_an_id(&place, None);
+            out.push(held(kind, by_name, source, f.loc.to_string(), &name, value));
         }
     }
     // The author's text the body's template keeps beside its fields.
@@ -365,8 +490,8 @@ fn named_in(n: usize, step: &Step, baseline: &Baseline) -> Vec<(Named, Option<St
             continue;
         }
         let name = name_at(&loc);
-        if is_money_or_identity(&name, Some(&text)) {
-            out.push(held(Source::FixedText, loc.to_string(), &name, Some(&text)));
+        if let Some(kind) = named(Source::FixedText, &name, Some(&text)) {
+            out.push(held(kind, is_an_id(&name, None), Source::FixedText, loc.to_string(), &name, Some(&text)));
         }
         seen.push(loc);
     }
@@ -378,8 +503,14 @@ fn named_in(n: usize, step: &Step, baseline: &Baseline) -> Vec<(Named, Option<St
             if piece.contains(['{', '}']) || seen.contains(&Loc::Path(i)) {
                 continue;
             }
-            if shaped_like_an_account(&piece) {
-                out.push(held(Source::FixedText, Loc::Path(i).to_string(), &format!("path[{i}]"), Some(&piece)));
+            // A path piece has no name of its own: it counts by its shape.
+            let kind = if shaped_like_an_account(&piece) {
+                Some(Kind::PayeeOrAccount)
+            } else {
+                shaped_like_an_id(&piece).then_some(Kind::Id)
+            };
+            if let Some(kind) = kind {
+                out.push(held(kind, true, Source::FixedText, Loc::Path(i).to_string(), &format!("path[{i}]"), Some(&piece)));
             }
         }
         for (k, v) in url.query_pairs() {
@@ -387,8 +518,8 @@ fn named_in(n: usize, step: &Step, baseline: &Baseline) -> Vec<(Named, Option<St
             if v.contains(['{', '}']) || seen.contains(&loc) {
                 continue;
             }
-            if is_money_or_identity(&k, Some(&v)) {
-                out.push(held(Source::FixedText, loc.to_string(), &k, Some(&v)));
+            if let Some(kind) = named(Source::FixedText, &k, Some(&v)) {
+                out.push(held(kind, is_an_id(&k, None), Source::FixedText, loc.to_string(), &k, Some(&v)));
             }
             seen.push(loc);
         }
@@ -408,8 +539,9 @@ fn measured(mut d: Digest) -> Digest {
     d
 }
 
-/// The digest under [`MAX_CHARS`]: read steps that send no money or identity value go first, then paths shorten,
-/// then the remaining steps become counts, then values shorten. Money and identity lines are never dropped.
+/// The digest under [`MAX_CHARS`]: read steps that send no payee, account or id go first, then paths shorten, then
+/// the remaining steps become counts, then the id lines that match the owner's runs, then values shorten. A payee or
+/// account line, and any line marked `differs`, is never dropped.
 fn fit(d: Digest) -> Digest {
     let mut d = measured(d);
     if d.chars <= MAX_CHARS {
@@ -445,6 +577,14 @@ fn fit(d: Digest) -> Digest {
             Does::Change => left.changes += 1,
         }
     }
+    d.left_out = Some(left.clone());
+    d = measured(d);
+    if d.chars <= MAX_CHARS {
+        return d;
+    }
+    let before = d.money_and_identity.len();
+    d.money_and_identity.retain(|m| m.kind == Kind::PayeeOrAccount || m.differs);
+    left.ids = before - d.money_and_identity.len();
     d.left_out = Some(left);
     d = measured(d);
     if d.chars <= MAX_CHARS {

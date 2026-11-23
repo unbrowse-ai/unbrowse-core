@@ -663,9 +663,10 @@ export type RouteDigest = {
   off_site?: string[];
   changes: boolean;
   steps: { n: number; method: string; host: string; path: string; does: "read" | "change" }[];
-  left_out?: { reads: number; changes: number };
+  left_out?: { reads: number; changes: number; ids?: number };
   money_and_identity: {
     step: number;
+    kind: "payee_or_account" | "id";
     at: string;
     name: string;
     source: "your input" | "your input, else the route's default" | "route's fixed text" | "your own session" | "from the site's page at run time";
