@@ -137,6 +137,15 @@ jobs:
       - name: Build the browser
         working-directory: unbrowse-browser/cli
         run: cargo build --locked && ./target/debug/agent-browser install
+      # The node's chain tests start an Anvil of their own (testchain::Anvil runs ~/.foundry/bin/anvil), so plain
+      # `cargo test` skips them (`#[ignore = "needs Anvil"]`) and no job ran them: payments, share, peers, watchtower,
+      # owner_nodes, erc8004 were measured without their own tests (UNB-208). The settlement job's Foundry, put where
+      # the tests look for it.
+      - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
+        with:
+          version: v1.8.5
+      - name: Anvil where the node's tests look for it
+        run: mkdir -p "$HOME/.foundry/bin" && ln -sf "$(command -v anvil)" "$HOME/.foundry/bin/anvil" && "$HOME/.foundry/bin/anvil" --version
       - name: Tests, measured
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
@@ -148,6 +157,17 @@ jobs:
           cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-fail-fast --no-report -- --ignored --test-threads=1 \
             primitives::tests::every_person_row_asks_the_owner_and_never_runs_headless >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::a primitive-matrix row failed under coverage: see the log artifact"
           cargo llvm-cov --locked -p unbrowse-node-app --bin unbrowse-node --no-fail-fast --no-report -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::the live view test failed under coverage"
+          # Every test marked `needs Anvil`, each in a process of its own (they set the process's chain, and four fail
+          # after another left its state behind, as nextest would never let them), on the Anvil installed above;
+          # anvil_tests.py picks them by that mark from the ignored tests' list, so a new one runs here with no edit.
+          cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-report -- --ignored --list 2>/dev/null \
+            | python3 -I ../.github/scripts/anvil_tests.py app/src > "$RUNNER_TEMP/cov/anvil-tests.txt"
+          echo "Anvil tests: $(wc -l < "$RUNNER_TEMP/cov/anvil-tests.txt")"
+          [ -s "$RUNNER_TEMP/cov/anvil-tests.txt" ] || echo "::warning::no test marked needs Anvil was found"
+          while read -r t; do
+            cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-report -- --ignored --exact "$t" < /dev/null \
+              >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::$t (needs Anvil) failed under coverage: see the log artifact"
+          done < "$RUNNER_TEMP/cov/anvil-tests.txt"
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-node.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-node.lcov"
           grep -E '^test result:' "$RUNNER_TEMP/cov/rust-node.log" | awk '{p+=$4; f+=$6; i+=$8} END {print "node tests under coverage: " p " passed, " f " failed, " i " ignored"}' | tee "$RUNNER_TEMP/cov/rust-node.tests"
