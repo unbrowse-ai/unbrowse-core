@@ -106,6 +106,8 @@ fn the_old_clients_files_are_listed_by_where_they_are_and_a_v1_key_by_its_last_f
     assert!(said.starts_with("v1 key …wxyz in ") && !said.contains("sk-secret"), "{said}");
 }
 
+// Not on Windows: there the test binary's other tests read the real LOCALAPPDATA/APPDATA this sets and removes.
+#[cfg(not(windows))]
 #[test]
 fn an_agents_program_is_looked_for_in_each_node_version_and_in_the_windows_folders() {
     let h = home("cov-dirs");
