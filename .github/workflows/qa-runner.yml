@@ -62,7 +62,7 @@ jobs:
         run: |
           target=${ASKED:-${GITHUB_REF_NAME#qa-runner/}}
           printf '%s' "$target" | grep -Eq '^[A-Za-z0-9._/-]+$' || { echo "::error::not a commit or branch name: $target"; exit 1; }
-          printf '%s' "$IDS" | grep -Eq '^[A-Za-z0-9._:,/-]*$' || { echo "::error::not a list of task ids: $IDS"; exit 1; }
+          case "$IDS" in *[!A-Za-z0-9._:,/-]*) echo "::error::not a list of task ids: $IDS"; exit 1 ;; esac
           echo "ref=$target" >> "$GITHUB_OUTPUT"
           echo "QA_IDS=$IDS" >> "$GITHUB_ENV"
           echo "GATE=$RUNNER_TEMP/qa" >> "$GITHUB_ENV"
