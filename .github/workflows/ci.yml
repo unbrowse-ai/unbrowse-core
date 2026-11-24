@@ -572,7 +572,7 @@ jobs:
     needs: scope
     # A Windows build runs about 6 minutes (median of the 15 pull requests before 22 Nov 2026); with no limit, a step
     # that never returns held a paid Windows machine for GitHub's 6 hours (staging push of 72a44a5b, 22 Nov 2026).
-    timeout-minutes: 45
+    timeout-minutes: 60
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.elsewhere == 'true')) }}
     strategy:
       fail-fast: false
@@ -632,25 +632,31 @@ jobs:
       - name: Find the browsers
         working-directory: unbrowse-node
         run: cargo test --locked -p unbrowse-node-app --bin unbrowse-node browsers
-      # The engine drives the machine's own Chrome on Windows, and its browser goes with the launch: on 22 Nov 2026 the
-      # system Chrome 157 never answered the engine's debugger pipe on a Windows 11 machine (UNB-277). The runner's Chrome
-      # is installed first where the image has none.
-      - name: The engine drives the runner's Chrome
+      # The browser program first: the Windows checks below drive it.
+      - name: Build the browser
+        working-directory: unbrowse-browser/cli
+        run: cargo build --locked
+      # UNB-277, on Windows itself. A node whose home is not the account's profile folder (a service, runas, a hub)
+      # finds the Chrome for Testing the browser program downloaded: on 22 Nov 2026 the two read different homes, and
+      # the node fetched 205 MB and then said fetching failed.
+      - name: A node under another home finds the Chrome it fetched
+        if: matrix.os == 'Windows'
+        timeout-minutes: 10
+        working-directory: unbrowse-node
+        run: scripts/windows-other-home-e2e.sh target/debug/unbrowse-node.exe ../unbrowse-browser/cli/target/debug/agent-browser.exe
+      # UNB-277: the engine drives Google's stable Chrome as an owner installs it (the MSI, never Chrome for Testing;
+      # the image's own was 151, older than the 157 that failed), headless and with a window, with no debugger timeout;
+      # a stopped walk leaves no Chrome, and no Chrome the job started is running when it ends.
+      - name: The engine drives the stable Chrome an owner installs
         if: matrix.os == 'Windows'
         # It sat here for hours on 22 Nov 2026 (the staging push of 72a44a5b and pull request 828): a debugger test that
-        # never answers fails at 15 minutes instead.
-        timeout-minutes: 15
-        working-directory: unbrowse-node/crates/browser
+        # never answers fails at its bound instead.
+        timeout-minutes: 40
+        working-directory: unbrowse-node
         run: |
-          chrome="/c/Program Files/Google/Chrome/Application/chrome.exe"
-          [ -f "$chrome" ] || choco install googlechrome -y --no-progress --ignore-checksums
-          # The version is read from the file: on Windows `chrome.exe --version` prints nothing and starts Chrome, which
-          # never exits, so the step waited out its 15 minutes on staging cfb2625f (run 45042377439) before any test ran.
-          powershell -NoProfile -Command "(Get-Item '$(cygpath -w "$chrome")').VersionInfo.ProductVersion"
-          cargo test --locked --test system_chrome_debugger -- --ignored --nocapture
-          cargo test --locked --lib -- --ignored --nocapture a_real_chrome_on_a_port
+          scripts/windows-system-chrome-e2e.sh
           # Whether a process is alive, asked of Windows itself: the unit tests elsewhere run on macOS and Linux only.
-          cargo test --locked --lib -- --nocapture a_live_launchers_record_is_kept_on_every_system a_process_is_alive_until_it_has_gone
+          (cd crates/browser && cargo test --locked --lib -- --nocapture a_live_launchers_record_is_kept_on_every_system a_process_is_alive_until_it_has_gone)
       # Agents as an OS user of their own, for real: the user is made, reads none of the owner's secrets, runs a
       # program with its own token, and is removed.
       - name: Agents' OS user, end to end
@@ -662,9 +668,6 @@ jobs:
         working-directory: unbrowse-node
         shell: powershell
         run: ./scripts/agent-user-e2e.ps1 target/debug/unbrowse-node.exe
-      - name: Build the browser
-        working-directory: unbrowse-browser/cli
-        run: cargo build --locked
       - name: Build the window
         working-directory: unbrowse-node/window
         run: zig build

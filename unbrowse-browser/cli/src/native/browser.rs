@@ -1524,6 +1524,27 @@ impl BrowserManager {
         rx: &mut broadcast::Receiver<CdpEvent>,
         timeout: Duration,
     ) -> Result<(), LifecycleWaitError> {
+        // Unbrowse fork (UNB-277): a wait ends when its browser goes. The event broadcast never closes while the client
+        // holds its sender, so a page that never loaded held its command for the whole budget after the browser had
+        // been closed under it, and the close that ended it waited behind that command (25 s on Windows, 22 Nov 2026).
+        let gone = async {
+            while !self.client.line_closed() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            waited = self.wait_for_lifecycle_event(wait_until, session_id, rx, timeout) => waited,
+            _ = gone => Err(LifecycleWaitError::StreamClosed),
+        }
+    }
+
+    async fn wait_for_lifecycle_event(
+        &self,
+        wait_until: WaitUntil,
+        session_id: &str,
+        rx: &mut broadcast::Receiver<CdpEvent>,
+        timeout: Duration,
+    ) -> Result<(), LifecycleWaitError> {
         let event_name = match wait_until {
             WaitUntil::Load => "Page.loadEventFired",
             WaitUntil::DomContentLoaded => "Page.domContentEventFired",
@@ -4844,6 +4865,34 @@ mod tests {
             start.elapsed()
         );
         assert_eq!(error, LifecycleWaitError::TimedOut);
+    }
+
+    /// UNB-277: a wait for a page's load ends when its browser goes, not at the end of its budget. The browser closed
+    /// under a page that never loaded, and the command went on waiting for the load for its whole 25 s.
+    #[tokio::test]
+    async fn test_wait_for_lifecycle_ends_when_the_browser_goes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                if let Ok(ws) = tokio_tungstenite::accept_async(stream).await {
+                    sleep(Duration::from_millis(300)).await;
+                    drop(ws);
+                }
+            }
+        });
+        let client = CdpClient::connect(&format!("ws://{}", addr)).await.unwrap();
+        let manager = test_manager_from(client, format!("ws://{}", addr), Vec::new());
+        for wait_until in [WaitUntil::Load, WaitUntil::NetworkIdle] {
+            let mut rx = manager.client.subscribe();
+            let start = Instant::now();
+            let error = manager
+                .wait_for_lifecycle(wait_until, "s1", &mut rx, Duration::from_secs(20))
+                .await
+                .unwrap_err();
+            assert_eq!(error, LifecycleWaitError::StreamClosed, "{wait_until:?}");
+            assert!(start.elapsed() < Duration::from_secs(5), "{wait_until:?} waited {:?} after its browser went", start.elapsed());
+        }
     }
 
     /// Network idle honors the caller budget too.

@@ -82,5 +82,12 @@ pub fn after_action(state: &mut DaemonState, action: &str, result: &Result<Value
         capture::log_done(state, step.typed);
     }
     tab::after(state, action, result, step.kept);
+    note_browser(state);
+}
+
+/// Notes the browser the session has now where a command that can't wait (a `close`) reaches it while another command
+/// holds the state: after every command, and as soon as a launch gives the session its browser, since the command that
+/// launched it may be the one that never ends (`busy::close_under`).
+pub fn note_browser(state: &DaemonState) {
     state.unbrowse.busy.seen(state.browser.as_ref().map(|mgr| (mgr.tab_list(), mgr.get_cdp_url().to_string())));
 }
