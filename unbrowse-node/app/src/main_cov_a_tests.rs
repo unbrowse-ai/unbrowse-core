@@ -139,16 +139,16 @@ fn a_keystore_that_cannot_be_reached_is_answered_with_the_way_round_it() {
 fn a_dev_nodes_root_key_is_a_file_in_its_own_folder() {
     let home = store::scratch_home("root-file");
     let keys = keystore::root().unwrap();
-    assert!(root_address(keys.as_ref()).unwrap().is_none(), "looking at the address makes no key");
+    assert!(keystore::cli::root_address(keys.as_ref()).unwrap().is_none(), "looking at the address makes no key");
     let made = open_identity(keys.as_ref()).unwrap();
     assert!(home.join("devnet").join("root.key").exists(), "the key is a file beside the node's devnet data");
-    assert_eq!(root_address(keys.as_ref()).unwrap(), Some(made.address.clone()));
+    assert_eq!(keystore::cli::root_address(keys.as_ref()).unwrap(), Some(made.address.clone()));
     let account = keystore::account();
     assert!(account.starts_with(&format!("{}@", keystore::KEYCHAIN_ACCOUNT)), "{account}");
     assert_ne!(account, keystore::KEYCHAIN_ACCOUNT);
     // A restore keeps the key it replaces in a file beside the root key's.
     let id = unbrowse_core::load_or_create(&unbrowse_core::MemoryStore::default()).unwrap();
-    let aside = aside(&id.address).unwrap();
+    let aside = keystore::recovery::aside(&id.address).unwrap();
     assert!(aside.get().unwrap().is_none(), "nothing is kept aside until a restore puts a key there");
 }
 
@@ -211,7 +211,7 @@ fn a_settings_save_with_an_impossible_sum_is_refused_by_name() {
     let mut ok = base.clone();
     ok.coin_dev_buy_bps = 250;
     assert_eq!(save_settings(ok).unwrap().coin_dev_buy_bps, 250);
-    assert_eq!(settings().coin_dev_buy_bps, 250);
+    assert_eq!(store::load_settings().coin_dev_buy_bps, 250);
 }
 
 /// The listing's first buy is a share of the wallet's UNB: more than all of it is refused; a share is kept and
@@ -241,7 +241,7 @@ fn a_route_live_on_the_network_is_not_deleted_before_it_is_delisted() {
     assert!(store::load_route("live").is_some(), "the live route stays");
     delete_route("gone".into()).unwrap();
     assert!(store::load_route("gone").is_none());
-    assert_eq!(routes().len(), 1);
+    assert_eq!(store::load_routes().len(), 1);
     assert_eq!(activity(Some(5)).len(), store::read_activity(5).len());
 }
 
@@ -553,10 +553,10 @@ fn money_says_what_the_network_is_doing_and_a_refusal_is_a_failure() {
 /// Waiting out the first run: the clipboard helper reports the tool that took the text, or that none was found.
 #[test]
 fn the_clipboard_names_the_tool_that_took_the_address() {
-    assert_eq!(copy_with(&[("no-such-clipboard-tool-unb208", &[])], "0xabc").unwrap_err(), "no clipboard tool found (tried no-such-clipboard-tool-unb208)");
+    assert_eq!(keystore::cli::copy_with(&[("no-such-clipboard-tool-unb208", &[])], "0xabc").unwrap_err(), "no clipboard tool found (tried no-such-clipboard-tool-unb208)");
     #[cfg(unix)]
     {
-        assert_eq!(copy_with(&[("no-such-clipboard-tool-unb208", &[]), ("cat", &[])], "0xabc"), Ok("cat"), "the next tool is tried when one is missing");
+        assert_eq!(keystore::cli::copy_with(&[("no-such-clipboard-tool-unb208", &[]), ("cat", &[])], "0xabc"), Ok("cat"), "the next tool is tried when one is missing");
     }
 }
 
@@ -564,12 +564,12 @@ fn the_clipboard_names_the_tool_that_took_the_address() {
 #[test]
 fn the_wallet_command_says_the_address_of_the_key_the_node_has() {
     let _home = store::scratch_home("wallet-show");
-    assert_eq!(wallet_show(true, false), 1, "no key yet");
+    assert_eq!(keystore::cli::show(true, false), 1, "no key yet");
     let keys = keystore::root().unwrap();
     let id = open_identity(keys.as_ref()).unwrap();
-    assert_eq!(wallet_show(true, false), 0);
-    assert_eq!(wallet_show(false, false), 0);
-    let lines = wallet_lines(&id.address);
+    assert_eq!(keystore::cli::show(true, false), 0);
+    assert_eq!(keystore::cli::show(false, false), 0);
+    let lines = keystore::cli::wallet_lines(&id.address);
     assert!(lines[0].ends_with(&id.address) && lines[1].contains("Arc wallet"), "{lines:?}");
     assert!(lines.iter().any(|l| l.starts_with("linked wallet: none")), "{lines:?}");
 }
@@ -579,21 +579,21 @@ fn the_wallet_command_says_the_address_of_the_key_the_node_has() {
 #[test]
 fn a_shell_restore_of_words_that_make_no_key_changes_nothing() {
     let _home = store::scratch_home("restore-shell");
-    assert!(no_node_holds_the_key().is_ok(), "a key in a file is held by no node");
+    assert!(keystore::cli::no_node_holds_the_key().is_ok(), "a key in a file is held by no node");
     let keys = keystore::root().unwrap();
     let id = open_identity(keys.as_ref()).unwrap();
-    assert!(restore_from_shell(keys.as_ref(), true, "not recovery words at all").is_err());
-    assert!(import_from_shell(keys.as_ref(), true, "not a backup", "a passphrase").is_err());
-    assert_eq!(root_address(keys.as_ref()).unwrap(), Some(id.address), "the key is as it was");
+    assert!(keystore::cli::restore_from_shell(keys.as_ref(), true, "not recovery words at all").is_err());
+    assert!(keystore::cli::import_from_shell(keys.as_ref(), true, "not a backup", "a passphrase").is_err());
+    assert_eq!(keystore::cli::root_address(keys.as_ref()).unwrap(), Some(id.address), "the key is as it was");
 }
 
 /// What a restore says of what it replaced is the count of what was made under the old key, in the right number.
 #[test]
 fn what_a_restore_leaves_behind_is_counted_in_the_right_number() {
     let _home = store::scratch_home("made-under");
-    assert!(made_under_this_key(0, 0, 0, 0).is_empty());
-    let one = made_under_this_key(1, 1, 1, 1);
+    assert!(keystore::recovery::made_under_this_key(0, 0, 0, 0).is_empty());
+    let one = keystore::recovery::made_under_this_key(1, 1, 1, 1);
     assert!(one[0].starts_with("1 login whose") && one[1].starts_with("1 secret sealed") && one[2].starts_with("1 passkey sealed") && one[3].starts_with("1 route listed"), "{one:?}");
-    let many = made_under_this_key(2, 3, 4, 5);
+    let many = keystore::recovery::made_under_this_key(2, 3, 4, 5);
     assert!(many[0].starts_with("2 logins") && many[1].starts_with("3 secrets") && many[2].starts_with("4 passkeys") && many[3].starts_with("5 routes"), "{many:?}");
 }

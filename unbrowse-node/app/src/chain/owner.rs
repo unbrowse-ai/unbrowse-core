@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 
-use crate::{agents, arg, chain, keystore, link, money, open_identity, owner_client, rpc, store, sync::Locked, watchtower, Node, OwnerError, St};
+use crate::{agents, chain, commands::{self, OwnerError}, keystore, link, money, open_identity, owner_client, rpc, store, sync::Locked, watchtower, Node, St};
 
 #[derive(Serialize)]
 pub(crate) struct ChainStatus {
@@ -80,8 +80,8 @@ pub(crate) async fn send(node: St<'_>, to: String, amount: f64) -> Result<String
 
 /// An entry id as the owner names it, under `k`.
 pub(crate) fn entry_arg(a: &serde_json::Value, k: &str) -> Result<alloy::primitives::FixedBytes<32>, OwnerError> {
-    let s: String = arg(a, k)?;
-    s.trim().parse().map_err(|_| OwnerError::Failed(format!("{k}: {} isn't an entry id (0x and 64 hex digits)", s.trim())))
+    let s: String = commands::arg(a, k)?;
+    s.trim().parse().map_err(|_| commands::OwnerError::Failed(format!("{k}: {} isn't an entry id (0x and 64 hex digits)", s.trim())))
 }
 
 pub(crate) async fn coin_done(node: &Node, r: Result<chain::coins::CoinDone, String>) -> Result<chain::coins::CoinDone, String> {

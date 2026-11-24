@@ -98,7 +98,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
-use unbrowse_core::{FileStore, KeyStore, KeychainStore};
+use unbrowse_core::KeyStore;
 use crate::sync::{Locked, Shared};
 
 /// Dev builds keep their key under a separate Keychain item, so testing never touches a
@@ -146,8 +146,6 @@ fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
     link::set_node(&id.address.to_checksum());
     Ok(IdentityView { address: id.address.to_checksum(), created: id.created })
 }
-
-
 
 
 /// The machine's name: the Mac's local host name, else what the system calls it.
@@ -313,10 +311,6 @@ fn forget_session(host: String) -> Result<(), String> {
 
 // ---- settings ----
 
-fn settings() -> store::Settings {
-    store::load_settings()
-}
-
 fn save_settings(mut settings: store::Settings) -> Result<store::Settings, String> {
     let _held = store::settings_held();
     // A window saves the whole object from its last read, which can predate an acknowledgement made from a shell.
@@ -355,10 +349,6 @@ fn accept_terms(keep_off: bool) -> Result<store::Settings, String> {
 }
 
 // ---- routes ----
-
-fn routes() -> Vec<store::Route> {
-    store::load_routes()
-}
 
 /// Deletes a route of the owner's. One live on the network goes through delisting first: its entry names this record,
 /// peers pay for it, and with the record gone nothing here could delist it, so the entry would stay on the chain for good.
@@ -409,242 +399,11 @@ fn activity(limit: Option<usize>) -> Vec<store::Activity> {
     store::read_activity(limit.unwrap_or(200))
 }
 
-// ---- agents ----
-
 
 // ---- the recovery phrase ----
 
-/// The node's recovery phrase, for the owner to write down and keep off this machine: 12 seed words for a node made
-/// from them, which open this node's wallet in any wallet app, or 24 words for an older node, which bring back this
-/// node only (its wallet goes into a wallet app through `wallet export`). The word count says which. Shown in the
-/// window on the owner's ask; no agent can ask for it, and the shell never prints it.
-fn wallet_phrase(node: St) -> Result<String, String> {
-    let phrase = unbrowse_core::recovery::phrase(node.key()?).map_err(|e| e.to_string())?;
-    log_key_event(match phrase {
-        unbrowse_core::recovery::Phrase::Seed(_) => "Showed the recovery phrase (12 seed words)",
-        unbrowse_core::recovery::Phrase::Key(_) => "Showed the recovery phrase (24 words of an older key)",
-    });
-    Ok(phrase.words().to_string())
-}
-
-#[derive(Serialize)]
-struct RestoreView {
-    address: String,
-    /// The address of the key the restore replaced, now kept in the Keychain under its own name.
-    previous: Option<String>,
-}
-
-/// Brings back the root key its words make: 12 seed words, or an older node's 24 words. The key it replaces is kept
-/// in the Keychain first.
-fn wallet_restore(node: St, words: String) -> Result<RestoreView, String> {
-    let keys = node.key()?;
-    let done = restore_root(keys, &words)?;
-    *node.identity.writing() = Some(open_identity(keys));
-    Ok(done)
-}
-
-/// Where a restore keeps the key it replaces: beside the root key, in the Keychain or in a file only its owner reads.
-fn aside(previous: &unbrowse_core::Address) -> Result<Box<dyn KeyStore>, unbrowse_core::RecoveryError> {
-    if keystore::in_file() {
-        let dir = if DEV { store::home().join("devnet") } else { store::home() };
-        return Ok(Box::new(FileStore::new(dir.join(format!("root.key.replaced.{previous}")), None)));
-    }
-    Ok(Box::new(KeychainStore::new(keystore::KEYCHAIN_SERVICE, &keystore::replaced_account(&keystore::account(), &previous.to_string()))?))
-}
-
-fn restored(done: unbrowse_core::Restored) -> RestoreView {
-    match done {
-        unbrowse_core::Restored::Same(a) => RestoreView { address: a.to_checksum(), previous: None },
-        unbrowse_core::Restored::Replaced { address, previous } => RestoreView { address: address.to_checksum(), previous: Some(previous.to_checksum()) },
-    }
-}
-
-/// What this home made under its root key and can't have under another, said for the owner. Each of these is derived
-/// from or sealed under that key, or signed by it, so a different key doesn't bring them over: it leaves them behind,
-/// reading wrong rather than gone. Agent keys aren't among them: each follows the root key (`agents::rekey`), and costs
-/// only a new token, so a new install, restoring its owner's key before it has done anything, has none of this.
-fn made_under_this_key(derived: usize, sealed: usize, passkeys: usize, listed: usize) -> Vec<String> {
-    let said = |n: usize, one: &str, many: &str| match n {
-        0 => None,
-        1 => Some(format!("1 {one}")),
-        n => Some(format!("{n} {many}")),
-    };
-    [
-        said(derived, "login whose password is made from the key", "logins whose passwords are made from the key"),
-        said(sealed, "secret sealed under the key", "secrets sealed under the key"),
-        said(passkeys, "passkey sealed under the key", "passkeys sealed under the key"),
-        said(listed, "route listed under the key", "routes listed under the key"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
-}
-
-/// Refuses to put `key` in place of a different root key in a home with anything made under the one there: the logins
-/// would give other passwords, passkeys and sealed secrets would stop opening, and the node would go on naming the old
-/// identity and listings. It fails closed, with nothing changed: the data matters more than the restore, and a home with
-/// none of it, or the same key, goes on. The old key is kept aside by a restore, but that is no way back for what the
-/// node wrote after it.
-fn no_data_left_behind(keys: &dyn KeyStore, key: &[u8; 32]) -> Result<(), String> {
-    let current = keys.get().map_err(|e| e.to_string())?;
-    if current.is_none_or(|c| c.as_slice() == key.as_slice()) {
-        return Ok(());
-    }
-    let listed = store::load_routes().iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).count();
-    let tied = made_under_this_key(vault::list().iter().filter(|l| l.kind == "derived").count(), vault::sealed_count(!keystore::in_file()), passkey::list().len(), listed);
-    if tied.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "nothing was changed: this is a different key from the one this node runs on, and this node holds {} that would stop working under it. To use that key, stop the node and move its folder ({}) aside, then restore it into a new one",
-        tied.join(", "),
-        store::home().display()
-    ))
-}
-
-/// A different key is in place, in a home with nothing made under the old one (`no_data_left_behind`): what the node
-/// keeps naming the old key goes by the new one, or is dropped. An agent's token is made from the root key, so a token
-/// handed out before stops opening the node: the owner is told, not left to find out from an agent that stopped.
-fn after_new_key(keys: &dyn KeyStore, view: &RestoreView) {
-    if view.previous.is_some() {
-        if let Err(e) = agents::rekey(keys) {
-            eprintln!("restoring: the node's agent keys: {e}");
-        }
-        if agents::list().iter().any(|a| !a.revoked) {
-            log_key_event("The node's agents need new tokens: those made under the old key no longer open it (`unbrowse connect`, or `unbrowse-node agent token`)");
-        }
-    }
-}
-
-fn restore_root(keys: &dyn KeyStore, words: &str) -> Result<RestoreView, String> {
-    no_data_left_behind(keys, &unbrowse_core::recovery::key_of(words).map_err(|e| e.to_string())?.key)?;
-    let view = restored(unbrowse_core::recovery::restore(keys, aside, words).map_err(|e| e.to_string())?);
-    after_new_key(keys, &view);
-    log_key_event(&match &view.previous {
-        Some(p) => format!("Restored the root key from its recovery phrase; the key for {p} is kept beside it"),
-        None => "Checked the recovery phrase: it is this node's key".into(),
-    });
-    Ok(view)
-}
 
 // ---- the encrypted backup ----
-
-#[derive(Serialize)]
-struct BackupView {
-    /// The address the backup holds: this node's own wallet.
-    address: String,
-    /// The backup itself, an Ethereum keystore file (JSON), encrypted under the owner's passphrase.
-    backup: String,
-}
-
-/// An encrypted backup of the node's key (spec §76.1 item 1.4): the root key, which is the node's wallet with its
-/// identity, deposit, route coins and earnings, under the owner's passphrase, as an Ethereum keystore file that also opens in
-/// any wallet that imports one. Shown to the owner only: no agent can ask for it.
-fn wallet_export(node: St, passphrase: String) -> Result<BackupView, String> {
-    let root = unbrowse_core::RootKey::load(node.key()?).map_err(|e| e.to_string())?;
-    let v = export_root(&root, &passphrase)?;
-    log_key_event("Exported an encrypted backup of the node's key");
-    Ok(v)
-}
-
-fn export_root(root: &unbrowse_core::RootKey, passphrase: &str) -> Result<BackupView, String> {
-    let backup = unbrowse_core::backup::export(root, passphrase).map_err(|e| e.to_string())?;
-    Ok(BackupView { address: root.address().to_checksum(), backup })
-}
-
-/// Brings back the key an encrypted backup holds, on this machine or a new one, keeping the key it replaces. The node
-/// is that node from here: its wallet, identity, deposit and agent keys. Its owner signs in again, since a sign-in names
-/// the key it was made for.
-fn wallet_import(node: St, backup: String, passphrase: String) -> Result<RestoreView, String> {
-    let keys = node.key()?;
-    let done = import_root(keys, &backup, &passphrase)?;
-    *node.identity.writing() = Some(open_identity(keys));
-    Ok(done)
-}
-
-fn import_root(keys: &dyn KeyStore, backup: &str, passphrase: &str) -> Result<RestoreView, String> {
-    let key = unbrowse_core::backup::key_of(backup, passphrase).map_err(|e| e.to_string())?;
-    no_data_left_behind(keys, &key)?;
-    let view = restored(unbrowse_core::recovery::restore_key(keys, aside, &key).map_err(|e| e.to_string())?);
-    after_new_key(keys, &view);
-    log_key_event(&match &view.previous {
-        Some(p) => format!("Restored the node's key from its backup; the key for {p} is kept beside it"),
-        None => "Restored the node's key from its backup".into(),
-    });
-    Ok(view)
-}
-
-fn log_key_event(what: &str) {
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: "You".into(),
-        site: String::new(),
-        what: what.into(),
-        kind: "wallet".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: None,
-    });
-}
-
-const WALLET_USAGE: &str = "usage: unbrowse-node wallet [--copy]           this node's address, its owner, network and gas
-       unbrowse-node wallet address [--copy]   the address alone, to pipe
-       unbrowse-node wallet restore            the 12 or 24 words on stdin (the recovery phrase is shown in the window, never here)
-       unbrowse-node wallet export <file>      an encrypted backup of this node's key, under the passphrase on stdin
-       unbrowse-node wallet import <file>      the key in that backup, on this machine or a new one; the passphrase on stdin";
-
-/// `unbrowse-node wallet`: this node's own address, the key that signs its writes and pays their gas, read from the
-/// root key store with no node running, and never anything secret. `wallet address` prints the address alone, so it
-/// pipes; plain `wallet` adds the linked owner wallet, the network and the gas the address holds there (read with a
-/// short bound, best effort), and where to get gas when it's short. `--copy` puts the address on the clipboard.
-/// `wallet restore`: the root key from its 12 seed words or an older node's 24 words, read from stdin, for a machine
-/// where no one opens the window.
-/// With a node running it signs as the new key at once, since the key is read where it is kept, and restarts by itself
-/// within a minute or so, once no call is under way, so its place on the network follows (`watch_what_it_took`).
-fn wallet_cli(args: &[String]) -> i32 {
-    let (copy, rest): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| *a == "--copy");
-    let copy = !copy.is_empty();
-    match rest.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
-        [] => return wallet_show(false, copy),
-        ["address"] => return wallet_show(true, copy),
-        ["export", file] if !copy => return backup_cli(true, file),
-        ["import", file] if !copy => return backup_cli(false, file),
-        ["restore"] if !copy => {}
-        _ => {
-            eprintln!("{WALLET_USAGE}");
-            return 2;
-        }
-    }
-    let mut words = zeroize::Zeroizing::new(String::new());
-    if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut words) {
-        eprintln!("couldn't read the words from stdin: {e}");
-        return 1;
-    }
-    match no_node_holds_the_key().and_then(|()| keystore::root()).and_then(|keys| restore_from_shell(keys.as_ref(), keystore::in_file(), &words)) {
-        Ok(RestoreView { address, previous: Some(p) }) => {
-            println!("restored {address}; the key for {p} is kept in the Keychain");
-            0
-        }
-        Ok(RestoreView { address, previous: None }) => {
-            println!("{address}: that is this node's key already");
-            0
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
-/// Whether the shell may write a backup of the key: it reads the key from its store with no node and no token, so a
-/// key the OS keystore keeps from other programs (the macOS Keychain lets this program read it, and no other) goes
-/// out only on the owner's yes in the node's own dialog, like `wallet_export`. A key kept in a file (`keystore::in_file`)
-/// is open to this user's programs already, and the dialog would guard nothing.
-fn shell_export_allowed(keys: &dyn KeyStore, key_in_file: bool) -> Result<(), String> {
-    owner_dialog::yes_from_shell(keys, key_in_file, "Something on this computer is asking Unbrowse to write a backup of this node's key, which opens its wallet, to a file. Allow it only if you ran `unbrowse-node wallet export` yourself just now.")
-}
 
 
 /// The owner command a shell's write is, with its arguments, for every shell write other than a setting that changes
@@ -691,197 +450,6 @@ fn shell_write_allowed(argv: &[&str]) -> Result<(), String> {
     owner_dialog::yes_from_shell(keys.as_ref(), keystore::in_file(), &question)
 }
 
-/// A shell replaces the node's key only while no node runs here: a running node holds the key it read from the system's
-/// keystore from the first read of the run (`vault.unlock-once`), and would go on signing and sealing with the one
-/// replaced. A key in a file is read from the file each time, so nothing holds it.
-fn no_node_holds_the_key() -> Result<(), String> {
-    if !keystore::in_file() && owner_client::listening(store::api_port()) {
-        return Err("the node is running here, and holds its key until it stops: stop it first (quit the app, or stop its service), then run this again".into());
-    }
-    Ok(())
-}
-
-/// `wallet restore`, from a shell: the key the words make, in the node's key's place, on the owner's yes.
-fn restore_from_shell(keys: &dyn KeyStore, key_in_file: bool, words: &str) -> Result<RestoreView, String> {
-    owner_dialog::yes_from_shell(keys, key_in_file, "Something on this computer is asking Unbrowse to replace this node's key with the one some recovery words make: the node would then earn and pay as that key. Allow it only if you ran `unbrowse-node wallet restore` yourself just now.")?;
-    restore_root(keys, words)
-}
-
-/// `wallet import <file>`, from a shell: the key in a backup, in the node's key's place, on the owner's yes.
-fn import_from_shell(keys: &dyn KeyStore, key_in_file: bool, backup: &str, passphrase: &str) -> Result<RestoreView, String> {
-    owner_dialog::yes_from_shell(keys, key_in_file, "Something on this computer is asking Unbrowse to replace this node's key with the one in a backup: the node would then earn and pay as that key. Allow it only if you ran `unbrowse-node wallet import` yourself just now.")?;
-    import_root(keys, backup, passphrase)
-}
-
-/// `wallet export <file>` and `wallet import <file>`, from a shell. An import into a running node's store acts as a
-/// `wallet restore` does (`wallet_cli`). The passphrase is the first line on stdin, so it is never an
-/// argument a shell's history keeps. An export never writes over a file, and only its owner can read what it writes.
-fn backup_cli(export: bool, file: &str) -> i32 {
-    eprintln!("{}", if export { "the backup's passphrase (at least 10 characters), then Enter:" } else { "the backup's passphrase, then Enter:" });
-    let mut line = zeroize::Zeroizing::new(String::new());
-    if let Err(e) = std::io::stdin().read_line(&mut line) {
-        eprintln!("couldn't read the passphrase from stdin: {e}");
-        return 1;
-    }
-    let pass = line.trim_end_matches(['\n', '\r']);
-    let path = std::path::Path::new(file);
-    if export {
-        if let Err(e) = keystore::root().and_then(|keys| shell_export_allowed(keys.as_ref(), keystore::in_file())) {
-            eprintln!("{e}");
-            return 1;
-        }
-    }
-    let done = keystore::root().and_then(|keys| {
-        if export {
-            if root_address(keys.as_ref())?.is_none() {
-                return Err("this node has no key yet: start it once (`unbrowse-node` or the app) and it makes one".into());
-            }
-            let root = unbrowse_core::RootKey::load(keys.as_ref()).map_err(|e| e.to_string())?;
-            let v = export_root(&root, pass)?;
-            unbrowse_files::private::create_new(path, v.backup.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-            log_key_event("Exported an encrypted backup of the node's key");
-            Ok(format!("wrote an encrypted backup of {} to {file}: keep it, and its passphrase, off this machine", v.address))
-        } else {
-            no_node_holds_the_key()?;
-            let backup = std::fs::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
-            Ok(match import_from_shell(keys.as_ref(), keystore::in_file(), &backup, pass)? {
-                RestoreView { address, previous: Some(p) } => format!("restored {address}; the key for {p} is kept beside it. Sign in again: a sign-in names the key it was made for"),
-                RestoreView { address, previous: None } => format!("restored {address}"),
-            })
-        }
-    });
-    match done {
-        Ok(said) => {
-            println!("{said}");
-            0
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
-/// The address of the root key in `keys`, if it has one: read, never made, so a look at the address never creates a
-/// key. Nothing of the key leaves this function but its address.
-fn root_address(keys: &dyn KeyStore) -> Result<Option<String>, String> {
-    if keys.get().map_err(|e| e.to_string())?.is_none() {
-        return Ok(None);
-    }
-    let id = keystore::first_key(keys)?;
-    Ok(Some(id.address.to_checksum()))
-}
-
-/// `wallet` and `wallet address` (`wallet_cli`).
-fn wallet_show(bare: bool, copy: bool) -> i32 {
-    let me = match keystore::root().and_then(|k| root_address(k.as_ref())) {
-        Ok(Some(a)) => a,
-        Ok(None) => {
-            eprintln!("this node has no key yet: start it once (`unbrowse-node` or the app) and it makes one");
-            return 1;
-        }
-        Err(e) => {
-            eprintln!("couldn't read this node's key: {e}");
-            return 1;
-        }
-    };
-    if bare {
-        println!("{me}");
-    } else {
-        for line in wallet_lines(&me) {
-            println!("{line}");
-        }
-    }
-    if copy {
-        match copy_to_clipboard(&me) {
-            Ok(tool) => eprintln!("copied {me} to the clipboard ({tool})"),
-            Err(why) => eprintln!("{why}; copy the address above by hand"),
-        }
-    }
-    0
-}
-
-/// What plain `wallet` says, after the address: the linked owner, the network, and the address's gas there.
-fn wallet_lines(me: &str) -> Vec<String> {
-    let mut out = vec![
-        format!("this node's wallet: {me}"),
-        "  an Arc wallet made from the node's own key: the node joins the network with it, pays its gas and earns into it,".into(),
-        "  with no sign-in. Send USDC on Arc here. `unbrowse-node wallet export` writes it out for another wallet app.".into(),
-    ];
-    out.push(match link::load(me) {
-        Some(l) => format!("linked wallet: {} (withdrawals go there)", l.owner),
-        None => "linked wallet: none; the node pays and earns with its own wallet (`unbrowse-node sign-in` links another)".into(),
-    });
-    let mode = match chain::chosen() {
-        Ok(m) => m,
-        Err(e) => {
-            out.push(format!("network: {e}"));
-            return out;
-        }
-    };
-    let (name, rpc) = match &mode {
-        chain::Mode::Devnet => ("devnet".to_string(), chain::url()),
-        chain::Mode::Live(l) => (l.net.name.to_string(), l.rpc.clone()),
-    };
-    out.push(format!("network: {name}"));
-    let who: alloy::primitives::Address = match me.parse() {
-        Ok(a) => a,
-        Err(_) => return out,
-    };
-    let read = async {
-        use alloy::providers::Provider;
-        let p = rpc::ProviderBuilder::new().connect_http(rpc.clone());
-        let have = p.get_balance(who).await.map_err(|e| e.to_string())?;
-        let price = crate::chain::gas_price(&p).await?;
-        Ok::<_, String>((have, price))
-    };
-    let got = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())
-        .and_then(|rt| rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), read).await.map_err(|_| "no answer in 5 seconds".to_string()).and_then(|r| r) }));
-    match (got, &mode) {
-        (Ok((have, price)), mode) => {
-            out.push(format!("gas: {} USDC", chain::gas_f(have)));
-            let need = alloy::primitives::U256::from(price) * alloy::primitives::U256::from(chain::WRITE_GAS) * alloy::primitives::U256::from(2u64);
-            match mode {
-                chain::Mode::Live(l) if have < need => out.push(format!("  short of gas: {}; a node that only earns needs about {} USDC once, for its identity", chain::needs_gas(l.net, who, have, need), link::IDENTITY_USDC)),
-                chain::Mode::Devnet => out.push("  the devnet tops up its own gas".into()),
-                _ => {}
-            }
-        }
-        (Err(e), _) => out.push(format!("gas: couldn't read it from {rpc} ({e})")),
-    }
-    out
-}
-
-/// Puts `text` on the clipboard with the system's own tool: pbcopy on macOS, wl-copy or xclip on Linux, clip on
-/// Windows. Which tool did it, or why none could.
-fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
-    let tools: &[(&'static str, &[&str])] = if cfg!(target_os = "macos") {
-        &[("pbcopy", &[])]
-    } else if cfg!(windows) {
-        &[("clip", &[])]
-    } else {
-        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
-    };
-    copy_with(tools, text)
-}
-
-fn copy_with(tools: &[(&'static str, &[&str])], text: &str) -> Result<&'static str, String> {
-    use std::io::Write;
-    for (tool, args) in tools {
-        let Ok(mut child) = std::process::Command::new(tool).args(*args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() else {
-            continue;
-        };
-        let wrote = child.stdin.take().map(|mut i| i.write_all(text.as_bytes()));
-        if matches!(wrote, Some(Ok(()))) && child.wait().is_ok_and(|s| s.success()) {
-            return Ok(tool);
-        }
-    }
-    Err(format!("no clipboard tool found (tried {})", tools.iter().map(|(t, _)| *t).collect::<Vec<_>>().join(", ")))
-}
-
 
 // ---- MCP clients: the window's Connect (`connect.rs`) ----
 
@@ -924,73 +492,6 @@ fn learn_walk_cli(args: &[String]) -> i32 {
 
 
 
-
-/// The browser a passkey command acts in: the node's own for the site, or a DevTools address the owner named.
-fn passkey_browser(cdp: Option<String>) -> passkey::Browser {
-    match cdp.filter(|c| !c.trim().is_empty()) {
-        Some(c) => passkey::Browser::At(c),
-        None => passkey::Browser::Node,
-    }
-}
-
-pub enum OwnerError {
-    Unknown,
-    Failed(String),
-}
-
-impl From<String> for OwnerError {
-    fn from(m: String) -> Self {
-        OwnerError::Failed(m)
-    }
-}
-
-fn arg<T: serde::de::DeserializeOwned>(a: &serde_json::Value, k: &str) -> Result<T, OwnerError> {
-    serde_json::from_value(a.get(k).cloned().unwrap_or(serde_json::Value::Null)).map_err(|e| OwnerError::Failed(format!("{k}: {e}")))
-}
-
-/// A secret argument (a card's number, its code): what was sent is never said back, as serde's own error would say it.
-/// None when it wasn't sent.
-fn secret_arg(a: &serde_json::Value, k: &str) -> Result<Option<zeroize::Zeroizing<String>>, OwnerError> {
-    match a.get(k) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(s)) => Ok(Some(zeroize::Zeroizing::new(s.clone()))),
-        Some(_) => Err(OwnerError::Failed(format!("{k}: give it as text"))),
-    }
-}
-
-/// A secret argument the command needs.
-fn needed_secret(a: &serde_json::Value, k: &str) -> Result<zeroize::Zeroizing<String>, OwnerError> {
-    secret_arg(a, k)?.ok_or_else(|| OwnerError::Failed(format!("{k}: it is needed")))
-}
-
-fn out<T: Serialize>(v: T) -> Result<serde_json::Value, OwnerError> {
-    serde_json::to_value(v).map_err(|e| OwnerError::Failed(e.to_string()))
-}
-
-/// The window's commands, by name, with their arguments as a JSON object: what `POST /owner/{command}` runs. Each is
-/// one entry in `commands::OWNER_COMMANDS`.
-pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<serde_json::Value, OwnerError> {
-    match commands::OWNER_COMMANDS.iter().find(|c| c.name == cmd) {
-        Some(c) => {
-            // A secret the node can't take back goes out only on the owner's yes in the node's own dialog: the token
-            // that reached here proves only that the caller runs as this user. A call missing an argument such a
-            // command needs is refused by name, with no dialog and without running.
-            let a = commands::under_current_names(cmd, a);
-            if let Some(question) = commands::asks_the_owner(cmd, &a) {
-                if !c.has_its_arguments(&a) {
-                    return Err(OwnerError::Failed(format!("{cmd} is missing an argument it needs: nothing was done")));
-                }
-                // A malformed entry id is refused by name before the dialog, not after the owner said yes.
-                if a.get("entry").is_some() {
-                    chain::owner::entry_arg(&a, "entry")?;
-                }
-                owner_dialog::ask(node.key().ok(), question).await.map_err(OwnerError::Failed)?;
-            }
-            c.run(node, &a).await
-        }
-        None => Err(OwnerError::Unknown),
-    }
-}
 
 /// How long a boot step that failed waits before it is tried again, at first and at most.
 const BOOT_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1492,7 +993,7 @@ fn main() {
         std::process::exit(import::cli::session(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("wallet") {
-        std::process::exit(wallet_cli(&args[2..]));
+        std::process::exit(keystore::cli::run(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("share") {
         std::process::exit(share::cli::run(&args[2..]));
@@ -1813,7 +1314,7 @@ async fn stop_asked() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unbrowse_core::load_or_create;
+    use unbrowse_core::{load_or_create, FileStore};
 
     /// `unbrowse start --from <tag>` reaches the node as `--from <tag>`: that alone starts it, with the tag, as no words
     /// do. A wrong or missing tag still starts it (the warning is telemetry's); anything more is a command, not a start.
@@ -2143,25 +1644,25 @@ mod tests {
         unbrowse_core::load_or_create(&keys).unwrap();
         let before = chain::owner_address(&keys).unwrap();
         let other = [7u8; 32];
-        assert!(no_data_left_behind(&keys, &other).is_ok(), "a home with nothing in it goes on");
+        assert!(keystore::recovery::no_data_left_behind(&keys, &other).is_ok(), "a home with nothing in it goes on");
         agents::ensure_first(&keys, 7788).unwrap();
         agents::create(&keys, "mine", 1.0, 30, 7788).unwrap();
-        assert!(no_data_left_behind(&keys, &other).is_ok(), "nor does an agent key hold it back: it follows the root key");
+        assert!(keystore::recovery::no_data_left_behind(&keys, &other).is_ok(), "nor does an agent key hold it back: it follows the root key");
         let keep = vault::keep(Ok(&keys as &dyn KeyStore)).unwrap();
         vault::add(&keep, "shop.example", "me", "derived", None, "You").unwrap();
-        let why = no_data_left_behind(&keys, &other).unwrap_err();
+        let why = keystore::recovery::no_data_left_behind(&keys, &other).unwrap_err();
         assert!(why.contains("nothing was changed") && why.contains("1 login"), "{why}");
         let words = "legal winner thank year wave sausage worth useful legal winner thank yellow";
-        assert!(restore_root(&keys, words).err().is_some_and(|e| e.contains("nothing was changed")), "the restore itself refuses");
+        assert!(keystore::recovery::restore_root(&keys, words).err().is_some_and(|e| e.contains("nothing was changed")), "the restore itself refuses");
         let same: [u8; 32] = keys.get().unwrap().unwrap().as_slice().try_into().unwrap();
-        assert!(no_data_left_behind(&keys, &same).is_ok(), "the same key loses nothing");
+        assert!(keystore::recovery::no_data_left_behind(&keys, &same).is_ok(), "the same key loses nothing");
         assert_eq!(chain::owner_address(&keys).unwrap(), before);
     }
 
     #[test]
     fn what_a_key_holds_is_said_by_what_it_is() {
-        assert!(made_under_this_key(0, 0, 0, 0).is_empty());
-        let said = made_under_this_key(2, 1, 3, 4).join(", ");
+        assert!(keystore::recovery::made_under_this_key(0, 0, 0, 0).is_empty());
+        let said = keystore::recovery::made_under_this_key(2, 1, 3, 4).join(", ");
         for part in ["2 logins", "1 secret", "3 passkeys", "4 routes"] {
             assert!(said.contains(part), "{said}");
         }
@@ -2341,14 +1842,14 @@ mod tests {
         let keys = unbrowse_core::MemoryStore::default();
         load_or_create(&keys).unwrap();
         owner_dialog::answer_in_test(None);
-        assert!(shell_export_allowed(&keys, false).unwrap_err().contains("dialog"), "no screen: no backup");
+        assert!(keystore::cli::shell_export_allowed(&keys, false).unwrap_err().contains("dialog"), "no screen: no backup");
         owner_dialog::answer_in_test(Some(false));
-        assert!(shell_export_allowed(&keys, false).is_err(), "the owner said no");
+        assert!(keystore::cli::shell_export_allowed(&keys, false).is_err(), "the owner said no");
         owner_dialog::answer_in_test(Some(true));
-        assert!(shell_export_allowed(&keys, false).is_ok());
+        assert!(keystore::cli::shell_export_allowed(&keys, false).is_ok());
         assert_eq!(owner_dialog::asked_in_test().len(), 3);
         owner_dialog::answer_in_test(None);
-        assert!(shell_export_allowed(&keys, true).is_ok(), "a key in a file is this user's to read already");
+        assert!(keystore::cli::shell_export_allowed(&keys, true).is_ok(), "a key in a file is this user's to read already");
         assert_eq!(owner_dialog::asked_in_test().len(), 3, "and nothing is asked");
     }
 
@@ -2388,26 +1889,26 @@ mod tests {
         let _home = store::scratch_home("shell-replace");
         let keys = unbrowse_core::MemoryStore::default();
         load_or_create(&keys).unwrap();
-        let before = root_address(&keys).unwrap();
+        let before = keystore::cli::root_address(&keys).unwrap();
         let words = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
         let other = unbrowse_core::MemoryStore::default();
         load_or_create(&other).unwrap();
         let pass = "a long passphrase here";
-        let backup = export_root(&unbrowse_core::RootKey::load(&other).unwrap(), pass).unwrap().backup;
+        let backup = keystore::recovery::export_root(&unbrowse_core::RootKey::load(&other).unwrap(), pass).unwrap().backup;
         for answer in [None, Some(false)] {
             owner_dialog::answer_in_test(answer);
-            assert!(restore_from_shell(&keys, false, words).is_err(), "restore with {answer:?}");
-            assert!(import_from_shell(&keys, false, &backup, pass).is_err(), "import with {answer:?}");
+            assert!(keystore::cli::restore_from_shell(&keys, false, words).is_err(), "restore with {answer:?}");
+            assert!(keystore::cli::import_from_shell(&keys, false, &backup, pass).is_err(), "import with {answer:?}");
             assert!(agents::owner::new_key_in(&keys, false, "sly", 900.0, 30).is_err(), "agent new with {answer:?}");
         }
-        assert_eq!(root_address(&keys).unwrap(), before, "the key is the one it was");
+        assert_eq!(keystore::cli::root_address(&keys).unwrap(), before, "the key is the one it was");
         assert!(agents::list().is_empty(), "no agent key was made");
         let asked = owner_dialog::asked_in_test();
         assert_eq!(asked.len(), 6, "{asked:?}");
         assert!(asked.iter().any(|q| q.contains("\"sly\"") && q.contains("900")), "the question names the key and its cap: {asked:?}");
         owner_dialog::answer_in_test(Some(true));
-        assert!(import_from_shell(&keys, false, &backup, pass).is_ok(), "the owner's yes");
-        assert_ne!(root_address(&keys).unwrap(), before);
+        assert!(keystore::cli::import_from_shell(&keys, false, &backup, pass).is_ok(), "the owner's yes");
+        assert_ne!(keystore::cli::root_address(&keys).unwrap(), before);
     }
 
     /// External security review round 2, 2026-11-04, item 4 (Lewis: no screen must not simply mean refused). A shell
@@ -2422,14 +1923,14 @@ mod tests {
         let owners = "the owner's own words";
         owner_dialog::keep_passphrase(&unbrowse_core::owner_pass::Record::new_with(&unbrowse_core::RootKey::load(&keys).unwrap(), owners, 10).unwrap()).unwrap();
         tty::test::type_in(&[owners]);
-        assert!(shell_export_allowed(&keys, false).is_ok(), "the owner's passphrase on the terminal");
+        assert!(keystore::cli::shell_export_allowed(&keys, false).is_ok(), "the owner's passphrase on the terminal");
         assert!(tty::test::said().iter().any(|t| t.contains("write a backup of this node's key")), "the terminal showed the question");
         tty::test::type_in(&["not them", "nor these", "nor those"]);
-        assert!(shell_export_allowed(&keys, false).is_err(), "three wrong ones");
+        assert!(keystore::cli::shell_export_allowed(&keys, false).is_err(), "three wrong ones");
         tty::test::type_in(&[""]);
-        assert!(shell_export_allowed(&keys, false).is_err(), "Enter alone refuses");
+        assert!(keystore::cli::shell_export_allowed(&keys, false).is_err(), "Enter alone refuses");
         tty::test::type_in(&[]);
-        assert!(shell_export_allowed(&keys, false).unwrap_err().contains("terminal"), "no terminal: refused");
+        assert!(keystore::cli::shell_export_allowed(&keys, false).unwrap_err().contains("terminal"), "no terminal: refused");
         let _ = std::fs::remove_dir_all(home);
     }
 
@@ -2481,7 +1982,7 @@ mod tests {
         let from = unbrowse_core::MemoryStore::default();
         load_or_create(&from).unwrap();
         let root = unbrowse_core::RootKey::load(&from).unwrap();
-        let v = export_root(&root, &pass).unwrap();
+        let v = keystore::recovery::export_root(&root, &pass).unwrap();
         assert_eq!(v.address, root.address().to_checksum());
         let file = old_home.join("node.backup.json");
         unbrowse_files::private::create_new(&file, v.backup.as_bytes()).unwrap();
@@ -2493,9 +1994,9 @@ mod tests {
         let _new_home = store::scratch_home("backup-to");
         let to = unbrowse_core::MemoryStore::default();
         let backup = std::fs::read_to_string(&file).unwrap();
-        assert!(import_root(&to, &backup, "not the passphrase").is_err());
+        assert!(keystore::recovery::import_root(&to, &backup, "not the passphrase").is_err());
         assert!(to.get().unwrap().is_none(), "a wrong passphrase changes nothing");
-        let done = import_root(&to, &backup, &pass).unwrap();
+        let done = keystore::recovery::import_root(&to, &backup, &pass).unwrap();
         assert_eq!((done.address.as_str(), done.previous.as_deref()), (v.address.as_str(), None));
         let back = unbrowse_core::RootKey::load(&to).unwrap();
         assert_eq!(back.agent(0).api_token(), root.agent(0).api_token());
@@ -2504,7 +2005,7 @@ mod tests {
         // Into a node that has a key of its own: that key is kept beside the root key first.
         let other = unbrowse_core::MemoryStore::default();
         let theirs = load_or_create(&other).unwrap().address.to_checksum();
-        let done = import_root(&other, &backup, &pass).unwrap();
+        let done = keystore::recovery::import_root(&other, &backup, &pass).unwrap();
         assert_eq!(done.previous.as_deref(), Some(theirs.as_str()));
         let kept = FileStore::new(store::home().join("devnet").join(format!("root.key.replaced.{theirs}")), None);
         assert_eq!(kept.get().unwrap().map(|k| unbrowse_core::backup::address_of(&k[..].try_into().unwrap()).unwrap().to_checksum()), Some(theirs));
@@ -2524,14 +2025,14 @@ mod tests {
         assert_eq!(older_words.split(' ').count(), 24, "an older node shows its 24 words");
 
         let test_words = "test test test test test test test test test test test junk";
-        let done = restore_root(&keys, test_words).unwrap();
+        let done = keystore::recovery::restore_root(&keys, test_words).unwrap();
         assert_eq!((done.address.as_str(), done.previous.as_deref()), ("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266", Some(older.as_str())));
         assert_eq!(unbrowse_core::recovery::phrase(&keys).unwrap().words(), test_words);
 
-        let done = restore_root(&keys, &older_words).unwrap();
+        let done = keystore::recovery::restore_root(&keys, &older_words).unwrap();
         assert_eq!(done.address, older);
         assert_eq!(unbrowse_core::recovery::phrase(&keys).unwrap().words(), older_words.as_str());
-        let e = restore_root(&keys, "test test test test test test test test test test junk").err().unwrap();
+        let e = keystore::recovery::restore_root(&keys, "test test test test test test test test test test junk").err().unwrap();
         assert!(e.contains("12 words") && e.contains("24 words") && e.contains("this is 11"), "{e}");
     }
 
