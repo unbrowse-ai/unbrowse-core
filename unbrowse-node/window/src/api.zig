@@ -238,7 +238,7 @@ pub const Net = struct {
             .unproven => return said(a, 401, unproven_text),
         };
         const r = n.exchange(a, method, path, body, agent_token orelse owner_token) catch |e| switch (e) {
-            error.Unreachable => return .{ .status = 0, .body = &.{} },
+            error.Unreachable, error.NotSent => return .{ .status = 0, .body = &.{} },
             error.Failed => {
                 var r = said(a, 0, "The node's answer couldn't be read.");
                 r.unread = true;
