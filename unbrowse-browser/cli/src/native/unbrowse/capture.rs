@@ -83,6 +83,8 @@ pub struct Capture {
     answered: HashMap<String, VecDeque<Headers>>,
     /// Socket and download lines made while draining, written at the next flush.
     lines: Vec<Value>,
+    /// When the latest step the log records began: what has gone out since is what the step set off.
+    step_at: f64,
 }
 
 impl Capture {
@@ -361,6 +363,17 @@ pub fn flush(state: &mut DaemonState, all: bool) {
             capture.answered.remove(&chain);
         }
     }
+    // What the latest step set off and isn't in the log yet: the page's own calls and pages sent since it, by when each
+    // was sent and where to. A large answer is still coming long after a small one sent later is logged; a reader
+    // waiting on the step reads it here. A call the page keeps open from before the step (a long poll) is not the step's.
+    let step_at = capture.step_at;
+    let open: Vec<(f64, String)> = capture
+        .open
+        .iter()
+        .filter(|h| h.seen_at >= step_at && matches!(h.resource_type.as_str(), "Fetch" | "XHR" | "Document"))
+        .filter_map(|h| Some((h.seen_at, url::Url::parse(&h.url).ok()?.host_str()?.to_string())))
+        .collect();
+    log.say_open(&open.iter().map(|(t, host)| (*t, host.as_str())).collect::<Vec<_>>());
 }
 
 /// The session is closing: everything answered is written, and the log is ended.
@@ -533,6 +546,7 @@ pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) -> O
         _ => None,
     };
     let t = now_secs();
+    state.unbrowse.capture.step_at = t;
     // The field's own name, so routes name inputs the way a person would, not by CSS selector.
     let field = match (action, selector) {
         ("fill" | "type" | "select", Some(sel)) => on_element(state, sel, FIELD_NAME, None).await.and_then(|v| v.as_str().map(String::from)).filter(|s| !s.is_empty()),
@@ -823,6 +837,33 @@ mod tests {
         assert_eq!(post["_encoding"], "base64", "{post}");
         assert_eq!(b64.decode(post["text"].as_str().unwrap()).unwrap(), sent);
         assert_eq!(lines[0]["entry"]["request"]["bodySize"], sent.len());
+    }
+
+    /// What the latest step set off and isn't in the log yet is said beside it (`walk.open`): a call the page sent
+    /// after the step, by when and where to, until its answer is written. A call open from before the step (a long
+    /// poll) and a picture are not the step's to wait for.
+    #[test]
+    fn a_call_the_step_set_off_is_said_until_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = DaemonState::new();
+        state.unbrowse.capture = capture_in(dir.path());
+        let sent = |c: &mut Capture, id: &str, kind: &str, url: &str| {
+            c.on_event("Network.requestWillBeSent", &json!({ "requestId": id, "type": kind, "request": { "method": "GET", "url": url, "headers": {} } }), Some("s"));
+        };
+        sent(&mut state.unbrowse.capture, "poll", "XHR", "https://www.shop.example/live/poll");
+        state.unbrowse.capture.step_at = now_secs();
+        sent(&mut state.unbrowse.capture, "search", "Fetch", "https://www.shop.example/api/search?q=lamp");
+        sent(&mut state.unbrowse.capture, "pic", "Image", "https://img.shop.example/lamp.jpg");
+        flush(&mut state, false);
+        let said = std::fs::read_to_string(dir.path().join("walk.open")).unwrap();
+        let hosts: Vec<&str> = said.lines().filter_map(|l| l.split_once(' ').map(|(_, h)| h)).collect();
+        assert_eq!(hosts, ["www.shop.example"], "only the step's own call: {said}");
+        let c = &mut state.unbrowse.capture;
+        c.on_event("Network.responseReceived", &json!({ "requestId": "search", "type": "Fetch", "response": { "status": 200, "mimeType": "application/json", "headers": {} } }), Some("s"));
+        c.on_event("Network.loadingFinished", &json!({ "requestId": "search", "encodedDataLength": 2 }), Some("s"));
+        let lines = written(&mut state, dir.path());
+        assert!(lines.iter().any(|l| l["entry"]["request"]["url"].as_str().is_some_and(|u| u.contains("/api/search"))));
+        assert_eq!(std::fs::read_to_string(dir.path().join("walk.open")).unwrap(), "", "written, it is no longer coming");
     }
 
     /// A body Chrome held back from the event comes from `Network.getRequestPostData`, in base64 when it says so, and
