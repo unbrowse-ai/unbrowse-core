@@ -1,6 +1,6 @@
 {
- "pick_rule": "(proposed for Lewis's approval, UNB-208):\n  A. unbrowse6 coverage bank (docs/qa/benchmark-harness/bank/bank.json, 276 tasks, unbrowse6 8b7ff88):\n     every task that is (1) not deferred (no login or live id needed), (2) checked by a deterministic rule only\n     (regex / contains / count>=N alternatives; no judge, no numeric-needs-ground-truth, no gate), (3) passed at\n     least once before (ever_passed), and (4) not expected to end at a wall (gate_expected false).\n  B. Lundy nightly regression set (unbrowse-core test-banks/popular-sites/regression.json, 13 sites): one task per\n     site, its search case's third (long-tail) value, scored by: at least 3 listed results that each name a\n     distinctive word of the value.\n  C. The staging criteria sites (Lewis, 18 Nov 2026: \"unbrowse staging is performing super fast browserlessly with\n     max coverage on sites like lazada carousell and ticketmaster\"; added to the bank 19 Nov 2026): one search task\n     per site, asking for the first 5 results with the fields the criteria name (name or title, price or date, link),\n     checked by the judge reading the answer: at least 5 items of that kind, each with those fields. A check a\n     pattern cannot make: on 19 Nov a rule that counted \"the largest list in the reply\" passed a reply whose largest\n     list was the page's advertising slots.",
- "count": 91,
+ "pick_rule": "(proposed for Lewis's approval, UNB-208):\n  A. unbrowse6 coverage bank (docs/qa/benchmark-harness/bank/bank.json, 276 tasks, unbrowse6 8b7ff88):\n     every task that is (1) not deferred (no login or live id needed), (2) checked by a deterministic rule only\n     (regex / contains / count>=N alternatives; no judge, no numeric-needs-ground-truth, no gate), (3) passed at\n     least once before (ever_passed), and (4) not expected to end at a wall (gate_expected false).\n  B. Lundy nightly regression set (unbrowse-core test-banks/popular-sites/regression.json, 13 sites): one task per\n     site, its search case's third (long-tail) value, scored by: at least 3 listed results that each name a\n     distinctive word of the value.\n  C. The staging criteria sites (Lewis, 18 Nov 2026: \"unbrowse staging is performing super fast browserlessly with\n     max coverage on sites like lazada carousell and ticketmaster\"; added to the bank 19 Nov 2026): one search task\n     per site, asking for the first 5 results with the fields the criteria name (name or title, price or date, link),\n     checked by the judge reading the answer: at least 5 items of that kind, each with those fields. A check a\n     pattern cannot make: on 19 Nov a rule that counted \"the largest list in the reply\" passed a reply whose largest\n     list was the page's advertising slots.\n  D. Steve's staging QA (Telegram, 24 Nov 2026 18:14 SGT; UNB-300): one task per site whose answer he found wrong or empty on staging and which the bank did not have (Airbnb, IMDb, Booking.com, ESPN, BBC Weather, Yahoo Finance, a second eBay search). Each is marked `known` with its ticket: it runs and its wrong answer refuses nothing until it is right, when the gate refuses until the mark is taken off (promotion_gate.py check_tasks).",
+ "count": 98,
  "tasks": [
   {
    "id": "u6:customs-broker-1",
@@ -644,6 +644,62 @@
    "url": "https://www.carousell.sg/search/nintendo%20switch",
    "task": "On carousell.sg, search Carousell listings for \"nintendo switch\" and list the first 5 results (title, price and link of each).",
    "check": "count>=5:Nintendo Switch listing, each with its title, its price and a link to it"
+  },
+  {
+   "id": "steve:airbnb-osaka-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.airbnb.com/s/Osaka/homes",
+   "task": "On airbnb.com, search stays in Osaka and list the first 5 results (name, price and link of each).",
+   "check": "count>=5:Osaka stay, each with its name, its price and a link to it, none of them reading {session} where a value of the site's stood",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:imdb-user-rating",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.imdb.com/title/tt0111161/",
+   "task": "The IMDb user rating (out of 10) of The Shawshank Redemption.",
+   "check": "regex:\\b9\\.\\d\\b",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:booking-paris-hotels",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.booking.com/searchresults.html?ss=Paris",
+   "task": "On booking.com, search hotels in Paris and list the first 5 results (name, price and review score of each).",
+   "check": "count>=5:Paris hotel, each with its name, its price and its review score, none of them reading {session} where a value of the site's stood",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:espn-nba-final-scores",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.espn.com/nba/scoreboard/_/date/20261123",
+   "task": "The NBA games played on 23 November 2026 (US date), each with both teams and its final score.",
+   "check": "count>=3:NBA game played on that date, each with both teams' names and its final score",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:bbc-weather-london",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.bbc.com/weather/2643743",
+   "task": "The BBC Weather forecast for London for the next 5 days: each day's date or weekday, high and low temperature, and conditions.",
+   "check": "count>=5:day of the London forecast, each with its date or weekday, its high and its low temperature, and its conditions",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:yahoo-aapl-price",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://finance.yahoo.com/quote/AAPL/",
+   "task": "The current share price of Apple (AAPL) on Yahoo Finance.",
+   "check": "regex:\\$?\\b\\d{2,4}\\.\\d{2}\\b",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:ebay-a-second-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.ebay.com/sch/i.html?_nkw=mechanical+keyboard",
+   "task": "On ebay.com, search for \"mechanical keyboard\" and then for \"film camera\", and list the first 3 listings of each search (title, price and link of each).",
+   "check": "count>=6:eBay listing, three from each of the two searches, each with its title, its price and a link to it",
+   "known": "UNB-300"
   }
  ],
  "check_fixes": "18 Nov 2026 (UNB-208, approved by Lewis 18 Nov): six checks failed answers that a hand audit found right (programme 887958 step 7, BASELINE.md section 2). Lundy searches rank by relevance, so a title need not hold the value's distinctive word: those checks now ask for the most titles that name any word of the query that the site's own first 5 results met on audit (substack 2, the rest 3). GeBIZ had one open cleaning tender, so its check asks for at least one. Each task keeps its old check in check_before_2026_11_18. A GeBIZ answer of 'none open' fails this check: re-read it by hand."
