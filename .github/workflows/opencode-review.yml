@@ -187,9 +187,10 @@ jobs:
       - name: Read the answer
         id: render
         if: steps.plan.outputs.act == 'true'
-        run: python3 -I .github/scripts/code_review.py --events "$RUNNER_TEMP/review/events.jsonl" \
-          --diff review.diff --pr "${{ steps.plan.outputs.pr }}" --head "${{ steps.plan.outputs.head }}" \
-          --tree pr --out "$RUNNER_TEMP/review"
+        run: |
+          python3 -I .github/scripts/code_review.py --events "$RUNNER_TEMP/review/events.jsonl" \
+            --diff review.diff --pr "${{ steps.plan.outputs.pr }}" --head "${{ steps.plan.outputs.head }}" \
+            --tree pr --out "$RUNNER_TEMP/review"
       - name: Post the review
         if: steps.plan.outputs.act == 'true'
         env:
