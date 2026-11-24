@@ -12,8 +12,11 @@ same lines streaming), so every reader of it (`qa/costs.py`, the workflows' `jq`
                         --max-turns N        stop after N steps
                         --max-budget-usd X   no dollars on a subscription: this caps BILLED TOKENS at AGENT_MAX_TOKENS
                                              (input + cache-write + output, which is what a run costs), default
-                                             AGENT_MAX_TOKENS=224782 — double the heaviest session CI has measured
-                                             (112,391, across the QA cost artifacts of a dozen runs)
+                                             AGENT_MAX_TOKENS=2000000. The first cap was 224,782 — double the
+                                             heaviest Claude session CI had measured (112,391) — until a one-word
+                                             answer on opencode measured 89,050 input tokens: it loads the repo's
+                                             agent guide and the tool schemas on every run, so a session of twenty
+                                             turns is past that. Lewis raised it to 2M on 24 Nov 2026.
                         --tools/--allowedTools/--disallowedTools   written into `opencode.json`'s `permission`, so the
                                              autofix keeps its "no shell, no web"
                         --strict-mcp-config/--mcp-config           written into `opencode.json`'s `mcp`
@@ -31,7 +34,7 @@ import subprocess
 import sys
 import time
 
-BILLED_TOKENS_DEFAULT = 224_782
+BILLED_TOKENS_DEFAULT = 2_000_000
 
 # What each CLI's tool name is in the other's vocabulary, for the permission it becomes.
 TOOL = {
