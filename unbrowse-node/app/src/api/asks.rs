@@ -39,13 +39,18 @@ pub(crate) struct Ask {
     /// Set, with the reader that says why, when the work knows it can't answer within its caller's wait (a profile
     /// another walk holds): the caller is answered still working at once.
     hurry: tokio::sync::watch::Sender<Option<&'static str>>,
-    /// Set when the work behind its reply ran `WALL` and its stop flag was set for it.
+    /// Set when the work behind its reply ran its wall and its stop flag was set for it.
     walled: AtomicBool,
+    /// How long the work behind its reply may go on before its stop flag is set: `WALL`, or longer for work bounded
+    /// by a wait of its own (`goes_on_for`).
+    wall: Mutex<std::time::Duration>,
     /// The asks of the pages a batch's work asked for (`enlist`): each said to have replied when the batch replies, so
     /// its work behind the reply is bounded as the batch's own is.
     children: Mutex<Vec<Arc<Ask>>>,
     /// What a batch's work has answered so far: what a still-working reply of the batch says (`so_far`).
     so_far: Mutex<Option<Value>>,
+    /// The words its caller asked with (`session_held::callers_words`): what an answer collected later leaves as it is.
+    words: Mutex<Vec<String>>,
 }
 
 /// How long `unbrowse_do` waits for its work before it answers still working, when the call says no `wait_ms`:
@@ -95,8 +100,10 @@ impl Ask {
             phase: Mutex::new("started"),
             hurry: tokio::sync::watch::Sender::new(None),
             walled: AtomicBool::new(false),
+            wall: Mutex::new(WALL),
             children: Mutex::default(),
             so_far: Mutex::default(),
+            words: Mutex::default(),
         });
         ask.write(json!({ "event": "started", "tool": tool }));
         LIVE.locked().push(ask.clone());
@@ -143,14 +150,17 @@ impl Ask {
         self.write(json!({ "event": "behind", "work": work }));
         drop(st);
         let ask = Arc::downgrade(self);
-        let until = std::time::Instant::now() + WALL;
+        let replied_at = std::time::Instant::now();
         std::thread::spawn(move || loop {
             let Some(ask) = ask.upgrade() else { return };
             if ask.has_ended() {
                 return;
             }
-            let Some(left) = until.checked_duration_since(std::time::Instant::now()).filter(|l| !l.is_zero()) else {
-                eprintln!("asks: {}'s work ran {} s behind its reply: its stop flag is set (param.ask.wall)", ask.id, WALL.as_secs());
+            // The wall is read again each turn: work that learns its own wait after the reply went (`goes_on_for`, set
+            // by work that started late) is held to that, not to the wall it had when the reply went.
+            let wall = *ask.wall.locked();
+            let Some(left) = (replied_at + wall).checked_duration_since(std::time::Instant::now()).filter(|l| !l.is_zero()) else {
+                eprintln!("asks: {}'s work ran {} s behind its reply: its stop flag is set (param.ask.wall)", ask.id, wall.as_secs());
                 ask.walled.store(true, Ordering::Relaxed);
                 ask.stop.store(true, Ordering::Relaxed);
                 return;
@@ -160,8 +170,25 @@ impl Ask {
         });
     }
 
-    /// `child` is the ask of a page this batch's work asked for: it replies when the batch does, if not before.
+    /// Keeps `words`, which its caller asked with, beside those it has.
+    pub(crate) fn hear(&self, words: &[String]) {
+        let mut kept = self.words.locked();
+        for w in words {
+            if !kept.contains(w) {
+                kept.push(w.clone());
+            }
+        }
+    }
+
+    /// The words its callers asked with.
+    pub(crate) fn words(&self) -> Vec<String> {
+        self.words.locked().clone()
+    }
+
+    /// `child` is the ask of a page this batch's work asked for: it replies when the batch does, if not before. It
+    /// takes the batch's words, which asked for its page.
     pub(crate) fn adopt(&self, child: Arc<Ask>) {
+        child.hear(&self.words());
         // Under the batch's own lock: a batch replying now takes the child with it, or has replied before it came.
         let st = self.state.locked();
         if st.replied {
@@ -195,6 +222,14 @@ impl Ask {
     /// Its caller is to be answered now, still working, for the reason `from` names.
     pub(crate) fn hurry(&self, from: &'static str) {
         self.hurry.send_replace(Some(from));
+    }
+
+    /// The work behind its reply may go on `wall` before its stop flag is set, not `WALL`: work that ends by a wait of
+    /// its own, which its caller set (the owner's answer to `ask_owner`, waited for as long as the agent asked). Never
+    /// shorter than `WALL`; set before or after the reply, so long as the wall has not yet been met.
+    pub(crate) fn goes_on_for(&self, wall: std::time::Duration) {
+        let mut w = self.wall.locked();
+        *w = wall.max(*w);
     }
 
     /// Whether the ask and all its work have ended.
@@ -397,7 +432,10 @@ impl Starter {
         tokio::spawn(async move {
             // Its own task, so a panic in the work is an answer too, not a wait for ever.
             let ran = tokio::spawn(setting.carry(within(a.clone(), work))).await;
-            let r = ran.unwrap_or_else(|e| Err(crate::outcome::Failed::from((axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("the work stopped: {e}")))));
+            let mut r = ran.unwrap_or_else(|e| Err(crate::outcome::Failed::from((axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("the work stopped: {e}")))));
+            // What it came to, read as the tool that did the work reads it: an answer collected later by
+            // `unbrowse_do`'s ask is still an `unbrowse_browse` answer (the owner's done), never read as a do's call.
+            crate::outcome::stamp(a.tool, &mut r);
             answered(&a, r);
             drop(behind);
         });
@@ -424,7 +462,7 @@ fn answered(ask: &Arc<Ask>, mut r: Result<Value, crate::outcome::Failed>) {
     if ask.walled() {
         if let Err(f) = &mut r {
             let said = crate::outcome::Said::new(crate::outcome::Outcome::BudgetSpent, "param.ask.wall");
-            *f = crate::outcome::Failed::new(axum::http::StatusCode::GATEWAY_TIMEOUT, format!("the work went on {} s behind its reply and was ended there: {}", WALL.as_secs(), f.error), said);
+            *f = crate::outcome::Failed::new(axum::http::StatusCode::GATEWAY_TIMEOUT, format!("the work went on {} s behind its reply and was ended there: {}", ask.wall.locked().as_secs(), f.error), said);
         }
     }
     let mut doing = DOING.locked();
@@ -443,6 +481,11 @@ pub(crate) async fn heard(ask: &Arc<Ask>, mut done: tokio::sync::watch::Receiver
         d.had = true;
     }
     r
+}
+
+/// The words the callers of the ask `id` of `agent` asked with, while its answer is kept: none for another agent's ask.
+pub(crate) fn words_of(agent: &str, id: &str) -> Vec<String> {
+    DOING.locked().iter().find(|d| d.ask.id == id && d.agent == agent).map(|d| d.ask.words()).unwrap_or_default()
 }
 
 /// The answer kept for the ask `id` of `agent`, waited for within `wait` while its work goes on.
@@ -549,6 +592,23 @@ pub(crate) mod tests {
         assert!(fresh.starter.is_some(), "the new caller's work starts");
     }
 
+    /// The run that exposed it: a batch asked Amazon for "b550m" and its answer, collected later by its ask, came back
+    /// with the search word as `{session}`. An ask keeps the words its caller asked with, a batch's page takes the
+    /// batch's, and an answer collected by its ask is spared them; another agent's ask gives none.
+    #[test]
+    fn an_answer_collected_later_keeps_the_words_its_caller_asked_with() {
+        let home = crate::store::scratch_home("asks-words");
+        crate::store::use_home(&home);
+        let batch = enlist("agent-a", "do|pages|b550m".to_string(), || Ask::begin("unbrowse_do"));
+        batch.ask.hear(&["https://www.amazon.sg/s?k=b550m".to_string(), "b550m".to_string()]);
+        let page = enlist("agent-a", "do|https://www.amazon.sg/s?k=b550m|boards".to_string(), || Ask::begin("unbrowse_do"));
+        batch.ask.adopt(page.ask.clone());
+        for id in [&batch.ask.id, &page.ask.id] {
+            assert!(words_of("agent-a", id).contains(&"b550m".to_string()), "{id}");
+            assert!(words_of("agent-b", id).is_empty(), "another agent's ask gives none: {id}");
+        }
+    }
+
     /// The run that exposed it: two asks of one page at once wrote their lines into each other, a character at a time,
     /// and neither reader could parse them. Asks written side by side leave every line whole.
     #[test]
@@ -608,6 +668,94 @@ pub(crate) mod tests {
         let dropped = Ask::begin("unbrowse_do");
         drop(Replying(dropped.clone()));
         assert_eq!(events(&home, &dropped.id)[1]["outcome"], "stopped");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Work that hurries its caller (`Ask::hurry`) is answered still working at once, from where it said so, whatever
+    /// the wait its caller gave; the work goes on.
+    #[test]
+    fn work_that_hurries_its_caller_is_answered_still_working_from_where_it_said_so() {
+        let home = crate::store::scratch_home("asks-hurry");
+        crate::store::use_home(&home);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let t = std::time::Instant::now();
+        let r = rt
+            .block_on(answer_within("agent-hurry", "key-hurry".into(), std::time::Duration::from_secs(30), || async {
+                current().expect("the work is its ask's").hurry("ask.profile");
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                Ok(json!({ "how": "called" }))
+            }))
+            .unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+        assert_eq!((r["how"].as_str(), r["outcome"].as_str(), r["outcome_from"].as_str()), (Some("working"), Some("still_working"), Some("ask.profile")), "{r}");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Work that ends by a wait of its own, longer than a client waits (the owner's answer to `ask_owner`), is answered
+    /// still working within its caller's wait and goes on behind the reply past the wall other work meets, its stop
+    /// flag unset, until its ask collects what it came to, though it learned its own wait only after the reply went.
+    /// The same work not given its own wait is stopped at the wall.
+    #[test]
+    fn work_given_its_own_wait_goes_on_past_the_wall_and_is_collected() {
+        let home = crate::store::scratch_home("asks-own-wait");
+        crate::store::use_home(&home);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let run = |agent: &'static str, own: Option<std::time::Duration>| {
+            rt.block_on(async move {
+                let ask = Ask::begin("unbrowse_browse");
+                let r = within(ask.clone(), answer_within(agent, "ask_owner|shop.example|s".into(), std::time::Duration::from_millis(200), move || async move {
+                    let me = current().expect("the work is its ask's");
+                    if let Some(own) = own {
+                        // Learned after the reply went (its caller waited 200 ms), as `ask_owner` learns it once the
+                        // browser is ready: the wall already running is held to it.
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        me.goes_on_for(own);
+                    }
+                    // As the owner's wait does (`hands::waits_on_owner`): it ends early, unanswered, on its stop flag.
+                    for _ in 0..20 {
+                        if me.stop.load(Ordering::Relaxed) {
+                            return Ok(json!({ "owner": "no_answer" }));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    Ok(json!({ "owner": "done" }))
+                }))
+                .await
+                .unwrap();
+                ask.replied(Some("still_working"));
+                assert_eq!((r["outcome"].as_str(), r["next"]["tool"].as_str()), (Some("still_working"), Some("unbrowse_do")), "{r}");
+                collect(agent, r["ask"].as_str().unwrap(), std::time::Duration::from_secs(60)).await.unwrap()
+            })
+        };
+        let own = run("agent-own-wait", Some(std::time::Duration::from_secs(60)));
+        assert_eq!(own["owner"], "done", "its own wait outlasts the wall: {own}");
+        // Collected by unbrowse_do's ask, it is still the browse tool's answer: the owner did it.
+        assert_eq!((own["outcome"].as_str(), own["outcome_from"].as_str()), (Some("answered"), Some("owner")), "{own}");
+        assert_eq!(run("agent-walled", None)["owner"], "no_answer", "work not given its own wait meets the wall ({} ms here)", WALL.as_millis());
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An answer kept elsewhere and had without running anything (`Starter::finish`) is the answer of every ask that
+    /// joined it and of the one that collects it, and only for the agent that asked; and work started outside any ask is
+    /// a thread like any other.
+    #[test]
+    fn an_answer_kept_elsewhere_is_the_answer_of_every_ask_that_joined_it() {
+        let home = crate::store::scratch_home("asks-finish");
+        crate::store::use_home(&home);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let kept = enlist("agent-kept", "key-kept".into(), || Ask::begin("unbrowse_do"));
+        let (id, joined) = (kept.ask.id.clone(), enlist("agent-kept", "key-kept".into(), || Ask::begin("unbrowse_do")));
+        assert_eq!(joined.ask.id, id, "the work is joined");
+        kept.starter.expect("this caller made the work").finish(Ok(json!({ "how": "called", "result": { "ok": true } })));
+        let answer = rt.block_on(waited(joined.ask.clone(), joined.done.clone(), std::time::Duration::from_secs(5))).unwrap();
+        assert_eq!((answer["how"].as_str(), answer["ask"].as_str()), (Some("called"), Some(id.as_str())), "{answer}");
+        let collected = rt.block_on(collect("agent-kept", &id, std::time::Duration::from_secs(5))).unwrap();
+        assert_eq!(collected["result"], answer["result"]);
+        assert_eq!(rt.block_on(collect("another-agent", &id, std::time::Duration::from_millis(10))).unwrap_err().status, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(spawn_behind("no_ask", || 41 + 1).join().unwrap(), 42);
+        drop(rt);
         let _ = std::fs::remove_dir_all(&home);
     }
 }

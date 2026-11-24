@@ -127,7 +127,7 @@ fi
 in_scratch() {
   ${in_place:+exec} env -i HOME="$dir/home" UNBROWSE_HOME="$home" TMPDIR="$dir/tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
     UNBROWSE_BROWSER="$dir/guard-browser" UNBROWSE_DEVNET_PORT=$((port + 1)) UNBROWSE_DEVNET_FORK=none \
-    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${win_display:+DISPLAY="$win_display"} ${win_wayland:+WAYLAND_DISPLAY="$win_wayland"} ${win_runtime:+XDG_RUNTIME_DIR="$win_runtime"} ${win_xauth:+XAUTHORITY="$win_xauth"} ${signing:+SIGNING_PROGRAM="$signing"} ${dom:+UNBROWSE_DOM_MODULE="$dom"} ${SIGN_DEBUG:+UNBROWSE_SIGN_DEBUG=1} ${SENT_LOG:+UNBROWSE_SENT_LOG="$home/sent.jsonl"} ${SECOND_WALK:+UNBROWSE_SECOND_WALK=1} ${LEARN_BY_EXAMPLE:+UNBROWSE_LEARN_BY_EXAMPLE=1} ${FILL_BODY:+UNBROWSE_FILL_BODY=1} ${FILL_SHADOW:+UNBROWSE_FILL_SHADOW=1} ${ARM_A:+UNBROWSE_ARM_A=1} ${ARM_B:+UNBROWSE_CONFIRM_BY_USE=1 UNBROWSE_NO_SECOND_LOOK=1 UNBROWSE_NO_NONSENSE=1 UNBROWSE_NO_SHRINK=1 UNBROWSE_NO_TRY=1 UNBROWSE_NO_PAGING=1 UNBROWSE_NO_RECHECK=1 UNBROWSE_NO_HEAL=1 UNBROWSE_NO_AGAIN=1 UNBROWSE_NO_PAGE_VALUES=1} ${PROPOSE_PROGRAM:+UNBROWSE_PROPOSE_PROGRAM="$PROPOSE_PROGRAM"} ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} ${model_base:+TYPESAFE_API_BASE="$model_base" TYPESAFE_API_KEY=placeholder TYPESAFE_MODEL=placeholder} "$@"
+    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${win_display:+DISPLAY="$win_display"} ${win_wayland:+WAYLAND_DISPLAY="$win_wayland"} ${win_runtime:+XDG_RUNTIME_DIR="$win_runtime"} ${win_xauth:+XAUTHORITY="$win_xauth"} ${RUST_MIN_STACK:+RUST_MIN_STACK="$RUST_MIN_STACK"} ${signing:+SIGNING_PROGRAM="$signing"} ${dom:+UNBROWSE_DOM_MODULE="$dom"} ${SIGN_DEBUG:+UNBROWSE_SIGN_DEBUG=1} ${SENT_LOG:+UNBROWSE_SENT_LOG="$home/sent.jsonl"} ${SECOND_WALK:+UNBROWSE_SECOND_WALK=1} ${LEARN_BY_EXAMPLE:+UNBROWSE_LEARN_BY_EXAMPLE=1} ${FILL_BODY:+UNBROWSE_FILL_BODY=1} ${FILL_SHADOW:+UNBROWSE_FILL_SHADOW=1} ${ARM_A:+UNBROWSE_ARM_A=1} ${ARM_B:+UNBROWSE_CONFIRM_BY_USE=1 UNBROWSE_NO_SECOND_LOOK=1 UNBROWSE_NO_NONSENSE=1 UNBROWSE_NO_SHRINK=1 UNBROWSE_NO_TRY=1 UNBROWSE_NO_PAGING=1 UNBROWSE_NO_RECHECK=1 UNBROWSE_NO_HEAL=1 UNBROWSE_NO_AGAIN=1 UNBROWSE_NO_PAGE_VALUES=1} ${PROPOSE_PROGRAM:+UNBROWSE_PROPOSE_PROGRAM="$PROPOSE_PROGRAM"} ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} ${model_base:+TYPESAFE_API_BASE="$model_base" TYPESAFE_API_KEY=placeholder TYPESAFE_MODEL=placeholder} "$@"
 }
 
 # Written at the settings format's current version (`SETTINGS` in unbrowse-node/crates/files): a file without one is
@@ -180,17 +180,30 @@ chrome=${CHROME:-}
 done
 
 # No Chrome on this machine: the node fetches one, as it would for an owner, and the guard goes in front of that.
+# A node fetches nothing when it starts (app/src/browsers.rs): it is asked to (`download_browser`), and asked again
+# whenever it stands idle with no browser, until it has one or says why it can't.
+owner() {
+  curl -s -m 30 -X POST -H "Authorization: Bearer $(cat "$home/owner.token")" -H 'content-type: application/json' -d '{}' \
+    "http://127.0.0.1:$port/owner/$1" || true
+}
 if [ -z "$chrome" ]; then
   settings true
   start
   wait_for
   n=0
-  while [ -z "$chrome" ]; do
-    chrome=$(curl -s -X POST -H "Authorization: Bearer $(cat "$home/owner.token")" -H 'content-type: application/json' -d '{}' \
-      "http://127.0.0.1:$port/owner/browsers" | sed -n 's/.*"using":"\([^"]*\)".*/\1/p')
+  view=$(owner download_browser)
+  while :; do
+    chrome=$(printf '%s' "$view" | sed -n 's/.*"using":"\([^"]*\)".*/\1/p')
+    [ -z "$chrome" ] || break
+    why=$(printf '%s' "$view" | sed -n 's/.*"download_error":"\(.*\)","program":.*/\1/p')
+    [ -z "$why" ] || { echo "the scratch node has no browser: $why" >&2; tail -20 "$dir/node.log" >&2; exit 1; }
     n=$((n + 1))
-    [ "$n" -lt 120 ] || { echo "the scratch node has no browser" >&2; exit 1; }
-    [ -n "$chrome" ] || sleep 5
+    [ "$n" -lt 120 ] || { echo "the scratch node has no browser after 10 minutes of fetching one" >&2; tail -20 "$dir/node.log" >&2; exit 1; }
+    sleep 5
+    case "$view" in
+      *'"downloading":true'*) view=$(owner browsers) ;;
+      *) view=$(owner download_browser) ;;
+    esac
   done
   kill "$(cat "$dir/node.pid")"
   sleep 3

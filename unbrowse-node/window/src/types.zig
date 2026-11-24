@@ -33,6 +33,8 @@ pub const Settings = struct {
     private_network: bool = false,
     /// The version of the terms the owner acknowledged.
     terms_accepted: ?[]const u8 = null,
+    /// The window shows its advanced screens. Null: never chosen, as on a node from before the choice.
+    advanced: ?bool = null,
     /// The owner lets the node join the peer network.
     peer_network: bool = true,
     /// The node fetches newer releases and restarts into them.
@@ -118,6 +120,8 @@ pub const AgentSpend = wire.AgentSpend;
 pub const NewAgent = wire.NewAgent;
 /// This node's own remote MCP address at a gateway, and a remote key made for it (`remote.rs`).
 pub const Remote = wire.Remote;
+/// The node's setup as one list (`setup_status`), the same an agent reads with unbrowse_setup.
+pub const SetupStatus = wire.SetupStatus;
 pub const NewRemoteKey = wire.NewRemoteKey;
 
 /// `code`: the Keychain keeps the login's one-time code key (two-step sign-in).
@@ -252,6 +256,8 @@ pub const HandsBrowser = wire.HandsBrowser;
 /// to, and for a route call, which has no page, what the route does and the values it sends.
 /// A payment an agent asks the owner to approve (the node's `HandsAsk.pay`).
 pub const HandsPay = wire.HandsAsk.Pay;
+/// A login an agent asks the owner to add to the vault (`vault:ask:`): its site and account, never a password.
+pub const HandsLogin = wire.HandsAsk.HandsAskLogin;
 /// An agent asking for the owner on a site's page (`ask_owner`): what it needs, and until when it waits. `pay` when
 /// it asks them to approve a payment.
 pub const HandsAsk = wire.HandsAsk;
@@ -341,6 +347,38 @@ pub const Money = struct {
 
 /// The owner's wallet linked to this node, and a sign-in waited on.
 pub const OwnerLink = wire.OwnerLink;
+pub const LinkStart = wire.LinkStart;
+
+/// One agent app the node looked for on this Mac (`agent_clients`): whether it is installed (`found`), whether it already
+/// carries the node's `unbrowse` entry (`connected`), the config file that would hold it, and a word of caution when an
+/// `unbrowse` entry that is not the node's own is there.
+pub const AgentClient = struct {
+    id: []const u8 = "",
+    name: []const u8 = "",
+    found: bool = false,
+    connected: bool = false,
+    path: []const u8 = "",
+    note: ?[]const u8 = null,
+    /// Set up per project (ElizaOS): named with how, never ticked or written.
+    manual: bool = false,
+    /// When the app last reached the node (unix seconds), by the name it gives at MCP initialize: null until it has.
+    heard: ?f64 = null,
+};
+pub const AgentClients = struct { clients: []const AgentClient = &.{} };
+
+/// What `agent_connect` did for one client. `restart_needed`: the app reads its config only when it starts.
+pub const ConnectResult = struct {
+    id: []const u8 = "",
+    name: []const u8 = "",
+    ok: bool = false,
+    restart_needed: bool = false,
+    @"error": ?[]const u8 = null,
+};
+pub const ConnectAnswer = struct { results: []const ConnectResult = &.{} };
+
+/// A client `agent_connect_undo` put back as it was.
+pub const UndoneClient = struct { id: []const u8 = "", name: []const u8 = "", path: []const u8 = "" };
+pub const UndoAnswer = struct { restored: []const UndoneClient = &.{} };
 
 /// The node's resources the window reads, each a command with no arguments
 /// (activity takes its limit).
@@ -375,6 +413,7 @@ pub const Res = enum {
     money,
     terms_text,
     coin_holdings,
+    setup_status,
 
     pub fn Type(comptime r: Res) type {
         return switch (r) {
@@ -408,6 +447,7 @@ pub const Res = enum {
             .money => Money,
             .terms_text => TermsText,
             .coin_holdings => Holdings,
+            .setup_status => SetupStatus,
         };
     }
 

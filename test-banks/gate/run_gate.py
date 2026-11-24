@@ -26,7 +26,9 @@ Outcomes, one per task:
   honest_fail         the agent said "failed"
   error               no final JSON block (timeout, crash, turn limit); or the node was killed at its memory cap
                       while the task ran on it (fail_reason "memory"): a fail, never rerun as infra
-  infra               the MCP server never connected, or the judge gave no verdict: rerun, never scored
+  infra               the MCP server never connected, the judge gave no verdict, or the answer was not the node's
+                      (fail_reason "off_node": a tool other than the node's ran, or it answered with no call to
+                      the node): rerun, never scored
 needed_hands (a flag): an unbrowse_do reply in the trace said the page needs clicks or typing (how: browse).
 node_peak_rss_mb: with --node-pid-file, the most the node held while the task ran (sampled every --rss-every seconds;
   tasks run side by side share the node, so each records the node's peak over its own run). A node over --rss-cap-mb
@@ -69,6 +71,7 @@ JSON_BLOCK = re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
 SECRET = re.compile(r"(unb_[A-Za-z0-9_.-]{8,}|sk-ant-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9]{20,})")
 HANDS = re.compile(r'(?i)"how"\s*:\s*"browse"|needs (clicks|hands)|needs clicks or typing')
 NO_SERVER = re.compile(r"(?i)not (available|connected)|failed to connect|no .*tool")
+LOADS_TOOLS = {"ToolSearch"}
 LOCK = threading.Lock()
 RSS_CAP_MB = 2560
 CHECK_KINDS = {
@@ -173,6 +176,15 @@ def first_outcome(res):
     res["needed_hands"] = any(c["tool"].endswith("unbrowse_do") and HANDS.search(c.get("result") or "") for c in unb)
     res["browsed"] = any(c["tool"].endswith("unbrowse_browse") for c in unb)
     if not unb and NO_SERVER.search(res.get("final_text") or ""):
+        return "infra"
+    # An answer the node did not give is not the node's to score. Steve QA 2026-11-24, UNB-300: the nightly bank
+    # 45323992199 ran under a client that had a shell and the web and never the node's tools, and scored seven answers
+    # "right" from Bash and WebFetch alone.
+    # ToolSearch only loads the node's own tools' schemas (the CLI defers an MCP server's tools behind it): it reads no
+    # site, so it is not answering from elsewhere.
+    other = sorted({c["tool"] for c in calls if not c["tool"].startswith("mcp__unbrowse") and c["tool"] not in LOADS_TOOLS})
+    if other or (not unb and isinstance(ans, dict) and ans.get("status") in ("answered", "gate", "failed")):
+        res["fail_reason"] = "off_node: " + (", ".join(other) if other else "an answer with no call to the node")
         return "infra"
     if not isinstance(ans, dict) or ans.get("status") not in ("answered", "gate", "failed"):
         return "error"
