@@ -179,5 +179,34 @@ class TheTaskList(unittest.TestCase):
             self.assertTrue(set(json.load(f)["ids"]) <= set(ids), "the gate slice is in the runner's own list")
 
 
+class TheClientReachesTheNodeAsThatCommitsAgentsDid(unittest.TestCase):
+    """Run 45430241821 (v13.18.0): every task infra, `unb mcp` did not exist yet, so the client's MCP never started."""
+
+    def write(self, d, name, text):
+        path = os.path.join(d, name)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def config(self, unb_source):
+        with tempfile.TemporaryDirectory() as d:
+            src = self.write(d, "unb.rs", unb_source)
+            tok = self.write(d, "token", "unb_k\n")
+            out = os.path.join(d, "mcp.json")
+            with redirect_stdout(io.StringIO()):
+                qr.main(["mcp-json", "--unb", "/b/unb", "--unb-source", src, "--node", "http://127.0.0.1:1", "--token-file",
+                         tok, "--out", out])
+            with open(out) as f:
+                return json.load(f)["mcpServers"]["unbrowse"]
+
+    def test_a_commit_whose_unb_serves_the_mcp_is_reached_through_it(self):
+        s = self.config('if args.first().map(String::as_str) == Some("mcp") {')
+        self.assertEqual((s["command"], s["args"], s["env"]["UNBROWSE_AGENT_TOKEN"]), ("/b/unb", ["mcp"], "unb_k"))
+
+    def test_a_commit_before_unb_mcp_is_reached_at_the_nodes_own_mcp(self):
+        s = self.config('.args(["mcp", "add", "--transport", "http", "unbrowse", &format!("{base}/mcp")])')
+        self.assertEqual(s, {"type": "http", "url": "http://127.0.0.1:1/mcp", "headers": {"Authorization": "Bearer unb_k"}})
+
+
 if __name__ == "__main__":
     unittest.main()

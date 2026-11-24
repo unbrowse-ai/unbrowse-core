@@ -242,19 +242,46 @@ def scratch_script(sha, out):
         return path, "the runner's (the commit has none)"
 
 
-def start_node(script, bins, folder, port):
+def has_stdio_mcp(unb_source):
+    """Whether the commit's `unb` serves the MCP on stdio (`unb mcp`, from #586 on 16 Nov 2026). Before it, agents reached
+    the node's own MCP over HTTP at <node>/mcp with the agent key as a bearer (`unbrowse connect`), and so does the run."""
+    return 'Some("mcp")' in unb_source
+
+
+def mcp_config(unb, stdio, node, token):
+    if stdio:
+        return {"mcpServers": {"unbrowse": {"command": unb, "args": ["mcp"],
+                                            "env": {"UNBROWSE_NODE": node, "UNBROWSE_AGENT_TOKEN": token}}}}
+    return {"mcpServers": {"unbrowse": {"type": "http", "url": f"{node}/mcp",
+                                        "headers": {"Authorization": f"Bearer {token}"}}}}
+
+
+def start_node(script, bins, folder, port, stdio=True):
     env = dict(os.environ, NODE=os.path.join(bins, "unbrowse-node"), BROWSER_PROGRAM=os.path.join(bins, "agent-browser"),
                PORT=str(port), RUST_MIN_STACK=os.environ.get("RUST_MIN_STACK", "16777216"))
+    runners = os.path.join(ROOT, "test-banks", "popular-sites", "scratch-node.sh")
     with open(folder + ".log", "w") as log:
-        subprocess.run(["sh", script, folder], env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            subprocess.run(["sh", script, folder], env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
+        except subprocess.CalledProcessError:
+            # A commit's own script can be broken at that commit (40c12c79e's, run 45430286912): the runner's, once.
+            if os.path.samefile(script, runners):
+                raise
+            print(f"the commit's scratch-node.sh failed (see {folder}.log): the runner's is used", flush=True)
+            try:
+                with open(os.path.join(folder, "node.pid")) as f:
+                    os.kill(int(f.read().strip()), 15)
+            except (OSError, ValueError):
+                pass
+            time.sleep(3)
+            shutil.rmtree(folder, ignore_errors=True)
+            subprocess.run(["sh", runners, folder], env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
     with open(os.path.join(folder, "token")) as f:
         token = f.read().strip()
     os.remove(os.path.join(folder, "token"))
     mcp = os.path.join(folder, "mcp.json")
     with open(mcp, "w") as f:
-        json.dump({"mcpServers": {"unbrowse": {"command": os.path.join(bins, "unb"), "args": ["mcp"],
-                                               "env": {"UNBROWSE_NODE": f"http://127.0.0.1:{port}",
-                                                       "UNBROWSE_AGENT_TOKEN": token}}}}, f)
+        json.dump(mcp_config(os.path.join(bins, "unb"), stdio, f"http://127.0.0.1:{port}", token), f)
     os.chmod(mcp, 0o600)
     with open(os.path.join(folder, "node.pid")) as f:
         return mcp, int(f.read().strip())
@@ -288,6 +315,7 @@ def cmd_local(a):
     a.build = f"{sha} debug ({'given: ' + bins if a.bins else 'built by the runner'})"
     a.out_results = os.path.join(a.out, "results.jsonl")
     script, whose = scratch_script(sha, a.out)
+    stdio = has_stdio_mcp(git("show", f"{sha}:unbrowse-node/app/src/bin/unb.rs"))
     with open(os.path.join(a.out, "run.json"), "w") as f:
         json.dump({"ref": a.ref, "sha": sha, "bins": bins, "scratch_node": whose, "runner": git("rev-parse", "HEAD"),
                    "model": a.model, "judge_model": a.judge_model, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, f, indent=1)
@@ -299,7 +327,7 @@ def cmd_local(a):
           f"scratch-node.sh: {whose}", flush=True)
     for r, start in enumerate(range(0, len(todo), a.per)):
         folder = tempfile.mkdtemp(prefix=f"qr{r}-", dir="/tmp")
-        mcp, pid = start_node(script, bins, folder, a.port + 2 * r)
+        mcp, pid = start_node(script, bins, folder, a.port + 2 * r, stdio)
         try:
             with cf.ThreadPoolExecutor(a.jobs) as ex:
                 for f in cf.as_completed([ex.submit(run_task, t, a, mcp, raw) for t in todo[start:start + a.per]]):
@@ -312,6 +340,19 @@ def cmd_local(a):
     return cmd_report(argparse.Namespace(results=a.out_results, tasks=a.tasks, ids=a.ids,
                                          md=os.path.join(a.out, "report.md"),
                                          summary=os.path.join(a.out, "summary.json"), build=a.build))
+
+
+def cmd_mcp_json(a):
+    """Writes the client's MCP config for one scratch node, the way that commit's agents reach it."""
+    with open(a.unb_source) as f:
+        stdio = has_stdio_mcp(f.read())
+    with open(a.token_file) as f:
+        token = f.read().strip()
+    with open(a.out, "w") as f:
+        json.dump(mcp_config(a.unb, stdio, a.node, token), f)
+    os.chmod(a.out, 0o600)
+    print("stdio (unb mcp)" if stdio else "http (<node>/mcp: this commit's unb has no mcp)")
+    return 0
 
 
 def cmd_report(a):
@@ -381,6 +422,12 @@ def main(argv=None):
     co = sub.add_parser("collect")
     co.add_argument("--dir", required=True)
     co.add_argument("--out", required=True)
+    mj = sub.add_parser("mcp-json")
+    mj.add_argument("--unb", required=True)
+    mj.add_argument("--unb-source", required=True, help="the commit's unbrowse-node/app/src/bin/unb.rs")
+    mj.add_argument("--node", required=True)
+    mj.add_argument("--token-file", required=True)
+    mj.add_argument("--out", required=True)
     rp = sub.add_parser("report")
     rp.add_argument("--results", required=True)
     rp.add_argument("--md")
@@ -399,7 +446,7 @@ def main(argv=None):
         p.add_argument("--build", default="")
     a = ap.parse_args(argv)
     return {"local": cmd_local, "prepare": cmd_prepare, "judges": cmd_judges, "collect": cmd_collect,
-            "report": cmd_report}[a.cmd](a)
+            "report": cmd_report, "mcp-json": cmd_mcp_json}[a.cmd](a)
 
 
 if __name__ == "__main__":
