@@ -141,7 +141,7 @@ fn a_run_with_no_line_to_the_node_is_refused_its_calls_and_still_answers() {
     let said = dir.join("said");
     let script = format!("echo '{{\"t\":\"ready\"}}'; echo '{{\"t\":\"other\"}}'; echo '{{\"t\":\"net\",\"id\":7,\"req\":{{\"url\":\"https://SITE/x\"}}}}'; read reply; echo \"$reply\" > '{}'; echo '{{\"t\":\"done\",\"out\":\"fin\"}}'", said.display());
     let mut child = a_run(&script);
-    assert_eq!(converse(&mut child, None, None, limits(20_000, 20_000)), Some("fin".to_string()));
+    assert_eq!(converse(&mut child, None, None, None, limits(20_000, 20_000)), Some("fin".to_string()));
     let reply: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&said).unwrap()).unwrap();
     assert_eq!((reply["id"].clone(), reply["status"].clone(), reply["error"].clone()), (json!(7), json!(0), json!("this run has no line to the node")));
     let _ = std::fs::remove_dir_all(&dir);
@@ -160,7 +160,7 @@ fn a_run_that_calls_past_the_most_a_page_makes_is_refused_the_rest() {
         Err("never reached".into())
     };
     let page = the_page();
-    assert_eq!(converse(&mut child, Some(&mut net), Some(&page), limits(20_000, 20_000)), Some("fin".to_string()));
+    assert_eq!(converse(&mut child, Some(&mut net), None, Some(&page), limits(20_000, 20_000)), Some("fin".to_string()));
     assert_eq!(seen, 0, "every call here is refused before it is made");
     let reply: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&said).unwrap()).unwrap();
     assert_eq!(reply["error"], format!("the page made more than {PAGE_CALLS_MAX} calls in one run"));
@@ -172,15 +172,15 @@ fn a_run_that_calls_past_the_most_a_page_makes_is_refused_the_rest() {
 #[test]
 fn a_run_that_is_late_garbled_or_too_large_gives_no_answer() {
     let started = std::time::Instant::now();
-    assert_eq!(converse(&mut a_run("exec sleep 30"), None, None, limits(150, 20_000)), None, "no ready in time");
+    assert_eq!(converse(&mut a_run("exec sleep 30"), None, None, None, limits(150, 20_000)), None, "no ready in time");
     assert!(started.elapsed() < std::time::Duration::from_secs(20), "the run was cut at its time");
-    assert_eq!(converse(&mut a_run("echo '{\"t\":\"ready\"}'; sleep 1; echo 'this is not json'"), None, None, limits(20_000, 20_000)), None, "a line that is no JSON ends the run");
-    assert_eq!(converse(&mut a_run("echo '{\"t\":\"ready\"}'; exec sleep 30"), None, None, limits(20_000, 200)), None, "no answer inside the time once started");
+    assert_eq!(converse(&mut a_run("echo '{\"t\":\"ready\"}'; sleep 1; echo 'this is not json'"), None, None, None, limits(20_000, 20_000)), None, "a line that is no JSON ends the run");
+    assert_eq!(converse(&mut a_run("echo '{\"t\":\"ready\"}'; exec sleep 30"), None, None, None, limits(20_000, 200)), None, "no answer inside the time once started");
     let heavy = Limits { memory_mb: 0, ..limits(20_000, 20_000) };
-    assert_eq!(converse(&mut a_run("echo '{\"t\":\"ready\"}'; exec sleep 30"), None, None, heavy), None, "a run past its memory is cut");
+    assert_eq!(converse(&mut a_run("echo '{\"t\":\"ready\"}'; exec sleep 30"), None, None, None, heavy), None, "a run past its memory is cut");
     // A run that stops listening: the node's replies go nowhere, and its answer after them is still read.
     let script = "echo '{\"t\":\"ready\"}'; exec 0<&-; echo '{\"t\":\"net\",\"id\":1,\"req\":{}}'; sleep 0.3; echo '{\"t\":\"net\",\"id\":2,\"req\":{}}'; echo '{\"t\":\"done\",\"out\":\"fin\"}'";
-    assert_eq!(converse(&mut a_run(script), None, None, limits(20_000, 20_000)), Some("fin".to_string()));
+    assert_eq!(converse(&mut a_run(script), None, None, None, limits(20_000, 20_000)), Some("fin".to_string()));
 }
 
 /// A run that says more than it may in all is cut, down to the last byte, and what it said by then is not an answer.
@@ -188,10 +188,10 @@ fn a_run_that_is_late_garbled_or_too_large_gives_no_answer() {
 fn a_run_that_says_more_than_it_may_is_cut_down_to_the_byte() {
     let script = "echo '{\"t\":\"ready\"}'; echo '{\"t\":\"done\",\"out\":\"x\"}'";
     // The two lines are 14 and 23 bytes with their line ends.
-    assert_eq!(converse(&mut a_run(script), None, None, Limits { said_bytes: 37, ..limits(20_000, 20_000) }), Some("x".to_string()), "what is said is just what it may");
-    assert_eq!(converse(&mut a_run(script), None, None, Limits { said_bytes: 36, ..limits(20_000, 20_000) }), None, "one byte more than it may");
+    assert_eq!(converse(&mut a_run(script), None, None, None, Limits { said_bytes: 37, ..limits(20_000, 20_000) }), Some("x".to_string()), "what is said is just what it may");
+    assert_eq!(converse(&mut a_run(script), None, None, None, Limits { said_bytes: 36, ..limits(20_000, 20_000) }), None, "one byte more than it may");
     let long = "echo '{\"t\":\"ready\"}'; echo '{\"t\":\"other\",\"pad\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}'; echo '{\"t\":\"done\",\"out\":\"x\"}'";
-    assert_eq!(converse(&mut a_run(long), None, None, Limits { said_bytes: 64, ..limits(20_000, 20_000) }), None, "a line past what is left of it");
+    assert_eq!(converse(&mut a_run(long), None, None, None, Limits { said_bytes: 64, ..limits(20_000, 20_000) }), None, "a line past what is left of it");
 }
 
 // ---- the node's own helpers and the page's scripts, run in the confined runtime ----
@@ -238,7 +238,7 @@ fn a_run_that_garbles_a_line_and_keeps_talking_does_not_hold_the_call_for_ever()
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let script = "echo '{\"t\":\"ready\"}'; echo 'this is not json'; echo '{\"t\":\"other\"}'; echo '{\"t\":\"other\"}'; echo '{\"t\":\"other\"}'";
-        let _ = tx.send(converse(&mut a_run(script), None, None, limits(20_000, 20_000)));
+        let _ = tx.send(converse(&mut a_run(script), None, None, None, limits(20_000, 20_000)));
     });
     let got = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("converse returned");
     assert_eq!(got, None);

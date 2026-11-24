@@ -52,6 +52,7 @@ mod peers;
 mod mcp;
 mod mcp_app;
 mod route_tools;
+mod code;
 mod signed;
 mod direct;
 pub(crate) use direct::Direct;
@@ -660,6 +661,45 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 }
             })
         },
+    },
+    // Code Mode (`tools.code-mode`): the node's route tools, searched and chained by code run in its sandbox.
+    Primitive {
+        tool: "unbrowse_tools",
+        method: "POST",
+        path: "/v1/tools",
+        renamed: &[],
+        description: "The node's route tools (one per site call it learned), found without loading them all: query (words, best first), name (one, exactly), or code: a JavaScript function (tools) => ..., run in the node's sandbox over the whole catalog (each: name, site, what, also_asked, method, path, inputs [name, optional, walked], writes, route.id), its result the answer; it calls nothing. Call a tool found here by its name (an MCP tool once your session reached it), with unbrowse_call and its route.id, or from unbrowse_run.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Words: the tools that match, best first." },
+                "name": { "type": "string", "description": "One tool, by its exact name." },
+                "code": { "type": "string", "description": "A JavaScript function over the catalog, as (tools) => tools.filter(t => t.site.includes('usitc')).map(t => t.name)." }
+            }
+        }),
+        returns: || json!({ "type": "object", "properties": { "tools": { "type": "array", "items": { "type": "object" } }, "value": {}, "logs": { "type": "array", "items": { "type": "string" } }, "total": { "type": "integer" } } }),
+        sdk: &["tools"],
+        cli: "tools",
+        run: |_, _, args| plainly(async move { code::do_tools(args).await }),
+    },
+    Primitive {
+        tool: "unbrowse_run",
+        method: "POST",
+        path: "/v1/run",
+        renamed: &[],
+        description: "Run a JavaScript async function in the node's sandbox that calls the node's tools and returns only what you need: await unbrowse.<tool name>({inputs}) for a route tool (names from unbrowse_tools), unbrowse.do({goal, url}), unbrowse.call({route_id, inputs, fields}), unbrowse.search({query}); each answers as that tool does. Chain calls, page through, filter and join in one run instead of one turn each. No network, file or process; at most 100 calls; timeout_ms (default 60000, at most 300000). Reply: value (your function's result), logs (console.log), calls (the tools it called, in order), ms. Code is never kept.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "code": { "type": "string", "description": "An async function, as async () => { const r = await unbrowse.hts_usitc_gov__reststop_search_982348({ keyword: 'copper' }); return r.data.slice(0, 3); }" },
+                "timeout_ms": { "type": "integer" }
+            },
+            "required": ["code"]
+        }),
+        returns: || json!({ "type": "object", "properties": { "ok": { "type": "boolean" }, "value": {}, "logs": { "type": "array", "items": { "type": "string" } }, "calls": { "type": "array", "items": { "type": "string" } }, "ms": { "type": "integer" } }, "required": ["ok", "value", "calls", "ms"] }),
+        sdk: &["run"],
+        cli: "run",
+        run: |node, a, args| plainly(async move { code::do_run(node, a, args).await }),
     },
     Primitive {
         tool: "unbrowse_whoami",

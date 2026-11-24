@@ -85,6 +85,17 @@ You set the node up with your own tools.
    `inputs`), or a new value in the url's query. `unbrowse_call` with a `route_id` does the same when you already
    hold the id; `unbrowse_search` lists what the node knows, and other nodes' routes for a site you name in the query.
 
+6. **Use a site's own tools once it has them, and code for many calls.** Each call a site answers is a route
+   tool of its own, named for the site and the call (`hts_usitc_gov__reststop_search_982348`), with its inputs by
+   name. When your MCP client connected with `?routes=tools`, the node adds a site's tools to your session as you
+   reach it: a reply's `tools_added` names them, and they then appear among your tools. Otherwise
+   `unbrowse_tools` finds them: `query` (words), `name`, or `code`, a function `(tools) => ...` run over the whole
+   list on the node. When the answer takes several calls (two values to compare, pages to walk, one answer feeding
+   the next), send one `unbrowse_run` instead of one turn each: an async function that calls
+   `await unbrowse.<tool name>({ ...inputs })` (or `unbrowse.do`, `unbrowse.call`, `unbrowse.search`), filters and
+   joins, and returns only what you need. It runs in the node's sandbox (no network, file or process; at most 100
+   calls); the reply is `value`, with `logs` and the `calls` it made.
+
 The same goal words find the same route, so keep using the words you started with. If routes on two sites do the
 goal, the node asks for `url` to say which.
 
@@ -221,6 +232,9 @@ unb logins
 unb setup                                       # the node's setup; unb setup connect_site github.com does one step
 unb search hn stories
 unb call <route id> q=tauri
+unb tools hts duty rate                         # route tools the words find; --name <tool>, --code '(t) => ...'
+unb hts_usitc_gov__reststop_search_982348 keyword=copper   # a route tool by name; --help names its inputs
+unb run 'async () => (await unbrowse.hts_usitc_gov__reststop_search_982348({ keyword: "7408" })).data.length'
 ```
 
 ## TypeScript and Python

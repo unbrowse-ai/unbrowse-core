@@ -5837,3 +5837,43 @@ fn a_route_tool_answers_as_unbrowse_call_and_is_listed_only_to_the_session_that_
     assert!(super::route_tools::asked_in(Some("routes=tools")) && !super::route_tools::asked_in(Some("routes=none")) && !super::route_tools::asked_in(None));
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Code Mode over MCP (`tools.code-mode`): `unbrowse_tools` finds a route tool by words, by name and by a function over
+/// the catalog; `unbrowse_run` calls it twice from code with two values and hands back only what the code returned,
+/// naming the calls it made; a tool the node lacks is said, and a run reaches nothing the node didn't offer.
+#[test]
+fn code_finds_the_route_tools_and_chains_them_in_the_sandbox() {
+    if !unbrowse_learn::sandbox::available() || unbrowse_learn::sandbox::unheld().is_some() {
+        eprintln!("no runtime the sandbox can hold on this machine: Code Mode's run is skipped ({:?})", unbrowse_learn::sandbox::unheld().map(|u| u.said()));
+        return;
+    }
+    let (home, rt, node, headers) = node_with_a_token("code-mode");
+    let site = crate::run::test_site(vec![("/api/items", 200, "application/json", r#"{"items":[{"id":1,"name":"desk lamp","price":30},{"id":2,"name":"floor lamp","price":12}]}"#.to_string())]);
+    let url = format!("http://127.0.0.1:{site}/api/items?q=lamp");
+    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
+    let call = |tool: &str, args: Value| {
+        let (n, h) = (node.clone(), headers.clone());
+        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+        let (_, Json(m)) = rt.block_on(async move { mcp_answer(n, &h, msg).await });
+        (serde_json::from_str::<Value>(m["result"]["content"][0]["text"].as_str().unwrap_or("null")).unwrap_or(Value::Null), m["result"]["isError"] == json!(true))
+    };
+    let (first, _) = call("unbrowse_call", json!({ "route_id": route.id, "inputs": { "q": "lamp" } }));
+    assert_eq!(first["ok"], json!(true), "{first}");
+    let (found, _) = call("unbrowse_tools", json!({ "query": "search the items" }));
+    let tool = found["tools"][0]["name"].as_str().unwrap_or_else(|| panic!("words find the tool: {found}")).to_string();
+    assert_eq!(found["tools"][0]["route"]["id"], json!(route.id));
+    let (by_name, _) = call("unbrowse_tools", json!({ "name": tool }));
+    assert_eq!(by_name["tools"][0]["name"], json!(tool));
+    let (by_code, _) = call("unbrowse_tools", json!({ "code": "(tools) => tools.map((t) => t.inputs.map((i) => i.name)).flat()" }));
+    assert_eq!(by_code["value"], json!(["q"]), "{by_code}");
+    let code = format!("async () => {{ const a = await unbrowse.{tool}({{ q: 'lamp' }}); const b = await unbrowse.{tool}({{ q: 'desk' }}); const all = [...a.data.items, ...b.data.items]; return all.sort((x, y) => x.price - y.price)[0].name; }}");
+    let (ran, failed) = call("unbrowse_run", json!({ "code": code }));
+    assert!(!failed, "{ran}");
+    assert_eq!(ran["value"], json!("floor lamp"), "{ran}");
+    assert_eq!(ran["calls"], json!([tool, tool]));
+    let (none, failed) = call("unbrowse_run", json!({ "code": "async () => unbrowse.nothing_here_000000({})" }));
+    assert!(failed && none.to_string().contains("no tool nothing_here_000000"), "{none}");
+    let (walled, failed) = call("unbrowse_run", json!({ "code": "async () => unbrowse.browse({ do: ['open', 'https://example.com'] })" }));
+    assert!(failed && walled.to_string().contains("no tool browse"), "a run drives no browser: {walled}");
+    let _ = std::fs::remove_dir_all(&home);
+}

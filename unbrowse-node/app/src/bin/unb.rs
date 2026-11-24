@@ -5,6 +5,14 @@
 //!                                           what you want: the route that does it, or one learned from the page
 //!   unb search [words]                      routes this node knows
 //!   unb call <route id> [name=value ...]
+//!   unb tools [words] [--name <tool>] [--code <js> | --code -]
+//!                                           the node's route tools, one per site call: those the words find, one by
+//!                                           name, or what a JavaScript function over the whole list returns
+//!   unb <tool> [name=value ...] [--fields <path,...>] [--help]
+//!                                           call a route tool by the name `unb tools` gave (`--help`: its inputs)
+//!   unb run <file | - | code> [--timeout-ms <ms>]
+//!                                           a JavaScript async function run in the node's sandbox, calling the tools
+//!                                           as `await unbrowse.<tool>({...})`: only its result comes back
 //!
 //! Nothing waits for the owner: the node pays a route's fee itself, up to the owner's per-fetch maximum.
 //!   unb browse <command...> [--site <site>] [--goal <words>] [--session <name>]
@@ -151,10 +159,28 @@ fn main() -> ExitCode {
         eprintln!("{why}");
         return ExitCode::from(2);
     }
+    // A route tool, by the name `unb tools` gave it: found by that name, then called as its route (`tools.cli`).
+    if let Some(name) = args.first().filter(|w| is_route_tool(w)) {
+        let http = client(WAIT);
+        if let Err(e) = proven(&http, &base, &token) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+        return match route_tool(&base, &token, name, &args[1..]) {
+            Ok(v) => {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                if failed(&v) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|tools|web|connect_site <host>] | unb install [--skill] [--commands] [--dry-run] | unb skill [dir] | unb where | unb app | unb start [<words>…] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb tools [words] [--name <tool>] [--code <js>|-] | unb <tool> [name=value ...] [--help] | unb run <file|-|code> [--timeout-ms <ms>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|tools|web|connect_site <host>] | unb install [--skill] [--commands] [--dry-run] | unb skill [dir] | unb where | unb app | unb start [<words>…] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = client(WAIT);
@@ -190,6 +216,26 @@ fn ask(base: &str, token: &str, req: Req) -> Result<Value, String> {
         refused => refused.to_string(),
     })?;
     serde_json::from_slice(&answer.body).map_err(|_| not_json(base, answer.status, &String::from_utf8_lossy(&answer.body)))
+}
+
+/// Whether a word is a route tool's name (`unbrowse_tools`): lower-case words joined by `_`, ending in `_` and six hex
+/// digits, which no command of unb's or the node's is.
+fn is_route_tool(word: &str) -> bool {
+    let Some((head, hash)) = word.rsplit_once('_') else { return false };
+    hash.len() == 6 && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) && !head.is_empty() && head.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// A route tool called by its name: its entry from the node (`--help` answers that alone), then its route called with
+/// `name=value` inputs and `--fields`, as `unb call` calls it.
+fn route_tool(base: &str, token: &str, name: &str, args: &[String]) -> Result<Value, String> {
+    let found = ask(base, token, Req::Post("/v1/tools".into(), json!({ "name": name })))?;
+    let Some(tool) = found.pointer("/tools/0").cloned() else { return Ok(found) };
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Ok(tool);
+    }
+    let id = tool.pointer("/route/id").and_then(Value::as_str).ok_or_else(|| format!("the node named no route for {name}"))?;
+    let (_, _, inputs, fields) = parts(args);
+    ask(base, token, Req::Post(format!("/v1/routes/{id}/call"), json!({ "inputs": inputs, "fields": fields })))
 }
 
 /// `--peer <peer id>` and its `--addr`s (else UNBROWSE_NODE_ADDRS, split on commas and spaces): the node `unb mcp` speaks
@@ -643,6 +689,39 @@ fn request_with(args: &[String], stdin: &mut dyn FnMut() -> Option<String>) -> O
         Some("call") if args.len() >= 2 => {
             let (_, _, inputs, fields) = parts(&args[2..]);
             Req::Post(format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs, "fields": fields }))
+        }
+        Some("tools") => {
+            let (mut words, mut name, mut code) = (Vec::new(), None, None);
+            let mut rest = args[1..].iter();
+            while let Some(a) = rest.next() {
+                match a.as_str() {
+                    "--name" => name = rest.next().cloned(),
+                    "--code" => code = Some(match rest.next().map(String::as_str) {
+                        Some("-") => stdin()?,
+                        Some(c) => c.to_string(),
+                        None => return None,
+                    }),
+                    _ => words.push(a.clone()),
+                }
+            }
+            Req::Post("/v1/tools".into(), json!({ "query": words.join(" "), "name": name, "code": code }))
+        }
+        // A file of code, `-` for stdin, or the code itself on the command line.
+        Some("run") if args.len() >= 2 => {
+            let (mut code, mut timeout) = (Vec::new(), None::<u64>);
+            let mut rest = args[1..].iter();
+            while let Some(a) = rest.next() {
+                match a.as_str() {
+                    "--timeout-ms" => timeout = rest.next().and_then(|v| v.parse().ok()),
+                    _ => code.push(a.clone()),
+                }
+            }
+            let code = match code.as_slice() {
+                [one] if one == "-" => stdin()?,
+                [one] if std::path::Path::new(one).is_file() => std::fs::read_to_string(one).ok()?,
+                words => words.join(" "),
+            };
+            Req::Post("/v1/run".into(), json!({ "code": code, "timeout_ms": timeout }))
         }
         _ => return None,
     })
@@ -1340,6 +1419,28 @@ mod tests {
                 None => panic!("unb has no command {cli} for {}", p["tool"]),
             }
         }
+    }
+
+    /// A route tool's name is told from every command by its shape, so `unb <tool>` never shadows one; `unb run` takes
+    /// code from a file, from stdin or as words, and `unb tools` words, a name or code.
+    #[test]
+    fn route_tools_and_code_have_their_commands() {
+        assert!(is_route_tool("hts_usitc_gov__reststop_search_982348") && is_route_tool("patents_google_com_55b3f8"));
+        for word in ["call", "do", "search", "tools", "run", "whoami", "vault", "update", "abc_12345g", "ABC_982348", "_982348", "x_98234"] {
+            assert!(!is_route_tool(word), "{word}");
+        }
+        let a = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let Some(Req::Post(path, body)) = request(&a(&["tools", "copper", "wire"])) else { panic!("tools posts") };
+        assert_eq!((path.as_str(), body["query"].as_str()), ("/v1/tools", Some("copper wire")));
+        let Some(Req::Post(_, body)) = request_with(&a(&["tools", "--code", "-"]), &mut || Some("(t) => t.length".into())) else { panic!() };
+        assert_eq!(body["code"], "(t) => t.length");
+        let Some(Req::Post(path, body)) = request_with(&a(&["run", "-", "--timeout-ms", "9000"]), &mut || Some("async () => 1".into())) else { panic!("run posts") };
+        assert_eq!((path.as_str(), body["code"].as_str(), body["timeout_ms"].as_u64()), ("/v1/run", Some("async () => 1"), Some(9000)));
+        let file = std::env::temp_dir().join(format!("unb-run-{}.js", std::process::id()));
+        std::fs::write(&file, "async () => 2").unwrap();
+        let Some(Req::Post(_, body)) = request(&a(&["run", file.to_str().unwrap()])) else { panic!() };
+        assert_eq!(body["code"], "async () => 2");
+        let _ = std::fs::remove_file(&file);
     }
 
     /// What a challenge types comes from stdin: `--text -` sends what stdin held, and words given on the command line

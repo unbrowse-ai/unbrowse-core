@@ -580,6 +580,8 @@ class ClientTest(unittest.TestCase):
             "setup": lambda: node.setup("connect_site", "github.com"),
             "report": lambda: node.report("wrong_data", "x", "x", "y"),
             "judge": lambda: node.judge("hn-search", "right"),
+            "tools": lambda: node.tools("x"),
+            "run": lambda: node.run("async () => 1"),
         }
         for p in manifest["primitives"]:
             for m in p["sdk"]:
