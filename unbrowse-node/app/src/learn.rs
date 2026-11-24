@@ -119,6 +119,10 @@ pub enum Eye {
     Picked { walk: String, index: usize, method: String, host: String, path: String, by: &'static str, reasons: Vec<String> },
     Saved { walk: String, route: String, what: String, site: String, steps: usize, inputs: Vec<String> },
     Failed { walk: String, error: String },
+    /// The calls the walk's door took away before any was a candidate (`Trace::door_why`), each with why: a reader of
+    /// the learn sees what the walk showed rather than a learn with no candidate and no reason. Assets are counted, not
+    /// listed.
+    Door { walk: String, took: usize, assets: usize, calls: Vec<Taken> },
     /// A new picture of the page is ready (`GET /owner/frame`): pixels only, fetched by the window.
     Frame(crate::frames::FrameNote),
 }
@@ -131,6 +135,47 @@ pub struct Scored {
     pub path: String,
     pub score: f64,
     pub noise: bool,
+}
+
+/// One call the door took: where it went, and why the page that held it there was the door's.
+#[derive(Clone, Serialize)]
+pub struct Taken {
+    pub index: usize,
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub why: &'static str,
+    pub by: usize,
+}
+
+/// What the door took from a walk, for the eye: every call but assets, listed (at most 24), assets counted. None
+/// when the door took nothing.
+fn door_taken(walk: &str, trace: &Trace, site: &str) -> Option<Eye> {
+    let door = trace.door_why(site);
+    if door.is_empty() {
+        return None;
+    }
+    let (assets, calls): (Vec<&unbrowse_learn::trace::InDoor>, Vec<_>) = door.iter().partition(|d| trace.exchanges[d.index].is_asset());
+    Some(Eye::Door {
+        walk: walk.to_string(),
+        took: door.len(),
+        assets: assets.len(),
+        calls: calls
+            .into_iter()
+            .take(24)
+            .map(|d| {
+                let e = &trace.exchanges[d.index];
+                Taken {
+                    index: d.index,
+                    method: e.method.clone(),
+                    host: e.url.host_str().unwrap_or_default().to_string(),
+                    path: e.url.path().to_string(),
+                    why: d.why.name(),
+                    by: d.by,
+                }
+            })
+            .collect(),
+    })
 }
 
 /// Where the eye's events go. The API hands in the window's emitter; tests hand in nothing.
@@ -6036,6 +6081,10 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // page to another of its own names (a country's store, a search the site hosts elsewhere) is the walk of where it
     // landed (`walked_site`), which is how a live walk was already read.
     let site = walks.0.locked().get(&view.walk).map_or_else(|| site_of(&host), |w| walked_site(&w.trace.exchanges, &host));
+    let taken = walks.0.locked().get(&view.walk).and_then(|w| door_taken(id, &w.trace, &view.site));
+    if let Some(taken) = taken {
+        eye(taken);
+    }
     let asked = if experiment {
         None
     } else {
@@ -8290,6 +8339,28 @@ mod tests {
 
     /// A check that serves itself is a door on the route, with no vendor's mark: `Unknown`, its pass earned by its own
     /// code (`Earn::Recompute`, since nothing device-bound marks it), standing at the address the walk met it at.
+    /// What the door took is said once, before any call is a candidate: each call it took with why, and assets only
+    /// counted, so a learn that kept nothing shows where its calls went (the x-ray's pick reads this line).
+    #[test]
+    fn the_eye_says_what_the_door_took_and_why() {
+        let url = "https://www.shop.example/lamps";
+        let mut refused = walked("GET", url, "<html><body>Forbidden</body></html>", true);
+        refused.status = 403;
+        let ping = walked("POST", "https://www.shop.example/.check/ping", "{}", false);
+        let mut script = walked("GET", "https://www.shop.example/.check/c.js", "var a=1;", false);
+        script.resource_type = Some("Script".into());
+        script.response_mime = "text/javascript".into();
+        let page = walked("GET", url, "<html><body><h1>Lamps</h1><a href=\"/lamps/1\">Brass lamp</a></body></html>", true);
+        let api = walked("GET", "https://www.shop.example/api/lamps", r#"{"lamps":[]}"#, false);
+        let trace = Trace { exchanges: vec![refused, ping, script, page, api], inputs: vec![] };
+        let Some(Eye::Door { walk, took, assets, calls }) = door_taken("w1", &trace, "shop.example") else { panic!("the door took calls") };
+        assert_eq!((walk.as_str(), took, assets), ("w1", 3, 1));
+        let said: Vec<(usize, &str, &str, &str, usize)> = calls.iter().map(|c| (c.index, c.method.as_str(), c.path.as_str(), c.why, c.by)).collect();
+        assert_eq!(said, vec![(0, "GET", "/lamps", "refused", 0), (1, "POST", "/.check/ping", "refused", 0)]);
+        let through = Trace { exchanges: trace.exchanges[3..].to_vec(), inputs: vec![] };
+        assert!(door_taken("w2", &through, "shop.example").is_none(), "nothing taken, nothing said");
+    }
+
     #[test]
     fn a_check_that_serves_itself_is_a_door_of_unknown_kind() {
         let url = "https://www.shop.example/find/lamps/?q=lamps";
