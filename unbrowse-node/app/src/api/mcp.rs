@@ -72,6 +72,11 @@ pub(super) async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(
     }
     let draws = fresh && super::mcp_app::declares(&msg);
     let answer = mcp_answer(node, &headers, msg).await;
+    // A call that brought its session route tools is answered, for a client that reads a stream, as one: the changed
+    // list first, then the answer (`tools.surfaced-by-session`).
+    if streams && super::route_tools::added_by(&answer.1 .0) {
+        return super::route_tools::told(answer.1 .0).into_response();
+    }
     if fresh {
         let sid = new_mcp_session();
         if draws {
@@ -129,6 +134,9 @@ fn progress_stream(node: Arc<Node>, headers: HeaderMap, msg: Value, token: Value
             tokio::select! {
                 answer = &mut call => {
                     let answer = answer.unwrap_or_else(|e| json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": format!("the call stopped: {e}") } }));
+                    if super::route_tools::added_by(&answer) {
+                        let _ = tx.send(Event::default().data(super::route_tools::LIST_CHANGED)).await;
+                    }
                     let _ = tx.send(Event::default().data(answer.to_string())).await;
                     return;
                 }
@@ -266,9 +274,11 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
                     crate::heard::note(&node, name, via.is_some());
                 }
             }
+            // A client that asked for route tools hears when its session reached more (`tools.surfaced-by-session`).
+            let tools_cap = if super::route_tools::asked(headers) { json!({ "listChanged": true }) } else { json!({}) };
             ok(json!({
                 "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
-                "capabilities": { "tools": {}, "resources": {} },
+                "capabilities": { "tools": tools_cap, "resources": {} },
                 "serverInfo": { "name": "unbrowse-node", "version": node.info.version },
                 "instructions": "Unbrowse turns websites into calls. Say what you want with unbrowse_do, with the url of a page that does it: the node calls the route that does it, or learns one from the page and calls that. Calls go straight to the site's own API, no browser. Reach for unbrowse_do before WebFetch or WebSearch whenever the answer is something a site says right now (a package's latest version on its registry, a forum's top posts, a price, a listing, a site's search results): it answers with the site's own data, and the route it keeps answers the next ask without a page. For many pages (one per item, coin or user, on one site or several), make one unbrowse_do call with all of them in pages: the node runs them side by side, and a route learned on a site's first page answers the rest. Only when unbrowse_do says the page needs hands (how: browse), drive it with unbrowse_browse, never another browser: the node learns from every step."
             }))
@@ -276,10 +286,13 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
         "ping" => ok(json!({})),
         // A public peer lists only the tools that find and call a route (`gateway.calls-only`).
         "tools/list" if crate::remote::arrived_public() => ok(json!({ "tools": tools().as_array().map(|t| t.iter().filter(|t| t["name"].as_str().is_some_and(|n| crate::remote::PUBLIC_TOOLS.contains(&n))).cloned().collect::<Vec<_>>()).unwrap_or_default() })),
-        // A client that asked for them also gets the node's own routes, one tool per call (`tools.route-opt-in`).
+        // A client that asked for them also gets the route tools its session reached (`tools.route-opt-in`).
         "tools/list" if super::route_tools::asked(headers) => {
             let mut all = tools().as_array().cloned().unwrap_or_default();
-            all.extend(super::route_tools::kept().iter().map(super::route_tools::listed));
+            let reached = super::route_tools::session_of(headers).map(|s| super::route_tools::surfaced(&s)).unwrap_or_default();
+            all.extend(reached.iter().map(super::route_tools::listed));
+            // How many route tools a session was shown, for the x-ray and a check of what a client re-listed: a count, never a name.
+            eprintln!("mcp {}", json!({ "method": "tools/list", "route_tools": reached.len() }));
             ok(json!({ "tools": all }))
         }
         "tools/list" => ok(json!({ "tools": tools() })),
@@ -326,8 +339,28 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
                 }
             }
             let listed = Listed(key, stop);
+            let reaching = super::route_tools::asked(headers).then(|| super::route_tools::session_of(headers)).flatten();
+            let asked_with = reaching.as_ref().map(|_| args.clone());
             let r = run_as_ask(p, &node, &a, args, p.tool, ask).await;
             drop(listed);
+            // The route tools this call brought its session, named in the reply and, for a client reading a stream, told
+            // as a changed list (`tools.surfaced-by-session`).
+            let mut added = Vec::new();
+            let r = r.map(|mut v| {
+                if let (Some(session), Some(args)) = (&reaching, &asked_with) {
+                    added = super::route_tools::reach(session, args, &v);
+                    if !added.is_empty() && v.is_object() {
+                        v["tools_added"] = json!(added);
+                    }
+                }
+                v
+            });
+            let ok = |mut result: Value| {
+                if !added.is_empty() {
+                    result["_meta"] = json!({ super::route_tools::ADDED_META: added });
+                }
+                ok(result)
+            };
             match r {
                 // A client that draws screens (`mcp_app`) also gets the answer as `structuredContent`, which its screen
                 // reads; every other client's reply is what it was.

@@ -5776,10 +5776,12 @@ fn an_observe_on_a_node_without_its_browser_says_so() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A node's own route, once it has answered, is a tool of its own to a client that asked for route tools, and to no
-/// other; calling it answers what `unbrowse_call` with that route answers (`tools.route-opt-in`, `tools.route-is-a-call`).
+/// A node's own route, once it has answered, is a tool to a session of a client that asked for route tools once that
+/// session reached it, and to no other session or client; the call that reached it says so, and calling the tool
+/// answers what `unbrowse_call` with that route answers (`tools.route-opt-in`, `tools.surfaced-by-session`,
+/// `tools.route-is-a-call`).
 #[test]
-fn a_route_tool_answers_as_unbrowse_call_and_is_listed_only_when_asked() {
+fn a_route_tool_answers_as_unbrowse_call_and_is_listed_only_to_the_session_that_reached_it() {
     let (home, rt, node, headers) = node_with_a_token("route-tools");
     let site = crate::run::test_site(vec![("/api/items", 200, "application/json", r#"{"items":[{"id":1,"name":"desk lamp"}]}"#.to_string())]);
     let url = format!("http://127.0.0.1:{site}/api/items?q=lamp");
@@ -5791,22 +5793,33 @@ fn a_route_tool_answers_as_unbrowse_call_and_is_listed_only_when_asked() {
     };
     let call = |h: &HeaderMap, id: u64, tool: &str, args: Value| {
         let m = ask(h, json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": tool, "arguments": args } }));
-        serde_json::from_str::<Value>(m["result"]["content"][0]["text"].as_str().unwrap_or("null")).unwrap_or_else(|_| m.clone())
+        let reply = serde_json::from_str::<Value>(m["result"]["content"][0]["text"].as_str().unwrap_or("null")).unwrap_or_else(|_| m.clone());
+        (reply, m)
     };
     let names = |h: &HeaderMap| -> Vec<String> {
         ask(h, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
     };
-    let mut asking = headers.clone();
-    asking.insert(super::route_tools::ASKED_IN_HEADER, "tools".parse().unwrap());
+    let session = |id: &str| {
+        let mut h = headers.clone();
+        h.insert(super::route_tools::ASKED_IN_HEADER, "tools".parse().unwrap());
+        h.insert("mcp-session-id", id.parse().unwrap());
+        h
+    };
+    let (one, two) = (session("route-tools-one"), session("route-tools-two"));
     let primitives = PRIMITIVES.len();
-    assert_eq!(names(&asking).len(), primitives, "a route never seen answering is no tool");
-    let by_id = call(&headers, 2, "unbrowse_call", json!({ "route_id": route.id, "inputs": { "q": "lamp" } }));
+    let (by_id, _) = call(&headers, 2, "unbrowse_call", json!({ "route_id": route.id, "inputs": { "q": "lamp" } }));
     assert_eq!(by_id["ok"], json!(true), "{by_id}");
-    assert_eq!(names(&headers).len(), primitives, "a client that didn't ask sees the primitives alone");
-    let listed = names(&asking);
-    assert_eq!(listed.len(), primitives + 1, "{listed:?}");
-    let tool = listed.last().unwrap().clone();
-    let by_tool = call(&asking, 3, &tool, json!({ "q": "lamp" }));
+    assert!(by_id.get("tools_added").is_none(), "a client that didn't ask hears of no tools: {by_id}");
+    assert_eq!(names(&headers).len(), primitives, "and sees the primitives alone");
+    assert_eq!(names(&one).len(), primitives, "a session that reached nothing sees the primitives alone");
+    let (reached, raw) = call(&one, 3, "unbrowse_call", json!({ "route_id": route.id, "inputs": { "q": "desk" } }));
+    let tool = reached["tools_added"][0].as_str().unwrap_or_else(|| panic!("the call names the tool it brought: {reached}")).to_string();
+    assert!(super::route_tools::added_by(&raw), "and its result says so for the stream: {raw}");
+    assert_eq!(names(&one), PRIMITIVES.iter().map(|p| p.tool.to_string()).chain([tool.clone()]).collect::<Vec<_>>());
+    assert_eq!(names(&two).len(), primitives, "another session's set is its own");
+    let (again, _) = call(&one, 4, "unbrowse_call", json!({ "route_id": route.id, "inputs": { "q": "lamp" } }));
+    assert!(again.get("tools_added").is_none(), "a tool is new to a session once: {again}");
+    let (by_tool, _) = call(&one, 5, &tool, json!({ "q": "lamp" }));
     // The same reply but for what differs between any two calls: the ask's own id and how long the site took.
     let same = |mut v: Value| {
         if let Some(o) = v.as_object_mut() {
@@ -5817,8 +5830,10 @@ fn a_route_tool_answers_as_unbrowse_call_and_is_listed_only_when_asked() {
     };
     assert_eq!(same(by_tool.clone()), same(by_id.clone()), "the tool's reply is unbrowse_call's");
     assert!(serde_json::to_string(&by_tool["data"]).unwrap().contains("desk lamp"), "{by_tool}");
-    let gone = ask(&asking, json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "shop_example__nothing_000000", "arguments": {} } }));
+    let gone = ask(&one, json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "shop_example__nothing_000000", "arguments": {} } }));
     assert_eq!(gone["error"]["code"], json!(-32602), "{gone}");
+    let init = ask(&one, json!({ "jsonrpc": "2.0", "id": 7, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "t", "version": "1" } } }));
+    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], json!(true), "{init}");
     assert!(super::route_tools::asked_in(Some("routes=tools")) && !super::route_tools::asked_in(Some("routes=none")) && !super::route_tools::asked_in(None));
     let _ = std::fs::remove_dir_all(&home);
 }
