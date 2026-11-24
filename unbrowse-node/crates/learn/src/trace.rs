@@ -1106,8 +1106,12 @@ impl Trace {
         // the door even when its status is not a refusal and no vendor's name is on it: a site may answer a navigation
         // `202` with a page that runs code and says nothing, the way Booking.com does, and the browser passes it.
         // A walk that was let through to nothing — it ended on the gate — is stopped at its door, and that gate is
-        // the door.
+        // the door. Unless the site answered it with data after that page: a walk the site answered is one it did not
+        // stop, and a page its own calls answered is the site's page (an app that draws itself after its shell), not a
+        // gate. What the page says cannot tell the two apart: an AWS WAF page and a library's search shell are both a
+        // script and an empty container.
         let gate = |e: &Exchange| crate::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url);
+        let answered_from = |from: usize| self.exchanges[from..].iter().any(|e| e.own_json().is_some());
         let real = self
             .exchanges
             .iter()
@@ -1128,7 +1132,9 @@ impl Trace {
                 // Another site's document is a waiting room only when it is known to be the main frame's: in a log
                 // without frames it may be an ad's or a widget's frame.
                 if own || e.main_frame == Some(true) {
-                    inside = !own || e.is_refused() || (gate(e) && real.is_none_or(|r| i < r));
+                    let before_the_page = gate(e) && real.is_some_and(|r| i < r);
+                    let stopped_here = gate(e) && real.is_none() && !answered_from(i);
+                    inside = !own || e.is_refused() || before_the_page || stopped_here;
                 }
             }
             if inside {
@@ -1577,6 +1583,43 @@ mod tests {
         };
         let trace = Trace { exchanges: vec![stub, real], inputs: vec![] };
         assert_eq!(trace.door("hotels.example"), vec![0], "the stub is the door, the real page is not");
+    }
+
+    /// A walk the site answered with data is not one it stopped at a gate. A page that runs code, asks nothing, links
+    /// nowhere and says nothing is a gate when the walk ended there (a check serving itself), and the site's own page
+    /// when its calls answered from it (an app that draws itself after its shell). The page alone cannot tell the two
+    /// apart: an AWS WAF page and a library's search shell are both a script and an empty container.
+    #[test]
+    fn a_walk_the_site_answered_is_not_one_it_stopped_at_a_gate() {
+        let page = |body: &str| Exchange {
+            method: "GET".into(),
+            url: "https://www.lib.example/search?query=tolkien".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(body.into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let shell = r#"<html><head><title>Search</title><script src="/app.js"></script></head><body><app-root></app-root></body></html>"#;
+        let answer = Exchange {
+            method: "GET".into(),
+            url: "https://www.lib.example/services/search/page?user_query=tolkien".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"response":{"body":{"hits":{"hits":[{"title":"Tolkien: The road goes ever on"}]}}}}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        };
+        let answered = Trace { exchanges: vec![page(shell), answer], inputs: vec![] };
+        assert!(answered.door("lib.example").is_empty(), "the site answered it: the walk was not stopped at a gate");
+        let stopped = Trace { exchanges: vec![page(shell)], inputs: vec![] };
+        assert_eq!(stopped.door("lib.example"), vec![0], "nothing answered it: the walk was stopped at the gate");
     }
 
     fn script(url: &str, body: &str) -> Exchange {
