@@ -70,6 +70,12 @@ pub fn stands_on_one_sighting(route: &Route) -> bool {
     route.heard.said_back.is_none()
 }
 
+/// Whether an ask with `given` asks `route` for the values it was learned on, so the walk that taught it made this
+/// very ask: no input is given another value than the one the walk sent (`moved`).
+pub fn asks_as_walked(route: &Route, given: &HashMap<String, String>) -> bool {
+    moved(route, given).is_empty()
+}
+
 /// The values `given` asks of `route` in place of those it was learned on: each input's name, the value it was
 /// learned on, and the new one.
 fn moved<'a>(route: &'a Route, given: &'a HashMap<String, String>) -> Vec<(&'a str, &'a str, &'a str)> {
