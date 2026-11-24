@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 pub(crate) mod cli;
 
 /// The node's owner commands, however this process reaches them: the running node's port from a shell
-/// (`owner_call_within`), or the node itself in a test.
+/// (`owner_client::call_within`), or the node itself in a test.
 pub trait Owner {
     /// `cmd` with `args`, waiting up to `wait` for the answer.
     fn call(&self, cmd: &str, args: Value, wait: Duration) -> Result<Value, String>;
@@ -208,7 +208,7 @@ mod tests {
     }
 
     /// A node of the test's own with no window, in a scratch home, and a way to its owner commands as the shell's
-    /// `owner_call` reaches the running node's: every command through the same `owner` door, its dialog included.
+    /// `owner_client::call` reaches the running node's: every command through the same `owner` door, its dialog included.
     fn headless(name: &str) -> (tokio::runtime::Runtime, Arc<crate::Node>) {
         store::scratch_home(name);
         let node = crate::testchain::node(name);

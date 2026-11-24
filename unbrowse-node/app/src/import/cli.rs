@@ -1,6 +1,6 @@
 //! `unbrowse-node session …` from a shell: importing a site's session and saying what was kept.
 
-use crate::{forget_session, import, read_input, sessions};
+use crate::{forget_session, import, sessions, tty};
 
 fn say_session(k: &import::Kept) {
     let host = &k.host;
@@ -30,7 +30,7 @@ pub(crate) fn session(args: &[String]) -> i32 {
             Ok(())
         }
         ("import", 2) => import::session(a(1)).map(|k| say_session(&k)),
-        ("import", 4) if a(2) == "--from" => read_input(a(3)).and_then(|text| import::session_from(a(1), &text)).map(|k| {
+        ("import", 4) if a(2) == "--from" => tty::read_input(a(3)).and_then(|text| import::session_from(a(1), &text)).map(|k| {
             say_session(&k);
             if a(3) != "-" {
                 println!("the cookie file signs in as you: delete {} now", a(3));

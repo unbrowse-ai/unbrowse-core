@@ -233,7 +233,7 @@ async fn blocked(node: &Node) -> Option<Blocked> {
     if !node.unlocked() {
         return Some(Blocked::Locked);
     }
-    if !crate::network_on() {
+    if !crate::terms::network_on() {
         return Some(Blocked::NetworkOff);
     }
     if let Err(error) = node.chain.deployed() {

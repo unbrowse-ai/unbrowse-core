@@ -1,12 +1,12 @@
 //! `unbrowse-node checkout …` from a shell: the card checkouts held for the owner (`payhold`).
 
-use crate::{payhold, root_store};
+use crate::{keystore, payhold};
 
 /// `checkout list | done <site> | dismiss <site|all>`: the card checkouts held for the owner, and the owner's say that
 /// one is finished or dismissed. A release was asked in the node's own dialog before this runs (`shell_write`).
 pub(crate) fn run(args: &[String]) -> i32 {
     // The record is the node's sealed one: read and written with the seal its key makes.
-    payhold::seal_from(|| root_store().ok().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).ok()));
+    payhold::seal_from(|| keystore::root().ok().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).ok()));
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] | ["list"] => match payhold::list() {
             Ok(holds) if holds.is_empty() => {

@@ -1,12 +1,12 @@
 //! What the owner does to the vault: the window's Vault commands (`commands::OWNER_COMMANDS`) and `unbrowse-node
 //! vault …` from a shell, beside the vault they change.
 
-use crate::{applinks, cli_vault_keep, commands, hands, keychain_logins, owner_dialog, passkey, read_input, root_in_file, root_store, shell_owner_yes, store, vault, vault_keep, St};
+use crate::{applinks, commands, hands, keychain_logins, keystore, owner_dialog, passkey, store, tty, vault, St};
 use unbrowse_core::KeyStore;
 
 /// The vault's store for the window's commands, with the node's key once the Keychain has handed it over.
 pub(crate) fn keep(node: St) -> Result<vault::Keep, String> {
-    vault_keep(node.key().map(|k| k as &dyn KeyStore))
+    vault::keep(node.key().map(|k| k as &dyn KeyStore))
 }
 
 /// The window's import. A login saved in an app asks the web which site it belongs to, off the node's async threads.
@@ -76,33 +76,33 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         ("card", 3) if a(1) == "add" => card_add_cli(a(2)),
         ("card", 2 | 3) if a(1) == "codes" => card_codes_cli(args.get(2).map(String::as_str)),
         ("card", 2 | 3) if a(1) == "approver" => card_approver_cli(args.get(2).map(String::as_str)),
-        ("card", 2) if a(1) == "limits" => cli_vault_keep().map(|k| {
+        ("card", 2) if a(1) == "limits" => vault::cli_keep().map(|k| {
             for l in vault::card_limits(&k) {
                 println!("{} on {}: {} a payment, {} a day, {} today", l.card, l.site, l.per_payment, l.per_day, l.spent);
             }
         }),
         ("card", 5 | 6) if a(1) == "limit" => card_limit_cli(a(2), a(3), a(4), args.get(5).map(String::as_str)),
-        ("card", 3) if a(1) == "remove" => cli_vault_keep().and_then(|k| vault::remove_card(&k, a(2), "You")).map(|_| println!("removed the card {}", a(2))),
-        ("add", 3) => cli_vault_keep().and_then(|k| vault::add(&k, a(1), a(2), "derived", None, "You")).map(|l| println!("added vault:{}:{} (derived)", l.site, l.account)),
+        ("card", 3) if a(1) == "remove" => vault::cli_keep().and_then(|k| vault::remove_card(&k, a(2), "You")).map(|_| println!("removed the card {}", a(2))),
+        ("add", 3) => vault::cli_keep().and_then(|k| vault::add(&k, a(1), a(2), "derived", None, "You")).map(|l| println!("added vault:{}:{} (derived)", l.site, l.account)),
         ("add", 4) if a(3) == "--stored" => {
             let mut password = zeroize::Zeroizing::new(String::new());
             match std::io::stdin().read_line(&mut password) {
-                Ok(_) => cli_vault_keep()
+                Ok(_) => vault::cli_keep()
                     .and_then(|k| vault::add(&k, a(1), a(2), "stored", Some(password.trim_end_matches(['\n', '\r'])), "You").map(|l| (l, k.is_sealed())))
                     .map(|(l, sealed)| println!("added vault:{}:{} ({})", l.site, l.account, kept_where(sealed))),
                 Err(e) => Err(format!("couldn't read the password from stdin: {e}")),
             }
         }
-        ("remove", 3) => cli_vault_keep().and_then(|k| vault::remove(&k, a(1), a(2))).map(|_| println!("removed {} on {}", a(2), a(1))),
+        ("remove", 3) => vault::cli_keep().and_then(|k| vault::remove(&k, a(1), a(2))).map(|_| println!("removed {} on {}", a(2), a(1))),
         ("rotate", 3) => vault::rotate(a(1), a(2)).map(|l| println!("rotated vault:{}:{}: the next password is new", l.site, l.account)),
         ("code", 3) => {
             let mut key = zeroize::Zeroizing::new(String::new());
             match std::io::stdin().read_line(&mut key) {
-                Ok(_) => cli_vault_keep().and_then(|k| vault::set_code(&k, a(1), a(2), &key, "You")).map(|l| println!("kept the code key: agents fill vault:code:{}:{}", l.site, l.account)),
+                Ok(_) => vault::cli_keep().and_then(|k| vault::set_code(&k, a(1), a(2), &key, "You")).map(|l| println!("kept the code key: agents fill vault:code:{}:{}", l.site, l.account)),
                 Err(e) => Err(format!("couldn't read the key from stdin: {e}")),
             }
         }
-        ("import", 2) => read_input(a(1)).and_then(|text| import_cli(&text, a(1))),
+        ("import", 2) => tty::read_input(a(1)).and_then(|text| import_cli(&text, a(1))),
         ("keychain", 1) => {
             let kept = vault::list();
             for s in keychain_logins::listed() {
@@ -111,7 +111,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             }
             Ok(())
         }
-        ("keychain", 4) if a(1) == "take" => cli_vault_keep()
+        ("keychain", 4) if a(1) == "take" => vault::cli_keep()
             .and_then(|k| vault::take_from_login_keychain(&k, a(2), a(3)))
             .map(|l| println!("kept vault:{}:{} from the login keychain (sealed in the vault)", l.site, l.account)),
         _ => {
@@ -137,10 +137,10 @@ fn card_limit_cli(card: &str, site: &str, per_payment: &str, per_day: Option<&st
     let day = day.unwrap_or(one);
     let a = serde_json::json!({ "card": card, "site": site, "per_payment": one, "per_day": day });
     if let Some(question) = commands::asks_the_owner("card_limit", &a) {
-        let keys = root_store()?;
-        shell_owner_yes(keys.as_ref(), root_in_file(), &question)?;
+        let keys = keystore::root()?;
+        owner_dialog::yes_from_shell(keys.as_ref(), keystore::in_file(), &question)?;
     }
-    match vault::set_card_limit(&cli_vault_keep()?, card, site, one, day, "You")? {
+    match vault::set_card_limit(&vault::cli_keep()?, card, site, one, day, "You")? {
         Some(l) => println!("saved per-payment {} and per-day {} limits for {} on {}; card use still asks while charge amounts are unbound", l.per_payment, l.per_day, l.card, l.site),
         None => println!("removed the stored limit for {card} on {site}"),
     }
@@ -165,7 +165,7 @@ fn card_add_cli(label: &str) -> Result<(), String> {
         true => unbrowse_core::Card::read(t(0), t(1), Some(t(2)), t(3))?,
         false => unbrowse_core::Card::read(t(0), t(1), None, t(2))?,
     });
-    let keep = cli_vault_keep()?;
+    let keep = vault::cli_keep()?;
     let c = vault::add_card(&keep, label, &card, codes, "You")?;
     let code = if c.code { "and :cvv, and each checkout asks you first" } else { "and each checkout asks you first; the vault keeps no security code, so you type it on the page (`unbrowse-node vault card codes` says how to keep them)" };
     println!("added the card {}, ending {} ({}): agents fill vault:card:{}:number, :expiry, :name {code}", c.label, c.last4, kept_where(keep.is_sealed()), c.label);
@@ -182,10 +182,10 @@ fn card_codes_cli(on: Option<&str>) -> Result<(), String> {
         Some(w) => return Err(format!("{w}: say on or off")),
     };
     if let Some(question) = commands::asks_the_owner("keep_card_codes", &serde_json::json!({ "on": on })) {
-        let keys = root_store()?;
-        shell_owner_yes(keys.as_ref(), root_in_file(), &question)?;
+        let keys = keystore::root()?;
+        owner_dialog::yes_from_shell(keys.as_ref(), keystore::in_file(), &question)?;
     }
-    let c = vault::set_keep_codes(&cli_vault_keep()?, on, "You")?;
+    let c = vault::set_keep_codes(&vault::cli_keep()?, on, "You")?;
     if c.on {
         println!("The vault keeps card security codes: `vault card add` asks for one, and agents pay with it where a checkout asks, within your limits. A card added before keeps none: remove it and add it again. `vault card codes off` forgets them all.");
     } else {
@@ -203,7 +203,7 @@ fn card_codes_cli(on: Option<&str>) -> Result<(), String> {
 /// shell's other owner steps ask nothing: it is a standing yes for payments to come, and the owner's own presence is
 /// what turns it on, not a token or a shell an agent can reach. `dialog` asks nothing.
 fn card_approver_cli(to: Option<&str>) -> Result<(), String> {
-    let keys = root_store()?;
+    let keys = keystore::root()?;
     if let Some(to) = to {
         if !matches!(to, "sdk" | "dialog") {
             return Err(format!("{to}: say sdk or dialog"));
@@ -230,9 +230,9 @@ pub(crate) fn kept_where(sealed: bool) -> &'static str {
 pub(crate) fn import_cli(text: &str, path: &str) -> Result<(), String> {
     let json = vault::is_json(text);
     let passkeys = if json { passkey::count_in(text) } else { 0 };
-    let keep = cli_vault_keep()?;
+    let keep = vault::cli_keep()?;
     let mut apps = applinks::AppSites::new();
-    let keys = root_store()?;
+    let keys = keystore::root()?;
     let logins = match vault::import_confirming_apps(&keep, text, "You", &mut |a| apps.site(a), &mut |q| owner_dialog::ask_blocking(keys.as_ref(), &q)) {
         Ok(done) => done,
         // A file of passkeys alone: the passkeys below are all it holds.
@@ -260,7 +260,7 @@ pub(crate) fn import_cli(text: &str, path: &str) -> Result<(), String> {
     }
     if passkeys > 0 {
         if passkey::enabled() {
-            let keys = root_store()?;
+            let keys = keystore::root()?;
             passkey::cli::say_imported(&passkey::import(text, keys.as_ref(), "You")?);
         } else {
             println!("left out {passkeys} passkeys: {}", passkey::OFF);

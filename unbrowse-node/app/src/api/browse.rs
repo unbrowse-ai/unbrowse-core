@@ -332,7 +332,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         let unfillable = no_fill_note(&args, scripted_before, done.is_ok()).is_some();
         // A login made by vault:new: is kept once the site accepted the sign-up, read after every step on the site.
         let kept = match n.key() {
-            Ok(keys) => crate::browse::sign_ups_accepted(&on, |tab| crate::browse::asks_a_password(&on, tab), |r, who| crate::vault::keep_new(&crate::vault_keep(Ok(keys))?, r, who)),
+            Ok(keys) => crate::browse::sign_ups_accepted(&on, |tab| crate::browse::asks_a_password(&on, tab), |r, who| crate::vault::keep_new(&crate::vault::keep(Ok(keys))?, r, who)),
             Err(_) => Vec::new(),
         };
         let waiting = crate::browse::sign_ups_waiting(&on);
@@ -773,7 +773,7 @@ fn vault_can_fill(n: &Node, r: &vault::Ref) -> bool {
     if vault::list().iter().any(|l| l.site == r.site && l.account == r.account) {
         return true;
     }
-    n.key().and_then(|keys| crate::vault_keep(Ok(keys)).and_then(|keep| vault::secret_for(&keep, keys, r))).is_ok()
+    n.key().and_then(|keys| crate::vault::keep(Ok(keys)).and_then(|keep| vault::secret_for(&keep, keys, r))).is_ok()
 }
 
 /// `fill <target> vault:ask:<site>:<account>` (`vault.ask-owner`): the login for an account that already exists, which

@@ -674,7 +674,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "setCardLimit",
         sdk_py: "card_limit",
         run: |node, a| Box::pin(async move {
-            let keep = crate::vault_keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
+            let keep = crate::vault::keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
             out(crate::vault::set_card_limit(&keep, &arg::<String>(a, "card")?, &arg::<String>(a, "site")?, arg(a, "per_payment")?, arg(a, "per_day")?, "You")?)
         }),
     },
@@ -686,7 +686,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "cardLimits",
         sdk_py: "card_limits",
         run: |node, _| Box::pin(async move {
-            let keep = crate::vault_keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
+            let keep = crate::vault::keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
             out(crate::vault::card_limits(&keep))
         }),
     },
@@ -698,7 +698,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "keepCardCodes",
         sdk_py: "keep_card_codes",
         run: |node, a| Box::pin(async move {
-            let keep = crate::vault_keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
+            let keep = crate::vault::keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
             out(crate::vault::set_keep_codes(&keep, arg::<Option<bool>>(a, "on")?, "You")?)
         }),
     },

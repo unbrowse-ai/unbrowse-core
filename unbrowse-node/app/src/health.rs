@@ -121,7 +121,7 @@ pub static JOIN_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(
 /// and its owner keeps it on. A local node joins nothing.
 fn on_network(n: &Node) -> bool {
     let Some(me) = n.key().ok().and_then(|k| chain::owner_address(k).ok()) else { return false };
-    crate::link::on_network_since(&format!("{me:#x}")).is_some() && crate::network_on()
+    crate::link::on_network_since(&format!("{me:#x}")).is_some() && crate::terms::network_on()
 }
 
 /// What must be ready before the node joins the peer network: that it is on the network, its chain, Settlement, and its

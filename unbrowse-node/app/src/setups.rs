@@ -121,7 +121,7 @@ fn note_with(site: &str, session: &unbrowse_learn::session::Session, keys: Optio
     // A sign-in kept under another login than the one now standing is let go from the vault.
     if let (Some(keys), Some(new)) = (keys, fresh.iter().find(|f| f.kind == Kind::SignIn)) {
         for old in kept.iter().filter(|k| k.kind == Kind::SignIn).filter_map(|k| k.sealed.as_deref()).filter(|o| new.sealed.as_deref() != Some(*o)) {
-            if let (Ok(keep), Some(r)) = (crate::vault_keep(Ok(keys)), crate::vault::Ref::parse(old)) {
+            if let (Ok(keep), Some(r)) = (crate::vault::keep(Ok(keys)), crate::vault::Ref::parse(old)) {
                 crate::vault::forget_sign_in(&keep, &r);
             }
         }
@@ -152,7 +152,7 @@ fn seal(site: &str, mut s: Setup, keys: Option<&dyn unbrowse_core::KeyStore>) ->
         let keys = keys.ok_or("the node's key isn't open")?;
         let login = login.ok_or("it carries no vault login")?;
         let r = crate::vault::Ref::parse(&login).ok_or("it carries no vault login")?;
-        crate::vault::keep_sign_in(&crate::vault_keep(Ok(keys))?, &r, &native.to_string())?;
+        crate::vault::keep_sign_in(&crate::vault::keep(Ok(keys))?, &r, &native.to_string())?;
         Ok(r.name())
     })();
     match sealed {
@@ -359,7 +359,7 @@ fn natively(s: &Setup, host: &str, site: &str, who: &str, keys: Option<&dyn unbr
         return Native::NotSent;
     }
     // The request as the vault keeps it, opened only here, where the node sends it itself.
-    let graph = crate::vault_keep(Ok(keys))
+    let graph = crate::vault::keep(Ok(keys))
         .and_then(|keep| crate::vault::sign_in(&keep, &login))
         .ok()
         .flatten()
@@ -368,7 +368,7 @@ fn natively(s: &Setup, host: &str, site: &str, who: &str, keys: Option<&dyn unbr
     let filled = (|| -> Result<crate::vault::Filled, String> {
         let route = as_a_route(&graph, host, &s.page)?;
         crate::browse::know_vault(site, keys)?;
-        crate::vault::fill_inputs(&crate::vault_keep(Ok(keys))?, keys, &route, &HashMap::new(), false, false)
+        crate::vault::fill_inputs(&crate::vault::keep(Ok(keys))?, keys, &route, &HashMap::new(), false, false)
     })();
     let filled = match filled {
         Ok(filled) if !filled.held.is_empty() => filled,
@@ -454,7 +454,7 @@ fn is_the_sign_in_with(route: &store::Route, keys: Option<&dyn unbrowse_core::Ke
     };
     let at = |u: &str| url::Url::parse(u).ok().map(|u| (u.host_str().unwrap_or_default().to_string(), u.path().trim_end_matches('/').to_string()));
     let ours = (target.method.clone(), at(&as_sent(target)));
-    let keep = keys.map(|k| crate::vault_keep(Ok(k)));
+    let keep = keys.map(|k| crate::vault::keep(Ok(k)));
     match keep {
         Some(Ok(keep)) => sealed.iter().any(|r| {
             let request = crate::vault::sign_in(&keep, r).ok().flatten().and_then(|g| serde_json::from_str::<Graph>(&g).ok());
@@ -468,7 +468,7 @@ fn is_the_sign_in_with(route: &store::Route, keys: Option<&dyn unbrowse_core::Ke
 fn forget_native(site: &str, keys: Option<&dyn unbrowse_core::KeyStore>) {
     let mut kept = load(site);
     if kept.iter().any(|s| s.sealed.is_some() || s.native.is_some()) {
-        if let Ok(keep) = keys.ok_or_else(String::new).and_then(|k| crate::vault_keep(Ok(k))) {
+        if let Ok(keep) = keys.ok_or_else(String::new).and_then(|k| crate::vault::keep(Ok(k))) {
             for r in kept.iter().filter_map(|s| s.sealed.as_deref()).filter_map(crate::vault::Ref::parse) {
                 crate::vault::forget_sign_in(&keep, &r);
             }
@@ -500,7 +500,7 @@ fn shared_with(site: &str, keys: &dyn unbrowse_core::KeyStore) -> Option<crate::
     let site = unbrowse_learn::identity::site_of(site);
     let setup = load(&site).into_iter().find(|s| s.kind == Kind::SignIn && s.sealed.is_some())?;
     let login = crate::vault::Ref::parse(setup.sealed.as_deref()?)?;
-    let keep = crate::vault_keep(Ok(keys)).ok()?;
+    let keep = crate::vault::keep(Ok(keys)).ok()?;
     let mut graph: unbrowse_learn::graph::Graph = serde_json::from_str(&crate::vault::sign_in(&keep, &login).ok()??).ok()?;
     let mut typed: Vec<String> = vec![login.account.clone(), login.name()];
     let mut accounts = 0;
@@ -802,7 +802,7 @@ pub(crate) mod tests {
     fn keys_with_login(site: &str) -> unbrowse_core::MemoryStore {
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
-        crate::vault::add(&crate::vault_keep(Ok(&keys)).unwrap(), site, "me", "stored", Some("hunter2-pass"), "You").unwrap();
+        crate::vault::add(&crate::vault::keep(Ok(&keys)).unwrap(), site, "me", "stored", Some("hunter2-pass"), "You").unwrap();
         keys
     }
 
@@ -827,7 +827,7 @@ pub(crate) mod tests {
             walk(&home).into_iter().filter(|p| std::fs::read(p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))).collect::<Vec<_>>()
         };
         assert!(on_disk("shop.example/session").is_empty() && on_disk("me@mail.example").len() <= 1, "the request is in no file in the clear: {:?}", on_disk("shop.example/session"));
-        let keep = crate::vault_keep(Ok(&keys)).unwrap();
+        let keep = crate::vault::keep(Ok(&keys)).unwrap();
         let r = crate::vault::Ref::parse("vault:shop.example:me").unwrap();
         let opened: unbrowse_learn::graph::Graph = serde_json::from_str(&crate::vault::sign_in(&keep, &r).unwrap().expect("the vault keeps it")).unwrap();
         assert_eq!(opened.steps.last().map(|s| s.url.as_str()), Some("https://shop.example/session"));
@@ -931,13 +931,13 @@ pub(crate) mod tests {
         store::scratch_home("setup-shared-sign-in-b");
         let b_keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&b_keys).unwrap();
-        crate::vault::add(&crate::vault_keep(Ok(&b_keys)).unwrap(), SITE, "bob@mail.example", "stored", Some("bobs-own-pass"), "You").unwrap();
+        crate::vault::add(&crate::vault::keep(Ok(&b_keys)).unwrap(), SITE, "bob@mail.example", "stored", Some("bobs-own-pass"), "You").unwrap();
         let bob = crate::vault::Ref::parse("vault:shop.example.com:bob@mail.example").unwrap();
         adopt(SITE, &shared, &bob, &b_keys).expect("taken as B's own sign-in");
         let kept = load(&unbrowse_learn::identity::site_of(SITE));
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].sealed.as_deref(), Some("vault:shop.example.com:bob@mail.example"), "{kept:?}");
-        let opened: unbrowse_learn::graph::Graph = serde_json::from_str(&crate::vault::sign_in(&crate::vault_keep(Ok(&b_keys)).unwrap(), &bob).unwrap().unwrap()).unwrap();
+        let opened: unbrowse_learn::graph::Graph = serde_json::from_str(&crate::vault::sign_in(&crate::vault::keep(Ok(&b_keys)).unwrap(), &bob).unwrap().unwrap()).unwrap();
         let defaults: Vec<(String, Option<String>)> = opened.steps.iter().flat_map(|s| &s.fields).filter_map(|f| match &f.class {
             unbrowse_learn::graph::Class::Input { name, default, .. } => Some((name.clone(), default.clone())),
             _ => None,
@@ -1014,7 +1014,7 @@ pub(crate) mod tests {
         // With B's own login: asked, naming B's account and where it goes; a no takes nothing.
         let b_keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&b_keys).unwrap();
-        crate::vault::add(&crate::vault_keep(Ok(&b_keys)).unwrap(), SITE, "bob@mail.example", "stored", Some("bobs-own-pass"), "You").unwrap();
+        crate::vault::add(&crate::vault::keep(Ok(&b_keys)).unwrap(), SITE, "bob@mail.example", "stored", Some("bobs-own-pass"), "You").unwrap();
         let mut shown = String::new();
         let no = crate::run::signs_in_as_its_owner(&route, "You", None, &mut |q| { shown = q; Err("no".into()) });
         assert_eq!(no, Ok(false));
@@ -1108,7 +1108,7 @@ pub(crate) mod tests {
         let after = load("forget.example");
         assert!(after.len() == 1 && after[0].sealed.is_none() && after[0].steps.len() == 3, "{after:?}");
         let r = crate::vault::Ref::parse("vault:forget.example:me").unwrap();
-        assert!(crate::vault::sign_in(&crate::vault_keep(Ok(&keys)).unwrap(), &r).unwrap().is_none(), "the vault holds it no more");
+        assert!(crate::vault::sign_in(&crate::vault::keep(Ok(&keys)).unwrap(), &r).unwrap().is_none(), "the vault holds it no more");
         assert!(signing_in_plainly("forget.example".into(), "forget.example".into(), "agent".into(), None, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))).is_none(), "nothing is left to send with no browser");
     }
 

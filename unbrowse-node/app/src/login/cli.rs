@@ -1,6 +1,6 @@
 //! `unbrowse-node sign-in` from a shell, over the sign-in flow it runs.
 
-use crate::{link, login, owner_call_within, share, store};
+use crate::{link, login, owner_client, share, store};
 
 /// `sign-in`: links another wallet to this node, on the website with Privy, or with a wallet of their own, through the
 /// headless sign-in (`login`), which needs no window. Never needed to join: the node is on the network with its own
@@ -31,7 +31,7 @@ pub(crate) fn sign_in(args: &[String]) -> i32 {
             login::Step::Waiting => println!("waiting for you to sign in…"),
             login::Step::Asking { owner } => println!("linking {owner}: allow it in the dialog the node opens, or, on a machine with no screen, with `unbrowse-node confirm` on its terminal"),
         };
-        match login::sign_in(&owner_call_within, way, &login::Waits::default(), said)? {
+        match login::sign_in(&owner_client::call_within, way, &login::Waits::default(), said)? {
             login::Done::ToSign { owner, message, nonce } => {
                 println!("sign this message with {owner} (as a plain message, personal_sign):\n\n{message}\n");
                 println!("then: unbrowse-node sign-in --wallet {owner} --nonce {nonce} --signature <0x…>");

@@ -127,9 +127,9 @@ fn live_listing(live: bool) -> store::Listing {
 /// with no desktop session may not reach its keystore.
 #[test]
 fn a_keystore_that_cannot_be_reached_is_answered_with_the_way_round_it() {
-    let own = keystore_hint(false);
+    let own = keystore::keystore_hint(false);
     assert!(own.contains("UNBROWSE_ROOT_KEY_FILE=1") && !own.contains("no desktop session"), "{own}");
-    let owners = keystore_hint(true);
+    let owners = keystore::keystore_hint(true);
     assert!(owners.contains("no desktop session") && owners.contains("UNBROWSE_HOME=<folder> UNBROWSE_ROOT_KEY_FILE=1"), "{owners}");
 }
 
@@ -138,14 +138,14 @@ fn a_keystore_that_cannot_be_reached_is_answered_with_the_way_round_it() {
 #[test]
 fn a_dev_nodes_root_key_is_a_file_in_its_own_folder() {
     let home = store::scratch_home("root-file");
-    let keys = root_store().unwrap();
+    let keys = keystore::root().unwrap();
     assert!(root_address(keys.as_ref()).unwrap().is_none(), "looking at the address makes no key");
     let made = open_identity(keys.as_ref()).unwrap();
     assert!(home.join("devnet").join("root.key").exists(), "the key is a file beside the node's devnet data");
     assert_eq!(root_address(keys.as_ref()).unwrap(), Some(made.address.clone()));
-    let account = root_account();
-    assert!(account.starts_with(&format!("{KEYCHAIN_ACCOUNT}@")), "{account}");
-    assert_ne!(account, KEYCHAIN_ACCOUNT);
+    let account = keystore::account();
+    assert!(account.starts_with(&format!("{}@", keystore::KEYCHAIN_ACCOUNT)), "{account}");
+    assert_ne!(account, keystore::KEYCHAIN_ACCOUNT);
     // A restore keeps the key it replaces in a file beside the root key's.
     let id = unbrowse_core::load_or_create(&unbrowse_core::MemoryStore::default()).unwrap();
     let aside = aside(&id.address).unwrap();
@@ -156,13 +156,13 @@ fn a_dev_nodes_root_key_is_a_file_in_its_own_folder() {
 #[test]
 fn the_vault_opens_only_once_the_node_has_its_key() {
     let home = store::scratch_home("vault-keep");
-    let refused = vault_keep(Err("the keystore said no".into())).err().expect("locked");
+    let refused = vault::keep(Err("the keystore said no".into())).err().expect("locked");
     assert_eq!(refused, "the vault opens once the node has its key: the keystore said no");
     let keys = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&keys).unwrap();
-    assert!(vault_keep(Ok(&keys)).is_ok());
+    assert!(vault::keep(Ok(&keys)).is_ok());
     // A shell's vault is made from the node's own root key, made on its first run.
-    assert!(cli_vault_keep().is_ok());
+    assert!(vault::cli_keep().is_ok());
     assert!(home.join("devnet").join("root.key").exists(), "a shell made the node's first key");
 }
 
@@ -380,7 +380,7 @@ fn agent_new_and_agent_token_answer_a_shell_by_what_it_asked() {
     assert_eq!(agents::owner::token_cli(&[]), 0);
     assert_eq!(agents::owner::token_cli(&[made[0].index.to_string()]), 0);
     assert_eq!(agents::connect::needs_yes(), None, "a key in a file asks nothing");
-    assert_eq!(agents::connect::first_live_agent().map(|a| a.name), Some("scripts".to_string()));
+    assert_eq!(agents::first_live().map(|a| a.name), Some("scripts".to_string()));
 }
 
 /// An agent token the keystore can't be read for is refused and a key made with no root key is not handed out.
@@ -565,7 +565,7 @@ fn the_clipboard_names_the_tool_that_took_the_address() {
 fn the_wallet_command_says_the_address_of_the_key_the_node_has() {
     let _home = store::scratch_home("wallet-show");
     assert_eq!(wallet_show(true, false), 1, "no key yet");
-    let keys = root_store().unwrap();
+    let keys = keystore::root().unwrap();
     let id = open_identity(keys.as_ref()).unwrap();
     assert_eq!(wallet_show(true, false), 0);
     assert_eq!(wallet_show(false, false), 0);
@@ -580,7 +580,7 @@ fn the_wallet_command_says_the_address_of_the_key_the_node_has() {
 fn a_shell_restore_of_words_that_make_no_key_changes_nothing() {
     let _home = store::scratch_home("restore-shell");
     assert!(no_node_holds_the_key().is_ok(), "a key in a file is held by no node");
-    let keys = root_store().unwrap();
+    let keys = keystore::root().unwrap();
     let id = open_identity(keys.as_ref()).unwrap();
     assert!(restore_from_shell(keys.as_ref(), true, "not recovery words at all").is_err());
     assert!(import_from_shell(keys.as_ref(), true, "not a backup", "a passphrase").is_err());
