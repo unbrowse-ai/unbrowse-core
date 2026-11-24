@@ -327,7 +327,7 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
             store::tell_once(&today_path(), &format!("sharing: nothing more is listed by itself until today's count can be kept: {e}"));
             break;
         }
-        match crate::list_route(node, id.clone()).await {
+        match crate::listing::owner::list(node, id.clone()).await {
             Ok(_) => {
                 state().failed.remove(&id);
                 listed.push(id);
@@ -541,7 +541,7 @@ pub async fn withdraw_refused(node: &std::sync::Arc<Node>) -> Vec<String> {
     let mut withdrawn = Vec::new();
     for (id, why) in no_longer_listed(&routes) {
         let Some(r) = routes.iter().find(|r| r.id == id) else { continue };
-        let done = crate::delist_route(node, id.clone()).await;
+        let done = crate::listing::owner::delist(node, id.clone()).await;
         if tell_withdrawal_once(&id) {
             store::log_activity(&store::Activity {
                 at: store::now(),
@@ -665,7 +665,7 @@ pub async fn delist_all(node: &std::sync::Arc<Node>) -> Result<Vec<String>, Stri
     let mut done = Vec::new();
     let mut failed = None;
     for r in store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)) {
-        match crate::delist_route(node, r.id.clone()).await {
+        match crate::listing::owner::delist(node, r.id.clone()).await {
             Ok(_) => done.push(r.id),
             Err(e) => {
                 failed.get_or_insert(format!("delisting {}: {e}", r.id));

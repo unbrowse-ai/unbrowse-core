@@ -32,6 +32,8 @@ use crate::sync::Locked;
 use crate::store::{self, Activity};
 use zeroize::Zeroizing;
 
+pub(crate) mod owner;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Login {
     pub site: String,

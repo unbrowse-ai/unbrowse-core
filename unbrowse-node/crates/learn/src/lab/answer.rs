@@ -23,11 +23,8 @@ pub const TOO_LITTLE_TO_TELL: usize = 5;
 
 /// What an answer says, line by line, with the words it was asked struck out wherever they stand: an answer that only
 /// says the ask back (in a title, in its own address) then reads the same for any word, and one whose every record
-/// names the word still reads as its records. A line says something when it has four letters or more.
-///
-/// The learn crate's reader of the lines of an answer. The node's `learn.rs` holds the same reading (`said_lines`,
-/// with `nothing_of_its_own` and `TOO_LITTLE_TO_TELL`), which the engine cannot call from here; that copy is the one
-/// to retire by asking this one.
+/// names the word still reads as its records. A line says something when it has four letters or more. The one reader
+/// of the lines of an answer, for the crate and the node alike.
 pub fn said_lines(v: &Value, words: &[&str]) -> BTreeSet<String> {
     crate::slots::json_leaves(v)
         .into_iter()

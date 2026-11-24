@@ -12,6 +12,8 @@ use unbrowse_core::{KeyStore, RootKey};
 
 use crate::store::{self, Activity};
 
+pub(crate) mod owner;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(from = "AgentWire", into = "AgentWire")]
 pub struct Agent {
@@ -90,6 +92,11 @@ impl From<Agent> for AgentWire {
 }
 
 impl Agent {
+    /// Neither revoked nor past its expiry.
+    pub fn is_live(&self, now: u64) -> bool {
+        !self.revoked && self.expires > now
+    }
+
     /// The wallet whose deposit this key pays from in voucher epoch `epoch`, when it isn't the node's own.
     pub fn payer_at(&self, epoch: u64) -> Option<alloy::primitives::Address> {
         self.payers.iter().rev().find(|(from, _)| *from <= epoch).and_then(|(_, w)| w.as_deref()?.parse().ok())
@@ -622,24 +629,31 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
+/// Every live key, whichever door it opens.
+pub fn live() -> Vec<Agent> {
+    let now = store::now();
+    list().into_iter().filter(|a| a.is_live(now)).collect()
+}
+
+/// The live keys that open the node through `gateway`, or at its own door for `None`: a remote key
+/// (`gateway.remote-key`) opens it only through the gateway it was made for, and no other key opens it that way.
+pub fn live_through(gateway: Option<&str>) -> Vec<Agent> {
+    let now = store::now();
+    list().into_iter().filter(|a| a.is_live(now) && a.gateway.as_deref() == gateway).collect()
+}
+
 /// Which agent a bearer token belongs to, if any live one that opens the node's own door: never a remote key
 /// (`gateway.remote-key`), which opens it only through its gateway (`by_gateway_token`).
 pub fn by_token(keys: &dyn KeyStore, token: &str) -> Option<Agent> {
     let root = RootKey::load(keys).ok()?;
-    list()
-        .into_iter()
-        .filter(|a| !a.revoked && a.expires > store::now() && a.gateway.is_none())
-        .find(|a| constant_time_eq(&token_of(&root, a), token))
+    live_through(None).into_iter().find(|a| constant_time_eq(&token_of(&root, a), token))
 }
 
 /// Which remote key made for `gateway` a bearer token belongs to, if any live one: what a message that came over the
 /// node's attachment to that gateway is checked against (`remote.rs`). No other key opens the node that way.
 pub fn by_gateway_token(keys: &dyn KeyStore, token: &str, gateway: &str) -> Option<Agent> {
     let root = RootKey::load(keys).ok()?;
-    list()
-        .into_iter()
-        .filter(|a| !a.revoked && a.expires > store::now() && a.gateway.as_deref() == Some(gateway))
-        .find(|a| constant_time_eq(&token_of(&root, a), token))
+    live_through(Some(gateway)).into_iter().find(|a| constant_time_eq(&token_of(&root, a), token))
 }
 
 #[cfg(test)]

@@ -72,7 +72,7 @@ pub(super) async fn node_proof(State(door): State<super::window::Door>, Query(q)
         return refuse(StatusCode::SERVICE_UNAVAILABLE, crate::WAITING_FOR_KEY);
     };
     let named = q.key.as_deref().map(|k| k.trim().trim_start_matches("0x").to_ascii_lowercase()).unwrap_or_default();
-    let mut answer = proof_for(&named, port, &challenge, owner.address(), &door.owner, agents::list().into_iter().filter(|a| !a.revoked && a.expires > store::now() && a.gateway.is_none()).map(|a| agents::token_of(&root, &a)));
+    let mut answer = proof_for(&named, port, &challenge, owner.address(), &door.owner, agents::live_through(None).into_iter().map(|a| agents::token_of(&root, &a)));
     if answer.get("address").is_some() {
         let Ok(sig) = owner.sign_hash_sync(&network::endpoint_digest(port, &challenge)) else {
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, "couldn't sign");

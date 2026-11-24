@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde::Serialize;
 use sha3::{Digest, Keccak256};
 use unbrowse_learn::goal;
+use unbrowse_learn::lab::answer::{nothing_of_its_own, said_lines, TOO_LITTLE_TO_TELL};
 use unbrowse_learn::mint::{BrowserMint, Mint};
 use unbrowse_learn::trace::{carries_text, Exchange, Input, Trace};
 use unbrowse_learn::identity::site_of;
@@ -2615,29 +2616,6 @@ fn parts_on_records(walk: &Trace, at: Option<usize>, other: &Trace) -> bool {
         .filter(|&i| Some(i) == at || (!walk.exchanges[i].is_asset() && sends(&walk.exchanges[i])))
         .filter_map(|i| Some((i, holds(&walk.exchanges[i])?)))
         .any(|(i, here)| unbrowse_learn::graph::the_same_call_there(walk, i, other, &[], None).and_then(|j| holds(&other.exchanges[j])).is_some_and(|there| there != here))
-}
-
-/// An answer with fewer lines than this says too little to tell two answers apart.
-const TOO_LITTLE_TO_TELL: usize = 5;
-
-/// What an answer says, line by line, with the words it was asked struck out wherever they stand: an answer that only
-/// says the ask back (in a title, in its own address) then reads the same for any word, and one whose every record
-/// names the word still reads as its records. One reader for the probe with a word nobody searches for (`hears`) and
-/// for two walks of one page (`experiment`).
-fn said_lines(v: &serde_json::Value, words: &[&str]) -> std::collections::BTreeSet<String> {
-    unbrowse_learn::slots::json_leaves(v)
-        .into_iter()
-        .flat_map(|(_, leaf)| leaf.lines().map(|l| l.trim().to_lowercase()).collect::<Vec<_>>())
-        .map(|l| words.iter().filter(|w| !w.is_empty()).fold(l, |l, w| l.replace(&w.to_lowercase(), "\u{a7}")))
-        .filter(|l| l.chars().filter(|c| c.is_alphabetic()).count() >= 4)
-        .collect()
-}
-
-/// Whether `was` has nothing of its own beside `now`: a line or two may differ by a clock or an id, never the
-/// records. A share of what the two have in common says little, since a results page is mostly its filters and its
-/// menus whatever was asked (a package index's page shares nine lines in ten with its own "nothing found").
-fn nothing_of_its_own(was: &std::collections::BTreeSet<String>, now: &std::collections::BTreeSet<String>) -> bool {
-    was.len() - was.intersection(now).count() <= (was.len() / 50).max(2)
 }
 
 /// Whether the site answers this call: the trial's oracle.
