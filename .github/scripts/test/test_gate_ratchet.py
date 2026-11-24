@@ -115,6 +115,7 @@ class ThePullRequestCheckRunsIt(unittest.TestCase):
         job = wf["jobs"]["gate-data"]
         checkout = next(s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@"))
         self.assertGreaterEqual(checkout["with"]["fetch-depth"], 2, "the merge commit's first parent is the base")
+        self.assertNotIn("sparse-checkout", checkout["with"], "a partial clone cannot read the parent without a credential")
         run = next(s["run"] for s in job["steps"] if "gate_ratchet.py" in str(s.get("run")))
         self.assertIn("--base-ref HEAD^1", run)
         self.assertNotRegex(run, r"\|\||continue-on-error")
