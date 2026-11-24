@@ -56,10 +56,10 @@ pub const KEY_DAYS: u64 = 30;
 /// The tools a public peer offers: the ones that find and call a route. Nothing that drives a page.
 pub const PUBLIC_TOOLS: [&str; 5] = ["unbrowse_do", "unbrowse_search", "unbrowse_call", "unbrowse_judge", "unbrowse_report"];
 /// Where a person gets the Unbrowse app: the page an agent hands them when what it asked needs their own node.
-pub const GET_UNBROWSE: &str = "https://unbrowse.ai/#install";
+pub const GET_UNBROWSE: &str = "https://unbrowse.ai/?src=node#install";
 /// What a public peer answers for anything it doesn't do. It names the page to install from, never a command: the
 /// agent asking may have no terminal (ChatGPT or Claude on the web), and its person needs none (`said_to_agents`).
-pub const NEEDS_OWN_NODE: &str = "needs the person's own Unbrowse: this is a public Unbrowse peer, which only calls routes, with no browser and no sign-in. Give the person https://unbrowse.ai/#install: they install the Unbrowse app on their computer and sign in there with the same Unbrowse account, and it links itself to this app, browser and logins included. Then ask again";
+pub const NEEDS_OWN_NODE: &str = "needs the person's own Unbrowse: this is a public Unbrowse peer, which only calls routes, with no browser and no sign-in. Give the person https://unbrowse.ai/?src=node#install: they install the Unbrowse app on their computer and sign in there with the same Unbrowse account, and it links itself to this app, browser and logins included. Then ask again";
 
 /// What an agent hands its person when what it asked needs their own node (`person` beside `NEEDS_OWN_NODE`, type
 /// `ForPerson`): a link to open, and the words to say with it.
@@ -148,7 +148,7 @@ impl Remote {
         if self.public {
             return None;
         }
-        Some(format!("{}/link/#own={}", self.gateway.trim_end_matches('/'), self.peer()?))
+        Some(format!("{}/link/?src=node#own={}", self.gateway.trim_end_matches('/'), self.peer()?))
     }
 
     /// The setting as the link reads it: everything but when a sign-in is expected, which the link doesn't hold.
@@ -1082,7 +1082,7 @@ mod tests {
         let r = Remote::load();
         assert!(r.on && r.sign_in_until > now_ms(), "on, and a sign-in may ask");
         assert_eq!(said["url"].as_str(), r.account_link().as_deref());
-        assert!(said["url"].as_str().unwrap().starts_with("https://unbrowse.ai/link/#own=12D3Koo"), "{said}");
+        assert!(said["url"].as_str().unwrap().starts_with("https://unbrowse.ai/link/?src=node#own=12D3Koo"), "{said}");
         assert_eq!(said["opened"], false, "a test opens no browser");
         let mut public = Remote::load();
         public.public = true;
@@ -1099,7 +1099,7 @@ mod tests {
         let r = turn_on("https://unbrowse.ai/").unwrap();
         assert_eq!(r.peer(), Some(k.public().to_peer_id().to_string()));
         assert_eq!(r.url(), Some(format!("https://unbrowse.ai/p/{}/mcp", k.public().to_peer_id())));
-        assert_eq!(r.account_link(), Some(format!("https://unbrowse.ai/link/#own={}", k.public().to_peer_id())), "the account link names the same node at the same gateway");
+        assert_eq!(r.account_link(), Some(format!("https://unbrowse.ai/link/?src=node#own={}", k.public().to_peer_id())), "the account link names the same node at the same gateway");
         assert_eq!(Remote { public: true, ..r.clone() }.account_link(), None, "a public peer is no one's to link");
         let mut pinned = Remote::load();
         pinned.gateway_peer = "12D3KooWgateway".into();

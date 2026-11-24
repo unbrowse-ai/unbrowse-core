@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::{connect, import, legacy, store, terms, Node};
 
 /// Where the terms are read, named in the dialog that asks the owner to accept them.
-pub const TERMS_PAGE: &str = "https://unbrowse.ai/terms";
+pub const TERMS_PAGE: &str = "https://unbrowse.ai/terms?src=node";
 
 /// What `unbrowse_setup` takes as `do`.
 /// With none, the list itself.

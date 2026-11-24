@@ -86,7 +86,7 @@ pub fn page_with(site: &str, node: &str, nonce: &str, fund: Option<u64>, grants:
     let fund = fund.map(|id| format!("&fund={id}")).unwrap_or_default();
     let grants = if grants.is_empty() { String::new() } else { format!("&grants={}", grants.iter().map(PageGrant::fragment).collect::<Vec<_>>().join(",")) };
     let renew = if renew { "&renew=1" } else { "" };
-    format!("{site}/link/#node={}&nonce={nonce}{fund}{grants}{renew}", node.to_lowercase())
+    format!("{site}/link/?src=node#node={}&nonce={nonce}{fund}{grants}{renew}", node.to_lowercase())
 }
 
 /// The page that adds funds to this node (the landing's `/fund`, which mounts Circle's Arc Onramp Kit): the node's
@@ -94,7 +94,7 @@ pub fn page_with(site: &str, node: &str, nonce: &str, fund: Option<u64>, grants:
 /// nonce, all in the fragment like the sign-in page's, so none of it reaches a server's log. Card-bought USDC lands at
 /// the node's address and the node's own top-up deposits it, keeping its gas (`crate::top_up`).
 pub fn fund_page(site: &str, node: &str, chain_id: u64, min: &str, nonce: &str) -> String {
-    format!("{site}/fund/#node={}&chain={chain_id}&min={min}&nonce={nonce}", node.to_lowercase())
+    format!("{site}/fund/?src=node#node={}&chain={chain_id}&min={min}&nonce={nonce}", node.to_lowercase())
 }
 
 /// A fresh nonce for a page the node opens.
@@ -513,7 +513,7 @@ pub fn sign_page(site: &str, node: &str, wallet: &str, items: &[(String, crate::
     let list: Vec<Value> = items.iter().map(|(nonce, t)| json!({ "nonce": nonce, "site": t.site, "what": t.what, "typed_data": t.typed_data })).collect();
     let text = serde_json::to_string(&list).unwrap_or_default();
     let sign = percent_encoding::utf8_percent_encode(&text, percent_encoding::NON_ALPHANUMERIC);
-    format!("{site}/link/#node={}&wallet={}&sign={sign}", node.to_lowercase(), wallet.to_lowercase())
+    format!("{site}/link/?src=node#node={}&wallet={}&sign={sign}", node.to_lowercase(), wallet.to_lowercase())
 }
 
 /// `listings_sign`: has the owner's wallet sign the listings this node keeps for it (`listings_to_sign`), the way it
@@ -844,7 +844,7 @@ mod tests {
         let items = vec![(nonce().unwrap(), item("0x01")), (nonce().unwrap(), item("0x02"))];
         let url = sign_page("https://unbrowse.ai", "0xABC", "0xFEED", &items);
         let (page, fragment) = url.split_once('#').unwrap();
-        assert_eq!(page, "https://unbrowse.ai/link/");
+        assert_eq!(page, "https://unbrowse.ai/link/?src=node");
         let field = |k: &str| fragment.split('&').find_map(|p| p.strip_prefix(&format!("{k}="))).unwrap().to_string();
         assert_eq!((field("node"), field("wallet")), ("0xabc".to_string(), "0xfeed".to_string()));
         let sign: Vec<Value> = serde_json::from_str(&percent_encoding::percent_decode_str(&field("sign")).decode_utf8().unwrap()).unwrap();
@@ -1034,9 +1034,9 @@ mod tests {
     fn the_sign_in_page_carries_the_node_the_nonce_and_what_to_fund() {
         let node = "0xAbC0000000000000000000000000000000000001";
         let url = page("https://unbrowse.ai", node, "n1", None);
-        assert_eq!(url, "https://unbrowse.ai/link/#node=0xabc0000000000000000000000000000000000001&nonce=n1");
+        assert_eq!(url, "https://unbrowse.ai/link/?src=node#node=0xabc0000000000000000000000000000000000001&nonce=n1");
         let short = page("https://unbrowse.ai", node, "n1", Some(5042002));
-        assert_eq!(short, "https://unbrowse.ai/link/#node=0xabc0000000000000000000000000000000000001&nonce=n1&fund=5042002");
+        assert_eq!(short, "https://unbrowse.ai/link/?src=node#node=0xabc0000000000000000000000000000000000001&nonce=n1&fund=5042002");
         assert!(!short.split('#').next().unwrap().contains("fund"), "nothing of it before the fragment");
         assert!(!short.contains("sponsor") && !short.contains("grant"));
     }
@@ -1046,7 +1046,7 @@ mod tests {
     fn the_sign_in_page_carries_the_grants_the_wallet_sends() {
         let g = PageGrant { chain_id: 5042002, settlement: "0xAB00000000000000000000000000000000000001".into(), agent: "0xCD00000000000000000000000000000000000002".into(), cap_units: "5000000".into(), expiry: 1796090401 };
         let url = page_with("https://unbrowse.ai", "0xEF00000000000000000000000000000000000003", "n1", None, &[g.clone(), PageGrant { agent: "0xcd00000000000000000000000000000000000004".into(), ..g.clone() }], false);
-        assert_eq!(url, "https://unbrowse.ai/link/#node=0xef00000000000000000000000000000000000003&nonce=n1&grants=5042002:0xab00000000000000000000000000000000000001:0xcd00000000000000000000000000000000000002:5000000:1796090401,5042002:0xab00000000000000000000000000000000000001:0xcd00000000000000000000000000000000000004:5000000:1796090401");
+        assert_eq!(url, "https://unbrowse.ai/link/?src=node#node=0xef00000000000000000000000000000000000003&nonce=n1&grants=5042002:0xab00000000000000000000000000000000000001:0xcd00000000000000000000000000000000000002:5000000:1796090401,5042002:0xab00000000000000000000000000000000000001:0xcd00000000000000000000000000000000000004:5000000:1796090401");
         let renew = page_with("https://unbrowse.ai", "0xEF00000000000000000000000000000000000003", "n2", None, &[g], true);
         assert!(renew.ends_with("&renew=1") && !renew.split('#').next().unwrap().contains("grants"));
     }
