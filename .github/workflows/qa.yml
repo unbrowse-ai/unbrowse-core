@@ -558,7 +558,7 @@ jobs:
               --mcp-config "$RUNNER_TEMP/tc/mcp.json" --setting-sources project \
               --tools WebFetch,WebSearch --allowedTools mcp__unbrowse,WebFetch,WebSearch \
               --max-turns 12 --max-budget-usd 0.75 --no-session-persistence \
-              > "$out/$record" 2>/dev/null < /dev/null &
+              > "$out/$record" 2> "$out/$record.err" < /dev/null &
             while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 1; done
           done < "$out/plan.jsonl"
           wait
@@ -779,7 +779,7 @@ jobs:
             "$cli" -p "$prompt" --output-format stream-json --verbose --setting-sources project \
               --tools Skill,WebFetch,WebSearch --allowedTools Skill \
               --max-turns 3 --max-budget-usd 0.25 --no-session-persistence \
-              > "$out/$record" 2>/dev/null < /dev/null &
+              > "$out/$record" 2> "$out/$record.err" < /dev/null &
             while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 1; done
           done < "$out/plan.jsonl"
           wait

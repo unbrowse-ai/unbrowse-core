@@ -326,7 +326,7 @@ jobs:
               --mcp-config "$RUNNER_TEMP/tc/mcp.json" --setting-sources project \
               --tools WebFetch,WebSearch --allowedTools mcp__unbrowse,WebFetch,WebSearch \
               --max-turns 12 --max-budget-usd 0.75 --no-session-persistence \
-              > "$out/$record" 2>/dev/null < /dev/null &
+              > "$out/$record" 2> "$out/$record.err" < /dev/null &
             while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 1; done
           done < "$out/plan.jsonl"
           wait
@@ -518,7 +518,7 @@ jobs:
             "$cli" -p "$prompt" --output-format stream-json --verbose --setting-sources project \
               --tools Skill,WebFetch,WebSearch --allowedTools Skill \
               --max-turns 3 --max-budget-usd 0.25 --no-session-persistence \
-              > "$out/$record" 2>/dev/null < /dev/null &
+              > "$out/$record" 2> "$out/$record.err" < /dev/null &
             while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 1; done
           done < "$out/plan.jsonl"
           wait
@@ -559,7 +559,9 @@ jobs:
     permissions:
       contents: read
     env:
-      CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+      # Every run execs CLAUDE_BIN by hand, and it is this wrapper: the switch decides at run time whether that is
+      # opencode or the pinned claude CLI (gate-bank.yml's job does the same).
+      CLAUDE_BIN: ${{ github.workspace }}/.github/scripts/agent_cli.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -633,6 +635,7 @@ jobs:
           echo "$left task(s) in $rounds round(s)"
       - name: The clients
         env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
@@ -654,6 +657,7 @@ jobs:
           echo "$n answer(s) to judge"
       - name: The judges
         env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
