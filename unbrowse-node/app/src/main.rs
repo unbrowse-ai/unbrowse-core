@@ -565,9 +565,23 @@ async fn hold_gateway_pass(n: &Arc<Node>) {
     });
 }
 
+/// Holds the running node's pass for the gateway's Clef (`gateway::keep_clef_pass`), once its key opens, renewed every
+/// `gateway::RENEW`: the decision model a node with no model key of its own asks (`learn::clef`). Whatever the chain runs
+/// on, or none; nothing while the gateway is off or a model key is named by hand.
+async fn hold_clef_pass(n: Arc<Node>) {
+    if !crate::gateway::clef_wanted() {
+        return;
+    }
+    let hold = || n.key().and_then(|k| crate::gateway::hold_clef(k));
+    if let Err(e) = crate::gateway::keep_clef_pass(hold, GATEWAY_KEY_WAIT, crate::gateway::RENEW, None).await {
+        eprintln!("judge: no pass for the gateway's Clef, the node's key isn't open ({e}): the rule decides until the node starts again");
+    }
+}
+
 /// Starts the chain, trying again until it starts: an RPC that doesn't answer yet, or a devnet that can't start yet,
 /// is said in the chain's status meanwhile.
 async fn start_chain(n: &Arc<Node>) {
+    tokio::spawn(hold_clef_pass(n.clone()));
     hold_gateway_pass(n).await;
     let mut wait = BOOT_RETRY;
     loop {

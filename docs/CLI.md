@@ -636,7 +636,7 @@ setting where both exist.
 | `UNBROWSE_CDP` | A DevTools address for walks to use instead of launching a browser |
 | `UNBROWSE_NODE`, `UNBROWSE_AGENT_TOKEN` | `unb`'s node and agent token (§4) |
 | `UNBROWSE_WRITE_AGENT_API` | `1` makes the manifest test rewrite `agent-api.json` |
-| `TYPESAFE_API_KEY`, `TYPESAFE_API_BASE`, `TYPESAFE_MODEL` | The key, endpoint and model of the decision model the learner may ask (`learn.rs` `clef`, `crates/learn/src/judge.rs`); else the Keychain item `network.unbrowse.clef` |
+| `TYPESAFE_API_KEY`, `TYPESAFE_API_BASE`, `TYPESAFE_MODEL` | The key, endpoint and model of the decision model the learner may ask (`learn.rs` `clef`, `crates/learn/src/judge.rs`). Unset, a node whose owner signed in asks Cloudflare's Clef through Unbrowse's gateway (`unbrowse-rpc`, `/clef/<pass>`) with no key of its own; else the Keychain item `network.unbrowse.clef` |
 | `UNBROWSE_WALK`, `UNBROWSE_URL`, `UNBROWSE_GOAL` | A test: learn from a recorded walk log (`learn.rs`) |
 | `UNBROWSE_MINT_DEBUG`, `UNBROWSE_TLS_DEBUG`, `UNBROWSE_WIRE_DEBUG` | Debug output from the mint, the TLS stack and the wire (`crates/learn`) |
 | `UNBROWSE_ALPS_OLD` | Sends ALPS under its old codepoint (`crates/learn/src/http.rs`) |

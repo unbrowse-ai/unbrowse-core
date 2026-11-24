@@ -12,6 +12,7 @@ every node's second RPC (`check_rpc`), which this gateway's operator isn't.
 |---|---|---|
 | `POST /members` | the link page | `Authorization: Bearer <Privy access token>`, body `{"node": "0x…"}`: the node becomes a member under the Privy user the token names, at most 10 nodes a user |
 | `POST /<network>/<pass>` | a member node | JSON-RPC, one call or a batch of up to 50, relayed to Alchemy; `<network>` is `arc-mainnet` or `arc-testnet` |
+| `POST /clef/<pass>/v1/systemone` | a member node | its decision model's request (`{model, state, questions}`, `judge.rs`), answered by Cloudflare's Clef on Workers AI: `@cf/cloudflare/clef-flash`, the model the config serves (`CLEF_MODEL`), whichever Clef the request names; the pass is signed for the scope `clef` |
 
 A **pass** is `<node>.<expiry>.<signature>`: the node's own key signs `passMessage(network, expiry)` (`src/gate.js`) as
 an EIP-191 message, for at most two days ahead. The gateway recovers the signer, holds it to the node the pass names and to
@@ -22,6 +23,8 @@ app (`auth.privy.io/api/v1/apps/<app id>/jwks.json`): no Privy secret is needed.
 gateway sends it 0.10 from the gas wallet (`GAS_KEY`) as a plain 21,000-gas transfer, once a node a network, within 20 USDC a network a day, the gas fee counted in it
 (`src/drip.js`). The send runs beside the node's call, one at a time in the `Members` Durable Object, recorded before it
 goes out.
+
+**Clef.** A member node with no model key of its own asks its decision model here (`learn::clef`, `gateway::clef_base`). The Worker runs it on its AI binding: no model key anywhere, the account pays (`clef` $0.24 a million input tokens, `clef-flash` $0.038), each request counts against the node's rate limit, at most 64 questions and 512 KB a request, and nothing it carries is logged. A refusal or an error is `{error}`, which the node reads as no answer: its rule decides.
 
 It relays only the methods a node calls (`METHODS`), `eth_getLogs` over at most 10,000 blocks, and each node at most 600
 calls a minute, a batch costing one a call (the `PER_NODE` rate limit). It logs nothing: invocation logs would hold the passes in the URLs.

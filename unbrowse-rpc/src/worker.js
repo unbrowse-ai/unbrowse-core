@@ -4,6 +4,8 @@
 //                                  becomes a member under that Privy user (at most MAX_NODES_PER_USER of them)
 //   POST /<network>/<pass>         a member node's JSON-RPC, one call or a batch; <pass> is <node>.<expiry>.<signature>,
 //                                  signed by the node's own key (gate.js `passMessage`)
+//   POST /clef/<pass>/v1/systemone a member node's decision-model request, answered by Cloudflare's Clef on Workers AI
+//                                  (the AI binding); the pass is signed for the scope `clef` (gate.js `CLEF_SCOPE`)
 //
 // A member node's gas is Unbrowse's: the first time it reads a network here holding less than drip.js LOW_WEI there, it
 // is sent DRIP_WEI from the gas wallet (GAS_KEY), once a node a network, within a daily budget (drip.js).
@@ -11,7 +13,7 @@
 // The provider's key is a secret (ALCHEMY_KEY), never in a URL a node sees. Nothing a request carries is logged.
 
 import { DurableObject } from "cloudflare:workers";
-import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, cachedMember, withinRate } from "./gate.js";
+import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, cachedMember, withinRate, CLEF_SCOPE, MAX_CLEF_BODY, clefInput } from "./gate.js";
 import { day, dripCost, feeCap, send, withheld } from "./drip.js";
 
 /** How many nodes one Privy user may have as members. */
@@ -165,11 +167,39 @@ async function relay(request, env, ctx, network, pass) {
   return new Response(up.body, { status: up.status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 }
 
+/** A member node's decision-model request (`judge.rs` `TypesafeJudge`), run on Cloudflare's Clef. The node holds no
+ *  model key: its pass says which node asks, the member list says its owner signed in, and the Worker's AI binding pays.
+ *  Errors come back as `{error}`, which the node reads as no answer, and its rule decides. Nothing it carries is logged. */
+async function decide(request, env) {
+  const parts = new URL(request.url).pathname.split("/").filter(Boolean);
+  if (request.method !== "POST") return json({ error: "a System One request is POSTed" }, 405);
+  const p = readPass(CLEF_SCOPE, parts[1], Math.floor(Date.now() / 1000));
+  if (!p.node) return json({ error: `not a member's pass: ${p.why}` }, 401);
+  if (!(await isMember(env, p.node))) return json({ error: "this node isn't a member: its owner signs in with Privy on unbrowse.ai first" }, 403);
+  if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, [null]))) return json({ error: "rate limit exceeded" }, 429);
+  const text = await request.text();
+  if (text.length > MAX_CLEF_BODY) return json({ error: `a request of at most ${MAX_CLEF_BODY} bytes` }, 413);
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return json({ error: "a JSON body" }, 400);
+  }
+  const run = clefInput(body, env.CLEF_MODEL);
+  if (!run.model) return json({ error: run.why }, 400);
+  try {
+    return json(await env.AI.run(run.model, run.input));
+  } catch (e) {
+    return json({ error: `the decision model didn't answer: ${String(e && e.message || e)}` }, 502);
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter(Boolean);
     if (parts.length === 1 && parts[0] === "members") return join(request, env);
+    if (parts.length === 4 && parts[0] === CLEF_SCOPE && parts[2] === "v1" && parts[3] === "systemone") return decide(request, env);
     if (parts.length === 2) return relay(request, env, ctx, parts[0], parts[1]);
     if (parts.length === 0) return new Response("Arc JSON-RPC for Unbrowse nodes whose owners signed in on unbrowse.ai.\n", { headers: { "content-type": "text/plain" } });
     return json({ error: "not found" }, 404);

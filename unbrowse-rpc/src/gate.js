@@ -141,3 +141,45 @@ export async function withinRate(limiter, node, calls) {
   const results = await Promise.all(calls.map(() => limiter.limit({ key: node })));
   return results.every((r) => r.success);
 }
+
+// ---- Clef, Cloudflare's decision model, for member nodes ----
+//
+// A node's learner asks a decision model typed questions about a walk (`unbrowse-node/crates/learn/src/judge.rs`,
+// `POST <base>/v1/systemone` with `{model, state, questions}`). A member node with no model key of its own asks here,
+// with a pass it signed for `CLEF_SCOPE`, and the gateway runs Cloudflare's Clef on Workers AI, which takes the same
+// request and answers in the same shape (`{model, answers: {<id>: {type, choice, probabilities, confidence, noul}}}`).
+
+/** The pass scope a node signs for Clef (`passMessage(CLEF_SCOPE, expiry)`): a pass for a chain is not one for Clef. */
+export const CLEF_SCOPE = "clef";
+/** The models a node may name (`TYPESAFE_MODEL`), and the Workers AI model each one is. */
+export const CLEF_MODELS = { clef: "@cf/cloudflare/clef", "clef-flash": "@cf/cloudflare/clef-flash" };
+/** The question types Clef answers. */
+export const CLEF_QUESTION_TYPES = new Set(["noul", "choice", "score"]);
+/** The most questions one request asks: Clef's own limit. The node asks at most fifty at a time. */
+export const MAX_CLEF_QUESTIONS = 64;
+/** The largest request body taken: a walk's rows as the node sends them, with room; Clef truncates a long state itself. */
+export const MAX_CLEF_BODY = 512 * 1024;
+
+/** The model the gateway runs for members when its config names none (`CLEF_MODEL`): the fast one. */
+export const CLEF_SERVED = "clef-flash";
+
+/** What Workers AI runs for a node's request (`model`, the Workers AI model; `input`, what it is given), or why the
+ *  request isn't run. The gateway runs the model it serves (`served`, its config's `CLEF_MODEL`) whichever Clef the
+ *  request names, and the answer says which one answered (its `model`). */
+export function clefInput(body, served = CLEF_SERVED) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return { why: "a System One request is {model, state, questions}" };
+  const asked = String(body.model ?? served).trim();
+  if (!CLEF_MODELS[asked]) return { why: `no model ${asked}: ${Object.keys(CLEF_MODELS).join(" or ")}` };
+  const name = CLEF_MODELS[served] ? served : CLEF_SERVED;
+  const model = CLEF_MODELS[name];
+  if (body.state === undefined || body.state === null) return { why: "the request names no state" };
+  const questions = body.questions;
+  if (!questions || typeof questions !== "object" || Array.isArray(questions)) return { why: "questions is a map of id to question" };
+  const ids = Object.keys(questions);
+  if (ids.length < 1 || ids.length > MAX_CLEF_QUESTIONS) return { why: `1 to ${MAX_CLEF_QUESTIONS} questions a request` };
+  for (const id of ids) {
+    const q = questions[id];
+    if (!q || typeof q !== "object" || !CLEF_QUESTION_TYPES.has(q.type)) return { why: `question ${id} is noul, choice or score` };
+  }
+  return { model, input: { model: name, state: body.state, questions } };
+}
