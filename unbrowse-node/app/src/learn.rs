@@ -1239,25 +1239,29 @@ pub fn with_other_pages(url: &str, found: Vec<(String, String)>, others: &[Strin
 /// key, or a pass another test held, would otherwise put a remote model behind every pick a test checks, the way
 /// `store::test_home` keeps a test out of `~/.unbrowse`.
 fn clef() -> Option<unbrowse_learn::judge::TypesafeJudge> {
-    let named = |k: Option<String>| k.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
-    if let Some(key) = named(std::env::var("TYPESAFE_API_KEY").ok()) {
-        return Some(unbrowse_learn::judge::TypesafeJudge::new(&key));
+    clef_from(std::env::var("TYPESAFE_API_KEY").ok(), clef_from_gateway, clef_from_keychain)
+}
+
+/// The decision model from the first source that gives one (`clef`'s order): a key named by hand, the gateway's Clef,
+/// the Keychain's key. A key that is only blanks is none. A later source is asked only when the earlier gave nothing.
+fn clef_from(named: Option<String>, gateway: impl FnOnce() -> Option<String>, keychain: impl FnOnce() -> Option<String>) -> Option<unbrowse_learn::judge::TypesafeJudge> {
+    let key = |k: Option<String>| k.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    if let Some(named) = key(named) {
+        return Some(unbrowse_learn::judge::TypesafeJudge::new(&named));
     }
-    if let Some(base) = clef_from_gateway() {
+    if let Some(base) = gateway() {
         return Some(unbrowse_learn::judge::TypesafeJudge::through(&base));
     }
-    named(clef_from_keychain()).map(|key| unbrowse_learn::judge::TypesafeJudge::new(&key))
+    key(keychain()).map(|k| unbrowse_learn::judge::TypesafeJudge::new(&k))
 }
 
-#[cfg(not(test))]
+/// The gateway's Clef for this node (`gateway::clef_base`). A test asks no gateway: a pass another test held would put
+/// the real gateway's model behind every pick a test checks.
 fn clef_from_gateway() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
     crate::gateway::clef_base()
-}
-
-/// A test asks no gateway: a pass another test held would put the real gateway's model behind every pick a test checks.
-#[cfg(test)]
-fn clef_from_gateway() -> Option<String> {
-    None
 }
 
 #[cfg(not(test))]
@@ -12704,7 +12708,25 @@ $(document).ready(function() {
             return;
         }
         assert!(clef_from_keychain().is_none());
+        assert!(clef_from_gateway().is_none(), "a test asks no gateway");
         assert!(clef().is_none(), "no TYPESAFE_API_KEY, so no decision model");
+    }
+
+    /// The decision model comes from the first source that gives one: a key named by hand, then the gateway's Clef (no
+    /// key of the node's own), then the Keychain's key. A blank key is none, and a later source isn't asked once an
+    /// earlier one gave a model.
+    #[test]
+    fn the_decision_model_comes_from_the_first_source_that_gives_one() {
+        let gw = || Some("https://gw.example/clef/0xn.1.0xs".to_string());
+        let unasked = || -> Option<String> { panic!("a later source was asked") };
+        let named = clef_from(Some(" key-by-hand ".into()), unasked, unasked).expect("the named key");
+        assert_eq!(named.api_key.as_deref(), Some("key-by-hand"));
+        let through = clef_from(Some("  ".into()), gw, unasked).expect("the gateway");
+        assert_eq!((through.api_key, through.api_base.as_str()), (None, "https://gw.example/clef/0xn.1.0xs"));
+        let kept = clef_from(None, || None, || Some("keychain-key".into())).expect("the Keychain's key");
+        assert_eq!(kept.api_key.as_deref(), Some("keychain-key"));
+        assert!(clef_from(None, || None, || Some(" ".into())).is_none(), "a blank Keychain key is none");
+        assert!(clef_from(None, || None, || None).is_none());
     }
 
     #[test]
