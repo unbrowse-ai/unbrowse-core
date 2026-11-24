@@ -215,6 +215,7 @@ so nothing showed until someone timed a call or read an answer.
   | Where did this value come from? | `graph::unsourced_among`, under a `provenance::Memo` whenever more than one value is asked |
   | Is this step a value of the caller's? | `Action::gives_a_value` (text typed, an option selected, a radio or box chosen by a click) |
   | Is this body data to keep whole? | `session::is_data` in the browser core, by what the body is and not only its type |
+  | Did the node's tools give this answer, and is it the site's value or the node's mask? | `test-banks/gate/answer_source.py` (the gate bank, the QA runner and the promotion gate) |
 
   Before parsing a body, reading a query or building a transport by hand, look
   for the reader. A second copy will handle fewer cases than the first, and the
@@ -445,6 +446,23 @@ each task's own check. It runs before a promotion and on a PR's scorecard. It ke
   then it is "changed", not "regressed" and not "fixed".
 - **The gate is not how a site is investigated.** To find out why a site fails, drive it one call at a time. A bank run
   started to see what falls out is still not allowed.
+
+**A green that lies is a defect** (UNB-300; Lewis, 24 November 2026: "prevent fake greens … shape it so this cannot
+recur"). Staging was green while Steve found wrong answers: the push reused its pull request's run, a refused bank
+exited 0, 80 of 91 tasks never ran, and the "right" answers came from Bash and WebFetch. Each way is now held by a test
+in `.github/scripts/test/test_no_fake_green.py` and the gate's own tests; keep them true:
+
+- **A check that did not run on the commit is not a pass.** QA's job `required` (`required_ran.py`) is red when a
+  required check was skipped, cancelled, reused from another run, or passed without doing its work. Never add a skip
+  that reuses another run's pass on a push.
+- **A job's conclusion is its verdict.** Every bank verdict is `bank_verdict.sh`; nothing swallows a gate's status.
+- **Every task runs, or the bank is red**, and only the node's tools answer: the promotion gate reads each line's own
+  trace (`answer_source`), and `{session}` in an answer or a route is confidently wrong whatever a judge said.
+- **A site a person reported is a bank task** with its source, in `test-banks/gate/reports.json`, marked `known` with
+  its ticket until it is measured right.
+- **The canary must stay green by going red** (`fake_green_canary.py`, every pull request and push). A new way to fake
+  a green is a new plant in it first.
+- **A red bank on staging is bisected by itself** (`regression-watch.yml`): read its comment before guessing a cause.
 
 ## Branching rules (mandatory)
 
