@@ -87,7 +87,7 @@ sleep 30
 
     def tunnels(self, program, d):
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".github", "qa"))
-        import run_attack  # noqa: E402
+        import run_attack
         from pathlib import Path
         t = run_attack.Tunnels(program, Path(d))
         t.published_wait, t.poll, t.again_after = 0, 0.05, 0.1
