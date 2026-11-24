@@ -9,6 +9,9 @@ use crate::store;
 use crate::sync::Locked;
 use crate::DEV;
 
+pub(crate) mod cli;
+pub(crate) mod recovery;
+
 pub(crate) const KEYCHAIN_SERVICE: &str = if DEV { "network.unbrowse.node.dev" } else { "network.unbrowse.node" };
 
 pub(crate) const KEYCHAIN_ACCOUNT: &str = "root-key";

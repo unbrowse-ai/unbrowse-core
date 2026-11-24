@@ -508,7 +508,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("Settings"),
         sdk_ts: "settings",
         sdk_py: "settings",
-        run: |_, _| Box::pin(async move { out(settings()) }),
+        run: |_, _| Box::pin(async move { out(store::load_settings()) }),
     },
     OwnerCommand {
         name: "terms_text",
@@ -545,7 +545,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || list(r("KeptRoute")),
         sdk_ts: "routes",
         sdk_py: "routes",
-        run: |_, _| Box::pin(async move { out(routes().into_iter().map(store::Route::shown).collect::<Vec<_>>()) }),
+        run: |_, _| Box::pin(async move { out(store::load_routes().into_iter().map(store::Route::shown).collect::<Vec<_>>()) }),
     },
     OwnerCommand {
         name: "delete_route",
@@ -940,7 +940,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: s,
         sdk_ts: "walletPhrase",
         sdk_py: "wallet_phrase",
-        run: |node, _| Box::pin(async move { out(wallet_phrase(node)?) }),
+        run: |node, _| Box::pin(async move { out(keystore::recovery::phrase(node)?) }),
     },
     OwnerCommand {
         name: "wallet_restore",
@@ -949,7 +949,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("Restored"),
         sdk_ts: "walletRestore",
         sdk_py: "wallet_restore",
-        run: |node, a| Box::pin(async move { out(wallet_restore(node, arg(a, "words")?)?) }),
+        run: |node, a| Box::pin(async move { out(keystore::recovery::restore(node, arg(a, "words")?)?) }),
     },
     OwnerCommand {
         name: "wallet_export",
@@ -958,7 +958,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("KeyBackup"),
         sdk_ts: "walletExport",
         sdk_py: "wallet_export",
-        run: |node, a| Box::pin(async move { out(wallet_export(node, arg(a, "passphrase")?)?) }),
+        run: |node, a| Box::pin(async move { out(keystore::recovery::export_backup(node, arg(a, "passphrase")?)?) }),
     },
     OwnerCommand {
         name: "wallet_import",
@@ -967,7 +967,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("Restored"),
         sdk_ts: "walletImport",
         sdk_py: "wallet_import",
-        run: |node, a| Box::pin(async move { out(wallet_import(node, arg(a, "backup")?, arg(a, "passphrase")?)?) }),
+        run: |node, a| Box::pin(async move { out(keystore::recovery::import_backup(node, arg(a, "backup")?, arg(a, "passphrase")?)?) }),
     },
     // ---- the owner's yes on a node with no screen ----
     OwnerCommand {
@@ -1708,6 +1708,74 @@ async fn in_passkey_browser(node: &Arc<Node>, site: String, cdp: Option<String>,
     .await
     .map_err(|e| OwnerError::Failed(e.to_string()))?;
     out(done?)
+}
+
+
+/// The browser a passkey command acts in: the node's own for the site, or a DevTools address the owner named.
+pub(crate) fn passkey_browser(cdp: Option<String>) -> passkey::Browser {
+    match cdp.filter(|c| !c.trim().is_empty()) {
+        Some(c) => passkey::Browser::At(c),
+        None => passkey::Browser::Node,
+    }
+}
+
+pub(crate) enum OwnerError {
+    Unknown,
+    Failed(String),
+}
+
+impl From<String> for OwnerError {
+    fn from(m: String) -> Self {
+        OwnerError::Failed(m)
+    }
+}
+
+pub(crate) fn arg<T: serde::de::DeserializeOwned>(a: &serde_json::Value, k: &str) -> Result<T, OwnerError> {
+    serde_json::from_value(a.get(k).cloned().unwrap_or(serde_json::Value::Null)).map_err(|e| OwnerError::Failed(format!("{k}: {e}")))
+}
+
+/// A secret argument (a card's number, its code): what was sent is never said back, as serde's own error would say it.
+/// None when it wasn't sent.
+pub(crate) fn secret_arg(a: &serde_json::Value, k: &str) -> Result<Option<zeroize::Zeroizing<String>>, OwnerError> {
+    match a.get(k) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(zeroize::Zeroizing::new(s.clone()))),
+        Some(_) => Err(OwnerError::Failed(format!("{k}: give it as text"))),
+    }
+}
+
+/// A secret argument the command needs.
+pub(crate) fn needed_secret(a: &serde_json::Value, k: &str) -> Result<zeroize::Zeroizing<String>, OwnerError> {
+    secret_arg(a, k)?.ok_or_else(|| OwnerError::Failed(format!("{k}: it is needed")))
+}
+
+pub(crate) fn out<T: Serialize>(v: T) -> Result<serde_json::Value, OwnerError> {
+    serde_json::to_value(v).map_err(|e| OwnerError::Failed(e.to_string()))
+}
+
+/// The window's commands, by name, with their arguments as a JSON object: what `POST /owner/{command}` runs. Each is
+/// one entry in `commands::OWNER_COMMANDS`.
+pub(crate) async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<serde_json::Value, OwnerError> {
+    match commands::OWNER_COMMANDS.iter().find(|c| c.name == cmd) {
+        Some(c) => {
+            // A secret the node can't take back goes out only on the owner's yes in the node's own dialog: the token
+            // that reached here proves only that the caller runs as this user. A call missing an argument such a
+            // command needs is refused by name, with no dialog and without running.
+            let a = commands::under_current_names(cmd, a);
+            if let Some(question) = commands::asks_the_owner(cmd, &a) {
+                if !c.has_its_arguments(&a) {
+                    return Err(OwnerError::Failed(format!("{cmd} is missing an argument it needs: nothing was done")));
+                }
+                // A malformed entry id is refused by name before the dialog, not after the owner said yes.
+                if a.get("entry").is_some() {
+                    chain::owner::entry_arg(&a, "entry")?;
+                }
+                owner_dialog::ask(node.key().ok(), question).await.map_err(OwnerError::Failed)?;
+            }
+            c.run(node, &a).await
+        }
+        None => Err(OwnerError::Unknown),
+    }
 }
 
 #[cfg(test)]

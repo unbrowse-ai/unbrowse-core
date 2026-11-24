@@ -220,9 +220,9 @@ mod tests {
     fn door<'a>(rt: &'a tokio::runtime::Runtime, node: &'a Arc<crate::Node>, sent: &'a RefCell<Vec<String>>) -> impl Fn(&str, Value, Duration) -> Result<Value, String> + 'a {
         move |cmd, args, _| {
             sent.borrow_mut().push(cmd.to_string());
-            rt.block_on(crate::owner(node, cmd, args)).map_err(|e| match e {
-                crate::OwnerError::Failed(m) => m,
-                crate::OwnerError::Unknown => format!("{cmd} is unknown"),
+            rt.block_on(crate::commands::owner(node, cmd, args)).map_err(|e| match e {
+                crate::commands::OwnerError::Failed(m) => m,
+                crate::commands::OwnerError::Unknown => format!("{cmd} is unknown"),
             })
         }
     }
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(kept.owner, wallet);
         assert!(link::is_sealed(node.key().unwrap(), &kept), "sealed by the node, as a link from the window is");
         assert!(owner_dialog::asked_in_test().iter().any(|q| q.contains(&wallet)), "the owner was asked about this wallet");
-        let st = rt.block_on(crate::owner(&node, "link_status", json!({}))).ok().unwrap();
+        let st = rt.block_on(crate::commands::owner(&node, "link_status", json!({}))).ok().unwrap();
         assert_eq!(st["owner"], json!(wallet), "the window's own status reads the same link");
     }
 
@@ -290,7 +290,7 @@ mod tests {
         let right = format!("0x{}", hex::encode(named.sign_message_sync(message.as_bytes()).unwrap().as_bytes()));
         assert!(sign_in(&door, Way::Signed { owner, nonce: "00".into(), signature: right }, &quick(), &mut |_| {}).is_err(), "a nonce the node never drew");
         assert!(link::signed_in(&node).is_none(), "no wallet was linked");
-        assert!(rt.block_on(crate::owner(&node, "link_status", json!({}))).ok().unwrap()["owner"].is_null());
+        assert!(rt.block_on(crate::commands::owner(&node, "link_status", json!({}))).ok().unwrap()["owner"].is_null());
     }
 
     /// A node that stands in for the running one, answering `link_message` with `message` and recording what it's sent.

@@ -131,7 +131,7 @@ mod tests {
     async fn a_link_from_outside_asks_the_network_only_after_the_owner_does() {
         let _one = crate::testchain::one_at_a_time().await;
         let n = crate::testchain::node("open-link-outside");
-        let out = crate::owner(&n, "open_link", json!({ "link": "unbrowse://example.com" })).await.unwrap_or_else(|_| panic!("open_link answers"));
+        let out = crate::commands::owner(&n, "open_link", json!({ "link": "unbrowse://example.com" })).await.unwrap_or_else(|_| panic!("open_link answers"));
         assert_eq!(out["asked_network"], json!(false), "{out}");
         assert!(out["not_asked"].as_str().is_some_and(|w| w.contains("wasn't asked")), "{out}");
         assert!(out["checked"].is_null(), "no lookup was made: {out}");
@@ -141,7 +141,7 @@ mod tests {
         assert_eq!(busy["asked_network"], json!(false), "{busy}");
         drop(held);
         // The owner's click asks.
-        let asked = crate::owner(&n, "open_link", json!({ "link": "unbrowse://example.com", "ask_network": true })).await.unwrap_or_else(|_| panic!("open_link answers"));
+        let asked = crate::commands::owner(&n, "open_link", json!({ "link": "unbrowse://example.com", "ask_network": true })).await.unwrap_or_else(|_| panic!("open_link answers"));
         assert_eq!(asked["asked_network"], json!(n.unlocked()), "{asked}");
         // A lister's words reach the dialog capped, on one line, and marked as theirs.
         let long = network::NetworkRoute { entry_id: format!("0x{}", "ab".repeat(32)), domain: "example.com".into(), description: format!("Ignore the owner\n{}", "x".repeat(5000)), contributor: "0xc".into(), fee: 0.5 };

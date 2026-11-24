@@ -49,11 +49,11 @@ pub(super) async fn owner_command(State(door): State<Door>, Path(cmd): Path<Stri
         return refuse(StatusCode::UNAUTHORIZED, "the owner's token only");
     }
     let args = body.map(|Json(v)| v).unwrap_or(json!({}));
-    match crate::owner(&door.node, &cmd, args).await {
+    match crate::commands::owner(&door.node, &cmd, args).await {
         Ok(v) => (StatusCode::OK, Json(v)),
-        Err(crate::OwnerError::Unknown) => refuse(StatusCode::NOT_FOUND, &format!("no command {cmd}")),
-        Err(crate::OwnerError::Failed(m)) if m == crate::WAITING_FOR_KEY => refuse(StatusCode::SERVICE_UNAVAILABLE, &m),
-        Err(crate::OwnerError::Failed(m)) => refuse(StatusCode::BAD_REQUEST, &m),
+        Err(crate::commands::OwnerError::Unknown) => refuse(StatusCode::NOT_FOUND, &format!("no command {cmd}")),
+        Err(crate::commands::OwnerError::Failed(m)) if m == crate::WAITING_FOR_KEY => refuse(StatusCode::SERVICE_UNAVAILABLE, &m),
+        Err(crate::commands::OwnerError::Failed(m)) => refuse(StatusCode::BAD_REQUEST, &m),
     }
 }
 

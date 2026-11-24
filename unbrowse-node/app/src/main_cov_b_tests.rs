@@ -567,9 +567,9 @@ fn passkey_never_sites_are_listed_and_a_named_browser_is_used() {
     assert_eq!(passkey::cli::run(&words(&["never", "shop.example"])), 0);
     assert_eq!(passkey::never(), ["shop.example"]);
     assert_eq!(passkey::cli::run(&words(&["list"])), 0);
-    assert!(matches!(passkey_browser(None), passkey::Browser::Node));
-    assert!(matches!(passkey_browser(Some("  ".into())), passkey::Browser::Node));
-    assert!(matches!(passkey_browser(Some("127.0.0.1:9222".into())), passkey::Browser::At(a) if a == "127.0.0.1:9222"));
+    assert!(matches!(commands::passkey_browser(None), passkey::Browser::Node));
+    assert!(matches!(commands::passkey_browser(Some("  ".into())), passkey::Browser::Node));
+    assert!(matches!(commands::passkey_browser(Some("127.0.0.1:9222".into())), passkey::Browser::At(a) if a == "127.0.0.1:9222"));
 }
 
 /// A card's limit is set, shown and taken away from a shell; one for a card that isn't there, or no amount, is refused.
@@ -646,8 +646,8 @@ fn an_owner_command_missing_its_argument_is_refused_before_the_dialog() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let n = node();
     owner_dialog::answer_in_test(Some(true));
-    match rt.block_on(owner(&n, "wallet_send", serde_json::json!({}))) {
-        Err(OwnerError::Failed(m)) => assert!(m.contains("wallet_send is missing an argument it needs"), "{m}"),
+    match rt.block_on(commands::owner(&n, "wallet_send", serde_json::json!({}))) {
+        Err(commands::OwnerError::Failed(m)) => assert!(m.contains("wallet_send is missing an argument it needs"), "{m}"),
         _ => panic!("refused by name"),
     }
     assert!(owner_dialog::asked_in_test().is_empty(), "no dialog for a call that can't run");
@@ -806,9 +806,9 @@ fn passkey_words_switch_them_and_keep_a_site_out() {
 /// A blank DevTools address is the node's own browser.
 #[test]
 fn a_blank_devtools_address_is_the_nodes_own_browser() {
-    assert!(matches!(passkey_browser(None), passkey::Browser::Node));
-    assert!(matches!(passkey_browser(Some("  ".into())), passkey::Browser::Node));
-    assert!(matches!(passkey_browser(Some("127.0.0.1:9222".into())), passkey::Browser::At(a) if a == "127.0.0.1:9222"));
+    assert!(matches!(commands::passkey_browser(None), passkey::Browser::Node));
+    assert!(matches!(commands::passkey_browser(Some("  ".into())), passkey::Browser::Node));
+    assert!(matches!(commands::passkey_browser(Some("127.0.0.1:9222".into())), passkey::Browser::At(a) if a == "127.0.0.1:9222"));
 }
 
 /// With no owner token the node was never started here, and the words say how to start it; a token with nothing on the port is no node either.
@@ -838,26 +838,26 @@ fn no_owner_token_is_no_node_and_a_signed_refusal_with_no_reason_says_so() {
 #[test]
 fn owner_arguments_are_read_by_name_and_a_secret_is_not_said_back() {
     let a = serde_json::json!({ "n": 5, "name": "x", "secret": "hunter2", "bad": 7, "nothing": null });
-    assert_eq!(arg::<u32>(&a, "n").ok(), Some(5));
-    assert_eq!(arg::<Option<String>>(&a, "missing").ok(), Some(None));
-    match arg::<String>(&a, "n") {
-        Err(OwnerError::Failed(m)) => assert!(m.starts_with("n: "), "{m}"),
+    assert_eq!(commands::arg::<u32>(&a, "n").ok(), Some(5));
+    assert_eq!(commands::arg::<Option<String>>(&a, "missing").ok(), Some(None));
+    match commands::arg::<String>(&a, "n") {
+        Err(commands::OwnerError::Failed(m)) => assert!(m.starts_with("n: "), "{m}"),
         _ => panic!("a number is no string"),
     }
-    assert_eq!(secret_arg(&a, "secret").ok().flatten().as_deref().map(String::as_str), Some("hunter2"));
-    assert!(secret_arg(&a, "missing").ok().flatten().is_none());
-    assert!(secret_arg(&a, "nothing").ok().flatten().is_none());
-    match secret_arg(&a, "bad") {
-        Err(OwnerError::Failed(m)) => assert_eq!(m, "bad: give it as text"),
+    assert_eq!(commands::secret_arg(&a, "secret").ok().flatten().as_deref().map(String::as_str), Some("hunter2"));
+    assert!(commands::secret_arg(&a, "missing").ok().flatten().is_none());
+    assert!(commands::secret_arg(&a, "nothing").ok().flatten().is_none());
+    match commands::secret_arg(&a, "bad") {
+        Err(commands::OwnerError::Failed(m)) => assert_eq!(m, "bad: give it as text"),
         _ => panic!(),
     }
-    assert_eq!(needed_secret(&a, "secret").ok().as_deref().map(String::as_str), Some("hunter2"));
-    match needed_secret(&a, "missing") {
-        Err(OwnerError::Failed(m)) => assert_eq!(m, "missing: it is needed"),
+    assert_eq!(commands::needed_secret(&a, "secret").ok().as_deref().map(String::as_str), Some("hunter2"));
+    match commands::needed_secret(&a, "missing") {
+        Err(commands::OwnerError::Failed(m)) => assert_eq!(m, "missing: it is needed"),
         _ => panic!(),
     }
-    assert_eq!(out(vec![1, 2]).ok(), Some(serde_json::json!([1, 2])));
-    assert!(matches!(OwnerError::from("why".to_string()), OwnerError::Failed(m) if m == "why"));
+    assert_eq!(commands::out(vec![1, 2]).ok(), Some(serde_json::json!([1, 2])));
+    assert!(matches!(commands::OwnerError::from("why".to_string()), commands::OwnerError::Failed(m) if m == "why"));
     assert_eq!(String::from(owner_client::Unanswered::NoNode("a".into())), "a");
     assert_eq!(String::from(owner_client::Unanswered::Node("b".into())), "b");
 }
@@ -909,14 +909,14 @@ fn the_owner_door_does_not_know_what_it_does_not_have_and_a_no_runs_nothing() {
     let _home = store::scratch_home("mb-owner-door");
     let rt = rt_here();
     let node = node();
-    assert!(matches!(rt.block_on(owner(&node, "no_such_command", serde_json::json!({}))), Err(OwnerError::Unknown)));
+    assert!(matches!(rt.block_on(commands::owner(&node, "no_such_command", serde_json::json!({}))), Err(commands::OwnerError::Unknown)));
     owner_dialog::answer_in_test(Some(false));
-    let r = rt.block_on(owner(&node, "vault_reveal", serde_json::json!({ "site": "a.example", "account": "me" })));
+    let r = rt.block_on(commands::owner(&node, "vault_reveal", serde_json::json!({ "site": "a.example", "account": "me" })));
     owner_dialog::answer_in_test(None);
     assert!(r.is_err(), "the owner said no");
     assert!(owner_dialog::asked_in_test().last().unwrap().contains("a.example"));
     owner_dialog::answer_in_test(Some(true));
-    let r = rt.block_on(owner(&node, "coin_launch", serde_json::json!({ "entry": "zz", "unb": 1.0 })));
+    let r = rt.block_on(commands::owner(&node, "coin_launch", serde_json::json!({ "entry": "zz", "unb": 1.0 })));
     owner_dialog::answer_in_test(None);
     assert!(r.is_err(), "a malformed entry id is refused");
 }
