@@ -100,11 +100,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.next.outputs.sha }}
+          REF: ${{ github.event_name == 'workflow_run' && format('refs/heads/{0}', github.event.workflow_run.head_branch) || github.ref }}
           DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
+          # The branch whose pushes ran this commit's checks: a tag's commit is main's. Only that branch's runs count,
+          # and each workflow it requires must have run (checks_green.py REQUIRED, UNB-300).
+          case $REF in
+            refs/tags/*) branch=main ;;
+            refs/heads/*) branch=${REF#refs/heads/} ;;
+            *) branch=$REF ;;
+          esac
           status=0
           python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$SHA" --event push \
-            --skip-run "$GITHUB_RUN_ID" --wait 3600 || status=$?
+            --branch "$branch" --skip-run "$GITHUB_RUN_ID" --wait 3600 || status=$?
           if [ "$status" != 0 ]; then
             [ "$DRY_RUN" = true ] || { echo "::error::nothing is released from ${SHA:0:12}: its checks are not all green (above)"; exit 1; }
             echo "::warning::a dry run: ${SHA:0:12}'s checks are not all green (above)"
