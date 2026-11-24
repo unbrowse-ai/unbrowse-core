@@ -137,7 +137,7 @@ jobs:
         run: |
           mkdir -p "$GATE"
           script=sut/test-banks/popular-sites/scratch-node.sh
-          [ -f "$script" ] || { script=test-banks/popular-sites/scratch-node.sh; echo "::warning::the commit has no scratch-node.sh: the runner's is used"; }
+          [ -f "$script" ] || { script=test-banks/popular-sites/scratch-node.sh; export SETTINGS_V=; echo "::warning::the commit has no scratch-node.sh: the runner's is used, its settings with no format version"; }
           bins="$GITHUB_WORKSPACE/sut/unbrowse-node/target/debug"
           pick=""; [ -z "$QA_IDS" ] || pick="--ids $QA_IDS"
           n=$(python3 -I -c 'import json, sys; t = json.load(open("qa-runner/tasks.json"))["tasks"]; ids = sys.argv[1]; print(len([x for x in t if not ids or x["id"] in ids.split(",")]))' "$QA_IDS")
