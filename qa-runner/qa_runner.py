@@ -38,9 +38,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "test-banks", "gate"))
 import run_gate as rg  # noqa: E402  (the gate's client, judge and first reading, from the runner's own checkout)
+import answer_source  # noqa: E402  (whose answer it is, and the mask: the gate's own reader)
 
 TASKS = os.path.join(HERE, "tasks.json")
-MASK = "{session}"
+MASK = answer_source.MASK
 CLASSES = ("right", "wrong", "blocked", "infra", "not_run")
 CACHE = os.path.expanduser(os.environ.get("QA_RUNNER_CACHE", "~/.cache/unbrowse-qa-runner"))
 
@@ -52,67 +53,27 @@ def load_tasks(path=TASKS, ids=None):
     return [t for t in tasks if want is None or t["id"] in want]
 
 
-ROUTE_HOWS = ("called", "learned", "network")
-
-
-def node_replies(lines):
-    """Every reply of the node's tools in a client's stream, read whole (the gate's trace keeps 4000 characters, and a
-    reply's `result.browser` sits after its data): its how, route site and path, and whether the browser answered."""
-    names, out = {}, []
-    for line in lines:
-        try:
-            ev = json.loads(line)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        for b in (ev.get("message") or {}).get("content") or []:
-            if not isinstance(b, dict):
-                continue
-            if b.get("type") == "tool_use":
-                names[b.get("id")] = b.get("name", "")
-            elif b.get("type") == "tool_result" and names.get(b.get("tool_use_id"), "").startswith("mcp__unbrowse"):
-                c = b.get("content")
-                text = c if isinstance(c, str) else "".join(x.get("text", "") for x in (c or []) if isinstance(x, dict))
-                try:
-                    reply = json.loads(text)
-                except (json.JSONDecodeError, TypeError):
-                    reply = None
-                if not isinstance(reply, dict):
-                    out.append({"tool": names[b["tool_use_id"]], "json": False, "mask": MASK in (text or "")})
-                    continue
-                tool = names[b["tool_use_id"]]
-                if reply.get("how") == "pages" and isinstance(reply.get("pages"), list):
-                    # A batch answers each page as its own value; an entry carries how and ok, and browser only if
-                    # the node says it.
-                    for page in reply["pages"]:
-                        if isinstance(page, dict):
-                            out.append({"tool": tool, "json": True, "how": page.get("how"), "site": None,
-                                        "path": None, "ok": page.get("ok"), "browser": page.get("browser"),
-                                        "mask": MASK in json.dumps(page.get("data"))})
-                    continue
-                route = reply.get("route") if isinstance(reply.get("route"), dict) else {}
-                result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
-                out.append({"tool": tool, "json": True, "how": reply.get("how"),
-                            "site": route.get("site"), "path": route.get("path"),
-                            "ok": result.get("ok"), "browser": result.get("browser"),
-                            "mask": MASK in json.dumps(result.get("data"))})
-    return out
+ROUTE_HOWS = answer_source.ROUTE_HOWS
+node_replies = answer_source.node_replies
 
 
 def properties(res, lines):
     """What the runner reads for itself, beside the judge: where the answer came from and the mask rules."""
     trace = res.get("trace") or []
-    unb = [c for c in trace if c["tool"].startswith("mcp__unbrowse")]
-    other = sorted({c["tool"] for c in trace if not c["tool"].startswith("mcp__unbrowse") and c["tool"] not in rg.LOADS_TOOLS})
+    unb = answer_source.node_calls(trace)
+    other = sorted({c["tool"] for c in trace if not c["tool"].startswith(answer_source.NODE_TOOL)
+                    and c["tool"] not in answer_source.LOADS_TOOLS})
     replies = node_replies(lines)
     answered = [r for r in replies if r.get("json") and r.get("ok") is True]
+    found = " ".join(answer_source.masks(res.get("answer"), replies))
     return {
         "on_node": bool(unb) and not other,
         "node_calls": len(unb),
         "other_tools": other,
-        "answer_mask": MASK in json.dumps(res.get("answer") or {}),
-        "reply_mask": any(r.get("mask") for r in replies),
+        "answer_mask": "answer_mask" in found,
+        "reply_mask": "reply_mask" in found,
         "by_route": any(r.get("json") and r.get("how") in ROUTE_HOWS and r.get("ok") is True for r in replies),
-        "route_mask": any(MASK in str(r.get("site") or "") or MASK in str(r.get("path") or "") for r in replies),
+        "route_mask": "route_mask" in found,
         "browser_last": answered[-1]["browser"] if answered else None,
         "values_answered": len(answered),
         "replies": replies[-12:],
