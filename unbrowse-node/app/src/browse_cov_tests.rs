@@ -221,6 +221,63 @@ fn settling_waits_for_the_site_to_go_quiet_and_stops_when_the_typing_went_out() 
     TYPED.locked().retain(|(s, _)| s != site);
 }
 
+/// The walk that exposed it (a video site's search): Enter sent the search, whose answer is large, and a suggestion for
+/// the same words a moment after, whose answer is small. The log holds a request once its answer is in, so the
+/// suggestion was logged first, ended the wait as typed text going out, and the learn after it kept the suggestion. A
+/// call the step sent the site that is still on its way (`<session>.open`, as the browser says it) keeps the wait
+/// going, and the wait ends once it has landed. Another site's call still coming keeps nothing waiting.
+#[test]
+fn a_call_still_on_its_way_keeps_the_wait_going() {
+    let _home = short_home("coming");
+    let site = "coming.example";
+    std::fs::create_dir_all(capture_dir()).unwrap();
+    let log = capture_dir().join(format!("{}.jsonl", session_of(site)));
+    let open = log.with_extension("open");
+    let append = |path: &std::path::Path, text: &str| {
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
+    };
+    TYPED.locked().push((site.to_string(), "folding desk lamp".into()));
+    let suggestion = format!("{}\n", serde_json::json!({ "type": "exchange", "entry": { "request": { "method": "GET", "url": "https://www.coming.example/complete/search?q=folding%20desk%20lamp" } } }));
+    std::fs::write(&open, "1795496439.639302 www.coming.example\n").unwrap();
+    let browser = {
+        let (log, open) = (log.clone(), open.clone());
+        std::thread::spawn(move || {
+            use std::io::Write;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::OpenOptions::new().append(true).create(true).open(&log).unwrap().write_all(suggestion.as_bytes()).unwrap();
+            // The search's answer lands a second and a half later, and with it nothing is open.
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let search = format!("{}\n", serde_json::json!({ "type": "exchange", "entry": { "request": { "method": "POST", "url": "https://www.coming.example/api/v1/search" } } }));
+            std::fs::OpenOptions::new().append(true).create(true).open(&log).unwrap().write_all(search.as_bytes()).unwrap();
+            std::fs::write(&open, "").unwrap();
+            std::time::Instant::now()
+        })
+    };
+    append(&log, "");
+    settle(site, std::time::Duration::from_millis(400), std::time::Duration::from_secs(20));
+    let returned = std::time::Instant::now();
+    let landed = browser.join().unwrap();
+    assert!(returned >= landed, "the wait outlasted the call still on its way");
+    assert!(returned.duration_since(landed) < std::time::Duration::from_secs(2), "and ended soon after it landed: {:?}", returned.duration_since(landed));
+    // Another site's call still coming (an ad's) is not the site's: the typed text going out ends the wait.
+    std::fs::write(&open, "1795496439.7 ads.elsewhere.example\n").unwrap();
+    let sender = {
+        let log = log.clone();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let line = format!("{}\n", serde_json::json!({ "type": "exchange", "entry": { "request": { "method": "GET", "url": "https://www.coming.example/complete/search?q=folding%20desk%20lamp" } } }));
+            std::fs::OpenOptions::new().append(true).create(true).open(&log).unwrap().write_all(line.as_bytes()).unwrap();
+        })
+    };
+    let start = std::time::Instant::now();
+    settle(site, std::time::Duration::from_secs(30), std::time::Duration::from_secs(30));
+    sender.join().unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "another site's call kept nothing waiting: {:?}", start.elapsed());
+    TYPED.locked().retain(|(s, _)| s != site);
+}
+
 #[cfg(unix)]
 mod hands {
     use super::*;
