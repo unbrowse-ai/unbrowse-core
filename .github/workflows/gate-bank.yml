@@ -127,12 +127,9 @@ jobs:
       contents: read
     env:
       SCOPE: ${{ (inputs.scope == 'slice' || github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) && 'slice' || 'full' }}
-      # The switch reaches the bank's argument files too: with opencode on, the CLI the runs exec is the wrapper,
-      # which translates each file's Claude argv and answers in the same stream (run_gate.py is unchanged).
-      CLAUDE_BIN: >-
-        ${{ vars.AGENT_CLI == 'opencode'
-        && format('{0}/.github/scripts/agent_cli.py', github.workspace)
-        || format('{0}/.github/tools/claude-cli/node_modules/.bin/claude', github.workspace) }}
+      # Every run execs CLAUDE_BIN by hand, and it is this wrapper: the switch decides at run time whether that is
+      # opencode or the pinned claude CLI, so the bank's Claude argv files work on either, translated where needed.
+      CLAUDE_BIN: ${{ github.workspace }}/.github/scripts/agent_cli.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

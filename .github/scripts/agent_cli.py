@@ -90,7 +90,9 @@ FLAGS_BARE = {"--verbose", "--strict-mcp-config", "--no-session-persistence"}
 
 def claude_bin() -> str:
     named = os.environ.get("CLAUDE_BIN")
-    if named:
+    # The gate bank execs its CLAUDE_BIN for every run, and that is this wrapper: in claude mode it still runs the
+    # pinned CLI, never itself.
+    if named and os.path.abspath(named) != os.path.abspath(__file__):
         return named
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(here, "tools", "claude-cli", "node_modules", ".bin", "claude")
@@ -178,6 +180,10 @@ def rules(args: dict) -> list[dict]:
     if args["allowed"] is not None:
         # Claude's allow list is a closed set and 2.x's base policy allows everything: deny first, then allow.
         out.append({"action": "*", "resource": "*", "effect": "deny"})
+        # The wildcard does not take Code Mode away (2.4.1 still offers `execute`, and it has run JS under a
+        # Skill-only set): a closed set names it, so the tools in hand are the named ones.
+        if not any(a == "execute" for a, _, _ in allowed):
+            out.append({"action": "execute", "resource": "*", "effect": "deny"})
         seen = set()
         for action, resource, _ in allowed:
             if (action, resource) not in seen:
