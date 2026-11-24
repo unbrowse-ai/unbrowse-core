@@ -4817,6 +4817,17 @@ async fn auto_launch_with(
     cmd: &Value,
     strict_state: bool,
 ) -> Result<Value, String> {
+    let launched = auto_launch_unnoted(state, plugins, cmd, strict_state).await;
+    super::unbrowse::note_browser(state);
+    launched
+}
+
+async fn auto_launch_unnoted(
+    state: &mut DaemonState,
+    plugins: Vec<crate::plugins::PluginConfig>,
+    cmd: &Value,
+    strict_state: bool,
+) -> Result<Value, String> {
     if state.attached_target.is_some() && cmd.is_null() {
         // Resume the attached browser; the launch handler resolves the target.
         let launch = json!({ "action": "launch", "plugins": plugins });
@@ -5607,6 +5618,7 @@ async fn handle_launch_with_deadline(
     }
     let cmd = resolved.as_ref().unwrap_or(cmd);
     let result = handle_launch_for_target(cmd, state, deadline).await;
+    super::unbrowse::note_browser(state);
     if result.is_ok() {
         state.attached_target = AttachedTarget::from_launch_command(cmd);
         Box::pin(start_flow_capture(state)).await?;

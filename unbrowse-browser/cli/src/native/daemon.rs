@@ -621,6 +621,10 @@ async fn handle_connection<S>(
                     .unwrap_or_default()
                     .to_string();
 
+                // Unbrowse fork: a close never waits behind a command that holds the state (a page that never finishes).
+                if action == "close" {
+                    super::unbrowse::busy::close_under(&state).await;
+                }
                 // Unbrowse fork: the node's own questions are answered while a command holds the state.
                 let response = if let Some(answer) = super::unbrowse::busy::while_held(&state, &cmd) {
                     answer
