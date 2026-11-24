@@ -90,7 +90,10 @@ FLAGS_BARE = {"--verbose", "--strict-mcp-config", "--no-session-persistence"}
 
 def claude_bin() -> str:
     named = os.environ.get("CLAUDE_BIN")
-    if named:
+    # The gate bank and the PR's slice exec their CLAUDE_BIN for every run, and in opencode mode that is this
+    # wrapper: in claude mode it must run the pinned CLI, never itself. A path that resolves to this file is not a
+    # program to exec.
+    if named and os.path.realpath(named) != os.path.realpath(__file__):
         return named
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(here, "tools", "claude-cli", "node_modules", ".bin", "claude")
@@ -178,6 +181,11 @@ def rules(args: dict) -> list[dict]:
     if args["allowed"] is not None:
         # Claude's allow list is a closed set and 2.x's base policy allows everything: deny first, then allow.
         out.append({"action": "*", "resource": "*", "effect": "deny"})
+        # The wildcard does not take Code Mode away: 2.4.1 still offers `execute`, and a skill-trigger session allowed
+        # only Skill died in three seconds after reaching for it (PR agent checks 45313379143, crate-version 0 of 2).
+        # A closed set names the tools in hand, so `execute` is denied unless the list names it.
+        if not any(action == "execute" for action, _, _ in allowed):
+            out.append({"action": "execute", "resource": "*", "effect": "deny"})
         seen = set()
         for action, resource, _ in allowed:
             if (action, resource) not in seen:

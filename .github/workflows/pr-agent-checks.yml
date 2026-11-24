@@ -326,10 +326,15 @@ jobs:
               --mcp-config "$RUNNER_TEMP/tc/mcp.json" --setting-sources project \
               --tools WebFetch,WebSearch --allowedTools mcp__unbrowse,WebFetch,WebSearch \
               --max-turns 12 --max-budget-usd 0.75 --no-session-persistence \
-              > "$out/$record" 2>/dev/null < /dev/null &
+              > "$out/$record" 2> "$out/$record.err" < /dev/null &
             while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 1; done
           done < "$out/plan.jsonl"
           wait
+          # A session that died says why on stderr only: keep it in the log rather than in a discarded file,
+          # or a dead CLI reads as the model's choice (staging QA, 24 Nov 2026).
+          for e in "$out"/*.err; do
+            [ -s "$e" ] && { echo "-- $(basename "$e")"; cat "$e"; }
+          done
       - name: Score tool choice
         id: choice
         if: matrix.choice
@@ -518,10 +523,15 @@ jobs:
             "$cli" -p "$prompt" --output-format stream-json --verbose --setting-sources project \
               --tools Skill,WebFetch,WebSearch --allowedTools Skill \
               --max-turns 3 --max-budget-usd 0.25 --no-session-persistence \
-              > "$out/$record" 2>/dev/null < /dev/null &
+              > "$out/$record" 2> "$out/$record.err" < /dev/null &
             while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 1; done
           done < "$out/plan.jsonl"
           wait
+          # A session that died says why on stderr only: keep it in the log rather than in a discarded file,
+          # or a dead CLI reads as the model's choice (staging QA, 24 Nov 2026).
+          for e in "$out"/*.err; do
+            [ -s "$e" ] && { echo "-- $(basename "$e")"; cat "$e"; }
+          done
       - name: Score
         if: steps.passed.outputs.cache-hit != 'true'
         id: score
@@ -559,7 +569,10 @@ jobs:
     permissions:
       contents: read
     env:
-      CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+      # The bank execs its CLAUDE_BIN by hand for every run, and it is the wrapper: the switch decides at run time
+      # whether that is opencode or the pinned Claude CLI. Pinned to the CLI, this job answered "Credit balance is too
+      # low" on every task while the rest of the run was on opencode (PR agent checks, 24 Nov 2026).
+      CLAUDE_BIN: ${{ github.workspace }}/.github/scripts/agent_cli.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -633,6 +646,7 @@ jobs:
           echo "$left task(s) in $rounds round(s)"
       - name: The clients
         env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
@@ -654,6 +668,7 @@ jobs:
           echo "$n answer(s) to judge"
       - name: The judges
         env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |

@@ -337,6 +337,36 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
 
+    def test_a_closed_allow_list_takes_code_mode_away(self):
+        """2.x's base policy still offers `execute` (Code Mode) under an allow list: a skill-trigger session allowed
+        only Skill reached for it and died in three seconds (PR agent checks 45313379143, crate-version 0 of 2). A
+        closed set names the tools in hand, so `execute` is denied unless the list names it."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--allowedTools", "Skill"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            rules = json.loads((d / "config.json").read_text())["permissions"]
+            self.assertIn({"action": "execute", "resource": "*", "effect": "deny"}, rules, rules)
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--allowedTools", "Skill,execute"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            rules = json.loads((d / "config.json").read_text())["permissions"]
+            self.assertNotIn({"action": "execute", "resource": "*", "effect": "deny"}, rules, rules)
+
+    def test_a_claude_bin_that_is_this_wrapper_runs_the_pinned_cli_not_itself(self):
+        """The bank and the PR's slice exec `CLAUDE_BIN` for every run, and in opencode mode that is this wrapper: in
+        claude mode it must run the pinned CLI, never itself, or every run in the bank recurses instead of asking."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            pinned = d / "claude"
+            pinned.write_text('#!/bin/sh\nprintf \'{"type":"result","result":"pinned"}\n\'\n')
+            pinned.chmod(0o755)
+            got = run({"CLAUDE_BIN": str(SCRIPT), "AGENT_CLI": "claude"}, ["-p", "x", "--output-format", "json"])
+            self.assertNotIn("RecursionError", got.stderr)
+            self.assertLess(len(got.stdout), 4000, got.stdout[:500])
+            self.assertEqual(got.returncode, 127, got.stdout[:300])
+            self.assertIn("tools/claude-cli", got.stderr, "it looked for the pinned CLI, not for itself")
+
 
 if __name__ == "__main__":
     unittest.main()
