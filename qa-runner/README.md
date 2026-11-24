@@ -36,6 +36,17 @@ binaries in `bin/<sha>/debug`. `--bins` names a folder ending in `/debug` with `
 already built from that commit. The local client and judge are the machine's `claude` CLI (Sonnet by default).
 `results.jsonl` resumes: a rerun skips tasks already judged, except infra.
 
+## Old commits
+
+- A commit whose `unb` has no `mcp` (before #586, 16 Nov 2026) is reached at the node's own `<node>/mcp` with the agent
+  key as a bearer, as its `unbrowse connect` registered it (`has_stdio_mcp`, `qa_runner.py mcp-json`).
+- A commit's own `scratch-node.sh` that fails is replaced once by the runner's; one with none gets the runner's with
+  `SETTINGS_V=` (a settings file with no format version, which v13.17 reads).
+- Replies before 22 Nov carry no `browser`, so a `second_value_browserless` task cannot be right there: unprovable,
+  not proven broken.
+- To judge only some tasks on a pushed branch (no `ids` input on push), push a runner commit whose `tasks.json` holds
+  only those; `.harness/fake-greens/bisect/` (step 2 of UNB-300) has the helpers and every run so far.
+
 ## What a result says
 
 | class | means |
