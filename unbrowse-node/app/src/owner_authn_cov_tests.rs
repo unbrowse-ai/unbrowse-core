@@ -158,7 +158,7 @@ fn a_sign_in_with_no_credentials_named_asks_for_any_and_prefers_verification() {
     let g = ask.get.unwrap();
     assert!(g.allow_credentials.is_empty());
     assert_eq!(g.rp_id, "localhost");
-    assert_eq!(serde_json::to_value(&g.user_verification).unwrap(), json!("preferred"));
+    assert_eq!(serde_json::to_value(g.user_verification).unwrap(), json!("preferred"));
 }
 
 #[test]
