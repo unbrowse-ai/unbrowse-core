@@ -245,7 +245,7 @@ fn make(keys: &dyn KeyStore, name: &str, cap_usdc: f64, days: u64, port: u16, au
 }
 
 /// `unb` beside this program (the app bundle and the npm platform package keep them together), else the name on PATH.
-fn unb_program() -> String {
+pub fn unb_program() -> String {
     let name = if cfg!(windows) { "unb.exe" } else { "unb" };
     std::env::current_exe()
         .ok()
@@ -938,6 +938,41 @@ mod tests {
         assert!(!std::fs::read_to_string(home.join("agents.json")).unwrap().contains("approval_usd"), "the threshold is no longer written");
         revoke(a.index).unwrap();
         assert!(by_token(&keys, &token(&keys, &a)).is_none());
+    }
+
+    /// M04: a key carries a spend cap and an expiry, and no list of routes or sites it may reach. A file that names such
+    /// a list (written by something else, or a later node) still opens the key, the key works the same, and the list
+    /// is not kept: the next save writes none of it. Nothing in a key's own record is a limit but the cap and the expiry.
+    #[test]
+    fn a_key_is_limited_by_its_cap_and_expiry_and_never_by_a_list_of_routes_or_sites() {
+        let home = store::scratch_home("agents-no-allow-list");
+        let keys = keys();
+        let (a, _) = create(&keys, "first", 1.0, 30, 7788).unwrap();
+        let fields = ["allowed_routes", "allowed_domains", "domains", "allow", "allowed_sites", "routes", "sites", "allow_list"];
+        let mut file = serde_json::to_value(vec![a.clone()]).unwrap();
+        for f in fields {
+            file[0][f] = serde_json::json!(["only.example", "route-1"]);
+        }
+        std::fs::write(home.join("agents.json"), file.to_string()).unwrap();
+        let read = by_token(&keys, &token(&keys, &a)).expect("a file naming allow-lists still opens the key");
+        assert_eq!(serde_json::to_value(&read).unwrap(), serde_json::to_value(&a).unwrap(), "the key read is the key made: the lists changed nothing about it");
+        // Whatever site or route the key is used for, what it may do is its cap and its expiry: the same record answers.
+        for _site in ["a.example", "b.example"] {
+            let again = by_token(&keys, &token(&keys, &a)).expect("opens for any site");
+            assert_eq!((again.cap_usdc, again.expires, again.revoked), (a.cap_usdc, a.expires, false));
+        }
+        // The next save writes the file again, and none of the lists is in it.
+        set_cap(a.index, 2.0).unwrap();
+        let saved = std::fs::read_to_string(home.join("agents.json")).unwrap();
+        for f in fields {
+            assert!(!saved.contains(f), "{f} was written back: {saved}");
+        }
+        assert!(!saved.contains("only.example") && !saved.contains("route-1"), "{saved}");
+        // The record has the cap and the expiry as its limits, and nothing else that limits where it goes.
+        let saved = serde_json::to_value(list()).unwrap();
+        let limits: std::collections::BTreeSet<&str> = saved[0].as_object().unwrap().keys().map(String::as_str).filter(|k| ["cap", "expire", "limit", "allow", "route", "domain", "site", "scope"].iter().any(|w| k.contains(w))).collect();
+        assert_eq!(limits, ["cap_set", "cap_unb", "cap_usdc", "expires"].into_iter().collect(), "{saved}");
+        assert_eq!(saved[0]["cap_usdc"], serde_json::json!(2.0));
     }
 
     /// The token comparison agrees with `==` on every pair — a token opens the node exactly when it is the key's —

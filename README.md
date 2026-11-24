@@ -3,7 +3,7 @@
 **Agents use websites without a browser.** The node on your machine learns a site's own API call once, from a page its
 browser walks, and calls it directly after that: plain HTTP, the way the site's own app talks to it.
 
-[Releases](https://github.com/unbrowse-ai/unbrowse-core/releases) ·
+[Releases](https://github.com/unbrowse-ai/unbrowse/releases) ·
 [Architecture (AGENTS.md)](AGENTS.md) ·
 [Contributing](CONTRIBUTING.md) ·
 [Security](SECURITY.md)
@@ -14,14 +14,14 @@ values as inputs. An agent says what it wants; the node calls the route that doe
 ```
 agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API      (a route, plain HTTP)
                             │
-                            └── links unbrowse-browser/core ──▶ Chrome   (once, to learn the route)
+                            └── links unbrowse-node/crates/browser ──▶ Chrome   (once, to learn the route)
 ```
 
 ## Choose a starting point
 
 | Goal | Start here |
 |---|---|
-| Use it | Install a [release](#install): `npm install -g unbrowse`, or download the programs for your machine |
+| Use it | [Download the app](#install) for Mac, Windows or Linux; or `npm install -g unbrowse` |
 | Build from this repo | [Run from source](#run-from-source) |
 | Connect an agent (Claude Code, Cursor, …) | [Connect an agent](#connect-an-agent) |
 | Change the code | The [repository map](#whats-here), then the `README.md` in the directory you are touching |
@@ -35,7 +35,34 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 
 ## Install
 
-Install the latest [release](https://github.com/unbrowse-ai/unbrowse-core/releases). A release build keeps itself up to
+Download the app for your computer. Each link is the newest release's file, at a name that stays
+(`releases/latest/download/…`), so it never points at an older build:
+
+| Your computer | Download |
+|---|---|
+| Mac with Apple silicon | [Unbrowse-macos-arm64.dmg](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-macos-arm64.dmg) |
+| Windows (x64) | [Unbrowse-windows-x64-setup.exe](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-windows-x64-setup.exe) |
+| Linux, Debian or Ubuntu (x64) | [unbrowse_amd64.deb](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/unbrowse_amd64.deb) |
+| Linux, Debian or Ubuntu (ARM) | [unbrowse_arm64.deb](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/unbrowse_arm64.deb) |
+
+Every file with its SHA-256 is on [the release](https://github.com/unbrowse-ai/unbrowse/releases/latest); the step-by-step guide is at [unbrowse.ai/#install](https://unbrowse.ai/#install).
+
+Open the app. The Unbrowse window starts the node on your computer (its MCP server is `http://127.0.0.1:7788/mcp`),
+then its Agents screen, the one it opens on, adds Unbrowse to the agents it finds (Claude Code, Claude Desktop, Cursor,
+Codex, VS Code, Gemini CLI, opencode, Hermes, OpenClaw and 15 more, whichever are installed: [the list](docs/guides/connect-your-agent.md#agents-the-app-connects))
+and gives ChatGPT and Claude on the web an address for this node, with the steps to add it. No terminal, Node or npm.
+
+- **Mac:** open the disk image and drag Unbrowse onto Applications, then open it. It is signed with Unbrowse's
+  Developer ID and notarized by Apple, so it opens like any app.
+- **Windows:** run the setup. It installs for your user alone, with no administrator prompt, and opens Unbrowse when it
+  finishes. It is not code-signed, so SmartScreen asks once: More info, then Run anyway.
+- **Linux:** `sudo apt install ./unbrowse_amd64.deb`, then open Unbrowse from your apps menu. The window needs GTK 4.
+
+All three are release builds, like the npm package: each keeps itself up to date from the release's signed metadata.
+
+### Or from a release, with npm or archives
+
+Install the latest [release](https://github.com/unbrowse-ai/unbrowse/releases). A release build keeps itself up to
 date and runs on Arc testnet. Foundry's Anvil (`foundryup`) is needed only for test mode, the local devnet: the
 default of a build from source, or a node whose `chain` setting is `devnet`.
 
@@ -46,10 +73,14 @@ default of a build from source, or a node whose `chain` setting is `devnet`.
   install` fetches it now; [docs/guides/the-browser.md](docs/guides/the-browser.md)). `pip install` with the release's
   wheel for your machine does the same.
 - **macOS, without npm:** download the disk image,
-  [Apple silicon](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-arm64.dmg) or
-  [Intel](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-x64.dmg), open it and
-  drag Unbrowse onto Applications. It is signed ad hoc, not notarized, so open it the first time by hand: right-click
-  it and choose Open, or on macOS 15 and later, after the warning, System Settings > Privacy & Security > Open Anyway.
+  [Apple silicon](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-macos-arm64.dmg) (there is
+  no Intel Mac build), open it and
+  drag Unbrowse onto Applications, then open it. After the terms, its "Connect your agents" screen lists the MCP
+  clients on the Mac (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI and the rest connect.rs knows)
+  and Connect adds the node's server to each, then offers ChatGPT and Claude on the web: no
+  terminal, Node or npm. Opened from the disk image itself, the app first offers to move itself to Applications. A
+  build that isn't notarized is stopped by macOS on its first launch: right-click it and choose Open, or on macOS 15
+  and later, after the warning, System Settings > Privacy & Security > Open Anyway (production releases are notarized).
   `Unbrowse-<version>-macos-<arch>.zip` is the same app in a zip.
 - **Linux or Windows, without npm:** `unbrowse-<version>-linux-<arch>.tar.gz` or `unbrowse-<version>-windows-x64.zip`
   holds the node, `unb`, the browser and the window in one folder, with a README that says how to start them. Check the
@@ -71,6 +102,13 @@ Toolchain, the versions CI pins ([.github/workflows/ci.yml](.github/workflows/ci
 | Zig | 0.17.0 | the window |
 | Bun | 1.4.3 | the browser dashboard's tests |
 | Node | 22 | the TypeScript SDK and skill |
+| CMake, and NASM on Windows | a recent CMake | BoringSSL, the node's TLS stack (`apply-tls-patch.sh` vendors it; the build compiles it) |
+| Python | 3.8 or later | `apply-tls-patch.sh`. On Windows, Python from python.org: the Store's `python3` is only a stub |
+
+On Windows, install CMake (cmake.org) and NASM (nasm.us) and put both on `PATH` before the first build.
+A Windows machine with no desktop session (a service, SSH, a hub) may not reach Credential Manager, and the node then
+can't make or read its root key. Run it in a folder of its own with the key in a file there:
+`UNBROWSE_HOME=C:\unbrowse-node UNBROWSE_ROOT_KEY_FILE=1`. The file is a weaker place for the key than the keystore.
 
 ```bash
 # The browser the node drives (its own build and tests: unbrowse-browser/)
@@ -104,9 +142,11 @@ left at `target/release/` — `unbrowse-node <command>` and `unb <command>`. Eac
 
 ## Connect an agent
 
-On a fresh machine, `npm i -g unbrowse && unbrowse connect` is enough for Claude Code: `connect` starts the node if
-it isn't running and registers the agent the node made on its first run. For another agent, make a key (in the
-window: Money, Add agent; or `unbrowse agent new <name>`), then point an MCP client at the node with the key's
+On a Mac with the app, click Connect in its window (first run, or Agent access later). On a fresh machine with npm,
+`npm i -g unbrowse && unbrowse connect` is enough for Claude Code: `connect` starts the node if it isn't running and
+registers the agent the node made on its first run; `unbrowse connect --client all` also writes Claude Desktop, Cursor
+and Codex. `unb mcp` starts a node that isn't running, so a client opened after a reboot works without the window. For another agent, make a key (in the
+window: Agents, Add agent; or `unbrowse agent new <name>`), then point an MCP client at the node with the key's
 token:
 
 ```bash
@@ -151,9 +191,9 @@ A polyglot repository, not a single-language monorepo. Each directory is its own
 
 The architecture, with diagrams of the pipeline, keys, peer network and payments, is in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); what each action costs and where the money goes is in
-[docs/MONEY.md](docs/MONEY.md). The two repository-wide guides sit at the root: [AGENTS.md](AGENTS.md) explains the pipeline and the rules learned
-building it; [CLAUDE.md](CLAUDE.md) adds the one rule every change follows — fixes are general, never written for one
-site. CI runs every directory's tests ([.github/workflows/ci.yml](.github/workflows/ci.yml)); work lands on `staging`,
+[docs/MONEY.md](docs/MONEY.md). The repository-wide guide sits at the root as [AGENTS.md](AGENTS.md) and, byte for byte, [CLAUDE.md](CLAUDE.md): the
+pipeline, the rules learned building it, and the one rule every change follows — fixes are general, never written for
+one site. CI runs every directory's tests ([.github/workflows/ci.yml](.github/workflows/ci.yml)); work lands on `staging`,
 is cut into `release/X.Y` branches and ships to `main` as tagged semantic versions
 ([CONTRIBUTING.md](CONTRIBUTING.md#branches-and-releases)).
 
@@ -219,8 +259,8 @@ page host and last failed call, as the node says them (an agent's own words neve
 whose issue was closed opens a new one. The node also reports a few problems it notices itself: a crash, an internal error, a route that still failed
 after its page was walked again.
 
-Reports are off until you turn them on (`unbrowse-node reports on`), since each becomes a public issue. Once on, they
-follow telemetry: off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever telemetry is.
+Reports are on by default in a release, as telemetry is, and turn off with one command (`unbrowse-node reports off`).
+They follow telemetry: off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever telemetry is.
 
 **An agent's report waits for you.** An agent writes its own words into a report, and a page it read can steer what it
 writes, so nothing an agent reports leaves until you have read it, scrubbed, in your window and sent it
@@ -229,7 +269,7 @@ or `report_discard`). The agent is told its report waits (`waiting_for_owner`). 
 words from a site, and are sent as before.
 
 ```bash
-unbrowse-node reports on         # opt in; `reports off` turns them off again
+unbrowse-node reports on         # back on after `reports off`
 unbrowse-node reports off        # kept in ~/.unbrowse/reports.json, and a running node stops at once; `unbrowse-node reports` shows the state
 UNBROWSE_REPORTS=0               # in the environment: off, whatever the file says
 ```

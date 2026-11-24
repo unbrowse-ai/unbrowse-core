@@ -349,6 +349,25 @@ mod tests {
         assert_eq!(said, vec!["   [own-ask] held: second-look at somewhere".to_string()]);
         assert!(!held_here(Ask::SecondLook), "the hold ends with the closure");
     }
+
+    /// Each family is named in the log by its own word; a family that serves the agent's own request is not held by
+    /// default, and where it is asked the log says it was for the agent's request, never as the node's own.
+    #[test]
+    fn every_family_has_its_name_and_one_that_serves_the_agent_is_said_so() {
+        let names: Vec<&str> = EVERY.iter().map(|a| a.family()).collect();
+        assert_eq!(names, ["second-look", "nonsense", "shrink", "try", "paging", "recheck", "heal", "again", "page-values", "rewalk", "setups"]);
+        if std::env::var_os(OWN_ASKS).is_some() || std::env::var_os(ARM_A).is_some() || EVERY.iter().any(|a| std::env::var_os(a.switch()).is_some()) {
+            return;
+        }
+        SAID.with(|s| s.borrow_mut().clear());
+        let serving: Vec<Ask> = EVERY.iter().copied().filter(|a| !a.held_by_default()).collect();
+        assert_eq!(serving, [Ask::Rewalk, Ask::Setups]);
+        for a in &serving {
+            assert!(!held_at(*a, "somewhere"), "{} runs by default", a.family());
+        }
+        let said = SAID.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        assert_eq!(said, vec!["   [own-ask] for the agent's request: rewalk at somewhere".to_string(), "   [own-ask] for the agent's request: setups at somewhere".to_string()]);
+    }
 }
 
 /// This thread's old-node setting (`as_the_old_node`, `asking`), carried to the task or thread an ask's work runs in:

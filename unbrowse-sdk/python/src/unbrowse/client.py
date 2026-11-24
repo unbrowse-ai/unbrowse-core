@@ -261,7 +261,7 @@ class UnbrowseNode:
         self._ensure_started()
         if not self._token:
             raise error_for(
-                "no agent token: pass token= or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)",
+                "no agent token: pass token= or set UNBROWSE_AGENT_TOKEN (`unbrowse agent token` prints one; `unbrowse agent new <name>` makes a key of the agent's own)",
                 401,
                 "unauthorized",
             )
@@ -282,6 +282,18 @@ class UnbrowseNode:
         r: wire.Whoami = self._primitive("unbrowse_whoami", {})
         fetch = r.get("browser_fetch")
         return Whoami(agent=r.get("agent", ""), address=r.get("address", ""), node=r.get("node", ""), browser=r.get("browser"), browser_fetch=fetch if isinstance(fetch, bool) else None, owner=r.get("owner"))
+
+    def setup(self, do: Optional[str] = None, host: Optional[str] = None) -> Dict[str, Any]:
+        """The node's setup, step by step: each step done or not, a line saying where it stands, and the ``setup`` call
+        that does it. ``do`` acts on one (``accept_terms``, ``sign_in``, ``connect_apps``, ``web``, ``connect_site``
+        with ``host``), asking the owner on their screen first. ``person`` in the answer is what to hand them (a link, a
+        place in the app), never a command to type."""
+        args: Dict[str, Any] = {}
+        if do:
+            args["do"] = do
+        if host:
+            args["host"] = host
+        return self._primitive("unbrowse_setup", args)
 
     def capabilities(self) -> Capabilities:
         """What the node can do now: whether it has its browser (``present``, ``missing``, ``installing``, or
@@ -310,14 +322,18 @@ class UnbrowseNode:
         text: Optional[str] = None,
         key: Optional[str] = None,
         ms: Optional[int] = None,
+        quick: Optional[bool] = None,
+        steps: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """A page that asks for a person, met with your own eyes: ``look`` shows it as a picture (``image``, at ``w`` x
         ``h`` CSS pixels) with its text and ``asks`` (whether it still asks), and ``click``, ``drag``, ``type``,
         ``press``, ``wait`` or ``done`` take one step. Every reply is the page again, so you see what your step did;
-        ``asks`` is the page's own answer."""
+        ``asks`` is the page's own answer. For a short challenge timer, ``quick=True`` lands a hand step with no
+        picture after it, and ``steps`` lands a batch of hand steps (``{action, x, y, ...}``) over one browser
+        attachment (it overrides ``action``); ``look`` afterwards."""
         return self._primitive(
             "unbrowse_challenge",
-            {"action": action, "url": url, "site": site, "session": session, "x": x, "y": y, "to_x": to_x, "to_y": to_y, "text": text, "key": key, "ms": ms},
+            {"action": action, "url": url, "site": site, "session": session, "x": x, "y": y, "to_x": to_x, "to_y": to_y, "text": text, "key": key, "ms": ms, "quick": quick, "steps": steps},
         )
 
     def inspect(self, route_id: str) -> Dict[str, Any]:
@@ -510,7 +526,7 @@ class UnbrowseNode:
     def logins(self) -> List[Login]:
         """Logins saved on the node, as references (``vault:<site>:<account>``). Values never leave the node."""
         r: wire.LoginsResult = self._primitive("unbrowse_logins", {})
-        return [Login(ref=x.get("ref", ""), site=x.get("site", ""), code=x.get("code")) for x in (r or {}).get("logins") or []]
+        return [Login(ref=x.get("ref", ""), site=x.get("site", ""), code=x.get("code"), from_=x.get("from")) for x in (r or {}).get("logins") or []]
 
     def cards(self) -> List[Card]:
         """Payment cards saved on the node, each by its label and last four digits, with a reference for every field a
