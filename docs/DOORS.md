@@ -37,9 +37,11 @@ call. Cookie metadata beside the jar carries the `Max-Age`, and a call drops exp
 
 A check with no vendor's mark is the case this row exists for: a page that runs its own script, asks for nothing, links
 nowhere on its site and says a few lines is a door whatever issued it (`page::a_door`), and the walk is stopped at it
-even when the site answers "access denied" after it (`Trace::door`, `stood_in_the_way`). It is `Unknown` and
-`Earn::Recompute`: nothing device-bound marks it, so its own code is what earns a fresh pass — the same recompute a
-site's own signing gets, one step earlier.
+even when the site answers "access denied" after it (`Trace::door`, `stood_in_the_way`). Two pages that are not a check,
+though they say little: one whose scripts only carry its data runs no code (`type="application/json"`, `ld+json`), and
+one whose own call the site answered is the page that call fills (`Trace::answered_a_call`) — a shell, not a door. It is
+`Unknown` and `Earn::Recompute`: nothing device-bound marks it, so its own code is what earns a fresh pass — the same
+recompute a site's own signing gets, one step earlier.
 
 A refusal with `earn: Recompute` never opens a browser: the refresh is the whole of what there was to do. A refusal
 with a device-bound credential opens one browser in the site's profile, takes the credential it issues, and retries
