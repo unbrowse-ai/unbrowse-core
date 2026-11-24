@@ -18,6 +18,27 @@ pub fn build(b: *std.Build) void {
     art(b, exe.root_module);
     b.installArtifact(exe);
 
+    // Drop, the node's spotlight (drop/MODULE.md): its own program beside the window, which starts it. Linux for now.
+    // Its own process because it needs GTK 3 on X11 to place and keep its panel above other windows, and the
+    // window runs GTK 4.
+    const drop_on = target.result.os.tag == .linux;
+    const drop_nanoui = if (drop_on) dropNanoui(b, nanoui, target, optimize) else nanoui;
+    if (drop_on) {
+        // The window's own line to the node (signed owner commands, the node started when it's down): Drop uses it
+        // as is, so both sign requests the same way.
+        const node_api = b.createModule(.{ .root_source_file = b.path("src/api.zig"), .target = target, .optimize = optimize });
+        const drop = b.addExecutable(.{ .name = "unbrowse-drop", .root_module = b.createModule(.{
+            .root_source_file = b.path("drop/src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "nanoui", .module = drop_nanoui }, .{ .name = "node_api", .module = node_api } },
+        }) });
+        b.installArtifact(drop);
+        const run_drop = b.addRunArtifact(drop);
+        run_drop.addPassthruArgs();
+        b.step("drop", "Run Drop, the spotlight panel (opens it)").dependOn(&run_drop.step);
+    }
+
     // `zig build app`: Unbrowse.app in zig-out, for the Dock and Finder: the window and its icon.
     // `-Dversion=1.2.3` stamps the bundle; the release workflow passes the tag's version.
     const version = b.option([]const u8, "version", "The version Unbrowse.app reports (default 0.1.0)") orelse "0.1.0";
@@ -65,7 +86,22 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(tests);
     // With UNB_SNAP_DIR the run writes each test's frame there: the point of it, so it always runs.
     if (b.graph.environ_map.get("UNB_SNAP_DIR") != null) run_tests.has_side_effects = true;
-    b.step("test", "Run the tests").dependOn(&run_tests.step);
+    const test_step = b.step("test", "Run the tests");
+    test_step.dependOn(&run_tests.step);
+    if (drop_on) {
+        // Drop's timeline, state machine, view rule, and its panel drawn offscreen by ui.Tester.
+        const drop_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("drop/src/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "nanoui", .module = drop_nanoui }},
+        }) });
+        const run_drop_tests = b.addRunArtifact(drop_tests);
+        // With DROP_SNAP_DIR the run writes each state's frames there: always run.
+        run_drop_tests.has_side_effects = true;
+        test_step.dependOn(&run_drop_tests.step);
+        b.step("test-drop", "Run Drop's tests only").dependOn(&run_drop_tests.step);
+    }
     // `zig build test-bin`: the same tests as zig-out/bin/window-tests, unrun, for a coverage tool to run (coverage.yml).
     // Built by LLVM: kcov reads its line tables, not the ones Zig's own x86 backend writes.
     const tests_llvm = b.addTest(.{ .use_llvm = true, .root_module = b.createModule(.{
@@ -86,4 +122,22 @@ fn art(b: *std.Build, m: *std.Build.Module) void {
     inline for (.{ "neutral", "happy", "sleepy", "nervous", "surprised", "idea", "thinking", "proud", "determined" }) |mood| {
         m.addAnonymousImport("uni_" ++ mood, .{ .root_source_file = b.path("src/art/uni-" ++ mood ++ ".png") });
     }
+}
+
+/// nanoui as fetched, with the see-through clear Drop needs (drop/tools/patch_nanoui.zig), for Drop alone.
+fn dropNanoui(b: *std.Build, nanoui: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const tool = b.addExecutable(.{ .name = "patch-nanoui", .root_module = b.createModule(.{
+        .root_source_file = b.path("drop/tools/patch_nanoui.zig"),
+        .target = b.graph.host,
+    }) });
+    const patch = b.addRunArtifact(tool);
+    patch.addDirectoryArg(b.dependency("nanoui", .{ .target = target, .optimize = optimize }).path("src"));
+    const src = patch.addOutputDirectoryArg("nanoui-src");
+    return b.createModule(.{
+        .root_source_file = src.path(b, "nanoui.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "build_options", .module = nanoui.import_table.get("build_options").? }},
+    });
 }

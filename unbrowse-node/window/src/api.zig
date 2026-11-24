@@ -226,6 +226,30 @@ pub const Net = struct {
         return .{ .status = status, .body = got };
     }
 
+    /// One signed request that never starts the node (Drop, `drop/src/client.zig`): signed with the owner's token, or
+    /// with `agent_token` (an agent key the owner made) when given. Either way only once what listens on the port has
+    /// proved it is the owner's node. Status 0 when nothing answers.
+    pub fn once(n: *Net, a: std.mem.Allocator, method: std.http.Method, path: []const u8, body: ?[]const u8, agent_token: ?[]const u8) Reply {
+        var tbuf: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &tbuf);
+        const owner_token = switch (n.owner(&tbuf)) {
+            .ok => |t| t,
+            .no_token, .unreached => return .{ .status = 0, .body = &.{} },
+            .unproven => return said(a, 401, unproven_text),
+        };
+        const r = n.exchange(a, method, path, body, agent_token orelse owner_token) catch |e| switch (e) {
+            error.Unreachable => return .{ .status = 0, .body = &.{} },
+            error.Failed => {
+                var r = said(a, 0, "The node's answer couldn't be read.");
+                r.unread = true;
+                return r;
+            },
+            error.NotTheNodes => return said(a, 401, unproven_text),
+        };
+        n.up();
+        return r;
+    }
+
     /// A GET of `path` (a walk's picture): its body owned by `a`. Never starts
     /// the node; status 0 when it can't be reached, or what answered isn't it.
     pub fn get(n: *Net, a: std.mem.Allocator, path: []const u8) Reply {

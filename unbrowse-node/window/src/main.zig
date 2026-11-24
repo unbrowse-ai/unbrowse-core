@@ -10,6 +10,7 @@ const fmt = @import("fmt.zig");
 const App = @import("app.zig").App;
 const shell = @import("shell.zig");
 const links = @import("links.zig");
+const spotlight = @import("spotlight.zig");
 
 /// The window only ever speaks plain HTTP to 127.0.0.1.
 pub const std_options: std.Options = .{ .http_disable_tls = true };
@@ -111,6 +112,11 @@ pub fn main(init: std.process.Init) !void {
     try state.store.listen();
     state.refresh();
     links.listen(app, &state);
+    // Drop, the spotlight: Ctrl+Space from any app (Linux). It outlives the window; one runs at a time. Not for a
+    // window run hidden (`--nanoui-hidden`: checks and pictures, no owner at the screen).
+    var hidden = false;
+    for (args) |arg| hidden = hidden or std.mem.eql(u8, arg, "--nanoui-hidden");
+    if (!hidden) spotlight.start(init.io, net.exe_dir, net.dir, init.environ_map.get("UNB_NO_DROP"));
     // Linux and Windows hand a link to a new process as an argument; a Mac sends it to the running app.
     for (args) |arg| if (links.isLink(arg)) state.openLink(arg);
     try app.run();

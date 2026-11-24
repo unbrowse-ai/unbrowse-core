@@ -28,18 +28,18 @@ programs=$(find "$stage/tar" -mindepth 1 -maxdepth 1 -type d | head -n 1)
 pkg=$stage/pkg
 mkdir -p "$pkg/DEBIAN" "$pkg/opt/unbrowse" "$pkg/usr/bin" "$pkg/usr/share/applications" \
   "$pkg/usr/share/icons/hicolor/1024x1024/apps" "$pkg/usr/share/doc/unbrowse"
-for p in unbrowse-node unb agent-browser unbrowse-window; do
+for p in unbrowse-node unb agent-browser unbrowse-window unbrowse-drop; do
   test -f "$programs/$p" || { echo "package-linux-deb.sh: $tarball has no $p" >&2; exit 1; }
   install -m 0755 "$programs/$p" "$pkg/opt/unbrowse/$p"
 done
 install -m 0644 "$programs/README.md" "$pkg/usr/share/doc/unbrowse/README.md"
 # agent-browser stays in /opt/unbrowse: the node finds it there, and a PATH entry would shadow another agent-browser.
-for p in unbrowse-node unb unbrowse-window; do ln -s "/opt/unbrowse/$p" "$pkg/usr/bin/$p"; done
+for p in unbrowse-node unb unbrowse-window unbrowse-drop; do ln -s "/opt/unbrowse/$p" "$pkg/usr/bin/$p"; done
 install -m 0644 "$root/.github/installers/linux/unbrowse.desktop" "$pkg/usr/share/applications/unbrowse.desktop"
 install -m 0644 "$root/unbrowse-node/app/icons/icon.png" "$pkg/usr/share/icons/hicolor/1024x1024/apps/unbrowse.png"
 
 size=$(du -sk "$pkg" | cut -f1)
-# Recommends, which apt installs with the package: GTK 4 for the window, libsecret for the node's key in the desktop's
+# Recommends, which apt installs with the package: GTK 4 for the window, GTK 3 for Drop (the spotlight), libsecret for the node's key in the desktop's
 # keyring, and zenity or kdialog, the dialog the node asks its owner's yes in (a remote key, an agent's grant): without
 # one, those steps can only be done from a terminal.
 cat > "$pkg/DEBIAN/control" <<CONTROL
@@ -49,7 +49,7 @@ Architecture: $arch
 Maintainer: Unbrowse <hello@unbrowse.ai>
 Installed-Size: $size
 Depends: libc6 (>= 2.35)
-Recommends: libgtk-4-1, libsecret-1-0, zenity | kdialog
+Recommends: libgtk-4-1, libgtk-3-0, libsecret-1-0, zenity | kdialog
 Section: net
 Priority: optional
 Homepage: https://unbrowse.ai

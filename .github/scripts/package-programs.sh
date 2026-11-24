@@ -27,6 +27,8 @@ for p in "unbrowse-node/target/release/unbrowse-node" "unbrowse-node/target/rele
   "unbrowse-browser/cli/target/release/agent-browser" "unbrowse-node/window/zig-out/bin/unbrowse-window"; do
   cp "$root/$p$x" "$stage/$name/"
 done
+# Drop, the spotlight (Ctrl+Space): Linux only for now; the window starts it from beside itself.
+case $platform in linux-*) cp "$root/unbrowse-node/window/zig-out/bin/unbrowse-drop" "$stage/$name/" ;; esac
 chmod 0755 "$stage/$name"/*
 # The folder says how to start it: someone who downloads it has only what is inside.
 cat > "$stage/$name/README.md" <<README
@@ -40,6 +42,7 @@ Four programs. Each looks for the next beside itself, so keep them in this folde
 | \`unb$x\` | The node from a shell, for agents and scripts |
 | \`agent-browser$x\` | The browser the node learns from, also usable by hand |
 | \`unbrowse-window$x\` | The window: watches the node, makes agent keys, approves payments |
+$(case $platform in linux-*) echo '| `unbrowse-drop` | The spotlight: Ctrl+Space from any app; the window starts it. Needs GTK 3 and an X11 session (or Xwayland) |' ;; esac)
 
 ## Start
 
