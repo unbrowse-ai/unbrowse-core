@@ -337,6 +337,42 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
 
+    def test_a_closed_allow_list_takes_code_mode_away(self):
+        """2.x's base policy still offers `execute` (Code Mode) under an allow list: a skill-trigger session allowed
+        only Skill reached for it and died in three seconds (PR agent checks 45313379143, crate-version 0 of 2). A
+        closed set names the tools in hand, so `execute` is denied unless the list names it."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--allowedTools", "Skill"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            cfg = json.loads((d / "config.json").read_text())
+            rules = cfg["permissions"] if "permissions" in cfg else cfg.get("permission")
+            self.assertIn({"action": "execute", "resource": "*", "effect": "deny"}, rules, rules)
+            # A list that does name it keeps it.
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--allowedTools", "Skill,execute"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            cfg = json.loads((d / "config.json").read_text())
+            rules = cfg["permissions"] if "permissions" in cfg else cfg.get("permission")
+            self.assertNotIn({"action": "execute", "resource": "*", "effect": "deny"}, rules, rules)
+
+    def test_a_claude_bin_that_is_this_wrapper_runs_the_pinned_cli_not_itself(self):
+        """The bank and the PR's slice exec `CLAUDE_BIN` for every run, and in opencode mode that is this wrapper: in
+        claude mode it must run the pinned CLI, never itself, or the bank recurses until the job dies."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            pinned = fake(d, "claude", 'printf \'{"type":"result","result":"pinned"}\n\'\n')
+            tree = d / "repo" / ".github" / "tools" / "claude-cli" / "node_modules" / ".bin"
+            tree.mkdir(parents=True)
+            (tree / "claude").write_text("#!/bin/sh\nprintf '{\"type\":\"result\",\"result\":\"pinned\"}\n'\n")
+            (tree / "claude").chmod(0o755)
+            # The wrapper is the real script; its own path as CLAUDE_BIN must not be exec'd.
+            got = run({"CLAUDE_BIN": str(SCRIPT), "AGENT_CLI": "claude"}, ["-p", "x", "--output-format", "json"])
+            self.assertNotIn("RecursionError", got.stderr)
+            self.assertLess(len(got.stdout), 4000, got.stdout[:500])
+            self.assertIn("is not there", got.stderr,
+                          "with no pinned CLI beside the real script's checkout, it says so instead of running itself")
+
 
 if __name__ == "__main__":
     unittest.main()
