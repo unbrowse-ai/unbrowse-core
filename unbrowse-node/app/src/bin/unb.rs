@@ -8,6 +8,8 @@
 //!   unb tools [words] [--name <tool>] [--code <js> | --code -]
 //!                                           the node's route tools, one per site call: those the words find, one by
 //!                                           name, or what a JavaScript function over the whole list returns
+//!   unb mcp [--route-tools]                 the node as an MCP server over stdio; --route-tools (or UNBROWSE_ROUTE_TOOLS=1)
+//!                                           brings the node's route tools as a session reaches their sites
 //!   unb <tool> [name=value ...] [--fields <path,...>] [--help]
 //!                                           call a route tool by the name `unb tools` gave (`--help`: its inputs)
 //!   unb run <file | - | code> [--timeout-ms <ms>]
@@ -124,7 +126,7 @@ fn main() -> ExitCode {
         }
         let mcp = |base: &str, token: &str| match &over {
             Some((peer, addrs)) => mcp_peer(*peer, addrs.clone(), token),
-            None => mcp(base, token),
+            None => mcp(base, token, wants_route_tools(&args[1..])),
         };
         let token = match mcp_agent(&args[1..]) {
             // The owner's grant for that agent, and nothing else: `unb mcp` never asks the keystore itself.
@@ -158,24 +160,6 @@ fn main() -> ExitCode {
     if let Some(why) = text_on_command_line(&args) {
         eprintln!("{why}");
         return ExitCode::from(2);
-    }
-    // A route tool, by the name `unb tools` gave it: found by that name, then called as its route (`tools.cli`).
-    if let Some(name) = args.first().filter(|w| is_route_tool(w)) {
-        let http = client(WAIT);
-        if let Err(e) = proven(&http, &base, &token) {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-        return match route_tool(&base, &token, name, &args[1..]) {
-            Ok(v) => {
-                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                if failed(&v) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        };
     }
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
@@ -223,19 +207,6 @@ fn ask(base: &str, token: &str, req: Req) -> Result<Value, String> {
 fn is_route_tool(word: &str) -> bool {
     let Some((head, hash)) = word.rsplit_once('_') else { return false };
     hash.len() == 6 && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) && !head.is_empty() && head.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-
-/// A route tool called by its name: its entry from the node (`--help` answers that alone), then its route called with
-/// `name=value` inputs and `--fields`, as `unb call` calls it.
-fn route_tool(base: &str, token: &str, name: &str, args: &[String]) -> Result<Value, String> {
-    let found = ask(base, token, Req::Post("/v1/tools".into(), json!({ "name": name })))?;
-    let Some(tool) = found.pointer("/tools/0").cloned() else { return Ok(found) };
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        return Ok(tool);
-    }
-    let id = tool.pointer("/route/id").and_then(Value::as_str).ok_or_else(|| format!("the node named no route for {name}"))?;
-    let (_, _, inputs, fields) = parts(args);
-    ask(base, token, Req::Post(format!("/v1/routes/{id}/call"), json!({ "inputs": inputs, "fields": fields })))
 }
 
 /// `--peer <peer id>` and its `--addr`s (else UNBROWSE_NODE_ADDRS, split on commas and spaces): the node `unb mcp` speaks
@@ -376,7 +347,7 @@ async fn mcp_peer_one(
 /// token, and an answer goes back to the agent only when the node signed it. A request runs beside the others (a tool
 /// call can walk a page for minutes); `initialize` is waited for, since the session the node opens there goes with every
 /// message after it.
-fn mcp(base: &str, token: &str) -> ExitCode {
+fn mcp(base: &str, token: &str, route_tools: bool) -> ExitCode {
     use std::io::{BufRead, Write};
     use std::sync::{Arc, Mutex};
     let http = client(WAIT);
@@ -398,7 +369,8 @@ fn mcp(base: &str, token: &str) -> ExitCode {
         };
         let opens = message.get("method").and_then(Value::as_str) == Some("initialize");
         let relay = move || {
-            if let Some(answer) = mcp_one(&http, &base, &token, &message, &session) {
+            if let Some(answer) = mcp_one(&http, &base, &token, &message, &session, route_tools) {
+                list_changed(&answer).iter().for_each(|notice| say(&out, notice));
                 say(&out, &answer);
             }
         };
@@ -424,7 +396,24 @@ fn say(out: &std::sync::Mutex<std::io::Stdout>, message: &Value) {
 
 /// One MCP message relayed: the node's answer, the agent told why when there is none to give, or nothing for a
 /// notification.
-fn mcp_one(http: &reqwest::blocking::Client, base: &str, token: &str, message: &Value, session: &std::sync::Mutex<Option<String>>) -> Option<Value> {
+/// The header a relay that asked for route tools (`unb mcp --route-tools`) sends with every message (`tools.route-opt-in`).
+const ROUTE_TOOLS: (&str, &str) = ("unbrowse-routes", "tools");
+
+/// Where a node's answer names the route tools a call brought its session (`tools.surfaced-by-session`).
+const TOOLS_ADDED: &str = "/result/_meta/unbrowse~1tools_added";
+
+/// The notice a relay gives its client before an answer that brought route tools: the relay asks for JSON alone, so
+/// the node's own notice on an event stream never reaches it.
+fn list_changed(answer: &Value) -> Option<Value> {
+    answer.pointer(TOOLS_ADDED).and_then(Value::as_array).filter(|a| !a.is_empty()).map(|_| json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }))
+}
+
+/// Whether `unb mcp` was asked to bring the node's route tools (`--route-tools`, or `UNBROWSE_ROUTE_TOOLS=1`).
+fn wants_route_tools(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--route-tools") || std::env::var("UNBROWSE_ROUTE_TOOLS").is_ok_and(|v| v == "1")
+}
+
+fn mcp_one(http: &reqwest::blocking::Client, base: &str, token: &str, message: &Value, session: &std::sync::Mutex<Option<String>>, route_tools: bool) -> Option<Value> {
     let id = message.get("id").cloned().filter(|i| !i.is_null());
     let refuse = |why: String| id.clone().map(|id| json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32001, "message": why } }));
     if let Err(e) = proven(http, base, token) {
@@ -434,6 +423,7 @@ fn mcp_one(http: &reqwest::blocking::Client, base: &str, token: &str, message: &
     let held = session.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut extra = vec![RELAY_ACCEPT];
     extra.extend(held.as_deref().map(|s| ("mcp-session-id", s)));
+    extra.extend(route_tools.then_some(ROUTE_TOOLS));
     let answer = match signed_client::send(reqwest::Method::POST, &format!("{base}/mcp"), token, Some(&body), &extra, Some(WAIT)) {
         Ok(a) => a,
         Err(signed_client::Failed::Send(e)) => return refuse(unanswered(&e, base, WAIT)),
@@ -706,6 +696,15 @@ fn request_with(args: &[String], stdin: &mut dyn FnMut() -> Option<String>) -> O
             }
             Req::Post("/v1/tools".into(), json!({ "query": words.join(" "), "name": name, "code": code }))
         }
+        // A route tool by the name `unb tools` gave it (`tools.cli`): called as `unb call` calls a route, the name standing
+        // for its route (`tools.route-is-a-call`); `--help` is its entry.
+        Some(name) if is_route_tool(name) => match args[1..].iter().any(|a| a == "--help" || a == "-h") {
+            true => Req::Post("/v1/tools".into(), json!({ "name": name })),
+            false => {
+                let (_, _, inputs, fields) = parts(&args[1..]);
+                Req::Post(format!("/v1/routes/{name}/call"), json!({ "inputs": inputs, "fields": fields }))
+            }
+        },
         // A file of code, `-` for stdin, or the code itself on the command line.
         Some("run") if args.len() >= 2 => {
             let (mut code, mut timeout) = (Vec::new(), None::<u64>);
@@ -1436,6 +1435,17 @@ mod tests {
         assert_eq!(body["code"], "(t) => t.length");
         let Some(Req::Post(path, body)) = request_with(&a(&["run", "-", "--timeout-ms", "9000"]), &mut || Some("async () => 1".into())) else { panic!("run posts") };
         assert_eq!((path.as_str(), body["code"].as_str(), body["timeout_ms"].as_u64()), ("/v1/run", Some("async () => 1"), Some(9000)));
+        let Some(Req::Post(path, body)) = request(&a(&["hts_usitc_gov__reststop_search_982348", "keyword=copper", "--fields", "[].htsno"])) else { panic!("a route tool posts") };
+        assert_eq!((path.as_str(), body["inputs"]["keyword"].as_str(), body["fields"][0].as_str()), ("/v1/routes/hts_usitc_gov__reststop_search_982348/call", Some("copper"), Some("[].htsno")));
+        let Some(Req::Post(path, body)) = request(&a(&["hts_usitc_gov__reststop_search_982348", "--help"])) else { panic!() };
+        assert_eq!((path.as_str(), body["name"].as_str()), ("/v1/tools", Some("hts_usitc_gov__reststop_search_982348")));
+        let Some(Req::Post(_, body)) = request(&a(&["tools", "--code", "(t) => 1"])) else { panic!() };
+        assert_eq!(body["code"], "(t) => 1");
+        assert!(request(&a(&["tools", "--code"])).is_none(), "--code needs its code");
+        assert!(wants_route_tools(&a(&["--agent", "first", "--route-tools"])) && !wants_route_tools(&a(&["--agent", "first"])));
+        let brought = json!({ "jsonrpc": "2.0", "id": 3, "result": { "content": [], "_meta": { "unbrowse/tools_added": ["x_aaaaaa"] } } });
+        assert_eq!(list_changed(&brought), Some(json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" })));
+        assert_eq!(list_changed(&json!({ "jsonrpc": "2.0", "id": 4, "result": { "content": [] } })), None);
         let file = std::env::temp_dir().join(format!("unb-run-{}.js", std::process::id()));
         std::fs::write(&file, "async () => 2").unwrap();
         let Some(Req::Post(_, body)) = request(&a(&["run", file.to_str().unwrap()])) else { panic!() };
@@ -1679,7 +1689,7 @@ mod tests {
             accepts
         });
         let call = json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "unbrowse_whoami", "arguments": {}, "_meta": { "progressToken": 4 } } });
-        let said = mcp_one(&client(WAIT), &base, token, &call, &std::sync::Mutex::new(None)).unwrap();
+        let said = mcp_one(&client(WAIT), &base, token, &call, &std::sync::Mutex::new(None), false).unwrap();
         assert_eq!(said["result"]["content"][0]["text"], "done", "{said}");
         assert_eq!(node.join().unwrap(), vec!["application/json".to_string()]);
     }
@@ -1804,7 +1814,7 @@ mod tests {
         });
         let http = client(WAIT);
         let session = std::sync::Mutex::new(None);
-        let relay = |m: Value| mcp_one(&http, &base, TOKEN, &m, &session);
+        let relay = |m: Value| mcp_one(&http, &base, TOKEN, &m, &session, true);
         let init = relay(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })).unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "node");
         assert_eq!(session.lock().unwrap().as_deref(), Some("s-1"), "the session the node opened is kept");
@@ -1818,6 +1828,7 @@ mod tests {
         assert_eq!(posts.len(), 4);
         assert_eq!(posts.iter().map(|s| s.headers.get("mcp-session-id").map(String::as_str)).collect::<Vec<_>>(), [None, Some("s-1"), Some("s-1"), Some("s-1")], "the session goes with every message after the first");
         assert!(posts.iter().all(|s| s.headers.get("accept").map(String::as_str) == Some("application/json")), "the relay asks for JSON alone");
+        assert!(posts.iter().all(|s| s.headers.get("unbrowse-routes").map(String::as_str) == Some("tools")), "a relay asked for route tools asks with every message");
     }
 
     /// A node that can't prove who it is, or answers a message with a refusal it didn't sign, is told to the agent as that:
@@ -1825,7 +1836,7 @@ mod tests {
     #[test]
     fn the_relay_sends_nothing_to_a_node_that_is_not_the_tokens_and_hides_an_unsigned_refusal() {
         let http = client(WAIT);
-        let ask_for = |base: &str| mcp_one(&http, base, TOKEN, &json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list" }), &std::sync::Mutex::new(None)).unwrap();
+        let ask_for = |base: &str| mcp_one(&http, base, TOKEN, &json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list" }), &std::sync::Mutex::new(None), false).unwrap();
         let (base, node) = fake_node(TOKEN, 1, |_| Say::Plain(200, r#"{"agents":[]}"#.into()));
         let said = ask_for(&base);
         assert!(said["error"]["message"].as_str().unwrap().contains("isn't the node this agent's token is for"), "{said}");

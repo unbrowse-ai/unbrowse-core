@@ -561,6 +561,10 @@ mod tests {
         let r = route("a", "search", "/api/search?keyword={keyword}", &["keyword"], 1);
         let call = as_call(&r, &json!({ "keyword": "lamp", "fields": ["items[].name"], "session": "mcp:abc" }));
         assert_eq!(call, json!({ "route_id": "a", "inputs": { "keyword": "lamp" }, "fields": ["items[].name"] }));
+        let mut upload = route("u", "upload a file", "/api/upload", &["doc"], 1);
+        upload.inputs[0].file = true;
+        let e = entry(&of(vec![upload])[0]);
+        assert_eq!(e["inputs"][0]["file"], json!(true), "a file input says so in the catalog: {e}");
         let listed = listed(&of(vec![r])[0]);
         assert_eq!(listed["inputSchema"]["required"], json!(["keyword"]));
         assert_eq!(listed["annotations"]["readOnlyHint"], json!(true));

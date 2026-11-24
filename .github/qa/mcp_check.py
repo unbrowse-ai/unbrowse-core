@@ -305,6 +305,17 @@ def shoot(mcp, chrome, shots, step, saved):
     return None, None, why or "no page to picture and no browser"
 
 
+def listed_with_route_tools(command, env):
+    """The tools a relay started as `command` is listed, or none when it gave no list."""
+    mcp = Mcp(command, env)
+    try:
+        mcp.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "mcp_check", "version": "1"}})
+        mcp.notify("notifications/initialized")
+        return (mcp.request("tools/list").get("result") or {}).get("tools") or []
+    finally:
+        mcp.close()
+
+
 def contract(mcp, steps):
     init = mcp.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "mcp_check", "version": "1"}})
     info = (init.get("result") or {})
@@ -500,6 +511,8 @@ def main(argv=None):
         for card in shots.glob(".*.html"):
             card.unlink()
     (args.out / "tools.json").write_text(json.dumps(tools, indent=2) + "\n")
+    # What a relay that asked for route tools is shown (`unb mcp --route-tools`): the skill may name those tools too.
+    (args.out / "tools-route-tools.json").write_text(json.dumps(listed_with_route_tools([args.unb, "mcp", "--route-tools"], env), indent=2) + "\n")
     fixed += schemas.fixed()
     result = {"pass": all(s["pass"] for s in steps), "steps": steps, "fixed": fixed, "schemas": schemas.why_not or "every successful reply checked against agent-api.json"}
     (args.out / "mcp-check.json").write_text(json.dumps(result, indent=2) + "\n")

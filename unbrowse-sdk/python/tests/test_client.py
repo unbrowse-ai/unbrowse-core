@@ -233,6 +233,22 @@ class ClientTest(unittest.TestCase):
     def node(self):
         return UnbrowseNode(token=TOKEN, base_url=self.base + "/")
 
+    def test_tools_and_run_send_what_they_were_given_and_nothing_else(self):
+        """tools() sends the words, a name or code, whichever is given; run() sends its code and a timeout when one is."""
+        n = self.node()
+        for kwargs, body in [({"query": "duty"}, {"query": "duty"}), ({"name": "hts__search_aaaaaa"}, {"name": "hts__search_aaaaaa"}), ({"code": "(t) => t.length"}, {"code": "(t) => t.length"})]:
+            try:
+                n.tools(**kwargs)
+            except Exception:
+                pass
+            self.assertEqual((last()["url"].split("?")[0].endswith("/v1/tools"), last()["body"]), (True, body))
+        for args, body in [((("async () => 1",), {}), {"code": "async () => 1"}), ((("async () => 2",), {"timeout_ms": 9000}), {"code": "async () => 2", "timeout_ms": 9000})]:
+            try:
+                n.run(*args[0], **args[1])
+            except Exception:
+                pass
+            self.assertEqual(last()["body"], body)
+
     def test_reads_the_token_and_address_from_the_environment(self):
         env = {"UNBROWSE_NODE": self.base, "UNBROWSE_AGENT_TOKEN": TOKEN}
         old = {k: os.environ.get(k) for k in env}

@@ -127,7 +127,7 @@ jobs:
       - name: Skills against the node's tools
         id: skills
         continue-on-error: true
-        run: python3 .github/qa/skill_check.py --tools "$RUNNER_TEMP/check/tools.json" --out "$RUNNER_TEMP/check"
+        run: python3 .github/qa/skill_check.py --tools "$RUNNER_TEMP/check/tools.json" --tools "$RUNNER_TEMP/check/tools-route-tools.json" --out "$RUNNER_TEMP/check"
       - name: The window, on this node
         id: window
         continue-on-error: true

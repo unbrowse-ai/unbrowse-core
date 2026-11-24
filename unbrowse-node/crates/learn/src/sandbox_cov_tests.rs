@@ -243,3 +243,41 @@ fn a_run_that_garbles_a_line_and_keeps_talking_does_not_hold_the_call_for_ever()
     let got = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("converse returned");
     assert_eq!(got, None);
 }
+
+/// A run's call of the node's tools (`tools.code-mode`) is answered by the run's tool line with its value or why not,
+/// refused where the run has no tool line, and refused past the most one run makes, each reply under the call's id.
+#[test]
+fn a_runs_tool_calls_are_answered_by_its_line_refused_without_one_and_past_the_most() {
+    let dir = a_dir("tools");
+    let said = dir.join("said");
+    let ask = |id: u32, name: &str| format!("echo '{{\"t\":\"tool\",\"id\":{id},\"req\":{{\"name\":\"{name}\",\"args\":{{\"q\":\"x\"}}}}}}'; read reply; echo \"$reply\" >> '{}'", said.display());
+    let script = format!("echo '{{\"t\":\"ready\"}}'; {}; {}; echo '{{\"t\":\"done\",\"out\":\"fin\"}}'", ask(1, "shop__search"), ask(2, "nothing"));
+    let mut asked = Vec::new();
+    let mut line = |name: &str, args: &serde_json::Value| -> Result<serde_json::Value, String> {
+        asked.push((name.to_string(), args.clone()));
+        if name == "shop__search" { Ok(json!({ "items": [1] })) } else { Err(format!("no tool {name}")) }
+    };
+    assert_eq!(converse(&mut a_run(&script), None, Some(&mut line), None, limits(20_000, 20_000)), Some("fin".to_string()));
+    let replies: Vec<serde_json::Value> = std::fs::read_to_string(&said).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(replies, [json!({ "id": 1, "ok": true, "value": { "items": [1] } }), json!({ "id": 2, "ok": false, "error": "no tool nothing" })]);
+    assert_eq!(asked, [("shop__search".to_string(), json!({ "q": "x" })), ("nothing".to_string(), json!({ "q": "x" }))]);
+
+    let _ = std::fs::remove_file(&said);
+    let script = format!("echo '{{\"t\":\"ready\"}}'; {}; echo '{{\"t\":\"done\",\"out\":\"fin\"}}'", ask(3, "shop__search"));
+    assert_eq!(converse(&mut a_run(&script), None, None, None, limits(20_000, 20_000)), Some("fin".to_string()));
+    let reply: serde_json::Value = serde_json::from_str(std::fs::read_to_string(&said).unwrap().trim()).unwrap();
+    assert_eq!(reply, json!({ "id": 3, "ok": false, "error": "this run calls no tools" }));
+
+    let _ = std::fs::remove_file(&said);
+    let many = format!("echo '{{\"t\":\"ready\"}}'; i=0; while [ $i -le {TOOL_CALLS_MAX} ]; do echo \"{{\\\"t\\\":\\\"tool\\\",\\\"id\\\":$i,\\\"req\\\":{{\\\"name\\\":\\\"shop__search\\\"}}}}\"; read reply; i=$((i+1)); done; echo \"$reply\" > '{}'; echo '{{\"t\":\"done\",\"out\":\"fin\"}}'", said.display());
+    let mut calls = 0;
+    let mut counted = |_: &str, _: &serde_json::Value| -> Result<serde_json::Value, String> {
+        calls += 1;
+        Ok(json!(calls))
+    };
+    assert_eq!(converse(&mut a_run(&many), None, Some(&mut counted), None, limits(20_000, 20_000)), Some("fin".to_string()));
+    let last: serde_json::Value = serde_json::from_str(std::fs::read_to_string(&said).unwrap().trim()).unwrap();
+    assert_eq!(last["error"], json!(format!("the code made more than {TOOL_CALLS_MAX} calls in one run")), "{last}");
+    assert_eq!(calls, TOOL_CALLS_MAX, "the line answers the most a run makes, and no more");
+    let _ = std::fs::remove_dir_all(&dir);
+}
