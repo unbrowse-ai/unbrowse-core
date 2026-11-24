@@ -7684,7 +7684,12 @@ fn learn_from_flow(
     route.given = session.actions.iter().filter(|a| within(a.t) && a.gives_a_value()).filter_map(|a| a.field.clone().or_else(|| a.selector.clone())).collect();
     // The owner's own session gave them, not a caller's word: the route is held to the fragment guard's sources.
     route.session_gave = !route.given.is_empty();
-    if goal.is_none_or(|g| g.trim().is_empty()) {
+    // The route is named for the agent's goal only when something tied it to the goal: it sent what was typed, or the
+    // decision model said it answers it. The rule's pick is the page's best call by score and by the goal's words, which
+    // a feed the page polls by itself can match: named for the goal, it would answer that goal from then on. It is named
+    // from its own call, as with no goal stated.
+    let tied_to_the_goal = matches!(by, "what was typed" | "the decision model");
+    if goal.is_none_or(|g| g.trim().is_empty()) || !tied_to_the_goal {
         route.what = name_of(target, route.write);
     }
     Ok(Outcome::Route { route, by, notes, at: session.time_of(index), carries_page, secrets })
@@ -13206,6 +13211,40 @@ $(document).ready(function() {
         let Outcome::Route { route, by, carries_page, .. } = learn_from_session(&session, "shop.example", None, 9.9, 9.9, 19.9, "w", &no_eye, None).unwrap() else { panic!() };
         assert_eq!((by, carries_page, route.method.as_str()), ("the rule", true, "GET"));
         assert_eq!(route.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["q"]);
+    }
+
+    /// A call kept from a page that was only read is named for the agent's goal only when something tied it to that
+    /// goal: the decision model said it answers it, or it sent what was typed. The rule's pick, by score and the goal's
+    /// words, is the page's call and is named from its own request. A chart page polls a news feed by itself, carrying
+    /// the page's symbol; the agent clicked about and nothing it did sent anything. Kept under "compile a strategy
+    /// source and add it to the chart", every later ask for that goal was answered with the news.
+    #[test]
+    fn a_call_the_goal_never_picked_is_not_named_for_it() {
+        let line = |t: f64, kind: &str, url: &str, mime: &str, body: &str| {
+            format!(
+                r#"{{"type":"exchange","t":{t},"resourceType":"{kind}","entry":{{"_resourceType":"{kind}","request":{{"method":"GET","url":"{url}","headers":[]}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"{mime}","text":{}}}}}}}}}"#,
+                serde_json::to_string(body).unwrap()
+            )
+        };
+        let page = "<html><title>BTCUSDT chart</title><body><div id=chart></div></body></html>";
+        let feed = r#"{"items":[{"title":"Bitcoin slips below 60k","source":"Wire One","symbols":["BINANCE:BTCUSDT"],"place":"chart"},{"title":"ETF flows turn negative","source":"Wire Two","symbols":["BINANCE:BTCUSDT"],"place":"chart"},{"title":"Miners sell into weakness","source":"Wire One","symbols":["BINANCE:BTCUSDT"],"place":"chart"}]}"#;
+        let news = "https://news.chart.example/public/news?symbol=BINANCE%3ABTCUSDT&client=chart";
+        let log = [
+            r#"{"type":"action","t":1.0,"action":"navigate","value":"https://www.chart.example/chart/?symbol=BINANCE%3ABTCUSDT&interval=240"}"#.to_string(),
+            line(1.5, "Document", "https://www.chart.example/chart/?symbol=BINANCE%3ABTCUSDT&interval=240", "text/html", page),
+            line(2.0, "Fetch", news, "application/json", feed),
+            r#"{"type":"action","t":5.0,"action":"click","selector":"e93"}"#.to_string(),
+            r#"{"type":"action","t":6.0,"action":"press","value":"Escape"}"#.to_string(),
+            line(8.0, "Fetch", news, "application/json", feed),
+        ]
+        .join("\n");
+        let session = browsed_session(&log).unwrap();
+        let goal = "compile a strategy source and add it to the chart";
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "chart.example", Some(goal), 0.0, 0.0, 9.0, "w", &no_eye, None).unwrap() else { panic!("the page's call is still kept") };
+        assert_eq!(by, "the rule");
+        assert_eq!(route.path.split('?').next().unwrap(), "/public/news");
+        assert_ne!(route.what, goal, "the rule's pick is named for a goal nothing tied it to");
+        assert_eq!(route.what, name_of(&session.trace.exchanges[session.trace.exchanges.iter().position(|e| e.url.path() == "/public/news").unwrap()], route.write));
     }
 
     /// A page that was only read is answered by the call that holds what was read off it, not by the page's own
