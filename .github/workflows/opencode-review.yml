@@ -157,6 +157,7 @@ jobs:
       - name: Install the pinned opencode CLI
         if: steps.plan.outputs.act == 'true'
         run: |
+          ls -la .github/tools/opencode || true; git sparse-checkout list || true; git config --get core.sparseCheckout || true; git log -1 --format=%H; git ls-files .github/tools | head
           npm ci --no-audit --no-fund --loglevel=error --ignore-scripts --prefix .github/tools/opencode
           node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs
           .github/tools/opencode/node_modules/.bin/opencode --version
