@@ -25,7 +25,9 @@ same lines streaming, tool calls included), so every reader of it (`qa/costs.py`
                                              that action with the pattern for its resource. MCP tools are
                                              `<server>_<tool>` in 2.x, `<server>_*` for a whole server. `write` and
                                              `edit`/`patch` share 2.x's `edit` action.
-                        --mcp-config         `mcp.servers`, the shape 2.x reads; each server's tools are queried
+                        --mcp-config         `mcp.servers`, the shape 2.x reads, in a config of the run's own
+                                             (`OPENCODE_CONFIG`, never the shared checkout), asked through a private
+                                             server (`--standalone`); each server's tools are queried
                                              (tools/list) for the init event, so a run whose server never answered
                                              says so instead of claiming the tools.
                         --strict-mcp-config  a home of its own for the child, so a global config's servers, skills
@@ -34,7 +36,11 @@ same lines streaming, tool calls included), so every reader of it (`qa/costs.py`
                         --no-session-persistence   `--archived`, so a CI run stays out of the list.
                         --setting-sources project   the project config is read anyway.
                         --model              a name with a provider (`provider/model`) is carried over; a bare Claude
-                                             alias (`sonnet`) is Claude's vocabulary and becomes AGENT_MODEL.
+                                             alias (`sonnet`) is Claude's vocabulary and becomes AGENT_MODEL, and the
+                                             log and the job summary say so. A Claude model is refused outright:
+                                             Claude runs through Claude Code only, never opencode (Steve's rule, 24
+                                             Nov 2026, UNB-248). No AGENT_MODEL falls back to DEFAULT_MODEL, said
+                                             the same way, and a flash model is named as one wherever it came from.
 
                         The stream is the readers' shape: `system/init` with the tools in hand, `assistant` with
                         `text` and `tool_use` blocks, `user` with `tool_result` blocks, then `result`. An event this
@@ -56,7 +62,10 @@ import tempfile
 import time
 
 BILLED_TOKENS_DEFAULT = 2_000_000
-DEFAULT_MODEL = "opencode-go/deepseek-v4.1-flash"
+# The repository variable AGENT_MODEL names the same model; a run without it says it fell back here (UNB-248: 23-24 Nov
+# 2026 QA ran on a flash model nobody had chosen for it).
+DEFAULT_MODEL = "opencode-go/deepseek-v4-pro"
+CLAUDE_FAMILIES = ("claude", "sonnet", "opus", "haiku", "fable")
 
 # Claude's tool name to opencode 2.x's permission action. 2.x folds write and patch into `edit`, calls bash `shell`
 # and task `subagent`; a name it doesn't know is carried as its own action.
@@ -210,11 +219,11 @@ def mcp_servers(args: dict) -> dict:
         raise SystemExit(f"agent_cli: --mcp-config {args['mcp']} is not an MCP config ({e})")
 
 
-def opencode_config(args: dict, workspace: str, servers: dict) -> str | None:
-    """The `opencode.json` this run needs, in the checkout unless the checkout has one of its own."""
-    path = os.path.join(workspace, "opencode.json")
-    if os.path.exists(path):
-        return None  # the repository's own config is the repository's business
+def opencode_config(args: dict, servers: dict) -> str:
+    """The config this run needs, in a folder of its own, handed to the child as `OPENCODE_CONFIG`. Runs side by side
+    share the checkout they run in, so a config written there is another run's, or gone once the run that wrote it
+    ends (the gate's slice runs three clients at once: they came up with no MCP tool at all, PR agent checks
+    45328727914). The checkout's own `opencode.json`, if it has one, is still read by the child as its project config."""
     cfg: dict = {"update": "disable", "snapshots": False, "formatter": False}
     cfg["mcp"] = {"servers": {
         name: {"type": "local", "command": [d["command"], *d.get("args", [])],
@@ -224,6 +233,7 @@ def opencode_config(args: dict, workspace: str, servers: dict) -> str | None:
     permission = rules(args)
     if permission:
         cfg["permissions"] = permission
+    path = os.path.join(tempfile.mkdtemp(prefix="agent-cli-config-"), "opencode.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
         f.write("\n")
@@ -282,19 +292,66 @@ def claude_name(tool: str, servers: dict) -> str:
     return CLAUDE_NAME.get(tool, tool)
 
 
-def run_opencode(args: dict, workspace: str) -> int:
-    model = args["model"] or os.environ.get("AGENT_MODEL") or DEFAULT_MODEL
+def is_claude(model: str) -> bool:
+    """A Claude model by any provider's name for it: `anthropic/…`, `opencode/claude-sonnet-5-5`, `openrouter/anthropic/…`."""
+    parts = model.strip().lower().split("/")
+    return "anthropic" in parts[:-1] or any(f in parts[-1] for f in CLAUDE_FAMILIES)
+
+
+def pick_model(asked: str | None, env: dict) -> tuple[str, list[str]]:
+    """The model opencode runs, and a line for each way it differs from what was asked. Refuses a Claude model."""
+    notes: list[str] = []
+    switch = (env.get("AGENT_MODEL") or "").strip()
+    if asked and "/" in asked:
+        model, source = asked, "--model"
+    else:
+        if switch:
+            model, source = switch, "AGENT_MODEL"
+        else:
+            model, source = DEFAULT_MODEL, "DEFAULT_MODEL"
+            notes.append(f"AGENT_MODEL is not set: fell back to agent_cli.py's DEFAULT_MODEL {DEFAULT_MODEL}")
+        if asked:
+            # A bare alias (`sonnet`, `opus`) is Claude's vocabulary; the model on opencode is the one the switch names.
+            notes.append(f"--model {asked} is a Claude alias: opencode runs {model} ({source}) instead")
     if "/" not in model:
-        # A bare alias (`sonnet`, `opus`) is Claude's vocabulary; the model on opencode is the one the switch names.
-        model = os.environ.get("AGENT_MODEL") or DEFAULT_MODEL
+        raise Refused(f"{model} ({source}) names no provider; opencode needs provider/model")
+    if is_claude(model):
+        raise Refused(f"{model} ({source}) is a Claude model. Claude models run through Claude Code only "
+                      "(AGENT_CLI=claude), never through opencode")
+    if "flash" in model.lower():
+        notes.append(f"{model} ({source}) is a flash model")
+    return model, notes
+
+
+class Refused(Exception):
+    pass
+
+
+def announce(lines: list[str]) -> None:
+    """To the log (stderr: stdout is the answer file in CI) as warnings, and to the job summary."""
+    for line in lines:
+        print(f"::warning::agent_cli: {line}", file=sys.stderr, flush=True)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary and lines:
+        with open(summary, "a", encoding="utf-8") as f:
+            f.writelines(f"- agent_cli: {line}\n" for line in lines)
+
+
+def run_opencode(args: dict, workspace: str) -> int:
+    model, notes = pick_model(args["model"], os.environ)
+    print(f"agent_cli: opencode runs {model}", file=sys.stderr, flush=True)
+    announce(notes)
     prompt = args["prompt"] if not args["system"] else f"{args['system']}\n\n{args['prompt']}"
     servers = mcp_servers(args)
-    written = opencode_config(args, workspace, servers)
-    argv = ["opencode", "run", "--format", "json", "-m", model, "--archived", prompt]
+    written = opencode_config(args, servers)
+    # A private server (`--standalone`): 2.x otherwise serves every run on the machine from one background service,
+    # and a run gets what that service holds.
+    argv = ["opencode", "--standalone", "run", "--format", "json", "-m", model, "--archived", prompt]
     permission = rules(args)
     if not permission:
         argv.insert(-1, "--auto")
     env = dict(os.environ)
+    env["OPENCODE_CONFIG"] = written
     home = None
     if "--strict-mcp-config" in args["passive"]:
         # Only the MCP servers given: a global config's servers, skills and plugins don't leak in. The model's key
@@ -394,11 +451,7 @@ def run_opencode(args: dict, workspace: str) -> int:
             stopped = f"the model CLI answered an error: {last_error}"
     finally:
         release(lock)
-        if written:
-            try:
-                os.remove(written)
-            except OSError:
-                pass
+        shutil.rmtree(os.path.dirname(written), ignore_errors=True)
         if home:
             shutil.rmtree(home, ignore_errors=True)
     if stopped:
@@ -412,7 +465,7 @@ def run_opencode(args: dict, workspace: str) -> int:
         "num_turns": turns,
         "duration_ms": int((time.time() - started) * 1000),
         "usage": usage,
-        "agent_cli": {"cli": "opencode", "model": model, "said": said[-6:]},
+        "agent_cli": {"cli": "opencode", "model": model, "fallback": notes, "said": said[-6:]},
     }
     print(json.dumps(result), flush=True)
     return 0 if stopped is None else 1
@@ -448,6 +501,16 @@ def release(lock) -> None:
 
 
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["--which-model"]:
+        # For a workflow that runs opencode itself (opencode-review.yml): the same choice and the same refusal.
+        try:
+            model, notes = pick_model(argv[1] if len(argv) > 1 else None, os.environ)
+        except Refused as e:
+            print(f"::error::agent_cli: refused: {e}", file=sys.stderr)
+            return 2
+        announce(notes)
+        print(model)
+        return 0
     if (os.environ.get("AGENT_CLI") or "claude") == "claude":
         real = claude_bin()
         if not os.access(real, os.X_OK):
@@ -461,7 +524,11 @@ def main(argv: list[str]) -> int:
     if not shutil.which("opencode"):
         print("agent_cli: AGENT_CLI=opencode but no `opencode` on PATH", file=sys.stderr)
         return 127
-    return run_opencode(args, workspace)
+    try:
+        return run_opencode(args, workspace)
+    except Refused as e:
+        print(f"::error::agent_cli: refused: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
