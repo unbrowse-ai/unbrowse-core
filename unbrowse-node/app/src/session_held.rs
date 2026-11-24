@@ -85,6 +85,20 @@ fn a_dotted_name(v: &str) -> bool {
     labels.len() >= 2 && labels.iter().all(|l| !l.is_empty() && l.split('-').all(part))
 }
 
+/// Whether a value, read as itself and with its address escapes undone, carries nothing a visitor was issued: shorter
+/// than [`SHORTEST`] (`%7B%7D` is `{}`), a site's setting ([`a_setting`]), a dotted name ([`a_dotted_name`]) or a
+/// cookie's domain written as one (`.allrecipes.com`, RFC 6265's leading dot), or a page's path of plain words under
+/// [`ANYWHERE`] (`/pricing`, `/en/help`, the page a visitor landed on). Cookies hold each (UNB-300), and each took the
+/// same text out of every answer that said it.
+fn carries_nothing(v: &str) -> bool {
+    let d = percent_encoding::percent_decode_str(v.trim()).decode_utf8_lossy().into_owned();
+    let page_path = |p: &str| {
+        p.len() > 1 && p.chars().count() < ANYWHERE && p.starts_with('/') && p[1..].split('/').all(|s| s.is_empty() || a_setting(s)) && p[1..].split('/').any(|s| !s.is_empty())
+    };
+    let nothing = |x: &str| x.chars().count() < SHORTEST || a_setting(x) || a_dotted_name(x.strip_prefix('.').unwrap_or(x)) || page_path(x);
+    nothing(v.trim()) || nothing(&d)
+}
+
 /// The most layers the mask is kept in ([`layered`]): each is read once for every text of an answer.
 const LAYERS_MOST: usize = 12;
 /// A build of at least twice this many values is split, each part built on a thread of its own ([`Layer::several`]).
@@ -137,7 +151,7 @@ impl Layer {
         values.dedup();
         let (mut anywhere, mut whole): (Vec<(String, u32)>, Vec<(String, u32)>) = (Vec::new(), Vec::new());
         for (i, v) in values.iter().enumerate() {
-            if v.trim().is_empty() || unbrowse_learn::slots::bound_by_key(v) || v.chars().count() < SHORTEST || a_setting(v) || a_dotted_name(v) {
+            if v.trim().is_empty() || unbrowse_learn::slots::bound_by_key(v) || carries_nothing(v) {
                 continue;
             }
             let long = v.chars().count() >= ANYWHERE;
@@ -720,6 +734,20 @@ mod tests {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode("xx Zq9xSessionToken77 yy");
         assert!(held.text(&b64).contains("{session}"), "a long value inside base64 is still masked: {b64}");
+    }
+
+    /// A cookie that holds nothing a visitor was issued is left alone however it is written: an empty record
+    /// percent-encoded (`%7B%7D`, `{}`), the page a visitor landed on (`/pricing`), the domain a cookie is scoped to
+    /// (`.allrecipes.com`). Lewis's node held each in a jar, and the node's own list of routes read `variables={session}`,
+    /// `path: {session}` and `site: www{session}` (UNB-300). A path or a value that reads as a token is still masked.
+    #[test]
+    fn a_cookie_that_holds_a_page_a_domain_or_nothing_is_left_in_its_answers() {
+        let held = Held::of(["%7B%7D", "/pricing", "/singapore", ".allrecipes.com", "/aB3xZ9kQ", "Zq9xSessionToken77"].map(String::from)).unwrap();
+        for said in ["/graphql?variables=%7B%7D&extensions=%7B%7D", "/pricing", "/singapore/{path[1]}", "www.allrecipes.com"] {
+            assert_eq!(held.text(said), said);
+        }
+        assert_eq!(held.text("/aB3xZ9kQ"), "{session}", "a path that reads as a token is still masked");
+        assert_eq!(held.text("t=Zq9xSessionToken77"), "t={session}");
     }
 
     /// The words a call asked with are its goal, its address and the pieces of it, its inputs, a batch's pages, a query,
