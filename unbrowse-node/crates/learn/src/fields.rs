@@ -171,12 +171,19 @@ fn field_key(key: &str) -> String {
 /// only their wrapping (each a `status`, a `requestId`, timestamps and a `data` that is another thing every time: a
 /// page's menus, its footer, its results): read as records, the cache stood as the answer's main list, credited with
 /// every field of every answer in it, and a search handed back the page's menu links in place of its results.
+///
+/// A member that holds nothing (`{}`) says nothing of the members' shape: likeness is read among the members that hold
+/// something, five or more of them. Measured against an empty first member, every member read as alike, and a page's
+/// sections under one object (where to watch, its teams, its menus, its scoreboard) stood as records.
 fn keyed_records(map: &Map<String, Value>) -> bool {
     let records: Vec<&Map<String, Value>> = map.values().filter_map(Value::as_object).collect();
     if records.len() < 5 || records.len() * 5 < map.len() * 4 {
         return false;
     }
-    let held: Vec<std::collections::BTreeSet<String>> = records.iter().take(RECORDS_READ).map(|r| held_paths(r)).collect();
+    let held: Vec<std::collections::BTreeSet<String>> = records.iter().filter(|r| !r.is_empty()).take(RECORDS_READ).map(|r| held_paths(r)).collect();
+    if held.len() < 5 {
+        return false;
+    }
     // Alike when more than half of what the two hold between them is held by both, or when one holds nothing the other
     // doesn't (a record with its optional fields left out).
     let first = &held[0];
@@ -468,7 +475,8 @@ fn keys(path: &str) -> Vec<&str> {
 /// 8: a goal for one thing hands back the thing's own record, not the richest list beside it (2026-11-25).
 /// 9: release reads keep fields whose names and values carry a release version (2026-11-26).
 /// 10: deep record fields include requested text and handles.
-pub const DEFAULTS_RULE: u32 = 10;
+/// 11: a member that holds nothing makes no object records keyed by value, and a list the goal names answers first (UNB-300).
+pub const DEFAULTS_RULE: u32 = 11;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
 /// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the
@@ -822,7 +830,16 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     // list on the way down to them says the search back.
     let says_back = |f: &Field| !asked.is_empty() && f.whole.as_deref().or(f.example.as_deref()).is_some_and(|e| asked.iter().any(|a| e.to_lowercase().contains(a.as_str())));
     let saying: std::collections::HashSet<&str> = usable.iter().filter(|f| says_back(f)).flat_map(|f| lists_on_the_way(&f.path)).collect();
-    let main_list = richest_list_of(&usable, Some(&saying)).or_else(|| richest_list(&usable));
+    // Of those, a list whose records hold a field the goal names, by a key anywhere inside them (a game's `gameOdds`, for
+    // "game scores"), before a richer one that holds none: a scoreboard's 26 seasons said the league back as well as its
+    // three games did, and outweighed them.
+    let named_in: std::collections::HashSet<&str> = fields
+        .iter()
+        .filter(|f| !in_a_menu(f) && wanted.iter().any(|w| names(&f.path, &w.word)))
+        .flat_map(|f| lists_on_the_way(&f.path))
+        .filter(|l| saying.contains(l))
+        .collect();
+    let main_list = richest_list_of(&usable, Some(&named_in)).or_else(|| richest_list_of(&usable, Some(&saying))).or_else(|| richest_list(&usable));
     // A look the goal asks for is the record's own: the nearest such field to the record's top, a list on the way
     // counted as a step down. A record's parts (each artist's pictures, each presale's start and end) have that look
     // too, and taken with it they filled the reply, which was then cut short of the records the page lists.
@@ -1349,6 +1366,41 @@ mod tests {
         }
     }
 
+    /// An answer cut from a walk (`tests/fixtures/answers`).
+    fn answer_cut(name: &str) -> Value {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/answers").join(name)).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// A page's state that keeps its sections under one object (`content`: where to watch, its teams, its menus, its
+    /// scoreboard), the first of them empty (`wheretowatchmenu: {}`), is the page's sections, not records keyed by value.
+    /// An empty member holds nothing, so it says nothing of the members' shape: measured against it, every member read
+    /// as alike, and the reply for "NBA game scores" led with the league's divisions. Read as sections, the richest list
+    /// that says the league back is the 26 seasons the page lets one pick: the games (`scoreboard.evts[]`) are the list
+    /// whose records hold a field the goal names (`gameOdds`), and they come back first, each with its teams. Steve,
+    /// UNB-300; a cut of the scoreboard page's state as the route read it.
+    #[test]
+    fn an_empty_member_never_makes_a_pages_sections_records() {
+        let answer = answer_cut("scoreboard-page-state.json");
+        let all = paths(&answer);
+        assert!(!all.iter().any(|f| f.path.starts_with("state.page.content{}")), "{:?}", all.iter().take(5).map(|f| &f.path).collect::<Vec<_>>());
+        let chosen = defaults_on(&all, "NBA game scores", &["nba".into(), "scoreboard".into()], "https://www.espn.com/nba/scoreboard");
+        let games = |p: &String| p.starts_with("state.page.content.scoreboard.evts[].");
+        assert!(chosen.first().is_some_and(games), "the games first: {chosen:?}");
+        assert!(chosen.iter().any(|p| p.ends_with("competitors[].displayName")), "each game's teams: {chosen:?}");
+        // The seasons the page lets one pick from say the league back too: they are no answer to a goal for games.
+        assert!(!chosen.iter().any(|p| p.contains("seasonList") || p.contains("content.teams")), "{chosen:?}");
+        // Records keyed by value, one of them empty, are records still: the empty one is left out of the measure.
+        let product = |name: &str| serde_json::json!({"name": name, "pricing": {"price": "9.90", "currency": "SGD"}});
+        let mut grid = serde_json::Map::new();
+        grid.insert("placeholder".into(), serde_json::json!({}));
+        for (i, n) in ["HAT", "SCARF", "SOCKS", "COAT", "SHIRT", "TEE"].iter().enumerate() {
+            grid.insert(format!("58471080{i}"), product(n));
+        }
+        let all = paths(&serde_json::json!({ "components": grid }));
+        assert!(all.iter().any(|f| f.path == "components{}.name"), "{:?}", all.iter().map(|f| &f.path).collect::<Vec<_>>());
+    }
+
     /// A goal for one thing (`IMDb rating of The Shawshank Redemption`), asked with the thing's id (`tt0111161`), is
     /// answered by the record that names it (`aboveTheFoldData`, `id: "tt0111161"`): its own rating, not the richest list
     /// beside it, the twelve titles like it, each with a rating of its own (8.6 came back for a 9.3). Asked another
@@ -1356,8 +1408,7 @@ mod tests {
     /// as the route read it.
     #[test]
     fn a_goal_for_one_thing_hands_back_the_things_own_fields_not_a_list_beside_it() {
-        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/answers/title-state-and-titles-like-it.json")).unwrap();
-        let answer: Value = serde_json::from_str(&text).unwrap();
+        let answer = answer_cut("title-state-and-titles-like-it.json");
         let goal = "IMDb rating of The Shawshank Redemption";
         let page = "https://www.imdb.com/title/tt0111161/";
         let chosen = defaults_on(&paths(&answer), goal, &["title".into(), "tt0111161".into()], page);
