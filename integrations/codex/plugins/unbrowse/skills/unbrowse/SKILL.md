@@ -94,8 +94,8 @@ You set the node up with your own tools.
 
 6. **Use a site's own tools once it has them, and code for many calls.** Each call a site answers is a route
    tool of its own, named for the site and the call (`hts_usitc_gov__reststop_search_982348`), with its inputs by
-   name. When your MCP client connected with `?routes=tools`, the node adds a site's tools to your session as you
-   reach it: a reply's `tools_added` names them, and they then appear among your tools. Otherwise
+   name. When your MCP client connected with `?routes=tools` (or through `unb mcp --route-tools`), the node adds a
+   site's tools to your session as you reach it: a reply's `tools_added` names them, and they then appear among your tools. Otherwise
    `unbrowse_tools` finds them: `query` (words), `name`, or `code`, a function `(tools) => ...` run over the whole
    list on the node. When the answer takes several calls (two values to compare, pages to walk, one answer feeding
    the next), send one `unbrowse_run` instead of one turn each: an async function that calls

@@ -2700,7 +2700,6 @@ fn converse(child: &mut std::process::Child, mut net: Option<&mut Net<'_>>, mut 
                 let name = said.pointer("/req/name").and_then(|n| n.as_str()).unwrap_or_default().to_string();
                 let args = said.pointer("/req/args").cloned().unwrap_or(serde_json::Value::Null);
                 let mut reply = match tools.as_deref_mut() {
-                    _ if std::time::Instant::now() >= deadline => serde_json::json!({ "ok": false, "error": "the run's time is up" }),
                     Some(_) if tool_calls > TOOL_CALLS_MAX => serde_json::json!({ "ok": false, "error": format!("the code made more than {TOOL_CALLS_MAX} calls in one run") }),
                     Some(t) => match t(&name, &args) {
                         Ok(value) => serde_json::json!({ "ok": true, "value": value }),
@@ -2709,13 +2708,8 @@ fn converse(child: &mut std::process::Child, mut net: Option<&mut Net<'_>>, mut 
                     None => serde_json::json!({ "ok": false, "error": "this run calls no tools" }),
                 };
                 reply["id"] = serde_json::Value::from(id);
-                if let Some(s) = stdin.as_mut() {
-                    let mut text = reply.to_string();
-                    text.push('\n');
-                    if s.write_all(text.as_bytes()).and_then(|_| s.flush()).is_err() {
-                        stdin = None;
-                    }
-                }
+                let said = format!("{reply}\n");
+                stdin = stdin.take().and_then(|mut s| s.write_all(said.as_bytes()).and_then(|_| s.flush()).ok().map(|_| s));
             }
             Some("done") => {
                 done = said.get("out").and_then(|o| o.as_str()).map(String::from);
@@ -3228,10 +3222,7 @@ Promise.resolve().then(() => (spec.catalog ? f(spec.catalog) : f())).then((v) =>
 /// there is one (a search over the node's tools), else with nothing, its calls of `unbrowse.<tool>` answered by
 /// `tools`, killed past `wall` or its memory. Its result and what it logged, or why it gave none.
 pub fn run_agent_code(code: &str, catalog: Option<&serde_json::Value>, tools: &mut ToolLine<'_>, wall: std::time::Duration) -> Result<serde_json::Value, String> {
-    let Some(program) = runtime() else { return Err(Unheld::NoRuntime.said()) };
-    if let Some(why) = unheld() {
-        return Err(why.said());
-    }
+    let program = runtime().filter(|_| unheld().is_none()).ok_or_else(|| unheld().unwrap_or(Unheld::NoRuntime).said())?;
     let spec = serde_json::json!({ "catalog": catalog });
     let out = run_confined(&program, "code", CODE_HARNESS, &spec, code, None, Some(tools), None, Limits::new(wall)).ok_or_else(|| "the code gave no answer: it ran past its time or its memory, or stopped".to_string())?;
     let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| format!("the code's answer is not JSON: {e}"))?;
@@ -3414,10 +3405,16 @@ mod tests {
 
     /// Windows, 22 Nov 2026: no Unix shell to ask, so no runtime was found and two answers came out wrong. The runtime
     /// is read from the path's folders themselves: `node.exe` there, `node` elsewhere, the first folder that has one.
+    /// Whether this machine's runtime can hold an agent's code; a run that can't says why, as a skipped check must.
+    fn held_here() -> bool {
+        let why = unheld().map(|u| u.said());
+        why.iter().for_each(|w| eprintln!("the agent-code run is skipped: {w}"));
+        why.is_none()
+    }
+
     #[test]
     fn an_agents_code_chains_the_nodes_tools_and_hands_back_only_its_result() {
-        if !available() || unheld().is_some() {
-            eprintln!("no runtime the sandbox can hold on this machine: the agent-code run is skipped ({:?})", unheld().map(|u| u.said()));
+        if !held_here() {
             return;
         }
         let mut asked: Vec<(String, serde_json::Value)> = Vec::new();
@@ -3445,8 +3442,7 @@ mod tests {
     /// out of its context to the host's; a thrown error, a parse error and a value that isn't a function are said.
     #[test]
     fn an_agents_code_reaches_nothing_but_the_nodes_tools() {
-        if !available() || unheld().is_some() {
-            eprintln!("no runtime the sandbox can hold on this machine: the agent-code run is skipped ({:?})", unheld().map(|u| u.said()));
+        if !held_here() {
             return;
         }
         let mut tools = |_: &str, _: &serde_json::Value| -> Result<serde_json::Value, String> { Ok(serde_json::Value::Null) };

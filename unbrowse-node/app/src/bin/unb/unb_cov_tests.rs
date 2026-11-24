@@ -193,10 +193,10 @@ fn the_relay_keeps_the_session_the_node_opens_and_sends_it_with_every_message_af
     });
     let http = client(WAIT);
     let session = std::sync::Mutex::new(None);
-    let first = mcp_one(&http, &base, KEY, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }), &session).unwrap();
+    let first = mcp_one(&http, &base, KEY, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }), &session, false).unwrap();
     assert_eq!(first["result"], json!({}));
     assert_eq!(session.lock().unwrap().as_deref(), Some("SESSION-9"));
-    mcp_one(&http, &base, KEY, &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }), &session).unwrap();
+    mcp_one(&http, &base, KEY, &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }), &session, false).unwrap();
     let seen = node.join().unwrap();
     assert_eq!(seen[1].target, "/mcp");
     assert!(!seen[1].headers.contains_key("mcp-session-id"), "none yet at initialize");
@@ -214,8 +214,8 @@ fn a_notification_is_sent_and_never_answered_and_an_empty_answer_to_a_call_is_sa
     });
     let http = client(WAIT);
     let session = std::sync::Mutex::new(None);
-    assert!(mcp_one(&http, &base, KEY, &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &session).is_none());
-    let said = mcp_one(&http, &base, KEY, &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }), &session).unwrap();
+    assert!(mcp_one(&http, &base, KEY, &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &session, false).is_none());
+    let said = mcp_one(&http, &base, KEY, &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }), &session, false).unwrap();
     assert_eq!(said["id"], 5);
     assert_eq!(said["error"]["message"], "the node answered 202 with nothing to read");
     node.join().unwrap();
@@ -226,7 +226,7 @@ fn a_node_that_is_not_the_tokens_gets_no_message_and_the_agent_is_told_why() {
     let (base, node) = node(1, |_| Reply::Plain(200, r#"{"agents":["not-the-proof"]}"#.into()));
     let http = client(WAIT);
     let session = std::sync::Mutex::new(None);
-    let said = mcp_one(&http, &base, KEY, &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }), &session).unwrap();
+    let said = mcp_one(&http, &base, KEY, &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }), &session, false).unwrap();
     assert!(said["error"]["message"].as_str().unwrap().contains("isn't the node this agent's token is for"), "{said}");
     assert_eq!(node.join().unwrap().len(), 1, "only the proof was asked: the message never left");
 }
@@ -242,7 +242,7 @@ fn a_node_that_goes_quiet_after_proving_itself_is_told_to_the_agent_as_unreachab
     });
     let http = client(WAIT);
     let session = std::sync::Mutex::new(None);
-    let said = mcp_one(&http, &base, KEY, &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }), &session).unwrap();
+    let said = mcp_one(&http, &base, KEY, &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }), &session, false).unwrap();
     assert_eq!(said["error"]["code"], -32001);
     assert!(!said["error"]["message"].as_str().unwrap().is_empty());
     node.join().unwrap();
