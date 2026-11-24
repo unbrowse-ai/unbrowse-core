@@ -53,8 +53,9 @@ fn a_stopped_fallback_walk_ends_at_the_stop_and_leaves_no_browser() {
     let said = walked.err().map(|e| format!("{e:?}")).unwrap_or_else(|| "a session".into());
     eprintln!("the walk ended {after:?} after its stop: {said}");
     assert!(said.contains(agent_browser_core::session::STOPPED), "the walk ended for another reason: {said}");
-    // The stop ends the command at once; the close the walk still owes gets the program's own few seconds.
-    assert!(after < Duration::from_secs(30), "the walk went on {after:?} after it was stopped");
+    // The stop ends the command at once, and the close the walk still owes ends the browser under the page that never
+    // loaded: 30.07 s on staging 2f50a43c, the close queued behind the stuck command until the program's read gave up.
+    assert!(after < Duration::from_secs(10), "the walk went on {after:?} after it was stopped");
     let name = profile.file_name().unwrap().to_string_lossy().into_owned();
     let mut left = running_with(&name);
     for _ in 0..20 {
