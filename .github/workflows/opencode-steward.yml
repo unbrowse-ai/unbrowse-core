@@ -190,7 +190,7 @@ jobs:
       - name: Install the pinned opencode CLI
         if: steps.plan.outputs.act == 'true'
         run: |
-          npm ci --silent --ignore-scripts --prefix .github/tools/opencode
+          npm ci --no-audit --no-fund --loglevel=error --ignore-scripts --prefix .github/tools/opencode
           node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs
           .github/tools/opencode/node_modules/.bin/opencode --version
       - name: Place the agent's config
