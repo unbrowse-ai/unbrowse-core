@@ -456,6 +456,24 @@ proven first on a client operations repo (three PRs merged through it).
 - **A PR that asks for a person's decision waits for it.** Requesting steefpls' review (see below) holds the PR at
   merge-ready until he answers.
 
+## The agents on a pull request
+
+Claude Ship's three agents run here as GitHub Actions on OpenCode, with no Claude organization, GitHub App or plan
+(`docs/CI-AGENTS.md`). `opencode-review.yml` reviews a change before the merge and writes the `Code review` check;
+`opencode-steward.yml` fixes a red check or a review's Important finding, as one commit on the branch;
+`opencode-approvals.yml` reads `.claude/approvals.yml` and writes the `Claude Approvals` check. The first two start
+from `pr-signal.yml`, a credential-free workflow, because a workflow holding a model credential takes no
+`pull_request` trigger here. The key is `OPENCODE_API_KEY`, in the `opencode-review` and `opencode-steward`
+environments only.
+
+- The review reads and edits nothing. The steward edits under `pr/` and nowhere else, with no shell, and pushes only on
+  `autofix.py guard`'s yes, without force. Neither approves or merges; a conflict with staging is a person's.
+- The knobs are repository settings, not code: `OPENCODE_REVIEW` (`push`, `manual`, `off`), `OPENCODE_STEWARD` (`on`,
+  `manual`, `off`), and the labels `no-review`, `review` and `no-steward`. By hand:
+  `gh workflow run opencode-review.yml -f pr=<n>` (or `opencode-steward.yml`).
+- No workflow answers a comment or a review. `@claude review` and `@claude steward` are not built, and an
+  `issue_comment` trigger is not the way to buy them back.
+
 ## Review: when to ping steefpls
 
 steefpls, 29 October 2026: "If its been reviewed and doesnt need my decision, merge. If its product direction, ping
