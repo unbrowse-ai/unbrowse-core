@@ -1,0 +1,2394 @@
+{
+ "title": "NBA Scores, 2026-27 Season - ESPN",
+ "state": {
+  "page": {
+   "content": {
+    "wheretowatchmenu": {},
+    "watchoptions": {},
+    "teams": {
+     "mlb": [
+      {
+       "name": "AL East",
+       "teams": [
+        {
+         "id": "1",
+         "name": "Baltimore Orioles",
+         "shortName": "Orioles",
+         "abbrev": "bal",
+         "href": "https://www.espn.com/mlb/team/_/name/bal/baltimore-orioles"
+        },
+        {
+         "id": "2",
+         "name": "Boston Red Sox",
+         "shortName": "Red Sox",
+         "abbrev": "bos",
+         "href": "https://www.espn.com/mlb/team/_/name/bos/boston-red-sox"
+        }
+       ]
+      },
+      {
+       "name": "AL Central",
+       "teams": [
+        {
+         "id": "4",
+         "name": "Chicago White Sox",
+         "shortName": "White Sox",
+         "abbrev": "chw",
+         "href": "https://www.espn.com/mlb/team/_/name/chw/chicago-white-sox"
+        },
+        {
+         "id": "5",
+         "name": "Cleveland Guardians",
+         "shortName": "Guardians",
+         "abbrev": "cle",
+         "href": "https://www.espn.com/mlb/team/_/name/cle/cleveland-guardians"
+        }
+       ]
+      }
+     ],
+     "nba": [
+      {
+       "name": "Atlantic",
+       "teams": [
+        {
+         "id": "2",
+         "name": "Boston Celtics",
+         "shortName": "Celtics",
+         "abbrev": "bos",
+         "href": "https://www.espn.com/nba/team/_/name/bos/boston-celtics"
+        },
+        {
+         "id": "17",
+         "name": "Brooklyn Nets",
+         "shortName": "Nets",
+         "abbrev": "bkn",
+         "href": "https://www.espn.com/nba/team/_/name/bkn/brooklyn-nets"
+        }
+       ]
+      },
+      {
+       "name": "Central",
+       "teams": [
+        {
+         "id": "4",
+         "name": "Chicago Bulls",
+         "shortName": "Bulls",
+         "abbrev": "chi",
+         "href": "https://www.espn.com/nba/team/_/name/chi/chicago-bulls"
+        },
+        {
+         "id": "5",
+         "name": "Cleveland Cavaliers",
+         "shortName": "Cavaliers",
+         "abbrev": "cle",
+         "href": "https://www.espn.com/nba/team/_/name/cle/cleveland-cavaliers"
+        }
+       ]
+      }
+     ],
+     "nfl": [
+      {
+       "name": "AFC East",
+       "teams": [
+        {
+         "id": "2",
+         "name": "Buffalo Bills",
+         "shortName": "Bills",
+         "abbrev": "buf",
+         "href": "https://www.espn.com/nfl/team/_/name/buf/buffalo-bills"
+        },
+        {
+         "id": "15",
+         "name": "Miami Dolphins",
+         "shortName": "Dolphins",
+         "abbrev": "mia",
+         "href": "https://www.espn.com/nfl/team/_/name/mia/miami-dolphins"
+        }
+       ]
+      },
+      {
+       "name": "AFC North",
+       "teams": [
+        {
+         "id": "33",
+         "name": "Baltimore Ravens",
+         "shortName": "Ravens",
+         "abbrev": "bal",
+         "href": "https://www.espn.com/nfl/team/_/name/bal/baltimore-ravens"
+        },
+        {
+         "id": "4",
+         "name": "Cincinnati Bengals",
+         "shortName": "Bengals",
+         "abbrev": "cin",
+         "href": "https://www.espn.com/nfl/team/_/name/cin/cincinnati-bengals"
+        }
+       ]
+      }
+     ],
+     "nhl": [
+      {
+       "name": "ATL",
+       "teams": [
+        {
+         "id": "1",
+         "name": "Boston Bruins",
+         "shortName": "Bruins",
+         "abbrev": "bos",
+         "href": "https://www.espn.com/nhl/team/_/name/bos/boston-bruins"
+        },
+        {
+         "id": "2",
+         "name": "Buffalo Sabres",
+         "shortName": "Sabres",
+         "abbrev": "buf",
+         "href": "https://www.espn.com/nhl/team/_/name/buf/buffalo-sabres"
+        }
+       ]
+      },
+      {
+       "name": "MET",
+       "teams": [
+        {
+         "id": "7",
+         "name": "Carolina Hurricanes",
+         "shortName": "Hurricanes",
+         "abbrev": "car",
+         "href": "https://www.espn.com/nhl/team/_/name/car/carolina-hurricanes"
+        },
+        {
+         "id": "29",
+         "name": "Columbus Blue Jackets",
+         "shortName": "Blue Jackets",
+         "abbrev": "cbj",
+         "href": "https://www.espn.com/nhl/team/_/name/cbj/columbus-blue-jackets"
+        }
+       ]
+      }
+     ],
+     "wnba": [
+      {
+       "name": "Eastern Conference",
+       "teams": [
+        {
+         "id": "20",
+         "name": "Atlanta Dream",
+         "shortName": "Dream",
+         "abbrev": "atl",
+         "href": "https://www.espn.com/wnba/team/_/name/atl/atlanta-dream"
+        },
+        {
+         "id": "19",
+         "name": "Chicago Sky",
+         "shortName": "Sky",
+         "abbrev": "chi",
+         "href": "https://www.espn.com/wnba/team/_/name/chi/chicago-sky"
+        }
+       ]
+      },
+      {
+       "name": "Western Conference",
+       "teams": [
+        {
+         "id": "3",
+         "name": "Dallas Wings",
+         "shortName": "Wings",
+         "abbrev": "dal",
+         "href": "https://www.espn.com/wnba/team/_/name/dal/dallas-wings"
+        },
+        {
+         "id": "129689",
+         "name": "Golden State Valkyries",
+         "shortName": "Valkyries",
+         "abbrev": "gs",
+         "href": "https://www.espn.com/wnba/team/_/name/gs/golden-state-valkyries"
+        }
+       ]
+      }
+     ],
+     "soccer": [
+      {
+       "name": "Top Leagues",
+       "teams": [
+        {
+         "name": "Premier League",
+         "href": "http://www.espn.com/soccer/premier-league/"
+        },
+        {
+         "name": "Champions League",
+         "href": "http://www.espn.com/soccer/uefa-champions-league/"
+        }
+       ]
+      },
+      {
+       "name": "Top Teams",
+       "teams": [
+        {
+         "name": "USMNT",
+         "href": "http://www.espn.com/soccer/team/_/id/660/united-states"
+        },
+        {
+         "name": "USWNT",
+         "href": "http://www.espn.com/soccer/team/_/id/2765/united-states"
+        }
+       ]
+      }
+     ]
+    },
+    "navigation": {
+     "lbl": "ESPN Home Page",
+     "sports": [
+      {
+       "l": {
+        "t": "NFL",
+        "w": {
+         "h": "/nfl/"
+        }
+       },
+       "t": "NFL",
+       "i": [
+        {
+         "l": {
+          "t": "Home",
+          "w": {
+           "a": {
+            "breakpoints": "desktop,desktop-lg,mobile,tablet"
+           },
+           "h": "/nfl/"
+          }
+         },
+         "id": 12002015
+        },
+        {
+         "l": {
+          "t": "Scores",
+          "w": {
+           "a": {
+            "route": "false",
+            "sportAbbrev": "nfl"
+           },
+           "h": "/nfl/scoreboard"
+          }
+         },
+         "id": 11452910
+        }
+       ],
+       "a": {
+        "root": "nfl",
+        "sport_id": "28"
+       },
+       "id": 12002009,
+       "isActive": false,
+       "lbl": "ESPN NFL Home Page"
+      },
+      {
+       "l": {
+        "t": "NBA",
+        "w": {
+         "h": "/nba/"
+        }
+       },
+       "t": "NBA",
+       "i": [
+        {
+         "l": {
+          "t": "Home",
+          "w": {
+           "a": {
+            "breakpoints": "desktop,desktop-lg,mobile,tablet"
+           },
+           "h": "/nba/"
+          }
+         },
+         "id": 11937516
+        },
+        {
+         "l": {
+          "t": "Scores",
+          "w": {
+           "a": {
+            "route": "false"
+           },
+           "h": "/nba/scoreboard"
+          }
+         },
+         "id": 12165623
+        }
+       ],
+       "a": {
+        "root": "nba",
+        "sport_id": "46"
+       },
+       "id": 11929962,
+       "isActive": false,
+       "lbl": "ESPN NBA Home Page"
+      }
+     ],
+     "pillar": [
+      {
+       "l": {
+        "t": "Watch",
+        "w": {
+         "h": "http://www.espn.com/watch/"
+        }
+       },
+       "t": "Watch",
+       "i": [
+        {
+         "l": {
+          "t": "Home",
+          "w": {
+           "a": {
+            "abbrev": "watch",
+            "route": "false"
+           },
+           "h": "/watch/"
+          }
+         },
+         "id": 26808167
+        },
+        {
+         "l": {
+          "t": "Films & Shows",
+          "w": {
+           "a": {
+            "abbrev": "originals",
+            "route": "false"
+           },
+           "h": "/watch/originals"
+          }
+         },
+         "id": 26808171
+        }
+       ],
+       "a": {
+        "root": "watch",
+        "showLogo": "true",
+        "isAnimated": "true"
+       },
+       "imageSrc": "https://a.espncdn.com/assets/icons/appTile.svg",
+       "imageAlt": "Watch ESPN",
+       "id": 11464431
+      },
+      {
+       "l": {
+        "t": "Fantasy",
+        "w": {
+         "a": {
+          "icon": "fantasy"
+         },
+         "h": "/fantasy/"
+        }
+       },
+       "t": "Fantasy",
+       "i": [
+        {
+         "l": {
+          "t": "Fantasy Home",
+          "w": {
+           "a": {
+            "mobile": "false"
+           },
+           "h": "/fantasy/"
+          },
+          "m": {
+           "a": {
+            "mobile": "true"
+           },
+           "h": "http://m.espn.com/general/fantasy/"
+          }
+         },
+         "id": 11589250
+        },
+        {
+         "l": {
+          "t": "Football",
+          "w": {
+           "a": {
+            "abbrev": "ffl"
+           },
+           "h": "http://www.espn.com/fantasy/football/"
+          }
+         },
+         "id": 11347720
+        }
+       ],
+       "a": {
+        "root": "fantasy",
+        "showLogo": "true"
+       },
+       "imageSrc": "https://a.espncdn.com/assets/icons/fantasy-white.svg",
+       "imageAlt": "ESPN Fantasy",
+       "id": 11347886
+      }
+     ],
+     "singleSport": false
+    },
+    "betConfigSettings": {
+     "showBettingLinksText": "Sports Betting Odds Links"
+    },
+    "isMyBetActive": true,
+    "subNavigation": {
+     "logo": "https://a.espncdn.com/combiner/i?img=/i/teamlogos/leagues/500/nba.png&w=80&h=80&scale=crop&cquality=40&location=origin",
+     "href": "/nba/",
+     "text": "NBA",
+     "items": [
+      {
+       "l": {
+        "t": "Home",
+        "w": {
+         "a": {
+          "breakpoints": "desktop,desktop-lg,mobile,tablet"
+         },
+         "h": "/nba/"
+        }
+       },
+       "id": 11937516
+      },
+      {
+       "l": {
+        "t": "Scores",
+        "w": {
+         "a": {
+          "route": "false"
+         },
+         "h": "/nba/scoreboard"
+        }
+       },
+       "id": 12165623
+      }
+     ],
+     "isPremium": false,
+     "lbl": "ESPN NBA Home Page",
+     "t": "NBA Menu - LIVE"
+    },
+    "headerscoreboard": {
+     "isTopEvents": false,
+     "isTopSoccer": false,
+     "isTGL": false,
+     "sportTopics": [
+      {
+       "league": "topEvents",
+       "sportId": 0,
+       "displayName": "Top Events",
+       "slug": "topevents"
+      },
+      {
+       "league": "nfl",
+       "sport": "football",
+       "sportId": 28,
+       "displayName": "NFL",
+       "href": "https://www.espn.com/nfl/scoreboard",
+       "linkText": "Full Scoreboard &#187;",
+       "top25Only": true,
+       "slug": "nfl"
+      }
+     ],
+     "collegeConfs": null
+    },
+    "streampicker": {},
+    "scoreboard": {
+     "league": {
+      "id": "46",
+      "name": "National Basketball Association",
+      "abbrev": "NBA",
+      "slug": "nba",
+      "calendarIsWhitelist": false,
+      "logo": {
+       "href": "https://a.espncdn.com/i/teamlogos/leagues/500/nba.png"
+      }
+     },
+     "evts": [
+      {
+       "id": "401909314",
+       "competitors": [
+        {
+         "id": "19",
+         "abbrev": "ORL",
+         "displayName": "Orlando Magic",
+         "shortDisplayName": "Magic",
+         "logo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/orl.png",
+         "teamColor": "0150b5",
+         "altColor": "9ca0a3",
+         "uid": "s:40~l:46~t:19",
+         "recordSummary": "",
+         "standingSummary": "",
+         "logoDk": "https://a.espncdn.com/i/teamlogos/nba/500-dark/scoreboard/orl.png",
+         "location": "Orlando",
+         "links": "/nba/team/_/name/orl/orlando-magic",
+         "isHome": true,
+         "records": [
+          {
+           "name": "overall",
+           "abbreviation": "Total",
+           "type": "total",
+           "summary": "7-9"
+          },
+          {
+           "name": "Home",
+           "type": "home",
+           "summary": "1-5"
+          }
+         ]
+        },
+        {
+         "id": "8",
+         "abbrev": "DET",
+         "displayName": "Detroit Pistons",
+         "shortDisplayName": "Pistons",
+         "logo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/det.png",
+         "teamColor": "1d428a",
+         "altColor": "c8102e",
+         "uid": "s:40~l:46~t:8",
+         "recordSummary": "",
+         "standingSummary": "",
+         "logoDk": "https://a.espncdn.com/i/teamlogos/nba/500-dark/scoreboard/det.png",
+         "location": "Detroit",
+         "links": "/nba/team/_/name/det/detroit-pistons",
+         "isHome": false,
+         "records": [
+          {
+           "name": "overall",
+           "abbreviation": "Total",
+           "type": "total",
+           "summary": "10-6"
+          },
+          {
+           "name": "Road",
+           "type": "road",
+           "summary": "7-3"
+          }
+         ]
+        }
+       ],
+       "date": "2026-11-25T00:00Z",
+       "tbd": false,
+       "completed": false,
+       "broadcasts": [],
+       "link": "/nba/game/_/gameId/401909314/pistons-magic",
+       "teams": [
+        {
+         "id": "19",
+         "abbrev": "ORL",
+         "displayName": "Orlando Magic",
+         "shortDisplayName": "Magic",
+         "logo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/orl.png",
+         "teamColor": "0150b5",
+         "altColor": "9ca0a3",
+         "uid": "s:40~l:46~t:19",
+         "recordSummary": "",
+         "standingSummary": "",
+         "logoDk": "https://a.espncdn.com/i/teamlogos/nba/500-dark/scoreboard/orl.png",
+         "location": "Orlando",
+         "links": "/nba/team/_/name/orl/orlando-magic",
+         "isHome": true,
+         "records": [
+          {
+           "name": "overall",
+           "abbreviation": "Total",
+           "type": "total",
+           "summary": "7-9"
+          },
+          {
+           "name": "Home",
+           "type": "home",
+           "summary": "1-5"
+          }
+         ]
+        },
+        {
+         "id": "8",
+         "abbrev": "DET",
+         "displayName": "Detroit Pistons",
+         "shortDisplayName": "Pistons",
+         "logo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/det.png",
+         "teamColor": "1d428a",
+         "altColor": "c8102e",
+         "uid": "s:40~l:46~t:8",
+         "recordSummary": "",
+         "standingSummary": "",
+         "logoDk": "https://a.espncdn.com/i/teamlogos/nba/500-dark/scoreboard/det.png",
+         "location": "Detroit",
+         "links": "/nba/team/_/name/det/detroit-pistons",
+         "isHome": false,
+         "records": [
+          {
+           "name": "overall",
+           "abbreviation": "Total",
+           "type": "total",
+           "summary": "10-6"
+          },
+          {
+           "name": "Road",
+           "type": "road",
+           "summary": "7-3"
+          }
+         ]
+        }
+       ],
+       "isTie": true,
+       "format": {
+        "regulation": {
+         "periods": 4
+        }
+       },
+       "tickets": {
+        "summary": "Tickets as low as $58",
+        "numberAvailable": 566,
+        "links": [
+         {
+          "href": "https://www.vividseats.com/orlando-magic-tickets-kia-center-10-30-2026--sports-nba-basketball/production/7418987?wsUser=717"
+         },
+         {
+          "href": "https://www.vividseats.com/amway-center-tickets/venue/8513?wsUser=717"
+         }
+        ]
+       },
+       "note": "NBA Cup - Group Play",
+       "vnue": {
+        "id": "3432",
+        "fullName": "Kia Center",
+        "address": {
+         "city": "Orlando",
+         "state": "FL"
+        },
+        "indoor": true
+       },
+       "status": {
+        "id": "1",
+        "description": "Scheduled",
+        "detail": "11/24 - 7:00 PM EST",
+        "state": "pre"
+       },
+       "tcktsAvail": true,
+       "links": [
+        {
+         "href": "/nba/game/_/gameId/401909314/pistons-magic",
+         "rel": "summary",
+         "text": "Gamecast",
+         "target": ""
+        },
+        {
+         "href": "/nba/odds/_/gameId/401909314",
+         "rel": "odds",
+         "text": "Odds",
+         "target": ""
+        }
+       ],
+       "oddsLink": {
+        "href": "/nba/odds/_/gameId/401909314",
+        "rel": "odds",
+        "text": "Odds",
+        "target": ""
+       },
+       "hdeScrDte": true,
+       "allStr": false,
+       "odds": {
+        "details": "DET -2.5",
+        "lne": "Line: DET -2.5",
+        "lnk": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F35068687",
+        "lneLkId": "draft kings:espn:nba:scoreboard:pointSpread:DET -2.5",
+        "ttlLkId": "draft kings:espn:nba:scoreboard:total:212.5",
+        "oU": "O/U: 212.5",
+        "pvdr": "Draft Kings",
+        "pvdrAnltcs": "draft kings",
+        "pvdrAlt": "draft kings"
+       },
+       "gmeTmeFrmt": "h:mm A",
+       "shortName": "DET @ ORL",
+       "highlights": false,
+       "day": "25",
+       "month": "11",
+       "tckts": {
+        "summary": "Tickets as low as $58",
+        "numberAvailable": 566,
+        "link": "https://www.vividseats.com/orlando-magic-tickets-kia-center-10-30-2026--sports-nba-basketball/production/7418987?wsUser=717&wsVar=us~nba~scoreboard,nba,en"
+       },
+       "ldrs": [
+        {
+         "shortName": "C. Cunningham",
+         "name": "C. Cunningham",
+         "href": "/nba/player/_/id/4432166/cade-cunningham",
+         "uid": "",
+         "headshot": "https://a.espncdn.com/i/headshots/nba/players/full/4432166.png",
+         "jersey": "2",
+         "stats": [
+          {
+           "label": "PPG",
+           "value": "24.2"
+          },
+          {
+           "label": "RPG",
+           "value": "5.1"
+          }
+         ],
+         "teamAbbrev": "DET",
+         "sport": "basketball",
+         "category": "",
+         "teamLogo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/det.png",
+         "homeAway": "away",
+         "teamColor": "#1d428a"
+        },
+        {
+         "shortName": "F. Wagner",
+         "name": "F. Wagner",
+         "href": "/nba/player/_/id/4566434/franz-wagner",
+         "uid": "",
+         "headshot": "https://a.espncdn.com/i/headshots/nba/players/full/4566434.png",
+         "jersey": "22",
+         "stats": [
+          {
+           "label": "PPG",
+           "value": "24.5"
+          },
+          {
+           "label": "RPG",
+           "value": "6.9"
+          }
+         ],
+         "teamAbbrev": "ORL",
+         "sport": "basketball",
+         "category": "",
+         "teamLogo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/orl.png",
+         "homeAway": "home",
+         "teamColor": "#0150b5"
+        }
+       ],
+       "prfrmrTtl": "Players to Watch",
+       "league": "nba",
+       "gameOdds": {
+        "gameCastLink": "",
+        "disclaimer": "GAMBLING PROBLEM? CALL 1-800-GAMBLER or 1-800-MY-RESET, (800) 327-5050 or visit gamblinghelplinema.org (MA). Call 877-8-HOPENY/text HOPENY (467369) (NY). Call 888-789-7777/visit ccpg.org (CT), or visit www.mdgamblinghelp.org (MD), 1-800-981-0023 (PR). 21+ and present in most states. (18+ DC/KY/NH/PR/WY). Void in ONT. Eligibility restrictions apply. Terms: draftkings.com/sportsbook. On behalf of Boot Hill Casino (KS). Pass-thru of per wager tax may apply in IL.",
+        "footerLabel": "See More Odds",
+        "footerLinkId": "See More Props and Odds",
+        "gameInfo": {
+         "gameId": "401909314",
+         "matchup": "Detroit Pistons @ Orlando Magic"
+        },
+        "isLiveState": false,
+        "headerText": "Game Odds",
+        "keys": [
+         "line"
+        ],
+        "labels": {
+         "line": "2026-11-25T00:00Z",
+         "open": "Open",
+         "pointSpread": "Spread",
+         "total": "Total",
+         "moneyline": "ML"
+        },
+        "lineLogo": "https://a.espncdn.com/i/betting/Draftkings_Light.svg",
+        "lineLogoDark": "https://a.espncdn.com/i/betting/Draftkings_Dark.svg",
+        "odds": [
+         {
+          "line": {
+           "link": "/nba/team/_/name/det/detroit-pistons",
+           "primaryText": "DET",
+           "primaryTextExtra": null,
+           "primaryTextExtraWide": null,
+           "primaryTextFull": "Pistons",
+           "primaryTextFullWide": "Detroit Pistons",
+           "secondaryText": "(10-6)",
+           "secondaryTextExtra": null,
+           "secondaryTextFull": "(10-6, 3-3 Away)",
+           "uid": "s:40~l:46~t:8"
+          },
+          "open": {
+           "primary": "-1.5",
+           "secondary": "-106"
+          },
+          "pointSpread": {
+           "primary": "-2.5",
+           "secondary": "-105",
+           "mktTxt": "pointspread -2.5",
+           "link": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F35068687%3Foutcomes%3D0HC87369678N250_3",
+           "linkId": "draft kings:espn:nba:scoreboard:pointSpread:DET -2.5"
+          },
+          "total": {
+           "primary": "o212.5",
+           "secondary": "-113",
+           "mktTxt": "total o212.5",
+           "link": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F35068687%3Foutcomes%3D0OU87369678O21250_1",
+           "linkId": "draft kings:espn:nba:scoreboard:total:o212.5"
+          },
+          "moneyline": {
+           "primary": "-130",
+           "mktTxt": "moneyline -130",
+           "link": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F35068687%3Foutcomes%3D0ML87369678_3",
+           "linkId": "draft kings:espn:nba:scoreboard:moneyline:DET -130"
+          }
+         }
+        ],
+        "providerLogo": "https://a.espncdn.com/i/betting/Draftkings_Light.svg",
+        "providerLogoDark": "https://a.espncdn.com/i/betting/Draftkings_Dark.svg",
+        "providerName": "draftkings",
+        "gameBetLink": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F35068687"
+       },
+       "intlDate": "2026-11-25T00:00:00.000Z"
+      },
+      {
+       "id": "401909315",
+       "competitors": [
+        {
+         "id": "27",
+         "abbrev": "WSH",
+         "displayName": "Washington Wizards",
+         "shortDisplayName": "Wizards",
+         "logo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/wsh.png",
+         "teamColor": "e31837",
+         "altColor": "002b5c",
+         "uid": "s:40~l:46~t:27",
+         "recordSummary": "",
+         "standingSummary": "",
+         "logoDk": "https://a.espncdn.com/i/teamlogos/nba/500-dark/scoreboard/wsh.png",
+         "location": "Washington",
+         "links": "/nba/team/_/name/wsh/washington-wizards",
+         "isHome": true,
+         "records": [
+          {
+           "name": "overall",
+           "abbreviation": "Total",
+           "type": "total",
+           "summary": "7-11"
+          },
+          {
+           "name": "Home",
+           "type": "home",
+           "summary": "3-5"
+          }
+         ]
+        },
+        {
+         "id": "2",
+         "abbrev": "BOS",
+         "displayName": "Boston Celtics",
+         "shortDisplayName": "Celtics",
+         "logo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/bos.png",
+         "teamColor": "008348",
+         "altColor": "ffffff",
+         "uid": "s:40~l:46~t:2",
+         "recordSummary": "",
+         "standingSummary": "",
+         "logoDk": "https://a.espncdn.com/i/teamlogos/nba/500-dark/scoreboard/bos.png",
+         "location": "Boston",
+         "links": "/nba/team/_/name/bos/boston-celtics",
+         "isHome": false,
+         "records": [
+          {
+           "name": "overall",
+           "abbreviation": "Total",
+           "type": "total",
+           "summary": "11-6"
+          },
+          {
+           "name": "Road",
+           "type": "road",
+           "summary": "5-5"
+          }
+         ]
+        }
+       ],
+       "date": "2026-11-25T01:00Z",
+       "tbd": false,
+       "completed": false,
+       "broadcasts": [
+        {
+         "type": "1",
+         "market": "National",
+         "name": "NBC",
+         "lang": "en"
+        }
+       ],
+       "link": "/nba/game/_/gameId/401909315/celtics-wizards",
+       "teams": [
+        {
+         "id": "27",
+         "abbrev": "WSH",
+         "displayName": "Washington Wizards",
+         "shortDisplayName": "Wizards",
+         "logo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/wsh.png",
+         "teamColor": "e31837",
+         "altColor": "002b5c",
+         "uid": "s:40~l:46~t:27",
+         "recordSummary": "",
+         "standingSummary": "",
+         "logoDk": "https://a.espncdn.com/i/teamlogos/nba/500-dark/scoreboard/wsh.png",
+         "location": "Washington",
+         "links": "/nba/team/_/name/wsh/washington-wizards",
+         "isHome": true,
+         "records": [
+          {
+           "name": "overall",
+           "abbreviation": "Total",
+           "type": "total",
+           "summary": "7-11"
+          },
+          {
+           "name": "Home",
+           "type": "home",
+           "summary": "3-5"
+          }
+         ]
+        },
+        {
+         "id": "2",
+         "abbrev": "BOS",
+         "displayName": "Boston Celtics",
+         "shortDisplayName": "Celtics",
+         "logo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/bos.png",
+         "teamColor": "008348",
+         "altColor": "ffffff",
+         "uid": "s:40~l:46~t:2",
+         "recordSummary": "",
+         "standingSummary": "",
+         "logoDk": "https://a.espncdn.com/i/teamlogos/nba/500-dark/scoreboard/bos.png",
+         "location": "Boston",
+         "links": "/nba/team/_/name/bos/boston-celtics",
+         "isHome": false,
+         "records": [
+          {
+           "name": "overall",
+           "abbreviation": "Total",
+           "type": "total",
+           "summary": "11-6"
+          },
+          {
+           "name": "Road",
+           "type": "road",
+           "summary": "5-5"
+          }
+         ]
+        }
+       ],
+       "isTie": true,
+       "format": {
+        "regulation": {
+         "periods": 4
+        }
+       },
+       "tickets": {
+        "summary": "Tickets as low as $40",
+        "numberAvailable": 926,
+        "links": [
+         {
+          "href": "https://www.vividseats.com/washington-wizards-tickets-capital-one-arena-10-30-2026--sports-nba-basketball/production/7419797?wsUser=717"
+         },
+         {
+          "href": "https://www.vividseats.com/capital-one-arena-tickets/venue/1034?wsUser=717"
+         }
+        ]
+       },
+       "note": "NBA Cup - Group Play",
+       "vnue": {
+        "id": "1823",
+        "fullName": "Capital One Arena",
+        "address": {
+         "city": "Washington",
+         "state": "DC"
+        },
+        "indoor": true
+       },
+       "status": {
+        "id": "1",
+        "description": "Scheduled",
+        "detail": "11/24 - 8:00 PM EST",
+        "state": "pre"
+       },
+       "tcktsAvail": true,
+       "links": [
+        {
+         "href": "/nba/game/_/gameId/401909315/celtics-wizards",
+         "rel": "summary",
+         "text": "Gamecast",
+         "target": ""
+        },
+        {
+         "href": "/nba/odds/_/gameId/401909315",
+         "rel": "odds",
+         "text": "Odds",
+         "target": ""
+        }
+       ],
+       "oddsLink": {
+        "href": "/nba/odds/_/gameId/401909315",
+        "rel": "odds",
+        "text": "Odds",
+        "target": ""
+       },
+       "hdeScrDte": true,
+       "allStr": false,
+       "odds": {
+        "details": "BOS -11.5",
+        "lne": "Line: BOS -11.5",
+        "lnk": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F34516245",
+        "lneLkId": "draft kings:espn:nba:scoreboard:pointSpread:BOS -11.5",
+        "ttlLkId": "draft kings:espn:nba:scoreboard:total:218.5",
+        "oU": "O/U: 218.5",
+        "pvdr": "Draft Kings",
+        "pvdrAnltcs": "draft kings",
+        "pvdrAlt": "draft kings"
+       },
+       "gmeTmeFrmt": "h:mm A",
+       "shortName": "BOS @ WSH",
+       "highlights": false,
+       "day": "25",
+       "month": "11",
+       "tckts": {
+        "summary": "Tickets as low as $40",
+        "numberAvailable": 926,
+        "link": "https://www.vividseats.com/washington-wizards-tickets-capital-one-arena-10-30-2026--sports-nba-basketball/production/7419797?wsUser=717&wsVar=us~nba~scoreboard,nba,en"
+       },
+       "ldrs": [
+        {
+         "shortName": "J. Tatum",
+         "name": "J. Tatum",
+         "href": "/nba/player/_/id/4065648/jayson-tatum",
+         "uid": "",
+         "headshot": "https://a.espncdn.com/i/headshots/nba/players/full/4065648.png",
+         "jersey": "0",
+         "stats": [
+          {
+           "label": "PPG",
+           "value": "26.4"
+          },
+          {
+           "label": "RPG",
+           "value": "6.9"
+          }
+         ],
+         "teamAbbrev": "BOS",
+         "sport": "basketball",
+         "category": "",
+         "teamLogo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/bos.png",
+         "homeAway": "away",
+         "teamColor": "#008348"
+        },
+        {
+         "shortName": "A. Davis",
+         "name": "A. Davis",
+         "href": "/nba/player/_/id/6583/anthony-davis",
+         "uid": "",
+         "headshot": "https://a.espncdn.com/i/headshots/nba/players/full/6583.png",
+         "jersey": "23",
+         "stats": [
+          {
+           "label": "PPG",
+           "value": "25.1"
+          },
+          {
+           "label": "RPG",
+           "value": "9.9"
+          }
+         ],
+         "teamAbbrev": "WSH",
+         "sport": "basketball",
+         "category": "",
+         "teamLogo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/wsh.png",
+         "homeAway": "home",
+         "teamColor": "#e31837"
+        }
+       ],
+       "prfrmrTtl": "Players to Watch",
+       "league": "nba",
+       "gameOdds": {
+        "gameCastLink": "",
+        "disclaimer": "GAMBLING PROBLEM? CALL 1-800-GAMBLER or 1-800-MY-RESET, (800) 327-5050 or visit gamblinghelplinema.org (MA). Call 877-8-HOPENY/text HOPENY (467369) (NY). Call 888-789-7777/visit ccpg.org (CT), or visit www.mdgamblinghelp.org (MD), 1-800-981-0023 (PR). 21+ and present in most states. (18+ DC/KY/NH/PR/WY). Void in ONT. Eligibility restrictions apply. Terms: draftkings.com/sportsbook. On behalf of Boot Hill Casino (KS). Pass-thru of per wager tax may apply in IL.",
+        "footerLabel": "See More Odds",
+        "footerLinkId": "See More Props and Odds",
+        "gameInfo": {
+         "gameId": "401909315",
+         "matchup": "Boston Celtics @ Washington Wizards"
+        },
+        "isLiveState": false,
+        "headerText": "Game Odds",
+        "keys": [
+         "line"
+        ],
+        "labels": {
+         "line": "2026-11-25T01:00Z",
+         "open": "Open",
+         "pointSpread": "Spread",
+         "total": "Total",
+         "moneyline": "ML"
+        },
+        "lineLogo": "https://a.espncdn.com/i/betting/Draftkings_Light.svg",
+        "lineLogoDark": "https://a.espncdn.com/i/betting/Draftkings_Dark.svg",
+        "odds": [
+         {
+          "line": {
+           "link": "/nba/team/_/name/bos/boston-celtics",
+           "primaryText": "BOS",
+           "primaryTextExtra": null,
+           "primaryTextExtraWide": null,
+           "primaryTextFull": "Celtics",
+           "primaryTextFullWide": "Boston Celtics",
+           "secondaryText": "(11-6)",
+           "secondaryTextExtra": null,
+           "secondaryTextFull": "(11-6, 6-1 Away)",
+           "uid": "s:40~l:46~t:2"
+          },
+          "open": {
+           "primary": "-5.5",
+           "secondary": "-110"
+          },
+          "pointSpread": {
+           "primary": "-11.5",
+           "secondary": "-104",
+           "mktTxt": "pointspread -11.5",
+           "link": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F34516245%3Foutcomes%3D0HC85859634N1150_3",
+           "linkId": "draft kings:espn:nba:scoreboard:pointSpread:BOS -11.5"
+          },
+          "total": {
+           "primary": "o218.5",
+           "secondary": "-112",
+           "mktTxt": "total o218.5",
+           "link": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F34516245%3Foutcomes%3D0OU85859634O21850_1",
+           "linkId": "draft kings:espn:nba:scoreboard:total:o218.5"
+          },
+          "moneyline": {
+           "primary": "-453",
+           "mktTxt": "moneyline -453",
+           "link": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F34516245%3Foutcomes%3D0ML85859634_3",
+           "linkId": "draft kings:espn:nba:scoreboard:moneyline:BOS -453"
+          }
+         }
+        ],
+        "providerLogo": "https://a.espncdn.com/i/betting/Draftkings_Light.svg",
+        "providerLogoDark": "https://a.espncdn.com/i/betting/Draftkings_Dark.svg",
+        "providerName": "draftkings",
+        "gameBetLink": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F34516245"
+       },
+       "intlDate": "2026-11-25T01:00:00.000Z"
+      },
+      {
+       "id": "401909316",
+       "competitors": [
+        {
+         "id": "7",
+         "abbrev": "DEN",
+         "displayName": "Denver Nuggets",
+         "shortDisplayName": "Nuggets",
+         "logo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/den.png",
+         "teamColor": "0e2240",
+         "altColor": "fec524",
+         "uid": "s:40~l:46~t:7",
+         "recordSummary": "",
+         "standingSummary": "",
+         "logoDk": "https://a.espncdn.com/i/teamlogos/nba/500-dark/scoreboard/den.png",
+         "location": "Denver",
+         "links": "/nba/team/_/name/den/denver-nuggets",
+         "isHome": true,
+         "records": [
+          {
+           "name": "overall",
+           "abbreviation": "Total",
+           "type": "total",
+           "summary": "10-5"
+          },
+          {
+           "name": "Home",
+           "type": "home",
+           "summary": "4-3"
+          }
+         ]
+        },
+        {
+         "id": "6",
+         "abbrev": "DAL",
+         "displayName": "Dallas Mavericks",
+         "shortDisplayName": "Mavericks",
+         "logo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/dal.png",
+         "teamColor": "0064b1",
+         "altColor": "bbc4ca",
+         "uid": "s:40~l:46~t:6",
+         "recordSummary": "",
+         "standingSummary": "",
+         "logoDk": "https://a.espncdn.com/i/teamlogos/nba/500-dark/scoreboard/dal.png",
+         "location": "Dallas",
+         "links": "/nba/team/_/name/dal/dallas-mavericks",
+         "isHome": false,
+         "records": [
+          {
+           "name": "overall",
+           "abbreviation": "Total",
+           "type": "total",
+           "summary": "10-7"
+          },
+          {
+           "name": "Road",
+           "type": "road",
+           "summary": "3-5"
+          }
+         ]
+        }
+       ],
+       "date": "2026-11-25T03:00Z",
+       "tbd": false,
+       "completed": false,
+       "broadcasts": [
+        {
+         "type": "1",
+         "market": "National",
+         "name": "NBC",
+         "lang": "en"
+        }
+       ],
+       "link": "/nba/game/_/gameId/401909316/mavericks-nuggets",
+       "teams": [
+        {
+         "id": "7",
+         "abbrev": "DEN",
+         "displayName": "Denver Nuggets",
+         "shortDisplayName": "Nuggets",
+         "logo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/den.png",
+         "teamColor": "0e2240",
+         "altColor": "fec524",
+         "uid": "s:40~l:46~t:7",
+         "recordSummary": "",
+         "standingSummary": "",
+         "logoDk": "https://a.espncdn.com/i/teamlogos/nba/500-dark/scoreboard/den.png",
+         "location": "Denver",
+         "links": "/nba/team/_/name/den/denver-nuggets",
+         "isHome": true,
+         "records": [
+          {
+           "name": "overall",
+           "abbreviation": "Total",
+           "type": "total",
+           "summary": "10-5"
+          },
+          {
+           "name": "Home",
+           "type": "home",
+           "summary": "4-3"
+          }
+         ]
+        },
+        {
+         "id": "6",
+         "abbrev": "DAL",
+         "displayName": "Dallas Mavericks",
+         "shortDisplayName": "Mavericks",
+         "logo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/dal.png",
+         "teamColor": "0064b1",
+         "altColor": "bbc4ca",
+         "uid": "s:40~l:46~t:6",
+         "recordSummary": "",
+         "standingSummary": "",
+         "logoDk": "https://a.espncdn.com/i/teamlogos/nba/500-dark/scoreboard/dal.png",
+         "location": "Dallas",
+         "links": "/nba/team/_/name/dal/dallas-mavericks",
+         "isHome": false,
+         "records": [
+          {
+           "name": "overall",
+           "abbreviation": "Total",
+           "type": "total",
+           "summary": "10-7"
+          },
+          {
+           "name": "Road",
+           "type": "road",
+           "summary": "3-5"
+          }
+         ]
+        }
+       ],
+       "isTie": true,
+       "format": {
+        "regulation": {
+         "periods": 4
+        }
+       },
+       "tickets": {
+        "summary": "Tickets as low as $58",
+        "numberAvailable": 909,
+        "links": [
+         {
+          "href": "https://www.vividseats.com/denver-nuggets-tickets-ball-arena-10-30-2026--sports-nba-basketball/production/7417985?wsUser=717"
+         },
+         {
+          "href": "https://www.vividseats.com/ball-arena-tickets/venue/1315?wsUser=717"
+         }
+        ]
+       },
+       "note": "NBA Cup - Group Play",
+       "vnue": {
+        "id": "892",
+        "fullName": "Ball Arena",
+        "address": {
+         "city": "Denver",
+         "state": "CO"
+        },
+        "indoor": true
+       },
+       "status": {
+        "id": "1",
+        "description": "Scheduled",
+        "detail": "11/24 - 10:00 PM EST",
+        "state": "pre"
+       },
+       "tcktsAvail": true,
+       "links": [
+        {
+         "href": "/nba/game/_/gameId/401909316/mavericks-nuggets",
+         "rel": "summary",
+         "text": "Gamecast",
+         "target": ""
+        },
+        {
+         "href": "/nba/odds/_/gameId/401909316",
+         "rel": "odds",
+         "text": "Odds",
+         "target": ""
+        }
+       ],
+       "oddsLink": {
+        "href": "/nba/odds/_/gameId/401909316",
+        "rel": "odds",
+        "text": "Odds",
+        "target": ""
+       },
+       "hdeScrDte": true,
+       "allStr": false,
+       "odds": {
+        "details": "DEN -8.5",
+        "lne": "Line: DEN -8.5",
+        "lnk": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F34516246",
+        "lneLkId": "draft kings:espn:nba:scoreboard:pointSpread:DEN -8.5",
+        "ttlLkId": "draft kings:espn:nba:scoreboard:total:234.5",
+        "oU": "O/U: 234.5",
+        "pvdr": "Draft Kings",
+        "pvdrAnltcs": "draft kings",
+        "pvdrAlt": "draft kings"
+       },
+       "gmeTmeFrmt": "h:mm A",
+       "shortName": "DAL @ DEN",
+       "highlights": false,
+       "day": "25",
+       "month": "11",
+       "tckts": {
+        "summary": "Tickets as low as $58",
+        "numberAvailable": 909,
+        "link": "https://www.vividseats.com/denver-nuggets-tickets-ball-arena-10-30-2026--sports-nba-basketball/production/7417985?wsUser=717&wsVar=us~nba~scoreboard,nba,en"
+       },
+       "ldrs": [
+        {
+         "shortName": "C. Flagg",
+         "name": "C. Flagg",
+         "href": "/nba/player/_/id/5041939/cooper-flagg",
+         "uid": "",
+         "headshot": "https://a.espncdn.com/i/headshots/nba/players/full/5041939.png",
+         "jersey": "32",
+         "stats": [
+          {
+           "label": "PPG",
+           "value": "24.3"
+          },
+          {
+           "label": "RPG",
+           "value": "6.3"
+          }
+         ],
+         "teamAbbrev": "DAL",
+         "sport": "basketball",
+         "category": "",
+         "teamLogo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/dal.png",
+         "homeAway": "away",
+         "teamColor": "#0064b1"
+        },
+        {
+         "shortName": "N. Jokic",
+         "name": "N. Jokic",
+         "href": "/nba/player/_/id/3112335/nikola-jokic",
+         "uid": "",
+         "headshot": "https://a.espncdn.com/i/headshots/nba/players/full/3112335.png",
+         "jersey": "15",
+         "stats": [
+          {
+           "label": "PPG",
+           "value": "25.1"
+          },
+          {
+           "label": "RPG",
+           "value": "10.9"
+          }
+         ],
+         "teamAbbrev": "DEN",
+         "sport": "basketball",
+         "category": "",
+         "teamLogo": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/den.png",
+         "homeAway": "home",
+         "teamColor": "#0e2240"
+        }
+       ],
+       "prfrmrTtl": "Players to Watch",
+       "league": "nba",
+       "gameOdds": {
+        "gameCastLink": "",
+        "disclaimer": "GAMBLING PROBLEM? CALL 1-800-GAMBLER or 1-800-MY-RESET, (800) 327-5050 or visit gamblinghelplinema.org (MA). Call 877-8-HOPENY/text HOPENY (467369) (NY). Call 888-789-7777/visit ccpg.org (CT), or visit www.mdgamblinghelp.org (MD), 1-800-981-0023 (PR). 21+ and present in most states. (18+ DC/KY/NH/PR/WY). Void in ONT. Eligibility restrictions apply. Terms: draftkings.com/sportsbook. On behalf of Boot Hill Casino (KS). Pass-thru of per wager tax may apply in IL.",
+        "footerLabel": "See More Odds",
+        "footerLinkId": "See More Props and Odds",
+        "gameInfo": {
+         "gameId": "401909316",
+         "matchup": "Dallas Mavericks @ Denver Nuggets"
+        },
+        "isLiveState": false,
+        "headerText": "Game Odds",
+        "keys": [
+         "line"
+        ],
+        "labels": {
+         "line": "2026-11-25T03:00Z",
+         "open": "Open",
+         "pointSpread": "Spread",
+         "total": "Total",
+         "moneyline": "ML"
+        },
+        "lineLogo": "https://a.espncdn.com/i/betting/Draftkings_Light.svg",
+        "lineLogoDark": "https://a.espncdn.com/i/betting/Draftkings_Dark.svg",
+        "odds": [
+         {
+          "line": {
+           "link": "/nba/team/_/name/dal/dallas-mavericks",
+           "primaryText": "DAL",
+           "primaryTextExtra": null,
+           "primaryTextExtraWide": null,
+           "primaryTextFull": "Mavericks",
+           "primaryTextFullWide": "Dallas Mavericks",
+           "secondaryText": "(10-7)",
+           "secondaryTextExtra": null,
+           "secondaryTextFull": "(10-7, 7-2 Away)",
+           "uid": "s:40~l:46~t:6"
+          },
+          "open": {
+           "primary": "o236.5",
+           "secondary": "-110"
+          },
+          "pointSpread": {
+           "primary": "+8.5",
+           "secondary": "-112",
+           "mktTxt": "pointspread +8.5",
+           "link": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F34516246%3Foutcomes%3D0HC85859635P850_3",
+           "linkId": "draft kings:espn:nba:scoreboard:pointSpread:DAL +8.5"
+          },
+          "total": {
+           "primary": "o234.5",
+           "secondary": "-110",
+           "mktTxt": "total o234.5",
+           "link": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F34516246%3Foutcomes%3D0OU85859635O23450_1",
+           "linkId": "draft kings:espn:nba:scoreboard:total:o234.5"
+          },
+          "moneyline": {
+           "primary": "+251",
+           "mktTxt": "moneyline +251",
+           "link": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F34516246%3Foutcomes%3D0ML85859635_3",
+           "linkId": "draft kings:espn:nba:scoreboard:moneyline:DAL +251"
+          }
+         }
+        ],
+        "providerLogo": "https://a.espncdn.com/i/betting/Draftkings_Light.svg",
+        "providerLogoDark": "https://a.espncdn.com/i/betting/Draftkings_Dark.svg",
+        "providerName": "draftkings",
+        "gameBetLink": "https://sportsbook.draftkings.com/gateway?s=250974576&wpcid=426874&wpsrc=413&wpcn=ESPN&wpscn=Widget&wpcrn=BetSlipDeepLink&wpscid=ESPNcom&wpcrid=LeagueScoreboard&preurl=https%3A%2F%2Fsportsbook.draftkings.com%2Fevent%2F34516246"
+       },
+       "intlDate": "2026-11-25T03:00:00.000Z"
+      }
+     ],
+     "crntSzn": {
+      "year": 2027,
+      "seasonType": 2,
+      "name": "Regular Season",
+      "abbreviation": "reg",
+      "endDate": "2027-06-26T06:59Z"
+     },
+     "mdiaLst": {
+      "title": "NBA Videos",
+      "footer": "View More"
+     },
+     "mltiShrtTtl": "Latest from NBA",
+     "noGmeTxt": "No games on this date.",
+     "seasonList": {
+      "2002": {
+       "displayName": "2001-02",
+       "endDate": "2002-06-20T06:59Z",
+       "startDate": "2001-10-09T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2002/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2002,
+        "startDate": "2001-10-29T08:00Z",
+        "endDate": "2002-04-18T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2002/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2002/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2002
+      },
+      "2003": {
+       "displayName": "2002-03",
+       "endDate": "2003-06-16T06:59Z",
+       "startDate": "2002-10-06T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2003/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2003,
+        "startDate": "2002-10-29T08:00Z",
+        "endDate": "2003-04-19T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2003/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2003/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2003
+      },
+      "2004": {
+       "displayName": "2003-04",
+       "endDate": "2004-06-20T06:59Z",
+       "startDate": "2003-09-29T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2004/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2004,
+        "startDate": "2003-10-27T08:00Z",
+        "endDate": "2004-04-15T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2004/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2004/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2004
+      },
+      "2005": {
+       "displayName": "2004-05",
+       "endDate": "2005-06-27T06:59Z",
+       "startDate": "2004-10-04T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2005/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2005,
+        "startDate": "2004-11-01T08:00Z",
+        "endDate": "2005-04-22T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2005/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2005/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2005
+      },
+      "2006": {
+       "displayName": "2005-06",
+       "endDate": "2006-06-26T06:59Z",
+       "startDate": "2005-10-10T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2006/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2006,
+        "startDate": "2005-10-31T08:00Z",
+        "endDate": "2006-04-21T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2006/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2006/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2006
+      },
+      "2007": {
+       "displayName": "2006-07",
+       "endDate": "2007-06-23T06:59Z",
+       "startDate": "2006-10-09T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2007/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2007,
+        "startDate": "2006-10-31T08:00Z",
+        "endDate": "2007-04-19T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2007/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2007/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2007
+      },
+      "2008": {
+       "displayName": "2007-08",
+       "endDate": "2008-06-23T06:59Z",
+       "startDate": "2007-10-05T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2008/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2008,
+        "startDate": "2007-10-29T07:00Z",
+        "endDate": "2008-04-17T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2008/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2008/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2008
+      },
+      "2009": {
+       "displayName": "2008-09",
+       "endDate": "2009-06-23T06:59Z",
+       "startDate": "2008-10-05T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2009/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2009,
+        "startDate": "2008-10-28T07:00Z",
+        "endDate": "2009-04-16T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2009/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2009/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2009
+      },
+      "2010": {
+       "displayName": "2009-10",
+       "endDate": "2010-06-23T06:59Z",
+       "startDate": "2009-10-01T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2010/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2010,
+        "startDate": "2009-10-25T07:00Z",
+        "endDate": "2010-04-15T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2010/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2010/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2010
+      },
+      "2011": {
+       "displayName": "2010-11",
+       "endDate": "2011-06-22T06:59Z",
+       "startDate": "2010-10-03T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2011/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2011,
+        "startDate": "2010-10-24T07:00Z",
+        "endDate": "2011-04-14T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2011/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2011/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2011
+      },
+      "2012": {
+       "displayName": "2011-12",
+       "endDate": "2012-06-27T06:59Z",
+       "startDate": "2011-12-09T08:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2012/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2012,
+        "startDate": "2011-12-25T08:00Z",
+        "endDate": "2012-04-28T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2012/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2012/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2012
+      },
+      "2013": {
+       "displayName": "2012-13",
+       "endDate": "2013-07-12T06:59Z",
+       "startDate": "2012-09-20T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2013/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2013,
+        "startDate": "2012-10-30T07:00Z",
+        "endDate": "2013-04-20T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2013/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2013/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2013
+      },
+      "2014": {
+       "displayName": "2013-14",
+       "endDate": "2014-07-01T06:59Z",
+       "startDate": "2013-10-04T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2014/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2014,
+        "startDate": "2013-10-29T07:00Z",
+        "endDate": "2014-04-19T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2014/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2014/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2014
+      },
+      "2015": {
+       "displayName": "2014-15",
+       "endDate": "2015-07-01T06:59Z",
+       "startDate": "2014-10-03T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2015/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2015,
+        "startDate": "2014-10-26T07:00Z",
+        "endDate": "2015-04-18T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2015/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2015/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2015
+      },
+      "2016": {
+       "displayName": "2015-16",
+       "endDate": "2016-07-01T06:59Z",
+       "startDate": "2015-10-01T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2016/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2016,
+        "startDate": "2015-10-27T07:00Z",
+        "endDate": "2016-04-14T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2016/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2016/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2016
+      },
+      "2017": {
+       "displayName": "2016-17",
+       "endDate": "2017-07-01T06:59Z",
+       "startDate": "2016-10-01T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2017/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2017,
+        "startDate": "2016-10-23T07:00Z",
+        "endDate": "2017-04-13T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2017/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2017/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2017
+      },
+      "2018": {
+       "displayName": "2017-18",
+       "endDate": "2018-07-01T06:59Z",
+       "startDate": "2017-09-30T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2018/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2018,
+        "startDate": "2017-10-16T07:00Z",
+        "endDate": "2018-04-13T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2018/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2018/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2018
+      },
+      "2019": {
+       "displayName": "2018-19",
+       "endDate": "2019-06-24T06:59Z",
+       "startDate": "2018-09-13T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2019/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2019,
+        "startDate": "2018-10-16T07:00Z",
+        "endDate": "2019-04-13T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2019/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2019/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2019
+      },
+      "2020": {
+       "displayName": "2019-20",
+       "endDate": "2020-10-22T06:59Z",
+       "startDate": "2019-09-28T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2020/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2020,
+        "startDate": "2019-10-22T07:00Z",
+        "endDate": "2020-08-15T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2020/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2020/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2020
+      },
+      "2021": {
+       "displayName": "2020-21",
+       "endDate": "2021-07-23T06:59Z",
+       "startDate": "2020-12-02T08:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2021/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2021,
+        "startDate": "2020-12-22T08:00Z",
+        "endDate": "2021-05-17T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2021/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2021/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2021
+      },
+      "2022": {
+       "displayName": "2021-22",
+       "endDate": "2022-06-20T06:59Z",
+       "startDate": "2021-09-22T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2022/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2022,
+        "startDate": "2021-10-18T07:00Z",
+        "endDate": "2022-04-11T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2022/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2022/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2022
+      },
+      "2023": {
+       "displayName": "2022-23",
+       "endDate": "2023-06-24T06:59Z",
+       "startDate": "2022-08-30T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2023/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2023,
+        "startDate": "2022-10-17T07:00Z",
+        "endDate": "2023-04-12T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2023/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2023/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2023
+      },
+      "2024": {
+       "displayName": "2023-24",
+       "endDate": "2024-06-21T06:59Z",
+       "startDate": "2023-10-05T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2024/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2024,
+        "startDate": "2023-10-24T07:00Z",
+        "endDate": "2024-04-15T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2024/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2024/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2024
+      },
+      "2025": {
+       "displayName": "2024-25",
+       "endDate": "2025-06-27T06:59Z",
+       "startDate": "2024-09-24T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2025/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2025,
+        "startDate": "2024-10-22T07:00Z",
+        "endDate": "2025-04-14T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2025/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2025/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2025
+      },
+      "2026": {
+       "displayName": "2025-26",
+       "endDate": "2026-06-27T06:59Z",
+       "startDate": "2025-10-01T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2026/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2026,
+        "startDate": "2025-10-21T07:00Z",
+        "endDate": "2026-04-13T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2026/types/2/groups?lang=en&region=us"
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2026/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2026
+      },
+      "2027": {
+       "displayName": "2026-27",
+       "endDate": "2027-06-26T06:59Z",
+       "startDate": "2026-09-30T07:00Z",
+       "seasonType": 2,
+       "type": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2027/types/2?lang=en&region=us",
+        "id": "2",
+        "type": 2,
+        "name": "Regular Season",
+        "abbreviation": "reg",
+        "year": 2027,
+        "startDate": "2026-10-20T07:00Z",
+        "endDate": "2027-04-12T06:59Z",
+        "hasGroups": false,
+        "hasStandings": true,
+        "hasLegs": false,
+        "groups": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2027/types/2/groups?lang=en&region=us"
+        },
+        "week": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2027/types/2/weeks/6?lang=en&region=us",
+         "number": 6,
+         "startDate": "2026-11-24T08:00Z",
+         "endDate": "2026-12-01T07:59Z",
+         "text": "Week 6",
+         "rankings": {
+          "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2027/types/2/weeks/6/rankings?lang=en&region=us"
+         }
+        },
+        "weeks": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2027/types/2/weeks?lang=en&region=us"
+        },
+        "slug": "regular-season"
+       },
+       "weeks": [],
+       "year": 2027
+      }
+     },
+     "season": {
+      "displayName": "2026-27",
+      "endDate": "2027-06-26T06:59Z",
+      "startDate": "2026-09-30T07:00Z",
+      "seasonType": 2,
+      "type": {
+       "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2027/types/2?lang=en&region=us",
+       "id": "2",
+       "type": 2,
+       "name": "Regular Season",
+       "abbreviation": "reg",
+       "year": 2027,
+       "startDate": "2026-10-20T07:00Z",
+       "endDate": "2027-04-12T06:59Z",
+       "hasGroups": false,
+       "hasStandings": true,
+       "hasLegs": false,
+       "groups": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2027/types/2/groups?lang=en&region=us"
+       },
+       "week": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2027/types/2/weeks/6?lang=en&region=us",
+        "number": 6,
+        "startDate": "2026-11-24T08:00Z",
+        "endDate": "2026-12-01T07:59Z",
+        "text": "Week 6",
+        "rankings": {
+         "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2027/types/2/weeks/6/rankings?lang=en&region=us"
+        }
+       },
+       "weeks": {
+        "$ref": "http://sports.core.api.espn.pvt/v2/sports/basketball/leagues/nba/seasons/2027/types/2/weeks?lang=en&region=us"
+       },
+       "slug": "regular-season"
+      },
+      "weeks": [],
+      "year": 2027
+     },
+     "byeTtl": "Bye Week Teams",
+     "calendarData": {
+      "date": "20261124",
+      "dateRange": {
+       "startDate": "2002-10-06T07:00Z",
+       "endDate": "2027-06-26T06:59Z"
+      },
+      "calendarLastDay": "2027-06-26T06:59Z",
+      "dateFormat": "MMM D",
+      "lastBlackListDay": "2027-06-25T07:00Z",
+      "calendarDateRange": {
+       "startDate": "2026-09-30T07:00Z",
+       "endDate": "2027-06-26T06:59Z"
+      }
+     },
+     "calendarType": "day",
+     "calendar": [
+      "2026-09-30T07:00Z",
+      "2026-10-01T07:00Z"
+     ],
+     "isWhitelistCalendar": false,
+     "pgeHding": "NBA Scoreboard",
+     "ftchdGrpId": null,
+     "leagueUid": "s:40~l:46",
+     "autoUpdate": {
+      "mode": "fastcast",
+      "timeout": 12458494,
+      "enabled": true
+     },
+     "nws": {
+      "header": "NBA News",
+      "articles": [
+       {
+        "id": 50584319,
+        "headline": "Fantasy notebook: Karabell on Paul George, Tyler Herro, De'Aaron Fox, more",
+        "byLine": "Eric Karabell",
+        "description": "Eric Karabell empties out the notebook with all that he's noticing around the NBA and what it means for fantasy.",
+        "image": "https://a.espncdn.com/combiner/i?img=/photo/2026/1124/r1750690_1296x729_16-9.jpg&w=220",
+        "premium": false,
+        "published": "2026-11-24T18:33:17Z",
+        "logoSrc": "https://a.espncdn.com/redesign/assets/img/logos/espnplus/espnplus-2x.png",
+        "images": [
+         {
+          "src": "https://a.espncdn.com/combiner/i?img=/photo/2026/1124/r1750690_1296x729_16-9.jpg&w=220",
+          "alt": "Fantasy notebook: Karabell on Paul George, Tyler Herro, De'Aaron Fox, more"
+         }
+        ],
+        "link": "/fantasy/basketball/story/_/id/50584319/fantasy-basketball-trends-nba-2026-2027"
+       },
+       {
+        "id": 50584006,
+        "headline": "Fantasy basketball adds and NBA bets: Hot streaks for Paul Reed, Jamal Murray",
+        "byLine": "Eric Moody",
+        "description": "Eric Moody breaks down Tuesday's NBA slate, highlighting the fantasy streamers to add and bets to make.",
+        "image": "https://a.espncdn.com/combiner/i?img=/photo/2026/1124/r1750678_1296x729_16-9.jpg&w=220",
+        "premium": false,
+        "published": "2026-11-24T17:53:51Z",
+        "logoSrc": "https://a.espncdn.com/redesign/assets/img/logos/espnplus/espnplus-2x.png",
+        "images": [
+         {
+          "src": "https://a.espncdn.com/combiner/i?img=/photo/2026/1124/r1750678_1296x729_16-9.jpg&w=220",
+          "alt": "Fantasy basketball adds and NBA bets: Hot streaks for Paul Reed, Jamal Murray"
+         }
+        ],
+        "link": "/fantasy/basketball/story/_/id/50584006/fantasy-basketball-tips-nba-betting-picks-today"
+       }
+      ],
+      "link": "/nba/",
+      "text": "All NBA News"
+     },
+     "qcklnks": [
+      {
+       "links": [
+        {
+         "extrnl": false,
+         "href": "/watch/catalog/7b3729c9-7f69-308a-bf8a-ee15a6aba154",
+         "icon": false,
+         "img": "https://a4.espncdn.com/combiner/i?img=%2Fi%2Fespn%2Fmisc_logos%2F500%2Fnba.png&w=40&h=40",
+         "title": "Live & Upcoming"
+        },
+        {
+         "extrnl": false,
+         "href": "/watch/catalog/053a81e2-ea65-4dda-b15b-0f012152d7f1",
+         "icon": false,
+         "img": "https://a4.espncdn.com/combiner/i?img=%2Fi%2Fespn%2Fmisc_logos%2F500%2Fnba.png&w=40&h=40",
+         "title": "NBA Today"
+        }
+       ],
+       "title": "📍Watch on ESPN"
+      }
+     ],
+     "requestedDates": {
+      "year": 2027,
+      "seasontype": 2,
+      "date": "2026-11-24"
+     },
+     "atrbutn": {
+      "pvdrLnk": "https://a.espncdn.com/i/betting/Draftkings_Light.svg",
+      "pvdrLnkDk": "https://a.espncdn.com/i/betting/Draftkings_Dark.svg",
+      "msg": "Draft Kings"
+     }
+    }
+   }
+  }
+ }
+}
