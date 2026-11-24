@@ -48,6 +48,10 @@ on:
         type: string
         default: ""
     secrets:
+      # The model key when the switch is on opencode (vars.AGENT_CLI): undeclared, a called run reads it as empty and
+      # every task errors in under a second (QA 45316072080, the slice: 9 of 9 "error", 0.7 s each).
+      OPENCODE_API_KEY:
+        required: false
       ANTHROPIC_API_KEY:
         required: false
       CLAUDE_CODE_OAUTH_TOKEN:
