@@ -67,6 +67,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         false => found,
     };
     // If the route's goal differs, look for a read of the requested page. Its reply must hold this goal's fields.
+    let reads = !unbrowse_learn::goal::asks_a_change(&goal);
     let try_page = found.is_empty() && !url.is_empty();
     let found = if try_page { page_routes(&routes, &goal, &url) } else { found };
     let reworded = try_page && !found.is_empty();
@@ -74,7 +75,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     // takes no input for the page: it answers only when its answer names this page's thing (a list of every coin
     // does; bitcoin's own price doesn't).
     let subject = learn::subject_of(&url, &goal);
-    let sibling = found.is_empty() && !subject.is_empty() && unbrowse_learn::goal::only_reads(&goal);
+    let sibling = found.is_empty() && !subject.is_empty() && reads;
     let found = if sibling { sibling_routes(&routes, &goal, &url) } else { found };
     let reworded = reworded || sibling;
     // Without a url, the names of the agent's inputs say which of the routes for the goal it means: those that take
@@ -1309,7 +1310,8 @@ pub(super) fn said_with_another_value<'a>(routes: &'a [store::Route], goal: &str
 pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
     use unbrowse_learn::goal::{self, Shape};
 
-    let read = goal::only_reads(goal);
+    // A goal that names no change reads, whether or not it opens with a read verb ("current share price of NVDA").
+    let read = !goal::asks_a_change(goal);
     let release = goal::fields(goal).iter().any(|field| field.shape == Shape::ReleaseVersion);
     let reads = if release { release_read(goal) } else { read };
     if !reads {
