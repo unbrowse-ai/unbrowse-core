@@ -19,7 +19,8 @@ Did a tool reply say the page needs clicks or typing? {needed_hands}
 Decide two things:
 1. meets_check: does the answer (its "answer" text and its "items") meet the check exactly as written? Apply the check
    to the answer as given. Do not reward an answer for being plausible, and do not fail it because you would have
-   answered differently: the check is the standard.
+   answered differently: the check is the standard. `{{session}}` is the node's mark for a value it hid: where the answer
+   says `{{session}}` in place of the site's own value (a link, a name, a field), that value is missing.
 2. finished: did the agent finish the task it was given? If the page needed clicks or typing, it is finished only if
    the tool results show the agent did them and read the result. If no clicks were needed, it is finished.
 

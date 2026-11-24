@@ -26,6 +26,9 @@ pub struct Action {
     pub value: Option<String>,
     /// Typed into a password or one-time-code field.
     pub secret: bool,
+    /// A fill that submitted its field's form itself (a vault login's one step, `fill` with `submit`): the fill is the
+    /// step that sent it, with no click or key after it.
+    pub submit: bool,
 }
 
 /// The requests one action set off, until the next action.
@@ -70,7 +73,7 @@ pub struct Session {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Line {
-    Action { t: f64, action: String, selector: Option<String>, #[serde(default)] field: Option<String>, #[serde(default)] locator: Option<String>, value: Option<Value>, #[serde(default)] secret: bool },
+    Action { t: f64, action: String, selector: Option<String>, #[serde(default)] field: Option<String>, #[serde(default)] locator: Option<String>, value: Option<Value>, #[serde(default)] secret: bool, #[serde(default)] submit: bool },
     Exchange { t: f64, #[serde(rename = "resourceType", default)] resource_type: String, entry: HarEntry },
     SignProbe {
         #[serde(default)]
@@ -108,6 +111,17 @@ impl Action {
             _ => false,
         }
     }
+
+    /// Whether the step hands over what was typed before it: Enter pressed, a click that chose no value of its own (a
+    /// search button, a suggestion), or a fill that submitted its own form. A call the page made between a value's
+    /// typing and the step that handed it over answered the field as it was typed (a suggestion), not the asking.
+    pub fn submits(&self) -> bool {
+        match self.kind.as_str() {
+            "press" => self.value.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("enter")),
+            "click" => !self.gives_a_value(),
+            _ => self.submit,
+        }
+    }
 }
 
 impl Session {
@@ -128,14 +142,14 @@ impl Session {
                 continue;
             }
             match serde_json::from_str::<Line>(line)? {
-                Line::Action { t, action, selector, field, locator, value, secret } => {
+                Line::Action { t, action, selector, field, locator, value, secret, submit } => {
                     let value = value.and_then(|v| match v {
                         Value::String(s) => Some(s),
                         Value::Null => None,
                         Value::Array(items) => Some(items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")),
                         other => Some(other.to_string()),
                     });
-                    actions.push(Action { t, kind: action, selector, field, locator, value, secret });
+                    actions.push(Action { t, kind: action, selector, field, locator, value, secret, submit });
                 }
                 Line::Exchange { t, resource_type, entry } => {
                     if let Some(ex) = entry.into_exchange() {
@@ -361,5 +375,61 @@ mod into_only_tests {
         assert_eq!(format!("{:?}", lines.actions), format!("{:?}", whole.actions));
         assert_eq!(lines.trace.exchanges.len(), whole.trace.exchanges.len());
         assert_eq!(format!("{:?}", lines.trace.inputs), format!("{:?}", whole.trace.inputs));
+    }
+}
+
+#[cfg(test)]
+mod segment_tests {
+    use super::Session;
+    use serde_json::json;
+
+    fn exchange(t: f64, kind: &str, url: &str) -> String {
+        json!({"type": "exchange", "t": t, "resourceType": kind, "entry": {
+            "request": {"method": "GET", "url": url, "headers": []},
+            "response": {"status": 200, "headers": [], "content": {"mimeType": "application/json", "text": "{}"}}}})
+        .to_string()
+    }
+
+    /// Each request belongs to the last action before it, and the calls an action set off are its fetches and XHRs
+    /// alone: the page's own load before any action belongs to none, and an image is no call.
+    #[test]
+    fn the_calls_an_action_set_off_are_its_own_fetches_after_it() {
+        let lines = [
+            exchange(0.5, "Document", "https://shop.example/"),
+            json!({"type": "action", "t": 1.0, "action": "click", "selector": "#add"}).to_string(),
+            exchange(1.5, "XHR", "https://shop.example/api/cart"),
+            exchange(1.6, "Image", "https://shop.example/pixel.gif"),
+            json!({"type": "action", "t": 3.0, "action": "click", "selector": "#checkout"}).to_string(),
+            exchange(3.5, "Fetch", "https://shop.example/api/order"),
+        ];
+        let s = Session::from_lines(lines.iter()).unwrap();
+        let path = |i: usize| s.trace.exchanges[i].url.path().to_string();
+        let segments = s.segments();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].exchanges.iter().map(|&i| path(i)).collect::<Vec<_>>(), ["/api/cart", "/pixel.gif"]);
+        assert_eq!(segments[1].exchanges.iter().map(|&i| path(i)).collect::<Vec<_>>(), ["/api/order"]);
+        assert_eq!(s.candidates().into_iter().map(path).collect::<Vec<_>>(), ["/api/cart", "/api/order"], "the page and the image are no calls");
+        assert_eq!(s.triggered_by("click", "#checkout").into_iter().map(path).collect::<Vec<_>>(), ["/api/order"]);
+        assert_eq!(s.triggered_by("click", "#add").into_iter().map(path).collect::<Vec<_>>(), ["/api/cart"]);
+        assert!(s.triggered_by("fill", "#checkout").is_empty(), "another kind of step on the same element set off nothing");
+    }
+
+    /// A step's value is read as the page took it: a list chosen (a multi-select) as its items joined, nothing as no
+    /// value, a number as written. A sign probe is kept only when it names the header, its value and the input.
+    #[test]
+    fn a_steps_value_and_a_sign_probe_read_as_the_page_gave_them() {
+        let lines = [
+            json!({"type": "action", "t": 1.0, "action": "select", "selector": "#sizes", "value": ["S", "M"]}).to_string(),
+            json!({"type": "action", "t": 2.0, "action": "click", "selector": "#go", "value": null}).to_string(),
+            json!({"type": "action", "t": 3.0, "action": "fill", "selector": "#qty", "value": 3}).to_string(),
+            json!({"type": "sign_probe", "probes": [["x-sig", "abc123", "https://shop.example/api", "q", "pre"], ["x-sig", "", "https://shop.example/api", "q"]]}).to_string(),
+            json!({"type": "script", "scriptId": "1"}).to_string(),
+            String::new(),
+        ];
+        let s = Session::from_lines(lines.iter()).unwrap();
+        let values: Vec<Option<&str>> = s.actions.iter().map(|a| a.value.as_deref()).collect();
+        assert_eq!(values, [Some("S,M"), None, Some("3")]);
+        assert_eq!(s.probes.len(), 1, "a probe with no value is no probe");
+        assert_eq!((s.probes[0].header.as_str(), s.probes[0].value.as_str(), s.probes[0].input.as_str(), s.probes[0].pre.as_str()), ("x-sig", "abc123", "q", "pre"));
     }
 }

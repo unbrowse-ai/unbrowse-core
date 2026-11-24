@@ -64,7 +64,7 @@ also serves other nodes and joins a peer network should not hold every account y
   at the 0.05 maximum, so a stolen node spends at most that) for 30 days, and renewed before it runs out. The owner
   raises it under Advanced (`unbrowse-node agent cap <index> <usdc>`, the SDK's `setAgentCap` / `agent_set_cap`), and
   the node keeps the owner's cap at every renewal. A node made when the default was 100 keeps working at 100 until its
-  key's next renewal, which takes 5 unless the owner set a cap. The window's New agent key and
+  key's next renewal, which takes 5 unless the owner set a cap. The window's Add agent (on Agents) and
   `unbrowse-node agent new <name> [cap] [days]` start at 5 and 30 ([CLI.md](../CLI.md#agent),
   [MONEY.md §3](../MONEY.md#3-where-money-flows)).
 - An encrypted backup of the node's key (spec §76.1 item 1.4): `unbrowse-node wallet export <file>` and

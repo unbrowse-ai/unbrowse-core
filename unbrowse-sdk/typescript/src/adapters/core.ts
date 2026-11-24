@@ -43,14 +43,14 @@ export function chosen(opts: UnbrowseToolsOptions = {}): ToolSpec[] {
 // A node without a browser can still call the routes it has and other contributors' routes; only walking a page it
 // hasn't learned needs one. A node that has the browser add-on names the case itself (`code: "browser_missing"` in its
 // answer, which an SDK that knows the code raises as BrowserMissingError and an older one as a 422) and says how to get
-// the browser (`install`); an older node says it only in its words, which the pattern catches.
+// the browser (`install`, a command for a script); the model is told the app's way, never a command to type, since its
+// person may have no terminal. An older node says it only in its words, which the pattern catches.
 const NO_BROWSER = /has no browser|downloading its browser/i;
 const STILL = "unbrowse_do still calls the routes the node has, and routes other contributors list for the site";
 
 function browserHint(e: UnbrowseError): string {
   const said = (e.body ?? {}) as { browser?: unknown; install?: unknown };
   if (said.browser === "installing") return `The node is fetching its browser now: try again in a minute. Meanwhile ${STILL}.`;
-  if (typeof said.install === "string") return `This node has no browser, so it can't walk a page it hasn't learned. ${STILL}; the owner gets the browser with \`${said.install}\` on the node's machine.`;
   return `This node has no browser, so it can't walk a page it hasn't learned. ${STILL}; ask the owner to install Chrome, or to download Chrome for Testing in the Unbrowse app's Settings, for the rest.`;
 }
 

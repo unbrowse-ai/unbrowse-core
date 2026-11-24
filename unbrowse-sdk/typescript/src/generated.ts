@@ -230,6 +230,7 @@ export type DoResult =
       outcome_from?: string;
       next?: Next;
       ask?: string;
+      notes?: string[];
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
       network_offers?: NetworkOffers;
@@ -331,6 +332,7 @@ export type FirstBuy = {
   stake_tx: string | null;
   at: number;
 };
+export type ForPerson = { kind: "link" | "dialog" | "app"; url?: string; say: string };
 export type Funding = {
   live: string | null;
   short: GasShort | null;
@@ -359,6 +361,7 @@ export type HandsAsk = {
     amount?: number;
     over?: string;
   };
+  login?: { site: string; account: string };
 };
 export type HandsBrowser = { site: string; url: string; held: boolean; walk: string };
 export type HandsInput =
@@ -458,7 +461,7 @@ export type ListingToSign = {
   typed_data: Record<string, unknown>;
 };
 export type ListingsSign = { url: string | null; opened: boolean; asked: number };
-export type Login = { ref: string; site: string; code?: string };
+export type Login = { ref: string; site: string; code?: string; from?: string };
 export type Money = {
   balance: string;
   available_to_spend: string;
@@ -499,7 +502,7 @@ export type NetworkSkipped = {
 export type NewAgent = { agent: Agent; setup: string; token: string };
 export type NewRemoteKey = { agent: Agent; token: string; url: string; claude: string };
 export type Next = {
-  tool: "unbrowse_do" | "unbrowse_call" | "unbrowse_browse" | "unbrowse_challenge" | "unbrowse_search";
+  tool: "unbrowse_do" | "unbrowse_call" | "unbrowse_browse" | "unbrowse_challenge" | "unbrowse_search" | "unbrowse_setup";
   args: Record<string, unknown>;
 };
 export type NodeInfo = { name: string; version: string; api_port: number; dev: boolean; terms_version: string };
@@ -551,7 +554,8 @@ export type Passkey = {
   account: string;
   created: number;
   used: number | null;
-  how: "auto" | "manual";
+  how: "auto" | "manual" | "phone";
+  approve: boolean;
 };
 export type PasskeyArmed = { site: string; until: number; how: string };
 export type Passkeys = { on: boolean; never: string[]; passkeys: Passkey[] };
@@ -563,6 +567,7 @@ export type Remote = {
   public: boolean;
   gateway: string;
   url: string | null;
+  account_link: string | null;
   peer: string | null;
   keys: Agent[];
 };
@@ -623,6 +628,9 @@ export type Route =
       inputs: RouteInput[];
       link?: string;
       also_sends?: RouteStep[];
+      verdict?: "agreed" | "differed" | "failed" | "cannot-tell";
+      why?: string | null;
+      was?: string;
     }
   | {
       id: string;
@@ -676,6 +684,7 @@ export type Settings = {
   list_per_day?: number;
   private_network: boolean;
   terms_accepted: string | null;
+  advanced: boolean | null;
   peer_network: boolean;
   light: boolean;
   serve_kept: boolean;
@@ -699,6 +708,16 @@ export type Settings = {
   keep_card_codes: boolean;
   accept_bearer: boolean;
 };
+export type Setup = {
+  steps: SetupStep[];
+  left: string[];
+  did: string;
+  ok: boolean;
+  said: string;
+  person: ForPerson | null;
+};
+export type SetupStatus = { steps: SetupStep[]; left: string[] };
+export type SetupStep = { id: string; done: boolean; optional: boolean; said: string; next: Next | null };
 export type ShareBlocked =
   | { kind: "locked" | "network_off" }
   | { kind: "no_settlement"; error: string }
@@ -823,9 +842,9 @@ export interface AgentPrimitives {
       session?: string;
       /** Extra paths from result.fields.more (items[].rating; a list or object brings all of it), or ["*"]. Default: the goal's fields and each record's name. Ask only for what you need. */
       fields?: string[];
-      /** Instead of url, max 100 (objects or url strings), side by side; a page's goal and inputs win. Reply how: pages: each page's how, ms, data or error, in order; fields once per route. A site's first page goes first; its route answers the rest. A how: browse page isn't opened: ask it alone. Past wait_ms (40 s unsaid), pages still learning are how: working, in pending. The batch's ask (in next) collects it all; each page's own ask, that page; unbrowse_do of that page alone joins its walk. */
+      /** Instead of url, max 100 (objects or url strings), side by side; a page's goal and inputs win. Reply how: pages, each page's how, ms, data or error, in order. A site's first page goes first; its route answers the rest. A how: browse page isn't opened: ask it alone. Past wait_ms (40 s unsaid), pages still learning are in pending (how: working); the batch's ask (in next) collects all, a page's own ask that page. */
       pages?: { url: string; goal?: string; inputs?: Record<string, string> }[];
-      /** auto (default): when needed, fetched if missing and the owner allows; if_present: only one present; never: routes, network routes, plain requests only. Missing: error and outcome browser_missing, saying what and how to get it; ruled out: that error, outcome browser_declined, declined: true, nothing to install, next: the call with browser auto. */
+      /** auto (default): when needed, fetched if missing and the owner allows; if_present: only one present; never: routes, network routes, plain requests only. Missing: outcome browser_missing, saying how to get it; ruled out: outcome browser_declined, declined: true, next: the call with browser auto. */
       browser?: "auto" | "if_present" | "never";
       /** USDC this task pays at most to fetch one network route (e.g. 0.01); a fee over it is passed over (network_skipped). Only lowers the owner's max. */
       budget_usdc?: number;
@@ -870,12 +889,14 @@ export interface AgentPrimitives {
       goal?: string;
       /** One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client. */
       session?: string;
+      /** ask_owner: ms before still_working; 45000 unsaid. */
+      wait_ms?: number;
     };
     result: BrowseReply;
   };
   unbrowse_challenge: {
     args: {
-      action: "look" | "click" | "drag" | "type" | "press" | "wait" | "done";
+      action: "look" | "click" | "drag" | "hold" | "type" | "press" | "wait" | "done";
       /** Opened first; omit for the open page. */
       url?: string;
       site?: string;
@@ -887,6 +908,10 @@ export interface AgentPrimitives {
       text?: string;
       key?: "Enter" | "Tab" | "Escape" | "Backspace";
       ms?: number;
+      /** A hand step (click/drag/type/press) with no picture or read after it, to beat a short timer when you hold the grid already; look afterwards. */
+      quick?: boolean;
+      /** Hand steps ({action,x,y,...}) landed in one go, no picture between: a grid's clicks and Confirm inside a short timer. Overrides action. */
+      steps?: Record<string, unknown>[];
     };
     result: ChallengeReply;
   };
@@ -939,7 +964,7 @@ export interface AgentPrimitives {
       why?: string;
       what?: string;
       fields?: string[];
-      /** Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Checked on the route's walk and on the site, as walked and with word; kept only if both answer and word gets its own answer, else unchanged and the error says why. Alone, with verdict right; never on a write. */
+      /** Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Kept only if the walk and the site both answer, with word too, and word gets its own answer; else unchanged, the error says why. Alone, with verdict right; never on a write. */
       links?: {
         /** From 1, as unbrowse_inspect numbers it. */
         step: number;
@@ -959,6 +984,13 @@ export interface AgentPrimitives {
   unbrowse_whoami: {
     args: Record<string, never>;
     result: Whoami;
+  };
+  unbrowse_setup: {
+    args: {
+      do?: "accept_terms" | "sign_in" | "connect_apps" | "tools" | "web" | "connect_site";
+      host?: string;
+    };
+    result: Setup;
   };
   unbrowse_report: {
     args: {
@@ -1000,8 +1032,8 @@ export const PRIMITIVES = {
   unbrowse_search: { tool: "unbrowse_search", method: "GET", path: "/v1/routes", renamed: [{ http: "q", tool: "query" }], args: ["query"], required: [], sdk: ["search"], cli: "search" },
   unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["ask", "browser", "budget_usdc", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], required: [], sdk: ["do"], cli: "do" },
   unbrowse_walk: { tool: "unbrowse_walk", method: "POST", path: "/v1/walk", renamed: [], args: ["goal", "pick", "session", "url", "what"], required: ["url"], sdk: ["walk"], cli: "walk" },
-  unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
-  unbrowse_challenge: { tool: "unbrowse_challenge", method: "POST", path: "/v1/challenge", renamed: [], args: ["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], required: ["action"], sdk: ["challenge"], cli: "challenge" },
+  unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site", "wait_ms"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
+  unbrowse_challenge: { tool: "unbrowse_challenge", method: "POST", path: "/v1/challenge", renamed: [], args: ["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], required: ["action"], sdk: ["challenge"], cli: "challenge" },
   unbrowse_observe: { tool: "unbrowse_observe", method: "POST", path: "/v1/observe", renamed: [], args: ["goal", "session", "site"], required: [], sdk: ["observe"], cli: "observe" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_open: { tool: "unbrowse_open", method: "GET", path: "/v1/open", renamed: [{ http: "q", tool: "link" }], args: ["link"], required: ["link"], sdk: ["open"], cli: "open" },
@@ -1009,6 +1041,7 @@ export const PRIMITIVES = {
   unbrowse_inspect: { tool: "unbrowse_inspect", method: "GET", path: "/v1/routes/{id}/inspect", renamed: [{ http: "id", tool: "route_id" }], args: ["route_id"], required: ["route_id"], sdk: ["inspect"], cli: "inspect" },
   unbrowse_judge: { tool: "unbrowse_judge", method: "POST", path: "/v1/routes/{id}/judge", renamed: [{ http: "id", tool: "route_id" }], args: ["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], required: ["route_id", "verdict"], sdk: ["judge"], cli: "judge" },
   unbrowse_whoami: { tool: "unbrowse_whoami", method: "GET", path: "/v1/whoami", renamed: [], args: [], required: [], sdk: ["whoami"], cli: "whoami" },
+  unbrowse_setup: { tool: "unbrowse_setup", method: "POST", path: "/v1/setup", renamed: [], args: ["do", "host"], required: [], sdk: ["setup"], cli: "setup" },
   unbrowse_report: { tool: "unbrowse_report", method: "POST", path: "/v1/report", renamed: [], args: ["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], required: ["kind", "summary", "expected", "got"], sdk: ["report"], cli: "report" },
 } as const satisfies Record<keyof AgentPrimitives, PrimitiveSpec>;
 
@@ -1054,6 +1087,33 @@ export interface OwnerCommandTypes {
   advance_day: {
     args: Record<string, never>;
     result: null;
+  };
+  agent_clients: {
+    args: Record<string, never>;
+    result: {
+      clients: {
+        id: string;
+        name: string;
+        found: boolean;
+        connected: boolean;
+        path: string;
+        note?: string;
+        manual?: boolean;
+        heard?: number;
+      }[];
+    };
+  };
+  agent_connect: {
+    args: {
+      clients: ("claude_code" | "claude_desktop" | "cursor" | "codex" | "vscode" | "windsurf" | "devin" | "gemini_cli" | "antigravity" | "qwen_code" | "copilot_cli" | "factory_droid" | "kiro" | "warp" | "amp" | "opencode" | "kilo_code" | "augment" | "junie" | "cline" | "roo_code" | "lm_studio" | "hermes" | "openclaw" | "elizaos")[];
+    };
+    result: {
+      results: { id: string; name: string; ok: boolean; restart_needed: boolean; error: string | null }[];
+    };
+  };
+  agent_connect_undo: {
+    args: Record<string, never>;
+    result: { restored: { id: string; name: string; path: string }[] };
   };
   agent_create: {
     args: {
@@ -1384,6 +1444,10 @@ export interface OwnerCommandTypes {
     args: { name?: string };
     result: NewRemoteKey;
   };
+  remote_link: {
+    args: Record<string, never>;
+    result: { url: string; opened: boolean };
+  };
   remote_revoke: {
     args: Record<string, never>;
     result: Remote;
@@ -1443,6 +1507,7 @@ export interface OwnerCommandTypes {
         list_per_day?: number | null;
         private_network?: boolean;
         terms_accepted?: string | null;
+        advanced?: boolean | null;
         peer_network?: boolean;
         light?: boolean;
         serve_kept?: boolean;
@@ -1480,6 +1545,10 @@ export interface OwnerCommandTypes {
   settings: {
     args: Record<string, never>;
     result: Settings;
+  };
+  setup_status: {
+    args: Record<string, never>;
+    result: SetupStatus;
   };
   share_approve: {
     args: Record<string, never>;
@@ -1620,6 +1689,34 @@ export abstract class OwnerCommands {
   /** Moves the devnet's clock one epoch forward. */
   advanceDay(): Promise<null> {
     return this.command<OwnerResult<"advance_day">>("advance_day");
+  }
+
+  /** The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, its config file, and when it last reached this node (`heard`, unix seconds, by the name it gives at MCP initialize). */
+  agentClients(): Promise<{
+    clients: {
+      id: string;
+      name: string;
+      found: boolean;
+      connected: boolean;
+      path: string;
+      note?: string;
+      manual?: boolean;
+      heard?: number;
+    }[];
+  }> {
+    return this.command<OwnerResult<"agent_clients">>("agent_clients");
+  }
+
+  /** Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it. */
+  connectAgents(clients: ("claude_code" | "claude_desktop" | "cursor" | "codex" | "vscode" | "windsurf" | "devin" | "gemini_cli" | "antigravity" | "qwen_code" | "copilot_cli" | "factory_droid" | "kiro" | "warp" | "amp" | "opencode" | "kilo_code" | "augment" | "junie" | "cline" | "roo_code" | "lm_studio" | "hermes" | "openclaw" | "elizaos")[]): Promise<{
+    results: { id: string; name: string; ok: boolean; restart_needed: boolean; error: string | null }[];
+  }> {
+    return this.command<OwnerResult<"agent_connect">>("agent_connect", { clients });
+  }
+
+  /** Puts back every MCP client config the last agent_connect changed, and answers the files it restored. */
+  undoConnectAgents(): Promise<{ restored: { id: string; name: string; path: string }[] }> {
+    return this.command<OwnerResult<"agent_connect_undo">>("agent_connect_undo");
   }
 
   /** Makes an agent key with its cap an epoch in USDC and its lifetime in days, authorises it on the chain, and answers its setup once. */
@@ -1914,7 +2011,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"identity">>("identity");
   }
 
-  /** Takes a site's cookies from the browser the node uses into the node's session for it, answering how many it kept. */
+  /** Takes a site's cookies from the owner's browsers on this machine (the Chromium browsers first, then Firefox and Safari, the first that holds the site's session kept whole) into the node's session for it, answering how many it kept. */
   importSession(host: string): Promise<{ cookies: number }> {
     return this.command<OwnerResult<"import_session">>("import_session", { host });
   }
@@ -2024,6 +2121,11 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"remote_key_create">>("remote_key_create", { name });
   }
 
+  /** Links this node to the owner's Unbrowse account, so ChatGPT and Claude signed in to Unbrowse reach it with no address to paste: turns the address on if it is off, lets a sign-in ask, and opens the gateway's link page in the owner's browser (url, opened). The node asks the owner before it is linked. */
+  linkAccount(): Promise<{ url: string; opened: boolean }> {
+    return this.command<OwnerResult<"remote_link">>("remote_link");
+  }
+
   /** Revokes every remote key for the gateway. */
   revokeRemoteKeys(): Promise<Remote> {
     return this.command<OwnerResult<"remote_revoke">>("remote_revoke");
@@ -2092,6 +2194,11 @@ export abstract class OwnerCommands {
   /** The owner's settings. */
   settings(): Promise<Settings> {
     return this.command<OwnerResult<"settings">>("settings");
+  }
+
+  /** This node's setup as one list, the same an agent reads with unbrowse_setup: the terms, signing in, the agent apps on this machine, the address for ChatGPT and Claude on the web, the sites it holds a sign-in for, and whether an agent has called it. Each step: done, optional, a line saying where it stands, and the unbrowse_setup call that does it; left names the steps setup still needs. */
+  setupStatus(): Promise<SetupStatus> {
+    return this.command<OwnerResult<"setup_status">>("setup_status");
   }
 
   /** The owner has looked at the routes waiting to be shared and lets the first listing go now, rather than a day after the node told them (R2.8). */

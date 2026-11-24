@@ -681,6 +681,8 @@ class Login:
     site: str
     code: Optional[str] = None
     """``vault:code:<site>:<account>``, when the vault makes this login's two-step codes."""
+    from_: Optional[str] = None
+    """``"login keychain"`` for a login saved in the owner's macOS login keychain that the vault keeps on its first use."""
 
 
 @dataclass
