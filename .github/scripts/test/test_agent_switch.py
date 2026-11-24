@@ -55,7 +55,9 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
         asking = 0
         for path in sorted(WORKFLOWS.glob("*.yml")):
             for job, step, env in steps_of(yaml.safe_load(path.read_text()) or {}):
-                if "agent_cli.py" not in str(step.get("run") or ""):
+                run = str(step.get("run") or "")
+                # `--which-model` only checks a model name for a step that runs opencode itself (UNB-248); it asks nothing.
+                if "agent_cli.py" not in run.replace("agent_cli.py --which-model", ""):
                     continue
                 asking += 1
                 where = f"{path.name}: job {job}, step {step.get('name')!r}"
