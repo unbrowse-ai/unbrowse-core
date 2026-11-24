@@ -158,6 +158,12 @@ class TheReleaseReadsTheCommitsOwnChecks(unittest.TestCase):
             self.assertIn("All green.", (d / "summary").read_text())
             argv = json.loads((d / "argv").read_text().splitlines()[0])
             self.assertIn("event=push", argv, "only the commit's own pushes: another workflow_run hangs here too")
+            # Each -f is followed by its own key=value, as gh reads it. The release refused staging 9e956a99 because
+            # `-f event=push` went in between `-f` and `head_sha=...`: gh got `-f -f event=push head_sha=...` and failed
+            # (Release 45442586420, "nothing is released from 9e956a9964cf").
+            fields = [argv[i + 1] for i, a in enumerate(argv) if a == "-f"]
+            self.assertTrue(all("=" in f and not f.startswith("-") for f in fields), argv)
+            self.assertEqual(sorted(f.split("=", 1)[0] for f in fields), ["event", "head_sha", "per_page"], argv)
             self.assertIn("head_sha=2f50a43c4abc", argv)
 
     def test_a_cancelled_run_refuses_the_commit(self):
