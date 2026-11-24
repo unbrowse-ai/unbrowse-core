@@ -54,6 +54,46 @@ mint   -> walk   -> trace   -> route        -> call
 5. **call** — `RouteClient` replays the route over a Chrome-shaped transport,
    drawing session values from the jar.
 
+## Finding a bug: the x-ray first
+
+Lewis, 24 November 2026: every agent in this repository uses the x-ray to set up and to understand bugs. The x-ray
+(`scripts/xray`, README beside it) reads what the engine learned and decided, against the engine's source as your
+checkout has it. It answers the question a bug starts with: what did the engine see, what did it decide, and which
+function decided it. Read it before you name a cause; a cause named from a guess is the anti-pattern this replaces (the
+hn.algolia door, 24 November: three readings of the bug were wrong before the x-ray showed the door had taken every call).
+
+**Install it once per checkout, and prove it.**
+
+- Claude Code: the repository's `.mcp.json` attaches `xray`. Approve it when asked (`/mcp` lists it).
+- Codex: `codex mcp add xray -- python3 -I scripts/xray/xray_mcp.py`, run from the checkout's root.
+- opencode (2.x): an entry in your own config's `mcp.servers` (`"xray": {"type": "local", "command": ["python3", "-I",
+  "<checkout>/scripts/xray/xray_mcp.py"]}`, the shape `agent_cli.py` writes). Never a committed `opencode.json`: CI's
+  `agent_cli.py` writes and removes one in the working folder.
+- Any agent: `python3 -I scripts/xray/xray_mcp.py --check` prints `XRAY_MCP_OK` with its tools, or what is broken.
+  Without MCP at all, the same readings are `scripts/xray/xray.sh state`, `--text` and `diff`.
+
+**Use it for every bug in learning, routes, calls or doors**: a learn that kept nothing or the wrong call, a call
+that answered wrong or needed the browser, a QA check or gate task that went red. One call at a time, each answer read
+before the next:
+
+1. `xray_pick`: each learn of a node's log, kept or not: the calls the walk's door took and why (refused, another
+   site's page, a page of script the walk went past), every candidate with its score and why it was held back, the
+   pick and its reasons, and the findings. Give `ub_dir` for a scratch node, or `log` alone for a log from elsewhere:
+   a CI run's `qa-node-log-*` artifact (`gh run download <run> -n qa-node-log-<n>`) is read as the run recorded it, so
+   a red QA check is diagnosed from the runner's own log, not re-run here. A log from a build before #895 has no door
+   line: there, "no candidate at all" with nothing else said means read it again on a current build.
+2. `xray_why`: what a finding means and the engine functions that decide it, at `file:line` in your checkout. Read
+   those functions; the cause is in them or in what they were handed.
+3. `xray_routes`: each kept route's holes, findings and the code they point at.
+4. After the fix, a fresh learn on a fresh node, and `xray_diff` from before to after: the finding is gone and
+   `new_break` is false. Paste its text in the pull request, not prose.
+
+`xray_live` starts the live page for a person to look at with you. The x-ray asks no site and shows no value of a
+route (a word the page was asked is `‹word›`); its pages and snapshots still name sites and stay outside the
+repository. When the x-ray cannot see something a bug needed (a decision the engine makes and logs nowhere, as the door
+was until #895), the fix includes teaching it: the engine logs the decision once, `xray_log.py` reads it, and a seeded
+fault in `scripts/xray/test_seeded_faults.py` raises its finding.
+
 ## Fixes are general, never hard-coded
 
 The one rule every change follows. A site that breaks is a case of a class. Fix the class.
@@ -266,14 +306,8 @@ weird deterministic code".
   counting words is the bank's reader by another name: it misreads right answers and cannot follow up.
 - **Judge by reading.** Open the data: the names, the prices, the picture. "ok: true" and a byte count are not a
   verdict. Say what you read.
-- **Read the route against the engine before naming a cause.** After a learn, run `UB_DIR=<scratch node>
-  scripts/xray/xray.sh`: the live x-ray of that node (README beside it). Each hole is strung to where its value comes
-  from, with the findings on it; a click on a hole or a finding lists the engine's functions that write its kind and
-  branch on it, read from your checkout as it stands, and `WHY`'s line for it. The pick panel shows each walk's
-  candidates and why each was dropped, including a learn that kept no route. Read those functions before saying why a
-  site failed. Without a browser: `xray.sh state` (the same state as JSON) or `xray.sh --text`. In a handback, paste
-  `xray.sh diff <home before> <home after>`, not prose; it exits 1 on a new break. A fresh learn's x-ray must not show
-  the finding. Its pages and snapshots name sites and stay outside the repository.
+- **Read the route against the engine before naming a cause**, with the x-ray ("Finding a bug: the x-ray first"
+  above): `xray_pick` on the scratch node after each learn, `xray_why` for each finding, `xray_diff` in the handback.
 - **A helper sends one call.** A small script that sends one tool call, or prints one route or one stretch of the
   node's log, is fine. One that decides what to ask next, or whether an answer is right, is not.
 - **The release task gate is the one exception, and only for the release.** It is not a way to investigate a site; see
@@ -494,6 +528,7 @@ The papers repo's `AGENTS.md` says the same.
 
 ## Anti-patterns
 
+- Naming a bug's cause before reading the x-ray, or re-running a red CI check here when its node log was uploaded.
 - Driving a daemon when a library call will do.
 - Reading a fingerprint instead of measuring it.
 - Treating a gate as noise to skip rather than a step to satisfy.

@@ -1384,6 +1384,8 @@ class Reader:
                         'route': (l['saved'] or {}).get('route'), 'failed': G.hush(l['failed'], w) if l['failed'] else None, 'seen': len(l['seen']), 'sorts': sorts, 'candidates': cands,
                         'picked': {'by': l['picked'].get('by'), 'reasons': [G.hush(r, w) for r in l['picked'].get('reasons') or []]} if l['picked'] else None,
                         'set_aside': G.hush(l['set_aside'], w) if l.get('set_aside') else None, 'early': early,
+                        'door': {'said': G.door_said(l), 'calls': [{'call': '%s %s' % (c.get('method'), G.hush((c.get('host') or '') + (c.get('path') or ''), w)), 'why': G.DOOR_WHY.get(c.get('why'), c.get('why')), 'by': c.get('by')}
+                                                            for c in l['door']['calls']]} if G.door_said(l) else None,
                         'findings': [{'id': f, 'level': X.CATALOGUE[f][0], 'title': X.CATALOGUE[f][1], 'more': more} for f, more in fs], 'text': G.text(l)})
         return out
 
