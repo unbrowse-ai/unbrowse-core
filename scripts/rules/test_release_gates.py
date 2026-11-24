@@ -19,7 +19,6 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 GATE = ROOT / ".github" / "scripts" / "promotion_gate.py"
 BANK = ROOT / "test-banks" / "gate"
 HARD_SITES = ROOT / "test-banks" / "popular-sites" / "hard-sites.json"
-PASSED_ON_PR = ROOT / ".github" / "qa" / "passed_on_pr.py"
 
 
 def workflow(name):
@@ -66,44 +65,25 @@ def job_block(text, job):
     return found.group(1) if found else ""
 
 
-# The one condition that may keep the slice's build from a push: the lookup said this tree already passed.
-ALREADY_PASSED = "(github.event_name != 'push' || needs.passed.outputs.hit != 'true')"
-
-
 def what_skips_the_slice_on_a_push(qa):
-    """Why a push to staging could miss the slice for a reason other than "this tree already passed the slice on its
-    pull request", as sentences; none when that is the only way. The slice's job needs the build job and nothing else;
-    the build job needs the lookup and nothing else, and its `if` ends with ALREADY_PASSED; the lookup runs
-    passed_on_pr.py with the run's own event, ref and tree, and its job has no `if` and no needs."""
+    """Why a push to staging could miss the slice, as sentences; none when nothing can (UNB-300 (a), 25 Nov 2026: it
+    replaced UNB-166's one skip, a tree that had passed on its pull request). The slice's job needs the build job and
+    the place job; the place job has no `if` and no needs; the build job needs nothing, and its `if` takes every push
+    and reads no other job's output."""
     problems = []
-    bank, build, passed = job_block(qa, "bank"), job_block(qa, "build"), job_block(qa, "passed")
-    # The slice's job may also need `place` (UNB-235: QA's one place job hands the slice its machine), which runs on
-    # every event: no `if`, no needs.
+    bank, build = job_block(qa, "bank"), job_block(qa, "build")
     if re.findall(r"(?m)^    needs: (.*)$", bank) not in (["build"], ["[place, build]"]):
         problems.append("the slice's job needs more, or other, than the build job")
     elif "place" in re.findall(r"(?m)^    needs: (.*)$", bank)[0] and re.search(r"(?m)^    (?:if|needs): ", job_block(qa, "place")):
         problems.append("the place job the slice needs is itself conditional")
-    if re.findall(r"(?m)^    needs: (.*)$", build) != ["passed"]:
-        problems.append("the build job needs more, or other, than the lookup")
+    if re.search(r"(?m)^    needs: ", build):
+        problems.append("the build job waits on another job")
     cond = re.search(r"(?m)^    if: (.*)$", build)
-    if cond is None or not cond.group(1).endswith(" && " + ALREADY_PASSED) or cond.group(1).count("needs.") != 1:
-        problems.append("the build job's `if` reads something of another job's besides the lookup's hit")
-    if re.search(r"(?m)^    (?:if|needs): ", passed):
-        problems.append("the lookup job is itself conditional")
-    if "outputs:\n      hit: ${{ steps.look.outputs.hit }}\n" not in passed:
-        problems.append("the lookup's hit is not its look step's")
-    look = re.search(r"(?ms)^      - name: [^\n]*\n        id: look\n(.*?)(?=^      - |\Z)", passed)
-    wanted = ('python3 -I .github/qa/passed_on_pr.py --repo "$GITHUB_REPOSITORY" --event "$GITHUB_EVENT_NAME" --ref "$GITHUB_REF"', "--tree \"$(git rev-parse 'HEAD^{tree}')\"")
-    if look is None or not all(w in look.group(1) for w in wanted):
-        problems.append("the lookup does not run passed_on_pr.py on the run's own event, ref and tree")
+    if cond and ("needs." in cond.group(1) or not re.match(r"github\.event_name == 'push' \|\|", cond.group(1))):
+        problems.append("the build job's `if` can skip a push")
+    if "passed_on_pr" in qa:
+        problems.append("qa.yml looks up a pull request's run to skip a push's checks")
     return problems
-
-
-def passed_on_pr():
-    spec = importlib.util.spec_from_file_location("passed_on_pr", PASSED_ON_PR)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def gate(*args):
@@ -113,10 +93,9 @@ def gate(*args):
 
 class EveryMergeIsMeasuredAgain(unittest.TestCase):
     """G13: a pull request merged by hand (past its checks) is measured again: every push to staging, whatever made
-    it, runs coverage on staging's head, and the task slice too unless that very tree already passed the slice on its
-    pull request (reworded 21 Nov 2026, UNB-166, Lewis: a push whose tree already passed is not run again; a merge
-    past its checks has no such run, so it is still measured); and the release gate reads the numbers of the tree it
-    ships and refuses without them."""
+    it, runs coverage and the task slice on staging's head (UNB-300 (a), 25 Nov 2026: no push reuses its pull request's
+    run, replacing UNB-166's skip of 21 Nov); and the release gate reads the numbers of the tree it ships and refuses
+    without them."""
 
     def test_coverage_and_the_task_slice_run_on_every_push_to_staging(self):
         for name in ("coverage.yml", "promotion-gate.yml"):
@@ -125,52 +104,16 @@ class EveryMergeIsMeasuredAgain(unittest.TestCase):
             self.assertFalse(narrowed, f"{name}'s push to staging is not narrowed by paths: a merge touching any file is measured")
         self.assertEqual(slice_on_a_push_to_staging({n.name: n.read_text(encoding="utf-8") for n in WORKFLOWS.glob("*.yml")}), [])
 
-    def test_the_one_push_that_skips_the_slice_is_a_tree_that_already_passed_it_on_its_pull_request(self):
+    def test_no_push_to_staging_skips_the_slice(self):
         qa = workflow("qa.yml")
         self.assertEqual(what_skips_the_slice_on_a_push(qa), [])
-        # Controls: each way the skip could widen is caught.
-        self.assertTrue(what_skips_the_slice_on_a_push(qa.replace(" && " + ALREADY_PASSED, " && needs.passed.outputs.hit != 'true' && needs.passed.outputs.other != 'true'", 1)))
-        self.assertTrue(what_skips_the_slice_on_a_push(qa.replace("    needs: passed\n", "    needs: [passed, skills]\n", 1)))
+        # Controls: each way a push could miss the slice is caught.
+        build_if = re.search(r"(?m)^  build:\n(?:    .*\n)*?    if: (.*)$", qa).group(1)
+        self.assertTrue(what_skips_the_slice_on_a_push(qa.replace(build_if, build_if + " && needs.passed.outputs.hit != 'true'", 1)))
+        self.assertTrue(what_skips_the_slice_on_a_push(qa.replace("    name: Build the node once\n", "    name: Build the node once\n    needs: skills\n", 1)))
         self.assertTrue(what_skips_the_slice_on_a_push(qa.replace("    name: Gate bank\n    needs: [place, build]\n", "    name: Gate bank\n    needs: [place, build, skills]\n", 1)))
         self.assertTrue(what_skips_the_slice_on_a_push(qa.replace("  place:\n    name:", "  place:\n    if: false\n    name:", 1)))
-        self.assertTrue(what_skips_the_slice_on_a_push(qa.replace("  passed:\n    name:", "  passed:\n    if: false\n    name:", 1)))
-        self.assertTrue(what_skips_the_slice_on_a_push(qa.replace('--event "$GITHUB_EVENT_NAME"', "--event push", 1)))
-        self.assertTrue(what_skips_the_slice_on_a_push(qa.replace("hit: ${{ steps.look.outputs.hit }}", "hit: 'true'", 1)))
-        # And the lookup itself: a hit only for a successful pull request run of pr-agent-checks.yml, from this
-        # repository, on this tree, whose commit also passed pr-check.yml (the MCP check runs only there since #828);
-        # a merge past its checks (a failed, cancelled or unfinished run, or none) is no hit.
-        pp = passed_on_pr()
-        repo, tree, sha = "unbrowse-ai/unbrowse-core", "3219fc34c3190108030b7c024ea564b6c030b460", "9" * 40
-
-        def answers(check=None, **changed):
-            run = {"id": 7, "path": ".github/workflows/pr-agent-checks.yml", "event": "pull_request", "status": "completed", "conclusion": "success",
-                   "head_sha": sha, "repository": {"full_name": repo}, "head_repository": {"full_name": repo}, **changed}  # fmt: skip
-            mcp = {"id": 8, "path": ".github/workflows/pr-check.yml", "event": "pull_request", "status": "completed", "conclusion": "success",
-                   "head_sha": sha, "repository": {"full_name": repo}, "head_repository": {"full_name": repo}, **(check or {})}  # fmt: skip
-            listed = {"artifacts": [{"name": f"gate-bank-slice-{tree}", "expired": False, "workflow_run": {"id": 7, "repository_id": 1, "head_repository_id": 1}}]}
-
-            def get(path):
-                if "/actions/artifacts?" in path:
-                    return listed
-                if "/actions/runs?" in path:
-                    return {"workflow_runs": [mcp] if f"head_sha={sha}" in path else []}
-                return run
-
-            return get
-
-        def hit(get, event="push", ref="refs/heads/staging"):
-            return pp.find(repo, event, ref, tree, get)[0] is not None
-
-        self.assertTrue(hit(answers()))
-        for merged_past_its_checks in ({"conclusion": "failure"}, {"conclusion": "cancelled"}, {"status": "in_progress", "conclusion": None}):
-            self.assertFalse(hit(answers(**merged_past_its_checks)), merged_past_its_checks)
-        self.assertFalse(hit(lambda path: {"artifacts": []}), "no pull request run on this tree")
-        self.assertFalse(hit(answers(path=".github/workflows/qa.yml", event="push")), "the push's own run")
-        self.assertFalse(hit(answers(head_repository={"full_name": "someone/unbrowse-core"})), "a fork")
-        self.assertFalse(hit(answers(), event="schedule"), "the nightly run runs everything")
-        self.assertFalse(hit(answers(), event="workflow_dispatch"), "a run by hand runs everything")
-        for no_mcp_check in ({"conclusion": "failure"}, {"status": "in_progress", "conclusion": None}, {"head_sha": "8" * 40}):
-            self.assertFalse(hit(answers(check=no_mcp_check)), f"the MCP check didn't pass on that commit: {no_mcp_check}")
+        self.assertTrue(what_skips_the_slice_on_a_push(qa + "\n# .github/qa/passed_on_pr.py\n"))
 
     def test_the_task_slice_check_can_fail(self):
         # Positive and negative controls for the slice's half of the test above, on made-up workflows.
@@ -243,7 +186,8 @@ class EveryPullRequestIsJudgedOnTheBank(unittest.TestCase):
             res = os.path.join(d, "results.jsonl")
             with open(res, "w") as f:
                 for tid, out in outcomes.items():
-                    f.write(json.dumps({"id": tid, "outcome": out, "answer": f"answer of {tid}"}) + "\n")
+                    f.write(json.dumps({"id": tid, "outcome": out, "answer": f"answer of {tid}",
+                                        "trace": [{"tool": "mcp__unbrowse__unbrowse_do", "result": "{}"}]}) + "\n")
             empty = os.path.join(d, "promoted.json")
             with open(empty, "w") as f:
                 json.dump({}, f)

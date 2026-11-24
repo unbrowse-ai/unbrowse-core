@@ -1,6 +1,6 @@
 {
  "pick_rule": "(proposed for Lewis's approval, UNB-208):\n  A. unbrowse6 coverage bank (docs/qa/benchmark-harness/bank/bank.json, 276 tasks, unbrowse6 8b7ff88):\n     every task that is (1) not deferred (no login or live id needed), (2) checked by a deterministic rule only\n     (regex / contains / count>=N alternatives; no judge, no numeric-needs-ground-truth, no gate), (3) passed at\n     least once before (ever_passed), and (4) not expected to end at a wall (gate_expected false).\n  B. Lundy nightly regression set (unbrowse-core test-banks/popular-sites/regression.json, 13 sites): one task per\n     site, its search case's third (long-tail) value, scored by: at least 3 listed results that each name a\n     distinctive word of the value.\n  C. The staging criteria sites (Lewis, 18 Nov 2026: \"unbrowse staging is performing super fast browserlessly with\n     max coverage on sites like lazada carousell and ticketmaster\"; added to the bank 19 Nov 2026): one search task\n     per site, asking for the first 5 results with the fields the criteria name (name or title, price or date, link),\n     checked by the judge reading the answer: at least 5 items of that kind, each with those fields. A check a\n     pattern cannot make: on 19 Nov a rule that counted \"the largest list in the reply\" passed a reply whose largest\n     list was the page's advertising slots.\n  D. Steve's staging QA (Telegram, 24 Nov 2026 18:14 SGT; UNB-300): one task per site whose answer he found wrong or empty on staging and which the bank did not have (Airbnb, IMDb, Booking.com, ESPN, BBC Weather, Yahoo Finance, a second eBay search). Each is marked `known` with its ticket: it runs and its wrong answer refuses nothing until it is right, when the gate refuses until the mark is taken off (promotion_gate.py check_tasks).",
- "count": 98,
+ "count": 112,
  "tasks": [
   {
    "id": "u6:customs-broker-1",
@@ -713,6 +713,102 @@
    "url": "https://www.ebay.com/sch/i.html?_nkw=mechanical+keyboard",
    "task": "On ebay.com, search for \"mechanical keyboard\" and then for \"film camera\", and list the first 3 listings of each search (title, price and link of each).",
    "check": "count>=6:eBay listing, three from each of the two searches, each with its title, its price and a link to it",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:openlibrary-second-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://openlibrary.org/search?q=dune",
+   "task": "On openlibrary.org, search for \"dune\", then for \"foundation asimov\", and list the first 5 results of the second search (title, author and first publish year of each). Ask the two searches in two separate calls to the node, the first and then the second, never both in one call.",
+   "check": "count>=5:Open Library result for foundation asimov, each with its title, its author and its first publish year.",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:github-second-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://github.com/search?q=tokio&type=repositories",
+   "task": "On github.com, search repositories for \"tokio\", then for \"serde\", and list the first 5 repositories of the second search (full name, star count and link of each). Ask the two searches in two separate calls to the node, the first and then the second, never both in one call.",
+   "check": "count>=5:GitHub repository matching serde, each with its full name, its star count and a link to it.",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:amazon-second-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.amazon.com/s?k=usb+c+cable",
+   "task": "On amazon.com, search for \"usb c cable\", then for \"mechanical keyboard\", and list the first 5 results of the second search (name, price and link of each). Ask the two searches in two separate calls to the node, the first and then the second, never both in one call.",
+   "check": "count>=5:Amazon mechanical keyboard listing, each with its name, its price and a link to it.",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:npm-package-latest-version",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.npmjs.com/package/react",
+   "task": "On npmjs.com, the latest published version of the react package.",
+   "check": "regex:\\b\\d+\\.\\d+\\.\\d+\\b",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:bbc-news-top-headlines",
+   "source": "steve-qa-2026-11-22",
+   "url": "https://www.bbc.com/news",
+   "task": "On the BBC News home page, the top headlines: list the first 5 news stories (headline and link of each).",
+   "check": "count>=5:BBC News story, each with its headline and a link to its article, none of them a menu or navigation entry",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:stackoverflow-first-answer",
+   "source": "steve-qa-2026-11-22",
+   "url": "https://stackoverflow.com/questions/11227809/why-is-processing-a-sorted-array-faster-than-processing-an-unsorted-array",
+   "task": "On stackoverflow.com, the first answer listed under the question \"Why is processing a sorted array faster than processing an unsorted array?\": its author and the first sentence of it.",
+   "check": "regex:(?i)branch.?predict",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:lazada-repeat-search",
+   "source": "steve-qa-2026-11-22",
+   "url": "https://www.lazada.sg/catalog/?q=air+fryer",
+   "task": "On lazada.sg, search for \"air fryer\", then for \"airpods pro\", and list the first 5 results of the \"airpods pro\" search (name, price and link of each). Ask the two searches in two separate calls to the node, the first and then the second, never both in one call.",
+   "check": "count>=5:Lazada airpods pro listing, each with its name, its price and a link to it",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:carousell-repeat-search",
+   "source": "steve-qa-2026-11-22",
+   "url": "https://www.carousell.sg/search/nintendo%20switch",
+   "task": "On carousell.sg, search for \"nintendo switch\", then for \"mechanical keyboard\", and list the first 5 listings of the \"mechanical keyboard\" search (title, price and link of each). Ask the two searches in two separate calls to the node, the first and then the second, never both in one call.",
+   "check": "count>=5:Carousell mechanical keyboard listing, each with its title, its price and a link to it",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:shopee-search",
+   "source": "steve-qa-2026-11-22",
+   "url": "https://shopee.sg/search?keyword=airpods",
+   "task": "On shopee.sg, search for \"airpods\" and list the first 5 results (name, price and link of each).",
+   "check": "count>=5:Shopee airpods listing, each with its name, its price and a link to it",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:crates-io-latest-version",
+   "source": "steve-qa-2026-11-18",
+   "url": "https://crates.io/crates/serde",
+   "task": "On crates.io, the latest version of the serde crate.",
+   "check": "regex:\\b\\d+\\.\\d+\\.\\d+\\b",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:mastodon-search",
+   "source": "steve-qa-2026-11-15",
+   "url": "https://mastodon.social/search?q=gardening",
+   "task": "On mastodon.social, search for \"gardening\" and list the first 5 results (name and link of each).",
+   "check": "count>=5:Mastodon search result for gardening, each with its name and a link to it",
+   "known": "UNB-300"
+  },
+  {
+   "id": "steve:amazon-sg-search",
+   "source": "steve-qa-2026-11-11",
+   "url": "https://www.amazon.sg/s?k=usb+c+cable",
+   "task": "On amazon.sg, search for \"usb c cable\" and list the first 5 products (name, price and link of each).",
+   "check": "count>=5:amazon.sg usb c cable product, each with its name, its price and a link to it, none of them a tracking blob such as rhfHandlerParams",
    "known": "UNB-300"
   }
  ],

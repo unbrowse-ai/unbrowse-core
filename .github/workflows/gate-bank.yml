@@ -28,6 +28,12 @@ on:
   push:
     branches: ["release/**"]
   workflow_call:
+    # Whether the verdict was GATE_OK: a calling run's required check reads it (qa.yml `required`, UNB-300 (a)), so a
+    # called bank that skipped its job, or ended green with no verdict, is not run.
+    outputs:
+      ok:
+        description: true when the gate's verdict was GATE_OK
+        value: ${{ jobs.bank.outputs.ok }}
     inputs:
       scope:
         description: slice or full
@@ -129,6 +135,8 @@ jobs:
     timeout-minutes: 300
     permissions:
       contents: read
+    outputs:
+      ok: ${{ steps.verdict.outputs.ok }}
     env:
       SCOPE: ${{ (inputs.scope == 'slice' || github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) && 'slice' || 'full' }}
       # Every run execs CLAUDE_BIN by hand, and it is this wrapper: the switch decides at run time whether that is
@@ -304,21 +312,10 @@ jobs:
       - name: The gate's verdict
         id: verdict
         if: ${{ !cancelled() }}
-        run: |
-          tree=$(git rev-parse 'HEAD^{tree}')
-          echo "tree=$tree" >> "$GITHUB_OUTPUT"
-          [ "$SCOPE" = slice ] && pick="--slice test-banks/gate/slice.json" || pick=""
-          python3 -I test-banks/gate/run_gate.py collect --dir "$GATE/runs" --out "$GATE/results.jsonl"
-          python3 -I test-banks/gate/run_gate.py score --out "$GATE/results.jsonl" $pick --md "$GATE/score.md" > /dev/null
-          status=0
-          python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$GATE/results.jsonl" $pick --md "$GATE/verdict.md" || status=$?
-          { echo "### Gate bank ($SCOPE), tree \`$tree\`"; cat "$GATE/verdict.md"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
-          [ "$status" = 0 ] && echo "GATE_OK scope=$SCOPE tree=${tree::12}"
-          # Either scope's run is red when its verdict refuses. The whole bank's run once stayed green on a refusal
-          # (nightly 45323992199, 24 Nov 2026: 80 of 91 tasks not run, PROMOTION_REFUSED), so a refused promotion read as
-          # a passing night (Steve QA 2026-11-24, UNB-300). The artifact below is still kept for the promotion gate.
-          [ "$status" = 0 ] || echo "::error title=Gate bank ($SCOPE) refused::$(grep -m1 -o 'PROMOTION_REFUSED.*' "$GATE/verdict.md" || echo "the gate exited $status")"
-          exit "$status"
+        # Either scope's run is red when its verdict refuses: the whole bank's run once stayed green on a refusal (nightly
+        # 45323992199, 24 Nov 2026: 80 of 91 tasks not run, PROMOTION_REFUSED). One script reaches every bank's verdict,
+        # and its exit is this job's conclusion (UNB-300 (b)); the artifact below is still kept for the promotion gate.
+        run: bash .github/scripts/bank_verdict.sh "$SCOPE" "$GATE"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

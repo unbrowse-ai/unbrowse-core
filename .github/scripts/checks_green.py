@@ -5,12 +5,15 @@ On 23-24 Nov 2026 ten pull requests merged into staging with checks failed, canc
 organisation is on GitHub's free plan, so branch protection and rulesets answer 403 and nothing on GitHub refuses a red
 merge. The gates live in the path a commit takes after the merge instead, where no agent or tool can skip them:
 
-    checks_green.py sha --repo R --sha S [--event push] [--skip-run ID] [--wait SECONDS]
-        The workflow runs this commit's own pushes started (a push to staging, a release branch, main or a tag), each
-        workflow's latest. Waits up to SECONDS for the ones still running. Exit 0 only when every one passed (success,
-        skipped or neutral) and at least one ran; 1 otherwise, naming each run that did not. The runs another
-        workflow's `workflow_run` hangs on the same commit (another pull request's review, the release itself) are not
-        this commit's checks and are not read.
+    checks_green.py sha --repo R --sha S [--event push] [--branch B] [--skip-run ID] [--wait SECONDS]
+        The workflow runs this commit's own pushes started (a push to staging, a release branch, main or a tag). Waits
+        up to SECONDS for the ones still running. Exit 0 only when every one passed (success or neutral) and at least
+        one ran; 1 otherwise, naming each run that did not. The runs another workflow's `workflow_run` hangs on the
+        same commit (another pull request's review, the release itself) are not this commit's checks and are not read.
+        With --branch, only that branch's pushes are read, and every workflow REQUIRED for it must have run and passed
+        (UNB-300, red team of 25 Nov 2026): a commit that drops a workflow's push trigger, a second workflow taking a
+        red one's name, the same commit pushed to another branch to run again, a run rerun until it flakes green, and
+        a required run that skipped everything are each refused.
 
     checks_green.py red-merge --pr-json F --message F [--ignore-workflow NAME] --body F
         Whether a pull request merged into staging while any check on its head was failed, cancelled or still running
@@ -29,8 +32,29 @@ import sys
 import time
 
 GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+# The workflows a push to each kind of branch must have run and passed on the commit, by file: a name is only a label,
+# and a second workflow may take it. test_checks_green holds this list to the workflows' own push triggers.
+REQUIRED = {
+    "staging": (".github/workflows/ci.yml", ".github/workflows/qa.yml", ".github/workflows/coverage.yml",
+                ".github/workflows/promotion-gate.yml", ".github/workflows/fake-green-canary.yml"),
+    "release": (".github/workflows/ci.yml", ".github/workflows/coverage.yml", ".github/workflows/gate-bank.yml",
+                ".github/workflows/promotion-gate.yml", ".github/workflows/fake-green-canary.yml"),
+    "main": (".github/workflows/ci.yml", ".github/workflows/qa.yml", ".github/workflows/fake-green-canary.yml"),
+}
+# A run may be rerun once for a failure that is not the change's (AGENTS.md, "Push, then watch the run"); a run rerun
+# more than that is being asked until it says yes.
+MOST_ATTEMPTS = 2
 RUNNING = {"QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED", "EXPECTED"}
-SAID = {"red": "failed", "cancelled": "cancelled", "running": "still running"}
+SAID = {"red": "failed", "cancelled": "cancelled", "running": "still running", "missing": "never ran",
+        "skipped": "skipped everything", "rerun": f"rerun more than {MOST_ATTEMPTS - 1} time(s)"}
+
+
+def branch_kind(branch: str) -> str | None:
+    if branch in ("staging", "main"):
+        return branch
+    if branch.startswith("release/"):
+        return "release"
+    return None
 
 
 def reading(status: str | None, conclusion: str | None) -> str:
@@ -76,16 +100,35 @@ def from_rollup(rollup: list[dict], ignore_workflows: set[str]) -> list[dict]:
     return latest(items)
 
 
-def from_runs(runs: list[dict], skip_runs: set[str]) -> list[dict]:
-    """Workflow runs (`actions/runs?head_sha=`), each workflow's latest, the caller's own run left out."""
+def from_runs(runs: list[dict], skip_runs: set[str], branch: str | None = None) -> list[dict]:
+    """Workflow runs (`actions/runs?head_sha=`), the caller's own run left out. Without a branch, each workflow's latest.
+    With one, only that branch's runs, every one of them (a newer run of a workflow does not erase a red one), and a
+    row that never ran for each workflow REQUIRED there."""
     items = []
     for r in runs or []:
         if str(r.get("id")) in skip_runs:
             continue
-        items.append({"workflow": r.get("name") or "", "name": r.get("name") or "", "url": r.get("html_url") or "",
-                      "state": reading(r.get("status"), r.get("conclusion")),
-                      "when": f"{r.get('created_at') or ''}#{int(r.get('run_attempt') or 1):04d}"})
-    return latest(items)
+        if branch is not None and r.get("head_branch") != branch:
+            continue
+        state = reading(r.get("status"), r.get("conclusion"))
+        attempt = int(r.get("run_attempt") or 1)
+        if branch is not None and state == "green" and (r.get("conclusion") or "").upper() == "SKIPPED":
+            state = "skipped"
+        if branch is not None and state == "green" and attempt > MOST_ATTEMPTS:
+            state = "rerun"
+        items.append({"workflow": r.get("path") or r.get("name") or "", "name": r.get("name") or "",
+                      "url": r.get("html_url") or "", "state": state, "id": r.get("id"),
+                      "when": f"{r.get('created_at') or ''}#{attempt:04d}"})
+    if branch is None:
+        return latest(items)
+    kind = branch_kind(branch)
+    if kind is None:
+        return items + [{"workflow": "", "name": f"no required list for branch {branch}", "url": "", "state": "missing",
+                         "when": ""}]
+    ran = {i["workflow"] for i in items}
+    items += [{"workflow": path, "name": path, "url": "", "state": "missing", "when": ""}
+              for path in REQUIRED[kind] if path not in ran]
+    return sorted(items, key=lambda i: (i["workflow"], i["when"]))
 
 
 def not_green(items: list[dict]) -> list[dict]:
@@ -119,8 +162,15 @@ def red_merge(pr: dict, message: str, ignore_workflows: set[str]) -> dict:
         return {"red": False, "why": f"#{number} is a revert; a revert is not reverted"}
     items = from_rollup(pr.get("statusCheckRollup") or [], ignore_workflows)
     bad = not_green(items)
-    if not items:
-        return {"red": False, "why": f"#{number} had no checks to read", "checks": 0}
+    passed = [c for c in pr.get("statusCheckRollup") or []
+              if (c.get("workflowName") or "") not in ignore_workflows
+              and (c.get("conclusion") or c.get("state") or "").upper() == "SUCCESS"]
+    if not passed and not bad:
+        # No check ran, or every one skipped: a head commit saying [skip ci] starts no pull request workflow, and
+        # nothing showed the change passed anything (red team, push 379bc120c, 25 Nov 2026). Not run is not green.
+        bad = [{"workflow": "", "name": "no check passed on the head" + (f" ({len(items)} skipped or neutral)" if items
+                                                                         else " (none ran)"),
+                "url": "", "state": "missing", "when": ""}]
     if not bad:
         return {"red": False, "why": f"#{number} merged with all {len(items)} checks green", "checks": len(items)}
     who = ((pr.get("mergedBy") or {}).get("login")) or "an unknown account"
@@ -166,7 +216,7 @@ def sha_main(a: argparse.Namespace) -> int:
     deadline = time.time() + a.wait
     skip = set(a.skip_run or [])
     while True:
-        items = from_runs(gh_runs(a.repo, a.sha, a.event), skip)
+        items = from_runs(gh_runs(a.repo, a.sha, a.event), skip, a.branch)
         running = [i for i in items if i["state"] == "running"]
         if not running or time.time() >= deadline:
             break
@@ -174,11 +224,13 @@ def sha_main(a: argparse.Namespace) -> int:
         time.sleep(a.interval)
     bad = not_green(items)
     ok = bool(items) and not bad
-    head = f"### Checks on {a.sha[:12]}" + (f" ({a.event} runs)" if a.event else "")
+    head = f"### Checks on {a.sha[:12]}" + (f" ({a.event} runs)" if a.event else "") + (
+        f" of {a.branch}" if a.branch else "")
     lines = [head, ""]
     if not items:
         lines.append(f"No {a.event or ''} run on this commit: nothing shows it passed, so it is refused.".replace("  ", " "))
-    lines += [f"- {i['name']}: {i['state']}" for i in items]
+    lines += [f"- {i['name']}" + (f" ({i['workflow']})" if i["workflow"] != i["name"] else "") + f": {i['state']}"
+              for i in items]
     lines += ["", "All green." if ok else f"Refused: {len(bad) or 'no'} run(s) not green" +
               (": " + "; ".join(label(i) for i in bad) if bad else ".")]
     text = "\n".join(lines) + "\n"
@@ -210,6 +262,7 @@ def main(argv: list[str]) -> int:
     s.add_argument("--repo", required=True)
     s.add_argument("--sha", required=True)
     s.add_argument("--event", default="push")
+    s.add_argument("--branch")
     s.add_argument("--skip-run", action="append")
     s.add_argument("--wait", type=int, default=0)
     s.add_argument("--interval", type=int, default=30)

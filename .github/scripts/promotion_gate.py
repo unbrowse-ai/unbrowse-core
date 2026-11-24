@@ -21,7 +21,12 @@ lines left out by the approved rows of docs/COVERAGE-EXCLUSIONS.md (nothing else
   - any confidently wrong answer (the agent said "answered" and its judge found the check unmet), unless a hand re-read
     of that exact answer found the check at fault;
   - fewer tasks right than the last promotion had (the floor, which only rises);
-  - a bank that did not finish (a task not run, or only run into an infrastructure failure);
+  - a bank that did not finish: under RAN_SHARE (every task) ran. A task not run, only run into an infrastructure
+    failure, with an outcome the gate does not know, or answered by anything but the node's tools (read again from
+    the line's own trace, answer_source.off_node) is not run, and not run is a fail;
+  - an empty bank, or a slice naming tasks bank.json does not hold;
+  - an answer that reads the node's mask `{session}` (in the answer, or as the line's `masks` say for the node's own
+    data and routes): confidently wrong, whatever the judge said;
   - no promoted baseline recorded at all.
 A task the site blocked (set_aside) is counted apart and is never a pass; one that was right on the baseline and is
 set aside now, or has left bank.json, is a regression, named. With --slice, only the slice's tasks are
@@ -58,6 +63,16 @@ import os
 import re
 import sys
 import time
+
+# Whose answer it is, and the node's mask: the reader the gate bank and the QA runner ask (test-banks/gate).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "test-banks", "gate"))
+import answer_source  # noqa: E402
+
+# The outcomes run_gate.py writes. Anything else in a results line (the runner's not_run, a skipped task, nothing) is
+# a task that did not run, never one that passed or one counted nowhere (UNB-300).
+OUTCOMES = ("right", "set_aside", "confidently_wrong", "honest_fail", "error", "unfinished")
+# The share of the bank's tasks that must run for a verdict to stand (UNB-300): every one. A task not run is a fail.
+RAN_SHARE = Fraction(1)
 
 THRESHOLD = 90.0
 # A fall smaller than this many percentage points is not refused. Measured on 9 consecutive staging runs (18 Nov 2026),
@@ -487,7 +502,17 @@ def load_results(path):
     return out
 
 
+def said_nothing(res):
+    """A run that gave no answer at all (a timeout, a crash): there is nothing in it a person could have re-read."""
+    a = res.get("answer")
+    return a in (None, "", {}, []) or (isinstance(a, dict) and a.get("answer") in (None, "", {}, []))
+
+
 def _reread(rereads, res):
+    # A re-read is of one answer someone read. Every empty answer has the same sha, so one keyed on it would clear
+    # every later timeout of that task unread (rereads.json held one, UNB-300 red team of 25 Nov 2026).
+    if said_nothing(res):
+        return None
     sha = answer_sha(res)
     for r in rereads:
         if r.get("id") == res["id"] and r.get("answer_sha") == sha:
@@ -515,12 +540,22 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
     # a regression, named, not a gap only the floor might notice. A slice reads a few tasks, so the rest are not dropped.
     blocked = []
     dropped = [] if slice_mode else sorted(t for t, v in verdicts.items() if v == "right" and t not in set(bank_ids))
+    if not bank_ids:
+        problems.append("task bank: no task to read: an empty bank, or a slice naming none of bank.json's tasks, "
+                        "proves nothing")
     for tid in bank_ids:
         res = results.get(tid)
-        if not res or res.get("outcome") == "infra":
+        if not res or res.get("outcome") not in OUTCOMES:
             not_run.append(tid)
             continue
         out = res["outcome"]
+        # The outcome a line says is read again here, by the same reader run_gate.py asks: an answer the node's tools
+        # did not give never counts (it did not run), and one reading the node's mask is not the site's (UNB-300).
+        if out not in ("error",) and answer_source.off_node(res.get("trace"), answered=True):
+            not_run.append(tid)
+            continue
+        if out == "right" and (res.get("masks") or answer_source.masks(res.get("answer"))):
+            out = "confidently_wrong"
         if tid in known:
             if out == "right":
                 known_right.append(tid)
@@ -542,10 +577,14 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
             elif finding not in ("not_a_regression", "check_fault"):
                 changed.append(tid)
     stats["not_run"] = len(not_run)
+    stats["ran"] = len(bank_ids) - len(not_run)
     stats["changed"], stats["regressed"] = len(changed), len(regressed) + len(blocked) + len(dropped)
     if not_run:
-        problems.append(f"task bank: {len(not_run)} of {len(bank_ids)} tasks not run or only hit infrastructure "
-                        f"trouble: {', '.join(not_run[:12])}{' …' if len(not_run) > 12 else ''}")
+        share = Fraction(stats["ran"], len(bank_ids))
+        problems.append(f"task bank: ran {stats['ran']} of {len(bank_ids)} ({float(share):.0%}), under the "
+                        f"{float(RAN_SHARE):.0%} a verdict needs; {len(not_run)} not run, only hit infrastructure "
+                        f"trouble, or not answered by the node's tools: "
+                        f"{', '.join(not_run[:12])}{' …' if len(not_run) > 12 else ''}")
     if wrong:
         problems.append(f"task bank: {len(wrong)} answer(s) confidently wrong (must be 0): {', '.join(wrong)}")
     if regressed:
@@ -604,6 +643,10 @@ def cmd_check(a):
         rereads = _load_json(a.rereads, []) or []
         if a.slice:
             sl = _load_json(a.slice)
+            missing = [i for i in sl["ids"] if i not in set(bank_ids)]
+            if missing:
+                problems.append(f"task bank: the slice names {len(missing)} task(s) bank.json does not hold, so they "
+                                f"never ran: {', '.join(missing)}")
             bank_ids = [i for i in bank_ids if i in set(sl["ids"])]
             if not any(i in (baseline.get("verdicts") or {}) for i in bank_ids):
                 baseline = {"build": sl.get("reference", {}).get("build"),

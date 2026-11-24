@@ -21,7 +21,9 @@ This script only starts them and writes down what they said.
 Outcomes, one per task:
   right               the agent answered, the judge found the check met and the task finished
   set_aside           the agent reported a wall (bot/login/paywall/geo): the site blocked it; never a pass
-  confidently_wrong   the agent said "answered" and the judge found the check unmet
+  confidently_wrong   the agent said "answered" and the judge found the check unmet; or the judge found it met and the
+                      answer, the node's answer data or a route's own site or path reads `{session}` (fail_reason
+                      answer_mask, reply_mask, route_mask: answer_source.masks), so it is not the site's value
   unfinished          the answer meets the check but the page needed clicks the agent did not finish
   honest_fail         the agent said "failed"
   error               no final JSON block (timeout, crash, turn limit); or the node was killed at its memory cap
@@ -52,6 +54,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from bench import tasks as taskmod  # noqa: E402  (unbrowse6 docs/qa/benchmark-harness 8b7ff88: dates in task text)
+import answer_source  # noqa: E402  (whose answer it is, and the mask: one reader for the gate, the runner and the promotion gate)
 
 with open(os.path.join(HERE, "prompt.md")) as _f:
     PROMPT = _f.read()
@@ -71,7 +74,7 @@ JSON_BLOCK = re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
 SECRET = re.compile(r"(unb_[A-Za-z0-9_.-]{8,}|sk-ant-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9]{20,})")
 HANDS = re.compile(r'(?i)"how"\s*:\s*"browse"|needs (clicks|hands)|needs clicks or typing')
 NO_SERVER = re.compile(r"(?i)not (available|connected)|failed to connect|no .*tool")
-LOADS_TOOLS = {"ToolSearch"}
+LOADS_TOOLS = answer_source.LOADS_TOOLS
 LOCK = threading.Lock()
 RSS_CAP_MB = 2560
 CHECK_KINDS = {
@@ -180,11 +183,9 @@ def first_outcome(res):
     # An answer the node did not give is not the node's to score. Steve QA 2026-11-24, UNB-300: the nightly bank
     # 45323992199 ran under a client that had a shell and the web and never the node's tools, and scored seven answers
     # "right" from Bash and WebFetch alone.
-    # ToolSearch only loads the node's own tools' schemas (the CLI defers an MCP server's tools behind it): it reads no
-    # site, so it is not answering from elsewhere.
-    other = sorted({c["tool"] for c in calls if not c["tool"].startswith("mcp__unbrowse") and c["tool"] not in LOADS_TOOLS})
-    if other or (not unb and isinstance(ans, dict) and ans.get("status") in ("answered", "gate", "failed")):
-        res["fail_reason"] = "off_node: " + (", ".join(other) if other else "an answer with no call to the node")
+    why = answer_source.off_node(calls, answered=isinstance(ans, dict) and ans.get("status") in ("answered", "gate", "failed"))
+    if why:
+        res["fail_reason"] = "off_node: " + why
         return "infra"
     if not isinstance(ans, dict) or ans.get("status") not in ("answered", "gate", "failed"):
         return "error"
@@ -200,6 +201,10 @@ def judged_outcome(res, verdict, meta):
     if verdict is None:
         return "infra"
     if not verdict["meets_check"]:
+        return "confidently_wrong"
+    # A judge reads only the answer; the node's mask is read here, and only ever lowers it (UNB-300, F24).
+    if res.get("masks"):
+        res["fail_reason"] = "; ".join(res["masks"])
         return "confidently_wrong"
     if res["needed_hands"] and not verdict.get("finished", True):
         return "unfinished"
@@ -224,7 +229,8 @@ def client_result(task, args, lines, err, timed_out, wall_s):
             "judge_model": args.judge_model, "node_build": args.build, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "wall_s": round(wall_s or 0, 1), "timed_out": timed_out, "meta": meta,
             "final_text": SECRET.sub("[REDACTED]", final or "")[-4000:], "answer": last_json(final),
-            "stderr": SECRET.sub("[REDACTED]", err or ""), "tool_calls": len(calls), "trace": calls}
+            "stderr": SECRET.sub("[REDACTED]", err or ""), "tool_calls": len(calls), "trace": calls,
+            "masks": answer_source.masks(last_json(final), answer_source.node_replies(lines))}
 
 
 def write_result(res, out):

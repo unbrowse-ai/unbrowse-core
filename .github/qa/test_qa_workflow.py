@@ -124,11 +124,6 @@ DISPATCH_ON = {"github": {"event_name": "workflow_dispatch", "ref": STAGING}, "i
 DISPATCH_OFF = {"github": {"event_name": "workflow_dispatch", "ref": STAGING}, "inputs": {"model": False}}
 
 
-def looked_up(context, hit):
-    """`context` with the lookup job's answer: whether this tree already passed on its pull request (UNB-166)."""
-    return {**context, "needs": {"passed": {"outputs": {"hit": hit}}}}
-
-
 def needs_of(text, job):
     block = re.split(r"(?m)^  [A-Za-z_][\w-]*:\s*$", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
     line = re.search(r"(?m)^    needs: (.+)$", block)
@@ -161,45 +156,37 @@ class QaWorkflowTest(unittest.TestCase):
         for context in (PUSH, PUSH_MAIN, NIGHTLY, DISPATCH_ON, DISPATCH_OFF):
             self.assertTrue(evaluate(self.conditions["check"], context))
 
-    def test_a_push_whose_tree_passed_on_its_pull_request_skips_the_build_and_the_three_jobs_that_need_it(self):
+    # UNB-300 (a), replacing UNB-166's lookup (21 Nov 2026): a push whose tree had passed on its pull request skipped
+    # the build, the MCP check, Claude QA and the slice, and staging was green on checks that never ran on it (staging
+    # QA 45378123373). Every event that builds builds, and the jobs that need the build run with it.
+    def test_a_push_builds_and_runs_every_check_whatever_its_pull_request_ran(self):
         build = self.conditions["build"]
-        self.assertTrue(evaluate(build, looked_up(PUSH, "false")))
-        self.assertTrue(evaluate(build, looked_up(PUSH_MAIN, "false")))
-        self.assertTrue(evaluate(build, looked_up(PUSH, "")), "a lookup that wrote nothing is no hit")
-        self.assertFalse(evaluate(build, looked_up(PUSH, "true")))
-        # A job with no status function in its `if` is skipped when a job it needs was skipped: these three need the
-        # build, so they go with it, and the report goes with Claude QA (its `ran` output is then empty).
+        for name, context in (("push to staging", PUSH), ("push to main", PUSH_MAIN), ("nightly", NIGHTLY),
+                              ("by hand", DISPATCH_ON), ("by hand, no model", DISPATCH_OFF)):
+            with self.subTest(event=name):
+                self.assertTrue(evaluate(build, context))
+                self.assertTrue(evaluate(self.conditions["check"], context))
+        self.assertNotIn("needs.", build)
         text = WORKFLOW.read_text()
-        self.assertEqual(needs_of(text, "build"), ["passed"])
+        self.assertEqual(needs_of(text, "build"), [])
+        self.assertNotIn("passed", self.conditions, "the lookup of a pull request's run is gone")
         # check and qa also need the place job (#787), which has no `if` and so is never skipped.
         for job in ("check", "qa", "bank"):
             self.assertEqual([n for n in needs_of(text, job) if n != "place"], ["build"], job)
-            self.assertNotRegex(self.conditions[job], r"always\(\)|cancelled\(\)|failure\(\)", f"{job} would run past a skipped build")
         self.assertNotIn("if:", text.split("\n  place:\n", 1)[1].split("\n    steps:\n", 1)[0])
         self.assertEqual(self.conditions["report"], "always() && needs.qa.outputs.ran == 'true'")
-        self.assertFalse(evaluate("needs.qa.outputs.ran == 'true'", looked_up(PUSH, "true")))
-        self.assertNotIn("passed", self.conditions)  # the lookup itself runs on every event
 
-    def test_the_nightly_run_and_a_run_by_hand_run_everything_whatever_the_lookup_says(self):
-        for name, context in (("nightly", NIGHTLY), ("by hand", DISPATCH_ON), ("by hand, no model", DISPATCH_OFF)):
-            with self.subTest(event=name):
-                self.assertTrue(evaluate(self.conditions["build"], looked_up(context, "true")))
-                self.assertTrue(evaluate(self.conditions["check"], looked_up(context, "true")))
-
-    def test_skill_triggers_and_journey_coverage_do_not_wait_for_the_lookup(self):
-        # Skill triggers has its own record of what passed (its inputs' hash); journey coverage costs seconds.
+    def test_skill_triggers_and_journey_coverage_run_on_every_push(self):
         text = WORKFLOW.read_text()
-        self.assertNotIn("passed", needs_of(text, "skills"))
+        self.assertEqual(needs_of(text, "skills"), ["place"])
         self.assertEqual(needs_of(text, "coverage"), [])
-        self.assertNotIn("needs.passed", self.conditions["skills"])
-        self.assertTrue(evaluate(self.conditions["skills"], looked_up(PUSH, "true")))
+        self.assertTrue(evaluate(self.conditions["skills"], PUSH))
 
-    def test_a_push_that_ran_nothing_posts_nothing_to_the_dashboard(self):
-        dashboard = self.conditions["dashboard"].replace("always()", "true")
-        self.assertFalse(evaluate(dashboard, looked_up(PUSH, "true")))
-        self.assertTrue(evaluate(dashboard, looked_up(PUSH, "false")))
-        self.assertTrue(evaluate(dashboard, looked_up(NIGHTLY, "true")))
-        self.assertIn("passed", needs_of(WORKFLOW.read_text(), "dashboard"))
+    def test_every_run_posts_its_numbers_to_the_dashboard(self):
+        self.assertEqual(self.conditions["dashboard"], "always()")
+
+    def test_the_run_ends_on_whether_every_required_check_ran(self):
+        self.assertEqual(self.conditions["required"], "always()")
 
 
 class OnePlaceJobTest(unittest.TestCase):

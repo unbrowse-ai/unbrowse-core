@@ -1,0 +1,152 @@
+# The regression bisect (UNB-300 (g)): a bank task right on an earlier staging run and not right now is judged by the
+# QA runner (qa-runner.yml) on the first-parent commits between, and the first bad commit is named on the pull request
+# that merged it and on the ticket. .github/scripts/regression_bisect.py does the reading; the runner does the judging.
+#
+#   called   regression-watch.yml, when a bank on staging (the nightly whole bank, or the slice QA runs on a push)
+#            refused and a task flipped from right to not right
+#   by hand  gh workflow run qa-bisect.yml -f task=<id> -f good=<sha> -f bad=<sha>
+#
+# Up to eight commits are judged side by side, the good end among them so it is judged again on this run's runner: a
+# verdict stands only when the good end is right and the bad end is not on this run (one run can't tell a flake from a
+# regression). Every judging run is red unless its task is right; this run's verdict job reads them all whatever they
+# concluded. A comment that could not be left (no pull request, no LINEAR_API_KEY, Linear refused) is a red step.
+name: Regression bisect
+
+on:
+  workflow_call:
+    inputs:
+      task:
+        type: string
+        required: true
+      good:
+        type: string
+        required: true
+      bad:
+        type: string
+        required: true
+      ticket:
+        type: string
+        default: UNB-300
+    secrets:
+      OPENCODE_API_KEY:
+        required: false
+      ANTHROPIC_API_KEY:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN_2:
+        required: false
+      LINEAR_API_KEY:
+        required: false
+  workflow_dispatch:
+    inputs:
+      task:
+        description: the bank task that flipped
+        required: true
+        type: string
+      good:
+        description: a commit it was right on
+        required: true
+        type: string
+      bad:
+        description: a commit it is not right on
+        required: true
+        type: string
+      ticket:
+        description: the ticket the verdict goes to
+        type: string
+        default: UNB-300
+
+permissions: {}
+
+jobs:
+  plan:
+    name: The commits to judge
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      commits: ${{ steps.plan.outputs.commits }}
+      tasks: ${{ steps.plan.outputs.tasks }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: plan
+        env:
+          TASK: ${{ inputs.task }}
+          GOOD: ${{ inputs.good }}
+          BAD: ${{ inputs.bad }}
+        run: |
+          for v in "$GOOD" "$BAD"; do printf '%s' "$v" | grep -Eq '^[0-9a-f]{7,40}$' || { echo "::error::not a commit: $v"; exit 1; }; done
+          case "$TASK" in *[!A-Za-z0-9._:/-]*|'') echo "::error::not a task id: $TASK"; exit 1 ;; esac
+          commits=$(python3 -I .github/scripts/regression_bisect.py plan --good "$GOOD" --bad "$BAD" --max 8)
+          echo "commits=$commits" >> "$GITHUB_OUTPUT"
+          # The runner's own list when it holds the task, else the gate bank's.
+          if python3 -I -c 'import json, sys; sys.exit(0 if any(t["id"] == sys.argv[1] for t in json.load(open("qa-runner/tasks.json"))["tasks"]) else 1)' "$TASK"; then
+            echo "tasks=runner" >> "$GITHUB_OUTPUT"
+          else
+            echo "tasks=bank" >> "$GITHUB_OUTPUT"
+          fi
+          echo "$commits"
+
+  judge:
+    name: Judge ${{ matrix.c.sha }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        c: ${{ fromJSON(needs.plan.outputs.commits) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/qa-runner.yml
+    with:
+      ref: ${{ matrix.c.sha }}
+      ids: ${{ inputs.task }}
+      tasks: ${{ needs.plan.outputs.tasks }}
+    secrets:
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      CLAUDE_CODE_OAUTH_TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+
+  # No model's credential here: it reads the runners' results as data and writes two comments.
+  verdict:
+    name: The first bad commit
+    needs: [plan, judge]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/regression_bisect.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: qa-runner-*
+          path: ${{ runner.temp }}/judged
+      - name: Name the first bad commit
+        env:
+          TASK: ${{ inputs.task }}
+          COMMITS: ${{ needs.plan.outputs.commits }}
+        run: |
+          python3 -I .github/scripts/regression_bisect.py verdict --task "$TASK" --commits "$COMMITS" \
+            --results-dir "$RUNNER_TEMP/judged" --md "$RUNNER_TEMP/bisect.md" --json "$RUNNER_TEMP/bisect.json"
+          cat "$RUNNER_TEMP/bisect.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Say it on the pull request and the ticket
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          TICKET: ${{ inputs.ticket }}
+        run: |
+          case "$TICKET" in UNB-[0-9]*) ;; *) echo "::error::not a ticket: $TICKET"; exit 1 ;; esac
+          python3 -I .github/scripts/regression_bisect.py comment --verdict "$RUNNER_TEMP/bisect.json" \
+            --repo "$GITHUB_REPOSITORY" --ticket "$TICKET"

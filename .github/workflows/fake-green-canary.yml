@@ -1,0 +1,67 @@
+# The fake-green canary (UNB-300 (f)): every kind of fake green staging has shown, planted, must turn the pipeline's own
+# verdict red. No model, no secret, no node: the plants are what the clients and judges leave behind, read by the same
+# scripts a real run is read by (run_gate.py, bank_verdict.sh, promotion_gate.py, required_ran.py).
+#
+#   canary    every pull request and push: .github/scripts/fake_green_canary.py check plants a wrong answer, a masked
+#             route, an answer with no call to the node, one from WebFetch, a forged `right` line, a half-run slice and
+#             a push whose slice was skipped, and is green only when every plant went red and a clean control stayed green
+#   planted   a push to a canary/** branch only: each plant handed to the pipeline's verdict as it is, one job a plant,
+#             so the run goes red on purpose and shows, job by job, that the pipeline refuses each fake green
+name: Fake-green canary
+
+on:
+  pull_request:
+  push:
+    branches: [staging, main, "release/**", "canary/**"]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  canary:
+    name: Fake-green canary
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/heads/canary/')
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every planted fake green goes red
+        run: python3 -I .github/scripts/fake_green_canary.py check
+
+  # Red on purpose: a canary/** branch shows the pipeline refusing each plant as the real workflows would.
+  planted:
+    name: Planted fake green (${{ matrix.kind }}), red on purpose
+    if: startsWith(github.ref, 'refs/heads/canary/')
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { kind: wrong, verdict: bank }
+          - { kind: masked, verdict: bank }
+          - { kind: zero_tool, verdict: bank }
+          - { kind: off_node, verdict: bank }
+          - { kind: forged_right, verdict: bank }
+          - { kind: unrun, verdict: bank }
+          - { kind: skipped_bank, verdict: required }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Plant it
+        env:
+          KIND: ${{ matrix.kind }}
+        run: python3 -I .github/scripts/fake_green_canary.py plant "$KIND" "$RUNNER_TEMP/plant"
+      - name: The gate bank's verdict, as gate-bank.yml reaches it
+        if: matrix.verdict == 'bank'
+        run: bash .github/scripts/bank_verdict.sh slice "$RUNNER_TEMP/plant"
+      - name: The push's required checks, as qa.yml reads them
+        if: matrix.verdict == 'required'
+        run: python3 -I .github/scripts/required_ran.py --event push --needs "$(cat "$RUNNER_TEMP/plant/needs.json")"
