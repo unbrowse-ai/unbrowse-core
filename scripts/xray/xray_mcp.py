@@ -6,6 +6,7 @@ shows, against the engine as this checkout has it, and nothing is worked out a s
 prints no value of a route: the x-ray's own masking holds.
 
     python3 -I scripts/xray/xray_mcp.py          # attached by the repository's .mcp.json; see AGENTS.md for others
+    python3 -I scripts/xray/xray_mcp.py --check  # the install, proven: prints XRAY_MCP_OK, or what is broken
 
 The scratch node is `ub_dir` on each call, or UB_DIR in the server's environment.
 """
@@ -15,8 +16,10 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -51,13 +54,26 @@ def xray(argv, env_extra=None, timeout=600):
 
 
 def state(args):
-    env = {'UB_DIR': node_dir(args)}
-    if args.get('log'):
-        env['XRAY_LOG'] = args['log']
-    code, out, err = xray(['state'], env)
-    if code != 0:
-        raise RuntimeError('xray.sh state exited %d: %s' % (code, err.strip()[-600:]))
-    return json.loads(out)
+    """The live page's state. A node log alone (a CI run's `qa-node-log-*` artifact, a log kept from a node that is gone)
+    is read against an empty node folder made for this call, so a failure is read where it was recorded."""
+    log, made = args.get('log'), None
+    if log and not os.path.isfile(log):
+        raise ValueError('%s is not a file' % log)
+    if log and not (args.get('ub_dir') or os.environ.get('UB_DIR')):
+        made = tempfile.mkdtemp(prefix='uxl')
+        os.makedirs(os.path.join(made, 'home', 'node', 'routes'))
+        args = dict(args, ub_dir=made)
+    try:
+        env = {'UB_DIR': node_dir(args)}
+        if log:
+            env['XRAY_LOG'] = log
+        code, out, err = xray(['state'], env)
+        if code != 0:
+            raise RuntimeError('xray.sh state exited %d: %s' % (code, err.strip()[-600:]))
+        return json.loads(out)
+    finally:
+        if made:
+            shutil.rmtree(made, ignore_errors=True)
 
 
 def pick(args):
@@ -141,7 +157,8 @@ TOOLS = {
                   dict(NODE, last={'type': 'integer', 'description': 'How many of the latest learns (default 3).'},
                        walk={'type': 'string', 'description': 'Only this walk id.'},
                        lines={'type': 'boolean', 'description': 'Also every log line of each learn.'},
-                       log={'type': 'string', 'description': 'Another node log to read.'})),
+                       log={'type': 'string', 'description': 'A node log to read: alone (no ub_dir) for a log from a CI run\'s '
+                                                             'qa-node-log-* artifact or a node that is gone.'})),
     'xray_routes': (routes, 'Each route the node keeps: its findings and the engine code they point at (xray.sh --text).',
                     dict(NODE, route={'type': 'string', 'description': 'One route file or id; default all.'})),
     'xray_why': (why, 'What a finding means and the engine functions that write or decide it, resolved to file:line in this '
@@ -181,7 +198,22 @@ def handle(msg):
     raise LookupError('no method %s' % method)
 
 
+def check():
+    """The install, proven: the handshake, the tools, and one finding resolved against this checkout's engine."""
+    handle({'method': 'initialize', 'id': 1, 'params': {}})
+    names = [t['name'] for t in handle({'method': 'tools/list', 'id': 2})['tools']]
+    got = why({'finding': 'door-took-the-walk'})
+    unresolved = [s['fn'] for s in got['seam'] if not s['at']]
+    if unresolved:
+        print('XRAY_MCP_BROKEN: WHY names functions this checkout lacks: %s' % ', '.join(unresolved))
+        return 1
+    print('XRAY_MCP_OK %d tools (%s); findings resolve against %s' % (len(names), ', '.join(names), ROOT))
+    return 0
+
+
 def main():
+    if '--check' in sys.argv[1:]:
+        sys.exit(check())
     for line in sys.stdin:
         line = line.strip()
         if not line:
