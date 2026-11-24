@@ -593,7 +593,9 @@ impl ChromeFetch {
             }
         }
         if let Some(body) = &req.body {
-            builder = builder.body(body.clone());
+            // A body the walk kept as what it compresses goes out in the encoding the request says it is in.
+            let encoding = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-encoding")).map(|(_, v)| v.as_str());
+            builder = builder.body(unbrowse_route::wire::as_sent(encoding, body));
         }
         // Someone else's route waits a bounded time for its answer, connection to last byte (`egress::FOREIGN_TIMEOUT`),
         // and a request held to a deadline waits no later than it.
@@ -1397,6 +1399,52 @@ mod tests {
         for name in ["x-session-token", "authorization", "cookie"] {
             assert!(!seen.contains(&format!("{name}:")), "{name} reached another origin: {seen}");
         }
+    }
+
+    /// Over the wire: a step whose walk sent its body compressed (`content-encoding: gzip`) holds that body as what it
+    /// compresses, and the route fills it as text. The transport sends it compressed, its length the compressed one; a
+    /// body with no encoding said goes as it is.
+    #[test]
+    fn a_body_goes_out_in_the_encoding_its_request_says() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = site.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<(String, Vec<u8>)>();
+        std::thread::spawn(move || {
+            for s in site.incoming() {
+                let Ok(s) = s else { continue };
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let mut w = s.try_clone().unwrap();
+                    let mut r = BufReader::new(s);
+                    let (mut head, mut line, mut length) = (String::new(), String::new(), 0usize);
+                    while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(n) = lower.strip_prefix("content-length:") {
+                            length = n.trim().parse().unwrap_or(0);
+                        }
+                        head.push_str(&lower);
+                        line.clear();
+                    }
+                    let mut body = vec![0; length];
+                    let _ = r.read_exact(&mut body);
+                    let _ = tx.send((head, body));
+                    let _ = write!(w, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}");
+                });
+            }
+        });
+        let json = r#"{"context":{"client":{"hl":"en"}},"query":"desk lamp"}"#;
+        let mut said = req("POST", &format!("http://{at}/api/v1/search"), Some(json));
+        said.headers.push(("content-type".into(), "application/json".into()));
+        said.headers.push(("content-encoding".into(), "gzip".into()));
+        let mut chrome = ChromeFetch::new().unwrap();
+        assert_eq!(Fetch::fetch(&mut chrome, &said).unwrap().status, 200);
+        let (head, body) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(head.contains("content-encoding: gzip"), "{head}");
+        assert_eq!(unbrowse_route::wire::uncompressed("gzip", &body).as_deref(), Some(json.as_bytes()), "the body went out compressed, whole");
+        let plain = req("POST", &format!("http://{at}/api/v1/search"), Some(json));
+        assert_eq!(Fetch::fetch(&mut ChromeFetch::new().unwrap(), &plain).unwrap().status, 200);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().1, json.as_bytes(), "with no encoding said, as it is");
     }
 
     /// Calls to one site, each through a transport of its own as the node makes them, go over the connection the first
