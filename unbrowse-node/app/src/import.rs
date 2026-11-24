@@ -1442,3 +1442,7 @@ done
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[cfg(test)]
+#[path = "import_cov_tests.rs"]
+mod import_cov_tests;
