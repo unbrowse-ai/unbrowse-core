@@ -1545,6 +1545,21 @@ mod refusals {
         assert_eq!(words_run_together(&[]), None);
     }
 
+    /// Several commands sent in one `do`, each run together, are several calls, not one command's words: folded into
+    /// the first, the next commands were typed into the page. The gate's `u6:customs-broker-1` (PR #898's agent checks,
+    /// 24 Nov 2026) sent ["fill e24 lithium-ion battery", "press Enter", "snapshot -i"], was told to send them as one
+    /// fill, and the search box then read "lithium-ion battery press Enter snapshot".
+    #[test]
+    fn several_commands_in_one_do_are_told_to_go_one_a_call() {
+        let said = words_run_together(&args(&["fill e24 lithium-ion battery", "press Enter", "snapshot -i"])).unwrap();
+        assert!(said.starts_with("one command a call:"), "{said}");
+        assert!(said.contains("[\"fill\",\"e24\",\"lithium-ion battery\"]"), "the text to type is one item: {said}");
+        assert!(said.contains("[\"press\",\"Enter\"]") && said.contains("[\"snapshot\",\"-i\"]"), "{said}");
+        assert!(!said.contains("\"press Enter\"]") && !said.contains("battery\",\"press"), "no command is folded into another: {said}");
+        let one = words_run_together(&args(&["press Enter", "snapshot"])).unwrap();
+        assert!(one.contains("[\"press\",\"Enter\"]") && one.contains("[\"snapshot\"]"), "{one}");
+    }
+
     /// What a script sent is looked for in the browsing log for the browser program's own time, and no longer once
     /// it is there: this tab's request counts, another tab's does not.
     #[test]

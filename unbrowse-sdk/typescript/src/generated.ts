@@ -884,6 +884,7 @@ export interface AgentPrimitives {
   };
   unbrowse_browse: {
     args: {
+      /** One command, as its words: ["fill","e12","lithium-ion battery"] (the text one item). One command a call: press, snapshot and the rest are calls of their own. */
       do: string[];
       site?: string;
       goal?: string;
