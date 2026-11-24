@@ -91,6 +91,24 @@ jobs:
           esac
           { echo "version=$version"; echo "channel=$channel"; echo "npm_tag=$npm_tag"; echo "sha=$(git rev-parse HEAD)"; } >> "$GITHUB_OUTPUT"
           echo "Releasing $version from $REF to $channel"
+      # Nothing ships from a commit whose own checks are not all green (UNB-248): every workflow its pushes started (CI,
+      # Coverage, QA, the promotion gate's harness, …), each one's latest run, waited on while it runs. CI passing is
+      # what starts this on staging and a release branch, and it was the only thing read: on 23-24 Nov 2026 merges with
+      # red and cancelled checks went out. A dry run reads it and goes on.
+      - name: Every check on this commit is green
+        if: steps.next.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.next.outputs.sha }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          status=0
+          python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$SHA" --event push \
+            --skip-run "$GITHUB_RUN_ID" --wait 3600 || status=$?
+          if [ "$status" != 0 ]; then
+            [ "$DRY_RUN" = true ] || { echo "::error::nothing is released from ${SHA:0:12}: its checks are not all green (above)"; exit 1; }
+            echo "::warning::a dry run: ${SHA:0:12}'s checks are not all green (above)"
+          fi
       # Before anything is built: one message naming every package npm doesn't have, where the publish would stop at the
       # first, and a refusal when npm holds the version already. No key and no token, it only reads.
       - name: Npm has every package
