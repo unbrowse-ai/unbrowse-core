@@ -103,6 +103,38 @@ def called_secrets_unwired(called: dict[str, dict], callers: dict[str, dict]) ->
     return problems
 
 
+def summaries_that_fail_on_nothing_to_say(doc: dict) -> list[str]:
+    """A `{ ...; } >> "$GITHUB_STEP_SUMMARY"` block whose last command is a bare `[ ... ] && ...`: with nothing to add,
+    the test's 1 is the block's status, and under `bash -e` the step fails (Staging autofix 45328137535: "Summary",
+    exit 1, when it was asked to do nothing and wrote no summary)."""
+    problems = []
+    for name, job in (doc.get("jobs") or {}).items():
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict) or "run" not in step:
+                continue
+            lines = str(step["run"]).splitlines()
+            for i, line in enumerate(lines):
+                if not re.match(r'\s*\}\s*>>\s*"?\$GITHUB_STEP_SUMMARY"?', line):
+                    continue
+                last = next((l.strip() for l in reversed(lines[:i]) if l.strip() and not l.strip().startswith("#")), "")
+                if re.match(r"(?:\[|test\s).*&&", last):
+                    problems.append(f"job {name}: step {step.get('name') or step.get('id') or '?'} ends its summary with `{last[:60]}`")
+    return problems
+
+
+def a_schedule_cancels_a_push(doc: dict) -> bool:
+    """Whether a workflow's scheduled run and a push's run share one group that cancels in progress: the nightly run
+    then kills the push's run of the same commit (QA 45328263663, cancelled at 05:01 by the schedule started at 05:00),
+    and the push's verdict is never written."""
+    on = doc.get("on") or {}
+    if not ("push" in on and "schedule" in on):
+        return False
+    c = doc.get("concurrency")
+    if not isinstance(c, dict) or not c.get("cancel-in-progress"):
+        return False
+    return "github.event_name" not in str(c.get("group", ""))
+
+
 class WhatAJobIsHandedIsWhatItUses(unittest.TestCase):
     def docs(self) -> dict[str, dict]:
         return {p.name: load(p) for p in sorted(WORKFLOWS.glob("*.y*ml"))}
@@ -117,6 +149,20 @@ class WhatAJobIsHandedIsWhatItUses(unittest.TestCase):
         called = {f: d for f, d in docs.items() if "workflow_call" in (d.get("on") or {})}
         self.assertIn("gate-bank.yml", called)
         self.assertEqual(called_secrets_unwired(called, docs), [])
+
+    def test_a_summary_with_nothing_to_add_does_not_fail_its_step(self):
+        for file, doc in self.docs().items():
+            with self.subTest(workflow=file):
+                self.assertEqual(summaries_that_fail_on_nothing_to_say(doc), [])
+        broken = {"jobs": {"fix": {"steps": [{"name": "Summary", "run": '{\n  echo "Asked: $ACT"\n  [ -f .autofix/summary.md ] && { echo; cat .autofix/summary.md; }\n} >> "$GITHUB_STEP_SUMMARY"\n'}]}}}
+        self.assertEqual(len(summaries_that_fail_on_nothing_to_say(broken)), 1, "the reader sees the shape that broke")
+
+    def test_a_scheduled_run_never_cancels_a_pushs(self):
+        for file, doc in self.docs().items():
+            with self.subTest(workflow=file):
+                self.assertFalse(a_schedule_cancels_a_push(doc), "the schedule's run would cancel the push's")
+        shared = {"on": {"push": {}, "schedule": [{}]}, "concurrency": {"group": "qa-${{ github.ref }}", "cancel-in-progress": True}}
+        self.assertTrue(a_schedule_cancels_a_push(shared), "the reader sees the shape that broke")
 
     def test_the_readers_catch_what_broke(self):
         """Both readers, on the two workflows as they were when each failed."""

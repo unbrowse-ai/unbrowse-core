@@ -37,6 +37,20 @@ def steps_of(doc: dict):
 
 
 class TheSwitchReachesEveryModelStep(unittest.TestCase):
+    def test_no_step_asks_a_model_around_the_wrapper(self):
+        """A step that runs Claude's own action asks Claude whatever the switch says: the Bank's Writes did, and died on
+        a Claude credential with no use left (45325366642: is_error after 427 ms, one turn) while every wrapped step ran
+        on opencode. Every model step goes through agent_cli.py."""
+        around = [f"{path.name}: job {job}, step {step.get('name') or step.get('id')!r}"
+                  for path in sorted(WORKFLOWS.glob("*.yml"))
+                  for job, step, _ in steps_of(yaml.safe_load(path.read_text()) or {})
+                  if str(step.get("uses", "")).startswith("anthropics/claude-code-action@")]
+        # The one exception, named so it stays seen: sdk-polish's polish job may install nothing
+        # (test_sdk_polish_dependency_scripts_cannot_read_write_credentials), so it cannot install the wrapper's CLI
+        # beside its model. It runs only by hand, and stays on Claude's action until its CLI comes from another job.
+        known = ["sdk-polish.yml: job polish, step 'Run Claude Code'"]
+        self.assertEqual(around, known, "these ask Claude directly: run them through .github/scripts/agent_cli.py")
+
     def test_every_step_that_asks_through_the_wrapper_carries_the_switch(self):
         asking = 0
         for path in sorted(WORKFLOWS.glob("*.yml")):

@@ -25,7 +25,9 @@ same lines streaming, tool calls included), so every reader of it (`qa/costs.py`
                                              that action with the pattern for its resource. MCP tools are
                                              `<server>_<tool>` in 2.x, `<server>_*` for a whole server. `write` and
                                              `edit`/`patch` share 2.x's `edit` action.
-                        --mcp-config         `mcp.servers`, the shape 2.x reads; each server's tools are queried
+                        --mcp-config         `mcp.servers`, the shape 2.x reads, in a config of the run's own
+                                             (`OPENCODE_CONFIG`, never the shared checkout), asked through a private
+                                             server (`--standalone`); each server's tools are queried
                                              (tools/list) for the init event, so a run whose server never answered
                                              says so instead of claiming the tools.
                         --strict-mcp-config  a home of its own for the child, so a global config's servers, skills
@@ -210,11 +212,11 @@ def mcp_servers(args: dict) -> dict:
         raise SystemExit(f"agent_cli: --mcp-config {args['mcp']} is not an MCP config ({e})")
 
 
-def opencode_config(args: dict, workspace: str, servers: dict) -> str | None:
-    """The `opencode.json` this run needs, in the checkout unless the checkout has one of its own."""
-    path = os.path.join(workspace, "opencode.json")
-    if os.path.exists(path):
-        return None  # the repository's own config is the repository's business
+def opencode_config(args: dict, servers: dict) -> str:
+    """The config this run needs, in a folder of its own, handed to the child as `OPENCODE_CONFIG`. Runs side by side
+    share the checkout they run in, so a config written there is another run's, or gone once the run that wrote it
+    ends (the gate's slice runs three clients at once: they came up with no MCP tool at all, PR agent checks
+    45328727914). The checkout's own `opencode.json`, if it has one, is still read by the child as its project config."""
     cfg: dict = {"update": "disable", "snapshots": False, "formatter": False}
     cfg["mcp"] = {"servers": {
         name: {"type": "local", "command": [d["command"], *d.get("args", [])],
@@ -224,6 +226,7 @@ def opencode_config(args: dict, workspace: str, servers: dict) -> str | None:
     permission = rules(args)
     if permission:
         cfg["permissions"] = permission
+    path = os.path.join(tempfile.mkdtemp(prefix="agent-cli-config-"), "opencode.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
         f.write("\n")
@@ -289,12 +292,15 @@ def run_opencode(args: dict, workspace: str) -> int:
         model = os.environ.get("AGENT_MODEL") or DEFAULT_MODEL
     prompt = args["prompt"] if not args["system"] else f"{args['system']}\n\n{args['prompt']}"
     servers = mcp_servers(args)
-    written = opencode_config(args, workspace, servers)
-    argv = ["opencode", "run", "--format", "json", "-m", model, "--archived", prompt]
+    written = opencode_config(args, servers)
+    # A private server (`--standalone`): 2.x otherwise serves every run on the machine from one background service,
+    # and a run gets what that service holds.
+    argv = ["opencode", "--standalone", "run", "--format", "json", "-m", model, "--archived", prompt]
     permission = rules(args)
     if not permission:
         argv.insert(-1, "--auto")
     env = dict(os.environ)
+    env["OPENCODE_CONFIG"] = written
     home = None
     if "--strict-mcp-config" in args["passive"]:
         # Only the MCP servers given: a global config's servers, skills and plugins don't leak in. The model's key
@@ -394,11 +400,7 @@ def run_opencode(args: dict, workspace: str) -> int:
             stopped = f"the model CLI answered an error: {last_error}"
     finally:
         release(lock)
-        if written:
-            try:
-                os.remove(written)
-            except OSError:
-                pass
+        shutil.rmtree(os.path.dirname(written), ignore_errors=True)
         if home:
             shutil.rmtree(home, ignore_errors=True)
     if stopped:
