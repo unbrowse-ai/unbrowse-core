@@ -5872,3 +5872,82 @@ fn a_route_tool_answers_as_unbrowse_call_and_is_listed_only_to_the_session_that_
     assert!(super::route_tools::asked_in(Some("routes=tools")) && !super::route_tools::asked_in(Some("routes=none")) && !super::route_tools::asked_in(None));
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// Steve QA 2026-11-24 (UNB-300): `{session}` in answers and route details where nothing of the session stood. Each test
+// below fails on staging 6443f61 and is held expected-to-fail (`should_panic` on "UNB-300") until the mask is fixed: a
+// fix makes it stop panicking, and the test then fails until its `should_panic` is removed.
+
+fn walk_exchange(url: &str, headers: Vec<(&str, &str)>, answer: Value) -> unbrowse_learn::trace::Exchange {
+    unbrowse_learn::trace::Exchange {
+        method: "GET".into(),
+        url: url.parse().unwrap(),
+        request_headers: headers.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        request_body: None,
+        status: 200,
+        response_headers: vec![("content-type".into(), "application/json".into())],
+        response_body: Some(answer.to_string()),
+        response_mime: "application/json".into(),
+        resource_type: Some("XHR".into()),
+        main_frame: Some(true),
+    }
+}
+
+/// The host a walk's request went to, and the address it asked for, are the request's own address, not a credential,
+/// however token-shaped they read (`Host: uj5wyc0l7x-dsn.algolia.net`, `:path: /?operationName=…`). Steve saw a Hacker
+/// News search route whose site read `{session}`, and an IMDb route whose path did; release v13.18.1 said both.
+#[test]
+#[should_panic(expected = "UNB-300")]
+fn steve_qa_a_routes_site_and_path_are_never_said_as_the_session() {
+    let home = store::scratch_home("steve-qa-host");
+    let (rt, node, agent) = agent_node(&home);
+    let (host, path, referer) = ("uj5wyc0l7x-dsn.algolia.net", "/1/indexes/Item_dev/query?x-algolia-agent=Algolia%20for%20JavaScript%20(4.13.1)", "https://hn.algolia.com/?q=rust&page=0&dateRange=all");
+    crate::session_held::note_trace(&unbrowse_learn::Trace {
+        exchanges: vec![walk_exchange(&format!("https://{host}{path}"), vec![("Host", host), (":path", path), ("Referer", referer)], json!({ "hits": [] }))],
+        inputs: Vec::new(),
+    });
+    let heard = heard_by_an_agent(&rt, &node, &agent, json!({ "route": { "site": host, "path": path, "from": referer } }));
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(heard.contains(host) && heard.contains(path) && heard.contains(referer), "UNB-300: the request's own address was said as the session: {heard}");
+}
+
+/// A name written as words in camel case (a GraphQL operation `TitleContentRating`, a script's `getElementById`) is
+/// written by a person, not minted for a visitor, even when the page answered it and then sent it back. Steve saw an
+/// IMDb route whose operation names all read `{session}`; an npm README read `document.{session}('root')`.
+#[test]
+#[should_panic(expected = "UNB-300")]
+fn steve_qa_a_camel_case_name_the_page_sent_back_is_never_said_as_the_session() {
+    let home = store::scratch_home("steve-qa-camel");
+    let (rt, node, agent) = agent_node(&home);
+    crate::session_held::note_trace(&unbrowse_learn::Trace {
+        exchanges: vec![
+            walk_exchange("https://www.example.com/title/tt0111161/", vec![], json!({ "queries": ["TitleContentRating", "TitleMainSidebarQuery"], "call": "getElementById" })),
+            walk_exchange("https://graphql.example.com/?operationName=TitleContentRating&op2=TitleMainSidebarQuery&fn=getElementById", vec![], json!({ "data": {} })),
+        ],
+        inputs: Vec::new(),
+    });
+    let heard = heard_by_an_agent(&rt, &node, &agent, json!({ "operationName": { "options": ["TitleContentRating", "TitleMainSidebarQuery"] }, "readme": "document.getElementById('root')" }));
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(heard.contains("TitleContentRating") && heard.contains("TitleMainSidebarQuery") && heard.contains("getElementById"), "UNB-300: a camel-case name was said as the session: {heard}");
+}
+
+/// A place the site listed among others, each with its own id, and the page then sent back for the one picked, is the
+/// pick, not a credential: every visitor who searches the same place gets the same id. Steve saw Airbnb answers whose
+/// links read `place_id={session}` on staging (the Google place id of Osaka, from the site's own suggestions).
+#[test]
+#[should_panic(expected = "UNB-300")]
+fn steve_qa_a_place_id_the_site_listed_is_never_said_as_the_session() {
+    let home = store::scratch_home("steve-qa-place");
+    let (rt, node, agent) = agent_node(&home);
+    let (osaka, station) = ("ChIJ4eIGNFXmAGAR5y9q5G7BW8U", "ChIJ0Qgx67KMGGARd2ZbObLZHPE");
+    crate::session_held::note_trace(&unbrowse_learn::Trace {
+        exchanges: vec![
+            walk_exchange("https://www.stays.example/api/autocomplete?q=Osaka", vec![], json!({ "suggestions": [{ "name": "Osaka", "placeId": osaka }, { "name": "Osaka Station", "placeId": station }] })),
+            walk_exchange(&format!("https://www.stays.example/s/Osaka/homes?place_id={osaka}"), vec![], json!({ "results": [] })),
+        ],
+        inputs: Vec::new(),
+    });
+    let link = format!("https://www.stays.example/s/Osaka/homes?place_id={osaka}&refinement_paths%5B%5D=%2Fhomes");
+    let heard = heard_by_an_agent(&rt, &node, &agent, json!({ "listings": [{ "title": "Flat in Sumida-ku", "link": link }] }));
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(heard.contains(&link), "UNB-300: a listed place's id was said as the session: {heard}");
+}
