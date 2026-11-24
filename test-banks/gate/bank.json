@@ -646,6 +646,21 @@
    "check": "count>=5:Nintendo Switch listing, each with its title, its price and a link to it"
   },
   {
+   "id": "steve:hn-second-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://hn.algolia.com/?q=rust",
+   "task": "On Hacker News search (hn.algolia.com), search stories for \"rust\", then for \"postgres\", and list the first 5 stories of the \"postgres\" search (title, points and link of each).",
+   "check": "count>=5:Hacker News story matching postgres, each with its title, its points and a link to it"
+  },
+  {
+   "id": "steve:walmart-second-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.walmart.com/search?q=headphones",
+   "task": "On walmart.com, search for \"headphones\", then for \"coffee maker\", and list the first 5 coffee maker results (name, price and link of each). Ask the two searches in two separate calls to the node, the first and then the second, never both in one call.",
+   "check": "count>=5:Walmart coffee maker listing, each with its name, its price and a link to it, none of them reading {session} where a value of the site's stood",
+   "known": "UNB-300"
+  },
+  {
    "id": "steve:airbnb-osaka-search",
    "source": "steve-qa-2026-11-24",
    "url": "https://www.airbnb.com/s/Osaka/homes",
@@ -658,8 +673,7 @@
    "source": "steve-qa-2026-11-24",
    "url": "https://www.imdb.com/title/tt0111161/",
    "task": "The IMDb user rating (out of 10) of The Shawshank Redemption.",
-   "check": "regex:\\b9\\.\\d\\b",
-   "known": "UNB-300"
+   "check": "regex:\\b9\\.\\d\\b"
   },
   {
    "id": "steve:booking-paris-hotels",
