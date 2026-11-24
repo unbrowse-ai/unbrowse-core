@@ -40,15 +40,22 @@ fn cli_outside_repo(d: &Daemon, envs: &[(&str, &str)], args: &[&str]) -> Output 
     )
 }
 
+/// Run a command, again while the program to run is still open for writing somewhere ("Text file busy"). Linux
+/// refuses to start such a program, and a test copying a binary or writing a script makes one for a moment: any
+/// other test thread that forks then holds the file's write handle until its child execs. The refusal comes back
+/// either from starting the program itself (the copied binary: `ETXTBSY` from `output()`, which panicked here on
+/// Coverage 45379266094 and 45386214277) or from inside the CLI when it runs a plugin script (its output says so).
 fn run_cli(make: impl Fn() -> Command, envs: &[(&str, &str)], args: &[&str]) -> Output {
     for _ in 0..20 {
         let mut command = make();
         for (k, v) in envs {
             command.env(k, v);
         }
-        let out = command.args(args).stdin(Stdio::null()).output().unwrap();
-        if !text(&out).contains("Text file busy") {
-            return out;
+        match command.args(args).stdin(Stdio::null()).output() {
+            Ok(out) if !text(&out).contains("Text file busy") => return out,
+            Ok(_) => {}
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {}
+            Err(e) => panic!("could not run {args:?}: {e}"),
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1267,3 +1274,27 @@ fn plugin_add_refuses_a_config_it_cannot_extend() {
         text(&out)
     );
 }
+
+
+/// A program still open for writing when it is run is run again once it is closed, not reported as a failure to
+/// start. Linux refuses to start it (`ETXTBSY`); the race that made the refusal came from another test thread's fork,
+/// and here the writer is held on purpose and closed after a moment, so the refusal comes every time on Linux.
+#[test]
+fn a_program_still_being_written_is_run_once_it_is_closed() {
+    let dir = std::env::temp_dir().join(format!("busy-{}-{}", std::process::id(), line!()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("prog.sh");
+    let mut writer = std::fs::File::create(&script).unwrap();
+    std::io::Write::write_all(&mut writer, b"#!/bin/sh\necho ran\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let held = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(writer);
+    });
+    let out = run_cli(|| Command::new(&script), &[], &[]);
+    held.join().unwrap();
+    assert_eq!(code(&out), 0, "{}", text(&out));
+    assert_eq!(out_text(&out), "ran\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
