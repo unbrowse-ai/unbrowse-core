@@ -200,6 +200,152 @@ class TheVerdictIsTheConclusion(unittest.TestCase):
 
 
 
+GATE_SCRIPT = re.compile(r"bank_verdict\.sh|required_ran\.py|promotion_gate\.py check|promotion-gate\.sh|"
+                         r"checks_green\.py|gate_ratchet\.py|trusted_artifact\.py")
+# Every step that reaches a gate's verdict, with the `if` of the step and of its job, as written. A verdict step that
+# is skipped, or whose job is, passes as green: the red team made pr-agent-checks' verdict step skip on a ready pull
+# request (`if: !cancelled() && github.event.pull_request.draft`) and every test passed (25 Nov 2026). A change to
+# any of these is a change to this table, in the same diff.
+PINNED = {
+    ("coverage.yml", "report", "The promotion gate on these numbers"):
+        (None, "${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == "
+               "github.repository) && (!cancelled()) }}"),
+    ("fake-green-canary.yml", "planted", "The gate bank's verdict, as gate-bank.yml reaches it"):
+        ("matrix.verdict == 'bank'", "startsWith(github.ref, 'refs/heads/canary/')"),
+    ("fake-green-canary.yml", "planted", "The push's required checks, as qa.yml reads them"):
+        ("matrix.verdict == 'required'", "startsWith(github.ref, 'refs/heads/canary/')"),
+    ("gate-bank.yml", "bank", "The gate's verdict"):
+        ("${{ !cancelled() }}", "github.event_name != 'schedule' || github.ref == 'refs/heads/staging'"),
+    ("pr-agent-checks.yml", "slice", "The gate's verdict"):
+        ("${{ !cancelled() }}", "github.event.pull_request.draft == false && "
+                                "github.event.pull_request.head.repo.full_name == github.repository"),
+    ("pr-check.yml", "gate-data", "Nothing in test-banks/gate loosens the gate"): (None, None),
+    ("pr-closed.yml", "red-merge", "Were the checks green at the merge"):
+        (None, "github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'staging' && "
+               "github.event.pull_request.head.repo.full_name == github.repository"),
+    ("promotion-gate.yml", "harness", "The gate refuses staging as measured on 17 November 2026"):
+        (None, "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == "
+               "github.repository)"),
+    ("promotion-gate.yml", "release", "Every check on the release branch's head is green"):
+        (None, "${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == "
+               "github.repository) && (github.event_name == 'pull_request' && github.base_ref == 'main') }}"),
+    ("promotion-gate.yml", "release", "The promotion gate on the release branch's tree"):
+        (None, "${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == "
+               "github.repository) && (github.event_name == 'pull_request' && github.base_ref == 'main') }}"),
+    ("qa.yml", "required", "Every required check ran and passed"): (None, "always()"),
+    ("release.yml", "version", "Every check on this commit is green"):
+        ("steps.next.outputs.version != ''",
+         "github.event_name == 'workflow_dispatch' && inputs.next_to == '' || github.event_name == 'push' || "
+         "github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && "
+         "github.event.workflow_run.head_repository.full_name == github.repository"),
+    ("release.yml", "version", "The promotion gate"):
+        ("steps.next.outputs.version != '' && (steps.next.outputs.channel == 'production' || inputs.dry_run == true)",
+         "github.event_name == 'workflow_dispatch' && inputs.next_to == '' || github.event_name == 'push' || "
+         "github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && "
+         "github.event.workflow_run.head_repository.full_name == github.repository"),
+}
+# A command after which a failed gate still lets the step pass.
+SWALLOW = re.compile(r"\|\|\s*(true|:|exit\s+0|echo)(?=[\s;)]|$)|\bset\s+\+e\b|;\s*(true|:|exit\s+0)\s*$")
+
+
+def all_workflows():
+    return {p.name: yaml.safe_load(p.read_text(encoding="utf-8")) for p in sorted(WORKFLOWS.glob("*.yml"))}
+
+
+def gate_step_problems(workflows):
+    """Each way a gate's verdict could be skipped, swallowed or reached by a name the checks cannot see."""
+    problems, seen = [], set()
+    for wf, doc in workflows.items():
+        envs = [("workflow", doc.get("env") or {})]
+        for jname, job in (doc.get("jobs") or {}).items():
+            envs.append((f"job {jname}", job.get("env") or {}))
+            for i, step in enumerate(job.get("steps") or []):
+                envs.append((f"job {jname} step {i}", step.get("env") or {}))
+                run = str(step.get("run", ""))
+                if not GATE_SCRIPT.search(run):
+                    continue
+                key = (wf, jname, step.get("name"))
+                seen.add(key)
+                if key not in PINNED:
+                    problems.append(f"{wf} {jname} step {step.get('name')!r} reaches a gate and is not pinned")
+                    continue
+                step_if, job_if = PINNED[key]
+                if step.get("if") != step_if:
+                    problems.append(f"{wf} {jname} {key[2]!r}: its if is {step.get('if')!r}, not {step_if!r}")
+                if job.get("if") != job_if:
+                    problems.append(f"{wf} {jname}: the job's if is {job.get('if')!r}, not {job_if!r}")
+                if "continue-on-error" in step or "continue-on-error" in job:
+                    problems.append(f"{wf} {jname} {key[2]!r}: continue-on-error on the step or its job")
+                if "shell" in step:
+                    problems.append(f"{wf} {jname} {key[2]!r}: a shell of its own")
+                if (wf, key[2]) in TheVerdictIsTheConclusion.REPORTED:
+                    continue
+                for line in run.replace("\\\n", " ").splitlines():
+                    if SWALLOW.search(line) and not line.lstrip().startswith("#"):
+                        if GATE_SCRIPT.search(line) or "set +e" in line:
+                            problems.append(f"{wf} {jname} {key[2]!r}: a failed gate passes: {line.strip()}")
+        for where, env in envs:
+            for k, v in env.items():
+                if GATE_SCRIPT.search(str(v)):
+                    problems.append(f"{wf} {where}: env {k} names a gate script, so a step can run it unseen")
+    for key in sorted(set(PINNED) - seen):
+        problems.append(f"{key[0]} {key[1]} {key[2]!r}: a pinned gate step is gone or no longer runs its gate")
+    return problems
+
+
+class TheGateStepsArePinned(unittest.TestCase):
+    """UNB-300 red team, 25 Nov 2026: four workflow edits made a gate's verdict pass while it refused, and every test in
+    .github/scripts/test and .github/qa passed on each (the same mechanism, a swallowed status, turned all seven of the
+    canary's plants green in real CI: run 45481523936)."""
+
+    def test_every_gate_step_is_as_pinned(self):
+        self.assertEqual(gate_step_problems(all_workflows()), [])
+
+    def mutated(self, wf, job, fn):
+        w = all_workflows()
+        fn(w[wf]["jobs"][job])
+        return gate_step_problems(w)
+
+    def verdict_step(self, job):
+        return next(s for s in job["steps"] if "bank_verdict.sh" in str(s.get("run")))
+
+    def test_a_verdict_step_made_to_skip_on_a_ready_pull_request(self):
+        got = self.mutated("pr-agent-checks.yml", "slice", lambda j: self.verdict_step(j).update(
+            {"if": "${{ !cancelled() && github.event.pull_request.draft }}"}))
+        self.assertTrue(any("its if is" in p for p in got), got)
+
+    def test_a_verdict_reached_through_an_env_name_and_swallowed(self):
+        def edit(j):
+            j.setdefault("env", {})["VERDICT"] = ".github/scripts/bank_verdict.sh"
+            step = self.verdict_step(j)
+            step["run"] = 'bash "$VERDICT" slice "$GATE" || true'
+        got = self.mutated("pr-agent-checks.yml", "slice", edit)
+        self.assertTrue(any("names a gate script" in p for p in got), got)
+        self.assertTrue(any("gone or no longer runs" in p for p in got), got)
+
+    def test_a_verdict_job_that_continues_on_error(self):
+        got = self.mutated("pr-agent-checks.yml", "slice", lambda j: j.update({"continue-on-error": True}))
+        self.assertTrue(any("continue-on-error" in p for p in got), got)
+
+    def test_the_required_check_continuing_on_error(self):
+        got = self.mutated("qa.yml", "required", lambda j: j["steps"][-1].update({"continue-on-error": True}))
+        self.assertTrue(any("continue-on-error" in p for p in got), got)
+
+    def test_a_status_swallowed_after_the_gate(self):
+        for tail in (" || true", " || :", " || exit 0", "; true"):
+            with self.subTest(tail=tail):
+                got = self.mutated("gate-bank.yml", "bank", lambda j: self.verdict_step(j).update(
+                    {"run": self.verdict_step(j)["run"].rstrip() + tail}))
+                self.assertTrue(any("a failed gate passes" in p for p in got), got)
+
+    def test_the_pull_request_s_verdict_reads_the_slice_s_ok_not_only_its_result(self):
+        steps = workflow("pr-agent-checks.yml")["jobs"]["verdict"]["steps"]
+        run = next(s["run"] for s in steps if s.get("name") == "Every agent check ran and passed")
+        self.assertIn(".slice.outputs.ok == \"true\"", run)
+        self.assertEqual(workflow("pr-agent-checks.yml")["jobs"]["slice"]["outputs"]["ok"],
+                         "${{ steps.verdict.outputs.ok }}")
+
+
 class TheCanary(unittest.TestCase):
     """(f) Planted fake greens go red through the pipeline's own scripts, and a pipeline that would let one through is
     caught: the canary runs on every pull request and push (fake-green-canary.yml)."""

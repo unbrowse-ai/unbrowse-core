@@ -16,6 +16,7 @@ import unittest
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import run_gate  # noqa: E402
+import answer_source  # noqa: E402
 
 FAKE = textwrap.dedent(r'''
     #!/usr/bin/env python3
@@ -186,6 +187,43 @@ class Runner(Fixture):
                  "result": {"ok": True, "data": {"code": "8507.60"}}}
         r = self.run_bank({"tool_text": json.dumps(reply), "answer": ANSWERED})["u6:t1"]
         self.assertEqual(r["outcome"], "right")
+
+    # UNB-300 red team, 25 Nov 2026: the reader read only result.data and the literal `{session}`, so a browse reply's
+    # page text, a URL-encoded mask and a mask written as entities all went through as right (rt.py mask_*).
+    def test_the_mask_anywhere_in_the_reply_and_however_encoded_is_never_right(self):
+        cases = [
+            ("reply_mask", {"how": "browse", "page": {"text": "Listing https://example.com/rooms?id={session}"}}),
+            ("reply_mask", {"how": "called", "route": {"site": "example.com", "path": "/api/q"},
+                            "result": {"ok": True, "links": ["https://example.com/r?id=%7Bsession%7D"]}}),
+            ("reply_mask", {"how": "called", "route": {"site": "example.com", "path": "/api/q"},
+                            "result": {"ok": True, "data": {"href": "/r?id=%257Bsession%257D"}}}),
+            ("route_mask", {"how": "called", "route": {"site": "example.com", "path": "/api/%7Bsession%7D"},
+                            "result": {"ok": True, "data": {"code": "8507.60"}}}),
+            ("reply_mask", {"how": "called", "route": {"site": "example.com", "path": "/api/q"},
+                            "result": {"ok": True, "data": {"t": "&#123;session&#125;"}}}),
+        ]
+        for rule, reply in cases:
+            with self.subTest(reply=reply):
+                self.out.unlink(missing_ok=True)
+                r = self.run_bank({"tool_text": json.dumps(reply), "answer": ANSWERED})["u6:t1"]
+                self.assertEqual(r["outcome"], "confidently_wrong")
+                self.assertIn(rule, r["fail_reason"])
+        self.out.unlink(missing_ok=True)
+        answer = dict(ANSWERED, answer="HTS 8507.60 https://example.com/s?id=%7Bsession%7D")
+        r = self.run_bank({"tool_text": "rows", "answer": answer})["u6:t1"]
+        self.assertEqual((r["outcome"], "answer_mask" in r["fail_reason"]), ("confidently_wrong", True))
+
+    def test_a_route_s_account_of_the_jar_s_values_is_not_a_mask(self):
+        reply = {"how": "called", "route": {"site": "example.com", "path": "/api/q",
+                                            "headers": {"cookie": "sid={session}"}},
+                 "result": {"ok": True, "data": {"code": "8507.60"}}}
+        r = self.run_bank({"tool_text": json.dumps(reply), "answer": ANSWERED})["u6:t1"]
+        self.assertEqual(r["outcome"], "right")
+
+    def test_another_server_s_tool_whose_name_starts_like_the_node_s_is_not_the_node(self):
+        trace = [{"tool": "mcp__unbrowse-brain__brain_route", "result": "{}"}]
+        self.assertEqual(answer_source.off_node(trace), "mcp__unbrowse-brain__brain_route")
+        self.assertIsNone(answer_source.off_node([{"tool": "mcp__unbrowse__unbrowse_do", "result": "{}"}]))
 
     def test_keys_in_a_tool_reply_never_reach_the_results(self):
         self.run_bank({"tool_text": "token unb_abcdefghijklmnop here", "answer": ANSWERED})
