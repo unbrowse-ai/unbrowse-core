@@ -231,6 +231,6 @@ mod tests {
     #[test]
     fn the_add_funds_page_carries_node_chain_min_and_nonce() {
         let url = link::fund_page("https://unbrowse.ai", "0xAbC0000000000000000000000000000000000001", 5042002, "0.80", "n1");
-        assert_eq!(url, "https://unbrowse.ai/fund/#node=0xabc0000000000000000000000000000000000001&chain=5042002&min=0.80&nonce=n1");
+        assert_eq!(url, "https://unbrowse.ai/fund/?src=node#node=0xabc0000000000000000000000000000000000001&chain=5042002&min=0.80&nonce=n1");
     }
 }
