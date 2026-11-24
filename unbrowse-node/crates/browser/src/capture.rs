@@ -839,6 +839,44 @@ pub fn now_secs() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
+/// A body of bytes as a walk keeps it: its text where the bytes are text (UTF-8, no NUL), else the bytes in base64,
+/// with `true` for base64.
+fn kept_as(bytes: Vec<u8>) -> (String, bool) {
+    use base64::Engine;
+    match String::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => (text, false),
+        Err(e) => (base64::engine::general_purpose::STANDARD.encode(e.into_bytes()), true),
+        Ok(text) => (base64::engine::general_purpose::STANDARD.encode(text.into_bytes()), true),
+    }
+}
+
+/// What a request sent, as every capture keeps it, from the `request` Chrome reports in `Network.requestWillBeSent`:
+/// the bytes of each part in `postDataEntries` where Chrome gives them, else its `postData`. Chrome's `postData` of bytes
+/// that are no text is not those bytes (a body the page compressed reads there as one character a byte), so the parts
+/// are read first. Its text, or its bytes in base64 with `true`; None for a request that said no body.
+pub fn request_body(req: &Value) -> Option<(String, bool)> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let parts: Option<Vec<u8>> = req.get("postDataEntries").and_then(Value::as_array).filter(|e| !e.is_empty()).map(|entries| {
+        entries.iter().filter_map(|e| e.get("bytes").and_then(Value::as_str)).filter_map(|b| b64.decode(b).ok()).flatten().collect()
+    });
+    match parts {
+        Some(bytes) if !bytes.is_empty() => Some(kept_as(bytes)),
+        _ => req.get("postData").and_then(Value::as_str).map(|text| (text.to_string(), false)),
+    }
+}
+
+/// A body Chrome held back from the event, as `Network.getRequestPostData` answers with it: kept as [`request_body`]
+/// keeps one. Its bytes come in base64 when `base64Encoded` says so, and are kept as text where they are text.
+pub fn held_back_body(answer: &Value) -> Option<(String, bool)> {
+    use base64::Engine;
+    let said = answer.get("postData").and_then(Value::as_str)?;
+    if answer.get("base64Encoded").and_then(Value::as_bool) == Some(true) {
+        return base64::engine::general_purpose::STANDARD.decode(said.trim()).ok().map(kept_as);
+    }
+    Some((said.to_string(), false))
+}
+
 #[cfg(test)]
 mod tests {
     /// A site that answers a failed sign-in with the page again, the password in its field, says the name there too;
