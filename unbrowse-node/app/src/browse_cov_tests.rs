@@ -448,7 +448,7 @@ mod hands {
         let (site, session) = ("vfill.example", "7:vault");
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
-        let keep = crate::vault_keep(Ok(&keys)).unwrap();
+        let keep = crate::vault::keep(Ok(&keys)).unwrap();
         crate::vault::add(&keep, site, "me", "stored", Some("Sup3r-Secret-91"), "You").unwrap();
         says(&dir, "get-url", "https://vfill.example/login\n");
         let door = door_up(site, |c| match c["action"].as_str() {
@@ -482,7 +482,7 @@ mod hands {
         let (site, session) = ("vfillone.example", "7:one");
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
-        crate::vault::add(&crate::vault_keep(Ok(&keys)).unwrap(), site, "me", "stored", Some("Another-Secret-12"), "You").unwrap();
+        crate::vault::add(&crate::vault::keep(Ok(&keys)).unwrap(), site, "me", "stored", Some("Another-Secret-12"), "You").unwrap();
         says(&dir, "get-url", "https://vfillone.example/login\n");
         let door = door_up(site, |c| match c["action"].as_str() {
             Some("fill") => ok(serde_json::json!({ "field_checked": true })),
@@ -503,7 +503,7 @@ mod hands {
         let (site, session) = ("vfillno.example", "7:no");
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
-        crate::vault::add(&crate::vault_keep(Ok(&keys)).unwrap(), site, "me", "stored", Some("Third-Secret-34"), "You").unwrap();
+        crate::vault::add(&crate::vault::keep(Ok(&keys)).unwrap(), site, "me", "stored", Some("Third-Secret-34"), "You").unwrap();
         let door = door_up(site, |c| match c["action"].as_str() {
             Some("document") => ok(serde_json::json!({ "document": "N1" })),
             _ => ok(serde_json::json!({})),
@@ -1076,7 +1076,7 @@ mod cards {
     fn vault_with_a_card(keys: &unbrowse_core::MemoryStore) {
         unbrowse_core::load_or_create(keys).unwrap();
         let card = unbrowse_core::Card { number: "4242424242424242".into(), expiry: "12/30".into(), cvv: String::new(), name: "Pat Example".into() };
-        crate::vault::add_card(&crate::vault_keep(Ok(keys)).unwrap(), "visa", &card, false, "You").unwrap();
+        crate::vault::add_card(&crate::vault::keep(Ok(keys)).unwrap(), "visa", &card, false, "You").unwrap();
     }
 
     /// The owner's yes covers one checkout page: the card's fields go in only while the page reads as they approved it
@@ -1288,7 +1288,7 @@ mod refusals {
     fn vault_login(site: &str, account: &str, password: &str) -> unbrowse_core::MemoryStore {
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
-        crate::vault::add(&crate::vault_keep(Ok(&keys)).unwrap(), site, account, "stored", Some(password), "You").unwrap();
+        crate::vault::add(&crate::vault::keep(Ok(&keys)).unwrap(), site, account, "stored", Some(password), "You").unwrap();
         keys
     }
 
@@ -1333,7 +1333,7 @@ mod refusals {
         let dir = program(&home);
         let (site, session) = ("vcode.example", "14:code");
         let keys = vault_login(site, "me", "Coded-Secret-9");
-        crate::vault::set_code(&crate::vault_keep(Ok(&keys)).unwrap(), site, "me", "GEZDGNBVGY3TQOJQ", "You").unwrap();
+        crate::vault::set_code(&crate::vault::keep(Ok(&keys)).unwrap(), site, "me", "GEZDGNBVGY3TQOJQ", "You").unwrap();
         says(&dir, "get-url", "https://vcode.example/login\n");
         let door = door_up(site, |c| match c["action"].as_str() {
             Some("fill") => ok(serde_json::json!({ "field_checked": true, "beside": { "username": "filled", "code": "filled" }, "submitted": true })),

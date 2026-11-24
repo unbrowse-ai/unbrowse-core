@@ -679,7 +679,7 @@ fn a_login_the_vault_already_holds_is_filled_without_asking_the_owner() {
         let fake = fake_program(&home);
         let _window = node.events.subscribe_for_test();
         let _door = door_on_page(&home, "held.example", &a, "https://held.example/login");
-        let keep = crate::vault_keep(Ok(node.key().unwrap() as &dyn unbrowse_core::KeyStore)).unwrap();
+        let keep = crate::vault::keep(Ok(node.key().unwrap() as &dyn unbrowse_core::KeyStore)).unwrap();
         vault::add(&keep, "held.example", "me@x.example", "stored", Some("Pw-held-1"), "owner").unwrap();
         step(&rt, &node, &a, &["open", "https://held.example/login"], "").unwrap();
         let (n, a2, named) = (node.clone(), a.clone(), this_session());

@@ -108,7 +108,7 @@ fn sent_cmds(sent: &Sent) -> Vec<String> {
     sent.lock().unwrap().iter().map(|(c, _)| c.clone()).collect()
 }
 
-/// Whatever `ask_at` says to a node that answers in each way a node (or something holding its address) can.
+/// Whatever `owner_client::ask_at` says to a node that answers in each way a node (or something holding its address) can.
 #[test]
 fn an_answer_the_node_did_not_sign_is_never_used_and_a_bad_one_says_how() {
     let home = store::scratch_home("mb-ask");
@@ -125,7 +125,7 @@ fn an_answer_the_node_did_not_sign_is_never_used_and_a_bad_one_says_how() {
     let _sent = fake_node(&home, move |_, _| rx.lock().unwrap().recv().unwrap());
     for (reply, said) in cases {
         tx.send(reply).unwrap();
-        let e = owner_call_within("anything", serde_json::json!({}), std::time::Duration::from_secs(5)).unwrap_err();
+        let e = owner_client::call_within("anything", serde_json::json!({}), std::time::Duration::from_secs(5)).unwrap_err();
         assert!(e.contains(said), "wanted {said:?}, got {e:?}");
         assert!(!e.contains("theirs"), "what an unsigned answer says is never shown");
     }
@@ -152,7 +152,7 @@ fn confirm_with_nothing_waiting_looks_once_and_a_refusing_node_is_an_error() {
     let home = store::scratch_home("mb-confirm-refused");
     let _sent = fake_node(&home, |_, _| Reply::Signed(409, serde_json::json!({ "error": "no" })));
     assert_eq!(owner_dialog::cli::confirm(&words(&["--wait", "0"])), 1);
-    assert!(owner_dialog::cli::confirm_on_terminal(0, &|_, _| Ok(serde_json::json!({ "not": "a list" }))).is_err());
+    assert!(owner_dialog::confirm_on_terminal(0, &|_, _| Ok(serde_json::json!({ "not": "a list" }))).is_err());
 }
 
 /// Each waiting question is shown, the passphrase typed allows it, Enter refuses it, a wrong one is tried again, and
@@ -184,7 +184,7 @@ fn each_waiting_question_gets_the_owners_typed_answer() {
         }
     };
     tty::test::type_in(&["bad", "good", "", ""]);
-    let said = owner_dialog::cli::confirm_on_terminal(5, &call).unwrap();
+    let said = owner_dialog::confirm_on_terminal(5, &call).unwrap();
     assert_eq!(said, "allowed it\nanswered\nit timed out");
     let asked = asked.lock().unwrap();
     assert_eq!(asked.len(), 4);
@@ -283,9 +283,9 @@ fn each_network_word_sets_what_it_says() {
 #[test]
 fn checkout_holds_are_listed_and_ended_by_the_owner() {
     let _home = store::scratch_home("mb-checkout");
-    let keys = root_store().unwrap();
+    let keys = keystore::root().unwrap();
     open_identity(keys.as_ref()).unwrap();
-    payhold::seal_from(|| root_store().ok().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).ok()));
+    payhold::seal_from(|| keystore::root().ok().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).ok()));
     payhold::begin("shop.example", &words(&["pay.example"])).unwrap();
     payhold::warn("shop.example", "the record was cut short");
     payhold::begin("other.example", &[]).unwrap();
@@ -412,7 +412,7 @@ fn a_deploy_waits_for_the_node_to_stop_and_needs_a_live_chain() {
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     s.api_port = busy.local_addr().unwrap().port();
     store::save_settings(&s).unwrap();
-    assert!(listening_here(s.api_port));
+    assert!(owner_client::listening(s.api_port));
     assert!(chain::owner::deploy(None, &open).unwrap_err().contains("the node is running here"));
     assert_eq!(chain::owner::cli(&words(&["deploy"])), 1);
 }
@@ -576,7 +576,7 @@ fn passkey_never_sites_are_listed_and_a_named_browser_is_used() {
 #[test]
 fn a_cards_limit_is_set_shown_and_taken_away_from_a_shell() {
     let _home = store::scratch_home("mb-card-limit");
-    let keep = cli_vault_keep().unwrap();
+    let keep = vault::cli_keep().unwrap();
     let card = unbrowse_core::Card::read("4242424242424242", "12/34", None, "A Person").unwrap();
     vault::add_card(&keep, "visa", &card, false, "You").unwrap();
     assert_eq!(vault::owner::cli(&words(&["list"])), 0);
@@ -602,7 +602,7 @@ fn card_security_codes_are_kept_or_forgotten_by_the_owners_word() {
     assert_eq!(vault::owner::cli(&words(&["card", "codes"])), 0);
     assert_eq!(vault::owner::cli(&words(&["card", "codes", "on"])), 0);
     assert!(store::load_settings().keep_card_codes);
-    let keep = cli_vault_keep().unwrap();
+    let keep = vault::cli_keep().unwrap();
     let card = unbrowse_core::Card::read("4242424242424242", "12/34", Some("123"), "A Person").unwrap();
     vault::add_card(&keep, "visa", &card, true, "You").unwrap();
     assert_eq!(vault::owner::cli(&words(&["card", "codes", "off"])), 0);
@@ -614,16 +614,16 @@ fn card_security_codes_are_kept_or_forgotten_by_the_owners_word() {
 #[test]
 fn the_card_approver_changes_only_on_the_owners_yes() {
     let _home = store::scratch_home("mb-card-approver");
-    let keys = root_store().unwrap();
+    let keys = keystore::root().unwrap();
     open_identity(keys.as_ref()).unwrap();
     assert_eq!(vault::owner::cli(&words(&["card", "approver"])), 0);
     owner_dialog::answer_in_test(Some(false));
     assert_eq!(vault::owner::cli(&words(&["card", "approver", "sdk"])), 1);
-    let keys = root_store().unwrap();
+    let keys = keystore::root().unwrap();
     assert_eq!(owner_dialog::payment_approver(Some(keys.as_ref())).approver, "dialog");
     owner_dialog::answer_in_test(Some(true));
     assert_eq!(vault::owner::cli(&words(&["card", "approver", "sdk"])), 0);
-    let keys = root_store().unwrap();
+    let keys = keystore::root().unwrap();
     assert_eq!(owner_dialog::payment_approver(Some(keys.as_ref())).approver, "sdk");
     assert_eq!(vault::owner::cli(&words(&["card", "approver", "dialog"])), 0);
     assert_eq!(vault::owner::cli(&words(&["card", "approver", "bogus"])), 1);
@@ -744,8 +744,8 @@ fn an_export_is_read_from_its_file_and_a_missing_one_is_named() {
     let dir = store::scratch_home("mb-read-input");
     let f = dir.join("export.csv");
     std::fs::write(&f, "a,b\n").unwrap();
-    assert_eq!(read_input(f.to_str().unwrap()).unwrap().as_str(), "a,b\n");
-    assert!(read_input(dir.join("gone.csv").to_str().unwrap()).unwrap_err().starts_with("couldn't read"));
+    assert_eq!(tty::read_input(f.to_str().unwrap()).unwrap().as_str(), "a,b\n");
+    assert!(tty::read_input(dir.join("gone.csv").to_str().unwrap()).unwrap_err().starts_with("couldn't read"));
 }
 
 /// A browser's CSV export is imported into the vault; again, nothing new; a file with no logins imports nothing.
@@ -815,21 +815,21 @@ fn a_blank_devtools_address_is_the_nodes_own_browser() {
 #[test]
 fn no_owner_token_is_no_node_and_a_signed_refusal_with_no_reason_says_so() {
     let home = store::scratch_home("mb-owner-ask");
-    match owner_ask("restart", serde_json::json!({}), std::time::Duration::from_secs(1)) {
-        Err(Unanswered::NoNode(e)) => assert!(e.contains("start the node first"), "{e}"),
+    match owner_client::ask("restart", serde_json::json!({}), std::time::Duration::from_secs(1)) {
+        Err(owner_client::Unanswered::NoNode(e)) => assert!(e.contains("start the node first"), "{e}"),
         other => panic!("{other:?}"),
     }
-    assert!(owner_call("restart", serde_json::json!({})).unwrap_err().contains("start the node first"));
+    assert!(owner_client::call("restart", serde_json::json!({})).unwrap_err().contains("start the node first"));
     let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     std::fs::write(home.join("owner.token"), "t").unwrap();
     let mut s = store::load_settings();
     s.api_port = gone.local_addr().unwrap().port();
     store::save_settings(&s).unwrap();
     drop(gone);
-    assert!(matches!(owner_ask("restart", serde_json::json!({}), std::time::Duration::from_secs(2)), Err(Unanswered::NoNode(_))));
+    assert!(matches!(owner_client::ask("restart", serde_json::json!({}), std::time::Duration::from_secs(2)), Err(owner_client::Unanswered::NoNode(_))));
     let _sent = fake_node(&home, |_, _| Reply::Signed(500, serde_json::json!({})));
-    match owner_ask("anything", serde_json::json!({}), std::time::Duration::from_secs(5)) {
-        Err(Unanswered::Node(e)) => assert_eq!(e, "the node refused it"),
+    match owner_client::ask("anything", serde_json::json!({}), std::time::Duration::from_secs(5)) {
+        Err(owner_client::Unanswered::Node(e)) => assert_eq!(e, "the node refused it"),
         other => panic!("{other:?}"),
     }
 }
@@ -858,8 +858,8 @@ fn owner_arguments_are_read_by_name_and_a_secret_is_not_said_back() {
     }
     assert_eq!(out(vec![1, 2]).ok(), Some(serde_json::json!([1, 2])));
     assert!(matches!(OwnerError::from("why".to_string()), OwnerError::Failed(m) if m == "why"));
-    assert_eq!(String::from(Unanswered::NoNode("a".into())), "a");
-    assert_eq!(String::from(Unanswered::Node("b".into())), "b");
+    assert_eq!(String::from(owner_client::Unanswered::NoNode("a".into())), "a");
+    assert_eq!(String::from(owner_client::Unanswered::Node("b".into())), "b");
 }
 
 /// A boot step that fails waits twice as long each time, up to two minutes.
@@ -900,7 +900,7 @@ fn the_command_words_are_listed_once_and_a_listening_port_is_heard() {
     few_heaps();
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
-    assert!(listening_here(port));
+    assert!(owner_client::listening(port));
 }
 
 /// The owner door says it doesn't know a command it doesn't have, and a command the owner says no to is not run.

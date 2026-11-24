@@ -855,7 +855,7 @@ fn public_cli(gateway: &str) -> i32 {
     };
     let arrival = r.arrival().unwrap_or_default();
     if agents::live_through(Some(&arrival)).is_empty() {
-        let keys = match crate::root_store() {
+        let keys = match crate::keystore::root() {
             Ok(k) => k,
             Err(e) => {
                 eprintln!("couldn't read the node's root key: {e}");
@@ -883,7 +883,7 @@ fn public_cli(gateway: &str) -> i32 {
 /// prints it once with how an agent uses it.
 fn make_key(r: &Remote, name: &str) -> i32 {
     let (host, url) = (r.host().unwrap_or_default(), r.url().unwrap_or_default());
-    let keys = match crate::root_store() {
+    let keys = match crate::keystore::root() {
         Ok(k) => k,
         Err(e) => {
             eprintln!("couldn't read the node's root key: {e}");
@@ -897,7 +897,7 @@ fn make_key(r: &Remote, name: &str) -> i32 {
         eprintln!("couldn't make the node's root key: {e}");
         return 1;
     }
-    if let Err(e) = crate::shell_owner_yes(keys.as_ref(), crate::root_in_file(), &question) {
+    if let Err(e) = crate::owner_dialog::yes_from_shell(keys.as_ref(), crate::keystore::in_file(), &question) {
         eprintln!("{e}");
         return 1;
     }
@@ -945,7 +945,7 @@ fn sign_in_cli(url: &str) -> i32 {
 /// Makes a key that opens this node over the peer network, asking the owner first as any key that leaves the keystore
 /// is asked about, and prints it once with how `unb mcp --peer` on another machine uses it: never on a command line.
 fn make_peer_key(name: &str) -> i32 {
-    let keys = match crate::root_store() {
+    let keys = match crate::keystore::root() {
         Ok(k) => k,
         Err(e) => {
             eprintln!("couldn't read the node's root key: {e}");
@@ -959,7 +959,7 @@ fn make_peer_key(name: &str) -> i32 {
         eprintln!("couldn't make the node's root key: {e}");
         return 1;
     }
-    if let Err(e) = crate::shell_owner_yes(keys.as_ref(), crate::root_in_file(), &question) {
+    if let Err(e) = crate::owner_dialog::yes_from_shell(keys.as_ref(), crate::keystore::in_file(), &question) {
         eprintln!("{e}");
         return 1;
     }

@@ -1,6 +1,6 @@
 //! `unbrowse-node nodes …` from a shell, beside the owner's nodes it lists and changes.
 
-use crate::{chain, owner_call};
+use crate::{chain, owner_client};
 
 /// `unbrowse-node nodes [grant]`: one wallet owning several nodes (spec §76.1 item 1.7).
 /// - `nodes`: the owner's wallet, its deposit, and every key it granted, this node's marked;
@@ -10,7 +10,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
     let done = (|| -> Result<(), String> {
         match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
             [] => {
-                let n = owner_call("owner_nodes", serde_json::json!({}))?;
+                let n = owner_client::call("owner_nodes", serde_json::json!({}))?;
                 println!("your wallet {}: {} USDC in its deposit", n["wallet"].as_str().unwrap_or_default(), n["deposit_usdc"]);
                 if let Some(by) = n["renew_by"].as_u64() {
                     println!("its grant to this node's agents runs out at {by} (unix time): `unbrowse-node nodes renew` renews it in one step");
@@ -27,7 +27,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
                 }
             }
             ["grant"] => {
-                let g = owner_call("wallet_grant", serde_json::json!({}))?;
+                let g = owner_client::call("wallet_grant", serde_json::json!({}))?;
                 let calls = g["calls"].as_array().cloned().unwrap_or_default();
                 if calls.is_empty() {
                     println!("your wallet {} grants every key on this node; they pay from its deposit ({} USDC)", g["wallet"].as_str().unwrap_or_default(), g["deposit_usdc"]);
@@ -40,7 +40,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
                 println!("\nthen fund the wallet's deposit (Settlement's deposit, from the wallet). The node takes the grants at its next pass, within the hour, or at once when you run `unbrowse-node nodes`; a key already paying this epoch moves at the next.");
             }
             ["renew"] => {
-                let r = owner_call("wallet_renew", serde_json::json!({}))?;
+                let r = owner_client::call("wallet_renew", serde_json::json!({}))?;
                 match r["url"].as_str() {
                     None => println!("your wallet's grants to this node's keys are current: nothing to renew"),
                     Some(url) => {

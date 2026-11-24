@@ -63,7 +63,7 @@ fn status_of(domain: String, proven: Option<(alloy::primitives::Address, u64)>, 
 
 pub fn cli(args: &[String]) -> i32 {
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["status", domain] => match crate::owner_call("domain_status", serde_json::json!({ "domain": domain })) {
+        ["status", domain] => match crate::owner_client::call("domain_status", serde_json::json!({ "domain": domain })) {
             Ok(v) => {
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
                 0

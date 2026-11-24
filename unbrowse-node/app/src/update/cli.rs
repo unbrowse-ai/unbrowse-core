@@ -1,6 +1,6 @@
 //! `unbrowse-node update …` and `restart` from a shell, beside the updater they drive.
 
-use crate::{owner_ask, store, update, Unanswered};
+use crate::{owner_client, store, update};
 
 /// `unbrowse-node update [channel [stable|canary|auto]]`: checks for a newer release now and, when there is one for the
 /// node's channel, the running node restarts into it once no call is under way. With no node running, the release is
@@ -45,7 +45,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
             println!("up to date: {} on {}", s.running, s.channel.as_deref().unwrap_or("stable"));
         }
     };
-    match owner_ask("update_now", serde_json::json!({}), std::time::Duration::from_secs(600)) {
+    match owner_client::ask("update_now", serde_json::json!({}), std::time::Duration::from_secs(600)) {
         Ok(v) => match serde_json::from_value::<serde_json::Value>(v) {
             Ok(v) => {
                 let s = update::Status {
@@ -65,7 +65,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
         },
         // No node to ask: check here, and the node runs what this fetched when it starts. A node that refused, or is
         // still checking past the wait, is running, and a second check beside it would fetch the release twice.
-        Err(Unanswered::NoNode(_)) => {
+        Err(owner_client::Unanswered::NoNode(_)) => {
             if !update::released() {
                 eprintln!("this node was built from source, so it doesn't update itself");
                 return 1;
@@ -84,7 +84,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
                 }
             }
         }
-        Err(Unanswered::Node(e)) => {
+        Err(owner_client::Unanswered::Node(e)) => {
             eprintln!("{e}");
             1
         }
@@ -98,16 +98,16 @@ pub(crate) fn restart(args: &[String]) -> i32 {
         eprintln!("usage: unbrowse-node restart");
         return 2;
     }
-    match owner_ask("restart", serde_json::json!({}), std::time::Duration::from_secs(60)) {
+    match owner_client::ask("restart", serde_json::json!({}), std::time::Duration::from_secs(60)) {
         Ok(v) => {
             println!("restarting into {} once no call is under way", v["into"].as_str().unwrap_or(update::RUNNING));
             0
         }
-        Err(Unanswered::NoNode(_)) => {
+        Err(owner_client::Unanswered::NoNode(_)) => {
             eprintln!("the node isn't running: `unbrowse start` starts it");
             1
         }
-        Err(Unanswered::Node(e)) => {
+        Err(owner_client::Unanswered::Node(e)) => {
             eprintln!("{e}");
             1
         }

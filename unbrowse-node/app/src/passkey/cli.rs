@@ -1,6 +1,6 @@
 //! `unbrowse-node passkey …` from a shell: passkeys in the vault, and the span an enrolment waits for.
 
-use crate::{open_identity, owner_call, passkey, read_input, root_store};
+use crate::{keystore, open_identity, owner_client, passkey, tty};
 
 pub(crate) fn say_imported(done: &passkey::Imported) {
     println!("imported {} passkeys, sealed in the vault; {} already in the vault", done.added.len(), done.known);
@@ -56,11 +56,11 @@ pub(crate) fn run(args: &[String]) -> i32 {
             Ok(())
         }
         "remove" if args.len() == 2 => passkey::remove(a(1), "You").map(|m| println!("{m}")),
-        "import" if args.len() == 2 => read_input(a(1)).and_then(|text| {
+        "import" if args.len() == 2 => tty::read_input(a(1)).and_then(|text| {
             if !passkey::enabled() {
                 return Err(passkey::OFF.into());
             }
-            let keys = root_store()?;
+            let keys = keystore::root()?;
             open_identity(keys.as_ref())?;
             say_imported(&passkey::import(&text, keys.as_ref(), "You")?);
             if a(1) != "-" {
@@ -72,7 +72,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
             let (minutes, wait) = enrol_span(opt("--wait").and_then(|w| w.parse().ok()).unwrap_or(600));
             let before: Vec<String> = passkey::list().into_iter().map(|p| p.id).collect();
             let body = serde_json::json!({ "site": a(1), "cdp": opt("--cdp"), "minutes": minutes });
-            owner_call("passkey_enrol", body).and_then(|armed| {
+            owner_client::call("passkey_enrol", body).and_then(|armed| {
                 println!("waiting up to {wait}s: {}", armed["how"].as_str().unwrap_or_default());
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(wait);
                 while std::time::Instant::now() < until {
@@ -86,7 +86,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
             })
         }
         "use" if args.len() >= 2 => match opt("--cdp") {
-            Some(cdp) => owner_call("passkey_use", serde_json::json!({ "site": a(1), "cdp": cdp })).map(|r| {
+            Some(cdp) => owner_client::call("passkey_use", serde_json::json!({ "site": a(1), "cdp": cdp })).map(|r| {
                 println!("holding {} passkey(s) for {} in that browser while it runs; anything else driving it over DevTools can use them too", r["held"], a(1));
             }),
             None => Err("the node's own browser signs in by itself as it browses; `use` is for another browser: --cdp <address>".into()),

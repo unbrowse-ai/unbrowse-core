@@ -1,6 +1,6 @@
 //! Connecting the owner's MCP clients to the node's agents (`agent connect` and its undo), and handing out an agent's token.
 
-use crate::{agents, connect, heard, legacy, root_in_file, shell_owner_yes, store, St};
+use crate::{agents, connect, heard, keystore, legacy, owner_dialog, store, St};
 
 /// The node's address and the entry its Connect writes: `unb` beside this node, this node's own port.
 pub(crate) fn client_entry(node: St<'_>) -> (String, serde_json::Value) {
@@ -21,21 +21,14 @@ pub(crate) fn clients(node: St<'_>) -> serde_json::Value {
     serde_json::json!({ "clients": clients })
 }
 
-/// The agent `unb mcp --agent first` speaks for, as `hand_out_token` picks it: the key the node made itself, else the
-/// first live one.
-pub(crate) fn first_live_agent() -> Option<agents::Agent> {
-    let live = agents::live_through(None);
-    live.iter().find(|a| a.auto).or_else(|| live.first()).cloned()
-}
-
 /// The first agent's name when connecting a client would hand out its token for the first time, which the owner is asked
 /// about (`commands::asks_the_owner`); `None` when its grant is already there or the root key is in a plain file.
 pub(crate) fn needs_yes() -> Option<String> {
-    if root_in_file() {
+    if keystore::in_file() {
         return None;
     }
-    match first_live_agent() {
-        Some(a) if agents::read_grant(a.index).is_some() && std::fs::read_to_string(agents::first_path()).ok().and_then(|f| f.trim().parse::<u32>().ok()) == Some(a.index) => None,
+    match agents::first_live() {
+        Some(a) if agents::read_grant(a.index).is_some() && agents::first_index() == Some(a.index) => None,
         Some(a) => Some(a.name),
         None => Some(agents::FIRST.to_string()),
     }
@@ -49,7 +42,7 @@ pub(crate) async fn connect(node: St<'_>, ids: Vec<String>) -> Result<serde_json
         return Err("name the clients to connect".into());
     }
     let keys = node.key()?;
-    let agent = match first_live_agent() {
+    let agent = match agents::first_live() {
         Some(a) => a,
         None => agents::ensure_first(keys, node.info.api_port)?.ok_or("this node has no live agent key: add one in Money, Agents, then connect")?,
     };
@@ -100,13 +93,12 @@ pub(crate) enum Handout {
 /// (`agents::write_grant`, owner-only), which `unb mcp --agent <n>` reads and this returns from then on without asking,
 /// until the key is revoked. Any other agent, the node's first key included, is asked about apart, so a process that
 /// holds one agent's grant gets no other agent's token without the owner. A root key kept in a plain file is this
-/// user's to read already: nothing is asked then, as for every command that uses it (`shell_owner_yes`).
+/// user's to read already: nothing is asked then, as for every command that uses it (`owner_dialog::yes_from_shell`).
 pub(crate) fn hand_out_token(keys: &dyn unbrowse_core::KeyStore, key_in_file: bool, index: Option<u32>) -> Result<String, Handout> {
     // A remote key is handed out by `remote`, never here: it opens the node only through its gateway.
-    let live = agents::live_through(None);
     let Some(agent) = (match index {
-        Some(i) => live.iter().find(|a| a.index == i),
-        None => live.iter().find(|a| a.auto).or_else(|| live.first()),
+        Some(i) => agents::live_through(None).into_iter().find(|a| a.index == i),
+        None => agents::first_live(),
     }) else {
         return Err(Handout::NoKey(match index {
             Some(i) => format!("no live agent key {i}: add an agent in the Unbrowse app (Agents, Add agent)"),
@@ -120,9 +112,9 @@ pub(crate) fn hand_out_token(keys: &dyn unbrowse_core::KeyStore, key_in_file: bo
         "Something on this computer is asking for the key of the agent \"{}\" (number {}), to act as that agent on this node and spend within its limit. Allow it only if you are setting that agent up just now (`unbrowse connect`, `unbrowse grant`, or its setup line).",
         agent.name, agent.index
     );
-    shell_owner_yes(keys, key_in_file, &question).map_err(Handout::Refused)?;
+    owner_dialog::yes_from_shell(keys, key_in_file, &question).map_err(Handout::Refused)?;
     let root = unbrowse_core::RootKey::load(keys).map_err(|e| Handout::Refused(format!("couldn't read the node's root key: {e}")))?;
-    let token = agents::token_of(&root, agent);
+    let token = agents::token_of(&root, &agent);
     agents::write_grant(agent.index, &token, index.is_none() || agent.auto).map_err(|e| Handout::Refused(format!("couldn't keep the grant: {e}")))?;
     Ok(token)
 }

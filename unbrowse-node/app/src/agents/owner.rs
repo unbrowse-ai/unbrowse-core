@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use unbrowse_core::KeyStore;
 
-use crate::{agents, chain, link, money, open_identity, owner_call, root_in_file, root_store, shell_owner_yes, store, Node, St};
+use crate::{agents, chain, keystore, link, money, open_identity, owner_client, owner_dialog, store, Node, St};
 use crate::agents::connect::{hand_out_token, Handout};
 
 #[derive(Serialize)]
@@ -108,7 +108,7 @@ pub(crate) fn new_cli(args: &[String]) -> i32 {
     }
     let num = |i: usize, d: f64| args.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
     let (cap, days) = (num(1, agents::AUTO_CAP_USDC), num(2, 30.0) as u64);
-    let keys = match root_store() {
+    let keys = match keystore::root() {
         Ok(k) => k,
         Err(e) => {
             eprintln!("{e}");
@@ -129,14 +129,14 @@ pub(crate) fn new_cli(args: &[String]) -> i32 {
 
 /// A new agent key from a shell, authorised on the chain when the node is on the network, with its one-time setup.
 pub(crate) fn new_key(keys: &(dyn KeyStore + Send + Sync), name: &str, cap: f64, days: u64) -> Result<(agents::Agent, String), String> {
-    new_key_in(keys, root_in_file(), name, cap, days)
+    new_key_in(keys, keystore::in_file(), name, cap, days)
 }
 
 /// `new_key`, with `key_in_file` saying whether the root key is in a file this user's programs read already: when
 /// it isn't, a new key that can spend waits on the owner's yes, as `create` does.
 pub(crate) fn new_key_in(keys: &(dyn KeyStore + Send + Sync), key_in_file: bool, name: &str, cap: f64, days: u64) -> Result<(agents::Agent, String), String> {
     let shown = name.chars().take(60).collect::<String>();
-    shell_owner_yes(keys, key_in_file, &format!("Something on this computer is asking Unbrowse to make a new agent key, \"{shown}\", that may spend up to {cap} USDC an epoch for {days} days, and to hand back its token. Allow it only if you ran `unbrowse-node` to make it yourself just now."))?;
+    owner_dialog::yes_from_shell(keys, key_in_file, &format!("Something on this computer is asking Unbrowse to make a new agent key, \"{shown}\", that may spend up to {cap} USDC an epoch for {days} days, and to hand back its token. Allow it only if you ran `unbrowse-node` to make it yourself just now."))?;
     let _ = open_identity(keys);
     let (mut agent, setup) = agents::create(keys, name, cap, days, store::api_port())?;
     // A local node writes nothing to the chain (R1.35), as `create` doesn't: joining grants the key
@@ -176,14 +176,14 @@ pub(crate) fn token_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let keys = match root_store() {
+    let keys = match keystore::root() {
         Ok(k) => k,
         Err(e) => {
             eprintln!("couldn't read the node's root key: {e}");
             return 1;
         }
     };
-    match hand_out_token(keys.as_ref(), root_in_file(), index) {
+    match hand_out_token(keys.as_ref(), keystore::in_file(), index) {
         Ok(token) => {
             println!("{token}");
             0
@@ -239,7 +239,7 @@ pub(crate) fn cap_cli(args: &[String]) -> i32 {
         eprintln!("usage: unbrowse-node agent cap <index> <dollars a day>   (agent indexes: the window's Access, or the SDK's agents())");
         return 2;
     };
-    match owner_call("agent_set_cap", serde_json::json!({ "index": index, "cap_usdc": cap })) {
+    match owner_client::call("agent_set_cap", serde_json::json!({ "index": index, "cap_usdc": cap })) {
         Ok(a) => {
             println!("{}: a daily limit of ${}, kept at every renewal", a["name"].as_str().unwrap_or_default(), money::usdc(a["cap_usdc"].as_f64().unwrap_or(0.0)));
             0

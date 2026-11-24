@@ -3,7 +3,7 @@
 
 use unbrowse_core::{KeyStore, KeychainStore};
 
-use crate::{agent_user, agents, open_identity, root_store, store, tty};
+use crate::{agent_user, agents, keystore, open_identity, store, tty};
 
 const USAGE: &str = "usage: unbrowse-node agent-user install [--agent <index>] [--revoke-found] [--yes]   make the agents' OS user, unbrowse-agent, with a key of its own
        unbrowse-node agent-user run -- <program> [args…]                            run an agent (claude, codex, a script) as that user
@@ -114,7 +114,7 @@ pub(crate) fn install(index: Option<u32>, revoke_found: bool, yes: bool) -> Resu
     let data = store::home();
     // An older node, or a copy, may have left the node's folder open to other users.
     let tightened = agent_user::keep_folder_private(&data)?;
-    let keys = root_store()?;
+    let keys = keystore::root()?;
     // A node that has never started makes its key here, as `agent new` does.
     open_identity(keys.as_ref())?;
     let root = unbrowse_core::RootKey::load(keys.as_ref()).map_err(|e| format!("the node's key: {e}"))?;

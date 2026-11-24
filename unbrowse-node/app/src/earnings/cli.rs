@@ -1,11 +1,11 @@
 //! `unbrowse-node earnings` from a shell, beside the earnings it prints.
 
-use crate::{money, owner_call};
+use crate::{money, owner_client};
 
 /// `unbrowse-node earnings`: what the wallet earned, by where it came from (`earnings::of`): its coin stakes, the fetch's
 /// fallback as a contributor, and the route share its entries sent to their coins; each claimed and still to take.
 pub(crate) fn run() -> i32 {
-    match owner_call("earnings", serde_json::json!({})) {
+    match owner_client::call("earnings", serde_json::json!({})) {
         Ok(v) => {
             let row = |name: &str, l: &serde_json::Value| {
                 let n = |k: &str| l[k].as_f64().unwrap_or(0.0);

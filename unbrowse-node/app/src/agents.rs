@@ -581,7 +581,7 @@ fn revoke_quietly(index: u32) -> Result<Agent, String> {
 // ---- grants: an agent's token, handed out once on the owner's yes ----
 
 /// The folder of grants: for each agent the owner let a client have, an owner-only file holding its token, which
-/// `unb mcp --agent <n>` reads as it starts. Only the owner's yes writes one (`hand_out_token` in `main.rs`).
+/// `unb mcp --agent <n>` reads as it starts. Only the owner's yes writes one (`connect::hand_out_token`).
 pub fn grants_dir() -> std::path::PathBuf {
     store::home().join("bridges")
 }
@@ -594,6 +594,11 @@ pub fn grant_path(index: u32) -> std::path::PathBuf {
 /// Which agent `--agent first` is: the number of the key the node made itself, written beside its grant (not a secret).
 pub fn first_path() -> std::path::PathBuf {
     grants_dir().join("first")
+}
+
+/// The number `first_path` holds, if it holds one.
+pub fn first_index() -> Option<u32> {
+    std::fs::read_to_string(first_path()).ok().and_then(|f| f.trim().parse::<u32>().ok())
 }
 
 /// Writes agent `index`'s grant, and, when it is the node's first key, which key that is. The folder and the file are
@@ -617,7 +622,7 @@ pub fn read_grant(index: u32) -> Option<String> {
 /// Forgets agent `index`'s grant: its key was revoked.
 pub fn forget_grant(index: u32) {
     let _ = std::fs::remove_file(grant_path(index));
-    if std::fs::read_to_string(first_path()).ok().and_then(|f| f.trim().parse::<u32>().ok()) == Some(index) {
+    if first_index() == Some(index) {
         let _ = std::fs::remove_file(first_path());
     }
 }
@@ -642,6 +647,13 @@ pub fn live() -> Vec<Agent> {
 pub fn live_through(gateway: Option<&str>) -> Vec<Agent> {
     let now = store::now();
     list().into_iter().filter(|a| a.is_live(now) && a.gateway.as_deref() == gateway).collect()
+}
+
+/// The agent `unb mcp --agent first` speaks for: the live key the node made itself, else the first live one at the
+/// node's own door.
+pub fn first_live() -> Option<Agent> {
+    let live = live_through(None);
+    live.iter().find(|a| a.auto).or_else(|| live.first()).cloned()
 }
 
 /// Which agent a bearer token belongs to, if any live one that opens the node's own door: never a remote key

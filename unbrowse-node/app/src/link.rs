@@ -278,7 +278,7 @@ pub fn on_network_since(node: &str) -> Option<u64> {
     if let Some(t) = [linked, joined].into_iter().flatten().min() {
         return Some(t);
     }
-    crate::network_on().then(store::now)
+    crate::terms::network_on().then(store::now)
 }
 
 #[cfg(test)]
@@ -304,7 +304,7 @@ mod joined_tests {
 /// The running node, with the peer network on under key `node`: the first time it is, that time is kept.
 /// What it keeps is the earliest day it knows, a linked wallet's included, so a wallet unlinked later can't move it.
 pub fn note_joined(node: &str) {
-    if !crate::network_on() {
+    if !crate::terms::network_on() {
         return;
     }
     let Some(since) = on_network_since(node) else { return };
@@ -328,12 +328,12 @@ fn on_now(since: Option<u64>, network_on: bool) -> Option<u64> {
 
 /// When this node joined, while it is on the network now: what anything that sends or writes goes by.
 pub fn on_network(node: St) -> Option<u64> {
-    on_now(on_network_since(&crate::identity(node).ok()?.address), crate::network_on())
+    on_now(on_network_since(&crate::identity(node).ok()?.address), crate::terms::network_on())
 }
 
 /// `on_network`, for code with no node at hand: none before the node's key is read.
 pub fn on_network_now() -> Option<u64> {
-    on_now(joined_since(), crate::network_on())
+    on_now(joined_since(), crate::terms::network_on())
 }
 
 /// `on_network_since` for this node, on or off now: for reading a route's record, whose `local` mark says the rest.
@@ -1102,12 +1102,12 @@ mod tests {
         note_joined(&node);
         let since = on_network_since(&node);
         assert!(since.is_some(), "on the network");
-        assert_eq!(on_now(since, crate::network_on()), since, "on while the owner keeps it on");
+        assert_eq!(on_now(since, crate::terms::network_on()), since, "on while the owner keeps it on");
         let mut s = store::load_settings();
         s.peer_network = false;
         store::save_settings(&s).unwrap();
         assert_eq!(on_network_since(&node), since, "the day it joined stands");
-        assert_eq!(on_now(since, crate::network_on()), None, "and it counts as off");
+        assert_eq!(on_now(since, crate::terms::network_on()), None, "and it counts as off");
     }
 
     #[test]

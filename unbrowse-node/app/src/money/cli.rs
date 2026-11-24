@@ -1,11 +1,11 @@
 //! `unbrowse-node money` and `max-fetch …` from a shell, beside the Money reply they print.
 
-use crate::{money, owner_call, store};
+use crate::{money, owner_client, store};
 
 /// `unbrowse-node money`: the balance in dollars, what agents can spend, what starts the node, each agent's daily
 /// limit, earnings, and where to add funds (`money`).
 pub(crate) fn run() -> i32 {
-    match owner_call("money", serde_json::json!({})) {
+    match owner_client::call("money", serde_json::json!({})) {
         Ok(v) => {
             let s = |k: &serde_json::Value| k.as_str().unwrap_or("0.00").to_string();
             match v["payments"].as_str() {

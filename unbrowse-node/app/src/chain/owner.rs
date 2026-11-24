@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 
-use crate::{agents, arg, chain, link, listening_here, money, open_identity, owner_call, root_store, rpc, store, sync::Locked, watchtower, Node, OwnerError, St};
+use crate::{agents, arg, chain, keystore, link, money, open_identity, owner_client, rpc, store, sync::Locked, watchtower, Node, OwnerError, St};
 
 #[derive(Serialize)]
 pub(crate) struct ChainStatus {
@@ -277,8 +277,8 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         Some("deploy") => deploy_args(&args[1..]).and_then(|(seed, open)| deploy(seed, &open)),
         // Through the running node, which keeps them: letting one go asks in the owner's dialog.
         Some("kept") => match &args[1..] {
-            [] => owner_call("chain_kept", serde_json::json!({})).map(|v| println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default())),
-            [r, key] if r == "release" => owner_call("chain_kept_release", serde_json::json!({ "key": key })).map(|_| println!("let go: the node sends {key} again if it is still wanted")),
+            [] => owner_client::call("chain_kept", serde_json::json!({})).map(|v| println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default())),
+            [r, key] if r == "release" => owner_client::call("chain_kept_release", serde_json::json!({ "key": key })).map(|_| println!("let go: the node sends {key} again if it is still wanted")),
             _ => Err("unbrowse-node chain kept [release <key>]".into()),
         },
         Some(name) if args.len() == 1 && chain::names().contains(&name) => {
@@ -366,10 +366,10 @@ pub(crate) fn deploy(seed: Option<chain::PoolSeed>, open: &chain::OpenValues) ->
     };
     // The node writes with the key this deploy signs with (claims, stakes, its heartbeat). One of its writes landing
     // between the contracts that name each other takes a nonce the set counts on.
-    if listening_here(store::api_port()) {
+    if owner_client::listening(store::api_port()) {
         return Err("the node is running here, and it writes with the key a deploy signs with: stop it first (quit the app, or stop its service), deploy, then start it again".into());
     }
-    let keys = root_store()?;
+    let keys = keystore::root()?;
     let owner = open_identity(keys.as_ref())?.address;
     println!("deploying the domain proofs, the route-coin contracts and Settlement, and the tokens and pool the network's file doesn't name, on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
@@ -425,7 +425,7 @@ pub(crate) fn coin_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    match owner_call(call.0, call.1) {
+    match owner_client::call(call.0, call.1) {
         Ok(v) => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             0

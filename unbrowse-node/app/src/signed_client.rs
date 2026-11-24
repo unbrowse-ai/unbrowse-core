@@ -1,5 +1,5 @@
 //! A request to the node signed with a token that never leaves this process (`unbrowse_core::signed`), and its answer
-//! taken only when the node signed it. The node's CLI (`owner_call`) and `unb` both send this way, so a process that
+//! taken only when the node signed it. The node's CLI (`owner_client::call`) and `unb` both send this way, so a process that
 //! took the node's address, or relays it, gets one request it can't send again and no token, and can't hand back an
 //! answer of its own.
 

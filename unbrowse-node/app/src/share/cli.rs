@@ -1,6 +1,6 @@
 //! `unbrowse-node share …` from a shell: what the node shares, and sharing one route on or off.
 
-use crate::{autolist, build_config, owner_call, store};
+use crate::{autolist, build_config, owner_client, store};
 
 /// `unbrowse-node share …`: which routes the node lists on the network by itself, from a shell.
 ///
@@ -41,7 +41,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
             }
             Err(_) => Err("the most routes listed a day is a whole number, zero or more".into()),
         },
-        ["delist"] => owner_call("delist_all", serde_json::json!({})).map(|v| {
+        ["delist"] => owner_client::call("delist_all", serde_json::json!({})).map(|v| {
             let n = v.as_array().map(Vec::len).unwrap_or(0);
             println!("delisted {n} route{}; each stays off the network until you share it again", if n == 1 { "" } else { "s" });
         }),
@@ -62,7 +62,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
 /// What `share` says with no argument: the running node's view, with what stops it listing now, or the files' when
 /// it isn't running.
 pub(crate) fn show() -> Result<(), String> {
-    let v = owner_call("share_status", serde_json::json!({})).or_else(|_| serde_json::to_value(autolist::view()).map_err(|e| e.to_string()))?;
+    let v = owner_client::call("share_status", serde_json::json!({})).or_else(|_| serde_json::to_value(autolist::view()).map_err(|e| e.to_string()))?;
     let mode = v["mode"].as_str().unwrap_or("used");
     let how = match mode {
         "used" => format!("the routes your agents keep using (passed on {} days or {} times), the most used first", autolist::DAYS_EARNED, autolist::RUNS_EARNED),
@@ -98,7 +98,7 @@ pub(crate) fn show() -> Result<(), String> {
 fn route(id: &str, on: bool) -> Result<(), String> {
     let route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;
     let live = route.listing.as_ref().is_some_and(|l| l.live);
-    if owner_call("share_route", serde_json::json!({ "id": id, "on": on })).is_err() {
+    if owner_client::call("share_route", serde_json::json!({ "id": id, "on": on })).is_err() {
         store::update_route(id, |r| r.share = Some(on))?;
     }
     println!(
