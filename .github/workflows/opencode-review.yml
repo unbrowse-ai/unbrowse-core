@@ -92,6 +92,15 @@ jobs:
           else
             echo "::warning::Code review didn't run: add OPENCODE_API_KEY as a repository secret (an OpenCode Console key)"
           fi
+      # The script that answers it, from staging: a job starts with an empty work tree (run 45318046756: "can't open
+      # file .github/scripts/review_plan.py").
+      - if: steps.auth.outputs.ok == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: staging
+          persist-credentials: false
+          sparse-checkout: .github/scripts/review_plan.py
+          sparse-checkout-cone-mode: false
       # Which pull request, and whether it may be reviewed at all.
       - name: The pull request to review
         id: plan
