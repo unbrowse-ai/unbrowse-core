@@ -73,8 +73,10 @@ on:
         type: boolean
         default: true
 
+# Per event: a newer push cancels the older push's run, and the nightly run never cancels a push's (QA 45328263663, the
+# push of 6e7d47b73, was cancelled at 05:01 by the scheduled run that started at 05:00).
 concurrency:
-  group: qa-${{ github.ref }}
+  group: qa-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 permissions: {}
