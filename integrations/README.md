@@ -10,7 +10,7 @@ two values: the node's address (`UNBROWSE_NODE`, default `http://127.0.0.1:7788`
 The node needs no account and no sign-in: it joins the network with its own wallet (spec §86), and linking a wallet
 of yours is optional, only for cashing out or several nodes sharing a deposit
 ([ONBOARDING.md](../docs/ONBOARDING.md#2-linking-a-wallet-optional)). It makes its first agent key itself on its first
-run: `unbrowse agent token` prints that key's token, and `unbrowse agent new <name>` (or the window's Money, Add agent)
+run: `unbrowse agent token` prints that key's token, and `unbrowse agent new <name>` (or the window's Agents, Add agent)
 makes another and prints its setup once.
 
 | Agent | Directory | What it is | Install |

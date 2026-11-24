@@ -261,7 +261,7 @@ class UnbrowseNode:
         self._ensure_started()
         if not self._token:
             raise error_for(
-                "no agent token: pass token= or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)",
+                "no agent token: pass token= or set UNBROWSE_AGENT_TOKEN (`unbrowse agent token` prints one; `unbrowse agent new <name>` makes a key of the agent's own)",
                 401,
                 "unauthorized",
             )

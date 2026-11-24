@@ -208,5 +208,54 @@ class Guard(unittest.TestCase):
             self.assertIn("+fn fixed() {}", changes["src/fix.rs"]["diff"])
             self.assertEqual(autofix.refusals(changes), ["src/lib.rs: takes assertions out of a test (assert_eq!(1, 1);)"])
 
+class Steer(unittest.TestCase):
+    """PR Steward's asks that are not a failed run: a review's findings, and a person's dispatch."""
+
+    def fake(self, **pr):
+        base = {"number": 829, "state": "OPEN", "isDraft": False, "baseRefName": "staging", "headRefName": "feat/x",
+                "headRefOid": "abc123", "headRepositoryOwner": {"login": "o"}, "headRepository": {"name": "r"},
+                "labels": [], "commits": [], "mergeable": "MERGEABLE", "title": "a change"}
+        base.update(pr)
+
+        def gh(args):
+            if args[:2] == ["pr", "view"]:
+                return json.dumps(base)
+            raise AssertionError(args)
+
+        return gh
+
+    def test_a_dispatch_writes_the_ask_the_agent_reads(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = autofix.steer(829, d, "o/r", gh=self.fake())
+            self.assertTrue(r["act"], r)
+            self.assertEqual((r["branch"], r["pr"], r["sha"]), ("feat/x", 829, "abc123"))
+            run = pathlib.Path(d, "run.md").read_text()
+            self.assertIn("#829", run)
+            self.assertIn("A person asked PR Steward", run)
+
+    def test_a_conflict_is_reported_and_never_merged(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = autofix.steer(829, d, "o/r", gh=self.fake(mergeable="CONFLICTING"))
+            self.assertTrue(r["act"], r)
+            run = pathlib.Path(d, "run.md").read_text()
+            self.assertIn("conflicts with staging", run)
+            self.assertIn("do not merge", run)
+
+    def test_a_review_of_an_older_commit_is_not_worked_on(self):
+        # The branch moved since the review read it, so the finding may be gone: the same rule a failed run is held to.
+        with tempfile.TemporaryDirectory() as d:
+            r = autofix.steer(829, d, "o/r", head="def456", gh=self.fake())
+            self.assertFalse(r["act"])
+            self.assertEqual(r["why"], "a newer commit is on the branch")
+
+    def test_it_stays_out_where_the_fixer_stays_out(self):
+        for why, pr in {"a draft": {"isDraft": True}, "labelled no-autofix": {"labels": [{"name": "no-steward"}]},
+                        "not into staging": {"baseRefName": "main"}}.items():
+            with self.subTest(why):
+                r = autofix.steer(829, "/nonexistent", "o/r", gh=self.fake(**pr))
+                self.assertFalse(r["act"], why)
+                self.assertIn(why, r["why"])
+
+
 if __name__ == "__main__":
     unittest.main()

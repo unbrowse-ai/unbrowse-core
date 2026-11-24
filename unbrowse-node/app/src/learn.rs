@@ -119,6 +119,10 @@ pub enum Eye {
     Picked { walk: String, index: usize, method: String, host: String, path: String, by: &'static str, reasons: Vec<String> },
     Saved { walk: String, route: String, what: String, site: String, steps: usize, inputs: Vec<String> },
     Failed { walk: String, error: String },
+    /// The calls the walk's door took away before any was a candidate (`Trace::door_why`), each with why: a reader of
+    /// the learn sees what the walk showed rather than a learn with no candidate and no reason. Assets are counted, not
+    /// listed.
+    Door { walk: String, took: usize, assets: usize, calls: Vec<Taken> },
     /// A new picture of the page is ready (`GET /owner/frame`): pixels only, fetched by the window.
     Frame(crate::frames::FrameNote),
 }
@@ -131,6 +135,47 @@ pub struct Scored {
     pub path: String,
     pub score: f64,
     pub noise: bool,
+}
+
+/// One call the door took: where it went, and why the page that held it there was the door's.
+#[derive(Clone, Serialize)]
+pub struct Taken {
+    pub index: usize,
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub why: &'static str,
+    pub by: usize,
+}
+
+/// What the door took from a walk, for the eye: every call but assets, listed (at most 24), assets counted. None
+/// when the door took nothing.
+fn door_taken(walk: &str, trace: &Trace, site: &str) -> Option<Eye> {
+    let door = trace.door_why(site);
+    if door.is_empty() {
+        return None;
+    }
+    let (assets, calls): (Vec<&unbrowse_learn::trace::InDoor>, Vec<_>) = door.iter().partition(|d| trace.exchanges[d.index].is_asset());
+    Some(Eye::Door {
+        walk: walk.to_string(),
+        took: door.len(),
+        assets: assets.len(),
+        calls: calls
+            .into_iter()
+            .take(24)
+            .map(|d| {
+                let e = &trace.exchanges[d.index];
+                Taken {
+                    index: d.index,
+                    method: e.method.clone(),
+                    host: e.url.host_str().unwrap_or_default().to_string(),
+                    path: e.url.path().to_string(),
+                    why: d.why.name(),
+                    by: d.by,
+                }
+            })
+            .collect(),
+    })
 }
 
 /// Where the eye's events go. The API hands in the window's emitter; tests hand in nothing.
@@ -1185,14 +1230,22 @@ pub fn with_other_pages(url: &str, found: Vec<(String, String)>, others: &[Strin
 
 /// Clef, the decision model, when this machine has a key for it: `TYPESAFE_API_KEY`, else the Keychain item
 /// `network.unbrowse.clef` / `api-key` (add it with `security add-generic-password -s network.unbrowse.clef -a api-key -w`).
+/// A test reads only `TYPESAFE_API_KEY`, never the machine's Keychain: a Mac that holds the owner's key would otherwise
+/// put a remote model behind every pick a test checks, the way `store::test_home` keeps a test out of `~/.unbrowse`.
 fn clef() -> Option<unbrowse_learn::judge::TypesafeJudge> {
-    let key = std::env::var("TYPESAFE_API_KEY")
-        .ok()
-        .or_else(|| {
-            let item = keyring::Entry::new("network.unbrowse.clef", "api-key").ok()?;
-            unbrowse_core::keystore::retrying(|| item.get_password()).ok()
-        })?;
+    let key = std::env::var("TYPESAFE_API_KEY").ok().or_else(clef_from_keychain)?;
     Some(unbrowse_learn::judge::TypesafeJudge::new(key.trim()))
+}
+
+#[cfg(not(test))]
+fn clef_from_keychain() -> Option<String> {
+    let item = keyring::Entry::new("network.unbrowse.clef", "api-key").ok()?;
+    unbrowse_core::keystore::retrying(|| item.get_password()).ok()
+}
+
+#[cfg(test)]
+fn clef_from_keychain() -> Option<String> {
+    None
 }
 
 /// Keeps candidate `index` of a walk as a route named `what`.
@@ -5257,6 +5310,28 @@ pub(crate) fn stood_in_the_way(trace: &Trace, url: &str, why: Unlearned) -> Unle
     if trace.exchanges.iter().any(|e| on_site(e) && e.own_json().as_ref().and_then(unbrowse_learn::answer::check_url).is_some()) {
         return Unlearned::Check(words(&why), "answer.check_url");
     }
+    // A page that only runs its own code stood in the walk's door stretch (`page::a_door`), and the walk ended without
+    // a page that answers what it was asked: a check that serves itself, whose pass a script earns. The check's own page
+    // may be the last document, or the site's "access denied" after it — the answer a failed check gives — so the
+    // ending is read too: a page that says what the walk was asked (a real page, empty results included) is a page.
+    let door = trace.door(&site);
+    let check_in_door = door.iter().any(|i| {
+        let e = &trace.exchanges[*i];
+        e.is_main_document()
+            && !e.is_refused()
+            && unbrowse_learn::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url)
+    });
+    let ended = trace.exchanges.iter().rposition(|e| e.is_main_document() && (on_site(e) || e.main_frame == Some(true)));
+    let says_the_ask = url::Url::parse(url).ok().is_some_and(|asked| {
+        let asked: Vec<String> = unbrowse_learn::trace::asked_pairs(&asked).into_iter().map(|(_, v)| v.to_lowercase()).filter(|v| v.chars().count() > 2).collect();
+        ended.map(|i| &trace.exchanges[i]).is_some_and(|e| {
+            let said = e.response_body.as_deref().unwrap_or_default().to_lowercase();
+            !asked.is_empty() && asked.iter().any(|v| said.contains(v))
+        })
+    });
+    if check_in_door && !says_the_ask {
+        return Unlearned::Check(words(&why), "trace.door");
+    }
     if matches!(why, Unlearned::Door(..)) {
         return why;
     }
@@ -6006,6 +6081,10 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // page to another of its own names (a country's store, a search the site hosts elsewhere) is the walk of where it
     // landed (`walked_site`), which is how a live walk was already read.
     let site = walks.0.locked().get(&view.walk).map_or_else(|| site_of(&host), |w| walked_site(&w.trace.exchanges, &host));
+    let taken = walks.0.locked().get(&view.walk).and_then(|w| door_taken(id, &w.trace, &view.site));
+    if let Some(taken) = taken {
+        eye(taken);
+    }
     let asked = if experiment {
         None
     } else {
@@ -7373,7 +7452,9 @@ fn learn_from_flow(
         .filter_map(|i| page_address(trace.exchanges[i].url.as_str()))
         .chain(page_address(&page))
         .collect();
-    let reports_a_page = |e: &Exchange| pages.iter().any(|p| reports_the_page(&e.url, e.request_body.as_deref(), p));
+    // A call that carries one of them along asked for the value only where it also sends it as its own
+    // (`sends_its_own_ask`): a search whose client context names the results page it opens sent the word in its query.
+    let reports_a_page = |e: &Exchange, value: &str| pages.iter().any(|p| reports_the_page(&e.url, e.request_body.as_deref(), p)) && !sends_as_its_own(e, value);
     // A beacon that happens to carry what was typed is not the call that sent it: a named telemetry endpoint, or a
     // third-party POST to a root path that answers with nothing (the typed word rode along in an opaque body) is
     // reporting, not the page's data (#24). The automatic path filters these the way goal learning does.
@@ -7400,14 +7481,30 @@ fn learn_from_flow(
     };
     let send_of = |a: &unbrowse_learn::Action| -> Option<Sent> {
         let value = a.value.clone().unwrap_or_default();
-        let call = (0..trace.exchanges.len()).find(|&i| {
-            let (e, t) = (&trace.exchanges[i], session.time_of(i));
-            // A preflight is the browser asking leave to send the call, never the call.
-            t >= a.t && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && !e.method.eq_ignore_ascii_case("OPTIONS") && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e) && !reports_an_event(e, site) && !reporting(e) && !an_empty_landing(e, &value)
-        });
-        let frame = session.sockets.iter().position(|f| {
-            f.kind == "sent" && f.opcode == 1 && f.t >= a.t && f.t > sent && f.t <= until && f.data.as_deref().is_some_and(|d| frame_carries(d, &value))
-        });
+        // The first call from `from` on that carries it, by when it was sent: the log holds calls in the order they
+        // ended, and a long answer ends after a short one sent later.
+        let call_from = |from: f64| {
+            (0..trace.exchanges.len())
+                .filter(|&i| {
+                    let (e, t) = (&trace.exchanges[i], session.time_of(i));
+                    // A preflight is the browser asking leave to send the call, never the call.
+                    t >= from && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && !e.method.eq_ignore_ascii_case("OPTIONS") && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e, &value) && !reports_an_event(e, site) && !reporting(e) && !an_empty_landing(e, &value)
+                })
+                .min_by(|x, y| session.time_of(*x).total_cmp(&session.time_of(*y)))
+        };
+        let frame_from = |from: f64| {
+            session.sockets.iter().position(|f| {
+                f.kind == "sent" && f.opcode == 1 && f.t >= from && f.t > sent && f.t <= until && f.data.as_deref().is_some_and(|d| frame_carries(d, &value))
+            })
+        };
+        // A value the flow then handed over (Enter, a button, a fill that submitted its form) was sent by what came
+        // after that step: a call made while it was being typed answered the field (its suggestions), not the asking.
+        // A flow whose page sends nothing after it (a search that answers as it is typed) is read from the typing.
+        let handed = session.actions.iter().filter(|s| s.t > a.t && s.submits()).map(|s| s.t).min_by(f64::total_cmp);
+        let (call, frame) = handed
+            .map(|h| (call_from(h), frame_from(h)))
+            .filter(|(c, f)| c.is_some() || f.is_some())
+            .unwrap_or_else(|| (call_from(a.t), frame_from(a.t)));
         match (call.map(Sent::Call), frame.map(Sent::Frame)) {
             (Some(c), Some(f)) => Some(if when(f) < when(c) { f } else { c }),
             (c, f) => c.or(f),
@@ -8226,6 +8323,75 @@ mod tests {
         // A healthy answer with records is no check: it stays what it was.
         let ok = walked("GET", "https://www.shop.example/find/lamps/?data=true&q=lamps", r#"{"items":[{"name":"Lamp","price":"12.00"}]}"#, false);
         assert!(matches!(stood_in_the_way(&Trace { exchanges: vec![ok], inputs: vec![] }, url, Unlearned::Hands("x".into())), Unlearned::Hands(_)));
+    }
+
+    /// A walk stopped by a check that serves itself — a document that runs a script, asks nothing, links nowhere on its
+    /// site and says a few lines — is a check to pass (`Outcome::Challenge`), not a page that needs clicks. The check may
+    /// be the walk's last document, or an earlier one the walk ended on before the site answered "access denied": both
+    /// are in the walk's door stretch, and a walk let through to a page of the site is neither.
+    #[test]
+    fn a_walk_stopped_by_a_check_that_serves_itself_is_a_check() {
+        let url = "https://www.shop.example/find/lamps/?q=lamps";
+        let check = walked(
+            "GET",
+            url,
+            r#"<html><head><title>One moment</title><script src="/hold.js"></script></head><body><p>Please wait.</p></body></html>"#,
+            true,
+        );
+        // The check alone: the last document is the check, read by the one reader of a page that asks for something.
+        let got = stood_in_the_way(&Trace { exchanges: vec![check.clone()], inputs: vec![] }, url, Unlearned::Hands("x".into()));
+        assert!(matches!(&got, Unlearned::Check(_, "challenge.asks_a_person")), "{got}");
+        assert_eq!(got.outcome().0, crate::outcome::Outcome::Challenge);
+        // The check, then the site's "access denied" page: the check is still the door the walk was stopped at.
+        let denied = walked("GET", url, "<html><head><title>Access Denied</title></head><body><h1>Access Denied</h1><a href=\"/\">Go home</a></body></html>", true);
+        let stopped_trace = Trace { exchanges: vec![check, denied], inputs: vec![] };
+        assert_eq!(stopped_trace.door("shop.example"), vec![0], "the check is the walk's door");
+        let stopped = stood_in_the_way(&stopped_trace, url, Unlearned::Hands("x".into()));
+        assert!(matches!(&stopped, Unlearned::Check(_, "trace.door")), "{stopped}");
+        assert_eq!(stopped.outcome().0, crate::outcome::Outcome::Challenge);
+        // A walk let through to a page of the site is no check, whatever it passed on the way.
+        let through = walked("GET", url, "<html><body><a href=\"/lamps/1\">Brass lamp</a><p>Forty lamps, sorted by price.</p></body></html>", true);
+        let page = stood_in_the_way(&Trace { exchanges: vec![walked("GET", url, "<html><head><script src=\"/hold.js\"></script></head><body><p>Wait.</p></body></html>", true), through], inputs: vec![] }, url, Unlearned::Hands("x".into()));
+        assert!(matches!(page, Unlearned::Hands(_)), "{page}");
+    }
+
+    /// A check that serves itself is a door on the route, with no vendor's mark: `Unknown`, its pass earned by its own
+    /// code (`Earn::Recompute`, since nothing device-bound marks it), standing at the address the walk met it at.
+    /// What the door took is said once, before any call is a candidate: each call it took with why, and assets only
+    /// counted, so a learn that kept nothing shows where its calls went (the x-ray's pick reads this line).
+    #[test]
+    fn the_eye_says_what_the_door_took_and_why() {
+        let url = "https://www.shop.example/lamps";
+        let mut refused = walked("GET", url, "<html><body>Forbidden</body></html>", true);
+        refused.status = 403;
+        let ping = walked("POST", "https://www.shop.example/.check/ping", "{}", false);
+        let mut script = walked("GET", "https://www.shop.example/.check/c.js", "var a=1;", false);
+        script.resource_type = Some("Script".into());
+        script.response_mime = "text/javascript".into();
+        let page = walked("GET", url, "<html><body><h1>Lamps</h1><a href=\"/lamps/1\">Brass lamp</a></body></html>", true);
+        let api = walked("GET", "https://www.shop.example/api/lamps", r#"{"lamps":[]}"#, false);
+        let trace = Trace { exchanges: vec![refused, ping, script, page, api], inputs: vec![] };
+        let Some(Eye::Door { walk, took, assets, calls }) = door_taken("w1", &trace, "shop.example") else { panic!("the door took calls") };
+        assert_eq!((walk.as_str(), took, assets), ("w1", 3, 1));
+        let said: Vec<(usize, &str, &str, &str, usize)> = calls.iter().map(|c| (c.index, c.method.as_str(), c.path.as_str(), c.why, c.by)).collect();
+        assert_eq!(said, vec![(0, "GET", "/lamps", "refused", 0), (1, "POST", "/.check/ping", "refused", 0)]);
+        let through = Trace { exchanges: trace.exchanges[3..].to_vec(), inputs: vec![] };
+        assert!(door_taken("w2", &through, "shop.example").is_none(), "nothing taken, nothing said");
+    }
+
+    #[test]
+    fn a_check_that_serves_itself_is_a_door_of_unknown_kind() {
+        let url = "https://www.shop.example/find/lamps/?q=lamps";
+        let check = walked("GET", url, r#"<html><head><title>One moment</title><script src="/hold.js"></script></head><body><p>Please wait.</p></body></html>"#, true);
+        let met = unbrowse_learn::graph::Door::met(&Trace { exchanges: vec![check], inputs: vec![] }, "shop.example").expect("a door");
+        assert_eq!(met.kind, unbrowse_learn::graph::DoorKind::Unknown);
+        assert_eq!(met.earn, unbrowse_learn::graph::Earn::Recompute);
+        assert_eq!(met.at.as_deref(), Some(url));
+        // A bare refusal names no page to run, and stays the site's own answer.
+        let refused_page = walked("GET", url, "<html><body><h1>Forbidden</h1></body></html>", true);
+        let mut refused = refused_page.clone();
+        refused.status = 403;
+        assert!(unbrowse_learn::graph::Door::met(&Trace { exchanges: vec![refused], inputs: vec![] }, "shop.example").is_none());
     }
 
     /// A walk whose own ask a check walled (an on-site call answered with a failure code naming its check page) takes
@@ -9776,7 +9942,9 @@ mod tests {
         store::scratch_home("repro");
         let raw = std::fs::read_to_string(log).unwrap();
         let session = browsed_session(&raw).unwrap();
-        let navs: Vec<f64> = session.actions.iter().filter(|a| a.kind != "read").map(|a| a.t).collect();
+        let mut navs: Vec<f64> = session.actions.iter().filter(|a| a.kind != "read").map(|a| a.t).collect();
+        // The stretch after the last step too: what the last step sent lands after it.
+        navs.push(f64::INFINITY);
         for w in navs.windows(2) {
             let (since, until) = (w[0] - 0.5, w[1] - 0.01);
             let out = learn_from_session(&session, &site, goal.as_deref(), since, since, until, "w", &|e| if let Eye::Scored { candidates, .. } = e { for c in candidates { eprintln!("    {:6.1} {} {} {}{}", c.score, c.method, c.host, c.path, if c.noise { " noise" } else { "" }); } }, None);
@@ -12505,6 +12673,17 @@ $(document).ready(function() {
     /// A call that hands on the page's whole path as one value (`path=/search`: an ad slot saying where it shows) and
     /// answers with the same word reports the page's address: the site's route word stays a route word, never an input
     /// the page was asked for.
+    /// A test's decision model is only the one its environment names: the machine's Keychain item is the owner's, and a
+    /// Mac runner that held it put a remote model behind the picks four learn tests check (staging, 23 November 2026).
+    #[test]
+    fn a_test_never_takes_the_decision_model_from_the_machines_keychain() {
+        if std::env::var("TYPESAFE_API_KEY").is_ok() {
+            return;
+        }
+        assert!(clef_from_keychain().is_none());
+        assert!(clef().is_none(), "no TYPESAFE_API_KEY, so no decision model");
+    }
+
     #[test]
     fn the_page_path_handed_on_whole_is_no_input() {
         if std::env::var("TYPESAFE_API_KEY").is_ok() {
@@ -12623,6 +12802,56 @@ $(document).ready(function() {
         let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!(by, "what was typed");
         assert_eq!(route.site, "www.shop.example", "the page sent the search, not the ad bid: {}", route.path);
+    }
+
+    /// The walk that exposed it (a video site's search box): typing asks the box's suggestions call with the word as it
+    /// lands, and Enter then sends the search, whose body the page compresses (`content-encoding: gzip`). The search's
+    /// long answer ends after a suggestion sent later, so it is logged after it. The route is the search: the value was
+    /// handed over by Enter, the call made before it answered the box, and the compressed body reads as what it holds.
+    #[test]
+    fn a_value_handed_over_is_sent_by_the_call_after_the_hand_over() {
+        use base64::Engine;
+        let word = "folding desk lamp";
+        let suggest = |t: f64| {
+            format!(
+                r#"{{"type":"exchange","t":{t},"resourceType":"Fetch","entry":{{"_resourceType":"Fetch","request":{{"method":"GET","url":"https://www.video.example/complete/search?client=web&q={}","headers":[]}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"text/javascript","text":{}}}}}}}}}"#,
+                word.replace(' ', "%20"),
+                serde_json::to_string(&format!(r#"window.ac.h(["{word}",[],{{"j":"2"}}])"#)).unwrap()
+            )
+        };
+        let found = format!(r#"{{"contents":{{"items":[{{"video":{{"id":"a1","title":"{word} review"}}}},{{"video":{{"id":"b2","title":"best {word}"}}}}]}},"estimatedResults":"812"}}"#);
+        // As the site sends it: the client context carries the address of the results page the search opens, the word
+        // in it, beside the word as the search's own `query`.
+        let address = format!("https://www.video.example/results?search_query={}", word.replace(' ', "+"));
+        let body = format!(r#"{{"context":{{"client":{{"hl":"en","clientName":"WEB","originalUrl":"{address}"}},"request":{{"graftUrl":"/results?search_query={}"}}}},"query":"{word}"}}"#, word.replace(' ', "+"));
+        for compressed in [true, false] {
+            let (headers, post) = if compressed {
+                let bytes = unbrowse_learn::route::wire::as_sent(Some("gzip"), body.as_bytes());
+                (
+                    r#"[{"name":"Content-Type","value":"application/json"},{"name":"Content-Encoding","value":"gzip"}]"#,
+                    format!(r#"{{"mimeType":"application/json","text":"{}","_encoding":"base64"}}"#, base64::engine::general_purpose::STANDARD.encode(bytes)),
+                )
+            } else {
+                (r#"[{"name":"Content-Type","value":"application/json"}]"#, format!(r#"{{"mimeType":"application/json","text":{}}}"#, serde_json::to_string(&body).unwrap()))
+            };
+            let search = format!(
+                r#"{{"type":"exchange","t":3.0,"resourceType":"Fetch","entry":{{"_resourceType":"Fetch","request":{{"method":"POST","url":"https://www.video.example/api/v1/search?prettyPrint=false","headers":{headers},"postData":{post}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"application/json","text":{}}}}}}}}}"#,
+                serde_json::to_string(&found).unwrap()
+            );
+            let log = [
+                r#"{"type":"action","t":1.0,"action":"navigate","value":"https://www.video.example/results?search_query=lamps"}"#.to_string(),
+                format!(r#"{{"type":"action","t":2.0,"action":"fill","selector":"@e1","field":"search_query","value":"{word}","secret":false}}"#),
+                suggest(2.1),
+                r#"{"type":"action","t":2.8,"action":"press","value":"Enter"}"#.to_string(),
+                suggest(3.1),
+                search,
+            ]
+            .join("\n");
+            let session = browsed_session(&log).unwrap();
+            let Outcome::Route { route, by, .. } = learn_from_session(&session, "video.example", Some("search videos"), 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
+            assert_eq!(by, "what was typed");
+            assert_eq!((route.method.as_str(), route.path.split('?').next().unwrap()), ("POST", "/api/v1/search"), "compressed: {compressed}: the search, not the box's suggestions");
+        }
     }
 
     /// The walk that exposed it: a dictionary search typed a word; a third-party beacon POST to a root path carried

@@ -394,7 +394,16 @@ fn an_html_door(body: &str, at: &url::Url) -> bool {
     PARSES.with(|n| n.set(n.get() + 1));
     let sel = |s: &str| Selector::parse(s).expect("static selector");
     let doc = Html::parse_document(body);
-    let runs_code = doc.select(&sel("script")).next().is_some();
+    // A page that runs its own code: a script it loads, or one the browser executes. A `<script>` that carries data —
+    // `type="application/json"`, `ld+json`, a template — is not code, so a page whose scripts only hold its state draws
+    // itself from that state and is a page.
+    let runs_code = doc.select(&sel("script")).any(|s| {
+        if s.value().attr("src").is_some() {
+            return true;
+        }
+        let kind = s.value().attr("type").unwrap_or_default().trim().to_ascii_lowercase();
+        kind.is_empty() || kind.contains("javascript") || kind.contains("ecmascript") || kind == "module"
+    });
     let asks = doc.select(&sel("input:not([type=hidden]):not([type=checkbox]), textarea, select")).next().is_some();
     let own = |h: &str| !h.starts_with('#') && at.join(h).ok().and_then(|u| u.host_str().map(String::from)).zip(at.host_str()).is_some_and(|(to, here)| crate::identity::same_site(&to, here));
     let links_home = doc.select(&sel("a[href]")).filter_map(|a| a.value().attr("href")).any(own);
@@ -903,6 +912,29 @@ mod tests {
         let at = url::Url::parse("https://shop.example/items/none-such").unwrap();
         let door = r#"<!DOCTYPE html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1" /><link href="/_x/assets/styles.css" rel="stylesheet" /><title>One moment</title><style>#loading-error { display: none; }</style></head><body><noscript><div><img src="/_x/icon.svg" alt="" role="presentation" /><span>JavaScript is disabled in your browser.</span><p>Please enable JavaScript to proceed.</p></div></noscript><div id="loading-error" role="alert" aria-live="polite">A required part of this site couldn't load. This may be due to a browser extension, network issues, or browser settings. Please check your connection, disable any ad blockers, or try using a different browser.</div><script>function loadScript(src) { return new Promise((resolve, reject) => { const s = document.createElement('script'); s.onload = resolve; s.onerror = reject; s.src = src; document.body.appendChild(s); }); } loadScript('/_x/errors.js').then(() => loadScript('/_x/script.js?reload=true'));</script></body></html>"#;
         assert!(a_door(200, door, &at));
+    }
+
+    /// A page whose scripts only carry its data runs no code: it draws itself from the state it shipped with, so it is
+    /// a page, not a check serving itself. Its state may be any JSON a script tag holds, and code is still code.
+    #[test]
+    fn a_page_whose_scripts_only_carry_its_data_is_no_door() {
+        let at = url::Url::parse("https://market.example/search/iphone%2015").unwrap();
+        let pages = [
+            r#"<html><body><script id="state" type="application/json">{"results":[{"title":"iPhone 15"},{"title":"iPhone 15 Pro"}]}</script></body></html>"#,
+            r#"<html><head><script type="application/ld+json">{"@context":"https://schema.org","@type":"Product"}</script></head><body><app-root></app-root></body></html>"#,
+            r#"<html><body><script type="text/template" id="row"><li>{\"title\":\"x\"}</li></script><app-root></app-root></body></html>"#,
+        ];
+        for page in pages {
+            assert!(!a_door(200, page, &at), "{page}");
+        }
+        let code = [
+            r#"<html><head><script>window.__check={};</script></head><body><p>Wait.</p></body></html>"#,
+            r#"<html><head><script type="module">import "/hold.js";</script></head><body><p>Wait.</p></body></html>"#,
+            r#"<html><head><script type="text/javascript">var a=1;</script></head><body><p>Wait.</p></body></html>"#,
+        ];
+        for page in code {
+            assert!(a_door(200, page, &at), "code runs: {page}");
+        }
     }
 
     /// Checked against pages that aren't the ones this rule was written from: every document in the walks the node

@@ -7,7 +7,7 @@
 #                         ("changed" until a person re-reads that site by hand). QA (qa.yml) calls it on those pushes,
 #                         so its verdict sits in the same report as every journey (UNB-235)
 #                         and it runs the node QA's run built once (`build_digest`), not a build of its own
-#   nightly, on staging   the whole bank: a number to read, and the floor's early warning
+#   nightly, on staging   the whole bank: the floor's early warning, red when the promotion gate would refuse it
 #   push to release/**    the whole bank on the candidate: the run the promotion gate (release.yml, promotion-gate.yml)
 #                         reads, kept as the artifact `gate-bank-full-<tree>`
 #   by hand               either, on any branch
@@ -48,6 +48,10 @@ on:
         type: string
         default: ""
     secrets:
+      # The model key when the switch is on opencode (vars.AGENT_CLI): undeclared, a called run reads it as empty and
+      # every task errors in under a second (QA 45316072080, the slice: 9 of 9 "error", 0.7 s each).
+      OPENCODE_API_KEY:
+        required: false
       ANTHROPIC_API_KEY:
         required: false
       CLAUDE_CODE_OAUTH_TOKEN:
@@ -73,6 +77,13 @@ concurrency:
   cancel-in-progress: false
 
 permissions: {}
+
+# The switch between the CLIs that ask the model, carried to every step: agent_cli.py reads it, so the CLI this
+# repository's variables name is the one that runs. Without it the wrapper falls back to claude — which is how the
+# switch was flipped in the variables but never reached a single job (24 Nov 2026).
+env:
+  AGENT_CLI: ${{ vars.AGENT_CLI }}
+  AGENT_MODEL: ${{ vars.AGENT_MODEL }}
 
 jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
@@ -120,7 +131,9 @@ jobs:
       contents: read
     env:
       SCOPE: ${{ (inputs.scope == 'slice' || github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) && 'slice' || 'full' }}
-      CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+      # Every run execs CLAUDE_BIN by hand, and it is this wrapper: the switch decides at run time whether that is
+      # opencode or the pinned claude CLI, so the bank's Claude argv files work on either, translated where needed.
+      CLAUDE_BIN: ${{ github.workspace }}/.github/scripts/agent_cli.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,6 +152,12 @@ jobs:
           # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
           .github/tools/claude-cli/node_modules/.bin/claude --version
+      # The model CLI, when the switch is on opencode: same runner, installed locally, on this job's path.
+      - name: The model CLI (opencode)
+        if: vars.AGENT_CLI == 'opencode'
+        run: |
+          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
+          echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         id: credential
         env:
@@ -246,6 +265,7 @@ jobs:
       # a time, under an alarm (20 minutes a task, as the unbrowse6 harness gives); a round's node stops when it ends.
       - name: The clients
         env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
@@ -269,6 +289,7 @@ jobs:
 
       - name: The judges
         env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
@@ -293,8 +314,11 @@ jobs:
           python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$GATE/results.jsonl" $pick --md "$GATE/verdict.md" || status=$?
           { echo "### Gate bank ($SCOPE), tree \`$tree\`"; cat "$GATE/verdict.md"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
           [ "$status" = 0 ] && echo "GATE_OK scope=$SCOPE tree=${tree::12}"
-          # The slice's verdict is this run's; the whole bank's is the promotion gate's to give, so here it is read.
-          [ "$SCOPE" = full ] || exit "$status"
+          # Either scope's run is red when its verdict refuses. The whole bank's run once stayed green on a refusal
+          # (nightly 45323992199, 24 Nov 2026: 80 of 91 tasks not run, PROMOTION_REFUSED), so a refused promotion read as
+          # a passing night (Steve QA 2026-11-24, UNB-300). The artifact below is still kept for the promotion gate.
+          [ "$status" = 0 ] || echo "::error title=Gate bank ($SCOPE) refused::$(grep -m1 -o 'PROMOTION_REFUSED.*' "$GATE/verdict.md" || echo "the gate exited $status")"
+          exit "$status"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

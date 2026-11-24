@@ -22,7 +22,7 @@ The Unbrowse plugin gives you the node's tools in the `unbrowse` toolset (`unbro
 `unbrowse_search`, `unbrowse_call`, `unbrowse_logins`, `unbrowse_judge`, `unbrowse_report` and the rest). They reach
 the node with your key's token, from `UNBROWSE_AGENT_TOKEN` in `~/.hermes/.env`. `unbrowse agent token` prints the
 token of the key the node made on its first run; the owner makes another with `unbrowse agent new <name>` or in the
-app (Money, Add agent).
+app (Agents, Add agent).
 
 ## Set up (once, with no terminal)
 

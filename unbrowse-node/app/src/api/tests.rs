@@ -782,6 +782,41 @@ fn a_signed_in_page_never_hands_its_cookies_to_an_agent_through_the_browser() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The walk that exposed it (a video site's search): the search sends the typed word as its own `query`, and again
+/// inside the address of the results page it opens (`context.client.originalUrl`, written with `+`), which the graph
+/// holds the input inside (`held`). At call time the caller's word goes where the owner's stood, so the owner's word
+/// is not what the call sends there: the agent's call is not refused for it, the owner's word is out of the route the
+/// agent runs, and the caller's word lands where it stood. A value that carries the owner's word with no input held
+/// inside it is still refused.
+#[test]
+fn a_value_the_graph_holds_the_input_inside_carries_the_callers_word_not_the_owners() {
+    let _home = store::scratch_home("owners-own-held");
+    let private = "folding desk lamp 4471";
+    let plus = "folding+desk+lamp+4471";
+    let address = format!("https://shop.example/results?search_query={plus}");
+    let input = json!({ "loc": { "in": "json", "key": "/query" }, "class": "input", "name": "q", "secret": false, "default": private });
+    let fixed = json!({ "loc": { "in": "json", "key": "/context/originalUrl" }, "class": "constant", "value": address });
+    let mut step = step_of("POST", "https://shop.example/api/v1/search", json!([input, fixed]));
+    step["held"] = json!([{ "loc": { "in": "json", "key": "/context/originalUrl" }, "input": "q", "sits": plus, "written": "plus" }]);
+    step["body"] = json!({ "kind": "json", "template": { "context": { "originalUrl": address }, "query": null }, "types": { "/query": "string" } });
+    let mut r = owners_route("held-address", 1, private, json!([step]));
+    r.root = "https://shop.example/results".into();
+    r.read_by = Some(store::ReadBy::current());
+    r.walk_without_fragment = true;
+    r.page_made = Some(Vec::new());
+    let runs = r.callable_by_an_agent().expect("the caller's word goes where the owner's stood");
+    let sent = serde_json::to_string(&runs.graph).unwrap();
+    assert!(!sent.contains(plus) && !sent.contains(private), "the owner's word is out of what the agent runs: {sent}");
+    let s = &runs.graph.steps[0];
+    let at = s.fields.iter().find_map(|f| match &f.class { unbrowse_learn::graph::Class::Constant { value, .. } => Some(value.clone()), _ => None }).unwrap();
+    let now = s.held[0].written.write("pallet racking");
+    assert_eq!(unbrowse_learn::graph::swapped(&at, &s.held[0].sits, &now), "https://shop.example/results?search_query=pallet+racking", "the caller's word lands where the owner's stood");
+    // The owner's word in a value nothing holds an input inside is still theirs, and still refused.
+    let mut bare = r.clone();
+    bare.graph.steps[0].held.clear();
+    assert!(bare.callable_by_an_agent().expect_err("no input held there").contains("still carries what they typed"));
+}
+
 /// What the owner's session gave a page is found however the route keeps it, by the one reader of "carries"
 /// (`trace::carries_written`): base64 in a fixed body value is refused to an agent's call and isn't listed for sharing;
 /// and a value inside what the signing sandbox runs with (the route's kept page, its scripts, the answers it replays)
@@ -5774,4 +5809,145 @@ fn an_observe_on_a_node_without_its_browser_says_so() {
     let said: Value = serde_json::from_str(m["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(said["code"], "browser_missing", "{said}");
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A node's own route, once it has answered, is a tool to a session of a client that asked for route tools once that
+/// session reached it, and to no other session or client; the call that reached it says so, and calling the tool
+/// answers what `unbrowse_call` with that route answers (`tools.route-opt-in`, `tools.surfaced-by-session`,
+/// `tools.route-is-a-call`).
+#[test]
+fn a_route_tool_answers_as_unbrowse_call_and_is_listed_only_to_the_session_that_reached_it() {
+    let (home, rt, node, headers) = node_with_a_token("route-tools");
+    let site = crate::run::test_site(vec![("/api/items", 200, "application/json", r#"{"items":[{"id":1,"name":"desk lamp"}]}"#.to_string())]);
+    let url = format!("http://127.0.0.1:{site}/api/items?q=lamp");
+    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
+    let ask = |h: &HeaderMap, msg: Value| {
+        let (n, h) = (node.clone(), h.clone());
+        let (_, Json(m)) = rt.block_on(async move { mcp_answer(n, &h, msg).await });
+        m
+    };
+    let call = |h: &HeaderMap, id: u64, tool: &str, args: Value| {
+        let m = ask(h, json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": tool, "arguments": args } }));
+        let reply = serde_json::from_str::<Value>(m["result"]["content"][0]["text"].as_str().unwrap_or("null")).unwrap_or_else(|_| m.clone());
+        (reply, m)
+    };
+    let names = |h: &HeaderMap| -> Vec<String> {
+        ask(h, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+    };
+    let session = |id: &str| {
+        let mut h = headers.clone();
+        h.insert(super::route_tools::ASKED_IN_HEADER, "tools".parse().unwrap());
+        h.insert("mcp-session-id", id.parse().unwrap());
+        h
+    };
+    let (one, two) = (session("route-tools-one"), session("route-tools-two"));
+    let primitives = PRIMITIVES.len();
+    let (by_id, _) = call(&headers, 2, "unbrowse_call", json!({ "route_id": route.id, "inputs": { "q": "lamp" } }));
+    assert_eq!(by_id["ok"], json!(true), "{by_id}");
+    assert!(by_id.get("tools_added").is_none(), "a client that didn't ask hears of no tools: {by_id}");
+    assert_eq!(names(&headers).len(), primitives, "and sees the primitives alone");
+    assert_eq!(names(&one).len(), primitives, "a session that reached nothing sees the primitives alone");
+    let (reached, raw) = call(&one, 3, "unbrowse_call", json!({ "route_id": route.id, "inputs": { "q": "desk" } }));
+    let tool = reached["tools_added"][0].as_str().unwrap_or_else(|| panic!("the call names the tool it brought: {reached}")).to_string();
+    assert!(super::route_tools::added_by(&raw), "and its result says so for the stream: {raw}");
+    assert_eq!(names(&one), PRIMITIVES.iter().map(|p| p.tool.to_string()).chain([tool.clone()]).collect::<Vec<_>>());
+    assert_eq!(names(&two).len(), primitives, "another session's set is its own");
+    let (again, _) = call(&one, 4, "unbrowse_call", json!({ "route_id": route.id, "inputs": { "q": "lamp" } }));
+    assert!(again.get("tools_added").is_none(), "a tool is new to a session once: {again}");
+    let (by_tool, _) = call(&one, 5, &tool, json!({ "q": "lamp" }));
+    // The same reply but for what differs between any two calls: the ask's own id and how long the site took.
+    let same = |mut v: Value| {
+        if let Some(o) = v.as_object_mut() {
+            o.remove("ask");
+            o.remove("ms");
+        }
+        v
+    };
+    assert_eq!(same(by_tool.clone()), same(by_id.clone()), "the tool's reply is unbrowse_call's");
+    assert!(serde_json::to_string(&by_tool["data"]).unwrap().contains("desk lamp"), "{by_tool}");
+    let gone = ask(&one, json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "shop_example__nothing_000000", "arguments": {} } }));
+    assert_eq!(gone["error"]["code"], json!(-32602), "{gone}");
+    let init = ask(&one, json!({ "jsonrpc": "2.0", "id": 7, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "t", "version": "1" } } }));
+    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], json!(true), "{init}");
+    assert!(super::route_tools::asked_in(Some("routes=tools")) && !super::route_tools::asked_in(Some("routes=none")) && !super::route_tools::asked_in(None));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// Steve QA 2026-11-24 (UNB-300): `{session}` in answers and route details where nothing of the session stood. Each test
+// below fails on staging 6443f61 and is held expected-to-fail (`should_panic` on "UNB-300") until the mask is fixed: a
+// fix makes it stop panicking, and the test then fails until its `should_panic` is removed.
+
+fn walk_exchange(url: &str, headers: Vec<(&str, &str)>, answer: Value) -> unbrowse_learn::trace::Exchange {
+    unbrowse_learn::trace::Exchange {
+        method: "GET".into(),
+        url: url.parse().unwrap(),
+        request_headers: headers.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        request_body: None,
+        status: 200,
+        response_headers: vec![("content-type".into(), "application/json".into())],
+        response_body: Some(answer.to_string()),
+        response_mime: "application/json".into(),
+        resource_type: Some("XHR".into()),
+        main_frame: Some(true),
+    }
+}
+
+/// The host a walk's request went to, and the address it asked for, are the request's own address, not a credential,
+/// however token-shaped they read (`Host: uj5wyc0l7x-dsn.algolia.net`, `:path: /?operationName=…`). Steve saw a Hacker
+/// News search route whose site read `{session}`, and an IMDb route whose path did; release v13.18.1 said both.
+#[test]
+#[should_panic(expected = "UNB-300")]
+fn steve_qa_a_routes_site_and_path_are_never_said_as_the_session() {
+    let home = store::scratch_home("steve-qa-host");
+    let (rt, node, agent) = agent_node(&home);
+    let (host, path, referer) = ("uj5wyc0l7x-dsn.algolia.net", "/1/indexes/Item_dev/query?x-algolia-agent=Algolia%20for%20JavaScript%20(4.13.1)", "https://hn.algolia.com/?q=rust&page=0&dateRange=all");
+    crate::session_held::note_trace(&unbrowse_learn::Trace {
+        exchanges: vec![walk_exchange(&format!("https://{host}{path}"), vec![("Host", host), (":path", path), ("Referer", referer)], json!({ "hits": [] }))],
+        inputs: Vec::new(),
+    });
+    let heard = heard_by_an_agent(&rt, &node, &agent, json!({ "route": { "site": host, "path": path, "from": referer } }));
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(heard.contains(host) && heard.contains(path) && heard.contains(referer), "UNB-300: the request's own address was said as the session: {heard}");
+}
+
+/// A name written as words in camel case (a GraphQL operation `TitleContentRating`, a script's `getElementById`) is
+/// written by a person, not minted for a visitor, even when the page answered it and then sent it back. Steve saw an
+/// IMDb route whose operation names all read `{session}`; an npm README read `document.{session}('root')`.
+#[test]
+#[should_panic(expected = "UNB-300")]
+fn steve_qa_a_camel_case_name_the_page_sent_back_is_never_said_as_the_session() {
+    let home = store::scratch_home("steve-qa-camel");
+    let (rt, node, agent) = agent_node(&home);
+    crate::session_held::note_trace(&unbrowse_learn::Trace {
+        exchanges: vec![
+            walk_exchange("https://www.example.com/title/tt0111161/", vec![], json!({ "queries": ["TitleContentRating", "TitleMainSidebarQuery"], "call": "getElementById" })),
+            walk_exchange("https://graphql.example.com/?operationName=TitleContentRating&op2=TitleMainSidebarQuery&fn=getElementById", vec![], json!({ "data": {} })),
+        ],
+        inputs: Vec::new(),
+    });
+    let heard = heard_by_an_agent(&rt, &node, &agent, json!({ "operationName": { "options": ["TitleContentRating", "TitleMainSidebarQuery"] }, "readme": "document.getElementById('root')" }));
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(heard.contains("TitleContentRating") && heard.contains("TitleMainSidebarQuery") && heard.contains("getElementById"), "UNB-300: a camel-case name was said as the session: {heard}");
+}
+
+/// A place the site listed among others, each with its own id, and the page then sent back for the one picked, is the
+/// pick, not a credential: every visitor who searches the same place gets the same id. Steve saw Airbnb answers whose
+/// links read `place_id={session}` on staging (the Google place id of Osaka, from the site's own suggestions).
+#[test]
+#[should_panic(expected = "UNB-300")]
+fn steve_qa_a_place_id_the_site_listed_is_never_said_as_the_session() {
+    let home = store::scratch_home("steve-qa-place");
+    let (rt, node, agent) = agent_node(&home);
+    let (osaka, station) = ("ChIJ4eIGNFXmAGAR5y9q5G7BW8U", "ChIJ0Qgx67KMGGARd2ZbObLZHPE");
+    crate::session_held::note_trace(&unbrowse_learn::Trace {
+        exchanges: vec![
+            walk_exchange("https://www.stays.example/api/autocomplete?q=Osaka", vec![], json!({ "suggestions": [{ "name": "Osaka", "placeId": osaka }, { "name": "Osaka Station", "placeId": station }] })),
+            walk_exchange(&format!("https://www.stays.example/s/Osaka/homes?place_id={osaka}"), vec![], json!({ "results": [] })),
+        ],
+        inputs: Vec::new(),
+    });
+    let link = format!("https://www.stays.example/s/Osaka/homes?place_id={osaka}&refinement_paths%5B%5D=%2Fhomes");
+    let heard = heard_by_an_agent(&rt, &node, &agent, json!({ "listings": [{ "title": "Flat in Sumida-ku", "link": link }] }));
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(heard.contains(&link), "UNB-300: a listed place's id was said as the session: {heard}");
 }
