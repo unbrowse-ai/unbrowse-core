@@ -26,7 +26,7 @@ export SYSTEM_CHROME
 SYSTEM_CHROME=$(cygpath -w "$chrome")
 
 chromes() {
-  powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | ForEach-Object { \"\$(\$_.ProcessId) \$(\$_.CommandLine)\" }" | tr -d '\r'
+  timeout 60 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | ForEach-Object { \"\$(\$_.ProcessId) \$(\$_.CommandLine)\" }" | tr -d '\r'
 }
 kill_tree() {
   taskkill //F //T //PID "$1" > /dev/null 2>&1 || true
@@ -44,7 +44,9 @@ for dir in default own; do
     ports="$tmp/own-profile/DevToolsActivePort"
   fi
   rm -f "$ports"
-  pid=$(powershell -NoProfile -Command "(Start-Process '$SYSTEM_CHROME' -ArgumentList $args -RedirectStandardError '$(cygpath -w "$tmp/$dir.err")' -PassThru).Id" | tr -d '\r')
+  # Chrome inherits what its starter holds: through a pipe ($(...)), bash would wait for Chrome to exit. Files only.
+  timeout 60 powershell -NoProfile -Command "(Start-Process '$SYSTEM_CHROME' -ArgumentList $args -RedirectStandardError '$(cygpath -w "$tmp/$dir.err")' -PassThru).Id" > "$tmp/$dir.pid" 2>&1 < /dev/null || true
+  pid=$(tr -d '\r' < "$tmp/$dir.pid")
   for _ in $(seq 1 40); do [ -s "$ports" ] && break; sleep 0.25; done
   if [ -s "$ports" ]; then named="named its port ($(head -1 "$ports"))"; else named="named no port in 10 s"; fi
   said=$(grep -i -m1 "devtools\|remote debugging" "$tmp/$dir.err" || true)
@@ -59,10 +61,10 @@ before=$(chromes | cut -d' ' -f1 | sort)
 echo "chrome.exe running before the tests: ${before:-none}"
 
 status=0
-(cd crates/browser && cargo test --locked --test system_chrome_debugger -- --ignored --nocapture --test-threads=1) || status=1
-(cd crates/browser && cargo test --locked --test mint_stopped -- --ignored --nocapture) || status=1
-(cd crates/browser && cargo test --locked --lib -- --ignored --nocapture a_real_chrome_on_a_port) || status=1
-(cd crates/learn && cargo test --locked --test fallback_walk_stopped -- --ignored --nocapture) || status=1
+(cd crates/browser && timeout 600 cargo test --locked --test system_chrome_debugger -- --ignored --nocapture --test-threads=1) || status=1
+(cd crates/browser && timeout 600 cargo test --locked --test mint_stopped -- --ignored --nocapture) || status=1
+(cd crates/browser && timeout 600 cargo test --locked --lib -- --ignored --nocapture a_real_chrome_on_a_port) || status=1
+(cd crates/learn && timeout 600 cargo test --locked --test fallback_walk_stopped -- --ignored --nocapture) || status=1
 
 sleep 2
 left=$(chromes | while read -r pid rest; do printf '%s\n' "$before" | grep -qx "$pid" || echo "$pid $rest"; done)
