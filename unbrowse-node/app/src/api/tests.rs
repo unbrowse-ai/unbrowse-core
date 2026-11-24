@@ -4722,6 +4722,24 @@ fn a_page_that_is_its_own_data_answers_with_itself() {
     assert!(unanswered(&ranking, &other, &Asked { url: coin, goal: "get the price", subject: &subject, reworded: false, sibling: false, given: &none }).is_some(), "another call's list of other things");
 }
 
+/// The walk that exposed it: an agent asked a search with its address filtered one way and its `inputs` putting the
+/// filter right (`after` priority in the address, publication in its inputs). The reply was the walk's own answer for the
+/// address, and the agent's correction went unheard (gate slice 45362073939: two results where the site had ten). The
+/// walk's answer stands for an ask of the values it walked, and the route's own call makes any other.
+#[test]
+fn an_ask_that_gives_other_values_than_the_walk_is_not_the_walks_answer() {
+    let graph = json!({ "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://records.example/search?after={after}&status=GRANT",
+        "fields": [{ "loc": { "in": "query", "key": "after" }, "class": "input", "name": "after", "secret": false, "default": "priority:20200101" }], "needs_browser": false }], "provisional": false });
+    let url = "https://records.example/search?after=priority:20200101&status=GRANT";
+    let route = store::Route::from_graph("w".into(), "list the records since 2020".into(), url.into(), serde_json::from_value(graph).unwrap()).unwrap();
+    assert!(goal::takes_the_walks_answer(&route), "a read whose walk answered");
+    let as_walked = goal::inputs_for(&route, url, HashMap::new());
+    assert!(goal::answers_with_the_walk(&route, &as_walked), "the walk made this very ask");
+    let corrected = goal::inputs_for(&route, url, HashMap::from([("after".to_string(), "publication:20200101".to_string())]));
+    assert_eq!(corrected.get("after").map(String::as_str), Some("publication:20200101"), "the agent's own value wins");
+    assert!(!goal::answers_with_the_walk(&route, &corrected), "an ask the walk never made is the route's to answer");
+}
+
 /// A learn whose first reply came from the walk writes the route's first answer as its first sighting, as a call's
 /// does: the next value is then served warm by the route's own call, its answer held against that first one, with no
 /// browser (`browser: "never"`). Without the sighting, the next value's call had nothing to be held against and went

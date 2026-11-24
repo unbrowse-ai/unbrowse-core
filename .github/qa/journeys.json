@@ -942,6 +942,20 @@
    ],
    "expected": "The node's setup steps (terms, sign_in, apps, web, sites, first_call), each done or with the next call to make, and no unbrowse-node or unb command in the reply.",
    "picture": "the reply: the setup list"
+  },
+  {
+   "id": "inputs-win-over-the-walked-address",
+   "surface": "mcp",
+   "promise": "An ask's own inputs are what it asks for, on the first ask too: a learn whose address says one value and whose inputs say another answers for the inputs, not the walk's address.",
+   "source": [
+    "skills/unbrowse/SKILL.md: Repeat with new values (unbrowse_do with the same goal and new inputs)",
+    "core PR #914 (gate slice 45362073939: a corrected filter went unheard)"
+   ],
+   "steps": [
+    "unbrowse_do goal + url with one value + inputs with another"
+   ],
+   "expected": "how learned (or called), and the answer is for the inputs' value: it names it.",
+   "picture": "the reply's items for the inputs' value"
   }
  ]
 }
