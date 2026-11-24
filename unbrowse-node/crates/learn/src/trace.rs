@@ -1095,12 +1095,50 @@ impl Exchange {
 /// The statuses a door answers a page with while it decides: forbidden, too many requests, unavailable.
 pub const REFUSED: [u16; 3] = [403, 429, 503];
 
+/// Why a main document opened the walk's door ([`Trace::door_why`]): each is something the walk shows, never a page's
+/// looks alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoorWhy {
+    /// The site refused the page ([`REFUSED`]).
+    Refused,
+    /// The main frame was served another site's page: a waiting room.
+    AnotherSite,
+    /// A page that only runs its own code, which the walk went on past to the site's page.
+    WentPast,
+}
+
+impl DoorWhy {
+    /// The name a log line and the x-ray carry.
+    pub fn name(self) -> &'static str {
+        match self {
+            DoorWhy::Refused => "refused",
+            DoorWhy::AnotherSite => "another_site",
+            DoorWhy::WentPast => "went_past",
+        }
+    }
+}
+
+/// One exchange inside the walk's door: its index, the main document that holds it there, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InDoor {
+    pub index: usize,
+    pub by: usize,
+    pub why: DoorWhy,
+}
+
 impl Trace {
     /// The site's front door, read from the walk itself: from the first page the main frame was refused (or
     /// served by another site, as a waiting room is) to the page of the site's own that it was finally let
     /// through to. Everything in between is the door: the challenge, its scripts and probes, the vendor's
     /// frames. The browser passed it at mint time; a route never replays it, and its cookies come from the jar.
     pub fn door(&self, site: &str) -> Vec<usize> {
+        self.door_why(site).into_iter().map(|d| d.index).collect()
+    }
+
+    /// The door's stretch as [`Trace::door`] reads it, each exchange with the main document that holds it there and
+    /// why that document is the door's: what a reader of a learn (the node's log, the x-ray) is shown for every call
+    /// the door took away. One pass, so the door and its reasons never disagree.
+    pub fn door_why(&self, site: &str) -> Vec<InDoor> {
         // The page the walk was finally let through to: the last on-site main document that is a page rather than a
         // gate — one that says something, or is more than a script-only stub. A gate-like document before it is part of
         // the door even when its status is not a refusal and no vendor's name is on it: a site may answer a navigation
@@ -1122,18 +1160,26 @@ impl Trace {
             })
             .map(|(i, _)| i);
         let mut out = Vec::new();
-        let mut inside = false;
+        let mut held: Option<(usize, DoorWhy)> = None;
         for (i, e) in self.exchanges.iter().enumerate() {
             if e.is_main_document() {
                 let own = e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site));
                 // Another site's document is a waiting room only when it is known to be the main frame's: in a log
                 // without frames it may be an ad's or a widget's frame.
                 if own || e.main_frame == Some(true) {
-                    inside = !own || e.is_refused() || (gate(e) && real.is_some_and(|r| i < r));
+                    held = if !own {
+                        Some((i, DoorWhy::AnotherSite))
+                    } else if e.is_refused() {
+                        Some((i, DoorWhy::Refused))
+                    } else if gate(e) && real.is_some_and(|r| i < r) {
+                        Some((i, DoorWhy::WentPast))
+                    } else {
+                        None
+                    };
                 }
             }
-            if inside {
-                out.push(i);
+            if let Some((by, why)) = held {
+                out.push(InDoor { index: i, by, why });
             }
         }
         out
@@ -1635,6 +1681,44 @@ mod tests {
         // A page that only runs its code, which the walk went on past to the site's page, is the door it passed.
         let through = page("https://www.lib.example/search?query=lamps", r#"<html><body><h1>Lamps</h1><a href="/lamps/1">Brass lamp</a></body></html>"#);
         assert_eq!(Trace { exchanges: vec![check, through], inputs: vec![] }.door("lib.example"), vec![0]);
+    }
+
+    /// Every call the door takes away carries the page that holds it there and why, so a reader of the learn (the
+    /// node's log, the x-ray) can tell what the walk showed: a refusal, another site's waiting room, or a page of script
+    /// the walk went past. The reasons are the door's own reading, so the two never disagree.
+    #[test]
+    fn each_call_the_door_takes_says_why() {
+        let doc = |url: &str, status: u16, body: &str| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers: vec![],
+            response_body: Some(body.into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let call = |url: &str| Exchange { resource_type: Some("XHR".into()), response_mime: "application/json".into(), response_body: Some("{}".into()), ..doc(url, 200, "") };
+        let stub = r#"<html><head><script src="/hold.js"></script></head><body><div id="app"></div></body></html>"#;
+        let page = r#"<html><body><h1>Lamps</h1><a href="/lamps/1">Brass lamp</a></body></html>"#;
+        let walk = Trace {
+            exchanges: vec![
+                doc("https://www.shop.example/lamps", 403, "<html><body>Forbidden</body></html>"),
+                call("https://www.shop.example/.check/ping"),
+                doc("https://wait.vendor.example/queue", 200, "<html><body>You are in line</body></html>"),
+                doc("https://www.shop.example/lamps", 202, stub),
+                call("https://www.shop.example/.check/solve"),
+                doc("https://www.shop.example/lamps", 200, page),
+                call("https://www.shop.example/api/lamps"),
+            ],
+            inputs: vec![],
+        };
+        let why = walk.door_why("shop.example");
+        let named: Vec<(usize, usize, &str)> = why.iter().map(|d| (d.index, d.by, d.why.name())).collect();
+        assert_eq!(named, vec![(0, 0, "refused"), (1, 0, "refused"), (2, 2, "another_site"), (3, 3, "went_past"), (4, 3, "went_past")]);
+        assert_eq!(walk.door("shop.example"), vec![0, 1, 2, 3, 4], "the door is the same stretch its reasons name");
     }
 
     fn script(url: &str, body: &str) -> Exchange {
