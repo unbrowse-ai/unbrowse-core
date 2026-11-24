@@ -77,6 +77,9 @@ function toRoute(r: W.Route): Route {
     ...(r.listed !== undefined && { listed: r.listed }),
     ...(r.yours !== undefined && { yours: r.yours }),
     ...(Array.isArray(r.inputs) && { inputs: r.inputs }),
+    ...(r.verdict !== undefined && { verdict: r.verdict }),
+    ...(r.why !== undefined && { why: r.why }),
+    ...(typeof r.was === "string" && { was: r.was }),
   };
 }
 
@@ -413,7 +416,7 @@ export class UnbrowseNode {
       const entry = { id: String(e?.id ?? ""), contributor: e?.contributor ?? "", fee: Number(e?.fee ?? 0), listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" }, ...(e?.reputation && { reputation: toReputation(e.reputation) }) };
       return { how: "network", entry, result: toCall<T>(r.result), routeFailed, ...(r.explored === true && { explored: true }) };
     }
-    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
+    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused), ...(Array.isArray(r.notes) && r.notes.length > 0 && { notes: r.notes }) };
   }
 
   /**

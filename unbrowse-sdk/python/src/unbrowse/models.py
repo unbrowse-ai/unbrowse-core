@@ -117,6 +117,12 @@ class Route:
     """Network routes: the entry's standing among its route's entries, as the node ranks them from the chain."""
     link: Optional[str] = None
     """The route's ``unbrowse://`` link, to share: only a listed route has one."""
+    verdict: Optional[str] = None
+    """How the node's last recheck of this route went: ``agreed``, ``differed``, ``failed`` or ``cannot-tell``."""
+    why: Optional[str] = None
+    """Why the recheck went as ``verdict`` says."""
+    was: Optional[str] = None
+    """What the route did before, when the recheck differed."""
 
     @classmethod
     def of(cls, d: wire.Route) -> "Route":
@@ -139,6 +145,9 @@ class Route:
             listed_what=listed.get("what") or "",
             reputation=Reputation.of(d.get("reputation")),
             link=d.get("link"),
+            verdict=d.get("verdict") if isinstance(d.get("verdict"), str) else None,
+            why=d.get("why") if isinstance(d.get("why"), str) else None,
+            was=d.get("was") if isinstance(d.get("was"), str) else None,
         )
 
 
@@ -471,6 +480,8 @@ class DoResult:
     """The ask this answers: what collects a still-working answer (``do("", ask=...)``)."""
     phase: str = ""
     """For ``"working"``: what the node is doing now."""
+    notes: List[str] = field(default_factory=list)
+    """For ``"called"`` and ``"learned"``: what the node says about how it got the answer, such as why a warm call fell back to a dearer way."""
 
     @property
     def still_working(self) -> bool:
@@ -510,6 +521,7 @@ class DoResult:
             network_skipped=skipped,
             network_offers=offers,
             payment_refused=refused,
+            notes=[n for n in d.get("notes") or [] if isinstance(n, str)],
         )
 
 

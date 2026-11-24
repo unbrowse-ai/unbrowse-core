@@ -45,6 +45,12 @@ export type Route = {
   reputation?: Reputation;
   /** The route's `unbrowse://` link, to share: only a listed route has one. */
   link?: string;
+  /** How the node's last recheck of this route went: `agreed`, `differed`, `failed` or `cannot-tell` (a check that did not run is not a pass). Absent when none was reported. */
+  verdict?: "agreed" | "differed" | "failed" | "cannot-tell";
+  /** Why the recheck went as `verdict` says; null when the node gave no reason. */
+  why?: string | null;
+  /** What the route did before, when the recheck differed. */
+  was?: string;
 };
 
 /**
@@ -265,6 +271,8 @@ export type DoResult<T = Json> =
       networkSkipped: NetworkSkipped | null;
       networkOffers: NetworkOffers | null;
       paymentRefused: PaymentRefused | null;
+      /** What the node says about how it got the answer, such as why a warm call fell back to a dearer way. Absent when it says nothing. */
+      notes?: string[];
     }
   /**
    * Another contributor's route did it: the node fetched its body, paid its fee itself (up to the owner's per-fetch
