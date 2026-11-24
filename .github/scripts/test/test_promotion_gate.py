@@ -616,6 +616,61 @@ class TaskGate(unittest.TestCase):
             self.assertEqual(gate.load_results(str(path))["a"]["outcome"], "right")
 
 
+class KnownFailing(unittest.TestCase):
+    """Steve QA 2026-11-24, UNB-300: a bug someone saw on a site and nobody has fixed yet is a bank task marked expected
+    to fail (`known`: its ticket). It runs like any task; its wrong answer refuses nothing, and a right one refuses until
+    the mark is taken off, so the fix is seen."""
+
+    BANK = ["a", "steve:x"]
+    BASELINE = {"build": "v13.18.1", "pass_count": 1, "verdicts": {"a": "right"}}
+
+    def check(self, outcome):
+        results = [result("a", "right")] + ([result("steve:x", outcome)] if outcome else [])
+        return gate.check_tasks(self.BANK, results, self.BASELINE, [], known={"steve:x": "UNB-300"})
+
+    def test_a_known_bugs_wrong_answer_is_counted_apart_and_refuses_nothing(self):
+        problems, stats = self.check("confidently_wrong")
+        self.assertEqual((problems, stats["known_failing"], stats["confidently_wrong"]), ([], 1, 0))
+
+    def test_a_known_bug_answered_right_refuses_until_its_mark_is_off(self):
+        problems, _ = self.check("right")
+        self.assertTrue(any("steve:x (UNB-300)" in p and "known" in p for p in problems), problems)
+
+    def test_a_known_bug_that_did_not_run_is_still_not_run(self):
+        problems, _ = self.check(None)
+        self.assertTrue(any("not run" in p and "steve:x" in p for p in problems), problems)
+
+    def test_the_banks_marks_name_a_ticket(self):
+        tasks = json.loads((ROOT / "test-banks/gate/bank.json").read_text())["tasks"]
+        marked = [t for t in tasks if "known" in t]
+        self.assertTrue(marked)
+        for t in marked:
+            self.assertRegex(t["known"], r"^UNB-\d+$", t["id"])
+
+    def slice_verdict(self, outcome):
+        """The slice's verdict, through the gate's own command line, on the real bank, slice and baseline."""
+        ids = json.loads((ROOT / "test-banks/gate/slice.json").read_text())["ids"]
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "results.jsonl"
+            path.write_text("".join(json.dumps(result(i, outcome)) + "\n" for i in ids))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = gate.main(["check", "--tasks-only", "--slice", str(ROOT / "test-banks/gate/slice.json"),
+                                  "--bank", str(ROOT / "test-banks/gate/bank.json"), "--bank-results", str(path),
+                                  "--baseline", str(ROOT / "test-banks/gate/promoted.json"),
+                                  "--rereads", str(ROOT / "test-banks/gate/rereads.json")])
+        return code, out.getvalue()
+
+    def test_the_slice_marks_no_task_known_that_the_bank_does_not(self):
+        # UNB-300: the slice once took the baseline's verdicts for the bank's `known` marks, so six slice tasks right on
+        # the baseline read as expected to fail: all nine right refused, and their wrong answers refused nothing.
+        code, text = self.slice_verdict("right")
+        self.assertEqual(code, 0, text)
+        code, text = self.slice_verdict("confidently_wrong")
+        self.assertEqual(code, 1, text)
+        self.assertNotIn("known failing", text.replace("known failing 0", ""), text)
+
+
 class TheBaselineDryRun(unittest.TestCase):
     """Staging e1bb35c6 as measured on 17 Nov 2026 (programme 887958 step 1): the gate refuses, naming every part."""
 
