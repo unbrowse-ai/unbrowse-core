@@ -36,10 +36,11 @@ call. Cookie metadata beside the jar carries the `Max-Age`, and a call drops exp
 | `Unknown` | none found | the site's own page earns it, by its own code (`Earn::Recompute`) | the door's page and scripts are run in the sandbox (`UNBROWSE_DOOR_PASS=1`), and the pass it writes joins the jar; a bare refusal with no page to run is the site's answer and earns nothing |
 
 A check with no vendor's mark is the case this row exists for: a page that runs its own script, asks for nothing, links
-nowhere on its site and says a few lines is a door whatever issued it (`page::a_door`), and the walk is stopped at it
-even when the site answers "access denied" after it (`Trace::door`, `stood_in_the_way`). Two pages that are not a check,
-though they say little: one whose scripts only carry its data runs no code (`type="application/json"`, `ld+json`), and
-one whose own call the site answered is the page that call fills (`Trace::answered_a_call`) — a shell, not a door. It is
+nowhere on its site and says a few lines is a door whatever issued it (`page::a_door`, `graph::Door::met`), and a walk
+that went on past it to the site's "access denied" was stopped at it (`Trace::door`, `stood_in_the_way`). Looks alone never
+take a walk's calls away: an app's shell looks the same, and its answer may come from another domain (hn.algolia.com's
+from `…-dsn.algolia.net`), so a walk that ended on such a page keeps its calls and replay judges them. A page whose scripts
+only carry its data runs no code (`type="application/json"`, `ld+json`) and is no check at all. It is
 `Unknown` and `Earn::Recompute`: nothing device-bound marks it, so its own code is what earns a fresh pass — the same
 recompute a site's own signing gets, one step earlier.
 

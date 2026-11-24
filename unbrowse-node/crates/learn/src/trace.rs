@@ -1096,27 +1096,6 @@ impl Exchange {
 pub const REFUSED: [u16; 3] = [403, 429, 503];
 
 impl Trace {
-    /// Whether the site answered a call the walk's page made for itself: one to the site's own host, a success, and
-    /// JSON the site sent back — and one that sends a value the page's own address asked for, when it asked for any.
-    /// A shell is the page its own call draws; a check's page is not answered, and a check's bookkeeping carries
-    /// nothing the page was asked (its pass is earned by its code, not sent back as data). One reader, so the door's
-    /// stretch and a walk's ending agree on what "the site answered something" is.
-    pub fn answered_a_call(&self, site: &str) -> bool {
-        let ask: Vec<String> = self
-            .exchanges
-            .iter()
-            .find(|e| e.is_main_document() && e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site)))
-            .map(|e| asked_pairs(&e.url).into_iter().map(|(_, v)| v.to_lowercase()).filter(|v| v.chars().count() > 2).collect())
-            .unwrap_or_default();
-        self.exchanges.iter().any(|e| {
-            !e.is_main_document()
-                && (200..300).contains(&e.status)
-                && e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site))
-                && e.own_json().is_some()
-                && (ask.is_empty() || crate::slots::slots(e).iter().any(|s| ask.iter().any(|a| s.value.to_lowercase() == *a)))
-        })
-    }
-
     /// The site's front door, read from the walk itself: from the first page the main frame was refused (or
     /// served by another site, as a waiting room is) to the page of the site's own that it was finally let
     /// through to. Everything in between is the door: the challenge, its scripts and probes, the vendor's
@@ -1126,12 +1105,10 @@ impl Trace {
         // gate — one that says something, or is more than a script-only stub. A gate-like document before it is part of
         // the door even when its status is not a refusal and no vendor's name is on it: a site may answer a navigation
         // `202` with a page that runs code and says nothing, the way Booking.com does, and the browser passes it.
-        // A walk that was let through to nothing — it ended on the gate — is stopped at its door, and that gate is
-        // the door.
+        // A walk that ended on such a page was not shown to be stopped: an app's shell looks the same as a check that
+        // serves itself (a script, no words, no link), and its calls may be answered from any host. Its calls stay
+        // candidates, and replay judges them; a check is told by `graph::Door::met` and by what the site answers.
         let gate = |e: &Exchange| crate::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url);
-        // Whether the site answered a call the page made for itself: a shell is the page its own call draws, where a
-        // check's page is not answered — its pass is earned by its code, not sent back as data.
-        let answered = self.answered_a_call(site);
         let real = self
             .exchanges
             .iter()
@@ -1141,7 +1118,7 @@ impl Trace {
                 e.is_main_document()
                     && e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site))
                     && (200..300).contains(&e.status)
-                    && (!gate(e) || answered)
+                    && !gate(e)
             })
             .map(|(i, _)| i);
         let mut out = Vec::new();
@@ -1152,7 +1129,7 @@ impl Trace {
                 // Another site's document is a waiting room only when it is known to be the main frame's: in a log
                 // without frames it may be an ad's or a widget's frame.
                 if own || e.main_frame == Some(true) {
-                    inside = !own || e.is_refused() || (gate(e) && real.is_none_or(|r| i < r));
+                    inside = !own || e.is_refused() || (gate(e) && real.is_some_and(|r| i < r));
                 }
             }
             if inside {
@@ -1603,75 +1580,61 @@ mod tests {
         assert_eq!(trace.door("hotels.example"), vec![0], "the stub is the door, the real page is not");
     }
 
-    /// A shell is the page its own call draws: a document that only runs its code, with the site answering what the
-    /// page was asked after it, is the page the walk was let through to — not a check standing in its way. A check's
-    /// page is not answered: its pass is earned by its code, never sent back as data.
+    /// A walk that ended on a page that only runs its code was not shown to be stopped there: an app's shell and a check
+    /// that serves itself look the same, and the shell's answer may come from another host. hn.algolia.com's shell draws
+    /// its stories from `POST …-dsn.algolia.net/1/indexes/…/query`, a domain of its own, and the only on-site JSON is a
+    /// settings call (QA 45316072080, checks 14–16: the whole walk was the door, no candidate was left, and the agent was
+    /// told a check asks a person). Its calls stay: whether one answers is replay's to judge, and a check is told by
+    /// `graph::Door::met`. A page that only runs its code is the door only when the walk went on past it to a page.
     #[test]
-    fn a_shell_the_site_answered_is_the_page_not_a_check() {
-        let shell = Exchange {
+    fn a_walk_that_ended_on_a_shell_keeps_its_calls_wherever_they_were_answered() {
+        let page = |url: &str, body: &str| Exchange {
             method: "GET".into(),
-            url: "https://www.lib.example/search?query=lamps".parse().unwrap(),
+            url: url.parse().unwrap(),
             request_headers: vec![],
             request_body: None,
             status: 200,
             response_headers: vec![],
-            response_body: Some(r#"<html><head><title>Search</title><script src="/app.js"></script></head><body><div id="app"></div></body></html>"#.into()),
+            response_body: Some(body.into()),
             response_mime: "text/html".into(),
             resource_type: Some("Document".into()),
             main_frame: Some(true),
         };
-        let results = Exchange {
-            method: "GET".into(),
-            url: "https://www.lib.example/services/search/page?user_query=lamps".parse().unwrap(),
-            request_headers: vec![],
-            request_body: None,
+        let call = |url: &str, body: Option<&str>, answer: &str| Exchange {
+            method: if body.is_some() { "POST" } else { "GET" }.into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![("content-type".into(), "application/json".into())],
+            request_body: body.map(String::from),
             status: 200,
             response_headers: vec![],
-            response_body: Some(r#"{"hits":[{"title":"Brass lamp"},{"title":"Desk lamp"}]}"#.into()),
+            response_body: Some(answer.into()),
             response_mime: "application/json".into(),
             resource_type: Some("XHR".into()),
             main_frame: Some(true),
         };
-        assert!(
-            Trace { exchanges: vec![shell.clone(), results], inputs: vec![] }.door("lib.example").is_empty(),
-            "the site answered the shell's own call, so the walk was let through to its page"
+        let shell = r#"<html><head><title>HN Search</title><script src="/public/main.js"></script></head><body><main id="root"></main></body></html>"#;
+        assert!(crate::page::a_door(200, shell, &"https://hn.search.example/?q=rust".parse().unwrap()), "the fixture has the shape this test is about");
+        let settings = call("https://telemetry.search.example/1/settings", None, r#"{"enabled":false,"sampleRate":0.1}"#);
+        let search = call(
+            "https://abc123-dsn.search-api.example/1/indexes/Item/query",
+            Some(r#"{"query":"rust","page":0,"hitsPerPage":20}"#),
+            r#"{"hits":[{"title":"Rust 2.0"},{"title":"Why Rust"}],"nbHits":36249}"#,
         );
-        assert_eq!(
-            Trace { exchanges: vec![shell], inputs: vec![] }.door("lib.example"),
-            vec![0],
-            "nothing answered it, so it is the walk's door"
-        );
-        // A check's own bookkeeping carries nothing the page was asked, so it is no answer: the check and its call are
-        // the walk's door.
-        let check = Exchange {
-            method: "GET".into(),
-            url: "https://www.lib.example/search?query=lamps".parse().unwrap(),
-            request_headers: vec![],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some(r#"<html><head><title>One moment</title><script src="/hold.js"></script></head><body><p>Please wait.</p></body></html>"#.into()),
-            response_mime: "text/html".into(),
-            resource_type: Some("Document".into()),
-            main_frame: Some(true),
-        };
-        let bookkeeping = Exchange {
-            method: "GET".into(),
-            url: "https://www.lib.example/.within/api/make-challenge".parse().unwrap(),
-            request_headers: vec![],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some(r#"{"challenge":"9f8e7d","rules":{"algorithm":"fast"}}"#.into()),
-            response_mime: "application/json".into(),
-            resource_type: Some("Fetch".into()),
-            main_frame: Some(true),
-        };
-        assert_eq!(
-            Trace { exchanges: vec![check, bookkeeping], inputs: vec![] }.door("lib.example"),
-            vec![0, 1],
-            "a check's bookkeeping answered nothing the page was asked"
-        );
+        for asked in ["https://hn.search.example/?q=rust", "https://hn.search.example/"] {
+            let walk = Trace { exchanges: vec![page(asked, shell), settings.clone(), search.clone()], inputs: vec![] };
+            assert!(walk.door("search.example").is_empty(), "{asked}: the walk ended on the shell, and showed no door");
+            assert_eq!(walk.without_door("search.example").exchanges.len(), 3, "{asked}: the search is still a candidate");
+        }
+        // The same looks with a check's bookkeeping: still no door read from looks. Nothing it answers is the ask, which
+        // the learner and replay say; the door itself is `Door::met`'s.
+        let bookkeeping = call("https://www.lib.example/.within/api/make-challenge", None, r#"{"challenge":"9f8e7d","rules":{"algorithm":"fast"}}"#);
+        let check = page("https://www.lib.example/search?query=lamps", r#"<html><head><title>One moment</title><script src="/hold.js"></script></head><body><p>Please wait.</p></body></html>"#);
+        let held = Trace { exchanges: vec![check.clone(), bookkeeping], inputs: vec![] };
+        assert!(held.door("lib.example").is_empty());
+        assert!(crate::graph::Door::met(&held, "lib.example").is_some(), "the check is still a door the route can pass");
+        // A page that only runs its code, which the walk went on past to the site's page, is the door it passed.
+        let through = page("https://www.lib.example/search?query=lamps", r#"<html><body><h1>Lamps</h1><a href="/lamps/1">Brass lamp</a></body></html>"#);
+        assert_eq!(Trace { exchanges: vec![check, through], inputs: vec![] }.door("lib.example"), vec![0]);
     }
 
     fn script(url: &str, body: &str) -> Exchange {
