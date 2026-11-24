@@ -782,6 +782,41 @@ fn a_signed_in_page_never_hands_its_cookies_to_an_agent_through_the_browser() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The walk that exposed it (a video site's search): the search sends the typed word as its own `query`, and again
+/// inside the address of the results page it opens (`context.client.originalUrl`, written with `+`), which the graph
+/// holds the input inside (`held`). At call time the caller's word goes where the owner's stood, so the owner's word
+/// is not what the call sends there: the agent's call is not refused for it, the owner's word is out of the route the
+/// agent runs, and the caller's word lands where it stood. A value that carries the owner's word with no input held
+/// inside it is still refused.
+#[test]
+fn a_value_the_graph_holds_the_input_inside_carries_the_callers_word_not_the_owners() {
+    let _home = store::scratch_home("owners-own-held");
+    let private = "folding desk lamp 4471";
+    let plus = "folding+desk+lamp+4471";
+    let address = format!("https://shop.example/results?search_query={plus}");
+    let input = json!({ "loc": { "in": "json", "key": "/query" }, "class": "input", "name": "q", "secret": false, "default": private });
+    let fixed = json!({ "loc": { "in": "json", "key": "/context/originalUrl" }, "class": "constant", "value": address });
+    let mut step = step_of("POST", "https://shop.example/api/v1/search", json!([input, fixed]));
+    step["held"] = json!([{ "loc": { "in": "json", "key": "/context/originalUrl" }, "input": "q", "sits": plus, "written": "plus" }]);
+    step["body"] = json!({ "kind": "json", "template": { "context": { "originalUrl": address }, "query": null }, "types": { "/query": "string" } });
+    let mut r = owners_route("held-address", 1, private, json!([step]));
+    r.root = "https://shop.example/results".into();
+    r.read_by = Some(store::ReadBy::current());
+    r.walk_without_fragment = true;
+    r.page_made = Some(Vec::new());
+    let runs = r.callable_by_an_agent().expect("the caller's word goes where the owner's stood");
+    let sent = serde_json::to_string(&runs.graph).unwrap();
+    assert!(!sent.contains(plus) && !sent.contains(private), "the owner's word is out of what the agent runs: {sent}");
+    let s = &runs.graph.steps[0];
+    let at = s.fields.iter().find_map(|f| match &f.class { unbrowse_learn::graph::Class::Constant { value, .. } => Some(value.clone()), _ => None }).unwrap();
+    let now = s.held[0].written.write("pallet racking");
+    assert_eq!(unbrowse_learn::graph::swapped(&at, &s.held[0].sits, &now), "https://shop.example/results?search_query=pallet+racking", "the caller's word lands where the owner's stood");
+    // The owner's word in a value nothing holds an input inside is still theirs, and still refused.
+    let mut bare = r.clone();
+    bare.graph.steps[0].held.clear();
+    assert!(bare.callable_by_an_agent().expect_err("no input held there").contains("still carries what they typed"));
+}
+
 /// What the owner's session gave a page is found however the route keeps it, by the one reader of "carries"
 /// (`trace::carries_written`): base64 in a fixed body value is refused to an agent's call and isn't listed for sharing;
 /// and a value inside what the signing sandbox runs with (the route's kept page, its scripts, the answers it replays)
