@@ -5276,8 +5276,6 @@ pub(crate) fn stood_in_the_way(trace: &Trace, url: &str, why: Unlearned) -> Unle
             && !e.is_refused()
             && unbrowse_learn::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url)
     });
-    // A page that called its own site answered with something: that is a page to drive, however little it draws.
-    let made_a_call = trace.answered_a_call(&site);
     let ended = trace.exchanges.iter().rposition(|e| e.is_main_document() && (on_site(e) || e.main_frame == Some(true)));
     let says_the_ask = url::Url::parse(url).ok().is_some_and(|asked| {
         let asked: Vec<String> = unbrowse_learn::trace::asked_pairs(&asked).into_iter().map(|(_, v)| v.to_lowercase()).filter(|v| v.chars().count() > 2).collect();
@@ -5286,7 +5284,7 @@ pub(crate) fn stood_in_the_way(trace: &Trace, url: &str, why: Unlearned) -> Unle
             !asked.is_empty() && asked.iter().any(|v| said.contains(v))
         })
     });
-    if check_in_door && !made_a_call && !says_the_ask {
+    if check_in_door && !says_the_ask {
         return Unlearned::Check(words(&why), "trace.door");
     }
     if matches!(why, Unlearned::Door(..)) {
