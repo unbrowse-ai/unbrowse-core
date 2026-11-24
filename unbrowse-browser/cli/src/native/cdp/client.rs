@@ -721,6 +721,12 @@ impl CdpClient {
         }
     }
 
+    /// Unbrowse fork: whether the line to the browser has closed (the browser went, or the socket dropped). The event
+    /// broadcast never closes while this client holds its sender, so a wait on events asks this as well.
+    pub fn line_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     fn ensure_open(&self) -> Result<(), String> {
         if self.closed.load(Ordering::SeqCst) {
             Err(CONNECTION_CLOSED_ERROR.to_string())
