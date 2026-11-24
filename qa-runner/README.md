@@ -41,12 +41,13 @@ already built from that commit. The local client and judge are the machine's `cl
 | class | means |
 |---|---|
 | right | the node's tools answered, the judge found the check met, and no rule lowered it |
-| wrong | check unmet, the agent failed, timed out or left the task unfinished, or a rule lowered it: `answer_mask` (`{session}` in the answer), `route_mask` (a route's own `site` or `path` is `{session}`), `browser` (on a task marked `second_value_browserless`: fewer than two values answered, the last value needed the browser, or its reply does not say; each page of a `pages` batch is a value, and the node's batch entries do not carry `browser` today) |
+| wrong | check unmet, the agent failed, timed out or left the task unfinished, or a rule lowered it: `answer_mask` (`{session}` in the answer), `reply_mask` (`{session}` in the node's own answer data, though the agent rebuilt the value), `no_route` (on a task marked `answer_by_route`, every steve:* task: no route answered, only a page to read), `route_mask` (a route's own `site` or `path` is `{session}`), `browser` (on a task marked `second_value_browserless`: fewer than two values answered, the last value needed the browser, or its reply does not say; each page of a `pages` batch is a value, and the node's batch entries do not carry `browser` today) |
 | blocked | the agent reported a wall; never right |
 | infra | the MCP never connected, no judge verdict, or the answer was not the node's (`off_node`: another tool ran, or no call to the node). `ToolSearch` only loads the node's own tools and is not another tool |
 | not_run | no result |
 
-Per task, `summary.json` rows also carry `on_node`, `node_calls`, `other_tools`, `browser_last`, the gate's own
+Per task, `summary.json` rows also carry `on_node`, `node_calls`, `other_tools`, `reply_mask`, `by_route`,
+`values_answered`, `browser_last`, the gate's own
 `outcome`, the judge's words, `expected` (what staging 6443f6129 did per Steve and PR #919) and `as_expected`.
 Rules only lower a verdict. Exit 0 only when every task is right (`QA_RUNNER_ALL_RIGHT`), else 3
 (`QA_RUNNER_NOT_ALL_RIGHT right=… wrong=… blocked=… infra=… not_run=… unexpected=…`).

@@ -76,6 +76,29 @@ class OnlyTheNodesRightAnswerIsRight(unittest.TestCase):
         calls[-1] = ("mcp__unbrowse__unbrowse_do", reply(browser=False))
         self.assertEqual(judged("right", calls, task={"second_value_browserless": True})["class"], "right")
 
+    def test_the_mask_in_the_nodes_own_answer_is_wrong_though_the_agent_rebuilt_the_value(self):
+        # Run 45407169058, steve:airbnb-second-search: the node answered `"results":{"{session}":[…]}` and the agent
+        # built each link from the listing id, so its own answer read clean.
+        masked = reply(data={"results": {"{session}": [{"id": "1"}]}})
+        res = judged("right", [("mcp__unbrowse__unbrowse_do", masked)])
+        self.assertEqual((res["class"], res["props"]["reply_mask"]), ("wrong", True))
+        self.assertTrue(any(w.startswith("reply_mask") for w in res["why_class"]), res["why_class"])
+        batch = {"how": "pages", "pages": [{"how": "called", "ok": True, "data": {"link": MASKED_LINK}}]}
+        self.assertEqual(judged("right", [("mcp__unbrowse__unbrowse_do", batch)])["class"], "wrong")
+        self.assertEqual(judged("right", [("mcp__unbrowse__unbrowse_do", reply())])["class"], "right")
+
+    def test_a_page_read_off_a_snapshot_is_no_route_where_the_task_asks_for_one(self):
+        # Run 45407169058, steve:espn-nba-final-scores: the node said `how: browse` ("loading the page sends no call that
+        # answers the goal") and the agent read the scores off the page's snapshot.
+        page = {"how": "browse", "site": "scores.example", "page": "- region \"Scoreboard\" 117-111", "why": "no call"}
+        task = {"answer_by_route": True}
+        res = judged("right", [("mcp__unbrowse__unbrowse_do", page)], task=task)
+        self.assertEqual(res["class"], "wrong")
+        self.assertTrue(any(w.startswith("no_route") for w in res["why_class"]), res["why_class"])
+        self.assertEqual(judged("right", [("mcp__unbrowse__unbrowse_do", page)])["class"], "right")
+        self.assertEqual(judged("right", [("mcp__unbrowse__unbrowse_do", page), ("mcp__unbrowse__unbrowse_do", reply())],
+                                task=task)["class"], "right")
+
     def test_one_value_asked_never_proves_a_second_without_the_browser(self):
         # Run 45404719409, steve:github-second-search: the agent asked for "serde" alone, one learn through the browser.
         calls = [("mcp__unbrowse__unbrowse_do", reply(browser=False))]
@@ -150,6 +173,8 @@ class TheTaskList(unittest.TestCase):
             self.assertTrue(set(t["expect"]["class"]) <= set(qr.CLASSES), t["id"])
             if t["id"].startswith("steve:"):
                 self.assertIsInstance(t["expect"]["steve_msg"], int, t["id"])
+                self.assertIs(t.get("answer_by_route"), True, t["id"])
+                self.assertIn("inferred", t["check"], t["id"])
         with open(os.path.join(qr.ROOT, "test-banks/gate/slice.json")) as f:
             self.assertTrue(set(json.load(f)["ids"]) <= set(ids), "the gate slice is in the runner's own list")
 
