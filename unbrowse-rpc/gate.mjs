@@ -1,6 +1,7 @@
 // The deployed gateway's gate: node unbrowse-rpc/gate.mjs <base url>. Prints RPC_GATE_OK when the Worker at that address
 // answers, refuses a membership without a Privy token, refuses a well-signed pass from a node that isn't a member, and
-// refuses a pass for one network on another. It needs no secret and joins no one, so it runs against production too.
+// refuses a pass for one network on another, and holds Clef (`/clef/<pass>/v1/systemone`) to the same: a non-member's
+// pass and a chain's pass are refused there too. It needs no secret and joins no one, so it runs against production too.
 
 import { secp256k1 } from "@noble/curves/secp256k1";
 import { keccak_256 } from "@noble/hashes/sha3";
@@ -44,6 +45,14 @@ check(crossed.status === 401, `a testnet pass on mainnet is refused (${crossed.s
 
 const nowhere = await post(`/arc-elsewhere/${pass("arc-testnet")}`, call);
 check(nowhere.status === 404, `a network the gateway doesn't serve is refused (${nowhere.status})`);
+
+const ask = { model: "clef", state: { goal: "search" }, questions: { q: { type: "noul", instructions: "Is this a search?" } } };
+const clefOutsider = await post(`/clef/${pass("clef")}/v1/systemone`, ask);
+const clefOutsiderBody = await clefOutsider.json().catch(() => ({}));
+check(clefOutsider.status === 403 && /isn't a member/.test(clefOutsiderBody?.error || ""), `Clef refuses a well-signed pass from a non-member (${clefOutsider.status})`);
+
+const clefCrossed = await post(`/clef/${pass("arc-testnet")}/v1/systemone`, ask);
+check(clefCrossed.status === 401, `Clef refuses a chain's pass (${clefCrossed.status})`);
 
 if (fails.length) {
   console.log(`${fails.length} check(s) failed`);

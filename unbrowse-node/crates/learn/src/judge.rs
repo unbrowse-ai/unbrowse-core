@@ -217,11 +217,20 @@ pub struct TypesafeJudge {
 
 impl TypesafeJudge {
     pub fn new(api_key: &str) -> Self {
+        Self::at(&std::env::var("TYPESAFE_API_BASE").unwrap_or_else(|_| "https://gateway.codegraff.com".into()), Some(api_key))
+    }
+
+    /// Clef through a gateway that answers for this node (`base`, the node's pass in it: `unbrowse-rpc`'s
+    /// `/clef/<pass>`), with no key of the node's own: the gateway checks the pass, and its account pays for the model.
+    pub fn through(base: &str) -> Self {
+        Self::at(base, None)
+    }
+
+    fn at(base: &str, api_key: Option<&str>) -> Self {
         Self {
-            api_base: std::env::var("TYPESAFE_API_BASE")
-                .unwrap_or_else(|_| "https://gateway.codegraff.com".into()),
+            api_base: base.trim_end_matches('/').to_string(),
             model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "clef".into()),
-            api_key: Some(api_key.to_string()),
+            api_key: api_key.map(String::from),
             client: crate::tls::blocking().build().expect("a client"),
             probability_bar: 0.7,
             confidence_bar: 0.5,
@@ -380,17 +389,19 @@ impl TypesafeJudge {
         }
         let said = |why: String| eprintln!("judge: the decision model's answer was no answer, so the rule decides: {why}");
         REQUESTS.with(|n| n.set(n.get() + 1));
+        // Said without the address it asked: through a gateway, the address carries the node's pass, and an error that
+        // repeats it would hand the pass to whoever reads the log (UNB-223).
         let res = match builder.send().and_then(|r| r.error_for_status()) {
             Ok(r) => r,
             Err(e) => {
-                said(e.to_string());
+                said(e.without_url().to_string());
                 return None;
             }
         };
         let text = match res.text() {
             Ok(t) => t,
             Err(e) => {
-                said(e.to_string());
+                said(e.without_url().to_string());
                 return None;
             }
         };
@@ -569,6 +580,42 @@ impl Judge for TypesafeJudge {
 
 #[cfg(test)]
 mod tests {
+    /// Through a gateway that answers for the node (`unbrowse-rpc`'s `/clef/<pass>`), the judge asks at
+    /// `<base>/v1/systemone` with no key of its own, no `Authorization` header at all, and reads the answers as it reads
+    /// any endpoint's.
+    #[test]
+    fn through_a_gateway_the_judge_asks_with_no_key_of_its_own() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = site.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let Ok((s, _)) = site.accept() else { return };
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            let (mut head, mut line, mut length) = (String::new(), String::new(), 0usize);
+            while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap_or(0);
+                }
+                head.push_str(&line);
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            let _ = r.read_exact(&mut body);
+            let _ = tx.send(head);
+            let answer = r#"{"model":"clef","answers":{"p0":{"type":"noul","noul":0.93},"p1":{"type":"noul","noul":0.04}}}"#;
+            let _ = write!(w, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
+        });
+        let judge = super::TypesafeJudge::through(&format!("http://{at}/clef/0xnode.1900000000.0xsig/"));
+        assert_eq!(judge.api_key, None);
+        let said = judge.ask_inputs("find lamps", "https://shop.example/search/lamp/all", &["lamp".to_string(), "all".to_string()]);
+        let head = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(head.starts_with("POST /clef/0xnode.1900000000.0xsig/v1/systemone "), "{head}");
+        assert!(!head.to_ascii_lowercase().contains("authorization:"), "no key of its own: {head}");
+        assert_eq!(said, Some(vec![0.93, 0.04]));
+    }
+
     use super::*;
 
     /// The model reads an answer's shape and a request's names, never a value: the longest list first, its first record

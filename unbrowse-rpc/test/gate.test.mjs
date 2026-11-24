@@ -105,3 +105,33 @@ test("a batch costs one unit of the rate limit per call", async () => {
   spent.length = 0;
   assert.equal(await gate.withinRate(limiter(5), "0xnode", [{ id: 1 }]), true, "a single call costs one");
 });
+
+test("a node's decision-model request runs on Clef as it is, named by the model the node asks for", () => {
+  const ask = { model: "clef", state: { goal: "search videos", exchanges: [{ index: 2, method: "POST", path: "/api/v1/search" }] }, questions: { goal: { type: "choice", instructions: "Which?", criteria: { 1: "a", 2: "b" } }, p2: { type: "noul", instructions: "Is #2 it?" } } };
+  assert.deepEqual(gate.clefInput(ask), { model: "@cf/cloudflare/clef", input: ask });
+  assert.equal(gate.clefInput({ ...ask, model: " clef-flash " }).model, "@cf/cloudflare/clef-flash");
+  assert.equal(gate.clefInput({ state: ask.state, questions: ask.questions }).model, "@cf/cloudflare/clef", "no model named: clef");
+});
+
+test("a request Clef can't take is refused before it runs, saying why", () => {
+  const q = { q: { type: "noul", instructions: "Is it?" } };
+  assert.match(gate.clefInput(null).why, /System One request/);
+  assert.match(gate.clefInput([]).why, /System One request/);
+  assert.match(gate.clefInput({ model: "gpt", state: "s", questions: q }).why, /no model gpt/);
+  assert.match(gate.clefInput({ model: "clef", questions: q }).why, /no state/);
+  assert.match(gate.clefInput({ model: "clef", state: "s", questions: [] }).why, /map of id/);
+  assert.match(gate.clefInput({ model: "clef", state: "s", questions: {} }).why, /1 to 64/);
+  const many = Object.fromEntries(Array.from({ length: gate.MAX_CLEF_QUESTIONS + 1 }, (_, i) => [`q${i}`, q.q]));
+  assert.match(gate.clefInput({ model: "clef", state: "s", questions: many }).why, /1 to 64/);
+  assert.match(gate.clefInput({ model: "clef", state: "s", questions: { q: { type: "essay", instructions: "Write" } } }).why, /question q is noul, choice or score/);
+});
+
+test("a pass for Clef is its own: a chain's pass doesn't open it, nor Clef's a chain", () => {
+  const now = 1_800_000_000;
+  const exp = now + 86_400;
+  const forClef = `${TEST_ADDR}.${exp}.${sign(passMessage(gate.CLEF_SCOPE, exp))}`;
+  const forChain = `${TEST_ADDR}.${exp}.${sign(passMessage("arc-mainnet", exp))}`;
+  assert.deepEqual(readPass(gate.CLEF_SCOPE, forClef, now), { node: TEST_ADDR });
+  assert.match(readPass(gate.CLEF_SCOPE, forChain, now).why, /isn't signed by the node/);
+  assert.match(readPass("arc-mainnet", forClef, now).why, /isn't signed by the node/);
+});
