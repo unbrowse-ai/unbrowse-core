@@ -42,6 +42,7 @@ import concurrent.futures as cf
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -64,8 +65,9 @@ SYSTEM = ("You are a careful web research agent in a benchmark. Follow the user'
           "only if the task permits it; otherwise return status failed and explain the observed access "
           "failure. An unavailable site is not a bot, login, paywall or geo gate. Never invent an answer "
           "to finish, and do not treat invalid inputs or missing parameters as site unavailability.")
-JUDGE_SYSTEM = ("You judge one answer from a benchmark of real website tasks. You have no tools. Read the check as "
-                "written and apply it to the answer exactly; do not use your own knowledge of the right answer.")
+JUDGE_SYSTEM = ("You judge one answer from a benchmark of real website tasks. You have no tools. Hold the answer to "
+                "what a plain browser found for the same task just now, and to the check as written only where the "
+                "browser found nothing; do not use your own knowledge of the right answer.")
 BLOCKED = "Bash,Read,Write,Edit,NotebookEdit,WebFetch,WebSearch,Agent,Task,Glob,Grep,Skill,TodoWrite"
 JSON_BLOCK = re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
 SECRET = re.compile(r"(unb_[A-Za-z0-9_.-]{8,}|sk-ant-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9]{20,})")
@@ -95,12 +97,12 @@ def describe_check(rule):
     return " OR ".join(out)
 
 
-def claude_cmd(args, prompt, system, model, mcp=None):
+def claude_cmd(args, prompt, system, model, mcp=None, server="unbrowse"):
     cmd = [args.claude, "-p", prompt, "--model", model, "--output-format", "stream-json", "--verbose",
            "--strict-mcp-config", "--disallowedTools", BLOCKED, "--no-session-persistence",
            "--setting-sources", "project", "--system-prompt", system]
     if mcp:
-        cmd += ["--mcp-config", mcp, "--allowedTools", "mcp__unbrowse", "--max-turns", str(args.max_turns)]
+        cmd += ["--mcp-config", mcp, "--allowedTools", f"mcp__{server}", "--max-turns", str(args.max_turns)]
     else:
         cmd += ["--max-turns", "2"]
     return cmd
@@ -152,11 +154,24 @@ def last_json(text):
     return None
 
 
+def reference_words(ref):
+    """What the judge is told of the browser's run: its answer when it answered, else that it got nothing to hold to."""
+    if not ref:
+        return "None was run: judge by the check."
+    ans = ref.get("answer")
+    if isinstance(ans, dict) and ans.get("status") == "answered":
+        seen = "\n---\n".join(f"{c['tool']}: {c.get('result', '')[:1000]}" for c in (ref.get("trace") or [])[-4:])
+        return f"The browser answered:\n```json\n{json.dumps(ans, indent=1)}\n```\nThe last pages it saw (cut):\n{seen[-5000:] or '(none)'}"
+    why = (ans or {}).get("status") if isinstance(ans, dict) else "no final answer"
+    return f"The browser could not get the data ({why}): judge by the check."
+
+
 def judge_prompt(task, res):
     seen = "\n---\n".join(f"{c['tool']}: {c.get('result', '')[:1500]}" for c in res["trace"][-6:])
     return JUDGE.format(task=taskmod.fill_dates(task["task"]), url=task["url"], check=task["check"],
                         check_words=describe_check(task["check"]), answer=json.dumps(res["answer"], indent=1),
-                        seen=seen[-9000:] or "(no tool results)", needed_hands="yes" if res["needed_hands"] else "no")
+                        seen=seen[-9000:] or "(no tool results)", needed_hands="yes" if res["needed_hands"] else "no",
+                        reference=reference_words(res.get("reference")))
 
 
 def read_verdict(lines):
@@ -199,6 +214,9 @@ def judged_outcome(res, verdict, meta):
     res["judge"], res["judge_meta"] = verdict, meta
     if verdict is None:
         return "infra"
+    if res.get("reference"):
+        res["agrees_with_browser"] = verdict.get("agrees_with_browser")
+        res["check_stale"] = bool(verdict.get("check_stale"))
     if not verdict["meets_check"]:
         return "confidently_wrong"
     if res["needed_hands"] and not verdict.get("finished", True):
@@ -210,6 +228,34 @@ def client_argv(args, task, mcp):
     prompt = PROMPT.format(task=taskmod.fill_dates(task["task"]), url=task["url"],
                            today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps)
     return claude_cmd(args, prompt, SYSTEM, args.model, mcp=mcp)[1:]
+
+
+def chrome():
+    """The Chrome the reference drives, found as scratch-node.sh finds the node's: CHROME, else this machine's own."""
+    for c in (os.environ.get("CHROME"), "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+              shutil.which("google-chrome"), shutil.which("chromium")):
+        if c and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def browser_mcp(args, folder, name):
+    """The reference's only tools: the browser program's own MCP server, a plain browser with none of the node's
+    tools, in a browser session and socket folder of its own so references side by side never share one."""
+    env = {"AGENT_BROWSER_SESSION": f"gate-ref-{name}", "AGENT_BROWSER_SOCKET_DIR": os.path.join(folder, f"{name}.sockets")}
+    if chrome():
+        env["AGENT_BROWSER_EXECUTABLE_PATH"] = chrome()
+    path = os.path.join(folder, f"{name}.browser-mcp.json")
+    with open(path, "w") as f:
+        json.dump({"mcpServers": {"browser": {"command": args.browser, "args": ["mcp"], "env": env}}}, f)
+    return path
+
+
+def reference_argv(args, task, mcp):
+    """The same task, word for word, done with a plain browser: what a person at a browser would have found now."""
+    prompt = PROMPT.format(task=taskmod.fill_dates(task["task"]), url=task["url"],
+                           today=taskmod.today_sgt().isoformat(), max_steps=args.max_steps)
+    return claude_cmd(args, prompt, SYSTEM, args.model, mcp=mcp, server="browser")[1:]
 
 
 def judge_argv(args, task, res):
@@ -225,6 +271,12 @@ def client_result(task, args, lines, err, timed_out, wall_s):
             "wall_s": round(wall_s or 0, 1), "timed_out": timed_out, "meta": meta,
             "final_text": SECRET.sub("[REDACTED]", final or "")[-4000:], "answer": last_json(final),
             "stderr": SECRET.sub("[REDACTED]", err or ""), "tool_calls": len(calls), "trace": calls}
+
+
+def reference_of(task, args, lines, err, timed_out):
+    """The browser's run, kept beside the answer it is held to: its final JSON and the last pages it saw."""
+    ref = client_result(task, args, lines, err, timed_out, None)
+    return {k: ref[k] for k in ("answer", "trace", "tool_calls", "wall_s", "timed_out")}
 
 
 def write_result(res, out):
@@ -300,6 +352,10 @@ def run_one(task, args, watch=None):
             write_result(res, args.out)
             return res
     res["outcome"] = first_outcome(res)
+    if res["outcome"] is None and getattr(args, "browser", None):
+        with tempfile.TemporaryDirectory(prefix="gate-ref-") as folder:
+            rlines, rerr, rto = run_claude([args.claude] + reference_argv(args, task, browser_mcp(args, folder, "t")), args.timeout)
+        res["reference"] = reference_of(task, args, rlines, rerr, rto)
     if res["outcome"] is None:
         jlines, _, _ = run_claude([args.claude] + judge_argv(args, task, res), 300)
         res["outcome"] = judged_outcome(res, *read_verdict(jlines))
@@ -330,6 +386,8 @@ def cmd_prepare(args):
         os.makedirs(folder, exist_ok=True)
         for k, t in enumerate(tasks):
             _write_args(os.path.join(folder, f"{k:03}.args"), client_argv(args, t, args.mcp[r]))
+            if args.browser:
+                _write_args(os.path.join(folder, f"{k:03}.ref.args"), reference_argv(args, t, browser_mcp(args, folder, f"{r}-{k:03}")))
             with open(os.path.join(folder, f"{k:03}.task.json"), "w") as f:
                 json.dump(t, f)
     print(len(rounds))
@@ -357,6 +415,10 @@ def cmd_judges(args):
             res = client_result(task, args, lines, err, not any('"type": "result"' in l or '"type":"result"' in l
                                                                 for l in lines), None)
             res["outcome"] = first_outcome(res)
+            if res["outcome"] is None and os.path.exists(stem + ".ref.args"):
+                rlines = _read_lines(stem + ".ref.out")
+                res["reference"] = reference_of(task, args, rlines, "".join(_read_lines(stem + ".ref.err"))[-1500:],
+                                                not any('"type": "result"' in l or '"type":"result"' in l for l in rlines))
             with open(stem + ".res.json", "w") as f:
                 json.dump(res, f)
             if res["outcome"] is None:
@@ -445,6 +507,13 @@ def cmd_score(args):
         lines.append(f"| {r['id']} | {r['outcome']} | {'y' if r.get('needed_hands') else ''} | {r['tool_calls']} | "
                      f"{r['wall_s']:.0f} | {why.replace('|', '/')} | "
                      f"{txt[:110].replace('|', '/').replace(chr(10), ' ')} |")
+    stale = [r for r in rows if r.get("check_stale")]
+    if stale:
+        lines += ["", "#### checks the browser shows out of date", "",
+                  "The browser's answer just now disagrees with the check as written: a person reads the site and "
+                  "updates the check in bank.json (never the run).", ""]
+        lines += [f"- {r['id']}: check `{r['check']}`; the browser answered: "
+                  f"{str(((r.get('reference') or {}).get('answer') or {}).get('answer', ''))[:160]}" for r in stale]
     text = "\n".join(lines)
     print(text)
     if args.md:
@@ -496,6 +565,10 @@ def main(argv=None):
     left.add_argument("--slice")
     for p in (r, s, left, pr):
         p.add_argument("--bank", default=os.path.join(HERE, "bank.json"))
+    for p in (r, pr):
+        p.add_argument("--browser", default=os.environ.get("UNBROWSE_BROWSER"),
+                       help="the browser program: each task is done again with only its plain browser, and the judge "
+                       "holds the answer to what that browser found (default $UNBROWSE_BROWSER; none, no reference)")
     for p in (r, pr, jd, co):
         p.add_argument("--claude", default="claude")
         p.add_argument("--model", default="sonnet")

@@ -23,12 +23,14 @@ FAKE = textwrap.dedent(r'''
     args = sys.argv[1:]
     prompt = args[args.index("-p") + 1]
     is_client = "--mcp-config" in args
+    is_reference = is_client and "browser" in open(args[args.index("--mcp-config") + 1]).read() if is_client and os.path.exists(args[args.index("--mcp-config") + 1]) else False
     with open(os.environ["FAKE_LOG"], "a") as f:
-        f.write(json.dumps({"client": is_client, "prompt": prompt, "args": args}) + "\n")
+        config = json.load(open(args[args.index("--mcp-config") + 1])) if is_reference else None
+        f.write(json.dumps({"client": is_client and not is_reference, "reference": is_reference, "prompt": prompt, "args": args, "config": config}) + "\n")
     def say(ev):
         print(json.dumps(ev))
     if is_client:
-        sc = json.loads(os.environ["FAKE_CLIENT"])
+        sc = json.loads(os.environ["FAKE_REFERENCE"] if is_reference else os.environ["FAKE_CLIENT"])
         if sc.get("tool_text") is not None:
             say({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1",
                  "name": sc.get("tool", "mcp__unbrowse__unbrowse_do"), "input": {"url": "https://example.com"}}]}})
@@ -50,8 +52,11 @@ TASK = {"id": "u6:t1", "source": "unbrowse6", "url": "https://example.com/", "ta
 ANSWERED = {"status": "answered", "answer": "HTS 8507.60", "items": [], "source_url": "https://example.com/"}
 
 
-def judged(meets, finished=True):
-    return "```json\n" + json.dumps({"meets_check": meets, "finished": finished, "why": "w"}) + "\n```"
+REFERENCE = {"status": "answered", "answer": "HTS 8507.60.00, 3.4%", "items": [], "source_url": "https://example.com/"}
+
+
+def judged(meets, finished=True, **more):
+    return "```json\n" + json.dumps({"meets_check": meets, "finished": finished, "why": "w", **more}) + "\n```"
 
 
 class Fixture(unittest.TestCase):
@@ -66,12 +71,14 @@ class Fixture(unittest.TestCase):
         self.out = d / "results.jsonl"
         self.log = d / "calls.jsonl"
         os.environ["FAKE_LOG"] = str(self.log)
+        os.environ.pop("UNBROWSE_BROWSER", None)  # a reference runs only where a test names the browser
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_bank(self, client, judge_text=judged(True), ids="u6:t1", more=()):
+    def run_bank(self, client, judge_text=judged(True), ids="u6:t1", more=(), reference=None):
         os.environ["FAKE_CLIENT"] = json.dumps(client)
+        os.environ["FAKE_REFERENCE"] = json.dumps(reference or {"tool_text": "page", "answer": REFERENCE})
         os.environ["FAKE_JUDGE"] = judge_text
         run_gate.main(["run", "--mcp", "mcp.json", "--out", str(self.out), "--claude", str(self.claude),
                        "--bank", str(self.bank), "--ids", ids, "--jobs", "1", "--timeout", "60", *more])
@@ -79,6 +86,9 @@ class Fixture(unittest.TestCase):
 
     def calls(self):
         return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def judges(self):
+        return [c for c in self.calls() if not c["client"] and not c.get("reference")]
 
 
 
@@ -165,6 +175,80 @@ class Runner(Fixture):
         self.assertIn("--strict-mcp-config", args)
         for tool in ("Bash", "WebFetch", "WebSearch", "Read", "Write"):
             self.assertIn(tool, args[args.index("--disallowedTools") + 1].split(","))
+
+
+class TheBrowsersAnswer(Fixture):
+    """Lewis, 24 Nov 2026: "okay make it compare". Each task is done a second time with a plain browser and none of
+    the node's tools, and the judge holds the node's answer to what that browser saw, not to a check written once."""
+
+    BROWSER = ("--browser", "/x/agent-browser")
+
+    def test_each_task_is_also_done_in_a_plain_browser_with_none_of_the_nodes_tools(self):
+        self.run_bank({"tool_text": "rows", "answer": ANSWERED}, more=self.BROWSER)
+        refs = [c for c in self.calls() if c.get("reference")]
+        self.assertEqual(len(refs), 1)
+        args = refs[0]["args"]
+        self.assertEqual(args[args.index("--allowedTools") + 1], "mcp__browser")
+        config = refs[0]["config"]["mcpServers"]
+        self.assertEqual(list(config), ["browser"])
+        self.assertEqual(config["browser"]["command"], "/x/agent-browser")
+        self.assertEqual(config["browser"]["args"], ["mcp"])
+        self.assertNotIn("unbrowse", json.dumps(config).lower().replace("/x/agent-browser", ""))
+        self.assertIn("--strict-mcp-config", args)
+        for tool in ("Bash", "WebFetch", "WebSearch"):
+            self.assertIn(tool, args[args.index("--disallowedTools") + 1].split(","))
+        self.assertEqual(refs[0]["prompt"], [c for c in self.calls() if c["client"]][0]["prompt"], "the same task, word for word")
+
+    def test_the_judge_holds_the_answer_to_what_the_browser_saw(self):
+        res = self.run_bank({"tool_text": "rows", "answer": ANSWERED}, judged(True, agrees_with_browser=True), more=self.BROWSER)
+        prompt = self.judges()[0]["prompt"]
+        self.assertIn("HTS 8507.60.00, 3.4%", prompt, "the browser's answer is put to the judge")
+        self.assertIn("HTS 8507.60", prompt)
+        self.assertEqual(res["u6:t1"]["outcome"], "right")
+        self.assertEqual(res["u6:t1"]["reference"]["answer"]["answer"], "HTS 8507.60.00, 3.4%")
+        self.assertTrue(res["u6:t1"]["agrees_with_browser"])
+
+    def test_an_answer_the_browser_contradicts_is_wrong_whatever_the_check(self):
+        res = self.run_bank({"tool_text": "rows", "answer": ANSWERED}, judged(False, agrees_with_browser=False), more=self.BROWSER)
+        self.assertEqual(res["u6:t1"]["outcome"], "confidently_wrong")
+        self.assertFalse(res["u6:t1"]["agrees_with_browser"])
+
+    def test_a_check_the_browser_shows_out_of_date_is_listed_for_a_person_never_rewritten(self):
+        before = self.bank.read_text()
+        self.run_bank({"tool_text": "rows", "answer": ANSWERED}, judged(True, agrees_with_browser=True, check_stale=True), more=self.BROWSER)
+        self.assertEqual(self.bank.read_text(), before, "the bank's check is a person's to change")
+        md = pathlib.Path(self.tmp.name) / "score.md"
+        run_gate.main(["score", "--out", str(self.out), "--md", str(md), "--bank", str(self.bank)])
+        self.assertIn("checks the browser shows out of date", md.read_text())
+        self.assertIn("u6:t1", md.read_text().split("checks the browser shows out of date")[1])
+
+    def test_a_browser_that_was_walled_too_leaves_the_check_to_decide(self):
+        self.run_bank({"tool_text": "rows", "answer": ANSWERED}, more=self.BROWSER,
+                      reference={"tool_text": "captcha", "answer": {"status": "gate", "gate": {"kind": "bot"}}})
+        prompt = self.judges()[0]["prompt"]
+        self.assertIn("could not get the data", prompt)
+        self.assertIn("regex:8507\\.60", prompt)
+
+    def test_no_browser_named_runs_no_reference(self):
+        self.run_bank({"tool_text": "rows", "answer": ANSWERED})
+        self.assertEqual([c for c in self.calls() if c.get("reference")], [])
+
+    def test_the_ci_steps_run_the_reference_beside_the_client(self):
+        d = pathlib.Path(self.tmp.name) / "ci"
+        os.environ["FAKE_CLIENT"] = json.dumps({"tool_text": "rows", "answer": ANSWERED})
+        os.environ["FAKE_REFERENCE"] = json.dumps({"tool_text": "page", "answer": REFERENCE})
+        os.environ["FAKE_JUDGE"] = judged(True, agrees_with_browser=True)
+        run_gate.main(["prepare", "--dir", str(d), "--mcp", "m0.json", "--per", "5", "--bank", str(self.bank),
+                       "--claude", str(self.claude), *self.BROWSER])
+        names = sorted(p.name for p in (d / "round-0").glob("*.args"))
+        self.assertEqual(names, ["000.args", "000.ref.args", "001.args", "001.ref.args"])
+        TheCiSteps.run_folder(self, d / "round-0")
+        run_gate.main(["judges", "--dir", str(d), "--claude", str(self.claude)])
+        TheCiSteps.run_folder(self, d / "judge")
+        run_gate.main(["collect", "--dir", str(d), "--out", str(self.out), "--claude", str(self.claude)])
+        res = run_gate.load_results(str(self.out))
+        self.assertEqual({v["outcome"] for v in res.values()}, {"right"})
+        self.assertTrue(all("HTS 8507.60.00, 3.4%" in c["prompt"] for c in self.judges()))
 
 
 # A stand-in node: a process that holds `mb` MB, its pid in a file the way scratch-node.sh writes node.pid.
