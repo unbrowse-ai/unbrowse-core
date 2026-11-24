@@ -14,6 +14,7 @@ async fn a_walk_nobody_waits_for_ends_and_closes_its_browser() {
         url: "data:text/html,<title>A page</title><body>The page itself.</body>".into(),
         session: "stopped".into(),
         profile: Some(profile.path().to_string_lossy().into_owned()),
+        executable_path: std::env::var("SYSTEM_CHROME").ok().filter(|p| !p.is_empty()),
         settle_ms: 60_000,
         stop: Some(stop.clone()),
         ..Default::default()
@@ -27,7 +28,20 @@ async fn a_walk_nobody_waits_for_ends_and_closes_its_browser() {
     assert_eq!(walked.err().as_deref(), Some(STOPPED));
     // Its browser is gone: nothing still runs in its profile.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let ps = std::process::Command::new("ps").args(["-A", "-o", "command="]).output().unwrap();
-    let left = String::from_utf8_lossy(&ps.stdout).lines().filter(|l| l.contains(&*profile.path().to_string_lossy())).count();
-    assert_eq!(left, 0, "the walk's browser outlived it");
+    let name = profile.path().file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(running_with(&name), 0, "the walk's browser outlived it");
+}
+
+/// How many running processes name `needle` on their command line, asked of the system itself: `ps` has no Windows
+/// processes to list, so there it is Windows' own process table.
+fn running_with(needle: &str) -> usize {
+    #[cfg(windows)]
+    let listed = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }"])
+        .output()
+        .unwrap();
+    #[cfg(not(windows))]
+    let listed = std::process::Command::new("ps").args(["-A", "-o", "command="]).output().unwrap();
+    assert!(listed.status.success(), "the process list: {}", String::from_utf8_lossy(&listed.stderr));
+    String::from_utf8_lossy(&listed.stdout).lines().filter(|l| l.contains(needle)).count()
 }
