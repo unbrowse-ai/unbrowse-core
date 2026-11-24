@@ -5,6 +5,8 @@ Every test stands a fake CLI in for the real one, so nothing here calls a model:
 (`--format json`, the model, the prompt, the MCP servers, the permissions) and must enforce the turn and token
 caps itself, because dropping them would loosen a check rather than swap a product.
 """
+from __future__ import annotations
+
 import json
 import os
 import pathlib
@@ -25,10 +27,11 @@ def fake(directory: pathlib.Path, name: str, body: str) -> pathlib.Path:
     return path
 
 
-def run(env: dict, argv: list) -> subprocess.CompletedProcess:
+def run(env: dict, argv: list, cwd: pathlib.Path | None = None) -> subprocess.CompletedProcess:
     full = dict(os.environ, **env)
     full.pop("CLAUDE_BIN", None) if "CLAUDE_BIN" not in env else None
-    return subprocess.run([sys.executable, str(SCRIPT), *argv], env=full, capture_output=True, text=True)
+    return subprocess.run([sys.executable, str(SCRIPT), *argv], env=full, capture_output=True, text=True,
+                          cwd=str(cwd) if cwd else None)
 
 
 class ClaudeIsTheDefault(unittest.TestCase):
@@ -72,6 +75,7 @@ class OpencodeCarriesTheSameJob(unittest.TestCase):
                 ["-p", "review it", "--output-format", "json", "--strict-mcp-config", "--mcp-config", str(mcp),
                  "--tools", "Read,Grep", "--allowedTools", "Read,Grep", "--disallowedTools", "Bash,WebFetch",
                  "--max-turns", "40", "--max-budget-usd", "3", "--no-session-persistence", "--setting-sources", "project"],
+                cwd=d,
             )
             self.assertEqual(got.returncode, 0, got.stderr)
             argv = (d / "argv.txt").read_text().split("\n")
@@ -93,7 +97,7 @@ class OpencodeCarriesTheSameJob(unittest.TestCase):
             big = {"type": "step_finish", "part": {"tokens": {"input": 400_000, "output": 1_000, "cache": {"read": 0, "write": 0}}}}
             self.fake_opencode(d, [{"type": "text", "part": {"text": "working"}}, big])
             got = run({"AGENT_CLI": "opencode", "PATH": f"{d}:{os.environ['PATH']}", "GITHUB_WORKSPACE": str(d), "AGENT_MAX_TOKENS": "1000"},
-                      ["-p", "x", "--output-format", "json", "--max-budget-usd", "3"])
+                      ["-p", "x", "--output-format", "json", "--max-budget-usd", "3"], cwd=d)
             result = json.loads(got.stdout.strip().splitlines()[-1])
             self.assertTrue(result["is_error"])
             self.assertIn("token cap (1000 billed tokens)", result["result"])
@@ -108,7 +112,7 @@ class OpencodeCarriesTheSameJob(unittest.TestCase):
             path.write_text("#!/bin/sh\necho 'provider opencode-go is not configured' >&2\nexit 3\n")
             path.chmod(path.stat().st_mode | stat.S_IEXEC)
             got = run({"AGENT_CLI": "opencode", "PATH": f"{d}:{os.environ['PATH']}", "GITHUB_WORKSPACE": str(d)},
-                      ["-p", "x", "--output-format", "json"])
+                      ["-p", "x", "--output-format", "json"], cwd=d)
             self.assertIn("provider opencode-go is not configured", got.stderr, "the child's stderr reaches the log")
             result = json.loads(got.stdout.strip().splitlines()[-1])
             self.assertTrue(result["is_error"])
@@ -121,6 +125,200 @@ class OpencodeCarriesTheSameJob(unittest.TestCase):
             got = run({"AGENT_CLI": "opencode", "PATH": f"{d}:{os.environ['PATH']}"}, ["-p", "x", "--agents", "a.json"])
             self.assertNotEqual(got.returncode, 0)
             self.assertIn("--agents has no equivalent", got.stderr)
+
+
+class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
+    """The switch targets opencode 2.x: its permission rule list, its tool names, its events. A fake CLI stands in,
+    and the config it would read is kept before the wrapper takes it away, so the checks are read, not assumed."""
+
+    def fake_opencode(self, d: pathlib.Path, events: list, exit_code: int = 0) -> pathlib.Path:
+        argv, cwd, home, config = d / "argv.json", d / "cwd.txt", d / "home.txt", d / "config.json"
+        lines = "\\n".join(json.dumps(e).replace('"', '\\"') for e in events)
+        body = (f'python3 -c \'import json, sys; json.dump(sys.argv[1:], open("{argv}", "w"))\' "$@"\n'
+                f'pwd > "{cwd}"\nprintf "%s" "$HOME" > "{home}"\n'
+                f'[ -f opencode.json ] && cp opencode.json "{config}"\n'
+                f'printf "{lines}\\n"\nexit {exit_code}\n')
+        return fake(d, "opencode", body)
+
+    def argv(self, d: pathlib.Path) -> list:
+        return json.loads((d / "argv.json").read_text())
+
+    def env(self, d: pathlib.Path, **extra) -> dict:
+        return {"AGENT_CLI": "opencode", "PATH": f"{d}:{os.environ['PATH']}", "GITHUB_WORKSPACE": str(d), **extra}
+
+    def test_a_closed_allow_list_is_a_deny_all_with_the_named_tools_allowed(self):
+        """Claude's --allowedTools is a closed set. opencode 2.x reads ordered rules, last match wins, and its base
+        policy allows everything — so the closed set is a deny-all first, then the allows, or the check is loosened."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json",
+                                    "--allowedTools", "Read,Write,mcp__unbrowse__unbrowse_do,mcp__qa",
+                                    "--disallowedTools", "Bash,WebFetch,Read(/tmp/**)"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            cfg = json.loads((d / "config.json").read_text())
+            rules = cfg["permissions"]
+            self.assertEqual(rules[0], {"action": "*", "resource": "*", "effect": "deny"})
+            self.assertIn({"action": "read", "resource": "*", "effect": "allow"}, rules)
+            self.assertIn({"action": "edit", "resource": "*", "effect": "allow"}, rules, "write is the edit action in 2.x")
+            self.assertIn({"action": "unbrowse_unbrowse_do", "resource": "*", "effect": "allow"}, rules)
+            self.assertIn({"action": "qa_*", "resource": "*", "effect": "allow"}, rules, "a server prefix allows its tools")
+            self.assertIn({"action": "shell", "resource": "*", "effect": "deny"}, rules, "bash is shell in 2.x")
+            self.assertIn({"action": "read", "resource": "/tmp/*", "effect": "deny"}, rules)
+            self.assertLess(rules.index({"action": "shell", "resource": "*", "effect": "deny"}), len(rules))
+            self.assertNotIn("--auto", self.argv(d), "a restricted run is not auto-approved")
+
+    def test_a_tool_that_shares_an_action_does_not_take_the_allowed_sibling_with_it(self):
+        """2.x folds write/edit/patch into one `edit` action, and QA and the autofix allow Write while denying Edit
+        (in Claude they are two tools). Denying the shared action wholesale would make the allow meaningless, so a
+        sibling's allow governs it; a deny of a path still applies to that path."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--allowedTools", "Read,Write",
+                                    "--disallowedTools", "Edit,NotebookEdit,Write(/tmp/**)"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            rules = json.loads((d / "config.json").read_text())["permissions"]
+            self.assertIn({"action": "edit", "resource": "*", "effect": "allow"}, rules)
+            self.assertNotIn({"action": "edit", "resource": "*", "effect": "deny"}, rules,
+                             "a sibling tool's allow governs the shared action")
+            self.assertTrue(any(r == {"action": "edit", "resource": "/tmp/*", "effect": "deny"} for r in rules),
+                            "a deny with a path still applies")
+
+    def test_a_disallow_list_alone_denies_by_name_and_leaves_the_rest(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--disallowedTools", "Bash,Task,Skill"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            rules = json.loads((d / "config.json").read_text())["permissions"]
+            self.assertEqual(rules, [{"action": "shell", "resource": "*", "effect": "deny"},
+                                     {"action": "subagent", "resource": "*", "effect": "deny"},
+                                     {"action": "skill", "resource": "*", "effect": "deny"}])
+
+    def test_the_mcp_servers_are_the_shape_opencode_2_reads(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            mcp = d / "mcp.json"
+            mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": "/x/unb", "args": ["mcp"], "env": {"K": "V"}}}}))
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--mcp-config", str(mcp)], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            cfg = json.loads((d / "config.json").read_text())
+            self.assertEqual(cfg["mcp"], {"servers": {"unbrowse": {"type": "local", "command": ["/x/unb", "mcp"],
+                                                                   "environment": {"K": "V"}, "enabled": True}}})
+
+    def test_the_stream_carries_the_tool_events_and_the_init_the_readers_need(self):
+        """run_gate.py, tool_choice.py and skill_trigger.py read Claude-shaped events: assistant tool_use, user
+        tool_result, and a system/init naming the tools in hand. The wrapper answers in that shape either way."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            server = d / "mini_mcp.py"
+            server.write_text(
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    m = json.loads(line)\n"
+                "    if m.get('id') == 1:\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'mini', 'version': '0'}}}), flush=True)\n"
+                "    elif m.get('id') == 2:\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': 2, 'result': {'tools': [{'name': 'echo_answer', 'inputSchema': {'type': 'object'}}]}}), flush=True)\n")
+            mcp = d / "mcp.json"
+            mcp.write_text(json.dumps({"mcpServers": {"mini": {"command": sys.executable, "args": [str(server)]}}}))
+            self.fake_opencode(d, [
+                {"type": "step_start"},
+                {"type": "tool_use", "part": {"id": "call_1", "tool": "mini_echo_answer",
+                                              "state": {"status": "completed", "input": {"word": "banana"}, "output": "the answer is banana"}}},
+                {"type": "text", "part": {"text": "the answer is banana"}},
+                {"type": "step_finish", "part": {"tokens": {"input": 10, "output": 5}}},
+            ])
+            got = run(self.env(d), ["-p", "x", "--output-format", "stream-json", "--mcp-config", str(mcp),
+                                    "--allowedTools", "mcp__mini"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            events = [json.loads(line) for line in got.stdout.splitlines()]
+            init = next(e for e in events if e.get("type") == "system" and e.get("subtype") == "init")
+            self.assertIn("mcp__mini__echo_answer", init["tools"], "the init names the server's real tools, queried from it")
+            use = next(b for e in events if e.get("type") == "assistant"
+                       for b in e["message"]["content"] if b.get("type") == "tool_use")
+            self.assertEqual((use["id"], use["name"], use["input"]), ("call_1", "mcp__mini__echo_answer", {"word": "banana"}))
+            res = next(b for e in events if e.get("type") == "user"
+                       for b in e["message"]["content"] if b.get("type") == "tool_result")
+            self.assertEqual((res["tool_use_id"], res["content"], res["is_error"]), ("call_1", "the answer is banana", False))
+            self.assertEqual(events[-1]["type"], "result")
+
+    def test_a_bare_model_alias_is_claude_vocabulary_and_becomes_the_switchs_model(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d, AGENT_MODEL="opencode-go/deepseek-v4.1-flash"),
+                      ["-p", "x", "--output-format", "json", "--model", "sonnet"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            argv = self.argv(d)
+            self.assertEqual(argv[argv.index("-m") + 1], "opencode-go/deepseek-v4.1-flash")
+
+    def test_a_model_with_a_provider_is_carried_untouched(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--model", "anthropic/claude-x"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            argv = self.argv(d)
+            self.assertEqual(argv[argv.index("-m") + 1], "anthropic/claude-x")
+
+    def test_the_system_prompt_reaches_the_model(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "the task", "--output-format", "json", "--system-prompt", "the harness rules"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertIn("the harness rules\n\nthe task", self.argv(d))
+
+    def test_an_error_event_the_child_answers_with_is_not_dropped(self):
+        """opencode answers a refusal (a provider with no route, a bad credential) as a JSON error event. Dropping it
+        is how a switch fails silently: the words reach the log and the answer."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "error", "error": {"type": "provider.auth", "message": "Invalid credential"}}], exit_code=1)
+            got = run(self.env(d), ["-p", "x", "--output-format", "json"], cwd=d)
+            self.assertEqual(got.returncode, 1)
+            self.assertIn("Invalid credential", got.stderr)
+            result = json.loads(got.stdout.strip().splitlines()[-1])
+            self.assertTrue(result["is_error"])
+            self.assertIn("Invalid credential", " ".join(result["agent_cli"]["said"]))
+
+    def test_the_stop_reason_reaches_the_log_even_when_stdout_is_a_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            big = {"type": "step_finish", "part": {"tokens": {"input": 400_000, "output": 1_000}}}
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "working"}}, big])
+            got = run(self.env(d, AGENT_MAX_TOKENS="1000"), ["-p", "x", "--output-format", "json", "--max-budget-usd", "3"], cwd=d)
+            self.assertEqual(got.returncode, 1)
+            self.assertIn("stopped at the token cap", got.stderr)
+
+    def test_the_workspace_is_the_callers_directory(self):
+        """The skill sessions cd into a project of their own before asking; the config and the child's cwd belong
+        there, not in GITHUB_WORKSPACE, or the skills are not the ones the session reads."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--allowedTools", "Skill"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(os.path.realpath((d / "cwd.txt").read_text().strip()), os.path.realpath(d))
+            self.assertTrue((d / "config.json").exists(), "the config was written where the child runs")
+
+    def test_strict_mcp_config_gives_the_child_a_home_of_its_own(self):
+        """--strict-mcp-config means only the servers given: the global config's servers, skills and plugins must not
+        leak in, so the child runs under a home of its own. Without the flag the caller's home is kept."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--strict-mcp-config"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            home = (d / "home.txt").read_text()
+            self.assertNotEqual(home, os.environ["HOME"])
+            self.assertFalse(pathlib.Path(home).exists(), "the scratch home is taken away again")
+            got = run(self.env(d), ["-p", "x", "--output-format", "json"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
 
 
 if __name__ == "__main__":
