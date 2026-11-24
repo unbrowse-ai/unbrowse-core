@@ -31,13 +31,14 @@ def gh(args):
 
 def pull_for_run(run_id, repo, gh=gh):
     """The pull request a workflow run belongs to: named by the run, else found by its head commit."""
-    run = json.loads(gh(["run", "view", str(run_id), "-R", repo, "--json", "event,headSha,headBranch,pullRequests"]))
+    # The REST run carries `pull_requests`; `gh run view --json` has no such field and refuses the whole ask.
+    run = json.loads(gh(["api", f"repos/{repo}/actions/runs/{run_id}"]))
     if run.get("event") != "pull_request":
         return None, "the run is not a pull request's"
-    named = run.get("pullRequests") or []
+    named = run.get("pull_requests") or []
     if named:
         return named[0]["number"], None
-    found = json.loads(gh(["api", f"repos/{repo}/commits/{run['headSha']}/pulls"]))
+    found = json.loads(gh(["api", f"repos/{repo}/commits/{run['head_sha']}/pulls"]))
     return (found[0]["number"], None) if found else (None, "no pull request names the run's commit")
 
 
