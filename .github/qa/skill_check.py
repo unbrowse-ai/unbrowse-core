@@ -6,9 +6,11 @@ A skill is read by an agent that will act on every word of it, so what it names 
   it trigger: 50 to 1024 characters);
 - every file it links or names (`[x](references/a.md)`, `scripts/unbrowse-verify`) is there;
 - every node tool it names (`unbrowse_do`, ...) is one the node lists now (`--tools`, the tools.json mcp_check.py
-  writes from a running node). A renamed or removed tool leaves the skill teaching a call that fails.
+  writes from a running node, given again for each list a client can be shown: a relay that asked for route tools,
+  `tools-route-tools.json`, is shown two tools more). A renamed or removed tool leaves the skill teaching a call that
+  fails.
 
-    python3 .github/qa/skill_check.py [--skills skills] [--tools <out>/tools.json] --out <folder>
+    python3 .github/qa/skill_check.py [--skills skills] [--tools <out>/tools.json ...] --out <folder>
 
 Writes <folder>/skill-check.json and skill-check.md. Exits 1 on any problem.
 """
@@ -61,10 +63,11 @@ def check(skill_dir, tools):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--skills", type=Path, default=ROOT / "skills")
-    parser.add_argument("--tools", type=Path, help="tools.json from mcp_check.py; without it tool names aren't checked")
+    parser.add_argument("--tools", type=Path, action="append", default=[], help="tools.json from mcp_check.py, again for each list a client can be shown; without one tool names aren't checked")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    tools = {t["name"] for t in json.loads(args.tools.read_text())} if args.tools and args.tools.exists() else None
+    lists = [p for p in args.tools if p.exists()]
+    tools = {t["name"] for p in lists for t in json.loads(p.read_text())} if lists else None
     results = [check(d, tools) for d in sorted(p.parent for p in args.skills.glob("*/SKILL.md"))]
     result = {"pass": bool(results) and all(r["pass"] for r in results), "tools_checked": tools is not None, "skills": results}
     lines = [f"**Skill check: {'pass' if result['pass'] else 'fail'}.** {sum(r['pass'] for r in results)} of {len(results)} skills sound"

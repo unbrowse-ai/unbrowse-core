@@ -186,6 +186,18 @@ after(() => server.close());
 const node = () => new UnbrowseNode({ token: TOKEN, baseUrl: base + "/" });
 const last = () => seen[seen.length - 1];
 
+test("tools() and run() send what they were given and nothing else", async () => {
+  const n = node();
+  for (const [opts, body] of [[{ query: "duty" }, { query: "duty" }], [{ name: "hts__search_aaaaaa" }, { name: "hts__search_aaaaaa" }], [{ code: "(t) => t.length" }, { code: "(t) => t.length" }]]) {
+    await n.tools(opts).catch(() => {});
+    assert.deepEqual(last().body, body);
+  }
+  await n.run("async () => 1").catch(() => {});
+  assert.deepEqual(last().body, { code: "async () => 1" });
+  await n.run("async () => 2", { timeoutMs: 9000 }).catch(() => {});
+  assert.deepEqual(last().body, { code: "async () => 2", timeout_ms: 9000 });
+});
+
 test("reads the token and address from the environment", async () => {
   process.env.UNBROWSE_NODE = base;
   process.env.UNBROWSE_AGENT_TOKEN = TOKEN;

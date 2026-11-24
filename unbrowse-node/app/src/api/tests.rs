@@ -5912,5 +5912,12 @@ fn code_finds_the_route_tools_and_chains_them_in_the_sandbox() {
     assert!(failed && none.to_string().contains("no tool nothing_here_000000"), "{none}");
     let (walled, failed) = call("unbrowse_run", json!({ "code": "async () => unbrowse.browse({ do: ['open', 'https://example.com'] })" }));
     assert!(failed && walled.to_string().contains("no tool browse"), "a run drives no browser: {walled}");
+    let (searched, failed) = call("unbrowse_run", json!({ "code": "async () => (await unbrowse.search({ query: 'search the items' })).routes.length" }));
+    assert!(!failed && searched["value"] == json!(1) && searched["calls"] == json!(["search"]), "code reaches the node's own search: {searched}");
+    let (empty, failed) = call("unbrowse_run", json!({ "code": " " }));
+    assert!(failed && empty.to_string().contains("needs code"), "{empty}");
+    let (unknown, failed) = call("unbrowse_tools", json!({ "name": "shop_example__nothing_000000" }));
+    assert!(failed && unknown.to_string().contains("no tool shop_example__nothing_000000"), "{unknown}");
+    assert_eq!(super::route_tools::found(&super::route_tools::kept(), "search the items", 1).len(), 1, "a search answers with no more than it was asked for");
     let _ = std::fs::remove_dir_all(&home);
 }
