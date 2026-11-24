@@ -3070,7 +3070,7 @@ mod tests {
         // the entry live moments ago, which it would take for LIVE_FOR: it hears of the delist and reads the chain at
         // once instead, and drops the copy within seconds. Its next call sends the shop nothing.
         let t = std::time::Instant::now();
-        a.on(|n| async move { crate::delist_route(&n, "route-items".into()).await.unwrap() });
+        a.on(|n| async move { crate::listing::owner::delist(&n, "route-items".into()).await.unwrap() });
         let dropped = {
             let entry = entry.clone();
             d.on(move |_| async move {

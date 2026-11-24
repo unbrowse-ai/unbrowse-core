@@ -189,11 +189,11 @@ fn a_remote_key_is_made_for_the_gateway_the_remote_is_on_and_revoked_with_one_wo
     assert_eq!(run(&[]), 0, "on: says where the node is");
     assert_eq!(run(&["sign-in"]), 0);
     assert_eq!(run(&["key", "Phone"]), 0);
-    let live = live_keys("gateway.example");
+    let live = agents::live_through(Some("gateway.example"));
     assert_eq!(live.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), vec!["Phone"]);
     assert!(peer_keys().is_empty(), "a remote key isn't a peer key");
     assert_eq!(run(&["revoke"]), 0);
-    assert!(live_keys("gateway.example").is_empty());
+    assert!(agents::live_through(Some("gateway.example")).is_empty());
     assert_eq!(run(&["off"]), 0);
     assert!(!Remote::load().on);
     assert_eq!(run(&[]), 0, "off, with its address kept");
@@ -210,12 +210,12 @@ fn a_clean_home_becomes_a_public_peer_with_one_key_of_its_own() {
     assert!(r.on && r.public);
     let s = store::load_settings();
     assert!(s.headless_only && !s.fetch_browser && !s.shared_mint, "a public peer never opens a browser");
-    let own = live_keys("public@gateway.example");
+    let own = agents::live_through(Some("public@gateway.example"));
     assert_eq!(own.len(), 1);
     assert_eq!(own[0].name, "Public callers");
     assert_eq!(run(&[]), 0);
     assert_eq!(run(&["public"]), 0);
-    assert_eq!(live_keys("public@gateway.example").len(), 1, "no second key");
+    assert_eq!(agents::live_through(Some("public@gateway.example")).len(), 1, "no second key");
     assert_eq!(run(&["key"]), 1, "a public peer takes no remote keys");
 }
 

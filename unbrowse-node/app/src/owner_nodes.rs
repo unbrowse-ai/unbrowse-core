@@ -111,7 +111,7 @@ pub async fn grant(node: St<'_>) -> Result<Grant, String> {
     follow(node).await;
     let d = node.chain.deployed()?;
     let mut calls = Vec::new();
-    for a in agents::list().into_iter().filter(|a| !a.revoked && a.expires > store::now()) {
+    for a in agents::live() {
         let agent: Address = a.address.parse().map_err(|_| format!("{}'s address doesn't read", a.name))?;
         if covers(chain::grant_of(&node.chain, w, agent).await?, a.cap_usdc, a.expires) {
             continue;
@@ -165,7 +165,7 @@ pub const RENEW_BEFORE_SECS: u64 = agents::RENEW_BEFORE_SECS;
 pub async fn page_grants(node: St<'_>, wallet: Option<Address>) -> Vec<link::PageGrant> {
     let Ok(d) = node.chain.deployed() else { return vec![] };
     let mut out = Vec::new();
-    for a in agents::list().into_iter().filter(|a| !a.revoked && a.expires > store::now()) {
+    for a in agents::live() {
         let Ok(agent) = a.address.parse::<Address>() else { continue };
         if let Some(w) = wallet {
             if chain::grant_of(&node.chain, w, agent).await.is_ok_and(|g| covers(g, a.cap_usdc, a.expires)) {
@@ -183,7 +183,7 @@ pub async fn page_grants(node: St<'_>, wallet: Option<Address>) -> Vec<link::Pag
 async fn renew_due(node: St<'_>, w: Address) -> Option<u64> {
     let now = store::now();
     let mut soonest = None;
-    for a in agents::list().into_iter().filter(|a| !a.revoked && a.expires > now) {
+    for a in agents::live() {
         let Ok(agent) = a.address.parse::<Address>() else { continue };
         if let Ok(Some((_, e))) = chain::grant_of(&node.chain, w, agent).await {
             if e != 0 && e < now + RENEW_BEFORE_SECS {

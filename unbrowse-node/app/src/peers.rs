@@ -304,12 +304,28 @@ pub(crate) struct PeerKey {
     key: String,
 }
 
+impl PeerKey {
+    fn keypair(&self) -> Option<Keypair> {
+        hex::decode(&self.key).ok().and_then(|b| Keypair::from_protobuf_encoding(&b).ok())
+    }
+}
+
+fn peer_key_path() -> std::path::PathBuf {
+    store::home().join("peer-key.json")
+}
+
+/// The key the node last kept on the peer network, whatever slot it was placed for: the one reader of `peer-key.json`
+/// for the remote, which takes it so its URL names the same peer ID.
+pub(crate) fn saved_keypair() -> Option<Keypair> {
+    store::read_json::<PeerKey>(&peer_key_path(), &unbrowse_files::PEER_KEY).keypair()
+}
+
 /// The key for this identity's slot: the saved one if it still sits there, else a new one, ground once.
 fn key_for(identity: &str, anchor: [u8; 32], bits: u32) -> Result<Keypair, String> {
-    let path = store::home().join("peer-key.json");
+    let path = peer_key_path();
     let saved: PeerKey = store::read_json(&path, &unbrowse_files::PEER_KEY);
     if saved.identity == identity && saved.anchor == hex::encode(anchor) && saved.index == INDEX && saved.bits == bits {
-        if let Some(k) = hex::decode(&saved.key).ok().and_then(|b| Keypair::from_protobuf_encoding(&b).ok()) {
+        if let Some(k) = saved.keypair() {
             if unbrowse_net::placed(&k.public().to_peer_id(), identity, &anchor, INDEX, bits) {
                 return Ok(k);
             }
@@ -987,7 +1003,7 @@ mod tests {
         // Learned after a went on the network: listing needs that (R1.35), and a wallet linked to a changes nothing.
         crate::testchain::sign_in(&a);
         store::save_route(&store::Route { local: Some(false), ..route.clone() }).unwrap();
-        crate::list_route(&a, "route-flights".into()).await.expect("a lists its route");
+        crate::listing::owner::list(&a, "route-flights".into()).await.expect("a lists its route");
         let body = crate::recipe::canonical(&crate::recipe::of_route(&route).unwrap());
         let content_id = crate::recipe::content_id(&body);
         assert_eq!(crate::recipe::load_body(&content_id).as_deref(), Some(body.as_slice()), "a keeps the body it lists, to serve it");
@@ -1059,7 +1075,7 @@ mod tests {
         assert!(store::load_held().is_empty(), "b drops its held routes");
 
         // Once a delists, its listing no longer checks.
-        crate::delist_route(&a, "route-flights".into()).await.unwrap();
+        crate::listing::owner::delist(&a, "route-flights".into()).await.unwrap();
         assert!(listing::verify(&b.chain, &v.proven).await.unwrap_err().contains("delisted"));
         let _ = std::fs::remove_dir_all(&scratch);
     }

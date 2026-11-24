@@ -582,7 +582,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || list(r("Agent")),
         sdk_ts: "agents",
         sdk_py: "agents_list",
-        run: |_, _| Box::pin(async move { out(agents_list()) }),
+        run: |_, _| Box::pin(async move { out(agents::list()) }),
     },
     OwnerCommand {
         name: "agent_create",
@@ -601,7 +601,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| {
             Box::pin(async move {
                 let cap = arg::<Option<f64>>(a, "cap_usdc")?.or(arg::<Option<f64>>(a, "cap_unb")?).ok_or_else(|| OwnerError::Failed("cap_usdc: the key's cap a day, in USDC".into()))?;
-                out(agent_create(node, arg(a, "name")?, cap, arg(a, "days")?).await?)
+                out(agents::owner::create(node, arg(a, "name")?, cap, arg(a, "days")?).await?)
             })
         },
     },
@@ -664,7 +664,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("Agent"),
         sdk_ts: "revokeAgent",
         sdk_py: "agent_revoke",
-        run: |node, a| Box::pin(async move { out(agent_revoke(node, arg(a, "index")?).await?) }),
+        run: |node, a| Box::pin(async move { out(agents::owner::revoke(node, arg(a, "index")?).await?) }),
     },
     OwnerCommand {
         name: "card_limit",
@@ -709,7 +709,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("Agent"),
         sdk_ts: "setAgentCap",
         sdk_py: "agent_set_cap",
-        run: |node, a| Box::pin(async move { out(agent_set_cap(node, arg(a, "index")?, arg(a, "cap_usdc")?)?) }),
+        run: |node, a| Box::pin(async move { out(agents::owner::set_cap(node, arg(a, "index")?, arg(a, "cap_usdc")?)?) }),
     },
     OwnerCommand {
         name: "wallet_grant",
@@ -773,7 +773,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || list(r("VaultLogin")),
         sdk_ts: "vaultList",
         sdk_py: "vault_list",
-        run: |_, _| Box::pin(async move { out(vault_list()) }),
+        run: |_, _| Box::pin(async move { out(vault::list()) }),
     },
     OwnerCommand {
         name: "vault_add",
@@ -786,7 +786,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("VaultLogin"),
         sdk_ts: "vaultAdd",
         sdk_py: "vault_add",
-        run: |node, a| Box::pin(async move { out(vault_add(node, arg(a, "site")?, arg(a, "account")?, arg(a, "kind")?, arg(a, "password")?)?) }),
+        run: |node, a| Box::pin(async move { out(vault::owner::add(node, arg(a, "site")?, arg(a, "account")?, arg(a, "kind")?, arg(a, "password")?)?) }),
     },
     OwnerCommand {
         name: "vault_remove",
@@ -795,7 +795,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: nothing,
         sdk_ts: "vaultRemove",
         sdk_py: "vault_remove",
-        run: |node, a| Box::pin(async move { out(vault_remove(node, arg(a, "site")?, arg(a, "account")?)?) }),
+        run: |node, a| Box::pin(async move { out(vault::owner::remove(node, arg(a, "site")?, arg(a, "account")?)?) }),
     },
     OwnerCommand {
         name: "vault_reveal",
@@ -804,7 +804,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: s,
         sdk_ts: "vaultReveal",
         sdk_py: "vault_reveal",
-        run: |node, a| Box::pin(async move { out(vault_reveal(node, arg(a, "site")?, arg(a, "account")?)?) }),
+        run: |node, a| Box::pin(async move { out(vault::owner::reveal(node, arg(a, "site")?, arg(a, "account")?)?) }),
     },
     OwnerCommand {
         name: "vault_rotate",
@@ -813,7 +813,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("VaultLogin"),
         sdk_ts: "vaultRotate",
         sdk_py: "vault_rotate",
-        run: |_, a| Box::pin(async move { out(vault_rotate(arg(a, "site")?, arg(a, "account")?)?) }),
+        run: |_, a| Box::pin(async move { out(vault::rotate(&arg::<String>(a, "site")?, &arg::<String>(a, "account")?)?) }),
     },
     OwnerCommand {
         name: "vault_code",
@@ -824,7 +824,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_py: "vault_code",
         run: |node, a| {
             Box::pin(async move {
-                out(vault::set_code(&node_vault(node)?, &arg::<String>(a, "site")?, &arg::<String>(a, "account")?, &arg::<String>(a, "key")?, "You")?)
+                out(vault::set_code(&vault::owner::keep(node)?, &arg::<String>(a, "site")?, &arg::<String>(a, "account")?, &arg::<String>(a, "key")?, "You")?)
             })
         },
     },
@@ -835,7 +835,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("VaultImport"),
         sdk_ts: "vaultImport",
         sdk_py: "vault_import",
-        run: |node, a| Box::pin(async move { out(vault_import(node, arg(a, "csv")?).await?) }),
+        run: |node, a| Box::pin(async move { out(vault::owner::import(node, arg(a, "csv")?).await?) }),
     },
     OwnerCommand {
         name: "vault_cards",
@@ -858,7 +858,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
                 let label = arg::<String>(a, "label")?;
                 let (number, expiry, name) = (needed_secret(a, "number")?, needed_secret(a, "expiry")?, needed_secret(a, "name")?);
                 let cvv = secret_arg(a, "cvv")?;
-                out(vault_card_add(node, &label, &number, &expiry, cvv.as_ref().map(|c| c.as_str()), &name)?)
+                out(vault::owner::card_add(node, &label, &number, &expiry, cvv.as_ref().map(|c| c.as_str()), &name)?)
             })
         },
     },
@@ -872,7 +872,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| {
             Box::pin(async move {
                 let card = arg::<String>(a, "card")?;
-                out(vault::remove_card(&node_vault(node)?, &card, "You")?)
+                out(vault::remove_card(&vault::owner::keep(node)?, &card, "You")?)
             })
         },
     },
@@ -996,7 +996,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("ChainStatus"),
         sdk_ts: "chainStatus",
         sdk_py: "chain_status",
-        run: |node, _| Box::pin(async move { out(chain_status(node)) }),
+        run: |node, _| Box::pin(async move { out(chain::owner::status(node)) }),
     },
     OwnerCommand {
         name: "wallet",
@@ -1005,7 +1005,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("Wallet"),
         sdk_ts: "wallet",
         sdk_py: "wallet",
-        run: |node, _| Box::pin(async move { out(wallet(node).await?) }),
+        run: |node, _| Box::pin(async move { out(chain::owner::wallet(node).await?) }),
     },
     OwnerCommand {
         name: "faucet",
@@ -1014,7 +1014,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: tx,
         sdk_ts: "faucet",
         sdk_py: "faucet",
-        run: |node, a| Box::pin(async move { out(faucet(node, arg(a, "amount")?).await?) }),
+        run: |node, a| Box::pin(async move { out(chain::owner::faucet(node, arg(a, "amount")?).await?) }),
     },
     OwnerCommand {
         name: "deposit",
@@ -1023,7 +1023,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: tx,
         sdk_ts: "deposit",
         sdk_py: "deposit",
-        run: |node, a| Box::pin(async move { out(deposit(node, arg(a, "amount")?).await?) }),
+        run: |node, a| Box::pin(async move { out(chain::owner::deposit(node, arg(a, "amount")?).await?) }),
     },
     OwnerCommand {
         name: "request_withdraw",
@@ -1032,7 +1032,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: tx,
         sdk_ts: "requestWithdraw",
         sdk_py: "request_withdraw",
-        run: |node, a| Box::pin(async move { out(request_withdraw(node, arg(a, "amount")?).await?) }),
+        run: |node, a| Box::pin(async move { out(chain::owner::request_withdraw(node, arg(a, "amount")?).await?) }),
     },
     OwnerCommand {
         name: "withdraw",
@@ -1041,7 +1041,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: tx,
         sdk_ts: "withdraw",
         sdk_py: "withdraw",
-        run: |node, _| Box::pin(async move { out(withdraw(node).await?) }),
+        run: |node, _| Box::pin(async move { out(chain::owner::withdraw(node).await?) }),
     },
     OwnerCommand {
         name: "chain_kept",
@@ -1071,7 +1071,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: tx,
         sdk_ts: "walletSend",
         sdk_py: "wallet_send",
-        run: |node, a| Box::pin(async move { out(wallet_send(node, arg(a, "to")?, arg(a, "amount")?).await?) }),
+        run: |node, a| Box::pin(async move { out(chain::owner::send(node, arg(a, "to")?, arg(a, "amount")?).await?) }),
     },
     OwnerCommand {
         name: "earnings",
@@ -1115,7 +1115,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("CoinDone"),
         sdk_ts: "coinLaunch",
         sdk_py: "coin_launch",
-        run: |node, a| Box::pin(async move { out(coin_done(node, chain::coins::launch(&node.chain, node.key()?, entry_arg(a, "entry")?, arg(a, "unb")?).await).await?) }),
+        run: |node, a| Box::pin(async move { out(chain::owner::coin_done(node, chain::coins::launch(&node.chain, node.key()?, chain::owner::entry_arg(a, "entry")?, arg(a, "unb")?).await).await?) }),
     },
     OwnerCommand {
         name: "coin_buy",
@@ -1124,7 +1124,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("CoinDone"),
         sdk_ts: "coinBuy",
         sdk_py: "coin_buy",
-        run: |node, a| Box::pin(async move { out(coin_done(node, chain::coins::buy(&node.chain, node.key()?, entry_arg(a, "entry")?, arg(a, "unb")?).await).await?) }),
+        run: |node, a| Box::pin(async move { out(chain::owner::coin_done(node, chain::coins::buy(&node.chain, node.key()?, chain::owner::entry_arg(a, "entry")?, arg(a, "unb")?).await).await?) }),
     },
     OwnerCommand {
         name: "coin_sell",
@@ -1133,7 +1133,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("CoinDone"),
         sdk_ts: "coinSell",
         sdk_py: "coin_sell",
-        run: |node, a| Box::pin(async move { out(coin_done(node, chain::coins::sell(&node.chain, node.key()?, entry_arg(a, "entry")?, arg(a, "coins")?).await).await?) }),
+        run: |node, a| Box::pin(async move { out(chain::owner::coin_done(node, chain::coins::sell(&node.chain, node.key()?, chain::owner::entry_arg(a, "entry")?, arg(a, "coins")?).await).await?) }),
     },
     OwnerCommand {
         name: "coin_stake",
@@ -1145,7 +1145,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| {
             Box::pin(async move {
                 let delay = arg::<Option<u64>>(a, "delay")?.unwrap_or(crate::rank::coin::DEFAULT_EXIT_DELAY);
-                out(coin_done(node, chain::coins::stake(&node.chain, node.key()?, entry_arg(a, "entry")?, arg(a, "coins")?, delay).await).await?)
+                out(chain::owner::coin_done(node, chain::coins::stake(&node.chain, node.key()?, chain::owner::entry_arg(a, "entry")?, arg(a, "coins")?, delay).await).await?)
             })
         },
     },
@@ -1156,7 +1156,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("CoinDone"),
         sdk_ts: "coinUnstake",
         sdk_py: "coin_unstake",
-        run: |node, a| Box::pin(async move { out(coin_done(node, chain::coins::request_unstake(&node.chain, node.key()?, entry_arg(a, "entry")?, arg(a, "delay")?, arg(a, "coins")?).await).await?) }),
+        run: |node, a| Box::pin(async move { out(chain::owner::coin_done(node, chain::coins::request_unstake(&node.chain, node.key()?, chain::owner::entry_arg(a, "entry")?, arg(a, "delay")?, arg(a, "coins")?).await).await?) }),
     },
     OwnerCommand {
         name: "coin_withdraw",
@@ -1165,7 +1165,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("CoinDone"),
         sdk_ts: "coinWithdraw",
         sdk_py: "coin_withdraw",
-        run: |node, a| Box::pin(async move { out(coin_done(node, chain::coins::withdraw_coins(&node.chain, node.key()?, entry_arg(a, "entry")?, arg(a, "delay")?).await).await?) }),
+        run: |node, a| Box::pin(async move { out(chain::owner::coin_done(node, chain::coins::withdraw_coins(&node.chain, node.key()?, chain::owner::entry_arg(a, "entry")?, arg(a, "delay")?).await).await?) }),
     },
     OwnerCommand {
         name: "coin_claim",
@@ -1174,7 +1174,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("CoinDone"),
         sdk_ts: "coinClaim",
         sdk_py: "coin_claim",
-        run: |node, a| Box::pin(async move { out(coin_done(node, chain::coins::claim_earned(&node.chain, node.key()?, entry_arg(a, "entry")?).await).await?) }),
+        run: |node, a| Box::pin(async move { out(chain::owner::coin_done(node, chain::coins::claim_earned(&node.chain, node.key()?, chain::owner::entry_arg(a, "entry")?).await).await?) }),
     },
     OwnerCommand {
         name: "coin_fetch_delay",
@@ -1186,7 +1186,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| {
             Box::pin(async move {
                 let tx = match arg::<Option<u64>>(a, "delay")? {
-                    Some(d) => Some(done(node, chain::coins::set_fetch_delay(&node.chain, node.key()?, d).await).await?),
+                    Some(d) => Some(chain::owner::done(node, chain::coins::set_fetch_delay(&node.chain, node.key()?, d).await).await?),
                     None => None,
                 };
                 out(json!({ "delay": chain::coins::fetch_delay(&node.chain, node.key()?).await?, "tx": tx }))
@@ -1203,8 +1203,8 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| {
             Box::pin(async move {
                 let set = match arg::<Option<u32>>(a, "bps")? {
-                    Some(bps) => set_coin_dev_buy(bps)?,
-                    None => DevBuy { bps: store::load_settings().coin_dev_buy_bps },
+                    Some(bps) => chain::owner::set_coin_dev_buy(bps)?,
+                    None => chain::owner::DevBuy { bps: store::load_settings().coin_dev_buy_bps },
                 };
                 node.events.emit("activity", ());
                 out(set)
@@ -1244,7 +1244,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: nothing,
         sdk_ts: "advanceDay",
         sdk_py: "advance_day",
-        run: |node, _| Box::pin(async move { out(advance_day(node).await?) }),
+        run: |node, _| Box::pin(async move { out(chain::owner::advance_day(node).await?) }),
     },
     OwnerCommand {
         name: "list_route",
@@ -1253,7 +1253,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("KeptRoute"),
         sdk_ts: "listRoute",
         sdk_py: "list_route",
-        run: |node, a| Box::pin(async move { out(list_route(node, arg(a, "id")?).await?.shown()) }),
+        run: |node, a| Box::pin(async move { out(listing::owner::list(node, arg(a, "id")?).await?.shown()) }),
     },
     OwnerCommand {
         name: "set_pricing",
@@ -1262,7 +1262,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("Pricing"),
         sdk_ts: "setPricing",
         sdk_py: "set_pricing",
-        run: |node, a| Box::pin(async move { out(set_pricing(node, arg(a, "fee")?, arg(a, "auto")?, arg(a, "floor")?, arg(a, "ceiling")?).await?) }),
+        run: |node, a| Box::pin(async move { out(listing::owner::set_pricing(node, arg(a, "fee")?, arg(a, "auto")?, arg(a, "floor")?, arg(a, "ceiling")?).await?) }),
     },
     OwnerCommand {
         name: "delist_route",
@@ -1271,7 +1271,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("KeptRoute"),
         sdk_ts: "delistRoute",
         sdk_py: "delist_route",
-        run: |node, a| Box::pin(async move { out(delist_route(node, arg(a, "id")?).await?.shown()) }),
+        run: |node, a| Box::pin(async move { out(listing::owner::delist(node, arg(a, "id")?).await?.shown()) }),
     },
     OwnerCommand {
         name: "routes_on_chain",
@@ -1280,7 +1280,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || list(r("RouteChain")),
         sdk_ts: "routesOnChain",
         sdk_py: "routes_on_chain",
-        run: |node, _| Box::pin(async move { out(routes_on_chain(node).await?) }),
+        run: |node, _| Box::pin(async move { out(chain::owner::routes_on_chain(node).await?) }),
     },
     OwnerCommand {
         name: "agents_spend",
@@ -1289,7 +1289,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || list(r("AgentSpend")),
         sdk_ts: "agentsSpend",
         sdk_py: "agents_spend",
-        run: |node, _| Box::pin(async move { out(agents_spend(node).await?) }),
+        run: |node, _| Box::pin(async move { out(chain::owner::agents_spend(node).await?) }),
     },
     OwnerCommand {
         name: "claim_now",
@@ -1298,7 +1298,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || json!({ "type": "integer" }),
         sdk_ts: "claimNow",
         sdk_py: "claim_now",
-        run: |node, _| Box::pin(async move { out(claim_now(node).await?) }),
+        run: |node, _| Box::pin(async move { out(chain::owner::claim_now(node).await?) }),
     },
     OwnerCommand {
         name: "board",
@@ -1307,7 +1307,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || list(r("BoardRow")),
         sdk_ts: "board",
         sdk_py: "board",
-        run: |node, _| Box::pin(async move { out(board(node).await?) }),
+        run: |node, _| Box::pin(async move { out(chain::owner::board(node).await?) }),
     },
     OwnerCommand {
         name: "entries",
@@ -1403,7 +1403,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("BountyDone"),
         sdk_ts: "bountyConfirm",
         sdk_py: "bounty_confirm",
-        run: |node, a| Box::pin(async move { out(bounty::confirm(node, arg(a, "id")?, entry_arg(a, "entry")?).await?) }),
+        run: |node, a| Box::pin(async move { out(bounty::confirm(node, arg(a, "id")?, chain::owner::entry_arg(a, "entry")?).await?) }),
     },
     OwnerCommand {
         name: "bounty_settle",
@@ -1421,7 +1421,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("BountyDone"),
         sdk_ts: "bountyRelease",
         sdk_py: "bounty_release",
-        run: |node, a| Box::pin(async move { out(bounty::release(node, arg(a, "id")?, entry_arg(a, "entry")?).await?) }),
+        run: |node, a| Box::pin(async move { out(bounty::release(node, arg(a, "id")?, chain::owner::entry_arg(a, "entry")?).await?) }),
     },
     OwnerCommand {
         name: "bounty_refund",
@@ -1746,7 +1746,7 @@ mod tests {
         assert_eq!(crate::vault::limit_site("checkout.pay.shop.co.uk").unwrap(), "shop.co.uk");
     }
 
-    /// Audit 1118 M11: a coin bought, sold or launched spends or parts with the wallet's own value, as `wallet_send`
+    /// Audit 1118 M11: a coin bought, sold or launched spends or parts with the wallet's own value, as `chain::owner::send`
     /// does, so it goes only on the owner's yes, and the question says what and how much.
     #[test]
     fn a_coin_buy_sell_or_launch_goes_only_on_the_owners_yes() {
@@ -2186,14 +2186,14 @@ mod tests {
         let info = run("vault_card_add", visa.clone()).unwrap();
         assert_eq!((info["label"].as_str(), info["last4"].as_str(), info["code"].as_bool()), (Some("visa"), Some("4242"), Some(false)), "{info}");
         said_none(&info.to_string().replace("\"last4\":\"4242\"", ""));
-        let field = |card: &str, f: &str| vault::card_value(&node_vault(&node).unwrap(), &vault::CardRef::parse(&format!("vault:card:{card}:{f}")).unwrap(), true);
+        let field = |card: &str, f: &str| vault::card_value(&vault::owner::keep(&node).unwrap(), &vault::CardRef::parse(&format!("vault:card:{card}:{f}")).unwrap(), true);
         assert_eq!(field("visa", "number").unwrap().as_str(), "4242424242424242");
         assert!(field("visa", "cvv").is_err(), "the vault keeps no code while it keeps none, whatever was sent");
         let listed = run("vault_cards", json!({})).unwrap();
         assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
         assert!(run("vault_card_add", visa).unwrap_err().contains("already"), "one label, one card");
         // Kept codes on, a card added keeps the code it was given.
-        vault::set_keep_codes(&node_vault(&node).unwrap(), Some(true), "You").unwrap();
+        vault::set_keep_codes(&vault::owner::keep(&node).unwrap(), Some(true), "You").unwrap();
         let mc = run("vault_card_add", json!({ "label": "mc", "number": "5555555555554444", "expiry": "02/31", "name": "Ada Lovelace", "cvv": "987" })).unwrap();
         assert_eq!(mc["code"], json!(true), "{mc}");
         assert_eq!(field("mc", "cvv").unwrap().as_str(), "987");

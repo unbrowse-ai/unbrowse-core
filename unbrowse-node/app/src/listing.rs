@@ -36,6 +36,8 @@ use crate::recipe::{self, Recipe};
 use crate::{chain, erc8004, store};
 use crate::sync::Locked;
 
+pub(crate) mod owner;
+
 mod typed {
     alloy::sol! {
         /// A listing as EIP-712 types it. Its own type under Settlement's domain, so its signature is never a voucher's.
