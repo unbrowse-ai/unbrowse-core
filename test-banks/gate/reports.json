@@ -1,0 +1,398 @@
+{
+ "about": "Every site bug a customer reported (Steve's Telegram messages, Linear UNB-300), one entry per site and bug. Each names the bank task that asks that site again, and its source link. test_reports.py fails when a reported site has no task. Add an entry here with its task in bank.json; see README, Reported sites.",
+ "reports": [
+  {
+   "site": "airbnb.com",
+   "said": "answers carry {session} on staging, not on the public release",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:airbnb-osaka-search"
+   ]
+  },
+  {
+   "site": "yahoo.com",
+   "said": "{session} still in the route's details on both builds",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:yahoo-aapl-price"
+   ]
+  },
+  {
+   "site": "yahoo.com",
+   "said": "wrong or empty answers",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:yahoo-aapl-price"
+   ]
+  },
+  {
+   "site": "yahoo.com",
+   "said": "the route freezes the end date at learn time, so the current price goes stale; values masked as placeholders",
+   "by": "Steve",
+   "date": "2026-11-22",
+   "source": [
+    "telegram:steve/2248865",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:yahoo-aapl-price"
+   ]
+  },
+  {
+   "site": "algolia.com",
+   "said": "Hacker News search: {session} still in the route's details",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:hn-second-search"
+   ]
+  },
+  {
+   "site": "imdb.com",
+   "said": "{session} still in the route's details on both builds",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:imdb-user-rating"
+   ]
+  },
+  {
+   "site": "imdb.com",
+   "said": "returns the age rating instead of the score",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "telegram:steve/2248860",
+    "telegram:steve/2248865",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:imdb-user-rating"
+   ]
+  },
+  {
+   "site": "imdb.com",
+   "said": "wrong or empty answers; values masked as placeholders in the route",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "telegram:steve/2248865",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:imdb-user-rating"
+   ]
+  },
+  {
+   "site": "booking.com",
+   "said": "wrong or empty answers",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:booking-paris-hotels"
+   ]
+  },
+  {
+   "site": "espn.com",
+   "said": "wrong or empty answers",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:espn-nba-final-scores"
+   ]
+  },
+  {
+   "site": "bbc.com",
+   "said": "BBC Weather: wrong or empty answers",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:bbc-weather-london"
+   ]
+  },
+  {
+   "site": "bbc.com",
+   "said": "BBC News returns the menu as the top headlines",
+   "by": "Steve",
+   "date": "2026-11-22",
+   "source": [
+    "telegram:steve/2248860",
+    "telegram:steve/2248865",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:bbc-news-top-headlines"
+   ]
+  },
+  {
+   "site": "walmart.com",
+   "said": "needs the browser on every call",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:walmart-second-search"
+   ]
+  },
+  {
+   "site": "openlibrary.org",
+   "said": "needs the browser on every call",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:openlibrary-second-search"
+   ]
+  },
+  {
+   "site": "github.com",
+   "said": "needs the browser on every call",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:github-second-search"
+   ]
+  },
+  {
+   "site": "github.com",
+   "said": "no star count, or a wrong one (confidently wrong)",
+   "by": "Steve",
+   "date": "2026-11-22",
+   "source": [
+    "telegram:steve/2248860",
+    "telegram:steve/2248865",
+    "telegram:steve/2247222",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:github-second-search"
+   ]
+  },
+  {
+   "site": "amazon.com",
+   "said": "needs the browser on every call; blocks us",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:amazon-second-search"
+   ]
+  },
+  {
+   "site": "amazon.sg",
+   "said": "false success: ok true, data only a tracking blob (rhfHandlerParams), no products",
+   "by": "Steve",
+   "date": "2026-11-11",
+   "source": [
+    "telegram:steve/2241931",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:amazon-sg-search"
+   ]
+  },
+  {
+   "site": "amazon.sg",
+   "said": "browse-it-first refusal, browser busy for 90 s, no route",
+   "by": "Steve",
+   "date": "2026-11-11",
+   "source": [
+    "telegram:steve/2241967",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:amazon-sg-search"
+   ]
+  },
+  {
+   "site": "npmjs.com",
+   "said": "blocks us (a challenge, not proven which)",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:npm-package-latest-version"
+   ]
+  },
+  {
+   "site": "ebay.com",
+   "said": "blocks us: the second search answers 403",
+   "by": "Steve",
+   "date": "2026-11-24",
+   "source": [
+    "telegram:steve/2250299",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:ebay-a-second-search"
+   ]
+  },
+  {
+   "site": "ebay.com",
+   "said": "blocked, a blanket 403 after the IP was flagged",
+   "by": "Steve",
+   "date": "2026-11-15",
+   "source": [
+    "telegram:steve/2245024",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:ebay-a-second-search"
+   ]
+  },
+  {
+   "site": "stackoverflow.com",
+   "said": "the first answer comes from page 5",
+   "by": "Steve",
+   "date": "2026-11-22",
+   "source": [
+    "telegram:steve/2248860",
+    "telegram:steve/2248865",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:stackoverflow-first-answer"
+   ]
+  },
+  {
+   "site": "lazada.sg",
+   "said": "the bot check trips after a few calls; every repeat search failed",
+   "by": "Steve",
+   "date": "2026-11-22",
+   "source": [
+    "telegram:steve/2248860",
+    "telegram:steve/2248863",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:lazada-repeat-search"
+   ]
+  },
+  {
+   "site": "lazada.sg",
+   "said": "first call works, every later call is not in the recorded shape; the slug is baked into the path",
+   "by": "Steve",
+   "date": "2026-11-11",
+   "source": [
+    "telegram:steve/2241931",
+    "telegram:steve/2241967",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:lazada-repeat-search"
+   ]
+  },
+  {
+   "site": "carousell.sg",
+   "said": "4 of 13 repeat searches answered",
+   "by": "Steve",
+   "date": "2026-11-22",
+   "source": [
+    "telegram:steve/2248860",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:carousell-repeat-search"
+   ]
+  },
+  {
+   "site": "shopee.sg",
+   "said": "blocked (Page Unavailable, log in), reported honestly; values masked as placeholders in the route",
+   "by": "Steve",
+   "date": "2026-11-22",
+   "source": [
+    "telegram:steve/2248860",
+    "telegram:steve/2248865",
+    "telegram:steve/2247222",
+    "telegram:steve/2245024",
+    "telegram:steve/2241931",
+    "telegram:steve/2241967",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:shopee-search"
+   ]
+  },
+  {
+   "site": "crates.io",
+   "said": "wrong version ({session}); values masked as placeholders in the route",
+   "by": "Steve",
+   "date": "2026-11-18",
+   "source": [
+    "telegram:steve/2247222",
+    "telegram:steve/2248860",
+    "telegram:steve/2248865",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:crates-io-latest-version"
+   ]
+  },
+  {
+   "site": "mastodon.social",
+   "said": "3 of 5 checks",
+   "by": "Steve",
+   "date": "2026-11-15",
+   "source": [
+    "telegram:steve/2245024",
+    "https://linear.app/unbrowse/issue/UNB-300"
+   ],
+   "tasks": [
+    "steve:mastodon-search"
+   ]
+  }
+ ]
+}
