@@ -3044,7 +3044,18 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
         let sends = |v: &str| unbrowse_learn::trace::carries_whole(target.url.as_str(), v) || target.request_body.as_deref().is_some_and(|b| unbrowse_learn::trace::carries_whole(b, v));
         let says_back = |v: &str| target.own_json().is_some_and(|json| longest_list(&json) >= 2 && said_lines(&json, &[]).iter().filter(|line| line.contains(&v.to_lowercase())).count() >= 2);
         let asks = on_load && asked.iter().any(|v| sends(v) && says_back(v));
-        if asks || (again.clone().count() >= 2 && again.clone().any(|e| e.set_cookies().is_empty())) {
+        // Nor is one the site's own reads set too: an answer to a GET of the same site in this walk setting every
+        // cookie this answer sets is the site keeping its session on each answer, as it does for a visit. A cookie only
+        // this call's answer set (a cart line, a session it opened) is still the call's own.
+        let set_here: Vec<String> = target.set_cookies().into_iter().map(|(name, _)| name).collect();
+        let by_reads: std::collections::HashSet<String> = trace
+            .exchanges
+            .iter()
+            .filter(|e| matches!(e.method.as_str(), "GET" | "HEAD") && e.url.host_str().is_some_and(|h| target.url.host_str().is_some_and(|t| unbrowse_learn::identity::same_site(h, t))))
+            .flat_map(|e| e.set_cookies().into_iter().map(|(name, _)| name))
+            .collect();
+        let the_sites = on_load && !set_here.is_empty() && set_here.iter().all(|name| by_reads.contains(name));
+        if asks || the_sites || (again.clone().count() >= 2 && again.clone().any(|e| e.set_cookies().is_empty())) {
             step.sets_cookie = false;
         }
     }
@@ -13440,6 +13451,31 @@ $(document).ready(function() {
         opens.response_body = Some(r#"{"session":"s_91","ok":true}"#.into());
         let session = Trace { exchanges: vec![walked("GET", root, "<html><body>Search</body></html>", true), opens.clone(), opens], inputs: walk_inputs(root, &[], &[]) };
         assert!(route_of(&session, 2, "search the docs", root, true, &[], &[], None).unwrap().write);
+    }
+
+    /// The walk that exposed it: a page that asks its availability by a POST as it loads, whose every answer (its own
+    /// page's GET among them) sets the site's session cookies again. A cookie the site's own reads set too is the site
+    /// keeping its session, not the call's doing, so the call stays a read. One that only the call's answer sets is
+    /// the call's own, and holds it to the write rules.
+    #[test]
+    fn a_cookie_the_sites_reads_set_too_is_not_the_calls_doing() {
+        let root = "https://www.dine.example/s?covers=2";
+        let refresh = vec![("set-cookie".to_string(), "sess=s1; Path=/".to_string()), ("set-cookie".to_string(), "pass=p2; Max-Age=7200".to_string())];
+        let mut page = walked("GET", root, "<html><body>Restaurants</body></html>", true);
+        page.response_headers = refresh.clone();
+        let call = |extra: Option<&str>| {
+            let mut e = walked("POST", "https://www.dine.example/dapi/fe/gql?optype=query&opname=Availability", r#"{"data":{"availability":[{"id":1,"slots":[{"t":-15},{"t":0}]},{"id":2,"slots":[{"t":0}]}]}}"#, false);
+            e.request_body = Some(r#"{"variables":{"covers":2},"extensions":{"persistedQuery":{"sha256Hash":"ab12"}}}"#.into());
+            e.response_headers = refresh.clone();
+            if let Some(own) = extra {
+                e.response_headers.push(("set-cookie".into(), own.into()));
+            }
+            e
+        };
+        let refreshed = Trace { exchanges: vec![page.clone(), call(None)], inputs: walk_inputs(root, &[], &[]) };
+        assert!(!route_of(&refreshed, 1, "list restaurants with a table for 2", root, true, &[], &[], None).unwrap().write, "the site's reads set the same cookies");
+        let own = Trace { exchanges: vec![page, call(Some("cart=c9; Path=/"))], inputs: walk_inputs(root, &[], &[]) };
+        assert!(route_of(&own, 1, "list restaurants with a table for 2", root, true, &[], &[], None).unwrap().write, "a cookie only the call set is its own");
     }
 
     /// A search the page sends as a POST by itself while it loads, nothing done on it, answering with data, is kept
