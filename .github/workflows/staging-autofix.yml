@@ -206,5 +206,5 @@ jobs:
             [ -f .autofix/run.md ] && cat .autofix/run.md
             echo
             echo "Asked: $ACT; guard: $GUARD"
-            [ -f .autofix/summary.md ] && { echo; cat .autofix/summary.md; }
+            if [ -f .autofix/summary.md ]; then echo; cat .autofix/summary.md; fi
           } >> "$GITHUB_STEP_SUMMARY"
