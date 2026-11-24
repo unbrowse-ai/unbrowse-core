@@ -437,7 +437,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         schema: || json!({
             "type": "object",
             "properties": {
-                "do": { "type": "array", "items": { "type": "string" } },
+                "do": { "type": "array", "items": { "type": "string" }, "description": "One command, as its words: [\"fill\",\"e12\",\"lithium-ion battery\"] (the text one item). One command a call: press, snapshot and the rest are calls of their own." },
                 "site": { "type": "string" },
                 "goal": { "type": "string" },
                 "session": { "type": "string", "description": "One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client." },

@@ -1520,19 +1520,42 @@ fn flag_refused(verb: &str, flag: &str, flags: &[&str]) -> String {
 
 /// A command sent as one item with its words run together (`"open https://…"`, as the tool's text writes it): the node
 /// takes each word as its own item. What to send instead, when the first word is a command it takes; nothing for a
-/// command already in words.
+/// command already in words. A `do` is one command: when the items after it are commands too (`"press Enter"`,
+/// `"snapshot -i"`), they are calls of their own, said one by one, never folded into the first command's words, which
+/// would type them into the page (the gate's `u6:customs-broker-1`, 24 Nov 2026: the search box read "lithium-ion
+/// battery press Enter snapshot").
 pub fn words_run_together(args: &[String]) -> Option<String> {
     let [one, rest @ ..] = args else { return None };
-    let (verb, tail) = one.trim().split_once(char::is_whitespace)?;
+    let (verb, _) = one.trim().split_once(char::is_whitespace)?;
     if !COMMANDS.contains(&verb) {
         return None;
     }
-    let words: Vec<String> = std::iter::once(verb).chain(tail.split_whitespace()).map(|w| w.to_string()).chain(rest.iter().cloned()).collect();
+    let is_command = |item: &String| item.split_whitespace().next().is_some_and(|w| COMMANDS.contains(&w));
+    if rest.iter().any(is_command) {
+        let calls: Vec<String> = args.iter().map(|c| serde_json::to_string(&as_words(c)).unwrap_or_default()).collect();
+        return Some(format!(
+            "one command a call: do is the words of one command, so send {} as {} calls of unbrowse_browse, in that order",
+            calls.join(", then "),
+            calls.len()
+        ));
+    }
+    let words: Vec<String> = as_words(one).into_iter().chain(rest.iter().cloned()).collect();
     Some(format!(
         "each word of a command is its own item of do: send {} instead of [{}]",
         serde_json::to_string(&words).unwrap_or_default(),
         serde_json::to_string(one).unwrap_or_default()
     ))
+}
+
+/// One command written as a line, as the items of its `do`: the text a fill or a type puts in is one item, spaces and
+/// all, after the ref it goes into.
+fn as_words(command: &str) -> Vec<String> {
+    let mut words: Vec<String> = command.split_whitespace().map(String::from).collect();
+    if matches!(words.first().map(String::as_str), Some("fill" | "type")) && words.len() > 3 {
+        let text = words.split_off(2).join(" ");
+        words.push(text);
+    }
+    words
 }
 
 /// Checks the command is one an agent may give, and says which site it acts on: the opened page's, else the one

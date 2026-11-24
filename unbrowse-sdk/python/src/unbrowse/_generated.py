@@ -198,6 +198,7 @@ class BountyView(_BountyViewRequired, total=False):
 
 class _BrowseArgsRequired(TypedDict):
     do: List[str]
+    """One command, as its words: ["fill","e12","lithium-ion battery"] (the text one item). One command a call: press, snapshot and the rest are calls of their own."""
 
 
 class BrowseArgs(_BrowseArgsRequired, total=False):
