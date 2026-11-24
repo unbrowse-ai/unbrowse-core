@@ -19,7 +19,7 @@ CI (Blacksmith, `blacksmith-8vcpu-ubuntu-2404`), workflow `qa-runner.yml`:
   ```
 - Once on staging: `gh workflow run qa-runner.yml -f ref=<commit or branch> [-f ids=a,b]`.
 - Results: the run's summary (a table per task) and the artifact `qa-runner-<sha>` (`results.jsonl`, `report.md`,
-  `summary.json`, the nodes' logs). The job is red unless every task is right.
+  `summary.json`, each scratch node's own `nN-node.log` for `xray_pick`, the clients' streams `runs/round-*/*.out`). The job is red unless every task is right.
 
 Local (the Deck: heavy, one at a time, never while a game runs):
 
@@ -41,7 +41,7 @@ already built from that commit. The local client and judge are the machine's `cl
 | class | means |
 |---|---|
 | right | the node's tools answered, the judge found the check met, and no rule lowered it |
-| wrong | check unmet, the agent failed, timed out or left the task unfinished, or a rule lowered it: `answer_mask` (`{session}` in the answer), `route_mask` (a route's own `site` or `path` is `{session}`), `browser` (the last value still needed the browser, on a task marked `second_value_browserless`) |
+| wrong | check unmet, the agent failed, timed out or left the task unfinished, or a rule lowered it: `answer_mask` (`{session}` in the answer), `route_mask` (a route's own `site` or `path` is `{session}`), `browser` (on a task marked `second_value_browserless`: fewer than two values answered, the last value needed the browser, or its reply does not say; each page of a `pages` batch is a value, and the node's batch entries do not carry `browser` today) |
 | blocked | the agent reported a wall; never right |
 | infra | the MCP never connected, no judge verdict, or the answer was not the node's (`off_node`: another tool ran, or no call to the node). `ToolSearch` only loads the node's own tools and is not another tool |
 | not_run | no result |

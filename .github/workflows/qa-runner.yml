@@ -205,6 +205,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           pick=""; [ -z "$QA_IDS" ] || pick="--ids $QA_IDS"
+          for d in "$RUNNER_TEMP"/n*; do
+            [ -d "$d" ] || continue
+            for l in node.log guard.log; do [ -f "$d/$l" ] && cp "$d/$l" "$GATE/$(basename "$d")-$l"; done
+          done
           python3 -I qa-runner/qa_runner.py collect --dir "$GATE/runs" --out "$GATE/results.jsonl"
           status=0
           python3 -I qa-runner/qa_runner.py report --results "$GATE/results.jsonl" $pick --md "$GATE/report.md" \
@@ -222,5 +226,8 @@ jobs:
             ${{ env.GATE }}/report.md
             ${{ env.GATE }}/summary.json
             ${{ env.GATE }}/node-*.log
+            ${{ env.GATE }}/n*-node.log
+            ${{ env.GATE }}/n*-guard.log
+            ${{ env.GATE }}/runs/round-*/*.out
           if-no-files-found: ignore
           retention-days: 90
