@@ -5,7 +5,10 @@ Two ways a job runs with something missing and fails on it, both read from the w
 - a step runs a script from the repository before any checkout put it there: a job starts with an empty work tree
   (Code review 45318046756: "can't open file .github/scripts/review_plan.py");
 - a called workflow reads a secret its `workflow_call` never declared, or its caller never passed: it reads as empty,
-  with no error (QA 45316072080, the gate bank's slice: OPENCODE_API_KEY empty, nine tasks "error" in 0.7 s each).
+  with no error (QA 45316072080, the gate bank's slice: OPENCODE_API_KEY empty, nine tasks "error" in 0.7 s each);
+- a full checkout lands in a folder a sparse checkout already made: the repository is reused and stays sparse, so the
+  tree holds only the sparse paths (Code review 45382763749: `.github/tools/opencode` absent, `npm ci` "can only
+  install with an existing package-lock.json").
 """
 from __future__ import annotations
 
@@ -43,11 +46,13 @@ def run_lines(text: str) -> list[str]:
 
 
 def scripts_run_before_a_checkout(doc: dict) -> list[str]:
+    """Each script a step runs, by the folder it is run from (`plan/.github/scripts/x.py` is the checkout at plan/),
+    against what the checkouts before it put there: a whole tree at a folder, or a sparse checkout's own paths."""
     problems = []
     for name, job in (doc.get("jobs") or {}).items():
         if "uses" in job:
             continue
-        whole = False
+        whole: set[str] = set()
         sparse: set[str] = set()
         for step in job.get("steps") or []:
             if not isinstance(step, dict):
@@ -55,21 +60,44 @@ def scripts_run_before_a_checkout(doc: dict) -> list[str]:
             uses = str(step.get("uses", ""))
             if uses.startswith("actions/checkout@"):
                 w = step.get("with") or {}
-                if w.get("path"):
-                    continue
+                at = str(w.get("path") or "").strip().strip("/")
+                at = "" if at in ("", ".") else at + "/"
                 paths = w.get("sparse-checkout")
                 if paths:
-                    sparse |= {p.strip() for p in str(paths).split() if p.strip()}
+                    sparse |= {at + p.strip() for p in str(paths).split() if p.strip()}
                 else:
-                    whole = True
+                    whole.add(at)
                 continue
-            if whole or "run" not in step or step.get("working-directory"):
+            if "" in whole or "run" not in step or step.get("working-directory"):
                 continue
             for line in run_lines(str(step["run"])):
-                for script in RUNS.findall(line):
+                for m in RUNS.finditer(line):
+                    # The folders written before `.github/`, unless they follow a variable (`$GITHUB_WORKSPACE/`).
+                    before = re.search(r"(?:^|[^\w.$/{}-])((?:[\w.-]+/)+)$", line[:m.start(1)])
+                    script = (before.group(1) if before else "") + m.group(1)
+                    if any(script.startswith(w) for w in whole if w):
+                        continue
                     if not any(script == p or script.startswith(p.rstrip("/") + "/") for p in sparse):
                         problems.append(f"job {name}: step {step.get('name') or step.get('id') or '?'} runs "
                                         f"{script} before a checkout put it there")
+    return problems
+
+def full_checkouts_over_a_sparse_one(doc: dict) -> list[str]:
+    """A full checkout into the folder a sparse checkout of the same job already made. actions/checkout reuses that
+    repository and keeps `core.sparseCheckout`, so the "full" tree holds only the sparse paths. Each checkout that is
+    sparse wants a folder of its own."""
+    problems = []
+    for name, job in (doc.get("jobs") or {}).items():
+        sparse_at: set[str] = set()
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict) or not str(step.get("uses", "")).startswith("actions/checkout@"):
+                continue
+            w = step.get("with") or {}
+            where = str(w.get("path") or ".").strip().strip("/") or "."
+            if w.get("sparse-checkout"):
+                sparse_at.add(where)
+            elif where in sparse_at:
+                problems.append(f"job {name}: a full checkout into {where!r} lands over a sparse one, and stays sparse")
     return problems
 
 
@@ -164,6 +192,20 @@ class WhatAJobIsHandedIsWhatItUses(unittest.TestCase):
         shared = {"on": {"push": {}, "schedule": [{}]}, "concurrency": {"group": "qa-${{ github.ref }}", "cancel-in-progress": True}}
         self.assertTrue(a_schedule_cancels_a_push(shared), "the reader sees the shape that broke")
 
+    def test_a_full_checkout_never_lands_over_a_sparse_one(self):
+        for file, doc in self.docs().items():
+            with self.subTest(workflow=file):
+                self.assertEqual(full_checkouts_over_a_sparse_one(doc), [])
+        broke = {"jobs": {"review": {"steps": [
+            {"uses": "actions/checkout@x", "with": {"ref": "staging", "sparse-checkout": ".github/scripts/review_plan.py"}},
+            {"run": "python3 -I .github/scripts/review_plan.py"},
+            {"uses": "actions/checkout@x", "with": {"ref": "staging"}},
+            {"uses": "actions/checkout@x", "with": {"ref": "abc", "path": "pr"}},
+        ]}}}
+        self.assertEqual(len(full_checkouts_over_a_sparse_one(broke)), 1, "the reader sees the shape that broke")
+        broke["jobs"]["review"]["steps"][0]["with"]["path"] = "plan"
+        self.assertEqual(full_checkouts_over_a_sparse_one(broke), [], "a sparse checkout in its own folder is fine")
+
     def test_the_readers_catch_what_broke(self):
         """Both readers, on the two workflows as they were when each failed."""
         before_review = {"jobs": {"review": {"steps": [
@@ -178,6 +220,12 @@ class WhatAJobIsHandedIsWhatItUses(unittest.TestCase):
             {"run": "python3 -I .github/scripts/code_review.py"},
         ]}}}
         self.assertEqual(len(scripts_run_before_a_checkout(sparse_first)), 1, "a sparse checkout holds only its paths")
+        in_a_folder = {"jobs": {"review": {"steps": [
+            {"uses": "actions/checkout@x", "with": {"path": "plan", "sparse-checkout": ".github/scripts/review_plan.py"}},
+            {"run": "python3 -I plan/.github/scripts/review_plan.py --run 1"},
+            {"run": "python3 -I .github/scripts/review_plan.py --run 1"},
+        ]}}}
+        self.assertEqual(len(scripts_run_before_a_checkout(in_a_folder)), 1, "a checkout's folder is where its scripts are")
         bank = {"on": {"workflow_call": {"secrets": {"ANTHROPIC_API_KEY": {"required": False}}}},
                 "jobs": {"run": {"steps": [{"env": {"K": "${{ secrets.OPENCODE_API_KEY }}",
                                                     "A": "${{ secrets.ANTHROPIC_API_KEY }}"}}]}}}

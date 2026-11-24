@@ -93,11 +93,13 @@ jobs:
             echo "::warning::Code review didn't run: add OPENCODE_API_KEY as a repository secret (an OpenCode Console key)"
           fi
       # The script that answers it, from staging: a job starts with an empty work tree (run 45318046756: "can't open
-      # file .github/scripts/review_plan.py").
+      # file .github/scripts/review_plan.py"). In a folder of its own: a sparse checkout at the root stays sparse when
+      # staging's full tree is checked out over it, and the install then finds no lockfile (run 45382763749).
       - if: steps.auth.outputs.ok == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: staging
+          path: plan
           persist-credentials: false
           sparse-checkout: .github/scripts/review_plan.py
           sparse-checkout-cone-mode: false
@@ -113,9 +115,9 @@ jobs:
           PR: ${{ inputs.pr }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            python3 -I .github/scripts/review_plan.py --repo "$REPO" --mode "$MODE" --dispatch --pr "$PR"
+            python3 -I plan/.github/scripts/review_plan.py --repo "$REPO" --mode "$MODE" --dispatch --pr "$PR"
           else
-            python3 -I .github/scripts/review_plan.py --repo "$REPO" --mode "$MODE" --run "$RUN_ID"
+            python3 -I plan/.github/scripts/review_plan.py --repo "$REPO" --mode "$MODE" --run "$RUN_ID"
           fi
       # staging's tree: the rules, the scripts, and the base the change is read against. The only code that runs.
       - if: steps.plan.outputs.act == 'true'
@@ -157,7 +159,6 @@ jobs:
       - name: Install the pinned opencode CLI
         if: steps.plan.outputs.act == 'true'
         run: |
-          ls -la .github/tools/opencode || true; git sparse-checkout list || true; git config --get core.sparseCheckout || true; git log -1 --format=%H; git ls-files .github/tools | head
           npm ci --no-audit --no-fund --loglevel=error --ignore-scripts --prefix .github/tools/opencode
           node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs
           .github/tools/opencode/node_modules/.bin/opencode --version

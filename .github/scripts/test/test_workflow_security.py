@@ -162,7 +162,10 @@ def _by_hand_on_the_pool(job, runner):
     return isinstance(runner, list) and "self-hosted" in runner and bool(BY_HAND.match(str(job.get("if", ""))))
 
 
-OPENCODE_INSTALL = "npm ci --silent --ignore-scripts --prefix .github/tools/opencode"
+# Not --silent: that hid npm's own error, and every review that reached the install died in 0.4 s saying nothing
+# (Code review 45379299748; the cause, read once the error showed, was run 45382496855: "can only install with an
+# existing package-lock.json").
+OPENCODE_INSTALL = "npm ci --no-audit --no-fund --loglevel=error --ignore-scripts --prefix .github/tools/opencode"
 
 
 def _opencode_agent_problems(text, kind):
@@ -197,7 +200,11 @@ def _opencode_agent_problems(text, kind):
                 problems.append(f"job {name}: a checkout keeps its token")
             if w.get("path") is None and w.get("ref") not in (None, "staging"):
                 problems.append(f"job {name}: the work tree at the root isn't staging's")
-            if w.get("path") is not None and (w.get("path") != "pr" or "outputs.head" not in str(w.get("ref"))):
+            # staging's own scripts may sit in a folder of their own (a sparse checkout must not share the root's:
+            # test_workflow_wiring); the pull request's commit goes to pr/ and nowhere else.
+            staging_elsewhere = w.get("ref") == "staging" and w.get("path") not in (None, "pr")
+            if w.get("path") is not None and not staging_elsewhere and (
+                    w.get("path") != "pr" or "outputs.head" not in str(w.get("ref"))):
                 problems.append(f"job {name}: the pull request is checked out somewhere other than pr/, or at another commit")
         for st in steps:
             run_text = str(st.get("run", ""))
