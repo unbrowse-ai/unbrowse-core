@@ -554,6 +554,10 @@ jobs:
     needs: [place, security, build]
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     environment: pr-agent-checks
+    # Whether the verdict was GATE_OK (bank_verdict.sh writes ok=true only then): the verdict job reads it, so a slice
+    # job that passed with its verdict step skipped is not a pass (UNB-300 red team, 25 Nov 2026).
+    outputs:
+      ok: ${{ steps.verdict.outputs.ok }}
     runs-on: ${{ fromJSON(needs.place.outputs.slice) }}
     timeout-minutes: 60
     permissions:
@@ -776,3 +780,4 @@ jobs:
           if [ "$SAME_REPO" != true ]; then echo "::error::From a fork: the agent checks run only on a branch of this repository; push its commits to one"; exit 1; fi
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$RESULTS" | jq -e 'length == 7 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
+          echo "$RESULTS" | jq -e '.slice.outputs.ok == "true"' > /dev/null || { echo "::error::The gate bank's slice gave no GATE_OK: its verdict did not run or refused"; exit 1; }
