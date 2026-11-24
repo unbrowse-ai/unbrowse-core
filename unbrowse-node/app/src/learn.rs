@@ -1228,13 +1228,36 @@ pub fn with_other_pages(url: &str, found: Vec<(String, String)>, others: &[Strin
     at.iter().map(|&i| (named(i), segs[i].clone())).collect()
 }
 
-/// Clef, the decision model, when this machine has a key for it: `TYPESAFE_API_KEY`, else the Keychain item
-/// `network.unbrowse.clef` / `api-key` (add it with `security add-generic-password -s network.unbrowse.clef -a api-key -w`).
-/// A test reads only `TYPESAFE_API_KEY`, never the machine's Keychain: a Mac that holds the owner's key would otherwise
-/// put a remote model behind every pick a test checks, the way `store::test_home` keeps a test out of `~/.unbrowse`.
+/// Clef, the decision model, asked in this order:
+/// - a key named by hand, `TYPESAFE_API_KEY` (with `TYPESAFE_API_BASE`): a stand-in model, a test's;
+/// - Unbrowse's gateway, for a node whose owner signed in: it runs Cloudflare's Clef for members and needs no key on the
+///   node (`gateway::clef_base`);
+/// - the Keychain item `network.unbrowse.clef` / `api-key`, for a node off the gateway (add it with
+///   `security add-generic-password -s network.unbrowse.clef -a api-key -w`).
+///
+/// A test reads only `TYPESAFE_API_KEY`, never the machine's Keychain nor a gateway pass: a Mac that holds the owner's
+/// key, or a pass another test held, would otherwise put a remote model behind every pick a test checks, the way
+/// `store::test_home` keeps a test out of `~/.unbrowse`.
 fn clef() -> Option<unbrowse_learn::judge::TypesafeJudge> {
-    let key = std::env::var("TYPESAFE_API_KEY").ok().or_else(clef_from_keychain)?;
-    Some(unbrowse_learn::judge::TypesafeJudge::new(key.trim()))
+    let named = |k: Option<String>| k.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    if let Some(key) = named(std::env::var("TYPESAFE_API_KEY").ok()) {
+        return Some(unbrowse_learn::judge::TypesafeJudge::new(&key));
+    }
+    if let Some(base) = clef_from_gateway() {
+        return Some(unbrowse_learn::judge::TypesafeJudge::through(&base));
+    }
+    named(clef_from_keychain()).map(|key| unbrowse_learn::judge::TypesafeJudge::new(&key))
+}
+
+#[cfg(not(test))]
+fn clef_from_gateway() -> Option<String> {
+    crate::gateway::clef_base()
+}
+
+/// A test asks no gateway: a pass another test held would put the real gateway's model behind every pick a test checks.
+#[cfg(test)]
+fn clef_from_gateway() -> Option<String> {
+    None
 }
 
 #[cfg(not(test))]

@@ -13,6 +13,8 @@
     "PRIVY_APP_ID": "cmpalnem701z00cjmncqve4q0",
     "SITE_ORIGINS": "https://staging.unbrowse.ai"
   },
+  // Cloudflare's Clef, which answers member nodes' decision-model requests (src/worker.js `decide`): no key, the account pays.
+  "ai": { "binding": "AI" },
   "durable_objects": { "bindings": [{ "name": "MEMBERS", "class_name": "Members" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Members"] }],
   "ratelimits": [{ "name": "PER_NODE", "namespace_id": "5043", "simple": { "limit": 600, "period": 60 } }],

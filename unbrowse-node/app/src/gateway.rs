@@ -22,6 +22,12 @@ pub const RENEW: std::time::Duration = std::time::Duration::from_secs(12 * 3600)
 static PASS: RwLock<Option<(String, String)>> = RwLock::new(None);
 /// Why the gateway refused this node, once it has: the node reads the network's public RPC from then on.
 static REFUSED: RwLock<Option<String>> = RwLock::new(None);
+/// The pass the running node holds for Clef, the decision model the gateway runs for members (`clef_base`): a pass is
+/// for one scope, so a chain's pass is not one for Clef.
+static CLEF_PASS: RwLock<Option<String>> = RwLock::new(None);
+
+/// The scope a node signs its Clef pass for (`unbrowse-rpc/src/gate.js` `CLEF_SCOPE`).
+pub const CLEF: &str = "clef";
 
 /// The gateway's base address: `UNBROWSE_GATEWAY` when it names one (`off` or empty turns the gateway off), else
 /// `DEFAULT`.
@@ -56,6 +62,26 @@ pub fn hold(keys: &(dyn unbrowse_core::KeyStore + Sync), network: &str) -> Resul
     let pass = sign(keys, network, crate::store::now() + PASS_LIFE_S)?;
     *PASS.writing() = Some((network.to_string(), pass));
     Ok(())
+}
+
+/// Signs and holds the running node's pass for Clef, good for a day from now: whatever network the node's chain runs
+/// on, or none, since membership is the node's, not its chain's.
+pub fn hold_clef(keys: &(dyn unbrowse_core::KeyStore + Sync)) -> Result<(), String> {
+    let pass = sign(keys, CLEF, crate::store::now() + PASS_LIFE_S)?;
+    *CLEF_PASS.writing() = Some(pass);
+    Ok(())
+}
+
+/// Where the node's decision model asks when the node has no model key of its own (`learn::clef`): the gateway's Clef,
+/// with the pass the node holds for it (`<base>/clef/<pass>`, the judge appending `/v1/systemone`). None when the
+/// gateway is off, the node holds no pass, or the gateway refused it (it isn't a member: its owner hasn't signed in).
+pub fn clef_base() -> Option<String> {
+    if refused().is_some() {
+        return None;
+    }
+    let base = base()?;
+    let pass = CLEF_PASS.reading().clone()?;
+    Some(format!("{base}/{CLEF}/{pass}"))
 }
 
 /// The gateway's address for `network` with the pass the node holds, unless the gateway is off, the node holds no pass
@@ -113,7 +139,11 @@ pub fn shown(url: &str) -> String {
 /// the pass unless it goes through here (UNB-223).
 pub fn scrub(text: &str) -> String {
     let held = PASS.reading().as_ref().map(|(_, pass)| pass.clone()).filter(|p| !p.is_empty());
-    scrub_with(text, base().as_deref(), held.as_deref())
+    let text = match CLEF_PASS.reading().as_deref().filter(|p| !p.is_empty()) {
+        Some(clef) => text.replace(clef, "<pass>"),
+        None => text.to_string(),
+    };
+    scrub_with(&text, base().as_deref(), held.as_deref())
 }
 
 fn scrub_with(text: &str, base: Option<&str>, held: Option<&str>) -> String {
@@ -191,6 +221,31 @@ mod tests {
         assert!(used == held || refused().is_some(), "{used:?}");
         assert_eq!(url_held("another-net"), None);
         assert_eq!(url_for("another-net"), None);
+    }
+
+    /// A node with no model key of its own asks the gateway's Clef, with a pass of its own beside the chain's, signed by the
+    /// node for the scope `clef` (the gateway refuses a chain's pass there), at `<base>/clef/<pass>`, and that pass is
+    /// never in a line the node logs. (A refused node has no Clef address, as it has no chain one.)
+    #[test]
+    fn a_held_pass_brings_one_for_clef_that_is_never_shown() {
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        hold_clef(&keys).unwrap();
+        // Another test holds a pass of its own key meanwhile (the pass is the process's): whichever is held, it is
+        // signed for the scope clef by the node it names.
+        let clef = CLEF_PASS.reading().clone().expect("a Clef pass is held beside the chain's");
+        let (node, rest) = clef.split_once('.').unwrap();
+        let (expiry, signature) = rest.split_once('.').unwrap();
+        let sig: alloy::primitives::Signature = signature.parse().unwrap();
+        let signer = sig.recover_address_from_msg(pass_message(CLEF, expiry.parse().unwrap()).as_bytes()).unwrap();
+        assert_eq!(format!("{signer:#x}"), node, "signed for the scope clef by the node it names");
+        let chain = sig.recover_address_from_msg(pass_message("pass-test-net", expiry.parse().unwrap()).as_bytes()).unwrap();
+        assert_ne!(format!("{chain:#x}"), node, "not a chain's pass");
+        let base_now = clef_base();
+        assert!(base_now.is_none() || base_now == base().map(|b| format!("{b}/clef/{clef}")), "{base_now:?}");
+        assert!(refused().is_some() || base().is_none() || base_now.is_some(), "a member's node, gateway on: an address");
+        let said = scrub(&format!("judge: error sending request for url ({}/clef/{clef}/v1/systemone)", base().unwrap_or_default()));
+        assert!(!said.contains(&clef) && !said.contains(signature), "{said}");
     }
 
     /// A pass the node signs is the one the gateway reads: the same message, and a signature that recovers to the

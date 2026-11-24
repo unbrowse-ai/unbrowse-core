@@ -3910,9 +3910,36 @@ async fn hold_gateway_pass(n: &Arc<Node>) {
     });
 }
 
+/// Signs and holds the running node's pass for the gateway's Clef (`gateway::hold_clef`), once its key opens, and again
+/// every `gateway::RENEW`: the decision model a node with no model key of its own asks (`learn::clef`). Whatever the
+/// chain runs on, or none; nothing while the gateway is off or a model key is set by hand (`TYPESAFE_API_KEY`).
+async fn hold_clef_pass(n: Arc<Node>) {
+    if crate::gateway::base().is_none() || std::env::var("TYPESAFE_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
+        return;
+    }
+    let waited = std::time::Instant::now();
+    loop {
+        match n.key().and_then(|k| crate::gateway::hold_clef(k)) {
+            Ok(()) => break,
+            Err(e) if waited.elapsed() >= GATEWAY_KEY_WAIT => {
+                eprintln!("judge: no pass for the gateway's Clef, the node's key isn't open ({e}): the rule decides until the node starts again");
+                return;
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+        }
+    }
+    loop {
+        tokio::time::sleep(crate::gateway::RENEW).await;
+        if let Err(e) = n.key().and_then(|k| crate::gateway::hold_clef(k)) {
+            eprintln!("judge: couldn't renew the pass for the gateway's Clef: {e}");
+        }
+    }
+}
+
 /// Starts the chain, trying again until it starts: an RPC that doesn't answer yet, or a devnet that can't start yet,
 /// is said in the chain's status meanwhile.
 async fn start_chain(n: &Arc<Node>) {
+    tokio::spawn(hold_clef_pass(n.clone()));
     hold_gateway_pass(n).await;
     let mut wait = BOOT_RETRY;
     loop {

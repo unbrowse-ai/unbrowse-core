@@ -15,6 +15,8 @@
     "SITE_ORIGINS": "https://unbrowse.ai,https://www.unbrowse.ai,https://unbrowse.si,https://www.unbrowse.si"
   },
   // One member list for the whole gateway (src/worker.js `Members`).
+  // Cloudflare's Clef, which answers member nodes' decision-model requests (src/worker.js `decide`): no key, the account pays.
+  "ai": { "binding": "AI" },
   "durable_objects": { "bindings": [{ "name": "MEMBERS", "class_name": "Members" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Members"] }],
   // Each member node's calls, per minute: well above a node's steady pace, low enough that one key can't run up the bill.
