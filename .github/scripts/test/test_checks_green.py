@@ -293,5 +293,110 @@ class TheGatesAreWired(unittest.TestCase):
         self.assertLess(first, gate)
 
 
+def run(path: str, conclusion: str, created: str = "2026-11-25T01:00:00Z", attempt: int = 1, rid: int = 1,
+        branch: str = "release/13.19", name: str | None = None) -> dict:
+    return {"id": rid, "name": name or pathlib.Path(path).stem, "path": path, "head_branch": branch, "event": "push",
+            "status": "completed", "conclusion": conclusion, "created_at": created, "run_attempt": attempt,
+            "html_url": f"https://example/{rid}"}
+
+
+def all_green(kind: str = "release", branch: str = "release/13.19") -> list[dict]:
+    return [run(p, "success", rid=i, branch=branch) for i, p in enumerate(cg.REQUIRED[kind], 1)]
+
+
+def verdict(runs: list[dict], branch: str = "release/13.19") -> bool:
+    items = cg.from_runs(runs, set(), branch)
+    return bool(items) and not cg.not_green(items)
+
+
+class AGreenCommitRanEveryRequiredWorkflow(unittest.TestCase):
+    """UNB-300 red team, 25 Nov 2026 (redteam/ci.py on 67de9750c): each of these read green."""
+
+    def test_every_required_workflow_green_on_the_branch_is_green(self):
+        self.assertTrue(verdict(all_green()))
+        self.assertTrue(verdict(all_green("staging", "staging"), "staging"))
+        self.assertTrue(verdict(all_green("main", "main"), "main"))
+
+    def test_a_commit_that_dropped_a_required_workflow_s_push_trigger_is_refused(self):
+        runs = [r for r in all_green() if r["path"] != ".github/workflows/gate-bank.yml"]
+        items = cg.from_runs(runs, set(), "release/13.19")
+        self.assertFalse(verdict(runs))
+        self.assertIn(".github/workflows/gate-bank.yml: never ran", [cg.label(i) for i in cg.not_green(items)])
+
+    def test_a_second_workflow_taking_a_red_one_s_name_does_not_hide_it(self):
+        runs = all_green()
+        runs[2]["conclusion"] = "failure"
+        runs.append(run(".github/workflows/shadow.yml", "success", created="2026-11-25T02:00:00Z", rid=99,
+                        name=runs[2]["name"]))
+        self.assertFalse(verdict(runs))
+
+    def test_a_newer_green_run_of_the_same_workflow_does_not_erase_a_red_one(self):
+        runs = all_green()
+        runs[2]["conclusion"] = "failure"
+        runs.append(dict(runs[2], id=98, conclusion="success", created_at="2026-11-25T03:00:00Z"))
+        self.assertFalse(verdict(runs))
+
+    def test_the_same_commit_pushed_to_another_branch_is_not_this_branch_s_check(self):
+        runs = all_green()
+        runs[2]["conclusion"] = "failure"
+        runs.append(dict(runs[2], id=97, conclusion="success", head_branch="canary/again"))
+        self.assertFalse(verdict(runs))
+
+    def test_a_run_rerun_until_it_passed_is_refused_and_one_rerun_is_not(self):
+        runs = all_green()
+        runs[2]["run_attempt"] = cg.MOST_ATTEMPTS + 1
+        self.assertFalse(verdict(runs))
+        runs[2]["run_attempt"] = cg.MOST_ATTEMPTS
+        self.assertTrue(verdict(runs))
+
+    def test_a_required_run_that_skipped_everything_is_not_run(self):
+        runs = all_green()
+        runs[1]["conclusion"] = "skipped"
+        self.assertFalse(verdict(runs))
+
+    def test_a_branch_with_no_required_list_is_refused(self):
+        self.assertFalse(verdict([dict(r, head_branch="canary/x") for r in all_green()], "canary/x"))
+
+    def test_the_required_list_is_every_workflow_a_push_to_the_branch_runs(self):
+        for kind, branch in (("staging", "staging"), ("release", "release/13.19"), ("main", "main")):
+            runs_on_push = set()
+            for path in sorted(WORKFLOWS.glob("*.yml")):
+                wf = yaml.safe_load(path.read_text(encoding="utf-8"))
+                on = wf.get(True, wf.get("on")) or {}
+                push = on.get("push") if isinstance(on, dict) else None
+                if not isinstance(push, dict) or push.get("paths") or push.get("tags"):
+                    continue
+                pats = push.get("branches") or []
+                if any(p == branch or (p.endswith("/**") and branch.startswith(p[:-2])) for p in pats):
+                    runs_on_push.add(f".github/workflows/{path.name}")
+            with self.subTest(branch=kind):
+                self.assertEqual(set(cg.REQUIRED[kind]), runs_on_push,
+                                 "a workflow a push runs is required there, and a required one still runs on the push")
+
+    def test_the_release_and_the_promotion_read_one_branch_s_runs(self):
+        release = (WORKFLOWS / "release.yml").read_text()
+        promotion = (WORKFLOWS / "promotion-gate.yml").read_text()
+        for text in (release, promotion):
+            line = next(l for l in text.split("checks_green.py sha", 1)[1].splitlines()[:3] if "--branch" in l)
+            self.assertIn('--branch "$', line)
+
+
+class TheBackstopReadsAMergeWithNoPassedCheckAsRed(unittest.TestCase):
+    def merged(self, rollup):
+        return {"number": 999, "mergedAt": "2026-11-25T02:00:00Z", "baseRefName": "staging", "headRefName": "x",
+                "mergedBy": {"login": "someone"}, "statusCheckRollup": rollup}
+
+    def test_a_merge_whose_head_ran_no_check_is_red(self):
+        got = cg.red_merge(self.merged([]), "feat: thing [skip ci]", OWN)
+        self.assertTrue(got["red"], got["why"])
+        self.assertIn("no check passed", " ".join(got["bad"]))
+
+    def test_a_merge_whose_only_check_skipped_is_red(self):
+        got = cg.red_merge(self.merged([{"__typename": "CheckRun", "workflowName": "CI", "name": "ci",
+                                         "status": "COMPLETED", "conclusion": "SKIPPED",
+                                         "startedAt": "2026-11-25T01:00:00Z"}]), "", OWN)
+        self.assertTrue(got["red"], got["why"])
+
+
 if __name__ == "__main__":
     unittest.main()

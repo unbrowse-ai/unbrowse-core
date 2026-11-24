@@ -4,8 +4,9 @@
 #
 #   promotion-gate.sh <tree> <folder>
 #
-# Reads two artifacts of this repository by name: `coverage-summary-<tree>` (coverage.yml, on the push of the release
-# branch) and `gate-bank-full-<tree>` (gate-bank.yml, the whole bank on that push). A missing one is UNMEASURED, which
+# Reads two artifacts of this repository: `coverage-summary-<tree>` (coverage.yml, on the push of the release branch)
+# and `gate-bank-full-<tree>` (gate-bank.yml, the whole bank on that push), each only from a run of that workflow on a
+# commit of that tree (trusted_artifact.py). A missing one is UNMEASURED, which
 # the gate refuses. Needs GH_TOKEN with actions: read, and gh, unzip and python3; installs nothing and runs nothing it
 # downloads: the artifacts are JSON and text, read by promotion_gate.py from the checkout. Exits 1 when the gate
 # refuses, printing each rule unmet.
@@ -16,10 +17,11 @@ dir=$2
 mkdir -p "$dir"
 
 for name in "coverage-summary-$tree" "gate-bank-full-$tree"; do
-  id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=20" \
-    --jq '[.artifacts[] | select(.expired | not)][0].id // empty')
+  # Only an artifact the tree's own code made, on a branch that ships, by the workflow that measures it
+  # (trusted_artifact.py): a name alone is any run's to upload (UNB-300 red team, 45483563819).
+  id=$(python3 -I .github/scripts/trusted_artifact.py --repo "$GITHUB_REPOSITORY" --name "$name" --tree "$tree")
   if [ -z "$id" ]; then
-    echo "no artifact $name: its part is UNMEASURED"
+    echo "no artifact $name made on this tree by the run that measures it: its part is UNMEASURED"
     continue
   fi
   gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$dir/$name.zip"
