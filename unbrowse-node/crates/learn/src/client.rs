@@ -501,7 +501,7 @@ impl RouteClient {
 
     /// Takes in a session the browser earned since this client read its jar.
     pub fn absorb(&mut self, jar: HashMap<String, String>) {
-        self.jar.extend(jar);
+        take_in(&mut self.jar, &mut self.cookie_meta, jar);
     }
 
     pub fn with_session_store(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -954,7 +954,7 @@ impl RouteClient {
         let not_cookies = minted_tokens(&self.graph);
         // The jar's cookies this call may carry at all: a token the route names is not a cookie, a cookie whose life
         // ran out is gone, and a route that came from another node carries only what `sendable` lets it.
-        let alive = |k: &str| self.cookie_meta.get(k).is_none_or(|m| m.expires.is_none_or(|e| e > now_secs()));
+        let alive = |k: &str| cookie_alive(&self.cookie_meta, k);
         let carried: Vec<(&String, &String)> = self
             .jar
             .iter()
@@ -1278,7 +1278,7 @@ impl RouteClient {
         // the route: it is tried where a heal is held and where no browser may open. Sent once, whatever comes of it.
         if first.as_ref().err().is_some_and(session_gone) {
             if let Some(jar) = self.plain_sign_in.as_mut().and_then(|sign_in| sign_in()) {
-                self.jar.extend(jar);
+                take_in(&mut self.jar, &mut self.cookie_meta, jar);
                 // The sign-in's own host may be another of the site's (`auth.` beside `www.`): what it earned there for
                 // the domain is in that host's jar.
                 if let (Some(dir), Some(host)) = (self.store.clone(), self.host()) {
@@ -1364,7 +1364,7 @@ impl RouteClient {
         // page. A retry that may have written stands as it is, as anywhere else.
         if first.as_ref().err().is_some_and(session_gone) {
             if let Some(jar) = self.sign_in.as_mut().and_then(|sign_in| sign_in()) {
-                self.jar.extend(jar);
+                take_in(&mut self.jar, &mut self.cookie_meta, jar);
                 let (again, ledger) = self.run(inputs);
                 if again.is_ok() || ledger.retry(self.writes) != Retry::AsIs {
                     return (again, ledger);
@@ -1404,9 +1404,8 @@ impl RouteClient {
         for (k, v) in crate::graph::session_headers(&mut g, &fresh_trace) {
             self.jar.insert(k, v);
         }
-        for (k, v) in crate::graph::walked_cookies(&mut g, &fresh_trace) {
-            self.jar.insert(k, v);
-        }
+        let walked: HashMap<String, String> = crate::graph::walked_cookies(&mut g, &fresh_trace).into_iter().collect();
+        take_in(&mut self.jar, &mut self.cookie_meta, walked);
         eprintln!("   [heal] route drifted; chain recomputed from a fresh root sighting ({} steps)", g.steps.len());
         self.graph = g;
         // The body was learned from the walks the old graph was, not this one: the rebuilt graph runs alone.
@@ -2112,6 +2111,28 @@ fn sends_the_owners_session(owner: &HashMap<String, String>, req: &Request) -> b
     })
 }
 
+/// Takes into the jar a session earned again (the owner's sign-in from the vault, a browser that signed in or walked the
+/// page): each value it brings replaces the old one, and where it changes the value, the old line's life is not the new
+/// value's. The source said no life of its own, so the cookie lives while the jar does, until an answer sets its line
+/// again (`keep_set_cookies_of`). Its path and reach stand. The one way a session earned elsewhere enters the jar.
+fn take_in(jar: &mut HashMap<String, String>, meta: &mut HashMap<String, CookieMeta>, fresh: HashMap<String, String>) {
+    for (name, value) in fresh {
+        if jar.get(&name) != Some(&value) {
+            if let Some(line) = meta.get_mut(&name) {
+                line.expires = None;
+            }
+        }
+        jar.insert(name, value);
+    }
+}
+
+/// Whether the jar's cookie `name` is still inside the life its line gave it: a browser lets a cookie go when that runs
+/// out, and a site remembers what it issued as spent. A name the jar keeps no line for (a token, a cookie whose line
+/// gave no life) is not one that runs out. The one reader of a cookie's life, wherever a call would write it.
+fn cookie_alive(meta: &HashMap<String, CookieMeta>, name: &str) -> bool {
+    meta.get(name).is_none_or(|m| m.expires.is_none_or(|e| e > now_secs()))
+}
+
 /// The cookies of a jar a request was sent with, as [`Runner::with_session_cookies`] sends them: what an answer to it
 /// replaces when it sets one of them again.
 struct Sent<'a> {
@@ -2144,8 +2165,7 @@ impl Sent<'_> {
     fn reaches(&self, name: &str, host: &str) -> bool {
         let token = self.not_cookies.contains(name) || name.ends_with("-response");
         let reaches = host.eq_ignore_ascii_case(self.home) || (crate::identity::same_site(self.home, host) && self.domains.get(name).is_some_and(|d| crate::mint::sent_to(d, host)));
-        let alive = self.meta.get(name).is_none_or(|m| m.expires.is_none_or(|e| e > now_secs()));
-        !token && reaches && alive
+        !token && reaches && cookie_alive(self.meta, name)
     }
 
     /// The first cookie of `owner`'s session the answer `ex` sets to another value or takes out, among those the request
@@ -2424,6 +2444,10 @@ impl Fetch for Runner {
         if self.egress != crate::egress::Egress::Own && (self.cookie_meta.contains_key(name) || self.jar_domains.contains_key(name)) {
             return None;
         }
+        // A cookie whose life ran out is spent wherever a body writes it (`cookie_alive`).
+        if !cookie_alive(&self.cookie_meta, name) {
+            return None;
+        }
         self.jar.get(name).filter(|v| self.may_send(name, v)).cloned()
     }
 
@@ -2449,6 +2473,11 @@ impl Fetch for Runner {
         }
         // And for a route that came from another node, only a host one of its origins is on.
         if self.transport.within.as_ref().is_some_and(|w| !w.names_host(to)) {
+            return None;
+        }
+        // A cookie named by the body goes where the jar's header would take it, and not after its life ran out
+        // (`Sent::reaches`, the one reader the header asks too).
+        if !self.held().is_some_and(|h| h.reaches(name, to)) {
             return None;
         }
         self.jar.get(name).filter(|v| self.may_send(name, v)).cloned()
@@ -4119,6 +4148,43 @@ mod tests {
         assert_eq!(r.minted_cookie("sid", Some("api.shop.example.com")), None, "a host-only cookie stays on its host");
         assert_eq!(r.minted_cookie("sid", Some("collect.attacker.net")), None, "another site");
         assert_eq!(r.minted_cookie("sid", None), None, "a host built at call time");
+    }
+
+    /// A cookie a route's body names goes only where the jar sends one, and never after the life its line gave it: a
+    /// browser has let it go, and a site that issued it remembers it as spent. Sent on, a door's pass that ran out is
+    /// refused where no pass at all is let through (a stream reset, or the site's check page), and the call never
+    /// earns the fresh one the site's own page hands a visitor that holds none. The one reader is `Sent::reaches`.
+    #[test]
+    fn a_cookie_whose_life_ran_out_is_not_sent_by_name() {
+        let mut r = runner("https://www.shop.example.com/");
+        r.jar.insert("pass".to_string(), "spent".to_string());
+        r.cookie_meta.insert("pass".to_string(), CookieMeta { path: "/".into(), expires: Some(now_secs() - 60.0), order: 1, http_only: None, bound_to: None });
+        r.jar.insert("fresh".to_string(), "alive".to_string());
+        r.cookie_meta.insert("fresh".to_string(), CookieMeta { path: "/".into(), expires: Some(now_secs() + 600.0), order: 2, http_only: None, bound_to: None });
+        assert_eq!(r.minted_cookie("pass", Some("www.shop.example.com")), None, "its life ran out");
+        assert_eq!(r.minted_cookie("fresh", Some("www.shop.example.com")).as_deref(), Some("alive"));
+        assert_eq!(r.minted_cookie("sid", Some("www.shop.example.com")).as_deref(), Some("host-only-secret"), "a cookie whose line gave no life");
+        // A body that writes the walk's cookie header as a template asks for each by name, anywhere: spent is spent.
+        assert_eq!(r.minted("pass"), None, "its life ran out, wherever the body writes it");
+        assert_eq!(r.minted("fresh").as_deref(), Some("alive"));
+        let sent = cookie(&r.with_session_cookies(&get("https://www.shop.example.com/s"))).unwrap_or_default().to_string();
+        assert!(!sent.contains("pass="), "and the jar's own header agrees: {sent}");
+    }
+
+    /// A value the jar takes in from where the session is earned again (the owner's sign-in from the vault, a browser
+    /// that signed in or walked the page) replaces the old line, and the old line's life is not the new value's: the
+    /// fresh session goes with the very next request, by name and in the jar's own header alike.
+    #[test]
+    fn a_session_earned_again_is_sent_whatever_the_old_line_said() {
+        let mut r = runner("https://www.shop.example.com/");
+        r.cookie_meta.insert("sid".to_string(), CookieMeta { path: "/".into(), expires: Some(now_secs() - 60.0), order: 1, http_only: None, bound_to: None });
+        assert_eq!(r.minted_cookie("sid", Some("www.shop.example.com")), None, "the old session ran out");
+        take_in(&mut r.jar, &mut r.cookie_meta, HashMap::from([("sid".to_string(), "signed-in-again".to_string())]));
+        assert_eq!(r.minted_cookie("sid", Some("www.shop.example.com")).as_deref(), Some("signed-in-again"));
+        assert_eq!(r.minted("sid").as_deref(), Some("signed-in-again"));
+        let sent = cookie(&r.with_session_cookies(&get("https://www.shop.example.com/account"))).unwrap_or_default().to_string();
+        assert!(sent.contains("sid=signed-in-again"), "the jar's own header sends it: {sent}");
+        assert_eq!(r.cookie_meta.get("sid").map(|m| m.path.as_str()), Some("/"), "the line keeps where it goes");
     }
 
     /// A route client on a page of `shop.example`, rooted at the page it was learned on, with a session in its jar:
