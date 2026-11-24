@@ -76,12 +76,40 @@ pub fn hold_clef(keys: &(dyn unbrowse_core::KeyStore + Sync)) -> Result<(), Stri
 /// with the pass the node holds for it (`<base>/clef/<pass>`, the judge appending `/v1/systemone`). None when the
 /// gateway is off, the node holds no pass, or the gateway refused it (it isn't a member: its owner hasn't signed in).
 pub fn clef_base() -> Option<String> {
-    if refused().is_some() {
-        return None;
+    clef_base_from(refused().is_some(), base(), CLEF_PASS.reading().clone())
+}
+
+fn clef_base_from(refused: bool, base: Option<String>, pass: Option<String>) -> Option<String> {
+    (!refused).then_some(())?;
+    Some(format!("{}/{CLEF}/{}", base?, pass?))
+}
+
+/// Whether the running node asks the gateway's Clef at all: the gateway is on, and no model key is named by hand
+/// (`TYPESAFE_API_KEY`, which `learn::clef` asks first).
+pub fn clef_wanted() -> bool {
+    base().is_some() && std::env::var("TYPESAFE_API_KEY").map_or(true, |k| k.trim().is_empty())
+}
+
+/// Keeps the running node's Clef pass: `hold` signs and holds one (the node's key and `hold_clef`). It is tried until it
+/// holds, for at most `wait` (the key opens beside the node's start), then again every `renew`, `rounds` times, or for
+/// as long as the node runs when `rounds` is None. Why the first pass couldn't be held, if it couldn't.
+pub async fn keep_clef_pass(hold: impl Fn() -> Result<(), String>, wait: std::time::Duration, renew: std::time::Duration, rounds: Option<usize>) -> Result<(), String> {
+    let waited = std::time::Instant::now();
+    while let Err(e) = hold() {
+        if waited.elapsed() >= wait {
+            return Err(e);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250).min(wait)).await;
     }
-    let base = base()?;
-    let pass = CLEF_PASS.reading().clone()?;
-    Some(format!("{base}/{CLEF}/{pass}"))
+    let mut renewed = 0;
+    while rounds.is_none_or(|r| renewed < r) {
+        tokio::time::sleep(renew).await;
+        if let Err(e) = hold() {
+            eprintln!("judge: couldn't renew the pass for the gateway's Clef: {e}");
+        }
+        renewed += 1;
+    }
+    Ok(())
 }
 
 /// The gateway's address for `network` with the pass the node holds, unless the gateway is off, the node holds no pass
@@ -246,6 +274,35 @@ mod tests {
         assert!(refused().is_some() || base().is_none() || base_now.is_some(), "a member's node, gateway on: an address");
         let said = scrub(&format!("judge: error sending request for url ({}/clef/{clef}/v1/systemone)", base().unwrap_or_default()));
         assert!(!said.contains(&clef) && !said.contains(signature), "{said}");
+    }
+
+    /// The gateway's Clef address is the base, the scope and the pass, and there is none for a node the gateway refused,
+    /// a gateway that is off, or a node that holds no pass.
+    #[test]
+    fn a_clef_address_is_had_only_by_a_member_holding_a_pass() {
+        let (b, p) = (Some("https://gw.example".to_string()), Some("0xn.1.0xs".to_string()));
+        assert_eq!(clef_base_from(false, b.clone(), p.clone()).as_deref(), Some("https://gw.example/clef/0xn.1.0xs"));
+        assert_eq!(clef_base_from(true, b.clone(), p.clone()), None, "refused: not a member");
+        assert_eq!(clef_base_from(false, None, p), None, "the gateway is off");
+        assert_eq!(clef_base_from(false, b, None), None, "no pass held");
+    }
+
+    /// The Clef pass is tried until the node's key opens, within the wait, then renewed each round; a key that never
+    /// opens within the wait says why, and nothing is held.
+    #[tokio::test]
+    async fn the_clef_pass_is_held_once_the_key_opens_and_renewed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tries = AtomicUsize::new(0);
+        let hold = || if tries.fetch_add(1, Ordering::SeqCst) < 2 { Err("the key isn't open".to_string()) } else { Ok(()) };
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(keep_clef_pass(hold, std::time::Duration::from_secs(5), ms(5), Some(2)).await, Ok(()));
+        assert_eq!(tries.load(Ordering::SeqCst), 5, "two locked tries, the pass, then two renewals");
+        let never = || Err::<(), _>("the key isn't open".to_string());
+        assert_eq!(keep_clef_pass(never, ms(30), ms(5), Some(2)).await, Err("the key isn't open".to_string()));
+        let failing_renewal = AtomicUsize::new(0);
+        let renew_fails = || if failing_renewal.fetch_add(1, Ordering::SeqCst) == 0 { Ok(()) } else { Err("the store is locked".to_string()) };
+        assert_eq!(keep_clef_pass(renew_fails, ms(30), ms(1), Some(1)).await, Ok(()), "a failed renewal keeps the pass held");
+        let _ = clef_wanted();
     }
 
     /// A pass the node signs is the one the gateway reads: the same message, and a signature that recovers to the

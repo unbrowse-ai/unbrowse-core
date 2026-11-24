@@ -581,6 +581,31 @@ impl Judge for TypesafeJudge {
 
 #[cfg(test)]
 mod tests {
+    /// A judge with a key of its own asks Clef by it, at the endpoint named by hand or Codegraff's. An answer cut short
+    /// (the connection closed before the body it promised) is no answer, and the rule decides.
+    #[test]
+    fn a_keyed_judge_asks_by_its_key_and_a_cut_answer_is_none() {
+        use std::io::{BufRead, BufReader, Write};
+        let keyed = super::TypesafeJudge::new("a-key");
+        assert_eq!(keyed.api_key.as_deref(), Some("a-key"));
+        assert!(std::env::var("TYPESAFE_MODEL").is_ok() || keyed.model == "clef", "{}", keyed.model);
+        assert!(std::env::var("TYPESAFE_API_BASE").is_ok() || keyed.api_base == "https://gateway.codegraff.com", "{}", keyed.api_base);
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = site.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((s, _)) = site.accept() else { return };
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let _ = write!(w, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{{}}");
+        });
+        let judge = super::TypesafeJudge::through(&format!("http://{at}/clef/0xnode.1.0xsig"));
+        assert_eq!(judge.ask_inputs("find lamps", "https://shop.example/search/lamp", &["lamp".to_string()]), None);
+    }
+
     /// Through a gateway that answers for the node (`unbrowse-rpc`'s `/clef/<pass>`), the judge asks at
     /// `<base>/v1/systemone` with no key of its own, no `Authorization` header at all, and reads the answers as it reads
     /// any endpoint's.
