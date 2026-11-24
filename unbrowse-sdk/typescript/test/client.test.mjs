@@ -115,6 +115,10 @@ function answer(req, body) {
       return [200, { ok: false, ms: 900, data: null, error: "the site answered 502", paid_unb: null, possible_commit: true, retry: "check_first" }];
     case "POST /v1/routes/paused/call":
       return [503, { error: "the node is paused by its owner" }];
+    case "POST /v1/tools":
+      return [200, { tools: [{ name: "hts__search_aaaaaa", site: "hts.example", route: { id: "r1" } }], total: 1 }];
+    case "POST /v1/run":
+      return [200, { ok: true, value: 3, logs: [], calls: ["hts__search_aaaaaa"], ms: 12 }];
     case "GET /v1/open":
       return [200, { link: "unbrowse://example.com", site: "example.com", routes: [{ id: "0xe", remote: true, contributor: "0xc", fee: 0.5, listed_as: { site: "example.com", what: "flights" }, link: "unbrowse://example.com/0xe" }], unavailable: "no chain", next: "Nothing was called or paid." }];
     case "GET /v1/logins":
@@ -194,8 +198,10 @@ test("tools() and run() send what they were given and nothing else", async () =>
   }
   await n.run("async () => 1").catch(() => {});
   assert.deepEqual(last().body, { code: "async () => 1" });
-  await n.run("async () => 2", { timeoutMs: 9000 }).catch(() => {});
+  const ran = await n.run("async () => 2", { timeoutMs: 9000 });
   assert.deepEqual(last().body, { code: "async () => 2", timeout_ms: 9000 });
+  assert.equal(ran.value, 3);
+  assert.equal((await n.tools({ query: "duty" })).total, 1);
 });
 
 test("reads the token and address from the environment", async () => {
