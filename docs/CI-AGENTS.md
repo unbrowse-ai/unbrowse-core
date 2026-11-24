@@ -23,10 +23,13 @@ here: the key lives only in a `workflow_run` and a person's dispatch.
 gh secret set OPENCODE_API_KEY --repo unbrowse-ai/unbrowse-core
 
 # optional, per repository; the defaults are in brackets
-gh variable set OPENCODE_MODEL   --body opencode/claude-sonnet-5-5   # [opencode/claude-sonnet-5-5]
+gh variable set OPENCODE_MODEL   --body opencode-go/deepseek-v4-pro  # [AGENT_MODEL, then agent_cli.py's DEFAULT_MODEL]
 gh variable set OPENCODE_REVIEW  --body push                          # [push] | manual | off
 gh variable set OPENCODE_STEWARD --body on                            # [on]   | manual | off
 ```
+
+A Claude model is refused here (`agent_cli.py --which-model` stops the job): Claude models run through Claude Code
+only, never through opencode (UNB-248, 24 Nov 2026).
 
 The two agent jobs name an environment of their own (`opencode-review`, `opencode-steward`). Putting the key there
 instead of on the repository scopes it to those jobs; do **not** add required reviewers to them, or every review waits
@@ -96,7 +99,8 @@ The envelope is the one `pr-autofix.yml` established, kept line for line in `_op
 ## Cost
 
 `opencode run --format json` reports each step's cost; `code_review.py` adds them into the run's summary. A review of a
-50-line Rust change measured $0.12 on `opencode/claude-sonnet-5-5` (2026-11-24). A review is one session, about 20
+50-line Rust change measured $0.12 on `opencode/claude-sonnet-5-5` (2026-11-24, before Claude models were refused
+under opencode; the cost on the default model is not measured yet). A review is one session, about 20
 steps; a steward run about 40.
 
 To spend less, set `OPENCODE_MODEL` to a cheaper model. To stop a runaway, turn the variable `off`; a workflow cannot
