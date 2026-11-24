@@ -160,13 +160,18 @@ export const MAX_CLEF_QUESTIONS = 64;
 /** The largest request body taken: a walk's rows as the node sends them, with room; Clef truncates a long state itself. */
 export const MAX_CLEF_BODY = 512 * 1024;
 
+/** The model the gateway runs for members when its config names none (`CLEF_MODEL`): the fast one. */
+export const CLEF_SERVED = "clef-flash";
+
 /** What Workers AI runs for a node's request (`model`, the Workers AI model; `input`, what it is given), or why the
- *  request isn't run. */
-export function clefInput(body) {
+ *  request isn't run. The gateway runs the model it serves (`served`, its config's `CLEF_MODEL`) whichever Clef the
+ *  request names, and the answer says which one answered (its `model`). */
+export function clefInput(body, served = CLEF_SERVED) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return { why: "a System One request is {model, state, questions}" };
-  const name = String(body.model ?? "clef").trim();
+  const asked = String(body.model ?? served).trim();
+  if (!CLEF_MODELS[asked]) return { why: `no model ${asked}: ${Object.keys(CLEF_MODELS).join(" or ")}` };
+  const name = CLEF_MODELS[served] ? served : CLEF_SERVED;
   const model = CLEF_MODELS[name];
-  if (!model) return { why: `no model ${name}: ${Object.keys(CLEF_MODELS).join(" or ")}` };
   if (body.state === undefined || body.state === null) return { why: "the request names no state" };
   const questions = body.questions;
   if (!questions || typeof questions !== "object" || Array.isArray(questions)) return { why: "questions is a map of id to question" };

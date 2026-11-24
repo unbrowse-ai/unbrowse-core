@@ -106,11 +106,13 @@ test("a batch costs one unit of the rate limit per call", async () => {
   assert.equal(await gate.withinRate(limiter(5), "0xnode", [{ id: 1 }]), true, "a single call costs one");
 });
 
-test("a node's decision-model request runs on Clef as it is, named by the model the node asks for", () => {
+test("a node's decision-model request runs as it is, on the Clef the gateway serves, which the answer names", () => {
   const ask = { model: "clef", state: { goal: "search videos", exchanges: [{ index: 2, method: "POST", path: "/api/v1/search" }] }, questions: { goal: { type: "choice", instructions: "Which?", criteria: { 1: "a", 2: "b" } }, p2: { type: "noul", instructions: "Is #2 it?" } } };
-  assert.deepEqual(gate.clefInput(ask), { model: "@cf/cloudflare/clef", input: ask });
-  assert.equal(gate.clefInput({ ...ask, model: " clef-flash " }).model, "@cf/cloudflare/clef-flash");
-  assert.equal(gate.clefInput({ state: ask.state, questions: ask.questions }).model, "@cf/cloudflare/clef", "no model named: clef");
+  assert.deepEqual(gate.clefInput(ask, "clef-flash"), { model: "@cf/cloudflare/clef-flash", input: { ...ask, model: "clef-flash" } });
+  assert.equal(gate.clefInput(ask).model, "@cf/cloudflare/clef-flash", "no model configured: the fast one");
+  assert.equal(gate.clefInput({ ...ask, model: " clef-flash " }, "clef").model, "@cf/cloudflare/clef", "a gateway that serves clef runs clef");
+  assert.equal(gate.clefInput({ state: ask.state, questions: ask.questions }, "clef-flash").input.model, "clef-flash", "no model named");
+  assert.equal(gate.clefInput(ask, "not-a-model").model, "@cf/cloudflare/clef-flash", "a config naming no Clef serves the fast one");
 });
 
 test("a request Clef can't take is refused before it runs, saying why", () => {

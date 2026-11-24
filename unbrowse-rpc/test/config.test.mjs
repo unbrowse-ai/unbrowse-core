@@ -22,6 +22,9 @@ test("every custom-domain host also has a zone route of its own, which beats the
 
 // Clef runs on the Worker's AI binding (src/worker.js `decide`): a config without it would answer every member's
 // decision-model request with an error, and the node's rule would decide.
-test("both gateways carry the AI binding Clef runs on", () => {
-  for (const f of configs) assert.equal(read(f).ai?.binding, "AI", `${f} has no AI binding`);
+test("both gateways carry the AI binding Clef runs on, and serve clef-flash", () => {
+  for (const f of configs) {
+    assert.equal(read(f).ai?.binding, "AI", `${f} has no AI binding`);
+    assert.equal(read(f).vars?.CLEF_MODEL, "clef-flash", `${f} serves another model`);
+  }
 });

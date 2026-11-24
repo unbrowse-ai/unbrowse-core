@@ -217,19 +217,20 @@ pub struct TypesafeJudge {
 
 impl TypesafeJudge {
     pub fn new(api_key: &str) -> Self {
-        Self::at(&std::env::var("TYPESAFE_API_BASE").unwrap_or_else(|_| "https://gateway.codegraff.com".into()), Some(api_key))
+        Self::at(&std::env::var("TYPESAFE_API_BASE").unwrap_or_else(|_| "https://gateway.codegraff.com".into()), Some(api_key), "clef")
     }
 
     /// Clef through a gateway that answers for this node (`base`, the node's pass in it: `unbrowse-rpc`'s
     /// `/clef/<pass>`), with no key of the node's own: the gateway checks the pass, and its account pays for the model.
+    /// It asks for the fast one, which the gateway serves (`CLEF_MODEL`).
     pub fn through(base: &str) -> Self {
-        Self::at(base, None)
+        Self::at(base, None, "clef-flash")
     }
 
-    fn at(base: &str, api_key: Option<&str>) -> Self {
+    fn at(base: &str, api_key: Option<&str>, model: &str) -> Self {
         Self {
             api_base: base.trim_end_matches('/').to_string(),
-            model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "clef".into()),
+            model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| model.into()),
             api_key: api_key.map(String::from),
             client: crate::tls::blocking().build().expect("a client"),
             probability_bar: 0.7,
@@ -609,6 +610,7 @@ mod tests {
         });
         let judge = super::TypesafeJudge::through(&format!("http://{at}/clef/0xnode.1900000000.0xsig/"));
         assert_eq!(judge.api_key, None);
+        assert!(std::env::var("TYPESAFE_MODEL").is_ok() || judge.model == "clef-flash", "the fast one: {}", judge.model);
         let said = judge.ask_inputs("find lamps", "https://shop.example/search/lamp/all", &["lamp".to_string(), "all".to_string()]);
         let head = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(head.starts_with("POST /clef/0xnode.1900000000.0xsig/v1/systemone "), "{head}");

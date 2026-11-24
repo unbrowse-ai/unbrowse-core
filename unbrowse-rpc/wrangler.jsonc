@@ -12,6 +12,8 @@
   // Privy's app id is public (every page that signs in with it names it); the origins are the link page's sites.
   "vars": {
     "PRIVY_APP_ID": "cmpalnem701z00cjmncqve4q0",
+    // The Clef members' decision-model requests run on (src/gate.js `CLEF_MODELS`): the fast one.
+    "CLEF_MODEL": "clef-flash",
     "SITE_ORIGINS": "https://unbrowse.ai,https://www.unbrowse.ai,https://unbrowse.si,https://www.unbrowse.si"
   },
   // One member list for the whole gateway (src/worker.js `Members`).
