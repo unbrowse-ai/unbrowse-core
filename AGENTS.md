@@ -463,6 +463,12 @@ in `.github/scripts/test/test_no_fake_green.py` and the gate's own tests; keep t
 - **The canary must stay green by going red** (`fake_green_canary.py`, every pull request and push). A new way to fake
   a green is a new plant in it first.
 - **A red bank on staging is bisected by itself** (`regression-watch.yml`): read its comment before guessing a cause.
+- **Nothing the gate reads is taken on its name.** The promotion gate reads an artifact only from the run of the
+  workflow that measures it on a commit of that tree (`trusted_artifact.py`); a release reads one branch's push runs by
+  workflow file, every required one, rerun at most once (`checks_green.py --branch`); a merge with no check passed is a
+  red merge. A pull request never loosens `test-banks/gate`'s data against its base (`gate_ratchet.py`); loosening
+  the gate on purpose is a person's merge. Every gate step is pinned in `test_no_fake_green.py` (`PINNED`): changing
+  one is changing that table in the same diff.
 
 ## Branching rules (mandatory)
 
