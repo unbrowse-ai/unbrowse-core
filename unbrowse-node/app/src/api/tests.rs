@@ -6257,6 +6257,58 @@ fn a_page_is_answered_by_the_route_of_its_sibling_or_of_its_own_in_other_words()
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A goal that names no change reads, however it is worded: "current share price of NVDA" names no read verb, and the
+/// route learned on the AAPL page, which takes the ticker from the page's path, answers it with no second walk. So
+/// does a title's rating asked by the title's name. A goal that asks for a change is never answered by a read route.
+/// Built from the Yahoo Finance and IMDb routes a scratch node learned (UNB-300), their cookies dropped.
+#[test]
+fn a_goal_naming_no_read_verb_reads_and_the_route_its_page_was_learned_on_answers_it() {
+    let _old = crate::learn::own_asks::as_the_old_node();
+    let chart: &'static str = r#"{"chart":{"result":[{"meta":{"currency":"USD","symbol":"NVDA","regularMarketPrice":181.24,"previousClose":178.9}}],"error":null}}"#;
+    let title: &'static str = r#"{"data":{"title":{"id":"tt0068646","titleText":{"text":"The Godfather"},"ratingsSummary":{"aggregateRating":9.2,"voteCount":2201000}}}}"#;
+    let (home, rt, node, a, port) = node_and_site("no-read-verb", vec![(200, chart), (200, title)]);
+    let site = format!("http://127.0.0.1:{port}");
+    let route = |id: &str, what: &str, root: &str, step: Value, inputs: Value, page: &str| -> store::Route {
+        serde_json::from_value(json!({
+            "id": id, "site": "127.0.0.1", "what": what, "method": "GET", "path": "/", "root": format!("{site}{root}"),
+            "inputs": inputs, "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": true, "learned_at": 1,
+            "graph": { "provisional": true, "page_origin": site, "page": format!("{site}{page}"), "steps": [step] }
+        }))
+        .unwrap()
+    };
+    let quote = route(
+        "quote", "current share price of AAPL", "/quote/AAPL/",
+        json!({ "exchange": 0, "method": "GET", "status": 200, "url": format!("{site}/v8/finance/chart/{{path[3]}}?interval=1m&lang=en-US"), "needs_browser": false, "sets_cookie": false, "fields": [
+            { "loc": { "in": "path", "key": 3 }, "class": "input", "name": "quote", "secret": false, "default": "AAPL" }
+        ] }),
+        json!([{ "name": "quote", "secret": false, "default": "AAPL" }]), "/quote/{quote}/",
+    );
+    let rating = route(
+        "rating", "IMDb rating of The Shawshank Redemption", "/title/tt0111161/",
+        json!({ "exchange": 0, "method": "GET", "status": 200, "url": format!("{site}/{{path[0]}}/{{path[1]}}/"), "needs_browser": false, "sets_cookie": false, "fields": [
+            { "loc": { "in": "path", "key": 0 }, "class": "input", "name": "part0", "secret": false, "default": "title" },
+            { "loc": { "in": "path", "key": 1 }, "class": "input", "name": "part1", "secret": false, "default": "tt0111161" }
+        ] }),
+        json!([{ "name": "part0", "secret": false, "default": "title" }, { "name": "part1", "secret": false, "default": "tt0111161" }]), "/{part0}/{part1}/",
+    );
+    store::save_route(&quote).unwrap();
+    store::save_route(&rating).unwrap();
+    let ask = |goal: &str, page: &str| {
+        let body = DoBody { goal: goal.into(), url: format!("{site}{page}"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
+        let (node, a) = (node.clone(), a.clone());
+        rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") })
+    };
+    let nvda = ask("current share price of NVDA", "/quote/NVDA/").unwrap();
+    assert_eq!((nvda["how"].as_str(), nvda["route"]["id"].as_str()), (Some("called"), Some("quote")), "{nvda}");
+    assert!(nvda.to_string().contains("181.24"), "the site's answer for NVDA: {nvda}");
+    let godfather = ask("IMDb rating of The Godfather", "/title/tt0068646/").unwrap();
+    assert_eq!((godfather["how"].as_str(), godfather["route"]["id"].as_str()), (Some("called"), Some("rating")), "{godfather}");
+    assert!(godfather.to_string().contains("9.2"), "the site's answer for the title: {godfather}");
+    let change = ask("buy shares of NVDA", "/quote/NVDA/");
+    assert!(change.as_ref().ok().is_none_or(|r| r["how"] != "called"), "a read route never answers a change: {change:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A goal that names no page, done by routes of two sites, asks the agent which site it means (a 409 that names both);
 /// the names of the inputs it gives say which route it means when only one site's takes every one of them.
 #[test]
