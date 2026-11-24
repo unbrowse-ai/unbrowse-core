@@ -56,14 +56,6 @@
   "note": "staging 436cf952 honest_fail at 2026-11-18T14:14 vs right on v13.18.1. As tender-hunter-2: the node was stopped under it three times by the box-memory hard stop. Calm rerun (1 task at a time, fresh node, 18 Nov 18:53-19:39 SGT, runs/2026-11-18/staging-436cf952-rerun-results.jsonl): right."
  },
  {
-  "id": "u6:r2-hard-singapore-government-wa-26",
-  "answer_sha": "74234e98afe7498f",
-  "finding": "not_a_regression",
-  "by": "programme 7f35ecb8 step 7 (Claude), hand re-read",
-  "date": "2026-11-18",
-  "note": "staging 436cf952 error at 2026-11-18T14:44 vs right on v13.18.1. Timed out (1200 s, 19 calls) at 14:44 SGT while the box was short of memory. Calm rerun (1 task at a time, fresh node, 18 Nov 18:53-19:39 SGT, runs/2026-11-18/staging-436cf952-rerun-results.jsonl): right (latest Category A premium). data.gov.sg COE API answers 200 by hand."
- },
- {
   "id": "u6:r2-crypto-trader-36",
   "answer_sha": "80d2deb837764551",
   "finding": "not_a_regression",
