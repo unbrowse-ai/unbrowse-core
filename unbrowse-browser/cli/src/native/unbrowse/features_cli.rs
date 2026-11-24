@@ -1275,7 +1275,6 @@ fn plugin_add_refuses_a_config_it_cannot_extend() {
     );
 }
 
-
 /// A program still open for writing when it is run is run again once it is closed, not reported as a failure to
 /// start. Linux refuses to start it (`ETXTBSY`); the race that made the refusal came from another test thread's fork,
 /// and here the writer is held on purpose and closed after a moment, so the refusal comes every time on Linux.
@@ -1297,4 +1296,3 @@ fn a_program_still_being_written_is_run_once_it_is_closed() {
     assert_eq!(out_text(&out), "ran\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
-
