@@ -1,0 +1,226 @@
+# The updated QA runner (UNB-300): any commit's node, judged by one runner and one task list (qa-runner/, README there).
+#
+# Two checkouts: the runner (this workflow's own commit: qa-runner/, test-banks/gate's client and judge, the pinned CLI)
+# at the workspace root, and the code under test at sut/, built here. Nothing of sut/ runs but its node, its browser
+# program, its MCP program and its own scratch-node.sh (the settings format is that build's), so an old commit is judged
+# exactly as a new one is. Each task ends right, wrong, blocked, infra or not_run; only right is right, an answer not
+# from the node's tools is infra, and the run is red unless every task is right.
+#
+#   by hand          gh workflow run qa-runner.yml -f ref=<commit or branch> [-f ids=a,b]   (once this file is on staging)
+#   push             a branch named qa-runner/<commit or branch>, made from a commit that carries this runner, judges
+#                    <commit or branch> (how a runner not yet on the default branch runs, and how many commits run at
+#                    once: one branch each)
+#
+# The model's credential sits only on the two steps that run the model, as in gate-bank.yml: they run the locked CLI
+# on argument files a step without it wrote, and a step without it reads what came back.
+name: QA runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: the commit or branch whose node is judged
+        required: true
+        type: string
+      ids:
+        description: task ids, comma-separated (empty = every task in qa-runner/tasks.json)
+        type: string
+        default: ""
+  push:
+    branches: ["qa-runner/**"]
+
+concurrency:
+  group: qa-runner-${{ github.ref }}-${{ inputs.ref || github.ref_name }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  AGENT_CLI: ${{ vars.AGENT_CLI }}
+  AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+
+jobs:
+  judge:
+    name: QA runner (${{ inputs.ref || github.ref_name }})
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    env:
+      CLAUDE_BIN: ${{ github.workspace }}/.github/scripts/agent_cli.py
+      AGENT_BROWSER_NO_SANDBOX: "1"
+      RUST_MIN_STACK: "16777216"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The commit under test
+        id: target
+        env:
+          ASKED: ${{ inputs.ref }}
+          IDS: ${{ inputs.ids }}
+        run: |
+          target=${ASKED:-${GITHUB_REF_NAME#qa-runner/}}
+          printf '%s' "$target" | grep -Eq '^[A-Za-z0-9._/-]+$' || { echo "::error::not a commit or branch name: $target"; exit 1; }
+          printf '%s' "$IDS" | grep -Eq '^[A-Za-z0-9._:,/-]*$' || { echo "::error::not a list of task ids: $IDS"; exit 1; }
+          echo "ref=$target" >> "$GITHUB_OUTPUT"
+          echo "QA_IDS=$IDS" >> "$GITHUB_ENV"
+          echo "GATE=$RUNNER_TEMP/qa" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ steps.target.outputs.ref }}
+          path: sut
+      - name: What is judged, by what
+        id: sha
+        run: |
+          sha=$(git -C sut rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "### QA runner: judging \`$sha\` (${{ steps.target.outputs.ref }}) with runner \`$GITHUB_SHA\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build tools
+        run: |
+          dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+      - name: Patch Zig's std (an interrupted connect settles)
+        run: python3 -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vendor
+        with:
+          path: sut/unbrowse-node/vendor
+          key: qa-runner-btls-sys-${{ runner.os }}-${{ hashFiles('sut/unbrowse-node/scripts/apply-tls-patch.sh', 'sut/unbrowse-node/crates/learn/assets/chrome-clienthello/*.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        working-directory: sut/unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: qa-runner
+          workspaces: |
+            sut/unbrowse-node -> target
+            sut/unbrowse-browser/cli -> target
+      - name: Build the node and its browser at the commit under test
+        working-directory: sut
+        run: |
+          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - name: Install the pinned Claude CLI
+        run: |
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
+          .github/tools/claude-cli/node_modules/.bin/claude --version
+      - name: The model CLI (opencode)
+        if: vars.AGENT_CLI == 'opencode'
+        run: |
+          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
+          echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Pick the Claude credential that answers
+        id: credential
+        env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: sh .github/scripts/claude-credential.sh TOKEN_2 TOKEN
+
+      # One fresh scratch node per round of twelve tasks, each started from the commit's own scratch-node.sh (the
+      # runner's where the commit has none), stopped when its round ends.
+      - name: Start the scratch nodes and write the clients' runs
+        run: |
+          mkdir -p "$GATE"
+          script=sut/test-banks/popular-sites/scratch-node.sh
+          [ -f "$script" ] || { script=test-banks/popular-sites/scratch-node.sh; echo "::warning::the commit has no scratch-node.sh: the runner's is used"; }
+          bins="$GITHUB_WORKSPACE/sut/unbrowse-node/target/debug"
+          pick=""; [ -z "$QA_IDS" ] || pick="--ids $QA_IDS"
+          n=$(python3 -I -c 'import json, sys; t = json.load(open("qa-runner/tasks.json"))["tasks"]; ids = sys.argv[1]; print(len([x for x in t if not ids or x["id"] in ids.split(",")]))' "$QA_IDS")
+          rounds=$(( (n + 11) / 12 ))
+          mcps=""
+          r=0
+          while [ "$r" -lt "$rounds" ]; do
+            dir="$RUNNER_TEMP/n$r"
+            port=$((17810 + 2 * r))
+            NODE="$bins/unbrowse-node" BROWSER_PROGRAM="$GITHUB_WORKSPACE/sut/unbrowse-browser/cli/target/debug/agent-browser" PORT=$port \
+              sh "$script" "$dir" > "$GATE/node-$r.log" 2>&1 || { cat "$GATE/node-$r.log"; exit 1; }
+            token=$(cat "$dir/token")
+            echo "::add-mask::$token"
+            jq -n --arg unb "$bins/unb" --arg token "$token" --arg node "http://127.0.0.1:$port" \
+              '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: $node, UNBROWSE_AGENT_TOKEN: $token}}}}' > "$dir/mcp.json"
+            rm -f "$dir/token"
+            mcps="$mcps --mcp $dir/mcp.json"
+            r=$((r + 1))
+          done
+          python3 -I qa-runner/qa_runner.py prepare --dir "$GATE/runs" $mcps --per 12 $pick \
+            --claude "$CLAUDE_BIN" --build "${{ steps.sha.outputs.sha }} debug (${{ steps.target.outputs.ref }})"
+          echo "$n task(s) in $rounds round(s)"
+
+      - name: The clients
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          r=0
+          while [ -d "$GATE/runs/round-$r" ]; do
+            for f in "$GATE/runs/round-$r"/*.args; do
+              while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 2; done
+              perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
+                1200 "$CLAUDE_BIN" "$f" < /dev/null > "${f%.args}.out" 2> "${f%.args}.err" &
+            done
+            wait
+            kill "$(cat "$RUNNER_TEMP/n$r/node.pid")" 2>/dev/null || true
+            echo "round $r done"
+            r=$((r + 1))
+          done
+
+      - name: Write the judges' runs
+        run: |
+          n=$(python3 -I qa-runner/qa_runner.py judges --dir "$GATE/runs" --claude "$CLAUDE_BIN")
+          echo "$n answer(s) to judge"
+
+      - name: The judges
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          for f in "$GATE/runs/judge"/*.args; do
+            [ -e "$f" ] || continue
+            while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 2; done
+            perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
+              300 "$CLAUDE_BIN" "$f" < /dev/null > "${f%.args}.out" 2> "${f%.args}.err" &
+          done
+          wait
+
+      # Red unless every task is right on the node's tools: a task not run, an answer from elsewhere or a wall is never a
+      # pass here.
+      - name: The runner's verdict
+        if: ${{ !cancelled() }}
+        run: |
+          pick=""; [ -z "$QA_IDS" ] || pick="--ids $QA_IDS"
+          python3 -I qa-runner/qa_runner.py collect --dir "$GATE/runs" --out "$GATE/results.jsonl"
+          status=0
+          python3 -I qa-runner/qa_runner.py report --results "$GATE/results.jsonl" $pick --md "$GATE/report.md" \
+            --summary "$GATE/summary.json" --build "${{ steps.sha.outputs.sha }} debug (${{ steps.target.outputs.ref }})" > "$GATE/verdict.txt" || status=$?
+          cat "$GATE/report.md" >> "$GITHUB_STEP_SUMMARY"
+          tail -n 1 "$GATE/verdict.txt"
+          [ "$status" = 0 ] || echo "::error title=QA runner::$(tail -n 1 "$GATE/verdict.txt")"
+          exit "$status"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-runner-${{ steps.sha.outputs.sha || github.sha }}
+          path: |
+            ${{ env.GATE }}/results.jsonl
+            ${{ env.GATE }}/report.md
+            ${{ env.GATE }}/summary.json
+            ${{ env.GATE }}/node-*.log
+          if-no-files-found: ignore
+          retention-days: 90

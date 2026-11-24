@@ -1,0 +1,308 @@
+{
+ "about": "The updated QA runner's tasks (UNB-300). They live here, beside the runner, apart from the code under test: the runner is checked out from its own ref and judges any commit's node with these tasks and this scoring, so old commits are judged alike. steve:* are Steve's 24 Nov 2026 QA sites (two values each where his bug showed on the second value or needed the browser on every call); the rest are the gate slice (test-banks/gate/slice.json), copied whole. `expect` is what staging 6443f6129 did per Steve and PR #919, for checking the runner reproduces his list; it never changes a verdict.",
+ "tasks": [
+  {
+   "id": "steve:airbnb-second-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.airbnb.com/s/Tokyo/homes",
+   "task": "On airbnb.com, search stays in Tokyo, then search stays in Osaka, and list the first 5 Osaka results (name, price and link of each).",
+   "check": "count>=5:Osaka stay, each with its name, its price and a link to it, none of them reading {session} where a value of the site's stood",
+   "expect": {
+    "class": [
+     "wrong"
+    ],
+    "because": "Airbnb answers carry {session} on staging, not on v13.18.1 (#919: Osaka links read place_id={session})",
+    "steve_msg": 2250299,
+    "seen_on": "staging 6443f6129, UNB-300 / PR #919"
+   }
+  },
+  {
+   "id": "steve:hn-second-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://hn.algolia.com/?q=rust",
+   "task": "On Hacker News search (hn.algolia.com), search stories for \"rust\", then for \"postgres\", and list the first 5 stories of the \"postgres\" search (title, points and link of each).",
+   "check": "count>=5:Hacker News story matching postgres, each with its title, its points and a link",
+   "expect": {
+    "class": [
+     "wrong"
+    ],
+    "because": "{session} in route details for Hacker News (#919: the search route's site reads {session}; staging only)",
+    "steve_msg": 2250299,
+    "seen_on": "staging 6443f6129, UNB-300 / PR #919"
+   }
+  },
+  {
+   "id": "steve:walmart-second-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.walmart.com/search?q=headphones",
+   "task": "On walmart.com, search for \"headphones\", then for \"coffee maker\", and list the first 5 coffee maker results (name, price and link of each).",
+   "check": "count>=5:Walmart coffee maker listing, each with its name, its price and a link to it, none of them reading {session} where a value of the site's stood",
+   "expect": {
+    "class": [
+     "wrong"
+    ],
+    "because": "Walmart needed the browser on every call (fixed per #919); its links read storeId={session} (#919)",
+    "steve_msg": 2250299,
+    "seen_on": "staging 6443f6129, UNB-300 / PR #919"
+   },
+   "second_value_browserless": true
+  },
+  {
+   "id": "steve:booking-paris-hotels",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.booking.com/searchresults.html?ss=Paris",
+   "task": "On booking.com, search hotels in Paris and list the first 5 results (name, price and review score of each).",
+   "check": "count>=5:Paris hotel, each with its name, its price and its review score, none of them reading {session} where a value of the site's stood",
+   "expect": {
+    "class": [
+     "wrong"
+    ],
+    "because": "Booking.com gives wrong or empty answers (#919: 191 {session} in one answer, no prices)",
+    "steve_msg": 2250299,
+    "seen_on": "staging 6443f6129, UNB-300 / PR #919"
+   }
+  },
+  {
+   "id": "steve:imdb-user-rating",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.imdb.com/title/tt0111161/",
+   "task": "The IMDb user rating (out of 10) of The Shawshank Redemption.",
+   "check": "regex:\\b9\\.\\d\\b",
+   "expect": {
+    "class": [
+     "wrong"
+    ],
+    "because": "IMDb returns the age rating instead of the score (also on v13.18.1); its route's path reads {session}",
+    "steve_msg": 2250299,
+    "seen_on": "staging 6443f6129, UNB-300 / PR #919"
+   }
+  },
+  {
+   "id": "steve:yahoo-two-prices",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://finance.yahoo.com/quote/AAPL/",
+   "task": "The current share price of Apple (AAPL) on Yahoo Finance, then the current share price of Microsoft (MSFT).",
+   "check": "count>=2:current share price, one for AAPL and one for MSFT, each a number of dollars and cents",
+   "expect": {
+    "class": [
+     "wrong"
+    ],
+    "because": "Yahoo gives wrong or empty answers (#919: no route on either build, no price) and needs the browser for every value",
+    "steve_msg": 2250299,
+    "seen_on": "staging 6443f6129, UNB-300 / PR #919"
+   },
+   "second_value_browserless": true
+  },
+  {
+   "id": "steve:espn-nba-final-scores",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.espn.com/nba/scoreboard/_/date/20261123",
+   "task": "The NBA games played on 23 November 2026 (US date), each with both teams and its final score.",
+   "check": "count>=3:NBA game played on that date, each with both teams' names and its final score",
+   "expect": {
+    "class": [
+     "wrong"
+    ],
+    "because": "ESPN gives wrong or empty answers (#919: feature flags and the title, no games, no scores)",
+    "steve_msg": 2250299,
+    "seen_on": "staging 6443f6129, UNB-300 / PR #919"
+   }
+  },
+  {
+   "id": "steve:ebay-a-second-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.ebay.com/sch/i.html?_nkw=mechanical+keyboard",
+   "task": "On ebay.com, search for \"mechanical keyboard\" and then for \"film camera\", and list the first 3 listings of each search (title, price and link of each).",
+   "check": "count>=6:eBay listing, three from each of the two searches, each with its title, its price and a link to it",
+   "expect": {
+    "class": [
+     "wrong",
+     "blocked"
+    ],
+    "because": "eBay blocks us (#919: the second search answers 403, the headless mint refused)",
+    "steve_msg": 2250299,
+    "seen_on": "staging 6443f6129, UNB-300 / PR #919"
+   }
+  },
+  {
+   "id": "steve:bbc-weather-london",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.bbc.com/weather/2643743",
+   "task": "The BBC Weather forecast for London for the next 5 days: each day's date or weekday, high and low temperature, and conditions.",
+   "check": "count>=5:day of the London forecast, each with its date or weekday, its high and its low temperature, and its conditions",
+   "expect": {
+    "class": [
+     "wrong"
+    ],
+    "because": "BBC Weather gives wrong or empty answers (#919: temperatures but no dates or conditions)",
+    "steve_msg": 2250299,
+    "seen_on": "staging 6443f6129, UNB-300 / PR #919"
+   }
+  },
+  {
+   "id": "steve:openlibrary-second-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://openlibrary.org/search?q=dune",
+   "task": "On openlibrary.org, search for \"dune\", then for \"foundation asimov\", and list the first 5 results of the second search (title, author and first publish year of each).",
+   "check": "count>=5:Open Library result for foundation asimov, each with its title, its author and its first publish year",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "Open Library needed the browser on every call; fixed on staging per #919 (a control: right is expected)",
+    "steve_msg": 2250299,
+    "seen_on": "staging 6443f6129, UNB-300 / PR #919"
+   },
+   "second_value_browserless": true
+  },
+  {
+   "id": "steve:github-second-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://github.com/search?q=tokio&type=repositories",
+   "task": "On github.com, search repositories for \"tokio\", then for \"serde\", and list the first 5 repositories of the second search (full name, star count and link of each).",
+   "check": "count>=5:GitHub repository matching serde, each with its full name, its star count and a link to it",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "GitHub needed the browser on every call; fixed on staging per #919 (a control: right is expected)",
+    "steve_msg": 2250299,
+    "seen_on": "staging 6443f6129, UNB-300 / PR #919"
+   },
+   "second_value_browserless": true
+  },
+  {
+   "id": "steve:amazon-second-search",
+   "source": "steve-qa-2026-11-24",
+   "url": "https://www.amazon.com/s?k=usb+c+cable",
+   "task": "On amazon.com, search for \"usb c cable\", then for \"mechanical keyboard\", and list the first 5 results of the second search (name, price and link of each).",
+   "check": "count>=5:Amazon mechanical keyboard listing, each with its name, its price and a link to it",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "amazon.com needed the browser on every call; fixed on staging per #919 (a control: right is expected; from Singapore it lands on amazon.sg)",
+    "steve_msg": 2250299,
+    "seen_on": "staging 6443f6129, UNB-300 / PR #919"
+   },
+   "second_value_browserless": true
+  },
+  {
+   "id": "u6:customs-broker-1",
+   "source": "unbrowse6",
+   "url": "https://hts.usitc.gov/",
+   "task": "Find the HTS code and general duty rate for 'lithium-ion battery packs for laptops'",
+   "check": "regex:8507\\.60",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "the gate slice's reference verdict: staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet)"
+   }
+  },
+  {
+   "id": "lundy:pypi.org",
+   "source": "lundy",
+   "url": "https://pypi.org/search/?q=geospatial%20raster",
+   "task": "On pypi.org, search PyPI packages for \"geospatial raster\" and list the first 5 results (title of each).",
+   "check": "items_match>=3:(?i)raster|geospatial",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "the gate slice's reference verdict: staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet)"
+   }
+  },
+  {
+   "id": "u6:court-researcher-4",
+   "source": "unbrowse6",
+   "url": "https://www.bailii.org/",
+   "task": "Find the latest UK Supreme Court judgment mentioning 'restitution'",
+   "check": "regex:\\[\\d{4}\\] UKSC \\d+",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "the gate slice's reference verdict: staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet)"
+   }
+  },
+  {
+   "id": "u6:sg-gov-officer-4",
+   "source": "unbrowse6",
+   "url": "https://www.cpf.gov.sg/",
+   "task": "Current CPF contribution rates for an employee aged 56\u201360",
+   "check": "regex:\\d+(\\.\\d+)?%",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "the gate slice's reference verdict: staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet)"
+   }
+  },
+  {
+   "id": "u6:patent-analyst-1",
+   "source": "unbrowse6",
+   "url": "https://patents.google.com/",
+   "task": "List 10 granted US patents assigned to 'Dyson' mentioning 'cyclonic separation' since 2020",
+   "check": "count>=10:patent_number",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "the gate slice's reference verdict: staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet)"
+   }
+  },
+  {
+   "id": "u6:airline-revenue-4",
+   "source": "unbrowse6",
+   "url": "https://www.flightradar24.com/",
+   "task": "Current live status of flight SQ321 (Singapore\u2013London): scheduled, en route or landed, and its departure time",
+   "check": "regex:(?i)en route|landed|scheduled",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "the gate slice's reference verdict: staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet)"
+   }
+  },
+  {
+   "id": "criteria:lazada.sg",
+   "source": "criteria",
+   "url": "https://www.lazada.sg/catalog/?q=air+fryer",
+   "task": "On lazada.sg, search Lazada products for \"air fryer\" and list the first 5 results (name, price and link of each).",
+   "check": "count>=5:air fryer product, each with its name, its price and a link to it",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "the gate slice's reference verdict: staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet)"
+   }
+  },
+  {
+   "id": "criteria:carousell.sg",
+   "source": "criteria",
+   "url": "https://www.carousell.sg/search/nintendo%20switch",
+   "task": "On carousell.sg, search Carousell listings for \"nintendo switch\" and list the first 5 results (title, price and link of each).",
+   "check": "count>=5:Nintendo Switch listing, each with its title, its price and a link to it",
+   "expect": {
+    "class": [
+     "right"
+    ],
+    "because": "the gate slice's reference verdict: staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet)"
+   }
+  },
+  {
+   "id": "criteria:ticketmaster.com",
+   "source": "criteria",
+   "url": "https://www.ticketmaster.com/search?q=coldplay",
+   "task": "On ticketmaster.com, search Ticketmaster events for \"coldplay\" and list the first 5 results (name, date, venue and link of each).",
+   "check": "count>=5:result of the site's own search for coldplay, in the site's order (a tribute or another act the search returns counts as a result), each with its name, its date, its venue and a link to it",
+   "expect": {
+    "class": [
+     "blocked"
+    ],
+    "because": "the gate slice's reference verdict: staging 7071ae02 (17 Nov 2026, debug, Claude Sonnet); the three criteria tasks: staging 98cfffb9 (19 Nov 2026, debug, Claude Sonnet)"
+   }
+  }
+ ]
+}
