@@ -28,8 +28,13 @@ def all_parts_at(pct_covered):
     return {"parts": {name: part(pct_covered, 100) for name in gate.GATED_PARTS}}
 
 
-def result(task_id, outcome, answer=None):
-    return {"id": task_id, "outcome": outcome, "answer": answer or {"status": "answered", "answer": task_id}}
+NODE_CALL = [{"tool": "mcp__unbrowse__unbrowse_do", "result": "{}"}]
+
+
+def result(task_id, outcome, answer=None, trace=NODE_CALL):
+    """A results.jsonl line as run_gate.py writes it: the node's tools answered unless `trace` says otherwise."""
+    return {"id": task_id, "outcome": outcome, "answer": answer or {"status": "answered", "answer": task_id},
+            "trace": list(trace), "tool_calls": len(trace)}
 
 
 class CoverageGate(unittest.TestCase):
@@ -604,6 +609,57 @@ class TaskGate(unittest.TestCase):
         problems, _ = self.check([result("a", "right"), result("b", "right"), result("c", "infra")])
         self.assertTrue(any("not run" in p and "c" in p for p in problems), problems)
 
+    # UNB-300 (d): the gate trusted the outcome a results line wrote. A line that says right with no call to the node, or
+    # with another tool beside it, is not the node's answer (the nightly 45323992199 scored seven such answers right).
+    def test_a_right_line_with_no_call_to_the_node_is_not_run_never_right(self):
+        problems, stats = self.check([result("a", "right"), result("b", "right"), result("c", "right", trace=[])])
+        self.assertEqual((stats["right"], stats["not_run"]), (2, 1))
+        self.assertTrue(any("not run" in p and "c" in p for p in problems), problems)
+
+    def test_a_right_line_another_tool_answered_is_not_run_never_right(self):
+        trace = NODE_CALL + [{"tool": "WebFetch", "result": "<html>"}]
+        problems, stats = self.check([result("a", "right"), result("b", "right"), result("c", "right", trace=trace)])
+        self.assertEqual((stats["right"], stats["not_run"]), (2, 1))
+        self.assertTrue(any("not run" in p and "c" in p for p in problems), problems)
+
+    def test_loading_the_nodes_tools_is_still_the_nodes_answer(self):
+        trace = [{"tool": "ToolSearch", "result": "mcp__unbrowse__unbrowse_do"}] + NODE_CALL
+        problems, _ = self.check([result("a", "right"), result("b", "right"), result("c", "right", trace=trace)])
+        self.assertEqual(problems, [])
+
+    # UNB-300 (d), F24: a right line whose answer, or whose node's own answer data or route, reads {session} is wrong.
+    def test_a_right_line_reading_the_mask_is_confidently_wrong(self):
+        masked = result("c", "right", {"status": "answered", "answer": "https://example.com/s?id={session}"})
+        problems, stats = self.check([result("a", "right"), result("b", "right"), masked])
+        self.assertEqual((stats["right"], stats["confidently_wrong"]), (2, 1))
+        self.assertTrue(any("confidently wrong" in p and "c" in p for p in problems), problems)
+        held = dict(result("c", "right"), masks=["route_mask: a route's own site or path is {session}"])
+        problems, _ = self.check([result("a", "right"), result("b", "right"), held])
+        self.assertTrue(any("confidently wrong" in p and "c" in p for p in problems), problems)
+
+    # UNB-300 (c): an outcome the gate does not know (the runner's not_run, a skipped task, nothing at all) was counted
+    # nowhere and refused nothing.
+    def test_an_outcome_the_gate_does_not_know_is_not_run(self):
+        for outcome in ("not_run", "skipped", None, "passed"):
+            with self.subTest(outcome=outcome):
+                problems, stats = self.check([result("a", "right"), result("b", "right"), result("c", outcome)])
+                self.assertEqual(stats["not_run"], 1)
+                self.assertTrue(any("not run" in p and "c" in p for p in problems), problems)
+
+    def test_a_bank_of_no_tasks_is_refused(self):
+        for slice_mode in (False, True):
+            with self.subTest(slice_mode=slice_mode):
+                problems, _ = gate.check_tasks([], [], self.BASELINE, [], slice_mode=slice_mode)
+                self.assertTrue(any("no task" in p for p in problems), problems)
+
+    def test_the_share_of_the_bank_that_ran_is_said_and_under_it_refuses(self):
+        # Nightly 45323992199: 11 of 91 ran.
+        bank = [f"t{i}" for i in range(91)]
+        problems, stats = gate.check_tasks(bank, [result(f"t{i}", "right") for i in range(11)],
+                                           {"build": "x", "pass_count": 0, "verdicts": {"t0": "right"}}, [])
+        self.assertEqual((stats["ran"], stats["not_run"]), (11, 80))
+        self.assertTrue(any("ran 11 of 91" in p and "12%" in p for p in problems), problems)
+
     def test_no_recorded_baseline_refuses(self):
         problems, _ = self.check([result(t, "right") for t in self.BANK],
                                  baseline={"build": None, "pass_count": None, "verdicts": {}})
@@ -660,6 +716,19 @@ class KnownFailing(unittest.TestCase):
                                   "--baseline", str(ROOT / "test-banks/gate/promoted.json"),
                                   "--rereads", str(ROOT / "test-banks/gate/rereads.json")])
         return code, out.getvalue()
+
+    # UNB-300 (c): a slice naming tasks bank.json does not hold read none of them and printed PROMOTION_OK.
+    def test_a_slice_naming_tasks_the_bank_lacks_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            sl = pathlib.Path(d) / "slice.json"
+            sl.write_text(json.dumps({"ids": ["gone:a", "gone:b"], "reference": {"verdicts": {"gone:a": "right"}}}))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = gate.main(["check", "--tasks-only", "--slice", str(sl),
+                                  "--bank", str(ROOT / "test-banks/gate/bank.json"),
+                                  "--bank-results", str(pathlib.Path(d) / "none.jsonl")])
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("gone:a", out.getvalue())
 
     def test_the_slice_marks_no_task_known_that_the_bank_does_not(self):
         # UNB-300: the slice once took the baseline's verdicts for the bank's `known` marks, so six slice tasks right on
