@@ -43,6 +43,8 @@ pub(super) fn hints(tool: &str) -> Option<(&'static str, bool, bool, bool)> {
         "unbrowse_inspect" => ("Inspect a route", true, false, false),
         "unbrowse_judge" => ("Judge an answer", false, false, false),
         "unbrowse_whoami" => ("Check this connection", true, false, false),
+        "unbrowse_tools" => ("Find route tools", true, false, false),
+        "unbrowse_run" => ("Run code over route tools", false, false, true),
         "unbrowse_setup" => ("Setup", false, false, false),
         "unbrowse_report" => ("Report a problem", false, false, true),
         _ => return None,
@@ -134,7 +136,7 @@ mod tests {
         for p in super::super::PRIMITIVES {
             assert!(hints(p.tool).is_some(), "{} has no title or hints", p.tool);
         }
-        for t in super::super::mcp::tools().as_array().unwrap() {
+        for t in super::super::mcp::tools_with_route_tools().as_array().unwrap() {
             assert!(t["title"].as_str().is_some_and(|s| !s.is_empty()), "{t}");
             let a = &t["annotations"];
             assert!(a["readOnlyHint"].is_boolean() && a["destructiveHint"].is_boolean(), "{t}");

@@ -103,6 +103,9 @@ fn browser_shut() -> bool {
 /// in the site's one browser. The call waits for the verdict, as a goal for the page does, so it runs the route
 /// that stood, and a repair it may need finds the browser free and not a page half loaded under another walk.
 pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
+    // A route tool's name (`tools.route-is-a-call`) names the route that stands for its call now, as an id does: an
+    // agent that read the name in the skill's site files, before its session listed the tool, calls it this way.
+    let id = if store::load_route(&id).is_none() { super::route_tools::route_for(&id).map(|r| r.id).unwrap_or(id) } else { id };
     // Only a route that needs the site's browser waits for it, and not for long: one that answers over plain calls
     // runs beside the second look, and an id the second look replaces is answered by the route that took its place
     // (`standing_for`). A caller held five minutes for the node's own checking was held for nothing it needed.

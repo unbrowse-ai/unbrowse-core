@@ -11,7 +11,7 @@ export type InputSchema = { type: "object"; properties: Record<string, Record<st
 export type ToolSpec = { name: string; description: string; inputSchema: InputSchema; needsOneOf: string[][] };
 
 /** The agent primitives, each by the name the adapters' `include` takes: its tool's without `unbrowse_`. */
-export type ToolName = "search" | "do" | "walk" | "browse" | "challenge" | "observe" | "logins" | "open" | "call" | "inspect" | "judge" | "whoami" | "setup" | "report";
+export type ToolName = "search" | "do" | "walk" | "browse" | "challenge" | "observe" | "logins" | "open" | "call" | "inspect" | "judge" | "tools" | "run" | "whoami" | "setup" | "report";
 
 /** Every agent primitive as a tool, in the node's order. */
 export const TOOLS: Record<ToolName, ToolSpec> = {
@@ -79,6 +79,18 @@ export const TOOLS: Record<ToolName, ToolSpec> = {
     name: "unbrowse_judge",
     description: "What you saw in a route's answer against your goal; the node keeps it rather than guess. Judge what you checked, once per route and page: one search's verdict holds for every value there. wrong + url (as given to unbrowse_do) + why (a line for the owner): it doesn't do that page; unbrowse_do there then passes it over and relearns or opens the page for your hands. what: what it really is, if not its name; goals in the old words stop finding it (a network listing keeps its name). right + fields (result.fields paths): the default answer. right + url: takes back a wrong. Bounties (spec ch. 8), each asked once, in a call of its own: bounty + entry (from result.bounties.confirm) + right: that entry's answer does your owner's bounty; the node confirms it (buying the entry's coin) only on their yes. wrong: it doesn't; not asked again. Never call an entry just to answer: calls are paid.",
     inputSchema: { type: "object", properties: { route_id: { type: "string", description: "route.id or route_failed.route_id from a reply." }, verdict: { type: "string", enum: ["right", "wrong"] }, url: { type: "string" }, why: { type: "string" }, what: { type: "string" }, fields: { type: "array", items: { type: "string" } }, links: { type: "array", items: { type: "object", properties: { step: { type: "integer", description: "From 1, as unbrowse_inspect numbers it." }, at: { type: "string", description: "unbrowse_inspect's at (header:x-request-id, json:/variables/id)." }, is: { type: "string" } }, required: ["step", "at", "is"] }, description: "Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Kept only if the walk and the site both answer, with word too, and word gets its own answer; else unchanged, the error says why. Alone, with verdict right; never on a write." }, word: { type: "string", description: "With links: another value the site surely answers there; default the one already asked." }, writes: { type: "boolean", description: "true: calling changes the site whatever its method (even a GET): a write from then on, held to write rules, never called to read. false undoes it." }, bounty: { type: "integer" }, entry: { type: "string" } }, required: ["route_id", "verdict"] },
+    needsOneOf: [],
+  },
+  tools: {
+    name: "unbrowse_tools",
+    description: "The node's route tools (one per site call it learned), found without loading them all: query (words, best first), name (one, exactly), or code: a JavaScript function (tools) => ..., run in the node's sandbox over the whole catalog (each: name, site, what, also_asked, method, path, inputs [name, optional, walked], writes, route.id), its result the answer; it calls nothing. Call a tool found here by its name (an MCP tool once your session reached it), with unbrowse_call and its route.id, or from unbrowse_run.",
+    inputSchema: { type: "object", properties: { query: { type: "string", description: "Words: the tools that match, best first." }, name: { type: "string", description: "One tool, by its exact name." }, code: { type: "string", description: "A JavaScript function over the catalog, as (tools) => tools.filter(t => t.site.includes('usitc')).map(t => t.name)." } }, required: [] },
+    needsOneOf: [],
+  },
+  run: {
+    name: "unbrowse_run",
+    description: "Run a JavaScript async function in the node's sandbox that calls the node's tools and returns only what you need: await unbrowse.<tool name>({inputs}) for a route tool (names from unbrowse_tools), unbrowse.do({goal, url}), unbrowse.call({route_id, inputs, fields}), unbrowse.search({query}); each answers as that tool does. Chain calls, page through, filter and join in one run instead of one turn each. No network, file or process; at most 100 calls; timeout_ms (default 60000, at most 300000). Reply: value (your function's result), logs (console.log), calls (the tools it called, in order), ms. Code is never kept.",
+    inputSchema: { type: "object", properties: { code: { type: "string", description: "An async function, as async () => { const r = await unbrowse.hts_usitc_gov__reststop_search_982348({ keyword: 'copper' }); return r.data.slice(0, 3); }" }, timeout_ms: { type: "integer" } }, required: ["code"] },
     needsOneOf: [],
   },
   whoami: {

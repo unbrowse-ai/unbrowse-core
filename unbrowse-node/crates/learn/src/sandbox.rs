@@ -213,6 +213,12 @@ Object.assign(H, {
     pending.set(id, cb);
     line({ t: 'net', id, req: JSON.parse(String(request)) });
   }),
+  // A call of one of the node's own tools, for code an agent wrote (`run_agent_code`); a run with no tool line is refused.
+  tool: guard((request, cb) => {
+    const id = ++netIds;
+    pending.set(id, cb);
+    line({ t: 'tool', id, req: JSON.parse(String(request)) });
+  }),
   url: guard((input, base) => { try { return urlParts(base == null ? new URL(String(input)) : new URL(String(input), String(base))); } catch (e) { return ''; } }),
   urlSet: guard((href, field, value) => {
     if (['protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'href'].indexOf(String(field)) < 0) return '';
@@ -2609,12 +2615,14 @@ const RUN_SAID_MAX: usize = 128 << 20;
 /// what it says is never queued in the node's memory faster than the node reads it.
 const LINES_HELD: usize = 1;
 const PAGE_CALLS_MAX: usize = 256;
+/// The most calls of the node's tools one run of an agent's code makes.
+const TOOL_CALLS_MAX: usize = 100;
 const PAGE_BODY_MAX: usize = 1 << 20;
 
 /// Runs the confined child to its answer: the line it writes when it is done. Each request it makes on the way is
 /// answered by `net` when the node allows it ([`answer`]), else refused. The child is killed at its deadline, past
 /// its memory, or when it says something that isn't a line; what it said by then is not an answer.
-fn converse(child: &mut std::process::Child, mut net: Option<&mut Net<'_>>, page: Option<&url::Url>, limits: Limits) -> Option<String> {
+fn converse(child: &mut std::process::Child, mut net: Option<&mut Net<'_>>, mut tools: Option<&mut ToolLine<'_>>, page: Option<&url::Url>, limits: Limits) -> Option<String> {
     use std::io::{Read, Write};
     let stdout = child.stdout.take()?;
     let mut stdin = child.stdin.take();
@@ -2643,6 +2651,7 @@ fn converse(child: &mut std::process::Child, mut net: Option<&mut Net<'_>>, page
     let mut deadline = std::time::Instant::now() + limits.ready;
     let mut ready = false;
     let mut calls = 0usize;
+    let mut tool_calls = 0usize;
     let mut done = None;
     let debug = std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some();
     loop {
@@ -2684,6 +2693,23 @@ fn converse(child: &mut std::process::Child, mut net: Option<&mut Net<'_>>, page
                         stdin = None;
                     }
                 }
+            }
+            Some("tool") => {
+                tool_calls += 1;
+                let id = said.get("id").and_then(|i| i.as_u64()).unwrap_or(0);
+                let name = said.pointer("/req/name").and_then(|n| n.as_str()).unwrap_or_default().to_string();
+                let args = said.pointer("/req/args").cloned().unwrap_or(serde_json::Value::Null);
+                let mut reply = match tools.as_deref_mut() {
+                    Some(_) if tool_calls > TOOL_CALLS_MAX => serde_json::json!({ "ok": false, "error": format!("the code made more than {TOOL_CALLS_MAX} calls in one run") }),
+                    Some(t) => match t(&name, &args) {
+                        Ok(value) => serde_json::json!({ "ok": true, "value": value }),
+                        Err(why) => serde_json::json!({ "ok": false, "error": why }),
+                    },
+                    None => serde_json::json!({ "ok": false, "error": "this run calls no tools" }),
+                };
+                reply["id"] = serde_json::Value::from(id);
+                let said = format!("{reply}\n");
+                stdin = stdin.take().and_then(|mut s| s.write_all(said.as_bytes()).and_then(|_| s.flush()).ok().map(|_| s));
             }
             Some("done") => {
                 done = said.get("out").and_then(|o| o.as_str()).map(String::from);
@@ -2799,7 +2825,8 @@ fn answer(v: &serde_json::Value, net: &mut Net<'_>, page: Option<&url::Url>, dea
 /// One confined run of `shim` (the prelude and a harness): its spec and its input (the page's scripts, or a program)
 /// beside it in a fresh private folder, the line to the node answered by `net`. The text the shim wrote when it was
 /// done, or None.
-fn run_confined(program: &str, kind: &str, shim: &str, spec: &serde_json::Value, input: &str, net: Option<&mut Net<'_>>, page: Option<&url::Url>, limits: Limits) -> Option<String> {
+#[allow(clippy::too_many_arguments)]
+fn run_confined(program: &str, kind: &str, shim: &str, spec: &serde_json::Value, input: &str, net: Option<&mut Net<'_>>, tools: Option<&mut ToolLine<'_>>, page: Option<&url::Url>, limits: Limits) -> Option<String> {
     let c = confined(program)?;
     let dir = RunDir::new(kind)?;
     let boot = dir.write("boot.js", BOOT.as_bytes())?;
@@ -2817,7 +2844,7 @@ fn run_confined(program: &str, kind: &str, shim: &str, spec: &serde_json::Value,
         .stdout(Stdio::piped())
         .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() });
     let mut child = cmd.spawn().ok()?;
-    converse(&mut child, net, page, limits)
+    converse(&mut child, net, tools, page, limits)
 }
 
 /// Runs one of the node's own helper scripts (the slicer's parser) on adversarial input, in the same confined runtime
@@ -3095,7 +3122,7 @@ fn run_program_in(program: &str, ctx: &serde_json::Value, fingerprint: &serde_js
     // A program that never answers is killed, not waited on: a call can fall back to the browser, but it can't hang on
     // a generated leaf.
     let limits = Limits::new(std::time::Duration::from_millis(program_budget_ms()));
-    let said = run_confined(&runtime, "program", PROGRAM_HARNESS, &spec, program, None, None, limits)
+    let said = run_confined(&runtime, "program", PROGRAM_HARNESS, &spec, program, None, None, None, limits)
         .ok_or_else(|| "the program gave no answer: it ran past its time or its memory, or this machine can't confine its runtime".to_string())?;
     let said: serde_json::Value = serde_json::from_str(&said).map_err(|e| e.to_string())?;
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
@@ -3152,6 +3179,58 @@ struct Run {
 /// The second argument is the run's deadline: the fetch is made by then or not at all, so a slow site never holds a
 /// run past its time.
 pub type Net<'a> = dyn FnMut(&Request, std::time::Instant) -> Result<crate::trace::Exchange, String> + 'a;
+
+/// The line from code an agent wrote to the node's own tools: a tool's name and its arguments, answered with its
+/// reply or why it was refused (`tools.code-mode`).
+pub type ToolLine<'a> = dyn FnMut(&str, &serde_json::Value) -> Result<serde_json::Value, String> + 'a;
+
+/// The harness for code an agent wrote: its function, run in a context of its own that holds only `unbrowse` (each
+/// property a function that calls the node's tool of that name) and `console` (kept, not printed), given the catalog
+/// when there is one, and its result said back. Nothing of the host's reaches it: no file, no network, no process.
+const CODE_HARNESS: &str = r#"
+const spec = JSON.parse(H.spec);
+const logs = [];
+const finish = (o) => {
+  let s;
+  try { s = JSON.stringify(o); } catch (e) { s = JSON.stringify({ error: 'the result is not JSON: ' + String(e && e.message), logs }); }
+  H.out(s === undefined ? '{"value":null}' : s);
+  H.exit();
+};
+const call = (name, args) => new Promise((resolve, reject) => {
+  let req;
+  try { req = JSON.stringify({ name: String(name), args: args === undefined ? {} : args }); } catch (e) { reject(new Error('a tool takes JSON arguments')); return; }
+  H.tool(req, (text) => {
+    let r = null;
+    try { r = JSON.parse(text); } catch (e) {}
+    if (r && r.ok) resolve(r.value); else reject(new Error(String((r && r.error) || 'the node gave no answer')));
+  });
+});
+const unbrowse = new Proxy(Object.create(null), { get: (_, k) => (typeof k === 'string' && k !== 'then') ? ((args) => call(k, args)) : undefined });
+const said = (x) => { try { return typeof x === 'string' ? x : JSON.stringify(x); } catch (e) { return String(x); } };
+const log = (...a) => { if (logs.length < 100) logs.push(a.map(said).join(' ').slice(0, 2000)); };
+const console = { log, info: log, warn: log, error: log, debug: log };
+const box = { unbrowse, console };
+H.contextify(box);
+H.ready();
+let f;
+try { f = H.run(box, '(' + H.input + '\n)', 'agent.js', 0); } catch (e) { finish({ error: 'the code did not parse: ' + String(e && e.message), logs }); }
+if (typeof f !== 'function') finish({ error: 'the code is not a function: send one, as (async () => { ... })', logs });
+Promise.resolve().then(() => (spec.catalog ? f(spec.catalog) : f())).then((v) => finish({ value: v === undefined ? null : v, logs }), (e) => finish({ error: String((e && e.message) || e), logs }));
+"#;
+
+/// Runs `code`, a JavaScript function an agent wrote, in the sandbox (`tools.code-mode`): called with `catalog` when
+/// there is one (a search over the node's tools), else with nothing, its calls of `unbrowse.<tool>` answered by
+/// `tools`, killed past `wall` or its memory. Its result and what it logged, or why it gave none.
+pub fn run_agent_code(code: &str, catalog: Option<&serde_json::Value>, tools: &mut ToolLine<'_>, wall: std::time::Duration) -> Result<serde_json::Value, String> {
+    let program = runtime().filter(|_| unheld().is_none()).ok_or_else(|| unheld().unwrap_or(Unheld::NoRuntime).said())?;
+    let spec = serde_json::json!({ "catalog": catalog });
+    let out = run_confined(&program, "code", CODE_HARNESS, &spec, code, None, Some(tools), None, Limits::new(wall)).ok_or_else(|| "the code gave no answer: it ran past its time or its memory, or stopped".to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| format!("the code's answer is not JSON: {e}"))?;
+    match v.get("error").and_then(|e| e.as_str()) {
+        Some(why) => Err(why.to_string()),
+        None => Ok(v),
+    }
+}
 
 /// The request the page's scripts make when booted at `page_url`, read as the answer to `asked`: the call at the same
 /// method and path. Its body is the page's own (a signature is bound to it, and the page's ids are in it), so the
@@ -3217,7 +3296,7 @@ fn run_all_held(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url
     let scripts: Vec<serde_json::Value> = bundle.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect();
     let page = url::Url::parse(page_url).ok();
     let boot_started = std::time::Instant::now();
-    let said_out = run_confined(program, "sign", HARNESS, &spec, &serde_json::Value::Array(scripts).to_string(), net, page.as_ref(), limits);
+    let said_out = run_confined(program, "sign", HARNESS, &spec, &serde_json::Value::Array(scripts).to_string(), net, None, page.as_ref(), limits);
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         eprintln!("   [sign] boot {} ms (settle {} ms)", boot_started.elapsed().as_millis(), settle_ms);
         eprintln!("   [sign] sandbox child output: {:?}", said_out.as_ref().map(String::len));
@@ -3326,6 +3405,60 @@ mod tests {
 
     /// Windows, 22 Nov 2026: no Unix shell to ask, so no runtime was found and two answers came out wrong. The runtime
     /// is read from the path's folders themselves: `node.exe` there, `node` elsewhere, the first folder that has one.
+    /// Whether this machine's runtime can hold an agent's code; a run that can't says why, as a skipped check must.
+    fn held_here() -> bool {
+        let why = unheld().map(|u| u.said());
+        why.iter().for_each(|w| eprintln!("the agent-code run is skipped: {w}"));
+        why.is_none()
+    }
+
+    #[test]
+    fn an_agents_code_chains_the_nodes_tools_and_hands_back_only_its_result() {
+        if !held_here() {
+            return;
+        }
+        let mut asked: Vec<(String, serde_json::Value)> = Vec::new();
+        let mut tools = |name: &str, args: &serde_json::Value| -> Result<serde_json::Value, String> {
+            asked.push((name.to_string(), args.clone()));
+            match name {
+                "shop__search" => Ok(serde_json::json!({ "ok": true, "data": [{ "name": "desk lamp", "price": 30 }, { "name": "floor lamp", "price": 12 }] })),
+                "shop__item" => Ok(serde_json::json!({ "ok": true, "data": { "name": args["name"], "stock": 4 } })),
+                _ => Err(format!("no tool {name}")),
+            }
+        };
+        let code = "async () => { const r = await unbrowse.shop__search({ q: 'lamp' }); const cheap = r.data.sort((a, b) => a.price - b.price)[0]; const item = await unbrowse.shop__item({ name: cheap.name }); let missing; try { await unbrowse.nothing({}); } catch (e) { missing = e.message; } console.log('cheapest', cheap.name); return { cheapest: cheap.name, stock: item.data.stock, missing }; }";
+        let v = run_agent_code(code, None, &mut tools, std::time::Duration::from_secs(20)).unwrap();
+        assert_eq!(v["value"], serde_json::json!({ "cheapest": "floor lamp", "stock": 4, "missing": "no tool nothing" }), "{v}");
+        assert_eq!(v["logs"], serde_json::json!(["cheapest floor lamp"]));
+        assert_eq!(asked.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["shop__search", "shop__item", "nothing"]);
+        assert_eq!(asked[1].1, serde_json::json!({ "name": "floor lamp" }));
+        // A search is handed the catalog, and its code calls no tool.
+        let mut none = |_: &str, _: &serde_json::Value| -> Result<serde_json::Value, String> { panic!("a search calls no tool") };
+        let found = run_agent_code("(tools) => tools.filter((t) => t.site === 'b').map((t) => t.name)", Some(&serde_json::json!([{ "name": "x", "site": "a" }, { "name": "y", "site": "b" }])), &mut none, std::time::Duration::from_secs(20)).unwrap();
+        assert_eq!(found["value"], serde_json::json!(["y"]));
+    }
+
+    /// Code an agent wrote reaches nothing of the machine's: no network, no file, no process, no module, and no way
+    /// out of its context to the host's; a thrown error, a parse error and a value that isn't a function are said.
+    #[test]
+    fn an_agents_code_reaches_nothing_but_the_nodes_tools() {
+        if !held_here() {
+            return;
+        }
+        let mut tools = |_: &str, _: &serde_json::Value| -> Result<serde_json::Value, String> { Ok(serde_json::Value::Null) };
+        let probe = "async () => { const out = {}; const t = (k, f) => { try { const v = f(); out[k] = (v === undefined) ? 'undefined' : typeof v; } catch (e) { out[k] = 'threw'; } }; t('fetch', () => fetch); t('require', () => require); t('process', () => process); t('H', () => H); t('host', () => unbrowse.constructor.constructor('return process')()); out.import = await eval('import(\"fs\")').then(() => 'loaded', () => 'refused'); out.realm = console.log.constructor('return [typeof H, typeof require, typeof process, typeof fetch].join()')(); return out; }";
+        let v = run_agent_code(probe, None, &mut tools, std::time::Duration::from_secs(20)).unwrap();
+        let got = &v["value"];
+        for k in ["fetch", "require", "process", "H", "host"] {
+            assert!(got[k] == "threw" || got[k] == "undefined", "{k}: {got}");
+        }
+        assert_eq!(got["import"], "refused", "{got}");
+        assert_eq!(got["realm"], "undefined,undefined,undefined,undefined", "the realm its functions come from holds nothing of the host's either: {got}");
+        assert!(run_agent_code("async () => { throw new Error('boom'); }", None, &mut tools, std::time::Duration::from_secs(20)).unwrap_err().contains("boom"));
+        assert!(run_agent_code("async () => {", None, &mut tools, std::time::Duration::from_secs(20)).unwrap_err().contains("did not parse"));
+        assert!(run_agent_code("42", None, &mut tools, std::time::Duration::from_secs(20)).unwrap_err().contains("not a function"));
+    }
+
     #[test]
     fn the_runtime_is_found_in_the_paths_folders_with_no_shell() {
         let root = std::env::temp_dir().join(format!("sandbox-path-{}", std::process::id()));

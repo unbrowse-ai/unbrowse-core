@@ -111,6 +111,11 @@ impl Call {
             hex::encode(&sha2::Sha256::digest(said.as_bytes())[..3])
         };
         let mut head = if tail.is_empty() { site } else { format!("{site}__{tail}") };
+        // A name is an identifier code can call (`unbrowse.<name>(...)`): one that would start with a digit, as a site
+        // named by a number does, starts with `_`.
+        if head.starts_with(|c: char| c.is_ascii_digit()) {
+            head.insert(0, '_');
+        }
         let room = NAME_MAX - hash.len() - 1;
         if head.len() > room {
             head.truncate(room);
@@ -407,6 +412,53 @@ pub(super) fn listed(t: &RouteTool) -> Value {
     })
 }
 
+/// A route tool as code and a search read it (`tools.code-mode`): its name, site and call as an agent is shown them,
+/// what its goals said, its inputs, whether it writes, and the route that runs it now.
+pub(super) fn entry(t: &RouteTool) -> Value {
+    let shown = t.route.shown_to_an_agent();
+    let inputs: Vec<Value> = shown
+        .inputs
+        .iter()
+        .map(|i| {
+            let mut v = json!({ "name": i.name, "optional": i.optional || i.default.is_some() });
+            if let Some(d) = i.default.as_deref().filter(|_| !i.secret) {
+                v["walked"] = json!(d);
+            }
+            if i.file {
+                v["file"] = json!(true);
+            }
+            v
+        })
+        .collect();
+    json!({
+        "name": t.name,
+        "site": t.route.site,
+        "what": t.goals[0],
+        "also_asked": t.goals.iter().skip(1).take(OTHER_GOALS).collect::<Vec<_>>(),
+        "method": shown.method,
+        "path": shown.path,
+        "inputs": inputs,
+        "writes": t.route.write,
+        "route": { "id": t.route.id },
+    })
+}
+
+/// The route tools the node's own route search ranks first for `words` (`learn::search`), best first.
+pub(super) fn found(catalog: &[RouteTool], words: &str, most: usize) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for r in crate::learn::search(words) {
+        if let Some(t) = catalog.iter().find(|t| t.members.contains(&r.id)).filter(|t| !seen.contains(&t.name.as_str())) {
+            seen.push(&t.name);
+            out.push(entry(t));
+            if out.len() >= most {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +503,10 @@ mod tests {
         assert_ne!(first[0].name, other[0].name);
         assert!(first[0].name.starts_with("shop_example__api_search_"), "{}", first[0].name);
         assert!(first[0].name.len() <= NAME_MAX && first[0].name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "{}", first[0].name);
+        let mut numbered = route("n", "the feed", "/api/feed", &[], 1);
+        numbered.site = "9gag.com".into();
+        let name = of(vec![numbered])[0].name.clone();
+        assert!(name.starts_with("_9gag_com__api_feed_"), "a name code can call: {name}");
     }
 
     /// Only the node's own routes that have answered are tools: a route never seen answering is not, and neither is a
@@ -505,6 +561,10 @@ mod tests {
         let r = route("a", "search", "/api/search?keyword={keyword}", &["keyword"], 1);
         let call = as_call(&r, &json!({ "keyword": "lamp", "fields": ["items[].name"], "session": "mcp:abc" }));
         assert_eq!(call, json!({ "route_id": "a", "inputs": { "keyword": "lamp" }, "fields": ["items[].name"] }));
+        let mut upload = route("u", "upload a file", "/api/upload", &["doc"], 1);
+        upload.inputs[0].file = true;
+        let e = entry(&of(vec![upload])[0]);
+        assert_eq!(e["inputs"][0]["file"], json!(true), "a file input says so in the catalog: {e}");
         let listed = listed(&of(vec![r])[0]);
         assert_eq!(listed["inputSchema"]["required"], json!(["keyword"]));
         assert_eq!(listed["annotations"]["readOnlyHint"], json!(true));

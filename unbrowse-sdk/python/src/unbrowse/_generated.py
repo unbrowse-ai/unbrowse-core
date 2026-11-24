@@ -1411,6 +1411,26 @@ class RouteStep(TypedDict):
     path: str
 
 
+class _RunArgsRequired(TypedDict):
+    code: str
+    """An async function, as async () => { const r = await unbrowse.hts_usitc_gov__reststop_search_982348({ keyword: 'copper' }); return r.data.slice(0, 3); }"""
+
+
+class RunArgs(_RunArgsRequired, total=False):
+    timeout_ms: int
+
+
+class _RunResultRequired(TypedDict):
+    ok: bool
+    value: Any
+    calls: List[str]
+    ms: int
+
+
+class RunResult(_RunResultRequired, total=False):
+    logs: List[str]
+
+
 class _SaveSettingsSettingsRequired(TypedDict):
     map_while_browsing: bool
     hold_routes: bool
@@ -1647,6 +1667,22 @@ class TermsText(TypedDict):
     privacy: str
 
 
+class ToolsArgs(TypedDict, total=False):
+    query: str
+    """Words: the tools that match, best first."""
+    name: str
+    """One tool, by its exact name."""
+    code: str
+    """A JavaScript function over the catalog, as (tools) => tools.filter(t => t.site.includes('usitc')).map(t => t.name)."""
+
+
+class ToolsResult(TypedDict, total=False):
+    tools: List[Dict[str, Any]]
+    value: Any
+    logs: List[str]
+    total: int
+
+
 class _TruncatedRequired(TypedDict):
     kept_bytes: int
     total_bytes: int
@@ -1861,6 +1897,8 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
     "unbrowse_inspect": {"tool": "unbrowse_inspect", "method": "GET", "path": "/v1/routes/{id}/inspect", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["route_id"], "required": ["route_id"], "sdk": ["inspect"], "cli": "inspect"},
     "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "entry", "fields", "links", "route_id", "url", "verdict", "what", "why", "word", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
+    "unbrowse_tools": {"tool": "unbrowse_tools", "method": "POST", "path": "/v1/tools", "renamed": [], "args": ["code", "name", "query"], "required": [], "sdk": ["tools"], "cli": "tools"},
+    "unbrowse_run": {"tool": "unbrowse_run", "method": "POST", "path": "/v1/run", "renamed": [], "args": ["code", "timeout_ms"], "required": ["code"], "sdk": ["run"], "cli": "run"},
     "unbrowse_whoami": {"tool": "unbrowse_whoami", "method": "GET", "path": "/v1/whoami", "renamed": [], "args": [], "required": [], "sdk": ["whoami"], "cli": "whoami"},
     "unbrowse_setup": {"tool": "unbrowse_setup", "method": "POST", "path": "/v1/setup", "renamed": [], "args": ["do", "host"], "required": [], "sdk": ["setup"], "cli": "setup"},
     "unbrowse_report": {"tool": "unbrowse_report", "method": "POST", "path": "/v1/report", "renamed": [], "args": ["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], "required": ["kind", "summary", "expected", "got"], "sdk": ["report"], "cli": "report"},

@@ -26,6 +26,16 @@ class SkillCheckTest(unittest.TestCase):
     def test_a_sound_skill_passes(self):
         self.assertEqual(self.run_on(GOOD), 0)
 
+    def test_a_tool_any_list_of_the_nodes_shows_passes_and_one_none_shows_fails(self):
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "skills/s").mkdir(parents=True)
+        (tmp / "skills/s/SKILL.md").write_text(GOOD.replace("See [the map](references/map.md) and `scripts/run`. ", "") + "Then unbrowse_run.\n")
+        (tmp / "tools.json").write_text(json.dumps([{"name": "unbrowse_do"}]))
+        (tmp / "tools-route-tools.json").write_text(json.dumps([{"name": "unbrowse_do"}, {"name": "unbrowse_run"}]))
+        run = lambda *lists: main(["--skills", str(tmp / "skills"), *[a for f in lists for a in ("--tools", str(tmp / f))], "--out", str(tmp / "out")])
+        self.assertEqual(run("tools.json", "tools-route-tools.json"), 0)
+        self.assertEqual(run("tools.json"), 1)
+
     def test_a_tool_the_node_no_longer_lists_fails(self):
         self.assertEqual(self.run_on(GOOD, tools=("unbrowse_walk",)), 1)
 

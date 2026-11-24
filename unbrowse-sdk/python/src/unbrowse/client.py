@@ -524,6 +524,30 @@ class UnbrowseNode:
         """
         return LinkPreview.of(self._primitive("unbrowse_open", {"link": link}))
 
+    def tools(self, query: Optional[str] = None, name: Optional[str] = None, code: Optional[str] = None) -> Dict[str, Any]:
+        """The node's route tools, one per site call it learned, found without loading them all: ``query`` words (best
+        first), one tool by ``name``, or ``code``, a JavaScript function ``(tools) => ...`` the node runs in its sandbox
+        over the whole list, whose result is the answer (``value``). Each tool has its ``name``, ``site``, ``inputs`` and
+        ``route.id``: call it with ``call(tool["route"]["id"], inputs)``, or from ``run``."""
+        args: Dict[str, Any] = {}
+        if query:
+            args["query"] = query
+        if name:
+            args["name"] = name
+        if code:
+            args["code"] = code
+        return self._primitive("unbrowse_tools", args)
+
+    def run(self, code: str, timeout_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Runs ``code``, a JavaScript async function, in the node's sandbox: it calls the route tools as
+        ``await unbrowse.<tool name>({...})`` (and ``unbrowse.do``, ``unbrowse.call``, ``unbrowse.search``), chains,
+        filters and joins them, and only its result comes back (``value``, with ``logs``, ``calls`` and ``ms``). No
+        network, file or process; at most 100 calls; ``timeout_ms`` up to 300000."""
+        args: Dict[str, Any] = {"code": code}
+        if timeout_ms is not None:
+            args["timeout_ms"] = timeout_ms
+        return self._primitive("unbrowse_run", args, timeout=None if timeout_ms is None else timeout_ms / 1000 + 30)
+
     def logins(self) -> List[Login]:
         """Logins saved on the node, as references (``vault:<site>:<account>``). Values never leave the node."""
         r: wire.LoginsResult = self._primitive("unbrowse_logins", {})

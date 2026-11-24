@@ -6,8 +6,18 @@ use super::*;
 
 // ---- MCP (Streamable HTTP, answered as plain JSON) ----
 
-/// The MCP tools: the primitives, as MCP lists them.
+/// The primitives MCP lists only to a client that asked for route tools: they search and run those tools
+/// (`tools.code-mode`, `tools.route-opt-in`), and every other client's list stays as small as it was. Any client may
+/// still call them by name.
+pub(super) const WITH_ROUTE_TOOLS: &[&str] = &["unbrowse_tools", "unbrowse_run"];
+
+/// The MCP tools: the primitives, as MCP lists them, but those listed only with route tools.
 pub(super) fn tools() -> Value {
+    Value::Array(PRIMITIVES.iter().filter(|p| !WITH_ROUTE_TOOLS.contains(&p.tool)).map(|p| super::mcp_app::tool(p.tool, p.description, listed((p.schema)()))).collect())
+}
+
+/// Every primitive as MCP lists it, for a client that asked for route tools.
+pub(super) fn tools_with_route_tools() -> Value {
     Value::Array(PRIMITIVES.iter().map(|p| super::mcp_app::tool(p.tool, p.description, listed((p.schema)()))).collect())
 }
 
@@ -288,7 +298,7 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
         "tools/list" if crate::remote::arrived_public() => ok(json!({ "tools": tools().as_array().map(|t| t.iter().filter(|t| t["name"].as_str().is_some_and(|n| crate::remote::PUBLIC_TOOLS.contains(&n))).cloned().collect::<Vec<_>>()).unwrap_or_default() })),
         // A client that asked for them also gets the route tools its session reached (`tools.route-opt-in`).
         "tools/list" if super::route_tools::asked(headers) => {
-            let mut all = tools().as_array().cloned().unwrap_or_default();
+            let mut all = tools_with_route_tools().as_array().cloned().unwrap_or_default();
             let reached = super::route_tools::session_of(headers).map(|s| super::route_tools::surfaced(&s)).unwrap_or_default();
             all.extend(reached.iter().map(super::route_tools::listed));
             // How many route tools a session was shown, for the x-ray and a check of what a client re-listed: a count, never a name.

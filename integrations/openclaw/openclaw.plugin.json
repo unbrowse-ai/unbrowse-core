@@ -28,6 +28,8 @@
       "unbrowse_call",
       "unbrowse_inspect",
       "unbrowse_judge",
+      "unbrowse_tools",
+      "unbrowse_run",
       "unbrowse_whoami",
       "unbrowse_setup",
       "unbrowse_report"
@@ -65,6 +67,12 @@
       "replaySafe": true
     },
     "unbrowse_judge": {
+      "sideEffecting": true
+    },
+    "unbrowse_tools": {
+      "sideEffecting": true
+    },
+    "unbrowse_run": {
       "sideEffecting": true
     },
     "unbrowse_whoami": {

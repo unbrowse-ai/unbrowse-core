@@ -488,6 +488,32 @@ export class UnbrowseNode {
     };
   }
 
+  /**
+   * The node's route tools, one per site call it learned, found without loading them all: `query` words (best first),
+   * one tool by `name`, or `code`, a JavaScript function `(tools) => ...` the node runs in its sandbox over the whole
+   * list, whose result is the answer (`value`). Each tool has its `name`, `site`, `inputs` and `route.id`: call it with
+   * `call({ routeId: tool.route.id, inputs })`, or from `run`.
+   */
+  async tools(opts: { query?: string; name?: string; code?: string } = {}): Promise<Record<string, unknown>> {
+    const args: PrimitiveArgs<"unbrowse_tools"> = {};
+    if (opts.query) args.query = opts.query;
+    if (opts.name) args.name = opts.name;
+    if (opts.code) args.code = opts.code;
+    return (await this.primitive("unbrowse_tools", args)) as Record<string, unknown>;
+  }
+
+  /**
+   * Runs `code`, a JavaScript async function, in the node's sandbox: it calls the route tools as
+   * `await unbrowse.<tool name>({...})` (and `unbrowse.do`, `unbrowse.call`, `unbrowse.search`), chains, filters and
+   * joins them, and only its result comes back (`value`, with `logs`, `calls` and `ms`). No network, file or process;
+   * at most 100 calls; `timeoutMs` up to 300000.
+   */
+  async run(code: string, opts: { timeoutMs?: number } = {}): Promise<Record<string, unknown>> {
+    const args: PrimitiveArgs<"unbrowse_run"> = { code };
+    if (opts.timeoutMs !== undefined) args.timeout_ms = opts.timeoutMs;
+    return (await this.primitive("unbrowse_run", args)) as Record<string, unknown>;
+  }
+
   /** Logins saved on the node, as references (`vault:<site>:<account>`). Values never leave the node. */
   async logins(): Promise<Login[]> {
     const r = await this.primitive("unbrowse_logins", {});
