@@ -25,6 +25,11 @@ fn fresh(name: &str) -> (std::path::PathBuf, tokio::runtime::Runtime, Arc<Node>)
 }
 
 /// Turning on the node's address is asked in the dialog, naming the agent and what it means; a no leaves it off.
+/// A step of the setup list by its id, wherever the list puts it.
+fn by_id<'a>(list: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    list["steps"].as_array().and_then(|s| s.iter().find(|s| s["id"] == id)).unwrap_or_else(|| panic!("no step {id} in {list}"))
+}
+
 #[test]
 fn the_web_address_stays_off_when_the_owner_says_no() {
     let (home, rt, node) = fresh("setup-cov-web-no");
@@ -34,7 +39,7 @@ fn the_web_address_stays_off_when_the_owner_says_no() {
     let asked = crate::owner_dialog::asked_in_test();
     assert!(asked.last().is_some_and(|q| q.starts_with("Claude asks to turn on this node's address") && q.contains("no port opens")), "{asked:?}");
     assert_eq!(crate::remote::status()["on"], false);
-    assert_eq!(no["steps"][3]["done"], false, "the list still says it is off");
+    assert_eq!(by_id(&no, "web")["done"], false, "the list still says it is off");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -60,9 +65,9 @@ fn a_status_asked_by_name_is_the_list_and_a_step_not_done_says_what_does_it() {
     for what in ["", "status"] {
         let list = rt.block_on(act(&node, "Claude", what, None)).unwrap();
         assert_eq!((list["did"].clone(), list["ok"].clone()), (json!("status"), json!(true)), "{what:?}");
-        assert_eq!(list["steps"][1]["next"], json!({ "tool": "unbrowse_setup", "args": { "do": "sign_in" } }));
-        assert_eq!(list["steps"][3]["next"], json!({ "tool": "unbrowse_setup", "args": { "do": "web" } }));
-        assert_eq!(list["steps"][4]["next"], json!({ "tool": "unbrowse_setup", "args": { "do": "connect_site" } }));
+        assert_eq!(by_id(&list, "sign_in")["next"], json!({ "tool": "unbrowse_setup", "args": { "do": "sign_in" } }));
+        assert_eq!(by_id(&list, "web")["next"], json!({ "tool": "unbrowse_setup", "args": { "do": "web" } }));
+        assert_eq!(by_id(&list, "sites")["next"], json!({ "tool": "unbrowse_setup", "args": { "do": "connect_site" } }));
     }
     assert_eq!(names(&["Cursor"]), "Cursor");
     assert_eq!(names(&["Cursor", "Codex", "opencode"]), "Cursor, Codex and opencode");
