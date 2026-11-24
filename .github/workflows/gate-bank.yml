@@ -74,6 +74,13 @@ concurrency:
 
 permissions: {}
 
+# The switch between the CLIs that ask the model, carried to every step: agent_cli.py reads it, so the CLI this
+# repository's variables name is the one that runs. Without it the wrapper falls back to claude — which is how the
+# switch was flipped in the variables but never reached a single job (24 Nov 2026).
+env:
+  AGENT_CLI: ${{ vars.AGENT_CLI }}
+  AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+
 jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
   # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
@@ -120,7 +127,12 @@ jobs:
       contents: read
     env:
       SCOPE: ${{ (inputs.scope == 'slice' || github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) && 'slice' || 'full' }}
-      CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+      # The switch reaches the bank's argument files too: with opencode on, the CLI the runs exec is the wrapper,
+      # which translates each file's Claude argv and answers in the same stream (run_gate.py is unchanged).
+      CLAUDE_BIN: >-
+        ${{ vars.AGENT_CLI == 'opencode'
+        && format('{0}/.github/scripts/agent_cli.py', github.workspace)
+        || format('{0}/.github/tools/claude-cli/node_modules/.bin/claude', github.workspace) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,6 +151,12 @@ jobs:
           # the platform's locked optional package; skipped, every ask says "claude native binary not installed" (UNB-235).
           node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
           .github/tools/claude-cli/node_modules/.bin/claude --version
+      # The model CLI, when the switch is on opencode: same runner, installed locally, on this job's path.
+      - name: The model CLI (opencode)
+        if: vars.AGENT_CLI == 'opencode'
+        run: |
+          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
+          echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pick the Claude credential that answers
         id: credential
         env:
@@ -246,6 +264,7 @@ jobs:
       # a time, under an alarm (20 minutes a task, as the unbrowse6 harness gives); a round's node stops when it ends.
       - name: The clients
         env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
@@ -269,6 +288,7 @@ jobs:
 
       - name: The judges
         env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN' && secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
