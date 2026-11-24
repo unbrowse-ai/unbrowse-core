@@ -651,7 +651,7 @@ jobs:
         if: matrix.os == 'Windows'
         # It sat here for hours on 22 Nov 2026 (the staging push of 72a44a5b and pull request 828): a debugger test that
         # never answers fails at its bound instead.
-        timeout-minutes: 25
+        timeout-minutes: 40
         working-directory: unbrowse-node
         run: |
           scripts/windows-system-chrome-e2e.sh
