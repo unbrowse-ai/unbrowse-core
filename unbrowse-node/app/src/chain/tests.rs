@@ -1416,8 +1416,12 @@ fn a_network_with_no_measured_epoch_cant_be_deployed_on() {
     assert_eq!(epoch_blocks(net, Some(170_000)), Ok(170_000));
     assert!(epoch_blocks(net, None).unwrap_err().contains("epoch_blocks"));
     assert!(epoch_blocks(net, Some(0)).is_err(), "zero is none");
+    // Mainnet has been deployed on, so its file now carries the number that deploy was measured at, in the two places a
+    // node reads it: the file's own, and its deployment's (which a live node holds to, `usable`). The rule above is what
+    // the test is for — a network with no measured number can't be deployed on.
     let shipped: NetworkFile = serde_json::from_str(net.file).unwrap();
-    assert_eq!(shipped.epoch_blocks, None, "mainnet's is the owner's to measure");
+    assert_eq!(shipped.epoch_blocks, shipped.deployment.as_ref().map(|d| d.epoch_blocks), "the file's number is its deployment's");
+    assert!(shipped.epoch_blocks.is_some_and(|blocks| blocks > 0), "a network deployed on names the day of blocks it was measured at")
 }
 
 /// What the wallet says is left of the day is the blocks left, at a day's pace; never a rule, and never negative.
