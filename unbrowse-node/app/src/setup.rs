@@ -229,7 +229,7 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
                 return Ok(answered(node, what, false, why, None));
             }
             let ids = waiting.iter().map(|c| c.id.to_string()).collect();
-            let done = crate::agent_connect(node, ids).await?;
+            let done = crate::agents::connect::connect(node, ids).await?;
             let results = done["results"].as_array().cloned().unwrap_or_default();
             let ok: Vec<&str> = results.iter().filter(|r| r["ok"] == true).filter_map(|r| r["name"].as_str()).collect();
             let restart: Vec<&str> = results.iter().filter(|r| r["ok"] == true && r["restart_needed"] == true).filter_map(|r| r["name"].as_str()).collect();

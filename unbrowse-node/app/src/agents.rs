@@ -12,6 +12,8 @@ use unbrowse_core::{KeyStore, RootKey};
 
 use crate::store::{self, Activity};
 
+pub(crate) mod connect;
+
 pub(crate) mod owner;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

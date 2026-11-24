@@ -137,7 +137,7 @@ fn confirm_with_words_it_does_not_know_prints_its_usage_and_asks_no_node() {
     let home = store::scratch_home("mb-confirm-usage");
     let sent = fake_node(&home, |_, _| ok(serde_json::json!([])));
     for bad in [&["--wait", "soon"][..], &["soon"], &["--wait"], &["--wait", "1", "2"]] {
-        assert_eq!(confirm_cli(&words(bad)), 2, "{bad:?}");
+        assert_eq!(owner_dialog::cli::confirm(&words(bad)), 2, "{bad:?}");
     }
     assert!(sent_cmds(&sent).is_empty());
 }
@@ -147,12 +147,12 @@ fn confirm_with_words_it_does_not_know_prints_its_usage_and_asks_no_node() {
 fn confirm_with_nothing_waiting_looks_once_and_a_refusing_node_is_an_error() {
     let home = store::scratch_home("mb-confirm-none");
     let sent = fake_node(&home, |_, _| ok(serde_json::json!([])));
-    assert_eq!(confirm_cli(&words(&["--wait", "0"])), 0);
+    assert_eq!(owner_dialog::cli::confirm(&words(&["--wait", "0"])), 0);
     assert_eq!(sent_cmds(&sent), ["confirmations"]);
     let home = store::scratch_home("mb-confirm-refused");
     let _sent = fake_node(&home, |_, _| Reply::Signed(409, serde_json::json!({ "error": "no" })));
-    assert_eq!(confirm_cli(&words(&["--wait", "0"])), 1);
-    assert!(confirm_on_terminal(0, &|_, _| Ok(serde_json::json!({ "not": "a list" }))).is_err());
+    assert_eq!(owner_dialog::cli::confirm(&words(&["--wait", "0"])), 1);
+    assert!(owner_dialog::cli::confirm_on_terminal(0, &|_, _| Ok(serde_json::json!({ "not": "a list" }))).is_err());
 }
 
 /// Each waiting question is shown, the passphrase typed allows it, Enter refuses it, a wrong one is tried again, and
@@ -184,7 +184,7 @@ fn each_waiting_question_gets_the_owners_typed_answer() {
         }
     };
     tty::test::type_in(&["bad", "good", "", ""]);
-    let said = confirm_on_terminal(5, &call).unwrap();
+    let said = owner_dialog::cli::confirm_on_terminal(5, &call).unwrap();
     assert_eq!(said, "allowed it\nanswered\nit timed out");
     let asked = asked.lock().unwrap();
     assert_eq!(asked.len(), 4);
@@ -247,20 +247,20 @@ fn a_route(id: &str) -> store::Route {
 #[test]
 fn each_network_word_sets_what_it_says() {
     let home = store::scratch_home("mb-network");
-    assert_eq!(network_cli(&words(&["on"])), 0);
+    assert_eq!(peers::cli::run(&words(&["on"])), 0);
     assert!(store::load_settings().peer_network);
-    assert_eq!(network_cli(&words(&["light"])), 0);
+    assert_eq!(peers::cli::run(&words(&["light"])), 0);
     assert!(store::load_settings().light);
-    assert_eq!(network_cli(&words(&["kept", "on"])), 0);
+    assert_eq!(peers::cli::run(&words(&["kept", "on"])), 0);
     assert!(store::load_settings().serve_kept);
-    assert_eq!(network_cli(&words(&["kept", "off"])), 0);
+    assert_eq!(peers::cli::run(&words(&["kept", "off"])), 0);
     assert!(!store::load_settings().serve_kept, "kept off stops serving what it keeps for others");
-    assert_eq!(network_cli(&words(&["full"])), 0);
+    assert_eq!(peers::cli::run(&words(&["full"])), 0);
     assert!(!store::load_settings().light);
-    assert_eq!(network_cli(&words(&["off"])), 0);
+    assert_eq!(peers::cli::run(&words(&["off"])), 0);
     assert!(!store::load_settings().peer_network);
     for bad in [&["kept"][..], &["kept", "maybe"], &["sideways"]] {
-        assert_eq!(network_cli(&words(bad)), 2, "{bad:?}");
+        assert_eq!(peers::cli::run(&words(bad)), 2, "{bad:?}");
     }
     // What each standing says on its own, through every one of them.
     let mut s = store::load_settings();
@@ -270,16 +270,16 @@ fn each_network_word_sets_what_it_says() {
         s.light = light;
         s.serve_kept = kept;
         store::save_settings(&s).unwrap();
-        assert_eq!(network_cli(&[]), 0);
+        assert_eq!(peers::cli::run(&[]), 0);
     }
     // `addrs` says where the node is once it has published, and that it hasn't before.
-    assert_eq!(network_cli(&words(&["addrs"])), 0);
+    assert_eq!(peers::cli::run(&words(&["addrs"])), 0);
     store::write_json(&home.join("peer-published.json"), &unbrowse_files::PEER_PUBLISHED, &serde_json::json!({ "identity": "0x1", "peer_id": "12D3KooWabc", "addrs": ["/ip4/10.0.0.2/tcp/4001"] })).unwrap();
     assert_eq!(peers::dial_addresses(), (Some("12D3KooWabc".into()), vec!["/ip4/10.0.0.2/tcp/4001/p2p/12D3KooWabc".to_string()]));
-    assert_eq!(network_cli(&words(&["addrs"])), 0);
+    assert_eq!(peers::cli::run(&words(&["addrs"])), 0);
 }
 
-/// `checkout list` shows every hold with its other hosts and warnings, and `chain::owner::done` / `dismiss all` end them.
+/// `checkout list` shows every hold with its other hosts and warnings, and `done` / `dismiss all` end them.
 #[test]
 fn checkout_holds_are_listed_and_ended_by_the_owner() {
     let _home = store::scratch_home("mb-checkout");
@@ -289,15 +289,15 @@ fn checkout_holds_are_listed_and_ended_by_the_owner() {
     payhold::begin("shop.example", &words(&["pay.example"])).unwrap();
     payhold::warn("shop.example", "the record was cut short");
     payhold::begin("other.example", &[]).unwrap();
-    assert_eq!(checkout_cli(&[]), 0);
+    assert_eq!(payhold::cli::run(&[]), 0);
     assert_eq!(payhold::list().unwrap().len(), 2);
-    assert_eq!(checkout_cli(&words(&["done", "shop.example"])), 0);
+    assert_eq!(payhold::cli::run(&words(&["done", "shop.example"])), 0);
     assert!(payhold::of("shop.example").is_none(), "done ends that site's hold");
     assert!(payhold::of("other.example").is_some());
-    assert_eq!(checkout_cli(&words(&["dismiss", "all"])), 0);
+    assert_eq!(payhold::cli::run(&words(&["dismiss", "all"])), 0);
     assert!(payhold::list().unwrap().is_empty());
-    assert_eq!(checkout_cli(&words(&["done", "shop.example"])), 0, "a site that wasn't held is said so");
-    assert_eq!(checkout_cli(&words(&["bogus"])), 2);
+    assert_eq!(payhold::cli::run(&words(&["done", "shop.example"])), 0, "a site that wasn't held is said so");
+    assert_eq!(payhold::cli::run(&words(&["bogus"])), 2);
 }
 
 /// Words that start no install or removal ask nothing of the system, and nothing the owner doesn't say yes to runs.
@@ -433,7 +433,7 @@ fn deploy_flags_take_a_pool_with_both_amounts_and_nothing_else() {
 #[test]
 fn share_status_reads_every_state_a_route_can_be_in() {
     let home = store::scratch_home("mb-share-status");
-    assert_eq!(share_cli(&[]), 0, "no node running: the files answer");
+    assert_eq!(share::cli::run(&[]), 0, "no node running: the files answer");
     let route = |why: &str, extra: serde_json::Value| {
         let mut r = serde_json::json!({ "id": format!("r-{why}"), "what": "list items", "site": "shop.example", "why": why });
         r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -444,9 +444,9 @@ fn share_status_reads_every_state_a_route_can_be_in() {
         .map(|w| route(w, serde_json::json!({ "days": 1, "days_needed": 3, "runs": 2, "runs_needed": 5, "per_day": 10, "host": "x.example", "reason": "it pays", "error": "rpc down" })))
         .collect();
     let sent = fake_node(&home, move |_, _| ok(serde_json::json!({ "mode": "off", "listed_today": 0, "per_day": 10, "blocked": { "message": "no gas" }, "routes": routes })));
-    assert_eq!(share_cli(&words(&["status"])), 0);
+    assert_eq!(share::cli::run(&words(&["status"])), 0);
     assert_eq!(sent_cmds(&sent), ["share_status"]);
-    assert_eq!(share_show(), Ok(()));
+    assert_eq!(share::cli::show(), Ok(()));
 }
 
 /// A route's sharing is its own record's while no node runs, and the node's when one does; one that doesn't exist is no route.
@@ -454,16 +454,16 @@ fn share_status_reads_every_state_a_route_can_be_in() {
 fn a_routes_sharing_is_set_in_its_record_or_by_the_node() {
     let home = store::scratch_home("mb-share-route");
     store::save_route(&a_route("r1")).unwrap();
-    assert_eq!(share_cli(&words(&["route", "r1", "on"])), 0);
+    assert_eq!(share::cli::run(&words(&["route", "r1", "on"])), 0);
     assert_eq!(store::load_route("r1").unwrap().share, Some(true));
-    assert_eq!(share_cli(&words(&["route", "r1", "off"])), 0);
+    assert_eq!(share::cli::run(&words(&["route", "r1", "off"])), 0);
     assert_eq!(store::load_route("r1").unwrap().share, Some(false));
-    assert_eq!(share_cli(&words(&["route", "nope", "on"])), 1);
+    assert_eq!(share::cli::run(&words(&["route", "nope", "on"])), 1);
     let mut live = a_route("r2");
     live.listing = Some(store::Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
     store::save_route(&live).unwrap();
     let sent = fake_node(&home, |_, _| ok(serde_json::json!({})));
-    assert_eq!(share_cli(&words(&["route", "r2", "off"])), 0);
+    assert_eq!(share::cli::run(&words(&["route", "r2", "off"])), 0);
     assert_eq!(sent.lock().unwrap().clone(), vec![("share_route".to_string(), serde_json::json!({ "id": "r2", "on": false }))]);
     assert_eq!(store::load_route("r2").unwrap().share, None, "the node keeps it, not the file");
 }
@@ -472,19 +472,19 @@ fn a_routes_sharing_is_set_in_its_record_or_by_the_node() {
 #[test]
 fn share_modes_counts_and_delisting() {
     let home = store::scratch_home("mb-share-modes");
-    assert_eq!(share_cli(&words(&["all"])), 0);
+    assert_eq!(share::cli::run(&words(&["all"])), 0);
     let s = store::load_settings();
     assert!(matches!(s.share_routes, store::ShareMode::All) && s.share_notice_seen);
-    assert_eq!(share_cli(&words(&["used"])), 0);
-    assert_eq!(share_cli(&words(&["off"])), 0);
+    assert_eq!(share::cli::run(&words(&["used"])), 0);
+    assert_eq!(share::cli::run(&words(&["off"])), 0);
     assert!(matches!(store::load_settings().share_routes, store::ShareMode::Off));
-    assert_eq!(share_cli(&words(&["per-day", "1"])), 0);
+    assert_eq!(share::cli::run(&words(&["per-day", "1"])), 0);
     assert_eq!(store::load_settings().list_per_day, Some(1));
-    assert_eq!(share_cli(&words(&["per-day", "many"])), 1);
-    assert_eq!(share_cli(&words(&["sideways"])), 2);
-    assert_eq!(share_cli(&words(&["delist"])), 1, "no node running to delist");
+    assert_eq!(share::cli::run(&words(&["per-day", "many"])), 1);
+    assert_eq!(share::cli::run(&words(&["sideways"])), 2);
+    assert_eq!(share::cli::run(&words(&["delist"])), 1, "no node running to delist");
     let sent = fake_node(&home, |_, _| ok(serde_json::json!(["a", "b"])));
-    assert_eq!(share_cli(&words(&["delist"])), 0);
+    assert_eq!(share::cli::run(&words(&["delist"])), 0);
     assert_eq!(sent_cmds(&sent), ["delist_all"]);
 }
 
@@ -497,12 +497,12 @@ fn sign_in_with_a_wallet_gives_its_message_and_links_what_it_signed() {
         "link_wallet" => ok(serde_json::json!({ "owner": "0xabc" })),
         _ => ok(serde_json::json!({ "mode": "used", "listed_today": 0, "per_day": 10, "routes": [] })),
     });
-    assert_eq!(sign_in_cli(&words(&["--wallet", "0xAbc"])), 0);
-    assert_eq!(sign_in_cli(&words(&["--wallet", "0xAbc", "--nonce", "n1", "--signature", "0xsig"])), 0);
+    assert_eq!(login::cli::sign_in(&words(&["--wallet", "0xAbc"])), 0);
+    assert_eq!(login::cli::sign_in(&words(&["--wallet", "0xAbc", "--nonce", "n1", "--signature", "0xsig"])), 0);
     let got = sent.lock().unwrap().clone();
     assert_eq!(got[0], ("link_message".to_string(), serde_json::json!({ "owner": "0xAbc" })));
     assert_eq!(got[1], ("link_wallet".to_string(), serde_json::json!({ "owner": "0xAbc", "nonce": "n1", "signature": "0xsig" })));
-    assert_eq!(sign_in_cli(&words(&["--wallet"])), 1, "words it can't read are its usage");
+    assert_eq!(login::cli::sign_in(&words(&["--wallet"])), 1, "words it can't read are its usage");
 }
 
 /// A node that links another wallet than the one asked for is not a link, and the website's sign-in waits for the page.
@@ -515,8 +515,8 @@ fn sign_in_says_so_when_the_node_links_another_wallet_and_waits_on_the_website()
         "link_status" => ok(serde_json::json!({ "waiting": false, "owner": "0xWallet" })),
         _ => ok(serde_json::json!({ "mode": "used", "listed_today": 0, "per_day": 10, "routes": [] })),
     });
-    assert_eq!(sign_in_cli(&words(&["--wallet", "0xAbc", "--nonce", "n", "--signature", "s"])), 1);
-    assert_eq!(sign_in_cli(&[]), 0);
+    assert_eq!(login::cli::sign_in(&words(&["--wallet", "0xAbc", "--nonce", "n", "--signature", "s"])), 1);
+    assert_eq!(login::cli::sign_in(&[]), 0);
 }
 
 /// A key file the whole machine can read signs nothing; one that is the owner's alone signs the node's sign-in here.
@@ -538,10 +538,10 @@ fn a_wallet_key_file_must_be_the_owners_alone_to_sign_the_sign_in() {
         "link_wallet" => ok(serde_json::json!({ "owner": owner })),
         _ => ok(serde_json::json!({ "mode": "used", "listed_today": 0, "per_day": 10, "routes": [] })),
     });
-    assert_eq!(sign_in_cli(&words(&["--key-file", &path])), 1, "readable by others");
+    assert_eq!(login::cli::sign_in(&words(&["--key-file", &path])), 1, "readable by others");
     assert!(sent_cmds(&sent).is_empty());
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(sign_in_cli(&words(&["--key-file", &path])), 0);
+    assert_eq!(login::cli::sign_in(&words(&["--key-file", &path])), 0);
     assert!(sent_cmds(&sent).contains(&"link_wallet".to_string()));
 }
 
@@ -549,10 +549,10 @@ fn a_wallet_key_file_must_be_the_owners_alone_to_sign_the_sign_in() {
 #[test]
 fn passkey_use_and_enrol_go_to_the_node_with_their_browser() {
     let home = store::scratch_home("mb-passkey-node");
-    assert_eq!(passkey_cli(&words(&["use", "shop.example"])), 1, "the node's own browser needs no `use`");
+    assert_eq!(passkey::cli::run(&words(&["use", "shop.example"])), 1, "the node's own browser needs no `use`");
     let sent = fake_node(&home, |cmd, _| if cmd == "passkey_use" { ok(serde_json::json!({ "held": 2 })) } else { Reply::Signed(409, serde_json::json!({ "error": "no browser" })) });
-    assert_eq!(passkey_cli(&words(&["use", "shop.example", "--cdp", "127.0.0.1:9222"])), 0);
-    assert_eq!(passkey_cli(&words(&["enrol", "shop.example", "--cdp", "127.0.0.1:9222", "--wait", "1"])), 1);
+    assert_eq!(passkey::cli::run(&words(&["use", "shop.example", "--cdp", "127.0.0.1:9222"])), 0);
+    assert_eq!(passkey::cli::run(&words(&["enrol", "shop.example", "--cdp", "127.0.0.1:9222", "--wait", "1"])), 1);
     let got = sent.lock().unwrap().clone();
     assert_eq!(got[0], ("passkey_use".to_string(), serde_json::json!({ "site": "shop.example", "cdp": "127.0.0.1:9222" })));
     assert_eq!(got[1].0, "passkey_enrol");
@@ -564,9 +564,9 @@ fn passkey_use_and_enrol_go_to_the_node_with_their_browser() {
 #[test]
 fn passkey_never_sites_are_listed_and_a_named_browser_is_used() {
     let _home = store::scratch_home("mb-passkey-never");
-    assert_eq!(passkey_cli(&words(&["never", "shop.example"])), 0);
+    assert_eq!(passkey::cli::run(&words(&["never", "shop.example"])), 0);
     assert_eq!(passkey::never(), ["shop.example"]);
-    assert_eq!(passkey_cli(&words(&["list"])), 0);
+    assert_eq!(passkey::cli::run(&words(&["list"])), 0);
     assert!(matches!(passkey_browser(None), passkey::Browser::Node));
     assert!(matches!(passkey_browser(Some("  ".into())), passkey::Browser::Node));
     assert!(matches!(passkey_browser(Some("127.0.0.1:9222".into())), passkey::Browser::At(a) if a == "127.0.0.1:9222"));
@@ -673,14 +673,14 @@ fn rt_here() -> tokio::runtime::Runtime {
 #[test]
 fn restart_says_what_the_node_restarts_into_and_no_node_or_a_refusal_fails() {
     let home = store::scratch_home("mb-restart");
-    assert_eq!(restart_cli(&[]), 1, "no node");
-    assert_eq!(restart_cli(&words(&["now"])), 2, "restart takes no words");
+    assert_eq!(update::cli::restart(&[]), 1, "no node");
+    assert_eq!(update::cli::restart(&words(&["now"])), 2, "restart takes no words");
     let sent = fake_node(&home, |_, _| ok(serde_json::json!({ "into": "v9" })));
-    assert_eq!(restart_cli(&[]), 0);
+    assert_eq!(update::cli::restart(&[]), 0);
     assert_eq!(sent_cmds(&sent), ["restart"]);
     let home = store::scratch_home("mb-restart-refused");
     let _sent = fake_node(&home, |_, _| Reply::Signed(409, serde_json::json!({ "error": "busy" })));
-    assert_eq!(restart_cli(&[]), 1);
+    assert_eq!(update::cli::restart(&[]), 1);
 }
 
 /// The lab's learn-walk takes exactly a capture, a url and a goal, and a capture that isn't there fails it.
@@ -700,16 +700,16 @@ fn learn_walk_wants_a_capture_a_url_and_a_goal() {
 #[test]
 fn max_fetch_shows_and_sets_the_most_a_route_may_cost() {
     let _home = store::scratch_home("mb-max-fetch");
-    assert_eq!(max_fetch_cli(&[]), 0);
-    assert_eq!(max_fetch_cli(&words(&["0.05"])), 0);
+    assert_eq!(money::cli::max_fetch(&[]), 0);
+    assert_eq!(money::cli::max_fetch(&words(&["0.05"])), 0);
     assert_eq!(store::load_settings().max_fetch_usdc, 0.05);
-    assert_eq!(max_fetch_cli(&[]), 0);
-    assert_eq!(max_fetch_cli(&words(&["0"])), 0);
+    assert_eq!(money::cli::max_fetch(&[]), 0);
+    assert_eq!(money::cli::max_fetch(&words(&["0"])), 0);
     assert_eq!(store::load_settings().max_fetch(), 0.0);
-    assert_eq!(max_fetch_cli(&[]), 0, "zero is said as no paying");
-    assert_eq!(max_fetch_cli(&words(&["lots"])), 2);
-    assert_eq!(max_fetch_cli(&words(&["-1"])), 2);
-    assert_eq!(max_fetch_cli(&words(&["1", "2"])), 2);
+    assert_eq!(money::cli::max_fetch(&[]), 0, "zero is said as no paying");
+    assert_eq!(money::cli::max_fetch(&words(&["lots"])), 2);
+    assert_eq!(money::cli::max_fetch(&words(&["-1"])), 2);
+    assert_eq!(money::cli::max_fetch(&words(&["1", "2"])), 2);
     assert_eq!(store::load_settings().max_fetch(), 0.0, "a refusal changes nothing");
 }
 
@@ -766,41 +766,41 @@ fn a_password_export_is_imported_once_and_an_empty_one_is_refused() {
 #[test]
 fn a_session_from_a_cookie_file_is_kept_listed_and_forgotten() {
     let dir = store::scratch_home("mb-session-cli");
-    assert_eq!(session_cli(&words(&["list"])), 0);
+    assert_eq!(import::cli::session(&words(&["list"])), 0);
     let f = dir.join("cookies.txt");
     std::fs::write(&f, "sid=abc123; theme=dark").unwrap();
-    assert_eq!(session_cli(&words(&["import", "shop.example", "--from", f.to_str().unwrap()])), 0);
+    assert_eq!(import::cli::session(&words(&["import", "shop.example", "--from", f.to_str().unwrap()])), 0);
     assert!(sessions().iter().any(|s| s.host == "shop.example" && s.cookies == 2));
-    assert_eq!(session_cli(&words(&["list"])), 0);
-    assert_eq!(session_cli(&words(&["forget", "shop.example"])), 0);
+    assert_eq!(import::cli::session(&words(&["list"])), 0);
+    assert_eq!(import::cli::session(&words(&["forget", "shop.example"])), 0);
     assert!(sessions().iter().all(|s| s.host != "shop.example"));
-    assert_eq!(session_cli(&words(&["import", "shop.example", "--from", dir.join("gone").to_str().unwrap()])), 1);
-    assert_eq!(session_cli(&words(&["import", "shop.example"])), 1, "the owner's browser can't be read here");
-    assert_eq!(session_cli(&words(&["sideways"])), 2);
+    assert_eq!(import::cli::session(&words(&["import", "shop.example", "--from", dir.join("gone").to_str().unwrap()])), 1);
+    assert_eq!(import::cli::session(&words(&["import", "shop.example"])), 1, "the owner's browser can't be read here");
+    assert_eq!(import::cli::session(&words(&["sideways"])), 2);
 }
 
 /// Passkeys from a shell: switched on and off, a site kept out and let back in, and the words they need.
 #[test]
 fn passkey_words_switch_them_and_keep_a_site_out() {
     let dir = store::scratch_home("mb-passkey-words");
-    assert_eq!(passkey_cli(&words(&["off"])), 0);
+    assert_eq!(passkey::cli::run(&words(&["off"])), 0);
     assert!(!passkey::enabled());
-    assert_eq!(passkey_cli(&words(&["list"])), 0);
+    assert_eq!(passkey::cli::run(&words(&["list"])), 0);
     let f = dir.join("pk.json");
     std::fs::write(&f, "{}").unwrap();
-    assert_eq!(passkey_cli(&words(&["import", f.to_str().unwrap()])), 1, "off: refused");
-    assert_eq!(passkey_cli(&words(&["on"])), 0);
+    assert_eq!(passkey::cli::run(&words(&["import", f.to_str().unwrap()])), 1, "off: refused");
+    assert_eq!(passkey::cli::run(&words(&["on"])), 0);
     assert!(passkey::enabled());
-    assert_eq!(passkey_cli(&words(&["import", f.to_str().unwrap()])), 1, "no passkeys in the file");
-    assert_eq!(passkey_cli(&words(&["never", "shop.example"])), 0);
+    assert_eq!(passkey::cli::run(&words(&["import", f.to_str().unwrap()])), 1, "no passkeys in the file");
+    assert_eq!(passkey::cli::run(&words(&["never", "shop.example"])), 0);
     assert!(passkey::never().iter().any(|s| s.contains("shop.example")));
-    assert_eq!(passkey_cli(&words(&["allow", "shop.example"])), 0);
+    assert_eq!(passkey::cli::run(&words(&["allow", "shop.example"])), 0);
     assert!(passkey::never().is_empty());
-    assert_eq!(passkey_cli(&words(&["remove", "pk-none"])), 1);
-    assert_eq!(passkey_cli(&words(&["use", "shop.example"])), 1, "use is for another browser");
-    assert_eq!(passkey_cli(&words(&["never"])), 2);
-    assert_eq!(passkey_cli(&words(&["sideways"])), 2);
-    assert_eq!(passkey_cli(&words(&["import", "/no/such/file"])), 1);
+    assert_eq!(passkey::cli::run(&words(&["remove", "pk-none"])), 1);
+    assert_eq!(passkey::cli::run(&words(&["use", "shop.example"])), 1, "use is for another browser");
+    assert_eq!(passkey::cli::run(&words(&["never"])), 2);
+    assert_eq!(passkey::cli::run(&words(&["sideways"])), 2);
+    assert_eq!(passkey::cli::run(&words(&["import", "/no/such/file"])), 1);
 }
 
 /// A blank DevTools address is the node's own browser.

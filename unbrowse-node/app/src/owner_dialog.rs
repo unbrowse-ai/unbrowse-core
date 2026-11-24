@@ -44,6 +44,8 @@ use unbrowse_core::{KeyStore, RootKey};
 
 use crate::store;
 
+pub(crate) mod cli;
+
 /// How long the owner has to answer, in a dialog or on a terminal, before it counts as no.
 #[cfg(not(test))]
 pub const WAIT_SECS: u64 = 120;

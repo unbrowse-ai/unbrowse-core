@@ -33,6 +33,8 @@ use unbrowse_net::{Bodies, Change, ChangeKind, FetchError, Heard, PeerId, Provid
 use crate::{chain, listing, network, peers, recipe, store, Node};
 use crate::sync::Locked;
 
+pub(crate) mod cli;
+
 /// What one node keeps in memory about other nodes' bodies.
 #[derive(Default)]
 pub struct Share {

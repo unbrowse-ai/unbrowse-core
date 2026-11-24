@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 use crate::store;
 use crate::sync::Locked;
 
+pub(crate) mod cli;
+
 /// How often a hold nobody released is said again to the owner, in seconds. It is never released by time.
 pub const REMIND_EVERY: u64 = 24 * 60 * 60;
 

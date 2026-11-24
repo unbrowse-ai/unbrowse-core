@@ -11,6 +11,8 @@ use serde::Serialize;
 
 use crate::{agents, chain, link, store, St};
 
+pub(crate) mod cli;
+
 #[derive(Serialize, Debug)]
 pub struct Money {
     /// The one figure: USDC at the node's address, plus its deposit, plus the owner's account deposit while it pays for

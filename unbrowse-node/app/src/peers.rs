@@ -16,6 +16,8 @@ use alloy::primitives::{keccak256, Address, FixedBytes};
 use serde::{Deserialize, Serialize};
 use unbrowse_net::{Claim, Config, Identity, Keypair, Listing, Listings, Multiaddr, Net, PeerId, Registry};
 
+pub(crate) mod cli;
+
 use crate::erc8004::{self, Erc8004Registry};
 use crate::{chain, listing, network, store, Node};
 use crate::sync::Locked;
