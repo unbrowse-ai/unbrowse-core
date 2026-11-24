@@ -185,7 +185,7 @@ async function decide(request, env) {
   } catch {
     return json({ error: "a JSON body" }, 400);
   }
-  const run = clefInput(body);
+  const run = clefInput(body, env.CLEF_MODEL);
   if (!run.model) return json({ error: run.why }, 400);
   try {
     return json(await env.AI.run(run.model, run.input));

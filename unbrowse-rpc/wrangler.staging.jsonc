@@ -11,6 +11,8 @@
   "routes": [{ "pattern": "rpc-staging.unbrowse.ai", "custom_domain": true }, { "pattern": "rpc-staging.unbrowse.ai/*", "zone_name": "unbrowse.ai" }],
   "vars": {
     "PRIVY_APP_ID": "cmpalnem701z00cjmncqve4q0",
+    // The Clef members' decision-model requests run on (src/gate.js `CLEF_MODELS`): the fast one.
+    "CLEF_MODEL": "clef-flash",
     "SITE_ORIGINS": "https://staging.unbrowse.ai"
   },
   // Cloudflare's Clef, which answers member nodes' decision-model requests (src/worker.js `decide`): no key, the account pays.

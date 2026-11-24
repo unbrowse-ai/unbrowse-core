@@ -12,7 +12,7 @@ every node's second RPC (`check_rpc`), which this gateway's operator isn't.
 |---|---|---|
 | `POST /members` | the link page | `Authorization: Bearer <Privy access token>`, body `{"node": "0x…"}`: the node becomes a member under the Privy user the token names, at most 10 nodes a user |
 | `POST /<network>/<pass>` | a member node | JSON-RPC, one call or a batch of up to 50, relayed to Alchemy; `<network>` is `arc-mainnet` or `arc-testnet` |
-| `POST /clef/<pass>/v1/systemone` | a member node | its decision model's request (`{model, state, questions}`, `judge.rs`), answered by Cloudflare's Clef on Workers AI (`@cf/cloudflare/clef`, or `clef-flash`); the pass is signed for the scope `clef` |
+| `POST /clef/<pass>/v1/systemone` | a member node | its decision model's request (`{model, state, questions}`, `judge.rs`), answered by Cloudflare's Clef on Workers AI: `@cf/cloudflare/clef-flash`, the model the config serves (`CLEF_MODEL`), whichever Clef the request names; the pass is signed for the scope `clef` |
 
 A **pass** is `<node>.<expiry>.<signature>`: the node's own key signs `passMessage(network, expiry)` (`src/gate.js`) as
 an EIP-191 message, for at most two days ahead. The gateway recovers the signer, holds it to the node the pass names and to
