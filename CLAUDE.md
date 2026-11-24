@@ -67,8 +67,8 @@ hn.algolia door, 24 November: three readings of the bug were wrong before the x-
 - Claude Code: the repository's `.mcp.json` attaches `xray`. Approve it when asked (`/mcp` lists it).
 - Codex: `codex mcp add xray -- python3 -I scripts/xray/xray_mcp.py`, run from the checkout's root.
 - opencode (2.x): an entry in your own config's `mcp.servers` (`"xray": {"type": "local", "command": ["python3", "-I",
-  "<checkout>/scripts/xray/xray_mcp.py"]}`, the shape `agent_cli.py` writes). Never a committed `opencode.json`: CI's
-  `agent_cli.py` writes and removes one in the working folder.
+  "<checkout>/scripts/xray/xray_mcp.py"]}`, the shape `agent_cli.py` writes). Never a committed `opencode.json`: every run CI's
+  `agent_cli.py` starts in the checkout reads it, beside the run's own config (`OPENCODE_CONFIG`).
 - Any agent: `python3 -I scripts/xray/xray_mcp.py --check` prints `XRAY_MCP_OK` with its tools, or what is broken.
   Without MCP at all, the same readings are `scripts/xray/xray.sh state`, `--text` and `diff`.
 
