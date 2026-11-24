@@ -48,6 +48,21 @@ def answer(events):
     return "".join(text for message, text in parts if message == last)
 
 
+def errors(events):
+    """What opencode said went wrong, in order: each `error` event's message, read as agent_cli.py reads it. A run the
+    model refused (a key it would not take, a model that is gone) answers no text and leaves only these."""
+    said = []
+    for line in events:
+        try:
+            event = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(event, dict) and event.get("type") == "error":
+            error = event.get("error") or {}
+            said.append(error.get("message") or json.dumps(error) if isinstance(error, dict) else str(error))
+    return said
+
+
 def cost(events):
     """What the run was reported to cost, in dollars: the last step that says."""
     total = 0.0
@@ -182,7 +197,8 @@ def main(argv=None):
     result = {"ok": False, "why": "", "counts": {"normal": 0, "nit": 0, "pre_existing": 0}}
     text = answer(events)
     if not text.strip():
-        result["why"] = "the agent answered nothing"
+        refused = errors(events)
+        result["why"] = "the agent answered nothing" + (f"; opencode said: {refused[-1]}" if refused else "")
     else:
         try:
             said = object_in(text)

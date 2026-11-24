@@ -123,6 +123,25 @@ class TheReview(unittest.TestCase):
         self.assertEqual(json.loads(files["check.md"].split("<!-- bughunter-severity: ")[1].rsplit(" -->")[0]),
                          {"normal": 0, "nit": 0, "pre_existing": 0})
 
+    def test_an_agent_the_model_refused_says_why_in_the_review(self):
+        # The events opencode 2.4.1 wrote for a refused key (captured 24 Nov 2026): no text, one error event. The
+        # review said "the agent answered nothing" (run 45384485836) with the reason in the file it had just read.
+        refused = (json.dumps({"type": "step_start", "sessionID": "ses_1", "part": {"type": "step-start"}}) + "\n"
+                   + json.dumps({"type": "error", "sessionID": "ses_1", "error": {
+                       "type": "provider.auth", "message": "Reconnect OpenCode Console to continue.", "status": 401}})
+                   + "\n")
+        self.assertEqual(code_review.errors(refused.splitlines()), ["Reconnect OpenCode Console to continue."])
+        with tempfile.TemporaryDirectory() as d:
+            ev, df, out, gh = (pathlib.Path(d, n) for n in ("events.jsonl", "review.diff", "out", "gh"))
+            ev.write_text(refused)
+            df.write_text(DIFF)
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(gh)}), redirect_stdout(io.StringIO()):
+                code_review.main(["--events", str(ev), "--diff", str(df), "--pr", "12", "--head", "abc123def456",
+                                  "--out", str(out)])
+            review = json.loads(pathlib.Path(out, "review.json").read_text())
+            self.assertIn("Reconnect OpenCode Console to continue.", review["body"])
+            self.assertIn("Reconnect OpenCode Console", gh.read_text())
+
     def test_an_answer_that_is_not_json_still_leaves_a_review_and_a_pass(self):
         files, out = self.run_it("I think it is fine?")
         self.assertIn("could not be read", files["review.json"])
