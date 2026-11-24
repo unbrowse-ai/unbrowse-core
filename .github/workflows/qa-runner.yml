@@ -28,6 +28,29 @@ on:
         default: ""
   push:
     branches: ["qa-runner/**"]
+  # The regression bisect (qa-bisect.yml, UNB-300 (g)) judges each commit of a range with this runner, one call a
+  # commit; a bank task the runner's own list lacks is read from the gate bank (`tasks: bank`).
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      ids:
+        type: string
+        default: ""
+      tasks:
+        description: runner (qa-runner/tasks.json) or bank (test-banks/gate/bank.json)
+        type: string
+        default: runner
+    secrets:
+      OPENCODE_API_KEY:
+        required: false
+      ANTHROPIC_API_KEY:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN_2:
+        required: false
 
 concurrency:
   group: qa-runner-${{ github.ref }}-${{ inputs.ref || github.ref_name }}
@@ -59,7 +82,13 @@ jobs:
         env:
           ASKED: ${{ inputs.ref }}
           IDS: ${{ inputs.ids }}
+          TASKS: ${{ inputs.tasks }}
         run: |
+          case "${TASKS:-runner}" in
+            runner) echo "QA_TASKS=qa-runner/tasks.json" >> "$GITHUB_ENV" ;;
+            bank) echo "QA_TASKS=test-banks/gate/bank.json" >> "$GITHUB_ENV" ;;
+            *) echo "::error::tasks is runner or bank, not $TASKS"; exit 1 ;;
+          esac
           target=${ASKED:-${GITHUB_REF_NAME#qa-runner/}}
           printf '%s' "$target" | grep -Eq '^[A-Za-z0-9._/-]+$' || { echo "::error::not a commit or branch name: $target"; exit 1; }
           case "$IDS" in *[!A-Za-z0-9._:,/-]*) echo "::error::not a list of task ids: $IDS"; exit 1 ;; esac
@@ -140,7 +169,7 @@ jobs:
           [ -f "$script" ] || { script=test-banks/popular-sites/scratch-node.sh; export SETTINGS_V=; echo "::warning::the commit has no scratch-node.sh: the runner's is used, its settings with no format version"; }
           bins="$GITHUB_WORKSPACE/sut/unbrowse-node/target/debug"
           pick=""; [ -z "$QA_IDS" ] || pick="--ids $QA_IDS"
-          n=$(python3 -I -c 'import json, sys; t = json.load(open("qa-runner/tasks.json"))["tasks"]; ids = sys.argv[1]; print(len([x for x in t if not ids or x["id"] in ids.split(",")]))' "$QA_IDS")
+          n=$(python3 -I -c 'import json, sys; t = json.load(open(sys.argv[2]))["tasks"]; ids = sys.argv[1]; print(len([x for x in t if not ids or x["id"] in ids.split(",")]))' "$QA_IDS" "$QA_TASKS")
           rounds=$(( (n + 11) / 12 ))
           mcps=""
           r=0
@@ -168,7 +197,7 @@ jobs:
             mcps="$mcps --mcp $dir/mcp.json"
             r=$((r + 1))
           done
-          python3 -I qa-runner/qa_runner.py prepare --dir "$GATE/runs" $mcps --per 12 $pick \
+          python3 -I qa-runner/qa_runner.py prepare --dir "$GATE/runs" $mcps --per 12 $pick --tasks "$QA_TASKS" \
             --claude "$CLAUDE_BIN" --build "${{ steps.sha.outputs.sha }} debug (${{ steps.target.outputs.ref }})"
           echo "$n task(s) in $rounds round(s)"
 
@@ -220,9 +249,9 @@ jobs:
             [ -d "$d" ] || continue
             for l in node.log guard.log; do [ -f "$d/$l" ] && cp "$d/$l" "$GATE/$(basename "$d")-$l"; done
           done
-          python3 -I qa-runner/qa_runner.py collect --dir "$GATE/runs" --out "$GATE/results.jsonl"
+          python3 -I qa-runner/qa_runner.py collect --dir "$GATE/runs" --out "$GATE/results.jsonl" --tasks "$QA_TASKS"
           status=0
-          python3 -I qa-runner/qa_runner.py report --results "$GATE/results.jsonl" $pick --md "$GATE/report.md" \
+          python3 -I qa-runner/qa_runner.py report --results "$GATE/results.jsonl" $pick --tasks "$QA_TASKS" --md "$GATE/report.md" \
             --summary "$GATE/summary.json" --build "${{ steps.sha.outputs.sha }} debug (${{ steps.target.outputs.ref }})" > "$GATE/verdict.txt" || status=$?
           cat "$GATE/report.md" >> "$GITHUB_STEP_SUMMARY"
           tail -n 1 "$GATE/verdict.txt"
