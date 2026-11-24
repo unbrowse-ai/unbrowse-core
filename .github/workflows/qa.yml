@@ -1,7 +1,7 @@
 # QA of the built node, used the way people and agents use it (UNB-235). On every push to staging and main, on the
-# pushed commit, nightly on staging, and by hand. A push to staging whose tree already passed the MCP check, Claude QA
-# and the slice on its pull request (pr-agent-checks.yml, a successful run on the same tree) does not run those three
-# again: the job `passed` looks it up, and the nightly run still runs everything (UNB-166). The node is built once (`build`: the node, its CLI, its browser and
+# pushed commit, nightly on staging, and by hand. A push runs every check on the commit pushed, whatever its pull
+# request ran, and the job `required` turns the run red when a required check was skipped, reused or did not do its
+# work (UNB-300 (a); it replaced UNB-166's reuse of the pull request's run). The node is built once (`build`: the node, its CLI, its browser and
 # the window, one archive every job below checks by its SHA-256 and unpacks), then, side by side where they can be:
 #
 #   MCP check        no model. The node built from the commit, its MCP surface checked as a contract (the tool list,
@@ -50,8 +50,8 @@
 #   choice, skill triggers and the gate bank's slice, on the merge commit, before it merges. A draft, a fork's pull
 #   request and a pull request into main never reach that credential; pr-check.yml is what they get.
 #   A push to staging or main (this workflow): the build, MCP check, Claude QA, skill triggers, the gate bank's slice,
-#   journey coverage and the report, on the pushed commit, all on Blacksmith machines. The MCP check, Claude QA and the
-#   slice are not run again for a tree that already passed them on its pull request (`passed`, passed_on_pr.py).
+#   journey coverage and the report, on the pushed commit, all on Blacksmith machines, every one of them on every push
+#   (`required`, required_ran.py).
 #   Nightly and by hand only: this workflow whatever passed before (nightly, one job may take Lewis's Mac when it is
 #   free), the full gate bank (gate-bank.yml) and the hard-site and writes banks (bank.yml).
 name: QA
@@ -127,44 +127,15 @@ jobs:
         # handed to gate-bank.yml (runs_on), whose own place job can't see this run's jobs (UNB-235).
         run: python3 -I .github/scripts/place_jobs.py slice=mac qa4=mac qa1=mac qa2=mac qa3=mac check=mac skills=linux
 
-  # A push to staging whose tree already passed these checks on its pull request does not run them again (UNB-166,
-  # Lewis, 21 Nov 2026): pr-agent-checks.yml ran the MCP check, Claude QA and the slice on the pull request's merge
-  # commit, and when staging had not moved the push holds the same tree, so the same code, workflows and tests.
-  # passed_on_pr.py looks for a successful pull request run of pr-agent-checks.yml, from this repository, that kept its
-  # slice under this tree; anything it cannot read is no hit and every check runs. The nightly run and a run by hand
-  # never look. A plain job, on Blacksmith (#787).
-  passed:
-    name: Look up the pull request's run
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      hit: ${{ steps.look.outputs.hit }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/qa
-      - name: Look for a pull request run that passed on this tree
-        id: look
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 -I .github/qa/passed_on_pr.py --repo "$GITHUB_REPOSITORY" --event "$GITHUB_EVENT_NAME" --ref "$GITHUB_REF" \
-            --tree "$(git rev-parse 'HEAD^{tree}')"
-
   # The node, its CLI, its browser and the window, built once from the commit with no secret and no write permission, and
   # packed into one archive whose SHA-256 each job below checks before it unpacks it (as pr-agent-checks.yml's build job
   # does). Before this the MCP check, Claude QA and the gate bank's slice each built the same commit: medians of 78 s,
   # 86 s and 79 s on a push to staging, 17 to 21 Nov 2026 (the CI audit of 21 Nov, U8).
-  # Skipped on a push whose tree already passed on its pull request, and with it the three jobs that need its build:
-  # the MCP check, Claude QA and the gate bank's slice.
+  # Never skipped on a push: what a push's checks run is built from the commit pushed, whatever its pull request ran
+  # (UNB-300 (a); until 25 Nov a push whose tree passed on its pull request skipped this and the three jobs after it).
   build:
     name: Build the node once
-    needs: passed
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'push' || needs.passed.outputs.hit != 'true')
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging'
     # A plain build, no agent: on Blacksmith (#787), so the one Mac slot stays for an agent job. Lewis's Mac and
     # Blacksmith's are both Apple-silicon macOS, so the archive runs on whichever the place job picks.
     runs-on: blacksmith-6vcpu-macos-latest
@@ -690,6 +661,8 @@ jobs:
     outputs:
       key: ${{ steps.inputs.outputs.key }}
       pass: ${{ steps.score.outputs.pass }}
+      # The sessions ran on this commit: not without a credential, and not a pass remembered from another run.
+      ran: ${{ steps.auth.outputs.ok == 'true' && steps.passed.outputs.cache-hit != 'true' && steps.score.outcome == 'success' }}
     steps:
       - id: auth
         env:
@@ -707,8 +680,9 @@ jobs:
           persist-credentials: false
       # The verdict depends on the skills, the queries, the scripts, the locked CLI and these workflows (and on the
       # model): `skill_trigger.py --key` hashes git's record of them. When a run with the same inputs already passed,
-      # an empty cache entry is kept under that key and the sessions are not run again. The nightly run does not
-      # look, so a model that drifts is seen within a day. `lookup-only`: nothing is downloaded, the entry is a name.
+      # an empty cache entry is kept under that key; only a run by hand looks it up and skips the sessions. A push and
+      # the nightly run always ask the model: a pass another run kept is not this commit's (UNB-300 (a)), and the
+      # required job reads `ran`. `lookup-only`: nothing is downloaded, the entry is a name.
       - name: What the verdict depends on
         id: inputs
         if: steps.auth.outputs.ok == 'true'
@@ -717,7 +691,7 @@ jobs:
           echo "key=$key" >> "$GITHUB_OUTPUT"
       - name: Whether these inputs already passed
         id: passed
-        if: steps.auth.outputs.ok == 'true' && github.event_name != 'schedule'
+        if: steps.auth.outputs.ok == 'true' && github.event_name == 'workflow_dispatch'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .skill-triggers-passed
@@ -989,9 +963,8 @@ jobs:
 
   # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red.
   dashboard:
-    needs: [passed, check, qa, skills, coverage, bank, report]
-    # Not for a push whose checks were skipped as already passed: that run measured nothing to post.
-    if: always() && (github.event_name != 'push' || needs.passed.outputs.hit != 'true')
+    needs: [check, qa, skills, coverage, bank, report]
+    if: always()
     permissions:
       actions: read
       contents: read
@@ -1000,3 +973,28 @@ jobs:
       conclusion: ${{ (contains(needs.*.result, 'failure') && 'failure') || (contains(needs.*.result, 'cancelled') && 'cancelled') || 'success' }}
     secrets:
       DASHBOARD_INGEST_KEY: ${{ secrets.DASHBOARD_INGEST_KEY }}
+
+  # The run's conclusion (UNB-300 (a)): every check this event requires ran on this commit and passed, or the run is
+  # red. Skipped, cancelled, reused from another run, or a job that passed without doing its work (Claude QA with no
+  # credential, skill triggers remembered, a slice with no GATE_OK) is not run, and not run is a fail. The list is
+  # required_ran.py's REQUIRED. Staging QA 45378123373 (6443f6129, 24 Nov 2026) skipped the build, the MCP check,
+  # Claude QA and the slice and was green.
+  required:
+    name: Every required check ran on this commit
+    needs: [build, check, qa, skills, coverage, bank, report]
+    if: always()
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/required_ran.py
+          sparse-checkout-cone-mode: false
+      - name: Every required check ran and passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          MODEL: ${{ inputs.model }}
+        run: python3 -I .github/scripts/required_ran.py --event "$GITHUB_EVENT_NAME" --model "$MODEL" --needs "$NEEDS"
