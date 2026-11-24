@@ -111,6 +111,17 @@ impl Action {
             _ => false,
         }
     }
+
+    /// Whether the step hands over what was typed before it: Enter pressed, a click that chose no value of its own (a
+    /// search button, a suggestion), or a fill that submitted its own form. A call the page made between a value's
+    /// typing and the step that handed it over answered the field as it was typed (a suggestion), not the asking.
+    pub fn submits(&self) -> bool {
+        match self.kind.as_str() {
+            "press" => self.value.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("enter")),
+            "click" => !self.gives_a_value(),
+            _ => self.submit,
+        }
+    }
 }
 
 impl Session {
