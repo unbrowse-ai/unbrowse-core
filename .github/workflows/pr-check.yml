@@ -240,14 +240,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      # The merge commit and its first parent, the base branch's tip it lands on.
+      # The merge commit and its first parent, the base branch's tip it lands on, whole: a sparse checkout is a partial
+      # clone, and reading the parent's files would then fetch them with the credential this job does not keep
+      # (PR check 45487649265: "could not read Username for 'https://github.com'").
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
-          sparse-checkout: |
-            .github/scripts
-            test-banks/gate
       - name: Nothing in test-banks/gate loosens the gate
         run: python3 -I .github/scripts/gate_ratchet.py --base-ref HEAD^1
 
