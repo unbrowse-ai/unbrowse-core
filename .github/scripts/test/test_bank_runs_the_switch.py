@@ -70,6 +70,25 @@ class TheBankRunsThroughTheSwitch(unittest.TestCase):
                     self.assertNotIn("2>/dev/null", run,
                                      f"{path.name}: job {name}, step {step.get('name')!r} discards the model CLI's words")
 
+    def test_the_caller_passes_the_switch_s_key_and_the_bank_declares_it(self):
+        """A reusable workflow sees only the secrets it declares and is handed: with opencode on, the bank's clients
+        and judges authenticate with OPENCODE_API_KEY alone. Undeclared and unpassed, opencode answers "Model
+        unavailable" in one second for every task (staging QA 45316072080: nine tasks, all nine)."""
+        bank = yaml.safe_load((WORKFLOWS / "gate-bank.yml").read_text())
+        # PyYAML reads a bare `on:` as the boolean True (YAML 1.1), the runner as the string "on": take either.
+        triggers = bank.get("on") if isinstance(bank.get("on"), dict) else (bank.get(True) or {})
+        declared = (triggers.get("workflow_call") or {}).get("secrets") or {}
+        self.assertIn("OPENCODE_API_KEY", declared, "gate-bank.yml cannot be handed the switch's key")
+        callers = 0
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for name, job in jobs(path).items():
+                if not isinstance(job, dict) or "gate-bank.yml" not in str(job.get("uses") or ""):
+                    continue
+                callers += 1
+                self.assertIn("OPENCODE_API_KEY", (job.get("secrets") or {}),
+                              f"{path.name}: job {name} calls the bank without the switch's key")
+        self.assertGreater(callers, 0, "nothing calls the bank any more; if that changed, say why")
+
 
 if __name__ == "__main__":
     unittest.main()

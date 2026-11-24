@@ -48,6 +48,11 @@ on:
         type: string
         default: ""
     secrets:
+      # The switch's key: with opencode on, the clients and the judges authenticate with this and nothing else. Not
+      # declared here, a caller cannot pass it and opencode answers "Model unavailable" in one second (staging QA
+      # 45316072080, all nine tasks).
+      OPENCODE_API_KEY:
+        required: false
       ANTHROPIC_API_KEY:
         required: false
       CLAUDE_CODE_OAUTH_TOKEN:
