@@ -31,7 +31,7 @@ FAKE = textwrap.dedent(r'''
         sc = json.loads(os.environ["FAKE_CLIENT"])
         if sc.get("tool_text") is not None:
             say({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1",
-                 "name": "mcp__unbrowse__unbrowse_do", "input": {"url": "https://example.com"}}]}})
+                 "name": sc.get("tool", "mcp__unbrowse__unbrowse_do"), "input": {"url": "https://example.com"}}]}})
             say({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
                  "content": [{"type": "text", "text": sc["tool_text"]}]}]}})
         final = sc.get("final", "")
@@ -130,6 +130,19 @@ class Runner(Fixture):
         self.assertEqual({r["outcome"] for r in res.values()}, {"right"})
         self.run_bank({"tool_text": "rows", "answer": ANSWERED}, ids="u6:t1,u6:t2")
         self.assertEqual(len(self.calls()), before + 4)  # two clients and two judges, then nothing
+
+    # Steve QA 2026-11-24, UNB-300: the nightly bank 45323992199 scored seven tasks right that never called the node:
+    # its client had Bash and WebFetch, and the judge found their answers met the check.
+    def test_an_answer_fetched_without_the_node_is_never_scored_right(self):
+        for tool in ("Bash", "WebFetch"):
+            with self.subTest(tool=tool):
+                r = self.run_bank({"tool": tool, "tool_text": "HTS 8507.60", "answer": ANSWERED})["u6:t1"]
+                self.assertEqual(r["outcome"], "infra")
+                self.assertEqual(r["fail_reason"], f"off_node: {tool}")
+
+    def test_an_answer_given_with_no_call_to_the_node_is_never_scored_right(self):
+        r = self.run_bank({"tool_text": None, "answer": ANSWERED})["u6:t1"]
+        self.assertEqual((r["outcome"], r["fail_reason"]), ("infra", "off_node: an answer with no call to the node"))
 
     def test_keys_in_a_tool_reply_never_reach_the_results(self):
         self.run_bank({"tool_text": "token unb_abcdefghijklmnop here", "answer": ANSWERED})
@@ -241,7 +254,7 @@ class TheCiSteps(Fixture):
 class TheBank(unittest.TestCase):
     def test_every_task_has_a_check_the_judge_is_told_in_words(self):
         tasks = json.loads((HERE / "bank.json").read_text())["tasks"]
-        self.assertEqual(len(tasks), 91)
+        self.assertEqual(len(tasks), 98)
         for t in tasks:
             words = run_gate.describe_check(t["check"])
             self.assertFalse(words.startswith(t["check"].split(":")[0] + ":"), (t["id"], words))
@@ -287,6 +300,42 @@ class TheBank(unittest.TestCase):
         for a in audits:
             with self.subTest(task=a["id"], audit=a["audit"]):
                 self.assertEqual(meets(checks[a["id"]], a["answer"]), a["audit"] == "right", checks[a["id"]])
+
+
+class TheVerdictStep(unittest.TestCase):
+    """The gate bank workflow's verdict step, run as written in .github/workflows/gate-bank.yml.
+
+    Steve QA 2026-11-24, UNB-300: the nightly whole bank (run 45323992199) left 80 of 91 tasks not run, printed
+    PROMOTION_REFUSED, and its job concluded success, because the step exited 0 for the whole bank. A refused verdict
+    is a red job in either scope.
+    """
+
+    def step(self):
+        import yaml
+        wf = yaml.safe_load((HERE.parents[1] / ".github" / "workflows" / "gate-bank.yml").read_text())
+        return next(s for s in wf["jobs"]["bank"]["steps"] if s.get("id") == "verdict")["run"]
+
+    def run_step(self, scope):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = pathlib.Path(tmp) / "gate"
+            (gate / "runs" / "round-0").mkdir(parents=True)
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "SCOPE": scope, "GATE": str(gate),
+                   "GITHUB_OUTPUT": str(pathlib.Path(tmp) / "out"), "GITHUB_STEP_SUMMARY": str(pathlib.Path(tmp) / "sum")}
+            p = subprocess.run(["bash", "-e", "-c", self.step()], cwd=HERE.parents[1], env=env, capture_output=True,
+                               text=True, timeout=120)
+            return p.returncode, p.stdout + p.stderr, (pathlib.Path(tmp) / "sum").read_text()
+
+    def test_a_whole_bank_that_left_its_tasks_unrun_is_a_red_job_not_a_green_one(self):
+        code, said, summary = self.run_step("full")
+        self.assertIn("PROMOTION_REFUSED", summary)
+        self.assertNotEqual(code, 0, "a whole-bank run whose verdict refuses must not conclude success: " + said)
+        self.assertIn("::error title=Gate bank (full) refused::PROMOTION_REFUSED", said)
+        self.assertNotIn("GATE_OK", said)
+
+    def test_a_slice_that_left_its_tasks_unrun_is_red_too(self):
+        code, said, _ = self.run_step("slice")
+        self.assertNotEqual(code, 0, said)
 
 
 if __name__ == "__main__":
