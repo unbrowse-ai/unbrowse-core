@@ -29,6 +29,12 @@ jobs:
       pull-requests: write
       actions: write
     steps:
+      # The script that opens the revert (shared with pr-closed.yml's red-merge backstop, UNB-248).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/open-revert.sh
+          sparse-checkout-cone-mode: false
       - name: Retry once, then revert
         env:
           GH_TOKEN: ${{ github.token }}
@@ -45,7 +51,6 @@ jobs:
           fi
           head=$(gh api "repos/$REPO/commits/staging" --jq .sha)
           if [ "$head" != "$SHA" ]; then say "Staging has moved past ${SHA:0:8}; the newer push has its own run."; exit 0; fi
-          parents=$(gh api "repos/$REPO/commits/$SHA" --jq '.parents | length')
           parent=$(gh api "repos/$REPO/commits/$SHA" --jq '.parents[0].sha')
           before=$(gh api -X GET "repos/$REPO/actions/runs" -f head_sha="$parent" -f event=push -f per_page=20 \
             --jq '[.workflow_runs[] | select(.name == "CI")] | sort_by(.run_attempt) | last | .conclusion // ""')
@@ -53,22 +58,9 @@ jobs:
             say "Staging was not green before ${SHA:0:8} (CI on ${parent:0:8}: ${before:-no run}), so this merge is not reverted."; exit 0
           fi
           pr=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '[.[] | select(.base.ref == "staging")][0].number // ""')
-          branch="revert/${SHA:0:12}"
-          if gh api "repos/$REPO/branches/$branch" > /dev/null 2>&1; then say "The revert of ${SHA:0:8} is already open on $branch."; exit 0; fi
-          git init -q "$RUNNER_TEMP/staging" && cd "$RUNNER_TEMP/staging"
-          git remote add origin "https://github.com/$REPO.git"
-          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          git -c http.extraheader="$auth" fetch -q --depth=2 origin "$SHA"
-          git checkout -q --detach FETCH_HEAD
-          mainline=(); [ "$parents" -gt 1 ] && mainline=(-m 1)
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            revert --no-edit "${mainline[@]}" "$SHA"
-          git -c http.extraheader="$auth" push -q origin "HEAD:refs/heads/$branch"
           what=${pr:+#$pr}; what=${what:-${SHA:0:8}}
-          url=$(gh pr create --repo "$REPO" --base staging --head "$branch" \
-            --title "revert: $what turned staging red" \
-            --body "CI failed on staging at ${SHA:0:8} twice ($RUN_URL); the commit before it was green. This takes $what back out so pull requests cut from staging stop inheriting the red. Merge it, or fix forward and close it.")
-          gh workflow run ci.yml --repo "$REPO" --ref "$branch"
+          url=$(bash .github/scripts/open-revert.sh "$SHA" "revert: $what turned staging red" \
+            "CI failed on staging at ${SHA:0:8} twice ($RUN_URL); the commit before it was green. This takes $what back out so pull requests cut from staging stop inheriting the red. Merge it, or fix forward and close it.")
           [ -n "$pr" ] && gh pr comment "$pr" --repo "$REPO" \
             --body "Staging went red after this merged ($RUN_URL, failed twice; the commit before was green). Revert opened: $url"
           say "Revert of $what opened: $url"
