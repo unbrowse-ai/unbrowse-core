@@ -448,21 +448,28 @@ pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
             if crate::recipe::credential_field(&unbrowse_learn::slots::Loc::Header(k.to_ascii_lowercase())) {
                 own.push(v.trim().to_string());
                 own.extend(v.trim().split_once(' ').map(|(_, t)| t.trim().to_string()));
-            } else if !k.eq_ignore_ascii_case("cookie") && crate::recipe::session_shaped(k, v) {
+            } else if !k.eq_ignore_ascii_case("cookie") && !an_address(ex, v) && crate::recipe::session_shaped(k, v) {
                 own.push(v.trim().to_string());
             }
         }
     }
     // A piece of an address's path names a place on the site, the same for everyone the page sends there (a part's
-    // folder, a file's hashed name): what the site issues to one visitor rides in a named place, a query's value, a
-    // body or a header.
+    // folder, a file's hashed name), and so does the host a request went to (a search service's host named for the
+    // site's account, UNB-300): what the site issues to one visitor rides in a named place, a query's value, a body or
+    // a header. A value an answer listed among others ([`listed`]) is a pick from what every visitor is shown.
     let pathed: Vec<String> = trace
         .exchanges
         .iter()
         .flat_map(|ex| ex.url.path_segments().into_iter().flatten().map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect::<Vec<_>>())
         .collect();
-    let in_a_path = |v: &str| pathed.iter().any(|p| p == v || p.contains(v));
-    let back: Vec<String> = unbrowse_learn::provenance::session_values(trace).into_iter().filter(|v| !own.contains(v) && !in_a_path(v) && unguessable(v)).collect();
+    let hosts: Vec<String> = trace.exchanges.iter().filter_map(|ex| ex.url.host_str().map(str::to_ascii_lowercase)).collect();
+    let in_an_address = |v: &str| {
+        let lower = v.to_ascii_lowercase();
+        pathed.iter().any(|p| p == v || p.contains(v)) || hosts.iter().any(|h| h.contains(&lower))
+    };
+    let picks = listed(trace);
+    let back: Vec<String> =
+        unbrowse_learn::provenance::session_values(trace).into_iter().filter(|v| !own.contains(v) && !in_an_address(v) && !picks.contains(v) && unguessable(v)).collect();
     note(own);
     note(back);
 }
@@ -512,11 +519,70 @@ pub(crate) fn unguessable(v: &str) -> bool {
     n as f64 * f64::from(alphabet).log2() >= UNGUESSABLE_BITS
 }
 
-/// Whether `v` reads as text: every run of letters a plain word (`provenance::a_plain_word`) and every number at most
-/// six digits.
+/// Whether `v` reads as text: every run of letters a plain word (`provenance::a_plain_word`) or words in camel case
+/// (`provenance::a_camel_case_name`: `TitleContentRating`, `getElementById`, UNB-300), and every number at most six
+/// digits.
 fn plain_text(v: &str) -> bool {
+    use unbrowse_learn::provenance::{a_camel_case_name, a_plain_word};
     let mut runs = v.split(|c: char| !c.is_alphanumeric()).filter(|r| !r.is_empty()).peekable();
-    runs.peek().is_some() && runs.all(|r| unbrowse_learn::provenance::a_plain_word(r) || (r.len() <= 6 && r.chars().all(|c| c.is_ascii_digit())))
+    runs.peek().is_some() && runs.all(|r| a_plain_word(r) || a_camel_case_name(r) || (r.len() <= 6 && r.chars().all(|c| c.is_ascii_digit())))
+}
+
+/// Whether a request header's value is an address, the request's own or a page's: the host it went to (`Host`,
+/// `:authority`), the path it asked (`:path`), or a whole web address (`Referer`, `Origin`). An address names a place on
+/// a site, the same for everyone sent there, however token-shaped its letters read (a host named for a customer's
+/// account, a query of codes); what a site issues one visitor rides in an address's query, and is read from there
+/// (`provenance::session_values`). UNB-300: a search route's site and an IMDb route's path read `{session}`.
+fn an_address(ex: &unbrowse_learn::trace::Exchange, v: &str) -> bool {
+    let v = v.trim();
+    let host = ex.url.host_str().unwrap_or_default();
+    let path = match ex.url.query() {
+        Some(q) => format!("{}?{q}", ex.url.path()),
+        None => ex.url.path().to_string(),
+    };
+    v.eq_ignore_ascii_case(host)
+        || ex.url.port().is_some_and(|p| v.eq_ignore_ascii_case(&format!("{host}:{p}")))
+        || v == path
+        || url::Url::parse(v).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "ws" | "wss") && u.host_str().is_some())
+}
+
+/// The values the walk's answers listed as choices: strings under one key in two or more objects of one list, each with
+/// a value of its own (a search's suggestions, each place with its id; a page of items, each with its number). Every
+/// visitor who asks the same is shown the same list, and a page that sends one back sends the pick a person made, not a
+/// credential (UNB-300: a place's id from a site's own suggestions read `{session}`). A list under a key the detector
+/// reads as a secret's (`token`, `api_key`: an account's list of its keys) is not a list of choices.
+fn listed(trace: &unbrowse_learn::Trace) -> std::collections::HashSet<String> {
+    fn walk(v: &Value, out: &mut std::collections::HashSet<String>) {
+        match v {
+            Value::Array(items) => {
+                let mut by_key: std::collections::HashMap<&str, std::collections::HashSet<&str>> = std::collections::HashMap::new();
+                for item in items {
+                    if let Value::Object(m) = item {
+                        for (k, x) in m {
+                            if let Value::String(s) = x {
+                                by_key.entry(k.as_str()).or_default().insert(s.as_str());
+                            }
+                        }
+                    }
+                }
+                for (k, values) in by_key {
+                    if values.len() >= 2 && !unbrowse_detector::secret_name(k) {
+                        out.extend(values.into_iter().map(str::to_string));
+                    }
+                }
+                items.iter().for_each(|i| walk(i, out));
+            }
+            Value::Object(m) => m.values().for_each(|i| walk(i, out)),
+            _ => {}
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    for ex in &trace.exchanges {
+        if let Some(answer) = ex.own_json() {
+            walk(&answer, &mut out);
+        }
+    }
+    out
 }
 
 /// What of the page's stored `values` no one could have written ([`unguessable`]): a value itself, or, for one the page
@@ -605,9 +671,70 @@ mod tests {
             "authenticated-user-preferences",
             "iphone 13 pro max",
             "h4ndle992kq",
+            "TitleContentRating",
+            "getElementById",
         ] {
             assert!(!unguessable(written), "{written}");
         }
+        // Letters only and in camel case's places is still a token when its pieces are no words (UNB-300's rule).
+        for minted in ["xKqTzRbWnVmLpJhGfD", "aBcDeFgHiJkLmNoP", "QwErTyUiOpAsDfGhJk", "ZxCvBnMqWrTpLkJhGf"] {
+            assert!(unguessable(minted), "{minted}");
+        }
+    }
+
+    fn exchange(url: &str, headers: &[(&str, &str)], answer: &str) -> unbrowse_learn::trace::Exchange {
+        unbrowse_learn::trace::Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(answer.to_string()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        }
+    }
+
+    fn noted(v: &str) -> bool {
+        NOTED.locked().iter().any(|n| n == v)
+    }
+
+    /// UNB-300 left the session's own places as they were: a token-shaped value in a header that is no address is
+    /// still held, while the request's host, path and the page it came from are not.
+    #[test]
+    fn a_token_in_a_header_is_held_and_the_requests_address_is_not() {
+        let (host, path, token) = ("acct7q2x9-dsn.search.example", "/1/indexes/items/query?agent=Client%20(4.13.1)", "k9Xq2mZ7vB4nW8pL3rT6");
+        note_trace(&unbrowse_learn::Trace {
+            exchanges: vec![exchange(&format!("https://{host}{path}"), &[("Host", host), (":path", path), ("Referer", "https://www.search.example/?q=rust&page=0"), ("X-Session", token)], "{}")],
+            inputs: Vec::new(),
+        });
+        assert!(noted(token), "a token in a header of its own is the session's");
+        assert!(!noted(host) && !noted(path) && !noted("https://www.search.example/?q=rust&page=0"), "the request's own address is no session");
+    }
+
+    /// UNB-300 spared a pick from a list every visitor is shown; a token the site handed alone and took back is still
+    /// held, and so is one picked from a list of an account's keys.
+    #[test]
+    fn a_listed_pick_is_spared_and_a_token_handed_back_is_held() {
+        let (pick, other) = ("Pq7sLm2Kx9Rt4Vn8Wz1Ya", "Hj3kLp9Qw2Er6Ty1Ui5Oa");
+        let (alone, key) = ("Zt8mQ2vX7nB4kL9pR3sW", "Mf6nB1vC8xZ4lK7jH2gQ");
+        let suggestions = format!(r#"{{"suggestions":[{{"name":"A","placeId":"{pick}"}},{{"name":"B","placeId":"{other}"}}]}}"#);
+        let issued = format!(r#"{{"session":{{"handle":"{alone}"}}}}"#);
+        let keys = format!(r#"{{"keys":[{{"api_key":"{key}"}},{{"api_key":"Qa9sWd2eRf7tGy4hUj1i"}}]}}"#);
+        note_trace(&unbrowse_learn::Trace {
+            exchanges: vec![
+                exchange("https://www.stays.example/api/places?q=a", &[], &suggestions),
+                exchange("https://www.stays.example/api/me", &[], &issued),
+                exchange("https://www.stays.example/api/keys", &[], &keys),
+                exchange(&format!("https://www.stays.example/api/search?place={pick}&h={alone}&k={key}"), &[], "{}"),
+            ],
+            inputs: Vec::new(),
+        });
+        assert!(!noted(pick), "a place picked from the site's own list is no session");
+        assert!(noted(alone), "a token handed alone and sent back is the session's");
+        assert!(noted(key), "a key picked from a list of keys is still a credential");
     }
 
     /// What a page keeps in its storage is held where no one could have written it: a token kept whole, and a token
