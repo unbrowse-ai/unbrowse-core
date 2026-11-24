@@ -34,6 +34,8 @@ jobs:
         if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
         run: dpkg -s python3-yaml > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml > /dev/null; }
       - run: python3 -m unittest discover -s test-banks/gate -p 'test_*.py' -v
+      # The QA runner's verdicts (UNB-300): only an answer the node's tools gave and nothing lowered is right.
+      - run: python3 -I qa-runner/test_qa_runner.py -v
       - run: python3 -m unittest discover -s .github/scripts/test -p 'test_promotion_gate.py' -v
       - run: python3 -I .github/scripts/test/test_behaviour_coverage.py -v
       - name: The gate refuses staging as measured on 17 November 2026
