@@ -3472,21 +3472,13 @@ async fn storage_lines(client: &crate::cdp::client::CdpClient, session_id: &str,
     lines
 }
 
-/// A request's body as the walk keeps it, from what Chrome says it sent (`request.postData`, and the bytes of each
-/// part in `postDataEntries`): its text where its bytes are text, else the bytes in base64, with `base64` as the second.
-/// Chrome's `postData` of bytes that are no text is not those bytes, so the parts are read where Chrome gives them.
+/// A request's body as the walk's line says it (`capture::request_body`): its text, or its bytes in base64 with
+/// `base64` as the second.
 fn post_data(req: &serde_json::Value) -> (serde_json::Value, serde_json::Value) {
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let parts: Option<Vec<u8>> = req.get("postDataEntries").and_then(|e| e.as_array()).filter(|e| !e.is_empty()).map(|entries| {
-        entries.iter().filter_map(|e| e.get("bytes").and_then(|b| b.as_str())).filter_map(|b| b64.decode(b).ok()).flatten().collect()
-    });
-    match parts {
-        Some(bytes) if !bytes.is_empty() => match String::from_utf8(bytes.clone()) {
-            Ok(text) if !text.contains('\0') => (serde_json::Value::String(text), serde_json::Value::Null),
-            _ => (serde_json::Value::String(b64.encode(&bytes)), serde_json::json!("base64")),
-        },
-        _ => (req.get("postData").cloned().unwrap_or_default(), serde_json::Value::Null),
+    match crate::capture::request_body(req) {
+        Some((body, true)) => (serde_json::Value::String(body), serde_json::json!("base64")),
+        Some((body, false)) => (serde_json::Value::String(body), serde_json::Value::Null),
+        None => (req.get("postData").cloned().unwrap_or_default(), serde_json::Value::Null),
     }
 }
 
