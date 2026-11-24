@@ -878,12 +878,12 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           **Download the app**, the newest release's files at the names that stay
           (\`releases/latest/download/…\`, which is what unbrowse.ai and the READMEs link):
-          - **Mac** (Apple silicon; there is no Intel Mac build): [\`Unbrowse-macos-arm64.dmg\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/Unbrowse-macos-arm64.dmg).
+          - **Mac** (Apple silicon; there is no Intel Mac build): [\`Unbrowse-macos-arm64.dmg\`](https://unbrowse.ai/dl/mac?src=gh-release).
             Open it and drag Unbrowse onto Applications. $MAC_TRUST
-          - **Windows** (x64): [\`Unbrowse-windows-x64-setup.exe\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/Unbrowse-windows-x64-setup.exe).
+          - **Windows** (x64): [\`Unbrowse-windows-x64-setup.exe\`](https://unbrowse.ai/dl/windows?src=gh-release).
             It installs for your user alone, with no administrator prompt, and opens Unbrowse when it finishes.
-          - **Linux** (Debian, Ubuntu): [\`unbrowse_amd64.deb\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/unbrowse_amd64.deb)
-            or [\`unbrowse_arm64.deb\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/unbrowse_arm64.deb):
+          - **Linux** (Debian, Ubuntu): [\`unbrowse_amd64.deb\`](https://unbrowse.ai/dl/linux?src=gh-release)
+            or [\`unbrowse_arm64.deb\`](https://unbrowse.ai/dl/linux-arm?src=gh-release):
             \`sudo apt install ./unbrowse_amd64.deb\`, then Unbrowse in your apps menu.
 
           Each installer holds the window, the node, \`unb\` and the browser program the node fetches when a goal first

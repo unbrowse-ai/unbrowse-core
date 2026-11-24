@@ -35,17 +35,17 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 
 ## Install
 
-Download the app for your computer. Each link is the newest release's file, at a name that stays
+Download the app for your computer. Each link goes to unbrowse.ai, which sends you to the newest release's file at a name that stays
 (`releases/latest/download/…`), so it never points at an older build:
 
 | Your computer | Download |
 |---|---|
-| Mac with Apple silicon | [Unbrowse-macos-arm64.dmg](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-macos-arm64.dmg) |
-| Windows (x64) | [Unbrowse-windows-x64-setup.exe](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-windows-x64-setup.exe) |
-| Linux, Debian or Ubuntu (x64) | [unbrowse_amd64.deb](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/unbrowse_amd64.deb) |
-| Linux, Debian or Ubuntu (ARM) | [unbrowse_arm64.deb](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/unbrowse_arm64.deb) |
+| Mac with Apple silicon | [Unbrowse-macos-arm64.dmg](https://unbrowse.ai/dl/mac?src=github) |
+| Windows (x64) | [Unbrowse-windows-x64-setup.exe](https://unbrowse.ai/dl/windows?src=github) |
+| Linux, Debian or Ubuntu (x64) | [unbrowse_amd64.deb](https://unbrowse.ai/dl/linux?src=github) |
+| Linux, Debian or Ubuntu (ARM) | [unbrowse_arm64.deb](https://unbrowse.ai/dl/linux-arm?src=github) |
 
-Every file with its SHA-256 is on [the release](https://github.com/unbrowse-ai/unbrowse/releases/latest); the step-by-step guide is at [unbrowse.ai/#install](https://unbrowse.ai/#install).
+Every file with its SHA-256 is on [the release](https://github.com/unbrowse-ai/unbrowse/releases/latest); the step-by-step guide is at [unbrowse.ai/#install](https://unbrowse.ai/?src=github#install).
 
 Open the app. The Unbrowse window starts the node on your computer (its MCP server is `http://127.0.0.1:7788/mcp`),
 then its Agents screen, the one it opens on, adds Unbrowse to the agents it finds (Claude Code, Claude Desktop, Cursor,
@@ -66,14 +66,14 @@ Install the latest [release](https://github.com/unbrowse-ai/unbrowse/releases). 
 date and runs on Arc testnet. Foundry's Anvil (`foundryup`) is needed only for test mode, the local devnet: the
 default of a build from source, or a node whose `chain` setting is `devnet`.
 
-- **Any machine with Node 20.3+:** `npm install -g unbrowse`, then `unbrowse app` opens the window (or `unbrowse start`
+- **Any machine with Node 20.3+:** `npm install -g unbrowse`, then `unbrowse app` opens the window (or `unbrowse start --from github`
   runs the node without it). npm fetches the programs for the machine it installs on: macOS (Apple silicon and Intel),
   Linux (x64 and arm64, glibc 2.35 or later) and Windows (x64). That brings the app, the node, `unb`, the agent skill
   and the client, and no browser: the node fetches its browser the first time a goal needs one (or `unbrowse browser
   install` fetches it now; [docs/guides/the-browser.md](docs/guides/the-browser.md)). `pip install` with the release's
   wheel for your machine does the same.
 - **macOS, without npm:** download the disk image,
-  [Apple silicon](https://github.com/unbrowse-ai/unbrowse/releases/latest/download/Unbrowse-macos-arm64.dmg) (there is
+  [Apple silicon](https://unbrowse.ai/dl/mac?src=github) (there is
   no Intel Mac build), open it and
   drag Unbrowse onto Applications, then open it. After the terms, its "Connect your agents" screen lists the MCP
   clients on the Mac (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI and the rest connect.rs knows)
@@ -234,7 +234,7 @@ trace the path from first visit to first good call and fix drop-offs. `ub_vid` n
 Switzerland, has one-click Opt out elsewhere, and skips Global Privacy Control browsers. Visits join only through the
 site's own sign-in. Events never name a site, route or input, and `telemetry.unbrowse.ai` gets no wallet, site or
 visitor id. Unlinked nodes send none, outside wallet links send no `ub_vid`, turning telemetry off stops them, and
-opting out on unbrowse.ai/privacy deletes the joined data.
+opting out on [unbrowse.ai/privacy](https://unbrowse.ai/privacy?src=github) deletes the joined data.
 
 **Source tag.** Starting with `unbrowse start --from <tag>` or `UNBROWSE_FROM=<tag>` (such as `hn-e`) sends `from` on
 `node_start` while usage telemetry is on so Unbrowse can count which places send people who get a first working call.

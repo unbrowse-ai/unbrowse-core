@@ -387,7 +387,7 @@ one of the commands below) is passed to `unbrowse-node`, so `unbrowse vault …`
 | `unb skill [dir]` | The skill alone: into `dir`, else every agent's skills folder found here. What is there that Unbrowse didn't write is kept beside it, never deleted |
 | `unb where` | Where the programs run from, and which of them are there |
 | `unb app` | The window, which starts the node when none is running |
-| `unb start [<words>…]` | `unbrowse-node` with those words (`unbrowse start --from <tag>`) |
+| `unb start [<words>…]` | `unbrowse-node` with those words (`unbrowse start --from <tag>`; the tags are listed in [unbrowse-telemetry/README.md](../unbrowse-telemetry/README.md)) |
 | `unb grant [<n> \| first]` | Lets agent `n` (else the node's first key) be used by a client on this machine: asks the owner as `agent token` does and keeps the yes as that agent's grant, for `unb mcp --agent`. Never prints the token |
 | `unb mcp [--agent <index\|first>]` | The node's MCP server over stdio, for an agent's MCP config: each JSON-RPC message goes to the node's `/mcp` signed with the named agent's token, which it reads from that agent's grant (`unb grant`, the owner asked once), never the keystore, else `UNBROWSE_AGENT_TOKEN`, after the node proves itself, and an answer goes back only when the node signed it. With no node running at `UNBROWSE_NODE` (after a reboot, say) it starts the one beside itself and waits up to 15 s for it |
 

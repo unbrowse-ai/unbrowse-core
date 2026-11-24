@@ -31,6 +31,16 @@ Nine fields, and no others ([schema.json](schema.json), which the worker's and t
 | `from` | on `node_start` only: the source tag the node was first started with (`unbrowse start --from <tag>` or `UNBROWSE_FROM`), `^[a-z0-9][a-z0-9-]{0,39}$`, such as `hn-e`. Kept in the column `from_tag` (`from` is an SQL word). Refused on any other event |
 | `error_class` | `bad_request`, `unauthorized`, `payment_required`, `forbidden`, `not_found`, `conflict`, `unavailable`, `internal`, `site`, `other`; for a failed route use, how it failed: `step_status`, `door`, `not_an_answer`, `needs_browser`, `source_missing`, `unsupported_body`, `breaks_body`, `missing_input`, `missing_minted`, `shape_mismatch`, `http`, `transport`, `bad_url`, `refused`, `refused_hop`, `file`, `socket`, `no_body` |
 
+**Source tags.** A link we publish carries `?src=<source>` (and `--from <source>` on an install line), so the landing
+site counts which channel brings visits, downloads and installs. The source list is closed, lowercase: `direct`, `other`,
+`github`, `github-readme`, `gh-release`, `npm`, `node`, `docs`, `discord`, `telegram`, `newsletter`, `email`, `x`,
+`linkedin`, `reddit`, `hn`, `youtube`, `producthunt`, `bluesky`, `threads`, `google`, `bing`, `meta`, `connect`, `build`,
+`earn`, `site`, `design`, and `ai-<assistant>`. The tag the site hands an install is `<source>[-<campaign>]-<arm>`: the
+site adds a campaign slug when the link has one and a one-letter hero arm last (the `arms` query reads the last letter),
+cut to `^[a-z0-9-]{1,24}$`. The list lives in unbrowse-landing `src/lib/from-tag.ts`; a new source goes there and here in
+one change. Core's own links: the README `github`, the npm README `npm`, release notes `gh-release`, the node's links
+`node`.
+
 A batch holds at most 100 events and 64 KiB. One event with a field off the list, a value off its list, or a value
 that looks like an address (a URL, host, host and port, email or IP address) refuses the whole batch.
 
