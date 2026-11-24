@@ -7452,7 +7452,9 @@ fn learn_from_flow(
         .filter_map(|i| page_address(trace.exchanges[i].url.as_str()))
         .chain(page_address(&page))
         .collect();
-    let reports_a_page = |e: &Exchange| pages.iter().any(|p| reports_the_page(&e.url, e.request_body.as_deref(), p));
+    // A call that carries one of them along asked for the value only where it also sends it as its own
+    // (`sends_its_own_ask`): a search whose client context names the results page it opens sent the word in its query.
+    let reports_a_page = |e: &Exchange, value: &str| pages.iter().any(|p| reports_the_page(&e.url, e.request_body.as_deref(), p)) && !sends_as_its_own(e, value);
     // A beacon that happens to carry what was typed is not the call that sent it: a named telemetry endpoint, or a
     // third-party POST to a root path that answers with nothing (the typed word rode along in an opaque body) is
     // reporting, not the page's data (#24). The automatic path filters these the way goal learning does.
@@ -7479,14 +7481,30 @@ fn learn_from_flow(
     };
     let send_of = |a: &unbrowse_learn::Action| -> Option<Sent> {
         let value = a.value.clone().unwrap_or_default();
-        let call = (0..trace.exchanges.len()).find(|&i| {
-            let (e, t) = (&trace.exchanges[i], session.time_of(i));
-            // A preflight is the browser asking leave to send the call, never the call.
-            t >= a.t && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && !e.method.eq_ignore_ascii_case("OPTIONS") && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e) && !reports_an_event(e, site) && !reporting(e) && !an_empty_landing(e, &value)
-        });
-        let frame = session.sockets.iter().position(|f| {
-            f.kind == "sent" && f.opcode == 1 && f.t >= a.t && f.t > sent && f.t <= until && f.data.as_deref().is_some_and(|d| frame_carries(d, &value))
-        });
+        // The first call from `from` on that carries it, by when it was sent: the log holds calls in the order they
+        // ended, and a long answer ends after a short one sent later.
+        let call_from = |from: f64| {
+            (0..trace.exchanges.len())
+                .filter(|&i| {
+                    let (e, t) = (&trace.exchanges[i], session.time_of(i));
+                    // A preflight is the browser asking leave to send the call, never the call.
+                    t >= from && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && !e.method.eq_ignore_ascii_case("OPTIONS") && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e, &value) && !reports_an_event(e, site) && !reporting(e) && !an_empty_landing(e, &value)
+                })
+                .min_by(|x, y| session.time_of(*x).total_cmp(&session.time_of(*y)))
+        };
+        let frame_from = |from: f64| {
+            session.sockets.iter().position(|f| {
+                f.kind == "sent" && f.opcode == 1 && f.t >= from && f.t > sent && f.t <= until && f.data.as_deref().is_some_and(|d| frame_carries(d, &value))
+            })
+        };
+        // A value the flow then handed over (Enter, a button, a fill that submitted its form) was sent by what came
+        // after that step: a call made while it was being typed answered the field (its suggestions), not the asking.
+        // A flow whose page sends nothing after it (a search that answers as it is typed) is read from the typing.
+        let handed = session.actions.iter().filter(|s| s.t > a.t && s.submits()).map(|s| s.t).min_by(f64::total_cmp);
+        let (call, frame) = handed
+            .map(|h| (call_from(h), frame_from(h)))
+            .filter(|(c, f)| c.is_some() || f.is_some())
+            .unwrap_or_else(|| (call_from(a.t), frame_from(a.t)));
         match (call.map(Sent::Call), frame.map(Sent::Frame)) {
             (Some(c), Some(f)) => Some(if when(f) < when(c) { f } else { c }),
             (c, f) => c.or(f),
@@ -9924,7 +9942,9 @@ mod tests {
         store::scratch_home("repro");
         let raw = std::fs::read_to_string(log).unwrap();
         let session = browsed_session(&raw).unwrap();
-        let navs: Vec<f64> = session.actions.iter().filter(|a| a.kind != "read").map(|a| a.t).collect();
+        let mut navs: Vec<f64> = session.actions.iter().filter(|a| a.kind != "read").map(|a| a.t).collect();
+        // The stretch after the last step too: what the last step sent lands after it.
+        navs.push(f64::INFINITY);
         for w in navs.windows(2) {
             let (since, until) = (w[0] - 0.5, w[1] - 0.01);
             let out = learn_from_session(&session, &site, goal.as_deref(), since, since, until, "w", &|e| if let Eye::Scored { candidates, .. } = e { for c in candidates { eprintln!("    {:6.1} {} {} {}{}", c.score, c.method, c.host, c.path, if c.noise { " noise" } else { "" }); } }, None);
@@ -12782,6 +12802,56 @@ $(document).ready(function() {
         let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!(by, "what was typed");
         assert_eq!(route.site, "www.shop.example", "the page sent the search, not the ad bid: {}", route.path);
+    }
+
+    /// The walk that exposed it (a video site's search box): typing asks the box's suggestions call with the word as it
+    /// lands, and Enter then sends the search, whose body the page compresses (`content-encoding: gzip`). The search's
+    /// long answer ends after a suggestion sent later, so it is logged after it. The route is the search: the value was
+    /// handed over by Enter, the call made before it answered the box, and the compressed body reads as what it holds.
+    #[test]
+    fn a_value_handed_over_is_sent_by_the_call_after_the_hand_over() {
+        use base64::Engine;
+        let word = "folding desk lamp";
+        let suggest = |t: f64| {
+            format!(
+                r#"{{"type":"exchange","t":{t},"resourceType":"Fetch","entry":{{"_resourceType":"Fetch","request":{{"method":"GET","url":"https://www.video.example/complete/search?client=web&q={}","headers":[]}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"text/javascript","text":{}}}}}}}}}"#,
+                word.replace(' ', "%20"),
+                serde_json::to_string(&format!(r#"window.ac.h(["{word}",[],{{"j":"2"}}])"#)).unwrap()
+            )
+        };
+        let found = format!(r#"{{"contents":{{"items":[{{"video":{{"id":"a1","title":"{word} review"}}}},{{"video":{{"id":"b2","title":"best {word}"}}}}]}},"estimatedResults":"812"}}"#);
+        // As the site sends it: the client context carries the address of the results page the search opens, the word
+        // in it, beside the word as the search's own `query`.
+        let address = format!("https://www.video.example/results?search_query={}", word.replace(' ', "+"));
+        let body = format!(r#"{{"context":{{"client":{{"hl":"en","clientName":"WEB","originalUrl":"{address}"}},"request":{{"graftUrl":"/results?search_query={}"}}}},"query":"{word}"}}"#, word.replace(' ', "+"));
+        for compressed in [true, false] {
+            let (headers, post) = if compressed {
+                let bytes = unbrowse_learn::route::wire::as_sent(Some("gzip"), body.as_bytes());
+                (
+                    r#"[{"name":"Content-Type","value":"application/json"},{"name":"Content-Encoding","value":"gzip"}]"#,
+                    format!(r#"{{"mimeType":"application/json","text":"{}","_encoding":"base64"}}"#, base64::engine::general_purpose::STANDARD.encode(bytes)),
+                )
+            } else {
+                (r#"[{"name":"Content-Type","value":"application/json"}]"#, format!(r#"{{"mimeType":"application/json","text":{}}}"#, serde_json::to_string(&body).unwrap()))
+            };
+            let search = format!(
+                r#"{{"type":"exchange","t":3.0,"resourceType":"Fetch","entry":{{"_resourceType":"Fetch","request":{{"method":"POST","url":"https://www.video.example/api/v1/search?prettyPrint=false","headers":{headers},"postData":{post}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"application/json","text":{}}}}}}}}}"#,
+                serde_json::to_string(&found).unwrap()
+            );
+            let log = [
+                r#"{"type":"action","t":1.0,"action":"navigate","value":"https://www.video.example/results?search_query=lamps"}"#.to_string(),
+                format!(r#"{{"type":"action","t":2.0,"action":"fill","selector":"@e1","field":"search_query","value":"{word}","secret":false}}"#),
+                suggest(2.1),
+                r#"{"type":"action","t":2.8,"action":"press","value":"Enter"}"#.to_string(),
+                suggest(3.1),
+                search,
+            ]
+            .join("\n");
+            let session = browsed_session(&log).unwrap();
+            let Outcome::Route { route, by, .. } = learn_from_session(&session, "video.example", Some("search videos"), 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
+            assert_eq!(by, "what was typed");
+            assert_eq!((route.method.as_str(), route.path.split('?').next().unwrap()), ("POST", "/api/v1/search"), "compressed: {compressed}: the search, not the box's suggestions");
+        }
     }
 
     /// The walk that exposed it: a dictionary search typed a word; a third-party beacon POST to a root path carried

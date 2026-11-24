@@ -1219,11 +1219,19 @@ impl Trace {
 impl HarEntry {
     pub(crate) fn into_exchange(self) -> Option<Exchange> {
         let url = Url::parse(&self.request.url).ok()?;
+        let request_headers: Vec<(String, String)> = self.request.headers.into_iter().map(|h| (h.name, h.value)).collect();
+        // A body the page compressed, as its `content-encoding` says, is read as what it compresses: what the page's code
+        // wrote, typed values and all. The transport compresses it again on the way out (`wire::as_sent`).
+        let encoding = request_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-encoding")).map(|(_, v)| v.clone());
+        let request_body = self.request.post_data.and_then(HarPostData::body).map(|body| match &encoding {
+            Some(enc) => unbrowse_route::wire::uncompressed(enc, &unbrowse_route::wire::bytes_of(&body)).map(|b| unbrowse_route::wire::carried(&b)).unwrap_or(body),
+            None => body,
+        });
         Some(Exchange {
             method: self.request.method,
             url,
-            request_headers: self.request.headers.into_iter().map(|h| (h.name, h.value)).collect(),
-            request_body: self.request.post_data.and_then(HarPostData::body),
+            request_headers,
+            request_body,
             status: self.response.status,
             response_headers: self.response.headers.into_iter().map(|h| (h.name, h.value)).collect(),
             // The body stays exactly as recorded: text markers in a page need
@@ -1385,6 +1393,31 @@ mod tests {
         assert_eq!(unbrowse_route::wire::bytes_of(&body), bytes);
         let as_text = har(r#"{"mimeType":"application/json","text":"{\"q\":1}"}"#);
         assert_eq!(Trace::from_har(&as_text, Vec::new()).unwrap().exchanges[0].request_body.as_deref(), Some(r#"{"q":1}"#));
+    }
+
+    /// A page that compresses its call's body says so in the request's `content-encoding`, and the walk keeps the bytes
+    /// it sent. The body reads as what it compresses, so the value typed into the page is found where the page put it;
+    /// bytes that say an encoding and aren't in it stay the bytes they are.
+    #[test]
+    fn a_compressed_request_body_reads_as_what_it_compresses() {
+        use base64::Engine;
+        let json = r#"{"context":{"client":{"hl":"en","clientName":"WEB"}},"query":"desk lamp"}"#;
+        let gzipped = unbrowse_route::wire::as_sent(Some("gzip"), json.as_bytes());
+        let har = |headers: &str, bytes: &[u8]| {
+            format!(
+                r#"{{"log":{{"entries":[{{"request":{{"method":"POST","url":"https://video.example/api/v1/search","headers":{headers},"postData":{{"mimeType":"application/json","text":"{}","_encoding":"base64"}}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"application/json","text":"{{}}"}}}}}}]}}}}"#,
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        };
+        let said = r#"[{"name":"Content-Type","value":"application/json"},{"name":"Content-Encoding","value":"gzip"}]"#;
+        let e = Trace::from_har(&har(said, &gzipped), Vec::new()).unwrap().exchanges[0].clone();
+        assert_eq!(e.request_body.as_deref(), Some(json));
+        assert!(crate::slots::slots(&e).iter().any(|s| s.value == "desk lamp"), "the typed value is a place of the call: {:?}", crate::slots::slots(&e));
+        let unsaid = Trace::from_har(&har("[]", &gzipped), Vec::new()).unwrap().exchanges[0].clone();
+        assert_eq!(unbrowse_route::wire::bytes_of(unsaid.request_body.as_deref().unwrap()), gzipped, "with no encoding said, the bytes are the bytes");
+        let not_in_it = [0x0a, 0x80, 0x01];
+        let wrong = Trace::from_har(&har(said, &not_in_it), Vec::new()).unwrap().exchanges[0].clone();
+        assert_eq!(unbrowse_route::wire::bytes_of(wrong.request_body.as_deref().unwrap()), not_in_it);
     }
 
     /// A reply recorded in base64 whose type names a codec the engine reads is the JSON it holds; one of any other
