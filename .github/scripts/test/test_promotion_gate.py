@@ -600,6 +600,15 @@ class TaskGate(unittest.TestCase):
         problems, _ = gate.check_tasks(["a"], [result("a", "right")], self.BASELINE, [], slice_mode=True)
         self.assertEqual(problems, [])
 
+    def test_a_task_the_model_never_answered_is_unmeasured_not_changed(self):
+        """A model that answered nothing (a spent credential, a provider that refused) says nothing about the site.
+        Measured as "changed", it demands a hand re-read of every task it touched and reads as six sites that drifted
+        (staging QA, 24 Nov 2026: nine tasks, every one "Credit balance is too low"). It still refuses the promotion:
+        a run in which the model did not run measured nothing."""
+        problems, _ = self.check([result("a", "right"), result("b", "error"), result("c", "right")])
+        self.assertTrue(any("b" in p and "could not be measured" in p for p in problems), problems)
+        self.assertFalse(any("re-read" in p for p in problems), problems)
+
     def test_a_bank_that_did_not_finish_refuses(self):
         problems, _ = self.check([result("a", "right"), result("b", "right"), result("c", "infra")])
         self.assertTrue(any("not run" in p and "c" in p for p in problems), problems)
