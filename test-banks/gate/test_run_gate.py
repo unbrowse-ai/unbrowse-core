@@ -264,7 +264,7 @@ class TheCiSteps(Fixture):
 class TheBank(unittest.TestCase):
     def test_every_task_has_a_check_the_judge_is_told_in_words(self):
         tasks = json.loads((HERE / "bank.json").read_text())["tasks"]
-        self.assertEqual(len(tasks), 98)
+        self.assertEqual(len(tasks), 100)
         for t in tasks:
             words = run_gate.describe_check(t["check"])
             self.assertFalse(words.startswith(t["check"].split(":")[0] + ":"), (t["id"], words))
@@ -274,6 +274,15 @@ class TheBank(unittest.TestCase):
         sl = json.loads((HERE / "slice.json").read_text())
         self.assertTrue(set(sl["ids"]) <= ids)
         self.assertEqual(set(sl["reference"]["verdicts"]), set(sl["ids"]))
+
+    def test_a_bug_a_person_found_blocks_the_merge_once_it_is_fixed(self):
+        # UNB-300: Steve's sites were bank tasks only the nightly ran, so a fix could be lost again by a pull request
+        # nobody stopped. A task from a person's QA with its `known` mark off is in the slice, right on its reference.
+        sl = json.loads((HERE / "slice.json").read_text())
+        for t in json.loads((HERE / "bank.json").read_text())["tasks"]:
+            if re.search(r"-qa-\d{4}-\d{2}-\d{2}$", t.get("source", "")) and "known" not in t:
+                self.assertIn(t["id"], sl["ids"], t["id"])
+                self.assertEqual(sl["reference"]["verdicts"].get(t["id"]), "right", t["id"])
 
     def test_the_slice_runs_the_criteria_sites(self):
         # Lewis, 18 Nov 2026: staging is fast, browserless and complete "on sites like lazada carousell and
