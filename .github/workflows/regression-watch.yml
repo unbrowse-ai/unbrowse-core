@@ -1,0 +1,74 @@
+# The regression watch (UNB-300 (g)): when a run on staging that ran the gate bank ends red (QA's slice on a push, the
+# nightly whole bank), the tasks not right in it that were right on the newest earlier staging run that ran them are
+# each bisected with the QA runner (qa-bisect.yml), which names the first bad commit on the pull request that merged it
+# and on the ticket. A workflow of its own, after the run, so neither QA nor the gate bank holds a permission to write
+# to a pull request (test_workflow_security.py). It runs from staging's copy of this file on staging's own runs only.
+name: Regression watch
+
+on:
+  workflow_run:
+    workflows: [QA, Gate bank]
+    types: [completed]
+    branches: [staging]
+
+permissions: {}
+
+jobs:
+  flips:
+    name: Tasks that flipped from right
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.head_branch == 'staging' && github.event.workflow_run.head_repository.full_name == github.repository && contains(fromJSON('["push", "schedule"]'), github.event.workflow_run.event)
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      flips: ${{ steps.flips.outputs.flips }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/regression_bisect.py
+          sparse-checkout-cone-mode: false
+      # The red run's own bank results: one gate-bank-<scope>-<tree> artifact.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: gate-bank-*
+          merge-multiple: true
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/now
+      - id: flips
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          flips=$(python3 -I .github/scripts/regression_bisect.py flips --results "$RUNNER_TEMP/now/results.jsonl" \
+            --repo "$GITHUB_REPOSITORY" --sha "$SHA")
+          echo "flips=$flips" >> "$GITHUB_OUTPUT"
+          echo "### Tasks that flipped from right on \`$SHA\`: $flips" >> "$GITHUB_STEP_SUMMARY"
+
+  bisect:
+    name: Bisect ${{ matrix.f.task }}
+    needs: flips
+    if: needs.flips.outputs.flips != '' && needs.flips.outputs.flips != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        f: ${{ fromJSON(needs.flips.outputs.flips) }}
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/qa-bisect.yml
+    with:
+      task: ${{ matrix.f.task }}
+      good: ${{ matrix.f.good }}
+      bad: ${{ matrix.f.bad }}
+      ticket: ${{ vars.REGRESSION_TICKET || 'UNB-300' }}
+    secrets:
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      CLAUDE_CODE_OAUTH_TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
