@@ -176,7 +176,7 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           MODEL: ${{ vars.OPENCODE_MODEL || 'opencode/claude-sonnet-5-5' }}
         run: |
-          timeout 30m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived \
+          timeout 30m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived --print-logs --log-level warn \
             --agent review --format json --model "$MODEL" \
             "Review the change in review.diff. Answer as your instructions say." \
             > "$RUNNER_TEMP/review/events.jsonl" < /dev/null

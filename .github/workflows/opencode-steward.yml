@@ -206,7 +206,7 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           MODEL: ${{ vars.OPENCODE_MODEL || 'opencode/claude-sonnet-5-5' }}
         run: |
-          timeout 35m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived \
+          timeout 35m .github/tools/opencode/node_modules/.bin/opencode run --standalone --auto --archived --print-logs --log-level warn \
             --agent steward --format json --model "$MODEL" \
             "Read pr/.autofix/run.md and do what it asks, as your instructions say." \
             > "$RUNNER_TEMP/steward-events.jsonl" < /dev/null
