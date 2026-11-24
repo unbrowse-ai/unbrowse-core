@@ -81,6 +81,30 @@ class TheServer(unittest.TestCase):
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
+    def test_a_log_alone_is_read_as_a_ci_run_left_it(self):
+        d = tempfile.mkdtemp(prefix='uxm')
+        try:
+            log = os.path.join(d, 'node.log')
+            with open(log, 'w') as f:
+                f.write('\n'.join([
+                    eye(kind='started', walk='w7', url='https://www.shop.example/find?q=lamps', goal='search products', agent='t'),
+                    eye(kind='scored', walk='w7', exchanges=2, candidates=[]),
+                    eye(kind='failed', walk='w7', error='loading the page sends no call that answers the goal: it needs clicks or typing'),
+                ]) + '\n')
+            _, got = self.c.call('xray_pick', log=log)
+            l, = got['shown']
+            self.assertEqual((l['walk'], l['kept']), ('w7', False))
+            r, said = self.c.call('xray_pick', log=os.path.join(d, 'missing.log'))
+            self.assertTrue(r.get('isError'))
+            self.assertIn('is not a file', said)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_the_install_check_says_ok(self):
+        p = subprocess.run([sys.executable, '-I', SERVER, '--check'], capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(p.stdout.startswith('XRAY_MCP_OK 5 tools'), p.stdout)
+
     def test_a_missing_node_is_said_not_raised(self):
         r, said = self.c.call('xray_pick', ub_dir='/nonexistent/node')
         self.assertTrue(r.get('isError'))
@@ -102,6 +126,8 @@ class TheGuideAndTheConfig(unittest.TestCase):
         guide = open(os.path.join(root, 'AGENTS.md')).read()
         for n in names:
             self.assertIn('`%s`' % n, guide, 'AGENTS.md does not name %s' % n)
+        self.assertIn('## Finding a bug: the x-ray first', guide)
+        self.assertIn('scripts/xray/xray_mcp.py --check', guide, 'the guide says how an agent proves the install')
         server = json.load(open(os.path.join(root, '.mcp.json')))['mcpServers']['xray']
         self.assertIn('scripts/xray/xray_mcp.py', ' '.join([server['command'], *server['args']]))
 
