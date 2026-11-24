@@ -639,7 +639,7 @@ Leave the centralised app's own routes on the zone alone.
 
 Every workflow is in [`.github/workflows/`](../.github/workflows), and runs on Blacksmith's runners except the two
 jobs that can't. The agent jobs (a model, a simulated user or the task bank: Claude QA, the MCP check, skill
-triggers, the gate bank and its slice, Bank, Claude review, SDK polish) may run on Lewis's own runners instead: see
+triggers, the gate bank and its slice, Bank, Code review, PR Steward, SDK polish) may run on Lewis's own runners instead: see
 **Agent jobs on Lewis's runners** below.
 
 | Workflow | Trigger | Jobs and runners |
@@ -651,7 +651,10 @@ triggers, the gate bank and its slice, Bank, Claude review, SDK polish) may run 
 | `gate-bank.yml` (Gate bank) | called by QA (qa.yml) on every push to `staging` and `main` (the six-task slice, in QA's report; not again for a push to staging whose tree already passed it on its pull request), nightly on staging and every push to `release/**` (the whole bank), by hand | the task gate's bank through a scratch node's MCP, a model as client and judge, on `blacksmith-6vcpu-macos-latest`; no pull request starts it (it holds a model credential); keeps `gate-bank-<scope>-<tree>` |
 | `promotion-gate.yml` (Promotion gate) | pull requests, pushes to `staging` and `release/**` | the gate's own tests and its refusal of staging as measured on 17 Nov 2026; on a pull request into `main`, the gate's verdict on the release branch's tree |
 | `qa.yml` | nightly on staging, by hand | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
-| `claude-review.yml` | pushes to `staging`, by hand | placed (below); comments on the merged pull request |
+| `pr-signal.yml` (PR signal, no credential) | every pull request event | one hosted job that says the pull request moved, so the agents that hold a key can start; no secret, no permission |
+| `opencode-review.yml` (Code review) | after `pr-signal`, by hand | placed (below); reviews the change, posts the findings inline, writes the `Code review` check; holds `OPENCODE_API_KEY` in the `opencode-review` environment |
+| `opencode-steward.yml` (PR Steward) | after CI, Coverage, the PR check or Code review, or by hand | placed (below); fixes what failed or what was found, one commit on the branch; holds `OPENCODE_API_KEY` in the `opencode-steward` environment |
+| `opencode-approvals.yml` (Claude Approvals) | every pull request event, every review, after Code review, by hand | reads `.claude/approvals.yml` and writes the `Claude Approvals` check; no secret. [CI-AGENTS.md](CI-AGENTS.md) |
 | `pr-closed.yml` | a pull request closes or merges | cancels that pull request's runs still waiting or running |
 
 **Agent jobs on Lewis's runners (UNB-166).** From 20 to 21 Nov 2026 every job ran on the local pool (four slots on
